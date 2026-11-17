@@ -265,9 +265,12 @@ If you write a test that checks what migrations do, make sure it is on one of th
 The canary [`packages/db/test/db-template.test.ts`](../../packages/db/test/db-template.test.ts) pins that a template copy is identical to a fresh migration (schema, `__drizzle_migrations`, pragmas, foreign-key enforcement) and that the three real paths stay real.
 
 **A `:memory:` database still owns a filesystem root.**
-`createStoreContainer(dbPath, dataDir?)` and `createRuntimeStore(dataDir?)` keep SQLite in `:memory:` when asked to, but the container also owns a *content* filesystem root — personas, assets, attachments.
-Without an explicit `dataDir` that root resolves from the CWD (`join(process.cwd(), "data")`), so a fixture running from an ordinary workspace CWD scans and materializes into the shared `data/` tree there: it silently pays for every file ever accumulated under that root and adds its own writes to it (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-4–TS-6: one such fixture cost 18.1 s against a 67 000-file tree, and 22 fixture sites across the api suite were growing it on every run).
-The `bun run test:file` wrapper redirects TEMP into a private swept root; it does **not** override this CWD-based content default — only the explicit argument does.
+`createStoreContainer(":memory:", dataRoot)` keeps SQLite in memory, but the container also owns a *content* filesystem root — personas, assets, attachments.
+`createRuntimeStore(dataRoot)` instead takes a data directory, not a DB path: it opens a file-backed `vibe-tavern.db` there unless `VIBE_TAVERN_DB_PATH` selects another file path.
+Both fixture forms still require an explicit unique content root.
+Without an explicit `dataDir`, `createStoreContainer` resolves its content root from the CWD (`join(process.cwd(), "data")`), so a fixture running from an ordinary workspace CWD scans and materializes into the shared `data/` tree there: it silently pays for every file ever accumulated under that root and adds its own writes to it (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-4–TS-6: one such fixture cost 18.1 s against a 67 000-file tree, and 22 fixture sites across the api suite were growing it on every run).
+Omitting `createRuntimeStore`'s `dataDir` instead uses the runtime root/environment configuration, including `VIBE_TAVERN_DATA_DIR`.
+The `bun run test:file` wrapper redirects TEMP into a private swept root; it does **not** override either content-root default — pass each fixture's unique `dataDir` explicitly.
 The adopted pattern is one unique root per fixture, named for the file and left to the preload lifecycle for cleanup:
 
 ```ts
