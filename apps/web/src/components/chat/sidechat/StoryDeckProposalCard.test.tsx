@@ -5,10 +5,11 @@
  * size="sm"` per payload card, suits through the shared face; desktop wrap +
  * phone horizontal scroll pinned as class strings — happy-dom applies no
  * CSS); the model summary; the reused chip/title/reject copy; Accept calls
- * the SC-13c accept route AND re-runs the branch's deck GET through the
- * `refreshStoryDeck` cache seam (the curtain's deck tab learns the cards —
- * asserted at the fetch level through the real use-story-deck hook); no
- * chat refetch on Accept (D2); Reject resolves without touching the deck;
+ * the SC-13c accept route, re-runs the branch's deck GET through the
+ * `refreshStoryDeck` cache seam, AND refreshes the chat snapshot through
+ * `fetchChatAction` so DK-12b's auto-enabled `storyPlanEnabled` mounts the
+ * curtain without a page reload (DK-13b); Reject and 409 resolve without
+ * touching the deck or refetching the chat;
  * the resolved states render mock §4's two lines and survive a reload
  * (remount against the same served record); the typed already-resolved 409;
  * other failures toast and keep the card pending; buttons disable while a
@@ -51,10 +52,12 @@ import { useStoryDeck } from "../../../hooks/use-story-deck.js";
 const mocks = {
   applyObjectiveProposal: mock(),
   rejectObjectiveProposal: mock(),
+  fetchChatAction: mock(),
   toastError: mock(),
 };
-const realProposalsApi = await import("../../../api/agent-thread-proposals-api.js");
-const realSonner = await import("sonner");
+const realProposalsApi = { ...(await import("../../../api/agent-thread-proposals-api.js")) };
+const realChatActions = { ...(await import("../../../stores/api-actions/chat-actions.js")) };
+const realSonner = { ...(await import("sonner")) };
 
 installI18nContextSeam();
 
@@ -67,6 +70,11 @@ mock.module("../../../api/agent-thread-proposals-api.js", () => ({
   ...realProposalsApi,
   applyObjectiveProposal: mocks.applyObjectiveProposal,
   rejectObjectiveProposal: mocks.rejectObjectiveProposal,
+}));
+
+mock.module("../../../stores/api-actions/chat-actions.js", () => ({
+  ...realChatActions,
+  fetchChatAction: mocks.fetchChatAction,
 }));
 
 let StoryDeckProposalCard: typeof import("./StoryDeckProposalCard.js").StoryDeckProposalCard;
@@ -111,6 +119,8 @@ beforeEach(() => {
   });
   mocks.applyObjectiveProposal.mockReset();
   mocks.rejectObjectiveProposal.mockReset();
+  mocks.fetchChatAction.mockReset();
+  mocks.fetchChatAction.mockResolvedValue(undefined);
   mocks.toastError.mockReset();
 });
 
@@ -214,7 +224,7 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     expect(fan.className).toContain("max-md:overflow-x-auto");
   });
 
-  it("Accept calls the accept route AND re-runs the branch's deck GET (the refreshStoryDeck seam)", async () => {
+  it("Accept calls the accept route, re-runs refreshStoryDeck, and refreshes chat snapshot (DK-13b)", async () => {
     // Seed BEFORE the hook mounts: its lazy GET must serve the stored deck.
     decksByBranch.set("b-accept", { cards: [CARDS[0]!, CARDS[1]!] });
     seedChat("b-accept");
@@ -237,6 +247,8 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     // the hook (the curtain's tab's seam) now sees the accepted cards.
     await waitFor(() => expect(hook.result.current.deck.cards).toHaveLength(5));
     expect(deckGets.get("b-accept")).toBe(getsBefore + 1);
+    await waitFor(() => expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1));
+    expect(mocks.fetchChatAction).toHaveBeenCalledWith(brandId<ChatId>("c1"));
     await waitFor(() =>
       expect(getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("applied"),
     );
@@ -246,7 +258,24 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
-  it("Reject resolves rejected without touching the deck or the proposals-apply arm", async () => {
+  it("Accept swallows a transient fetchChatAction error without reverting or toasting (DK-13b)", async () => {
+    const { getByTestId } = await mountCard({
+      branchId: "b-accept-chat-fail",
+      proposal: proposal({ targetId: "b-accept-chat-fail" }),
+    });
+    mocks.applyObjectiveProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }) });
+    mocks.fetchChatAction.mockRejectedValue(new Error("chat refetch failed"));
+
+    fireEvent.click(getByTestId("story-deck-proposal-accept"));
+
+    await waitFor(() =>
+      expect(getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("applied"),
+    );
+    expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("Reject resolves rejected without touching the deck or refetching chat", async () => {
     const { getByTestId } = await mountCard({ branchId: "b-reject" });
     mocks.rejectObjectiveProposal.mockResolvedValue({ proposal: proposal({ status: "rejected" }) });
 
@@ -265,6 +294,7 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     );
     expect((deckGets.get("b-reject") ?? 0)).toBe(0);
     expect(mocks.applyObjectiveProposal).not.toHaveBeenCalled();
+    expect(mocks.fetchChatAction).not.toHaveBeenCalled();
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
@@ -347,6 +377,7 @@ describe("StoryDeckProposalCard (DK-8)", () => {
       expect(getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("rejected"),
     );
     expect(getByTestId("story-deck-rejected-line")).not.toBeNull();
+    expect(mocks.fetchChatAction).not.toHaveBeenCalled();
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
@@ -360,6 +391,7 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     expect(mocks.toastError).toHaveBeenCalledWith("boom");
     expect(getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("pending");
     expect(getByTestId("story-deck-proposal-accept").getAttribute("disabled")).toBeNull();
+    expect(mocks.fetchChatAction).not.toHaveBeenCalled();
   });
 
   it("both buttons disable while the request runs", async () => {

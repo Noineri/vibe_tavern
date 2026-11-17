@@ -49,11 +49,13 @@
  *   handled (the plan card's D6 rule).
  * - D2: a successful Accept re-runs the branch's deck GET through
  *   `refreshStoryDeck` (the DK-6 cache seam — the curtain's deck tab learns
- *   the new cards; never a second fetch path) and does NOT refetch the chat
- *   (the source's `fetchChatAction` — the deck is not chat-row state; the
- *   handler writes no chat fields). Both ids read fresh: the branch is the
- *   proposal's own `targetId` (the payload-branch the apply wrote), the
- *   chat through `getState()` (render closures hold pre-action state).
+ *   the new cards; never a second fetch path) AND refreshes the chat snapshot
+ *   via `fetchChatAction` (DK-13b: accepting a deck proposal on an opted-out
+ *   chat auto-enables `storyPlanEnabled: true`, so refreshing the chat snapshot
+ *   mounts the story curtain handle immediately without page reload). Both
+ *   ids read fresh: the branch is the proposal's own `targetId` (the
+ *   payload-branch the apply wrote), the chat through `getState()` (render
+ *   closures hold pre-action state).
  * - D3: resolved states hide the summary (mock §4's resolved card renders
  *   header + line only; the plan card keeps its summary visible).
  * - D4: the footer gates on the payload's parsed cards (the plan card's D7
@@ -63,10 +65,12 @@
  */
 
 import { useState } from "react";
+import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { storyDeckSchema, type RecordProposal, type StoryCard } from "@vibe-tavern/api-contracts";
 import { toast } from "sonner";
 import type { RecordProposalCardProps } from "../../../lib/agent-host-registry.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
+import { fetchChatAction } from "../../../stores/api-actions/chat-actions.js";
 import {
   applyObjectiveProposal,
   rejectObjectiveProposal,
@@ -144,15 +148,22 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
       onResolved?.(resolved.proposal);
       if (decision === "apply" && resolved.proposal.status === "applied") {
         // D2: the branch deck's GET re-runs through the ONE cache seam so the
-        // curtain's deck tab shows the new cards at once. Fresh ids through
-        // `getState()` / the proposal's own target (render closures hold the
-        // pre-action state — the frontend-skill rule); the registry requires
-        // a string targetId for this record type, so either id missing is a
-        // defensive skip (the deck still refreshes on the next load).
+        // curtain's deck tab shows the new cards at once, and `fetchChatAction`
+        // pulls DK-12b's auto-enabled `storyPlanEnabled: true` so the story
+        // curtain handle mounts immediately without page reload. Fresh ids
+        // through `getState()` / the proposal's own target (render closures
+        // hold pre-action state — the frontend-skill rule).
         const branchId = typeof proposal.targetId === "string" ? proposal.targetId : null;
         const chatId = useSnapshotStore.getState().activeChat?.id ?? null;
         if (chatId !== null && branchId !== null) {
           refreshStoryDeck(chatId, branchId);
+        }
+        if (chatId !== null) {
+          try {
+            await fetchChatAction(brandId<ChatId>(chatId));
+          } catch {
+            /* the deck is already persisted — the chat snapshot refreshes on the next load */
+          }
         }
       }
     } catch (err) {

@@ -9,31 +9,39 @@ import {
 
 /**
  * The story deck cache for one chat branch (DIRECTOR_DECK_CALENDAR_PLAN
- * DK-6) — the branch plan cache's twin (`use-agent-plan.ts`), keyed the same
- * `chatBranch:` way so the deck's consumers (the curtain's tab count, the
- * deck tab body, DK-8's proposal acceptance) share ONE entry and ONE GET per
- * branch.
+ * DK-6, extended with loading/error/retry in DK-13b) — the branch plan
+ * cache's twin (`use-agent-plan.ts`), keyed the same `chatBranch:` way so
+ * the deck's consumers (the curtain's tab count, the deck tab body, DK-8's
+ * proposal acceptance) share ONE entry and ONE GET per branch.
  *
  * The first consumer of a branch starts its GET; further consumers subscribe
  * to that entry. The curtain mounts its tab row only while OPEN, so a chat
  * whose curtain never opened fetches nothing (no deck count exists in the
  * collapsed row). A failed GET (server down, transient 5xx) must not become
- * an unhandled rejection: the entry keeps the empty deck, loading stops
- * (one attempt per owner per process — no retry storm) and the failure is
- * logged for diagnosability — `use-agent-plan`'s exact contract.
+ * an unhandled rejection: the entry keeps the empty/prior deck, surfaces
+ * `error` honestly, and stops loading (one attempt per owner per process —
+ * no retry storm until `retry()` / `refreshStoryDeck` re-runs the GET); the
+ * failure is logged for diagnosability — `use-agent-plan`'s exact contract.
  *
- * `refreshStoryDeck` is the DK-8 seam: the deck-proposal acceptance
- * re-runs the branch's GET through the SAME cache entry — never a second
- * fetch path, the one path re-run (`refreshAgentPlan`'s shape).
+ * `refreshStoryDeck` (and `retry`) re-runs the branch's GET through the SAME
+ * cache entry — never a second fetch path (`refreshAgentPlan`'s shape).
  */
 interface StoryDeckCacheEntry {
   deck: StoryDeck;
+  isLoading: boolean;
+  error: string | null;
   loaded: boolean;
   loadPromise: Promise<void> | null;
   listeners: Set<() => void>;
 }
 
 const cacheByBranch = new Map<string, StoryDeckCacheEntry>();
+
+function toLoadErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) return error.message;
+  if (typeof error === "string" && error.length > 0) return error;
+  return "Failed to load deck";
+}
 
 function branchKey(chatId: string, branchId: string): string {
   return `chatBranch:${chatId}:${branchId}`;
@@ -43,7 +51,14 @@ function entryFor(chatId: string, branchId: string): StoryDeckCacheEntry {
   const key = branchKey(chatId, branchId);
   let entry = cacheByBranch.get(key);
   if (!entry) {
-    entry = { deck: EMPTY_STORY_DECK, loaded: false, loadPromise: null, listeners: new Set() };
+    entry = {
+      deck: EMPTY_STORY_DECK,
+      isLoading: false,
+      error: null,
+      loaded: false,
+      loadPromise: null,
+      listeners: new Set(),
+    };
     cacheByBranch.set(key, entry);
   }
   return entry;
@@ -55,21 +70,27 @@ function notify(entry: StoryDeckCacheEntry): void {
 
 function replaceDeck(entry: StoryDeckCacheEntry, deck: StoryDeck): void {
   entry.deck = deck;
+  entry.error = null;
   notify(entry);
 }
 
 function loadDeck(chatId: string, branchId: string, entry: StoryDeckCacheEntry): void {
   if (entry.loaded || entry.loadPromise) return;
+  entry.isLoading = true;
+  entry.error = null;
+  notify(entry);
   entry.loadPromise = getAgentBranchDeck(chatId, branchId)
     .then((deck) => replaceDeck(entry, deck))
     .catch((error: unknown) => {
-      // A failed GET (server down, transient 5xx) keeps the empty deck and
-      // stops loading — no retry storm; the deck tab surfaces the empty
-      // state until `refreshStoryDeck` re-runs the GET.
+      // A failed GET (server down, transient 5xx) keeps the empty/prior deck,
+      // surfaces `error` honestly, and stops loading — no retry storm until
+      // `retry()` / `refreshStoryDeck` re-runs the GET.
+      entry.error = toLoadErrorMessage(error);
       console.error(`[use-story-deck] failed to load the deck for '${branchKey(chatId, branchId)}':`, error);
     })
     .finally(() => {
       entry.loaded = true;
+      entry.isLoading = false;
       entry.loadPromise = null;
       notify(entry);
     });
@@ -99,6 +120,9 @@ export function useStoryDeck(
   branchId: string | null,
 ): {
   deck: StoryDeck;
+  isLoading: boolean;
+  error: string | null;
+  retry(): void;
   save(deck: StoryDeck): Promise<StoryDeck>;
   play(cardId: string, options?: { replaceForeignGoals?: boolean }): Promise<AgentPlanTask>;
 } {
@@ -125,6 +149,13 @@ export function useStoryDeck(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
+  const retry = useCallback((): void => {
+    const current = idsRef.current;
+    if (current.chatId === null || current.branchId === null) return;
+    refreshStoryDeck(current.chatId, current.branchId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
   const save = useCallback(async (deck: StoryDeck): Promise<StoryDeck> => {
     const current = idsRef.current;
     if (current.chatId === null || current.branchId === null) {
@@ -148,5 +179,12 @@ export function useStoryDeck(
     return result.event;
   }, []);
 
-  return { deck: entry?.deck ?? EMPTY_STORY_DECK, save, play };
+  return {
+    deck: entry?.deck ?? EMPTY_STORY_DECK,
+    isLoading: entry?.isLoading ?? false,
+    error: entry?.error ?? null,
+    retry,
+    save,
+    play,
+  };
 }

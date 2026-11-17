@@ -10,6 +10,7 @@ const { parseAgentPlanToolArgs, parseAgentPlanToolResult, ingestAgentPlan, readA
 
 const originalFetch = globalThis.fetch;
 const calls: Array<{ url: string; method: string; body?: string }> = [];
+let customGetHandler: ((url: string) => Promise<Response>) | null = null;
 
 const PLAN: AgentPlan = {
   goal: "Ship the editor",
@@ -23,10 +24,14 @@ function response(body: unknown, status = 200): Response {
 
 beforeEach(() => {
   calls.length = 0;
+  customGetHandler = null;
   const fetchRouter = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input), "http://gateway.test").toString();
     const method = (init?.method ?? "GET").toUpperCase();
     calls.push({ url, method, ...(init?.body !== undefined ? { body: String(init.body) } : {}) });
+    if (method === "GET" && customGetHandler !== null) {
+      return customGetHandler(url);
+    }
     // SC-0i: branch-route reads answer with a branch goal so the isolation
     // test can tell the owners apart by content, not just by URL.
     if (method === "GET") {
@@ -101,6 +106,8 @@ describe("useAgentPlan", () => {
     expect(calls).toHaveLength(before);
     expect(result.current.plan).toEqual({ goal: "", constraints: [], tasks: [] });
     expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(() => result.current.retry()).not.toThrow();
     // The controller feeds tool results unconditionally — without an owner
     // that feed must be a silent no-op, never a crash mid-turn.
     expect(() => result.current.applyToolResult({ args: { plan: PLAN }, output: { ok: true } })).not.toThrow();
@@ -108,6 +115,76 @@ describe("useAgentPlan", () => {
     // Saving without an owner is a programming error (the editor UI is never
     // rendered then) — caught loudly, never a silent dropped edit.
     await expect(result.current.save(PLAN)).rejects.toThrow("no plan owner");
+  });
+
+  it("exposes error honestly on failed GET without retry storm, and recovers on retry() (DK-13b)", async () => {
+    const owner = { kind: "chatBranch" as const, chatId: "dk13b-err-chat", branchId: "dk13b-err-branch" };
+    let resolvePending!: (value: Response) => void;
+    let attempt = 0;
+    customGetHandler = () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve(response({ error: { message: "Database locked" } }, 500));
+      }
+      return new Promise<Response>((resolve) => {
+        resolvePending = resolve;
+      });
+    };
+
+    const first = renderHook(() => useAgentPlan(owner));
+    await waitFor(() => expect(first.result.current.isLoading).toBe(false));
+    expect(first.result.current.error).toBe("Database locked");
+    expect(first.result.current.plan).toEqual({ goal: "", constraints: [], tasks: [] });
+    expect(calls).toHaveLength(1);
+
+    // Rerendering or mounting a second subscriber must not storm failed GETs.
+    first.rerender();
+    const second = renderHook(() => useAgentPlan(owner));
+    expect(calls).toHaveLength(1);
+    expect(second.result.current.error).toBe("Database locked");
+
+    // Explicit retry clears the stale error immediately and stays single-flight.
+    act(() => first.result.current.retry());
+    expect(first.result.current.isLoading).toBe(true);
+    expect(first.result.current.error).toBeNull();
+    expect(second.result.current.isLoading).toBe(true);
+    expect(calls).toHaveLength(2);
+
+    act(() => first.result.current.retry());
+    expect(calls).toHaveLength(2);
+
+    await act(async () => {
+      resolvePending(response({ plan: { ...PLAN, goal: "Recovered plan" } }));
+    });
+    await waitFor(() => expect(first.result.current.isLoading).toBe(false));
+    expect(first.result.current.error).toBeNull();
+    expect(first.result.current.plan.goal).toBe("Recovered plan");
+    expect(second.result.current.plan.goal).toBe("Recovered plan");
+  });
+
+  it("retains a loaded plan if a refresh fails, and clears error on save or ingestAgentPlan (DK-13b)", async () => {
+    const owner = { kind: "chatBranch" as const, chatId: "dk13b-clear-chat", branchId: "dk13b-clear-branch" };
+    const { result } = renderHook(() => useAgentPlan(owner));
+    await waitFor(() => expect(result.current.plan.goal).toBe("Branch plan"));
+
+    customGetHandler = () => Promise.resolve(response({ error: { message: "Temporary outage" } }, 503));
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.error).toBe("Temporary outage");
+    expect(result.current.plan.goal).toBe("Branch plan");
+
+    await act(async () => {
+      await result.current.save({ ...PLAN, goal: "Saved after error" });
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.plan.goal).toBe("Ship the editor");
+
+    // A later failed refresh error clears on authoritative ingestAgentPlan too.
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.error).toBe("Temporary outage"));
+    act(() => ingestAgentPlan(owner, { ...PLAN, goal: "Ingested plan" }));
+    expect(result.current.error).toBeNull();
+    expect(result.current.plan.goal).toBe("Ingested plan");
   });
 
   it("replaces the owner cache only after a successful plan tool result", async () => {
