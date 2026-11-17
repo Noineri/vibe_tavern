@@ -212,6 +212,29 @@ describe("StoryPlanStrip (DR-11)", () => {
     expect(mocks.callDirector).not.toHaveBeenCalled();
   });
 
+  it("wires keyboard resizing to the curtain handle", async () => {
+    const key = "vt.story-curtain.height";
+    const previous = localStorage.getItem(key);
+    localStorage.removeItem(key);
+    try {
+      const view = await mountStrip({ branchId: "resize-branch" });
+      const handle = view.getByTestId("agent-plan-toggle");
+      fireEvent.click(handle);
+      const curtain = view.getByTestId("agent-plan-curtain");
+      expect(curtain.style.height).toBe("460px");
+      fireEvent.keyDown(handle, { key: "ArrowUp" });
+      expect(curtain.style.height).toBe("428px");
+      expect(handle.getAttribute("aria-label")).toContain("428px");
+      fireEvent.keyDown(handle, { key: "Home" });
+      expect(curtain.style.height).toBe("220px");
+      expect(view.getByTestId("story-curtain-tabs")).toBeDefined();
+      view.unmount();
+    } finally {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it("hides when the add-on is disabled", () => {
     seedChat("disabled-branch", []);
     const chat = useSnapshotStore.getState().activeChat;
@@ -229,7 +252,7 @@ describe("StoryPlanStrip (DR-11)", () => {
     expect(row.textContent).toContain("· 3 agent_plan_remaining");
     expect(view.getByTestId("agent-plan-glyph-active")).toBeDefined();
     expect(view.queryByTestId("agent-plan-open-editor")).toBeNull();
-    expect(view.getByTestId("story-plan-call-director").textContent).toBe("story_plan_call_director");
+    expect(view.queryByTestId("story-plan-call-director")).toBeNull();
   });
 
   it("curtain overlays below the constant row (no layout shift) with §5's header order + §9's phone own-row wrapper", async () => {
@@ -238,17 +261,11 @@ describe("StoryPlanStrip (DR-11)", () => {
     const panel = view.getByTestId("agent-plan-panel");
     expect(panel.className).toContain("relative");
     const curtain = view.getByTestId("agent-plan-curtain");
-    // The override must beat Base UI's inline position:relative, not just
-    // advertise an absolute utility that loses in the browser cascade.
-    expect(curtain.style.position).toBe("absolute");
-    expect(curtain.className).toContain("left-0 right-0 top-full");
-    // The in-flow row STAYS (constant height) while the overlay is open.
+    expect(curtain.parentElement?.className).toContain("absolute");
+    expect(panel.className).toContain("h-11");
     expect(view.getByTestId("agent-plan-toggle")).toBeDefined();
-    // §5's interleaved order, exact: check · editor · call inside the wrapper.
-    const wrapper = view.getByTestId("agent-plan-curtain-header-actions");
-    expect(wrapper.className).toContain("w-full");
-    expect(wrapper.className).toContain("md:contents");
-    expect([...wrapper.querySelectorAll("button")].map((b) => b.getAttribute("data-testid"))).toEqual([
+    const wrapper = view.getByTestId("agent-plan-curtain-scroll");
+    expect([...wrapper.querySelectorAll("button")].slice(0, 3).map((b) => b.getAttribute("data-testid"))).toEqual([
       "story-plan-check-now",
       "agent-plan-open-editor",
       "story-plan-call-director",
@@ -268,6 +285,7 @@ describe("StoryPlanStrip (DR-11)", () => {
     // The DEFAULT mount (no prop): DR-12 wires the store action — enabled,
     // and a click calls it with the strip's chat + branch.
     const view = await mountStrip({ branchId: "b1" });
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
     expect(view.getByTestId("story-plan-call-director").getAttribute("disabled")).toBeNull();
     fireEvent.click(view.getByTestId("story-plan-call-director"));
     expect(mocks.callDirector).toHaveBeenCalledTimes(1);
@@ -278,6 +296,7 @@ describe("StoryPlanStrip (DR-11)", () => {
     // click fires nothing.
     const onCallDirector = mock();
     const view2 = await mountStrip({ branchId: "b2", onCallDirector });
+    fireEvent.click(view2.getByTestId("agent-plan-toggle"));
     useAgentStreamingStore.setState({ streaming: { "chat:chat-1:b2:sidechat-ooc": true } });
     await waitFor(() => expect(view2.getByTestId("story-plan-call-director").getAttribute("disabled")).toBe(""));
     fireEvent.click(view2.getByTestId("story-plan-call-director"));
@@ -287,6 +306,7 @@ describe("StoryPlanStrip (DR-11)", () => {
 
     // Not streaming + an explicit prop (the override path): one fire per click.
     const view3 = await mountStrip({ branchId: "b3", onCallDirector });
+    fireEvent.click(view3.getByTestId("agent-plan-toggle"));
     expect(view3.getByTestId("story-plan-call-director").getAttribute("disabled")).toBeNull();
     fireEvent.click(view3.getByTestId("story-plan-call-director"));
     expect(onCallDirector).toHaveBeenCalledTimes(1);
@@ -483,10 +503,10 @@ describe("StoryPlanStrip — the «Наступило» promotion flash (DK-9)",
     // child) re-tints bg-accent-dim (never the success tint), the clock
     // glyph rides it, and the label is the promoted event («Наступило:
     // House rules»).
-    const row = await waitFor(() => view.getByTestId("agent-plan-panel").firstElementChild as HTMLElement);
+    const row = await waitFor(() => view.getByTestId("agent-plan-toggle") as HTMLElement);
     await waitFor(() => expect(row.textContent).toContain("It is time: House rules"));
-    expect(row.className).toContain("bg-accent-dim");
-    expect(row.className).not.toContain("bg-success-dim");
+    expect(row.className).toContain("before:bg-accent-dim");
+    expect(row.className).not.toContain("before:bg-success-dim");
     // Instant under reduced motion: the tone swap is a plain class change —
     // no transition utility on the row at all.
     expect(row.className).not.toContain("transition");
@@ -495,7 +515,7 @@ describe("StoryPlanStrip — the «Наступило» promotion flash (DK-9)",
     act(() => flashTimerBox.current?.fire());
     await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("House rules"));
     expect(view.queryByText("It is time: House rules")).toBeNull();
-    expect((view.getByTestId("agent-plan-panel").firstElementChild as HTMLElement).className).not.toContain("bg-accent-dim");
+    expect((view.getByTestId("agent-plan-toggle") as HTMLElement).className).not.toContain("before:bg-accent-dim");
   });
 
   it("one tone per change: a completion keeps the SUCCESS tone — a promoted dated event arriving with the success flash live never stacks the accent tone", async () => {
@@ -546,17 +566,17 @@ describe("StoryPlanStrip — the «Наступило» promotion flash (DK-9)",
 
     // The SUCCESS tone stands (the completion was the user-visible cause);
     // the promotion never stacks its accent tone on the same change.
-    const row = await waitFor(() => view.getByTestId("agent-plan-panel").firstElementChild as HTMLElement);
+    const row = await waitFor(() => view.getByTestId("agent-plan-toggle") as HTMLElement);
     await waitFor(() => expect(view.getByText("Done: The fridge raid")).toBeDefined());
-    expect(row.className).toContain("bg-success-dim");
-    expect(row.className).not.toContain("bg-accent-dim");
+    expect(row.className).toContain("before:bg-success-dim");
+    expect(row.className).not.toContain("before:bg-accent-dim");
     expect(view.queryByText("It is time: House rules")).toBeNull();
     act(() => flashTimerBox.current?.fire());
     await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("House rules"));
     // After the success flash expires the row is plain (the promotion was
     // skipped, not deferred).
     expect(view.queryByText("It is time: House rules")).toBeNull();
-    expect(row.className).not.toContain("bg-accent-dim");
+    expect(row.className).not.toContain("before:bg-accent-dim");
   });
 });
 

@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import type { AgentPlanOwner } from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
 import { useAgentPlan } from "../../../hooks/use-agent-plan.js";
+import type { useStoryCurtainResize } from "../../../hooks/use-story-curtain-resize.js";
 import { useStorySceneClock } from "../../../hooks/use-story-scene-clock.js";
 import {
   countRemaining,
@@ -61,6 +62,7 @@ export function AgentPlanSection({
   showEditorInCollapsedRow,
   flashTitle,
   flashTone,
+  curtainResize,
 }: {
   owner: AgentPlanOwner;
   locked: boolean;
@@ -82,6 +84,7 @@ export function AgentPlanSection({
   /** DK-9: forwarded — the flash's tone (§6's accent promotion tone; the
    *  success tone is the default). */
   flashTone?: "success" | "accent";
+  curtainResize?: ReturnType<typeof useStoryCurtainResize>;
 }) {
   const { t } = useT();
   const { plan, save, isLoading, error, retry } = useAgentPlan(owner);
@@ -181,6 +184,7 @@ export function AgentPlanSection({
         showEditorInCollapsedRow={showEditorInCollapsedRow}
         flashTitle={flashTitle}
         flashTone={flashTone}
+        curtainResize={curtainResize}
         curtainTabs={curtainTabs}
         curtainBody={curtainBody}
         storyClock={storyClock}

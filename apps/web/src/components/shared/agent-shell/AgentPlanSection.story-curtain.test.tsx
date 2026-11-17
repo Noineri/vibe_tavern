@@ -128,13 +128,12 @@ function radioButtons(view: ReturnType<typeof render>): HTMLButtonElement[] {
 describe("AgentPlanSection — the story curtain's tabs (DK-6)", () => {
   it("opens onto «События»: the tab row under the intact header, the default body (premise + tasks) byte-identical", async () => {
     const view = await mountOpen("scu-chat-1", "scu-b1");
-    // The DR-9 header row is intact: the story title + the editor button
-    // (the action order with the strip's check-now/call buttons is pinned by
-    // the strip suite; a bare section carries the editor button).
-    expect(view.getByTestId("agent-plan-curtain").textContent).toContain("agent_plan_story_title");
-    // The editor button rides the collapsed row AND the curtain header
-    // (a bare section defaults showEditorInCollapsedRow to true).
-    expect(view.getByTestId("agent-plan-curtain").querySelector('[data-testid="agent-plan-open-editor"]')).not.toBeNull();
+    const curtain = view.getByTestId("agent-plan-curtain");
+    const tabs = view.getByTestId("story-curtain-tabs");
+    const scroll = view.getByTestId("agent-plan-curtain-scroll");
+    expect(curtain.contains(tabs)).toBe(true);
+    expect(scroll.contains(tabs)).toBe(false);
+    expect(scroll.querySelector('[data-testid="agent-plan-open-editor"]')).not.toBeNull();
     // The default events body: the premise + the task list.
     expect(view.getByTestId("agent-plan-premise")).toBeDefined();
     expect(view.getByTestId("agent-plan-task-active")).toBeDefined();

@@ -9,22 +9,13 @@ import {
 import { SegmentedControl } from "../SegmentedControl.js";
 
 /**
- * StoryCurtainTabs (DIRECTOR_DECK_CALENDAR_PLAN DK-6, mockup §1/§7) — the
- * story curtain's SECOND header row: the SegmentedControl
- * "events N · deck N · calendar" strip (RU labels via the story_deck_tab_*
- * keys) under the DR-9 header (which stays exactly as it is). Counts are
- * muted (events = the header's remaining count, deck = cards.length,
- * calendar none — the disabled muted placeholder, DK-9 fills it). The
- * choice is remembered per chat in the plain tab store (default events —
- * the events body is today's curtain, byte-identical).
- *
- * Phone (§7): `mobileFill` — the row is full width, three equal segments on
- * one line (the mockup's budget: ≈280px < 343px). Desktop: natural inline
- * sizing.
- *
- * Mounts only while the curtain is OPEN (the panel renders the slot
- * inside the overlay) — the deck GET runs from here for the count, one
- * fetch per branch through `useStoryDeck`'s cache.
+ * Centered, pinned tab strip above the story curtain's shared scroll body.
+ * The plain tab store remembers the selection per chat, defaulting to events.
+ * The deck count comes from useStoryDeck's one-fetch-per-branch cache; the
+ * events count is supplied by the section's existing remaining-count derivation.
+ * On phones mobileFill gives three equal segments on one line: the mockup's
+ * approximately 280px budget fits within 343px. Desktop keeps natural sizing.
+ * The panel mounts this strip only while the curtain is open.
  */
 export function StoryCurtainTabs({
   chatId,
@@ -43,7 +34,7 @@ export function StoryCurtainTabs({
   const { deck } = useStoryDeck(chatId, branchId);
   const countCls = "text-[calc(var(--ui-fs)-3px)] tabular-nums text-t4";
   return (
-    <div data-testid="story-curtain-tabs" className="border-b border-border pb-2">
+    <div data-testid="story-curtain-tabs" className="flex shrink-0 justify-center px-3 pt-3">
       <SegmentedControl<StoryCurtainTab>
         value={tab}
         onChange={(next) => setTab(chatId, next)}

@@ -62,6 +62,7 @@ import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useAgentStreamingStore } from "../../../stores/agent-streaming-store.js";
 import { checkObjectiveCompletionAction } from "../../../stores/api-actions/chat-actions.js";
 import { readAgentPlan, refreshAgentPlan, subscribeAgentPlan, useAgentPlan } from "../../../hooks/use-agent-plan.js";
+import { useStoryCurtainResize, STORY_CURTAIN_DEFAULT_HEIGHT } from "../../../hooks/use-story-curtain-resize.js";
 import { useStorySceneClock } from "../../../hooks/use-story-scene-clock.js";
 import { AgentPlanSection } from "../../shared/agent-shell/AgentPlanSection.js";
 import { agentPlanTextButtonCls } from "../../shared/agent-plan/AgentPlanPanel.js";
@@ -77,6 +78,25 @@ export const STORY_PLAN_FLASH_MS = 6000;
 
 export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void } = {}) {
   const { t } = useT();
+  const [anchor, setAnchor] = useState<HTMLDivElement | null>(null);
+  const [availableHeight, setAvailableHeight] = useState(STORY_CURTAIN_DEFAULT_HEIGHT);
+  useEffect(() => {
+    if (!anchor) return;
+    // PlayMode places the anchor inside its overlay slot, itself inside the
+    // message pane carrying --story-curtain-available-height. Observe that
+    // pane so changes to chat/composer bounds re-read its computed CSS value.
+    const bounds = anchor.parentElement?.parentElement;
+    if (!bounds) return;
+    const update = () => {
+      const value = parseFloat(getComputedStyle(bounds).getPropertyValue("--story-curtain-available-height"));
+      if (Number.isFinite(value)) setAvailableHeight(Math.max(0, value));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(bounds);
+    return () => observer.disconnect();
+  }, [anchor]);
+  const curtainResize = useStoryCurtainResize(availableHeight);
   const chatId = useSnapshotStore((s) => s.activeChat?.id ?? null);
   const branchId = useSnapshotStore((s) => s.activeChat?.activeBranchId ?? null);
   const enabled = useSnapshotStore((s) => s.activeChat?.insightsConfig.storyPlanEnabled ?? false);
@@ -306,7 +326,9 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
   );
 
   return (
+    <div ref={setAnchor}>
     <AgentPlanSection
+      curtainResize={curtainResize}
       owner={planOwner}
       locked={streaming}
       showEditorInCollapsedRow={false}
@@ -315,5 +337,6 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
       flashTitle={flashTitle}
       flashTone={flashTone}
     />
+    </div>
   );
 }

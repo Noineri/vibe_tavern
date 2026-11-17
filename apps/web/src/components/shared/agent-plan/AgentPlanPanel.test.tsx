@@ -7,6 +7,7 @@ useDomEnv();
 
 const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentPlanPanel } = await import("./AgentPlanPanel.js");
+const { registerOverlayPortal } = await import("../modal-helpers.js");
 
 const PLAN: AgentPlan = {
   goal: "Ship the editor",
@@ -153,25 +154,16 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
     fireEvent.click(getByTestId("agent-plan-toggle"));
     const panel = getByTestId("agent-plan-panel");
     expect(panel.getAttribute("data-state")).toBe("expanded");
-    // The in-flow row STAYS (its height never changes — the mechanism behind
-    // "no layout shift"); the curtain is the only addition, absolutely
-    // positioned from the row's bottom edge with the §5 geometry.
-    expect(getByTestId("agent-plan-toggle")).toBeDefined();
-    expect(panel.className).toContain("relative");
+    expect(panel.className).toContain("max-w-[780px]");
+    expect(panel.className).toContain("md:w-[calc(100%-48px)]");
     const curtain = getByTestId("agent-plan-curtain");
-    // Base UI sets position:relative inline; an absolute utility alone loses.
-    expect(curtain.style.position).toBe("absolute");
-    expect(curtain.className).toContain("left-0 right-0 top-full");
-    expect(curtain.className).toContain("max-h-[60vh]");
-    expect(curtain.className).toContain("shadow-[var(--shadow-md)]");
-    // CNR-8h: the curtain IS the thin ScrollArea root now — same §5 geometry
-    // and the same max-h-[60vh] ceiling above (the capped internal-scroll
-    // boundary, pinned through the new wiring): the rows scroll inside its
-    // viewport with the gap/padding on the content element.
-    expect(curtain.getAttribute("data-scroll-area")).toBe("thin");
-    const viewport = curtain.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+    expect(curtain.className).toContain("glass-blur-under");
+    expect(curtain.className).toContain("bg-glass-bg");
+    const scroll = getByTestId("agent-plan-curtain-scroll");
+    expect(scroll.getAttribute("data-scroll-area")).toBe("thin");
+    const viewport = scroll.querySelector<HTMLElement>("[data-scroll-viewport]")!;
     expect(viewport.classList.contains("scrollbar-hide")).toBe(true);
-    expect(curtain.querySelector("[data-scroll-content]")?.className).toContain("gap-1");
+    expect(scroll.querySelector("[data-scroll-content]")?.className).toContain("gap-1");
     // Base UI mounts a scrollbar lazily (overflow observed); happy-dom has no
     // layout, so fake the measurement the way scroll-area.test.tsx does.
     Object.defineProperties(viewport, {
@@ -182,10 +174,9 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
       viewport.scrollTop = 200;
       fireEvent.scroll(viewport);
     });
-    await waitFor(() => expect(curtain.querySelector("[data-scroll-thumb]")).not.toBeNull());
-    expect(curtain.querySelector("[data-scroll-track]")?.getAttribute("data-orientation")).toBe("vertical");
+    await waitFor(() => expect(scroll.querySelector("[data-scroll-thumb]")).not.toBeNull());
+    expect(scroll.querySelector("[data-scroll-track]")?.getAttribute("data-orientation")).toBe("vertical");
     // §5: the story title heads the curtain; the premise rides on top (P2).
-    expect(curtain.textContent).toContain("agent_plan_story_title");
     expect(getByTestId("agent-plan-premise")).toBeDefined();
   });
 
@@ -195,37 +186,30 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
     expect(queryByTestId("agent-plan-premise")).toBeNull();
   });
 
-  it("closes on outside click, on Esc, and on either chevron", () => {
+  it("ignores outside clicks and nested overlay Escape, and closes explicitly", () => {
     const { getByTestId, queryByTestId } = renderCurtain();
     fireEvent.click(getByTestId("agent-plan-toggle"));
-    expect(getByTestId("agent-plan-curtain")).toBeDefined();
-
-    // Outside click (a mousedown outside the panel root).
     fireEvent.mouseDown(document.body);
-    expect(queryByTestId("agent-plan-curtain")).toBeNull();
-    expect(getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed");
-
-    // Esc.
-    fireEvent.click(getByTestId("agent-plan-toggle"));
+    expect(getByTestId("agent-plan-curtain")).toBeDefined();
+    const portal = document.createElement("div");
+    document.body.append(portal);
+    const unregister = registerOverlayPortal(portal);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(getByTestId("agent-plan-curtain")).toBeDefined();
+    unregister();
+    portal.remove();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(queryByTestId("agent-plan-curtain")).toBeNull();
-
-    // The curtain header's chevron.
-    fireEvent.click(getByTestId("agent-plan-toggle"));
-    fireEvent.click(getByTestId("agent-plan-curtain-close"));
-    expect(queryByTestId("agent-plan-curtain")).toBeNull();
-
-    // The row's own toggle chevron (open → shut).
     fireEvent.click(getByTestId("agent-plan-toggle"));
     fireEvent.click(getByTestId("agent-plan-toggle"));
     expect(queryByTestId("agent-plan-curtain")).toBeNull();
   });
 
-  it("renders the actions slot in the collapsed row AND the curtain header", () => {
-    const { getByTestId, getAllByTestId } = renderCurtain({ actions: <span data-testid="curtain-action">Act</span> });
-    expect(getAllByTestId("curtain-action")).toHaveLength(1);
+  it("keeps actions accessible inside the expanded body", () => {
+    const { getByTestId, queryByTestId } = renderCurtain({ actions: <span data-testid="curtain-action">Act</span> });
+    expect(queryByTestId("curtain-action")).toBeNull();
     fireEvent.click(getByTestId("agent-plan-toggle"));
-    expect(getAllByTestId("curtain-action")).toHaveLength(2);
+    expect(getByTestId("agent-plan-curtain-scroll").contains(getByTestId("curtain-action"))).toBe(true);
   });
 
   it("hides the editor button in the collapsed row when asked; the curtain header keeps it", () => {

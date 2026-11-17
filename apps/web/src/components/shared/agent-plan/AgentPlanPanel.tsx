@@ -6,6 +6,9 @@ import { useT } from "../../../i18n/context.js";
 import { Ic } from "../icons.js";
 import { EmptyState } from "../empty-state.js";
 import { ScrollArea } from "../scroll-area.js";
+import { CustomTooltip, TooltipProvider } from "../Tooltip.js";
+import { getTopmostOverlayPortal } from "../modal-helpers.js";
+import type { useStoryCurtainResize } from "../../../hooks/use-story-curtain-resize.js";
 import { storyEventTimeChipCls, storyEventTimeLabel } from "./story-event-time.js";
 
 export interface AgentPlanPanelProps {
@@ -15,11 +18,7 @@ export interface AgentPlanPanelProps {
   retry?: () => void;
   onOpenEditor: () => void;
   locked: boolean;
-  /** DR-9 (mockup §5): "curtain" renders the expanded part as an OVERLAY
-   *  below the collapsed row — absolute, the column's full width, max-h-60vh
-   *  internal scroll, the `--shadow-md` token, closes on outside click / Esc
-   *  / chevron. The row itself is constant, so surrounding content never
-   *  shifts. Default "inline" is today's in-flow expansion, byte-identical. */
+  /** Inline script panel or the branch story curtain. */
   presentation?: "inline" | "curtain";
   /** DR-9: extra actions rendered at the end of the collapsed row AND in the
    *  expanded header AFTER the editor button (the story strip's "call the
@@ -55,10 +54,7 @@ export interface AgentPlanPanelProps {
    *  saves the reverted task as the one active event through the plan
    *  hook's `save` — the editor's write. */
   onRevertTask?: (taskId: string) => void;
-  /** DK-6 (mockup §1): the curtain's SECOND header row — the story deck's
-   *  tab strip (events/deck/calendar counts, StoryCurtainTabs).
-   *  Rendered inside the scroll content right after the first header row;
-   *  undefined = nothing rendered (today's curtain, byte-identical). */
+  /** Pinned tab strip for the story curtain. */
   curtainTabs?: ReactNode;
   /** DK-6: replaces the curtain's DEFAULT body (the premise line + the
    *  task list) when set — the deck/calendar tab bodies. Undefined = the
@@ -74,6 +70,7 @@ export interface AgentPlanPanelProps {
    *  the shared editor modal: a script plan can render while the active
    *  branch has a clock, and it must stay byte-identical. */
   storyClock?: StoryClock | null;
+  curtainResize?: ReturnType<typeof useStoryCurtainResize>;
 }
 
 type TaskStatus = AgentPlanTask["status"];
@@ -152,29 +149,20 @@ export function AgentPlanPanel({
   curtainTabs,
   curtainBody,
   storyClock,
+  curtainResize,
 }: AgentPlanPanelProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const curtain = presentation === "curtain";
   const rootRef = useRef<HTMLDivElement | null>(null);
 
-  // Curtain close paths (mockup §5): outside click and Esc, armed only while
-  // the overlay is open — the same armed-while-open listener shape as
-  // RichChatRow's branch popover. The chevron toggles through `setOpen`.
   useEffect(() => {
     if (!curtain || !open) return;
-    const handlePointerDown = (event: MouseEvent): void => {
-      if (rootRef.current !== null && !rootRef.current.contains(event.target as Node)) setOpen(false);
-    };
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented && getTopmostOverlayPortal() === null) setOpen(false);
     };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
+    document.addEventListener("keydown", handleKeyDown, true);
+    return () => document.removeEventListener("keydown", handleKeyDown, true);
   }, [curtain, open]);
 
   const empty = plan.tasks.length === 0 && plan.goal === "" && plan.constraints.length === 0;
@@ -247,7 +235,7 @@ export function AgentPlanPanel({
           <span className="min-w-0 flex-1">
             {/* The MODEL's task titles and the active task's detail —
                 page-translatable (owner follow-up 2026-10-24). */}
-            <span translate="yes" className={cn("block truncate font-ui text-[calc(var(--ui-fs)-3px)]", task.status === "completed" && "text-success-text line-through", task.status === "abandoned" && "text-t4 line-through", task.status === "active" && "text-t2", task.status === "pending" && "text-t3")}>{task.title}</span>
+            <span translate="yes" className={cn("block font-ui text-[calc(var(--ui-fs)-3px)]", curtain ? "break-words" : "truncate", task.status === "completed" && "text-success-text line-through", task.status === "abandoned" && "text-t4 line-through", task.status === "active" && "text-t2", task.status === "pending" && "text-t3")}>{task.title}</span>
             {task.status === "active" && task.body && <span translate="yes" className="mt-0.5 block whitespace-pre-wrap font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{task.body}</span>}
           </span>
           {timeChip(task)}
@@ -300,102 +288,25 @@ export function AgentPlanPanel({
     );
   }
 
-  // ── Curtain presentation (DR-9, mockup §5/§9) ────────────────────────────
-  // The collapsed row is CONSTANT (shut or open) — only the absolute overlay
-  // is added, so the surrounding layout never shifts. The curtain hangs from
-  // the row's bottom edge (`top-full`), full column width, z-30: above the
-  // feed it covers, below the shell's Radix popovers (z-[220]) and tooltips.
+  const summary = stateLabel !== null ? stateLabel : accentFlash
+    ? t("story_cal_flash_promoted", { event: flashTitle })
+    : flashing ? t("agent_plan_story_flash_done", { title: flashTitle })
+      : current ? current.title : t("agent_plan_story_done");
+
+  // The constant h-11 anchor reserves the collapsed handle's clearance;
+  // its absolutely positioned curtain and handle never shift the feed on open.
+  // Center the mockup's 780px maximum with 8px phone / 24px desktop gutters.
   return (
-    <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative w-full min-w-0 shrink-0">
-      <div
-        className={cn(
-          "flex w-full min-w-0 items-center gap-1.5 border-b border-border px-2 py-1 text-[calc(var(--ui-fs)-3px)] font-medium text-t3",
-          // §4's flash row: the SUCCESS or ACCENT tint replaces the surface
-          // background (never stacked — bg utilities resolve by stylesheet
-          // order, not class-string order; the ternary keeps exactly one
-          // live).
-          flashing ? (accentFlash ? "bg-accent-dim" : "bg-success-dim") : "bg-surface",
-        )}
-      >
-        <button
-          type="button"
-          data-testid="agent-plan-toggle"
-          onClick={() => setOpen(!open)}
-          aria-label={open ? t("agent_plan_collapse") : t("agent_plan_expand")}
-          className="group flex min-w-0 flex-1 items-center gap-1.5 text-left transition-colors hover:text-t2"
-        >
-          {stateLabel !== null ? null : accentFlash
-            ? <span className="shrink-0 text-accent"><Ic.clock /></span>
-            : <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
-          {/* The current task is the MODEL's plan title — page-translatable
-              (owner follow-up 2026-10-24); the count beside it is chrome.
-              DR-11: the flash label interpolates that same model title, so it
-              opts in with the span; the all-done line is the story label
-              (§4 story-done label `agent_plan_story_done` — the curtain is the story
-              presentation, like the header's story title since DR-9). DK-9
-              (§6): the accent tone interpolates the promoted event the same
-              way (`story_cal_flash_promoted`). */}
-          <span translate="yes" className={cn("min-w-0 flex-1 truncate", flashing && !accentFlash && "text-success-text", accentFlash && "text-accent-t")}>
-            {stateLabel !== null ? stateLabel : accentFlash
-              ? t("story_cal_flash_promoted", { event: flashTitle })
-              : flashing
-                ? t("agent_plan_story_flash_done", { title: flashTitle })
-                : current
-                  ? current.title
-                  : t(curtain ? "agent_plan_story_done" : "agent_plan_done")}
-          </span>
-          {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
-          <Chevron open={open} />
-        </button>
-        {showEditorInCollapsedRow && editorButton}
-        {actions}
-      </div>
-      {/* CNR-8h: the open curtain body rides the thin ScrollArea lane (3px
-          rest / 5px hover) instead of the native 8px fallback — the cap
-          moved onto the ScrollArea root (the curtain itself: same absolute
-          §5 geometry, same max-h-[60vh] ceiling) and the gap/padding onto
-          the content element so both scroll with the rows. Header, premise
-          and task list keep their order; no consumer ever held the old div
-          by ref. The lane hides on phones (CNR-7g policy). */}
-      {open && (
-        <ScrollArea
-          scrollbarSize="thin"
-          data-testid="agent-plan-curtain"
-          // Base UI's inline position:relative beats positioning utilities.
-          style={{ position: "absolute", maxHeight: "min(60vh, var(--story-curtain-available-height, 60vh))" }}
-          className="left-0 right-0 top-full z-30 max-h-[60vh] border-b border-border bg-surface shadow-[var(--shadow-md)]"
-          contentClassName="flex flex-col gap-1 px-2 py-1.5"
-        >
-          <div className={cn("flex items-center gap-1.5", headerActionsBefore !== undefined && "flex-wrap")}>
-            <span className="shrink-0 text-accent"><Ic.target /></span>
-            <span className="text-[calc(var(--ui-fs)-4px)] font-semibold uppercase tracking-[0.06em] text-t4">{t("agent_plan_story_title")}</span>
-            <span className="shrink-0 tabular-nums text-t4">{remaining} {t("agent_plan_remaining")}</span>
-            {headerActionsBefore === undefined ? (
-              <>
-                {editorButton}
-                {actions}
-              </>
-            ) : (
-              /* DR-11 (§5/§9): §5's interleaved order — check-now
-                 BEFORE the editor button, call-director (the `actions`
-                 slot) after it. On the phone (§9) the wrapper's w-full under
-                 the wrapped header takes its own row and its stretch default
-                 gives every child a 44px target; `md:contents` dissolves the
-                 wrapper on desktop so the header is §5's single row (the
-                 chevron's ml-auto right-aligns the whole action group). */
-              <div data-testid="agent-plan-curtain-header-actions" className="flex w-full shrink-0 gap-4 md:contents">
-                {headerActionsBefore}
-                {editorButton}
-                {actions}
+    <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative mx-auto h-11 w-[calc(100%-16px)] max-w-[780px] md:w-[calc(100%-48px)]">
+      <div className="absolute inset-x-0 top-0 z-30 flex flex-col items-center">
+        {open && (
+          <div data-testid="agent-plan-curtain" style={{ height: curtainResize?.height ?? 460, maxHeight: "var(--story-curtain-available-height, 60vh)" }} className={cn("glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)] transition-[height] duration-[240ms] ease-[ease]", curtainResize?.transitionClassName)}>
+            {curtainTabs}
+            <ScrollArea scrollbarSize="thin" data-testid="agent-plan-curtain-scroll" className="min-h-0 flex-1" contentClassName="flex flex-col gap-1 px-4 py-4">
+              {/* Section 5 order: check-now, editor, then call the director. */}
+              <div className="flex flex-wrap items-center gap-4">
+                {headerActionsBefore}{editorButton}{actions}
               </div>
-            )}
-            <button type="button" data-testid="agent-plan-curtain-close" onClick={() => setOpen(false)} aria-label={t("agent_plan_collapse")} className="ml-auto flex h-11 w-11 shrink-0 items-center justify-center rounded text-t4 transition-colors hover:bg-s2 hover:text-t2 md:h-5 md:w-5">
-              <Chevron open />
-            </button>
-          </div>
-          {/* DK-6 (§1): the second header row — the story deck's tab strip
-              (curtain-only; undefined = nothing, today's curtain). */}
-          {curtainTabs}
           {isLoading ? (
             <p>{t("story_curtain_loading")}</p>
           ) : error !== null ? (
@@ -418,8 +329,35 @@ export function AgentPlanPanel({
             /* DK-6: the deck/calendar tab body replaces the default body. */
             curtainBody
           )}
-        </ScrollArea>
-      )}
+            </ScrollArea>
+          </div>
+        )}
+        <TooltipProvider>
+          <CustomTooltip content={summary}>
+            {/* The pill is both the resize grab (pointer drag with a 6px
+                threshold) and the click toggle, so both handlers share it.
+                Flash tints use a before layer: background utilities resolve by
+                stylesheet order, not class-string order. The exclusive tone
+                conditions keep exactly one flash tint live at a time. */}
+            <button
+              type="button"
+              data-testid="agent-plan-toggle"
+              {...curtainResize?.handleProps}
+              onClick={() => setOpen(!open)}
+              aria-label={open && curtainResize ? `${t("story_curtain_handle_collapse_aria")}. ${t("story_curtain_resize_aria")}: ${curtainResize.height}px` : t(open ? "story_curtain_handle_collapse_aria" : "story_curtain_handle_expand_aria")}
+              aria-expanded={open}
+              className={cn("glass-blur-under relative flex min-h-11 max-w-[440px] cursor-ns-resize touch-none items-center justify-center gap-2 rounded-b-[22px] border border-t-0 border-border2 bg-glass-bg px-5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 after:pointer-events-none after:absolute after:bottom-1 after:left-1/2 after:h-[2px] after:w-[26px] after:-translate-x-1/2 after:rounded-full after:bg-border2", open ? "w-[130px]" : "w-full", flashing && !accentFlash && "text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-success-dim", accentFlash && "text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-accent-dim")}
+            >
+              {!open && <>
+                {stateLabel === null && <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
+                <span translate="yes" className="min-w-0 truncate">{summary}</span>
+                {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
+              </>}
+              <Chevron open={open} />
+            </button>
+          </CustomTooltip>
+        </TooltipProvider>
+      </div>
     </div>
   );
 }
