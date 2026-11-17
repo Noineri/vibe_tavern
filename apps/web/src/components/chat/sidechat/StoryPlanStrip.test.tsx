@@ -116,7 +116,7 @@ function seedChat(branchId: string, goals: Array<{ id: string; status: string }>
     activeChat: wireChat({
       id: brandId<ChatId>("chat-1"),
       activeBranchId: brandId<ChatBranchId>(branchId),
-      insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false }),
+      insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false, storyPlanEnabled: true }),
       insightsObjectiveState: normalizeObjectiveState({
         mode: "goals",
         objectiveDescription: "",
@@ -200,15 +200,25 @@ async function mountStrip(
 // ─── The strip's own contract ────────────────────────────────────────────────
 
 describe("StoryPlanStrip (DR-11)", () => {
-  it("renders NOTHING while the active branch's plan is empty (the pane's byte-identical state)", async () => {
+  it("mounts the empty enabled plan without a director call or write", async () => {
     plansByBranch.set("b9", EMPTY_PLAN);
     seedChat("b9", []);
     const view = render(<StoryPlanStrip />);
-    // The one mount GET settles; the entry stays empty → no panel, ever.
-    await waitFor(() => expect(planGetUrls).toHaveLength(1));
-    await act(async () => { await Promise.resolve(); });
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("insights_story_plan_title"));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    expect(view.getByText("story_plan_empty_title")).toBeDefined();
+    expect(view.getByText("story_plan_empty_hint")).toBeDefined();
+    expect(view.getByText("story_plan_empty_create")).toBeDefined();
+    expect(mocks.callDirector).not.toHaveBeenCalled();
+  });
+
+  it("hides when the add-on is disabled", () => {
+    seedChat("disabled-branch", []);
+    const chat = useSnapshotStore.getState().activeChat;
+    if (chat === null) throw new Error("missing chat");
+    useSnapshotStore.setState({ activeChat: { ...chat, insightsConfig: { ...chat.insightsConfig, storyPlanEnabled: false } } });
+    const view = render(<StoryPlanStrip />);
     expect(view.queryByTestId("agent-plan-panel")).toBeNull();
-    expect(view.container.textContent).toBe("");
   });
 
   it("collapsed row: the current event + remaining count, ONLY «Позвать режиссёра» (no editor button)", async () => {
@@ -361,6 +371,7 @@ describe("StoryPlanStrip — the «Наступило» promotion flash (DK-9)",
   // literal's self-consistent "clock-h1" was fake on BOTH sides; the record
   // below reads the derived hash so the freshness match is real.
   const CLOCK_TRACKER_CONFIG = normalizeInsightsConfig({
+    storyPlanEnabled: true,
     objectiveEnabled: true,
     trackerEnabled: true,
     tracker: {

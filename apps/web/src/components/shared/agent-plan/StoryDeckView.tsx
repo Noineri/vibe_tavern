@@ -44,6 +44,7 @@ export function StoryDeckView({
   chatId,
   branchId,
   locked,
+  onOpenDialog,
 }: {
   chatId: string;
   branchId: string;
@@ -51,12 +52,14 @@ export function StoryDeckView({
    *  disables while set (the DR-12 rule); the card dialog's writes use the
    *  same prop. */
   locked: boolean;
+  onOpenDialog?: (request: StoryCardDialogRequest) => void;
 }) {
   const { t } = useT();
   const { deck } = useStoryDeck(chatId, branchId);
   // The card dialog's open request (DK-7): a clicked card, the draw, or
   // the new-card editor.
   const [dialogRequest, setDialogRequest] = useState<StoryCardDialogRequest | null>(null);
+  const openDialog = onOpenDialog ?? setDialogRequest;
 
   const callRefill = useCallback(() => {
     // The deck's own call message (DK-6's generalized callDirector param).
@@ -89,7 +92,7 @@ export function StoryDeckView({
           <button
             type="button"
             data-testid="story-deck-empty-add"
-            onClick={() => setDialogRequest({ kind: "new" })}
+            onClick={() => openDialog({ kind: "new" })}
             className="mt-3 shrink-0 cursor-pointer text-[calc(var(--ui-fs)-1px)] text-t3 transition-colors hover:text-t1"
           >
             {t("story_deck_empty_add")}
@@ -113,7 +116,7 @@ export function StoryDeckView({
               <button
                 type="button"
                 data-testid="story-deck-draw"
-                onClick={() => setDialogRequest({ kind: "draw" })}
+                onClick={() => openDialog({ kind: "draw" })}
                 className={deckButtonCls}
               >
                 <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
@@ -147,7 +150,7 @@ export function StoryDeckView({
                 data-testid="story-deck-card-open"
                 data-card-id={card.id}
                 aria-label={card.title}
-                onClick={() => setDialogRequest({ kind: "card", cardId: card.id })}
+                onClick={() => openDialog({ kind: "card", cardId: card.id })}
                 className="block cursor-pointer rounded-[14px] border-0 bg-transparent p-0 outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <StoryCardFace card={card} />
@@ -158,7 +161,7 @@ export function StoryDeckView({
             <button
               type="button"
               data-testid="story-deck-add-card"
-              onClick={() => setDialogRequest({ kind: "new" })}
+              onClick={() => openDialog({ kind: "new" })}
               className="flex h-[184px] w-[132px] shrink-0 cursor-pointer flex-col items-center justify-center gap-1.5 [&_svg]:h-5 [&_svg]:w-5 rounded-[10px] border-[1.5px] border-dashed border-border2 text-[calc(var(--ui-fs)-2px)] text-t3 transition-colors hover:border-accent hover:text-t2 max-md:h-auto max-md:w-[calc(50%-6px)] max-md:aspect-[3/4]"
             >
               <Ic.plus />
@@ -167,13 +170,13 @@ export function StoryDeckView({
           </div>
         </div>
       )}
-      <StoryCardDialog
+      {onOpenDialog === undefined && <StoryCardDialog
         chatId={chatId}
         branchId={branchId}
         locked={locked}
         request={dialogRequest}
         onClose={() => setDialogRequest(null)}
-      />
+      />}
     </>
   );
 }

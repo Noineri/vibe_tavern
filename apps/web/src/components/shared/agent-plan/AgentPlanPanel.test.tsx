@@ -38,6 +38,24 @@ describe("AgentPlanPanel", () => {
     expect(queryByTestId("agent-plan-panel")).toBeNull();
   });
 
+  it("shows loading, failure with retry, and empty create in the curtain", () => {
+    const plan = { goal: "", constraints: [], tasks: [] };
+    const retry = mock();
+    const create = mock();
+    const view = render(<AgentPlanPanel plan={plan} locked={false} presentation="curtain" onOpenEditor={create} isLoading retry={retry} />);
+    expect(view.getByTestId("agent-plan-panel").textContent).toContain("story_curtain_loading");
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    expect(view.getByTestId("agent-plan-curtain").textContent).toContain("story_curtain_loading");
+    view.rerender(<AgentPlanPanel plan={plan} locked={false} presentation="curtain" onOpenEditor={create} error="network" retry={retry} />);
+    expect(view.getByTestId("agent-plan-curtain").textContent).toContain("story_curtain_load_error_hint");
+    fireEvent.click(view.getByText("story_curtain_retry"));
+    expect(retry).toHaveBeenCalledTimes(1);
+    view.rerender(<AgentPlanPanel plan={plan} locked={false} presentation="curtain" onOpenEditor={create} retry={retry} />);
+    expect(view.getByTestId("agent-plan-curtain").textContent).toContain("story_plan_empty_hint");
+    fireEvent.click(view.getByText("story_plan_empty_create"));
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it("collapses onto the first PENDING task when nothing is active (pickCurrentPlanTask clockless fallback)", () => {
     const { getByTestId, getByText } = renderPanel({
       goal: "Ship",

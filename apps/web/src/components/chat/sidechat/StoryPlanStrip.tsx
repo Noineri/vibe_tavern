@@ -4,10 +4,7 @@
  * pinned above the message list, shared by the desktop surface and the
  * mobile Chat pane (mount: the first child of `PlayModeChatPane`).
  *
- * Renders NOTHING while the active branch's plan is empty — without a plan
- * the chat is exactly as before this unit; the strip disappears only when
- * the plan is emptied in the editor (A8 keeps it after the last event
- * completes: the story-done label, `agent_plan_story_done`).
+ * The enabled story-plan add-on mounts even before a plan exists.
  *
  * Composition, not a fork: the strip is a thin mount of the shared
  * `AgentPlanSection` — the SAME `useAgentPlan` owner cache, editor modal,
@@ -82,9 +79,10 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
   const { t } = useT();
   const chatId = useSnapshotStore((s) => s.activeChat?.id ?? null);
   const branchId = useSnapshotStore((s) => s.activeChat?.activeBranchId ?? null);
+  const enabled = useSnapshotStore((s) => s.activeChat?.insightsConfig.storyPlanEnabled ?? false);
   // The branch plan's owner — the SAME cache entry the section subscribes to
   // (a second subscription to one cache is the shell's own pattern).
-  const planOwner = chatId !== null && branchId !== null
+  const planOwner = enabled && chatId !== null && branchId !== null && branchId !== ""
     ? { kind: "chatBranch" as const, chatId, branchId }
     : undefined;
   const { plan } = useAgentPlan(planOwner);
@@ -224,7 +222,7 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
     };
     return subscribeAgentPlan(planOwner, onPlanReplaced);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatId, branchId]);
+  }, [chatId, branchId, enabled]);
 
   // A chat/branch switch (or unmount) drops any live flash — it belongs to
   // the switched-away conversation's event.
@@ -278,9 +276,6 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
   const callDirectorHandler = onCallDirector ?? callDirectorDefault;
 
   if (planOwner === undefined) return null;
-  // Empty plan → no strip: `PlayModeChatPane` renders byte-identically (the
-  // panel's own emptiness rule, mirrored so the modal never mounts either).
-  if (plan.tasks.length === 0 && plan.goal === "" && plan.constraints.length === 0) return null;
 
   const checkNowButton = (
     <button

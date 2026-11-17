@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import type { AgentPlanOwner } from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
@@ -10,6 +10,7 @@ import {
 } from "../agent-plan/AgentPlanPanel.js";
 import { AgentPlanEditorModal } from "../agent-plan/AgentPlanEditorModal.js";
 import { StoryCurtainTabs } from "../agent-plan/StoryCurtainTabs.js";
+import { StoryCardDialog, type StoryCardDialogRequest } from "../agent-plan/StoryCardDialog.js";
 import { StoryDeckView } from "../agent-plan/StoryDeckView.js";
 import { StoryCalendarView } from "../agent-plan/StoryCalendarView.js";
 import {
@@ -83,7 +84,8 @@ export function AgentPlanSection({
   flashTone?: "success" | "accent";
 }) {
   const { t } = useT();
-  const { plan, save } = useAgentPlan(owner);
+  const { plan, save, isLoading, error, retry } = useAgentPlan(owner);
+  const [dialogRequest, setDialogRequest] = useState<StoryCardDialogRequest | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   // DK-9: a calendar CHIP opens the editor AT that event — the focus rides
   // into the editor modal (scroll + accent ring on the row); the plain
@@ -114,6 +116,10 @@ export function AgentPlanSection({
   // sidechat turn streams — the DR-12 rule).
   const chatId = story ? owner.chatId : null;
   const branchId = story ? owner.branchId : null;
+  // A chat/branch switch drops the request belonging to the previous branch.
+  useEffect(() => {
+    setDialogRequest(null);
+  }, [chatId, branchId]);
   const tab = useStoryCurtainTabStore((s) =>
     chatId !== null ? (s.tabsByChat[chatId] ?? DEFAULT_STORY_CURTAIN_TAB) : DEFAULT_STORY_CURTAIN_TAB,
   );
@@ -125,7 +131,7 @@ export function AgentPlanSection({
     chatId === null || branchId === null
       ? undefined
       : tab === STORY_CURTAIN_TABS.deck
-        ? <StoryDeckView chatId={chatId} branchId={branchId} locked={locked} />
+        ? <StoryDeckView chatId={chatId} branchId={branchId} locked={locked} onOpenDialog={setDialogRequest} />
         : tab === STORY_CURTAIN_TABS.calendar
           ? (
             <StoryCalendarView
@@ -178,7 +184,13 @@ export function AgentPlanSection({
         curtainTabs={curtainTabs}
         curtainBody={curtainBody}
         storyClock={storyClock}
+        isLoading={story && isLoading}
+        error={story ? error : null}
+        retry={retry}
       />
+      {chatId !== null && branchId !== null && (
+        <StoryCardDialog key={`${chatId}:${branchId}`} chatId={chatId} branchId={branchId} locked={locked} request={dialogRequest} onClose={() => setDialogRequest(null)} />
+      )}
       {/* The editor locks (fields + save) while a turn streams so the model's
           rewrite and the user's edit can never race. DK-10: the story clock
           rides along — the editor's when-row shows only while it reads. */}

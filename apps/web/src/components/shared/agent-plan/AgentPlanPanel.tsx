@@ -4,11 +4,15 @@ import { isStoryEventDue, pickCurrentPlanTask, type StoryClock } from "@vibe-tav
 import { cn } from "../../../lib/cn.js";
 import { useT } from "../../../i18n/context.js";
 import { Ic } from "../icons.js";
+import { EmptyState } from "../empty-state.js";
 import { ScrollArea } from "../scroll-area.js";
 import { storyEventTimeChipCls, storyEventTimeLabel } from "./story-event-time.js";
 
 export interface AgentPlanPanelProps {
   plan: AgentPlan;
+  isLoading?: boolean;
+  error?: string | null;
+  retry?: () => void;
   onOpenEditor: () => void;
   locked: boolean;
   /** DR-9 (mockup §5): "curtain" renders the expanded part as an OVERLAY
@@ -133,6 +137,9 @@ function Chevron({ open }: { open: boolean }) {
  *  plan inline, or a branch's story plan as the DR-9 curtain). */
 export function AgentPlanPanel({
   plan,
+  isLoading = false,
+  error = null,
+  retry,
   onOpenEditor,
   locked,
   presentation = "inline",
@@ -170,7 +177,9 @@ export function AgentPlanPanel({
     };
   }, [curtain, open]);
 
-  if (plan.tasks.length === 0 && plan.goal === "" && plan.constraints.length === 0) return null;
+  const empty = plan.tasks.length === 0 && plan.goal === "" && plan.constraints.length === 0;
+  if (!curtain && empty) return null;
+  const stateLabel = isLoading ? t("story_curtain_loading") : error !== null ? t("story_curtain_load_error_title") : empty ? t("insights_story_plan_title") : null;
 
   const current = pickCurrentPlanTask(plan.tasks, storyClock ?? null);
   const remaining = countRemaining(plan.tasks);
@@ -315,7 +324,7 @@ export function AgentPlanPanel({
           aria-label={open ? t("agent_plan_collapse") : t("agent_plan_expand")}
           className="group flex min-w-0 flex-1 items-center gap-1.5 text-left transition-colors hover:text-t2"
         >
-          {accentFlash
+          {stateLabel !== null ? null : accentFlash
             ? <span className="shrink-0 text-accent"><Ic.clock /></span>
             : <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
           {/* The current task is the MODEL's plan title — page-translatable
@@ -327,7 +336,7 @@ export function AgentPlanPanel({
               (§6): the accent tone interpolates the promoted event the same
               way (`story_cal_flash_promoted`). */}
           <span translate="yes" className={cn("min-w-0 flex-1 truncate", flashing && !accentFlash && "text-success-text", accentFlash && "text-accent-t")}>
-            {accentFlash
+            {stateLabel !== null ? stateLabel : accentFlash
               ? t("story_cal_flash_promoted", { event: flashTitle })
               : flashing
                 ? t("agent_plan_story_flash_done", { title: flashTitle })
@@ -335,7 +344,7 @@ export function AgentPlanPanel({
                   ? current.title
                   : t(curtain ? "agent_plan_story_done" : "agent_plan_done")}
           </span>
-          <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>
+          {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
           <Chevron open={open} />
         </button>
         {showEditorInCollapsedRow && editorButton}
@@ -387,7 +396,13 @@ export function AgentPlanPanel({
           {/* DK-6 (§1): the second header row — the story deck's tab strip
               (curtain-only; undefined = nothing, today's curtain). */}
           {curtainTabs}
-          {curtainBody === undefined ? (
+          {isLoading ? (
+            <p>{t("story_curtain_loading")}</p>
+          ) : error !== null ? (
+            <EmptyState icon={<Ic.target />} title={t("story_curtain_load_error_title")} sub={t("story_curtain_load_error_hint")} cta={t("story_curtain_retry")} onCta={retry} ctaProminent />
+          ) : curtainBody === undefined && empty ? (
+            <EmptyState icon={<Ic.target />} title={t("story_plan_empty_title")} sub={t("story_plan_empty_hint")} cta={t("story_plan_empty_create")} onCta={() => { if (!locked) onOpenEditor(); }} ctaProminent />
+          ) : curtainBody === undefined ? (
             <>
               {/* P2 (§5): the premise as one muted line at the top — a
                   reminder for the user; it never reaches the RP model. The
