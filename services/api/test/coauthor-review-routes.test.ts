@@ -1,4 +1,7 @@
 /** Real routes/adapter/service/SQLite, no doubles or global state. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { HTTPException } from "hono/http-exception";
@@ -13,7 +16,10 @@ function envelope(proposed = "New profile"): CoauthorReviewEnvelope {
   return { _v: 1, activities: [{ toolCallId: "write", toolName: "write_profile", status: "done", target: "profile", proposed, args: { profileMd: proposed }, summary: "Updated" }] };
 }
 async function setup() {
-  const stores = await createStoreContainer(":memory:");
+  // TS-6: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-coauthor-review-routes-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(stores);
   const created = await runtime.character.createFromScratch({ name: "Review owner", firstMessage: "Hello" });
@@ -27,7 +33,7 @@ async function setup() {
   const chatId = coauthor.activeChat.id;
   const path = `/api/chats/${chatId}/coauthor/review`;
   const put = (body: unknown, url = path) => app.request(url, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  return { stores, runtime, rp, chatId, app, path, put };
+  return { stores, runtime, rp, chatId, app, path, put, dataRoot };
 }
 
 test("GET/PUT/replacement/DELETE preserve the CA-15 envelope and never apply it", async () => {
@@ -85,4 +91,18 @@ test("corrupt JSON is reported without deleting it, and a valid PUT repairs the 
   expect((await h.stores.agentReviewRounds.getChat(h.chatId))!.envelopeJson).toBe("broken JSON");
   expect((await h.put(envelope())).status).toBe(200);
   expect(await (await h.app.request(h.path)).json()).toEqual(envelope());
+});
+
+test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
+  const first = await setup();
+  const second = await setup();
+  expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+  expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+  const markerName = `ts6-${basename(first.dataRoot)}.txt`;
+  const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+  await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+  expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+  const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+  expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+  expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
 });

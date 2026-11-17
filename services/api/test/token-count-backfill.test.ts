@@ -26,6 +26,9 @@
  * p50k_base, side "before") and this file never warms web tokenizers. The
  * tokenizer-service layer/store globals are restored after every test.
  */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { describe, test, expect, beforeEach, afterEach, afterAll } from "bun:test";
 import {
 	TokenCountStore,
@@ -63,6 +66,7 @@ const MARKER_SQL = "SELECT name FROM app_data_migrations WHERE name = 'token-cou
 
 interface World {
 	stores: StoreContainer;
+	dataRoot: string;
 	deps: TokenCountBackfillDeps;
 	tokenCounts: TokenCountStore;
 	rpChatId: string;
@@ -71,7 +75,10 @@ interface World {
 }
 
 async function seedWorld(): Promise<World> {
-	const stores = await createStoreContainer(":memory:");
+	// TS-6: a unique mkdtemp data root — a one-argument container scanned the
+	// shared workspace data tree instead of an isolated fixture.
+	const dataRoot = await mkdtemp(join(tmpdir(), "vt-token-count-backfill-"));
+	const stores = await createStoreContainer(":memory:", dataRoot);
 	const now = new Date().toISOString();
 	await stores.db
 		.insert(characters)
@@ -124,6 +131,7 @@ async function seedWorld(): Promise<World> {
 	const tokenCounts = new TokenCountStore(stores.db);
 	return {
 		stores,
+		dataRoot,
 		deps: { chats: stores.chats, messages: stores.messages, tokenCounts, db: stores.db },
 		tokenCounts,
 		rpChatId: rp.id,
@@ -345,5 +353,19 @@ describe("token-count backfill (TC-6)", () => {
 		const layer = getTokenCountLayerStatsForTests();
 		expect(layer.encodes).toBe(0); // zero encodes…
 		expect(layer.storeReads).toBe(0); // …and zero store reads
+	});
+
+	test("each seeded world owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
+		const first = await seedWorld();
+		const second = await seedWorld();
+		expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+		expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+		const markerName = `ts6-${basename(first.dataRoot)}.txt`;
+		const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+		await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+		expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+		const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+		expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+		expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
 	});
 });

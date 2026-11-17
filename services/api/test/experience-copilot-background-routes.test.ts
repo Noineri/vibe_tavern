@@ -1,4 +1,7 @@
 /** BR-1b: real routes, adapter, SDK and SQLite; only the remote provider is a local server. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createStoreContainer } from "@vibe-tavern/db";
 import { experienceCopilotRunActiveErrorSchema, experienceCopilotStopRunResponseSchema } from "@vibe-tavern/api-contracts";
@@ -65,7 +68,10 @@ async function setup() {
     for (const current of lanes) current.release.resolve();
     await server.stop(true);
   });
-  const stores = await createStoreContainer(":memory:");
+  // TS-6: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-copilot-background-routes-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   await stores.uiSettings.ensureDefaults();
   const profile = await stores.providers.create({
     name: "Background route provider", providerPreset: "openai_compat", endpoint: `http://127.0.0.1:${server.port}/v1`,
@@ -98,7 +104,7 @@ async function setup() {
     }
     throw new Error(`Detached turn did not persist '${content}' without a subscriber`);
   }
-  return { adapter, app, stores, thread, profile, path, lane, send, replay, stored, waitForSavedReply, providerCalls: () => providerCalls };
+  return { adapter, app, stores, thread, profile, path, lane, send, replay, stored, waitForSavedReply, providerCalls: () => providerCalls, dataRoot };
 }
 
 /** Read through a real delta before disconnecting, without a sleep/timing guess. */
@@ -264,5 +270,19 @@ describe("server-owned copilot routes", () => {
     const restarted = createExperienceCopilotRoutes(new ExperienceCopilotAdapter(h.stores));
     expect((await restarted.request(`${h.path}/run`)).status).toBe(204);
     expect((await h.stores.experienceCopilot.listMessages(h.thread.id)).at(-1)?.content).toBe("First last");
+  });
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts6-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

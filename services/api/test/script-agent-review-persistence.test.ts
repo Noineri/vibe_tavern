@@ -1,5 +1,8 @@
 /** BR-2d2: real script/core stream, review service/routes and SQLite.
  * Only provider transport and the deliberate store-failure case use DI. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import type { LanguageModel } from "ai";
 import { AgentReviewRoundStore, createStoreContainer } from "@vibe-tavern/db";
@@ -19,7 +22,10 @@ function deferred() {
   return { promise, resolve };
 }
 async function setup(parts: StreamTextPart[], options: { kind?: "prompt" | "dice"; abort?: AbortController; error?: Error; gate?: ReturnType<typeof deferred>; entered?: ReturnType<typeof deferred> } = {}) {
-  const stores = await createStoreContainer(":memory:");
+  // TS-6: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-script-agent-review-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   let tick = 0;
   stores.agentReviewRounds = new AgentReviewRoundStore(stores.db, { clock: { now: () => new Date(Date.UTC(2026, 9, 29) + tick++ * 1000).toISOString() } });
   const script = await stores.scripts.create({ name: "Review", scriptKind: options.kind ?? "prompt", code: "Stored code" });
@@ -45,7 +51,7 @@ async function setup(parts: StreamTextPart[], options: { kind?: "prompt" | "dice
     streamText: makeStreamTextDouble(() => ({ parts: provider() }), "ScriptAgentStreamDeps.streamText (review persistence)"),
   };
   const request = { threadId: thread.id, providerProfileId: profile.id, content: "Revise", code: "Live code" };
-  return { stores, script, thread, reviews, deps, request };
+  return { stores, script, thread, reviews, deps, request, dataRoot };
 }
 async function collect(stream: AsyncIterable<{ event: string; data: string }>) {
   const events: Array<{ event: string; data: string }> = [];
@@ -155,4 +161,18 @@ test("a review save failure emits a run error, never a successful finish", async
   expect(events.some((event) => event.event === "finish")).toBe(false);
   expect(events.at(-1)!.event).toBe("error");
   expect(JSON.parse(events.at(-1)!.data).message).toContain("Review save unavailable");
+});
+
+test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
+  const first = await setup([]);
+  const second = await setup([]);
+  expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+  expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+  const markerName = `ts6-${basename(first.dataRoot)}.txt`;
+  const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+  await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+  expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+  const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+  expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+  expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
 });
