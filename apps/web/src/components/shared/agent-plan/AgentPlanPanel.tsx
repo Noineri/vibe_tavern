@@ -362,7 +362,7 @@ export function AgentPlanPanel({
           scrollbarSize="thin"
           data-testid="agent-plan-curtain"
           // Base UI's inline position:relative beats positioning utilities.
-          style={{ position: "absolute" }}
+          style={{ position: "absolute", maxHeight: "min(60vh, var(--story-curtain-available-height, 60vh))" }}
           className="left-0 right-0 top-full z-30 max-h-[60vh] border-b border-border bg-surface shadow-[var(--shadow-md)]"
           contentClassName="flex flex-col gap-1 px-2 py-1.5"
         >

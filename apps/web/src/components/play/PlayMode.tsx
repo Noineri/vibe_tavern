@@ -142,10 +142,8 @@ function PlayModeMobileSidechat({
  * The RP chat pane — MessageList + the shared launcher bar + InputArea.
  * Verbatim the pre-SC-15 `PlayMode` body; shared by the desktop surface and
  * the mobile chat pane so the two never fork the composer stack.
- * DR-11: the story-plan strip rides as the FIRST child — in-flow and
- * constant-height (only its curtain overlays), above the message list so
- * desktop and the mobile Chat pane share it. It renders null while the
- * active branch has no plan (byte-identical without one).
+ * The story-plan strip overlays the list on both desktop and mobile; its
+ * measured row height reserves clearance without reflowing the transcript.
  */
 function PlayModeChatPane() {
   // Remount at the chat/branch boundary so message-local UI and Virtuoso's
@@ -161,13 +159,23 @@ function PlayModeChatPane() {
   // the last message so the message controls can be scrolled clear of the
   // chips. Empty bar (all launchers null) measures 0 → no extra clearance.
   const [launcherBarRef, launcherBarHeight] = useElementHeight<HTMLDivElement>();
+  const [storyStripRef, storyStripHeight] = useElementHeight<HTMLDivElement>();
+  const [messagePaneRef, messagePaneHeight] = useElementHeight<HTMLDivElement>();
   // The launcher bar's chat id (the FT pill's gate reads it; DicePanel reads
   // its own chat context internally).
   const launcherChatId = useSnapshotStore((s) => s.activeChat?.id ?? null);
   return (
     <>
-      <StoryPlanStrip />
-      <MessageList key={activeScope} bottomInset={launcherBarHeight} />
+      <div
+        ref={messagePaneRef}
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+        style={{ "--story-curtain-available-height": `${Math.max(0, messagePaneHeight - storyStripHeight)}px` } as React.CSSProperties}
+      >
+        <MessageList key={activeScope} bottomInset={launcherBarHeight} topInset={storyStripHeight > 0 ? Math.max(28, storyStripHeight) : undefined} />
+        <div ref={storyStripRef} className="absolute inset-x-0 top-0 z-30">
+          <StoryPlanStrip />
+        </div>
+      </div>
       <div className="relative shrink-0">
         <QueueManager />
         {/* Shared absolute launcher bar: Dice, the Experience launcher, and

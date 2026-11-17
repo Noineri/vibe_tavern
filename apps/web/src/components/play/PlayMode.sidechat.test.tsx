@@ -62,8 +62,8 @@ installI18nContextSeam();
 const realMessageList = await import("../chat/MessageList.js");
 mock.module("../chat/MessageList.js", () => ({
   ...realMessageList,
-  MessageList: () => (
-    <div data-testid="message-list">
+  MessageList: ({ topInset }: { topInset?: number }) => (
+    <div data-testid="message-list" data-top-inset={topInset}>
       <input data-testid="chat-probe-input" defaultValue="" />
     </div>
   ),
@@ -245,6 +245,37 @@ beforeEach(() => {
 });
 
 // ── Handle → tabs → switch ──────────────────────────────────────────────────
+
+describe("PlayMode story overlay", () => {
+  it("forwards the measured strip clearance to the message list", () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get() { return this.className === "absolute inset-x-0 top-0 z-30" ? 64 : 0; },
+    });
+    try {
+      const view = render(<PlayMode />);
+      expect(view.getByTestId("message-list").getAttribute("data-top-inset")).toBe("64");
+      view.unmount();
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
+      else Reflect.deleteProperty(HTMLElement.prototype, "offsetHeight");
+    }
+  });
+  it("places the strip in an absolute overlay within the message pane on desktop and mobile", () => {
+    for (const mobile of [true, false]) {
+      mobileOverride = mobile;
+      const view = render(<PlayMode />);
+      const list = view.getByTestId("message-list");
+      const pane = list.parentElement;
+      expect(pane?.className).toContain("relative");
+      expect(pane?.className).toContain("overflow-hidden");
+      expect(pane?.lastElementChild?.className).toContain("absolute");
+      expect(view.getByTestId("input-area").parentElement).not.toBe(pane);
+      view.unmount();
+    }
+  });
+});
 
 describe("PlayMode mobile sidechat — open shows tabs + Sidechat (SC-15/SC-16f)", () => {
   it("closed: no edge handle, no tabs, chat pane visible", () => {

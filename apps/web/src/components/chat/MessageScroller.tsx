@@ -88,6 +88,8 @@ export interface MessageScrollerProps {
    * the historical 12px tail breathing room unchanged.
    */
   bottomInset?: number;
+  /** Measured clearance above the first message; omitted preserves the core default. */
+  topInset?: number;
 }
 
 /**
@@ -115,7 +117,7 @@ export interface MessageScrollerProps {
  * the oldest tail page moves into virtualization while the four newest pages
  * keep their React and DOM identity.
  */
-export function MessageScroller({ displayIds, renderItem, bottomInset = 0 }: MessageScrollerProps) {
+export function MessageScroller({ displayIds, renderItem, bottomInset = 0, topInset }: MessageScrollerProps) {
   const { t } = useT();
   const isMobile = useIsMobile();
   const resetKey = useSnapshotStore((state) =>
@@ -149,6 +151,7 @@ export function MessageScroller({ displayIds, renderItem, bottomInset = 0 }: Mes
         displayIds={displayIds}
         renderItem={renderItem}
         bottomInset={bottomInset}
+        topSpacerHeight={topInset}
         className={cn("chat-rail-layout", isMobile && "overscroll-y-none")}
         wrap={(scroller, api) => (
           <MessageScrollContext.Provider value={api.revealStart}>{scroller}</MessageScrollContext.Provider>

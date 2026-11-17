@@ -44,6 +44,14 @@ function detach(view: ReturnType<typeof render>, scroller: HTMLElement): void {
 }
 
 describe("MessageScrollerCore", () => {
+  it("uses the default top spacer and updates an explicit clearance", () => {
+    const content = (height?: number) => <MessageScrollerCore resetKey="inset" displayIds={ids(1)} renderItem={(_, id) => <div>{id}</div>} topSpacerHeight={height} />;
+    const view = render(content());
+    const header = view.container.querySelector<HTMLElement>("[data-message-scroller-header]");
+    expect(header?.style.paddingTop).toBe("28px");
+    view.rerender(content(64));
+    expect(header?.style.paddingTop).toBe("64px");
+  });
   it("renders rows through the stable tail with stable-id wrappers, no chrome without slots", () => {
     const view = render(
       <MessageScrollerCore
