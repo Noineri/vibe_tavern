@@ -137,6 +137,7 @@ describe("Dice config (B9)", () => {
     expect(normalized).toEqual({
       objectiveEnabled: true,
       trackerEnabled: false,
+      storyPlanEnabled: false,
       diceEnabled: false,
       diceMode: "normal",
       diceScriptIds: null,
@@ -151,5 +152,52 @@ describe("Dice config (B9)", () => {
     expect(merged.diceMode).toBe("normal");
     expect(merged.objectiveEnabled).toBe(true);
     expect(merged.trackerEnabled).toBe(false);
+    expect(merged.storyPlanEnabled).toBe(false);
+  });
+});
+
+describe("Story Plan config (DK-12a)", () => {
+  it("old JSON without storyPlanEnabled normalizes to false while preserving existing fields", () => {
+    const parsed = insightsConfigSchema.parse({ objectiveEnabled: true, trackerEnabled: true });
+    expect(parsed.storyPlanEnabled).toBe(false);
+    expect(parsed.objectiveEnabled).toBe(true);
+    expect(parsed.trackerEnabled).toBe(true);
+  });
+
+  it("accepts explicit true/false and rejects non-boolean storyPlanEnabled values", () => {
+    expect(insightsConfigSchema.parse({ storyPlanEnabled: true }).storyPlanEnabled).toBe(true);
+    expect(insightsConfigSchema.parse({ storyPlanEnabled: false }).storyPlanEnabled).toBe(false);
+    expect(insightsConfigSchema.safeParse({ storyPlanEnabled: "yes" }).success).toBe(false);
+    expect(insightsConfigSchema.safeParse({ storyPlanEnabled: 1 }).success).toBe(false);
+    expect(insightsConfigSchema.safeParse({ storyPlanEnabled: null }).success).toBe(false);
+    expect(updateInsightsConfigSchema.safeParse({ insightsConfig: { storyPlanEnabled: "yes" } }).success).toBe(false);
+  });
+
+  it("partial PATCH is strict default-free: storyPlanEnabled carries only itself, and unrelated PATCH omits storyPlanEnabled", () => {
+    const enablePatch = updateInsightsConfigSchema.parse({ insightsConfig: { storyPlanEnabled: true } });
+    expect(enablePatch).toEqual({ insightsConfig: { storyPlanEnabled: true } });
+    expect(Object.keys(enablePatch.insightsConfig ?? {})).toEqual(["storyPlanEnabled"]);
+
+    const disablePatch = updateInsightsConfigSchema.parse({ insightsConfig: { storyPlanEnabled: false } });
+    expect(disablePatch).toEqual({ insightsConfig: { storyPlanEnabled: false } });
+    expect(Object.keys(disablePatch.insightsConfig ?? {})).toEqual(["storyPlanEnabled"]);
+
+    const unrelatedPatch = updateInsightsConfigSchema.parse({ insightsConfig: { objectiveEnabled: true } });
+    expect(unrelatedPatch).toEqual({ insightsConfig: { objectiveEnabled: true } });
+    expect("storyPlanEnabled" in (unrelatedPatch.insightsConfig ?? {})).toBe(false);
+  });
+
+  it("merged partial PATCH toggles storyPlanEnabled cleanly while preserving explicit false against unrelated updates", () => {
+    const normalized = insightsConfigSchema.parse({ objectiveEnabled: true, trackerEnabled: false, storyPlanEnabled: false });
+    const unrelated = updateInsightsConfigSchema.parse({ insightsConfig: { trackerEnabled: true } });
+    const afterUnrelated = insightsConfigSchema.parse({ ...normalized, ...(unrelated.insightsConfig ?? {}) });
+    expect(afterUnrelated.storyPlanEnabled).toBe(false);
+    expect(afterUnrelated.trackerEnabled).toBe(true);
+
+    const turnOn = updateInsightsConfigSchema.parse({ insightsConfig: { storyPlanEnabled: true } });
+    const enabled = insightsConfigSchema.parse({ ...afterUnrelated, ...(turnOn.insightsConfig ?? {}) });
+    expect(enabled.storyPlanEnabled).toBe(true);
+    expect(enabled.objectiveEnabled).toBe(true);
+    expect(enabled.trackerEnabled).toBe(true);
   });
 });

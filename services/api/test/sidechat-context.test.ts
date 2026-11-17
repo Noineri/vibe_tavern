@@ -367,6 +367,7 @@ describe("loadSidechatContext (SC-3b)", () => {
 		const enabledConfig: InsightsConfig = {
 			objectiveEnabled: true,
 			trackerEnabled: false,
+			storyPlanEnabled: false,
 			diceEnabled: false,
 			diceMode: "normal",
 			diceScriptIds: null,

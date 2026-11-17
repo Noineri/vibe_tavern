@@ -77,6 +77,7 @@ export function normalizeInsightsConfig(raw: unknown): InsightsConfig {
   return {
     objectiveEnabled: r.objectiveEnabled === true,
     trackerEnabled: r.trackerEnabled === true,
+    storyPlanEnabled: r.storyPlanEnabled === true,
     diceEnabled: r.diceEnabled === true,
     diceMode: r.diceMode === DICE_MODE.immersive ? DICE_MODE.immersive : DICE_MODE.normal,
     // An array is the explicit chat-local set; anything else inherits.

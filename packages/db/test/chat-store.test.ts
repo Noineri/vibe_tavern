@@ -861,6 +861,7 @@ describe("ChatStore — insights config (INS-1b)", () => {
     expect(chat.insightsConfig).toEqual({
       objectiveEnabled: false,
       trackerEnabled: false,
+      storyPlanEnabled: false,
       diceEnabled: false,
       diceMode: "normal",
       diceScriptIds: null,

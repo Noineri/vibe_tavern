@@ -56,6 +56,7 @@ describe("normalizeInsightsConfig", () => {
     expect(config).toEqual({
       objectiveEnabled: false,
       trackerEnabled: false,
+      storyPlanEnabled: false,
       diceEnabled: false,
       diceMode: "normal",
       diceScriptIds: null,
@@ -66,9 +67,16 @@ describe("normalizeInsightsConfig", () => {
   });
 
   test("keeps valid toggles and the immersive dice mode; unknown modes fall back to normal", () => {
-    expect(normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: true, diceEnabled: true, diceMode: "immersive" }))
-      .toMatchObject({ objectiveEnabled: true, trackerEnabled: true, diceEnabled: true, diceMode: "immersive" });
+    expect(normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: true, storyPlanEnabled: true, diceEnabled: true, diceMode: "immersive" }))
+      .toMatchObject({ objectiveEnabled: true, trackerEnabled: true, storyPlanEnabled: true, diceEnabled: true, diceMode: "immersive" });
     expect(normalizeInsightsConfig({ diceMode: "weird" }).diceMode).toBe("normal");
+  });
+
+  test("preserves explicit false for storyPlanEnabled and coerces non-boolean values to false", () => {
+    expect(normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: true, storyPlanEnabled: false }).storyPlanEnabled).toBe(false);
+    expect(normalizeInsightsConfig({ storyPlanEnabled: "yes" }).storyPlanEnabled).toBe(false);
+    expect(normalizeInsightsConfig({ storyPlanEnabled: 1 }).storyPlanEnabled).toBe(false);
+    expect(normalizeInsightsConfig({ storyPlanEnabled: null }).storyPlanEnabled).toBe(false);
   });
 
   test("an array of dice script ids is the override set (non-strings dropped); anything else inherits", () => {

@@ -2224,6 +2224,8 @@ export interface AutoSummaryConfig {
 export interface InsightsConfig {
   objectiveEnabled: boolean;
   trackerEnabled: boolean;
+  /** Story Plan / Twist Deck / Calendar chat add-on toggle; OFF by default (disabling hides only the UI entry without deleting plan/deck data). */
+  storyPlanEnabled: boolean;
   diceEnabled: boolean;
   diceMode: DiceMode;
   /** `null` = inherit the resolver union; an array = exactly those script ids. */
