@@ -264,9 +264,51 @@ Everything else runs the real migration path unchanged:
 If you write a test that checks what migrations do, make sure it is on one of those three paths; otherwise it is testing the template, not the migrations.
 The canary [`packages/db/test/db-template.test.ts`](../../packages/db/test/db-template.test.ts) pins that a template copy is identical to a fresh migration (schema, `__drizzle_migrations`, pragmas, foreign-key enforcement) and that the three real paths stay real.
 
+**A `:memory:` database still owns a filesystem root.**
+`createStoreContainer(dbPath, dataDir?)` and `createRuntimeStore(dataDir?)` keep SQLite in `:memory:` when asked to, but the container also owns a *content* filesystem root — personas, assets, attachments.
+Without an explicit `dataDir` that root resolves from the CWD (`join(process.cwd(), "data")`), so a fixture running from an ordinary workspace CWD scans and materializes into the shared `data/` tree there: it silently pays for every file ever accumulated under that root and adds its own writes to it (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-4–TS-6: one such fixture cost 18.1 s against a 67 000-file tree, and 22 fixture sites across the api suite were growing it on every run).
+The `bun run test:file` wrapper redirects TEMP into a private swept root; it does **not** override this CWD-based content default — only the explicit argument does.
+The adopted pattern is one unique root per fixture, named for the file and left to the preload lifecycle for cleanup:
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dataRoot = await mkdtemp(join(tmpdir(), "vt-<file-or-suite-prefix>-"));
+const stores = await createStoreContainer(":memory:", dataRoot);
+```
+
+Both preloads' `closeAllDbs({ sweepSince })` sweeps `vt-`-prefixed tmpdir roots after closing the databases, so the prefix and the DB-closed-before-removal ordering are part of the contract — keep the `vt-` prefix and let the preload own cleanup instead of adding a second competing per-file teardown.
+When a fixture built this way is slow, repair it by giving it its own root — never by deleting its filesystem-owning construction: the real stores, real SQLite and real adapter/route paths the container carries are the coverage (the TS-4–TS-6 repairs each kept a root-isolation test pinning that two fixtures resolve distinct roots and that a marker written through one is invisible to the other and to the workspace tree — see [`services/api/test/experience-copilot-wire-attachments.test.ts`](../../services/api/test/experience-copilot-wire-attachments.test.ts) for the factory shape).
+The isolation test is the assertion that survives in CI; the timing improvement is diagnostic evidence and is never something a test asserts.
+
 **Keep per-test setup cheap in general.**
 The `api` and `db` suites run their files one after another in a single process, and the full suite is the gate for every change, so a slow `beforeEach` is paid by every contributor on every run.
 Heavy per-test work — builds, image encoding, large filesystem trees, a real migration replay — belongs in `beforeAll` or behind a cheaper seam, as long as no mutable state leaks between tests.
+
+---
+
+## Fake generation providers: seed the model cache, guard discovery
+
+A test can fake a provider endpoint (`https://rp-provider.invalid/v1`, say) and still exercise the real send/regenerate paths — but every such generation resolves *reply media*, and that resolution reads the provider's cached models (`resolveCachedModels` behind `chat-adapter`'s `resolveReplyMediaAssets`).
+With an empty cache it attempts a real `GET <endpoint>/models` per generation, and the resolver **catches the failure** — the test stays green while the suite pays a network attempt every time (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-7: two director fixtures carried ~77 s of swallowed DNS waits; after the fix 48.5 s → 2.6 s and 33.2 s → 2.2 s).
+
+Two rules close it:
+
+1. **Seed the cache with the fixture's *effective* model, capabilities included.**
+
+   ```ts
+   await stores.providers.saveCachedModels(providerRow.id, [
+     { modelSlug: "test-model", modelName: "Test model", contextLength: null, capabilities: { vision: false } },
+   ]);
+   ```
+
+   A slug-only entry is not enough: the fast path checks the *effective default model's* capabilities, so seed every slug a scenario will actually resolve — the profile default **and** any model override the fixture sets (an override can beat the base default). `capabilities: { vision: false }` states the text-only fixture contract explicitly. Seed between `providers.create` and `activateProviderProfile` (the TS-3 convention; see [`chat-generation-background-routes.test.ts`](../../services/api/test/chat-generation-background-routes.test.ts)).
+
+2. **Register [`guardModelDiscovery(hostname)`](../../services/api/test/model-discovery-guard.ts) so the zero is asserted, not assumed.**
+   Call it once at file scope with the fake endpoint's hostname; it records and rejects `/models` attempts, asserts zero attempts after every case, and restores `fetch` between cases and after the file.
+   The assertion is the point: a failing or throwing `fetch` alone proves nothing, because the application catches the refresh error — a caught fetch error is not a no-network assertion. The guard's recorded-attempt pin is what turns accidental discovery into a red test instead of a slow one, and it is the form that holds in CI; the timing drop is diagnostic evidence only.
 
 ---
 
