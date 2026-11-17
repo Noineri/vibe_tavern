@@ -130,6 +130,9 @@ import {
 import type { AgentOwnModelBinding } from "../agent/agent-own-model.js";
 import type { AgentTurnDeleteTurn } from "../agent/agent-regenerate.js";
 import { renderAttachedContext, type CopilotContextItem } from "../agent/agent-context.js";
+import type { SkillLibraryService } from "../coauthor/skills/skill-library.js";
+import { buildSkillCatalog } from "../coauthor/skills/skill-scanner.js";
+import { buildReadSkillFileTool } from "../coauthor/skills/skill-read-tool.js";
 import { isChatOwnedAgentThread } from "../agent/agent-thread-owner.js";
 import { getAgentKind } from "../agent/agent-kind-registry.js";
 import {
@@ -160,7 +163,7 @@ import type { SidechatAutoCompactPressure, SidechatOocCompactionService } from "
 // registers the `sidechat-ooc` kind at module init, so the descriptor read
 // below (the recency anchor) resolves in ANY process that streams a turn
 // (tests included — they do not go through server-runtime).
-import { resolveBuiltinSidechatOocProfile } from "../agent/kinds/sidechat-ooc-kind.js";
+import { resolveBuiltinSidechatOocProfile, resolveSidechatSkillsRoot } from "../agent/kinds/sidechat-ooc-kind.js";
 import { COPILOT_CONTEXT_BUDGET_TOKENS, COPILOT_RESPONSE_RESERVE_TOKENS, COPILOT_TOOL_LOOP_CEILING } from "../interactive/copilot/copilot-limits.js";
 import { RpSyncThreadNotChatOwnedError, syncBeforeUserMessage, type RpSyncDeps } from "./rp-sync.js";
 import { attachVariantsBeforeUserMessage, type VariantAttachDeps } from "./sidechat-variant-attach.js";
@@ -185,6 +188,9 @@ import { buildSidechatCoreDeps } from "./sidechat-core-deps.js";
 // ─── Dependencies ────────────────────────────────────────────────────────────
 
 export interface SidechatStreamDeps {
+  /** The same kind-owned library used by the API and pinned-context resolver.
+   *  Absent in standalone harnesses: built-in sidechat skills only. */
+  readonly skillLibrary?: Pick<SkillLibraryService, "listCatalog" | "roots">;
   readonly resolveVisionAssets?: AgentStreamDeps['resolveVisionAssets'];
   /** The shared agent-thread store (thread + message persistence — the
    *  sidechat's threads live in the same store as every kind's). */
@@ -243,7 +249,7 @@ export interface SidechatStreamDeps {
   /** SC-10: the store-reads mapping for the turn's context-search session —
    *  the ONE extracted mapping (context-search-store-reads.ts), built WITHOUT
    *  a Co-Author skill catalog (the sidechat's session indexes no skill
-   *  records; its own skills come through `@` pins, SC-5). Absent (tests,
+   *  records; its own skills use the catalog/read channel). Absent (tests,
    *  legacy harnesses) → the stream serves no search tools. */
   readonly searchStoreReads?: ContextSearchStoreReads;
   /** SC-12: the shared agent-plan store's READ seam for `read_plan`. The
@@ -391,7 +397,7 @@ export async function* streamSidechatTurn(
     ExperienceCopilotThread,
     SidechatContextPackage & { promptAttachments: PromptAttachment[] },
     CopilotProfile,
-    SidechatAssembledPrompt
+    SidechatAssembledPrompt & { readonly skillRoots: readonly string[] }
   > = {
     logChannelPrefix: "api.sidechat-ooc",
     threadLabel: "ExperienceCopilotThread",
@@ -437,6 +443,14 @@ export async function* streamSidechatTurn(
     //  loop fires it only after a COMPLETED turn, by which time this seam
     //  has run, so the closure below always reads this turn's numbers. ──
     assemble: async ({ thread, request, kindContext: context, agentProfile, history, model }) => {
+      const libraryRoots = deps.skillLibrary?.roots();
+      // User first for reads, matching the merged catalog's override policy.
+      const skillRoots = libraryRoots
+        ? [libraryRoots.userRoot, libraryRoots.builtinRoot]
+        : [await resolveSidechatSkillsRoot()];
+      const skills = deps.skillLibrary
+        ? await deps.skillLibrary.listCatalog()
+        : await buildSkillCatalog(skillRoots.map((path) => ({ path, source: "builtin" as const })));
       const contextItems =
         deps.resolveContextItems && thread.contextLinks.length > 0
           ? await deps.resolveContextItems(thread.contextLinks)
@@ -450,6 +464,7 @@ export async function* streamSidechatTurn(
       });
       const assembled = assembleSidechatPrompt({
         basePrompt: agentProfile.basePrompt,
+        skillCatalog: skills.entries,
         context,
         history,
         hasUserPush: isAgentContentTurn(request),
@@ -460,13 +475,13 @@ export async function* streamSidechatTurn(
         ...(model !== undefined ? { model } : {}),
       });
       autoCompactPressure = assembled.autoCompactPressure;
-      return assembled;
+      return { ...assembled, skillRoots };
     },
 
     // ── SC-10 + SC-11 + SC-12 + SC-23e: the kind's tools. The search pair
     //  (kinds/sidechat/sidechat-search-tools.ts) over a per-turn session:
     //  the ONE extracted store-reads mapping (NO Co-Author skill catalog —
-    //  the sidechat's skills come through `@` pins, SC-5), the chat's active
+    //  skills use their own catalog/read channel), the chat's active
     //  scope, and THIS turn's branch view (the sync's — never a second
     //  branch read or dry RP assembly). SC-11 adds `propose_objective`
     //  (kinds/sidechat/sidechat-objective-tools.ts), which needs no
@@ -484,7 +499,7 @@ export async function* streamSidechatTurn(
     //  landed with its toggle off is not landed; for the permission tool
     //  the toggle gates availability, never the permission); the ownership
     //  narrowing is the same corruption guard resolveProfile uses. ──
-    buildTools: ({ thread, agentProfile, kindContext }) => {
+    buildTools: ({ thread, agentProfile, kindContext, assembled }) => {
       if (!isChatOwnedAgentThread(thread)) return {};
       // A null branchId on a chat-owned row is corruption — loadContext's
       // sync (SC-2c) already refused it before this seam, so this throw is
@@ -618,6 +633,8 @@ export async function* streamSidechatTurn(
           : {}),
       });
       return {
+        // Universal read-only channel, always on like the other agent kinds.
+        read_skill_file: buildReadSkillFileTool(assembled.skillRoots),
         ...search,
         ...buildSidechatObjectiveTools({ toolSet: agentProfile.toolSet }),
         ...checklist,

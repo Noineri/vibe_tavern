@@ -24,7 +24,7 @@ import { useCopilotContext } from "../../../hooks/use-copilot-context.js";
 import { listPersonas } from "../../../api/persona-api.js";
 import { listAllLorebooks } from "../../../api/lorebook-api.js";
 import { listAllScripts } from "../../../api/script-api.js";
-import { listCoauthorSkills } from "../../../api/skill-api.js";
+import { listCopilotSkills } from "../../../api/copilot-skill-api.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useAgentShellMobileTab } from "./use-agent-shell-mobile-tab.js";
 import type { MentionAutocompleteItem } from "../mention-autocomplete-query.js";
@@ -198,7 +198,7 @@ function AgentShellSession({
   const presetCatalog = useAgentPresetCatalog(kind);
   useEffect(() => {
     let cancelled = false;
-    void Promise.allSettled([listPersonas(), listAllLorebooks(), listAllScripts(), listCoauthorSkills()]).then(
+    void Promise.allSettled([listPersonas(), listAllLorebooks(), listAllScripts(), listCopilotSkills(kind)]).then(
       ([personas, lorebooks, scripts, skills]) => {
         if (cancelled) return;
         const next: MentionAutocompleteItem[] = [];
@@ -226,7 +226,7 @@ function AgentShellSession({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [kind]);
 
   // The live character list is folded in reactively (it changes as the user
   // edits/creates characters elsewhere). Fixed order: characters, personas,

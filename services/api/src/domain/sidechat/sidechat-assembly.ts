@@ -15,10 +15,12 @@ import { estimateTokens, planHistoryCompaction, setModelHint } from "@vibe-taver
 import {
   estimateHistoryTokens,
   renderDigestSection,
+  renderAgentSkillCatalog,
   type AgentFlowMessage,
   type AgentHistoryMessage,
 } from "../agent/agent-prompt.js";
 import type { AgentAssembledPrompt, AgentPromptMessage } from "../agent/agent-stream.js";
+import type { SkillCatalogEntry } from "../coauthor/skills/skill-scanner.js";
 import type { SidechatAutoCompactPressure } from "./sidechat-compaction.js";
 import { renderSidechatPromptAttachments } from "./sidechat-prompt-attachments.js";
 import {
@@ -169,6 +171,8 @@ function buildSidechatMessageFlow(
  *  parameter; exported so the trim's flow semantics are testable directly. */
 export function assembleSidechatPrompt(input: {
   basePrompt: string;
+  /** Metadata only; skill bodies are read through the shared skill tool. */
+  skillCatalog?: readonly SkillCatalogEntry[];
   context: SidechatContextPackage;
   history: readonly AgentHistoryMessage[];
   /** Content mode: the loop appended the turn's own user message LAST. */
@@ -200,7 +204,9 @@ export function assembleSidechatPrompt(input: {
   // System message (SC-4d, unchanged by SC-8c): STABLE base prompt + the
   // SC-3b STATIC package — no timeline section, and no digest section either
   // (the digest rides the message flow after the pre-boundary RP layer).
-  const systemMessage = [input.basePrompt, "", input.context.staticPackage].join("\n");
+  const skillCatalogBlock = renderAgentSkillCatalog(input.skillCatalog ?? []);
+  const stablePrefix = skillCatalogBlock ? `${input.basePrompt}\n\n${skillCatalogBlock}` : input.basePrompt;
+  const systemMessage = [stablePrefix, "", input.context.staticPackage].join("\n");
 
   // Message flow (SC-4d, digest-aware since SC-8c): the real OOC history with
   // the frozen RP events interleaved as user-role messages placed by the

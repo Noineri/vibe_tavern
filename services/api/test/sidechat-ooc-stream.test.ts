@@ -1007,13 +1007,14 @@ describe("streamSidechatTurn search tools (SC-10)", () => {
 		expect(events).toContain("finish");
 		// SC-10's toggles are ON in the kind's default set and the builtin seed,
 		// SC-11 flipped propose_objective, SC-12 flipped todo + read_plan, and
-		// SC-23e flipped read_message_prompt — all six tools are served,
-		// nothing else.
+		// SC-23e flipped read_message_prompt — all six toggleable tools are
+		// served alongside the universal, ungated skill reader.
 		expect(Object.keys(capturedTools).sort()).toEqual([
 			"propose_objective",
 			"read_context_item",
 			"read_message_prompt",
 			"read_plan",
+			"read_skill_file",
 			"search_context",
 			"todo",
 		]);
@@ -1079,7 +1080,7 @@ describe("streamSidechatTurn search tools (SC-10)", () => {
 		expect(item.content).toContain("COVERED-OPENING the pact is sealed at midnight.");
 	});
 
-	it("with the toggles off the tools are not served", async () => {
+	it("with the toggles off only the ungated skill reader is served", async () => {
 		const { threadId } = await makeSidechatThread("Toggle-off scene.");
 		// An explicit profile with EVERY toggle off (the wire schema's `{}`) —
 		// the resolved profile is what buildTools gates on, never the kind's
@@ -1092,7 +1093,14 @@ describe("streamSidechatTurn search tools (SC-10)", () => {
 			})
 		).map((c) => c.event);
 		expect(events).toContain("finish");
-		expect(capturedTools).toEqual({});
+		expect(Object.keys(capturedTools)).toEqual(["read_skill_file"]);
+		// The standalone stream fallback uses the real bundled sidechat root,
+		// not another agent's library, even without adapter-injected services.
+		expect(promptText()).toContain("# Available skills (read on demand)");
+		expect(await capturedTools["read_skill_file"]!.execute({ path: "continuity-check/SKILL.md" })).toMatchObject({
+			path: "continuity-check/SKILL.md",
+			content: expect.stringContaining("name: continuity-check"),
+		});
 		// SC-12 extension: the checklist + branch-plan-read pair is gated by
 		// the SAME per-key filter — with the toggles off neither is served
 		// (named, beside the set-wide `{}` pin above).
@@ -1173,7 +1181,7 @@ describe("streamSidechatTurn objective proposal tool (SC-11)", () => {
 			...deps,
 			resolveProfileForChat: async () => searchOnly,
 		});
-		expect(Object.keys(capturedTools).sort()).toEqual(["read_context_item", "search_context"]);
+		expect(Object.keys(capturedTools).sort()).toEqual(["read_context_item", "read_skill_file", "search_context"]);
 	});
 });
 
@@ -1816,7 +1824,7 @@ describe("streamSidechatTurn request_message_swipe permission split-turn (DMT-23
 	async function pauseOnSwipeMarker(threadId: string): Promise<Record<string, unknown>> {
 		const swipeDeps = await swipeOnlyDeps();
 		await drainTurn(threadId, "Give me another take", swipeDeps);
-		expect(Object.keys(capturedTools)).toEqual([DIRECTOR_MESSAGE_TOOLS.requestMessageSwipe]);
+		expect(Object.keys(capturedTools)).toEqual(["read_skill_file", DIRECTOR_MESSAGE_TOOLS.requestMessageSwipe]);
 		const marker = (await capturedTools[DIRECTOR_MESSAGE_TOOLS.requestMessageSwipe]!.execute(
 			{ position: 0, instruction: "DRAFT-INSTRUCTION make it rain" },
 			{ toolCallId: "tc_sw_stream" },
@@ -2270,7 +2278,8 @@ describe("streamSidechatTurn director profile (DR-4b)", () => {
 	/** The plan's DR-4 enumeration + the 2026-10-27 ruling B, extended by
 	 *  DIRECTOR_MESSAGE_TOOLS_PLAN DMT-34 and DIRECTOR_DECK_CALENDAR_PLAN
 	 *  DK-5a: the OOC six MINUS propose_objective PLUS the two proposal
-	 *  tools, ask_user, the three director message tools and propose_deck.
+	 *  tools, ask_user, the three director message tools and propose_deck,
+	 *  alongside the universal ungated skill reader.
 	 *  (Sorted — the assertion compares against the captured set's
 	 *  `.sort()`.) */
 	const DIRECTOR_SERVED_SET = [
@@ -2283,6 +2292,7 @@ describe("streamSidechatTurn director profile (DR-4b)", () => {
 		"read_context_item",
 		"read_message_prompt",
 		"read_plan",
+		"read_skill_file",
 		"request_message_swipe",
 		"search_context",
 		"todo",

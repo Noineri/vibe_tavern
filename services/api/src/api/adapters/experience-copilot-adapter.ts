@@ -435,9 +435,10 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
         this.profileResolver.resolveForChat(thread.chatId, thread.agentKind),
       ...(contextItemsResolver !== undefined ? { resolveContextItems: contextItemsResolver } : {}),
       db: this.stores.db,
+      ...(this.sidechatSkillService !== undefined ? { skillLibrary: this.sidechatSkillService } : {}),
       // SC-10: the ONE extracted store-reads mapping, built WITHOUT the
       // Co-Author skill catalog — the sidechat's search session indexes the
-      // library + the branch only (its own skills come through `@` pins).
+      // library + the branch only (skills use their own catalog/read channel).
       searchStoreReads: buildContextSearchStoreReads(this.stores),
       // SC-12: the shared agent-plan store's READ seam — `read_plan` over the
       // thread row's own branch plan (read-only; no plan-write tool exists).

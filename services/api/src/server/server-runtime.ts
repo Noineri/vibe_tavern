@@ -271,7 +271,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	);
 	// Sidechat skill library (SIDECHAT_PLAN SC-5) — the same generic service
 	// over the sidechat roots (<dataDir>/agent-sidechat/skills + the built-in
-	// asset root): the sidechat kind serves its own (today empty) library, and
+	// asset root): the sidechat kind serves its own library, and
 	// a skill pinned in a sidechat thread resolves from it, never another
 	// kind's roots.
 	const sidechatSkillService = new SkillLibraryService(

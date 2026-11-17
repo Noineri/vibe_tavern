@@ -216,10 +216,8 @@ registerAgentKind(kind);
 // ─── Skill roots (SC-5) ─────────────────────────────────────────────────────
 
 /**
- * The manifest used to LOCATE the sidechat skills root. The built-in catalog
- * is intentionally EMPTY today (SC-5 ships the ROOT, not content — skill
- * authoring is a later, owner-visible decision), so the locator is the
- * root's README stub rather than a bundled SKILL.md — it rides the same
+ * The stable asset used to LOCATE the sidechat skills root, independently
+ * of the individual skills shipped in it. The root's README rides the same
  * candidate ladder {@link resolvePromptAssetPath} uses for every prompt
  * asset (source assets → exe-adjacent → out), the exact pattern
  * `agent-script/skills/README.md` established (AS-8d1).

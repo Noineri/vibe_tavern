@@ -46,6 +46,7 @@ import type {
   ExperienceCopilotContextLink,
   ExperienceCopilotMessageWire,
   ExperienceCopilotThreadWire,
+  SkillCatalogEntryDto,
 } from "@vibe-tavern/api-contracts";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import {
@@ -98,6 +99,7 @@ interface RouterState {
   newSession: ExperienceCopilotThreadWire;
   /** SC-23d: the pinned-context links served by GET/PATCH …/context-links. */
   contextLinks: ExperienceCopilotContextLink[];
+  skills?: SkillCatalogEntryDto[];
   /** Park writes at the fetch boundary to reproduce pin/send ordering. */
   contextLinkWriteGates?: Promise<void>[];
   streamContextLinks?: ExperienceCopilotContextLink[][];
@@ -118,6 +120,9 @@ const fetchRouter = mock(
   shellRouter({
     agentChats: router,
     custom: ({ path, method, init }) => {
+      if (method === "GET" && path.endsWith("/api/copilot/skills")) {
+        return jsonResponse({ entries: router.skills ?? [], errors: [] });
+      }
       // NOTE: the gateway base resolves to "/null" under happy-dom (unset env
       // falls back to `String(null)` in build-config) — route on path SUFFIXES,
       // never exact equality.
@@ -274,6 +279,7 @@ beforeEach(() => {
   router.sessions = [];
   router.newSession = chatThread({ id: "sidechat-thread-new" });
   router.contextLinks = [];
+  router.skills = [];
   fetchRouter.mockClear();
 });
 
@@ -734,6 +740,28 @@ function otherTransport(): AgentHostTransport {
 }
 
 describe("sidechat-host — prompt preset pins (SC-23d)", () => {
+  for (const isMobile of [false, true]) {
+    it(`offers and pins the sidechat's own skills through @ (${isMobile ? "mobile" : "desktop"})`, async () => {
+      mobileOverride = isMobile;
+      router.skills = [{ id: "continuity-check", source: "builtin", name: "continuity-check", description: "Check story continuity.", manifestPath: "continuity-check/SKILL.md", shadowsBuiltin: false }];
+      router.activeThread = chatThread({ id: "sidechat-thread-1" });
+      const { getByTestId } = render(withIsolatedI18n(<AgentShell kind={SIDECHAT_AGENT_KIND} owner={CHAT_OWNER} isMobile={isMobile} />));
+      await flushSessionLoad();
+
+      const ta = openMention(getByTestId, "@continuity");
+      await waitFor(() => expect(mentionOptions()).toHaveLength(1));
+      expect(mentionOptions()[0]?.textContent).toContain("continuity-check");
+      expect(mentionOptions()[0]?.textContent).toContain("copilot_mention_type_skill");
+      const skillCalls = fetchRouter.mock.calls.map(([input]) => new URL(String(input), "http://gateway.test"));
+      expect(skillCalls.some((url) => url.pathname.endsWith("/api/copilot/skills") && url.searchParams.get("kind") === SIDECHAT_AGENT_KIND)).toBe(true);
+      expect(skillCalls.some((url) => url.pathname.endsWith("/api/coauthor/skills"))).toBe(false);
+
+      fireEvent.keyDown(ta, { key: "Enter" });
+      await waitFor(() => expect(router.contextLinks).toEqual([{ targetType: "skill", targetId: "continuity-check" }]));
+      expect(getByTestId("copilot-context-pill-skill-continuity-check").textContent).toContain("continuity-check");
+    });
+  }
+
   function renderSidechat(links: ExperienceCopilotContextLink[] = []) {
     router.activeThread = { ...chatThread({ id: "sidechat-thread-1" }), contextLinks: links };
     return render(

@@ -230,6 +230,7 @@ export function shellRouter(
 			if (method === "GET" && path.endsWith("/api/lorebooks/all")) return jsonResponse([]);
 			if (method === "GET" && path.endsWith("/api/scripts/all")) return jsonResponse([]);
 			if (method === "GET" && path.endsWith("/api/coauthor/skills")) return jsonResponse({ entries: [], errors: [] });
+			if (method === "GET" && path.endsWith("/api/copilot/skills")) return jsonResponse({ entries: [], errors: [] });
 			if (method === "GET" && path.endsWith("/model-favorites")) return jsonResponse([]);
 		}
 		return jsonResponse({ error: { message: `Unhandled fetch in test: ${method} ${path}` } }, 500);

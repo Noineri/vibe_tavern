@@ -208,7 +208,7 @@ const fetchRouter = mock(
       if (method === "GET" && path.endsWith("/api/personas")) return jsonResponse([]);
       if (method === "GET" && path.endsWith("/api/lorebooks/all")) return jsonResponse([]);
       if (method === "GET" && path.endsWith("/api/scripts/all")) return jsonResponse([]);
-      if (method === "GET" && path.endsWith("/api/coauthor/skills")) return jsonResponse({ entries: SKILL_CATALOG_ENTRIES, errors: [] });
+      if (method === "GET" && path.endsWith("/api/copilot/skills")) return jsonResponse({ entries: SKILL_CATALOG_ENTRIES, errors: [] });
       // PM-6: the shell's useAgentPlan fetches the script-owned plan once per
       // scriptId (module-level cache in use-agent-plan.ts — one GET per unique
       // id per process, which is exactly what the apiCalls assertions below see).
@@ -2857,6 +2857,9 @@ describe("ExperienceCopilotShell — pinned context (CX-6)", () => {
 
     // The pill resolves "My Skill" from the mounted catalog's skills entry.
     await waitFor(() => expect(getByTestId("copilot-context-pill-skill-s1").textContent).toContain("My Skill"));
+    const catalogRequests = fetchRouter.mock.calls.map(([input]) => new URL(String(input), "http://gateway.test"));
+    expect(catalogRequests.some((url) => url.pathname.endsWith("/api/copilot/skills") && url.searchParams.get("kind") === "experience")).toBe(true);
+    expect(catalogRequests.some((url) => url.pathname.endsWith("/api/coauthor/skills"))).toBe(false);
   });
 
   it("@-pick PATCHes the appended link and shows the new pill", async () => {

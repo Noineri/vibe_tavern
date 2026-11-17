@@ -28,10 +28,10 @@
  *   beside the RP chat, and can search THIS chat's branch).
  * - the `types` enum carries `rp-message` and NOT `skill`: the sidechat's
  *   session indexes the branch's RP messages (current model-facing text) and
- *   no Co-Author skills (its own skills come through `@` pins, SC-5).
+ *   no Co-Author skills (its own skills use the separate catalog/read channel).
  * - `read_context_item`'s type enum carries `rp-message` (read = the message
- *   plus its immediate neighbours); there is no `read_skill_file` note — that
- *   tool belongs to the Co-Author, not this kind.
+ *   plus its immediate neighbours); skill files use `read_skill_file` rather
+ *   than this entity-search channel.
  */
 
 import { tool, type ToolSet } from "ai";

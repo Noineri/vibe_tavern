@@ -61,6 +61,9 @@ describe("shellRouter", () => {
 		expect((await GET("/api/scripts/all")).status).toBe(200);
 		const skills = await (await GET("/api/coauthor/skills")).json();
 		expect(skills).toEqual({ entries: [], errors: [] });
+		for (const kind of ["experience", "script", "sidechat-ooc"]) {
+			expect(await (await GET(`/api/copilot/skills?kind=${kind}`)).json()).toEqual({ entries: [], errors: [] });
+		}
 		expect((await GET("/api/provider-profiles/p1/model-favorites")).status).toBe(200);
 		const unhandled = await GET("/api/nope");
 		expect(unhandled.status).toBe(500);
