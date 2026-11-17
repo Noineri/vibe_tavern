@@ -911,6 +911,44 @@ describe("ChatStore — insights config (INS-1b)", () => {
     const reloaded = await store.getById(chat.id);
     expect(reloaded?.insightsConfig).toEqual(normalizeInsightsConfig({ objectiveEnabled: false }));
   });
+
+  test("storyPlanEnabled round-trips on createChat/getById, keeps explicit false, and toggles cleanly via updateInsightsConfig (DK-12b)", async () => {
+    const enabledOnCreate = await store.createChat({
+      characterId: "char_1",
+      title: "story-on",
+      promptPresetId: "preset_1",
+      insightsConfig: normalizeInsightsConfig({ storyPlanEnabled: true, trackerEnabled: true }),
+    });
+    expect(enabledOnCreate.insightsConfig.storyPlanEnabled).toBe(true);
+    expect((await store.getById(enabledOnCreate.id))?.insightsConfig).toEqual(
+      normalizeInsightsConfig({ storyPlanEnabled: true, trackerEnabled: true }),
+    );
+
+    const explicitOff = await store.createChat({
+      characterId: "char_1",
+      title: "story-off",
+      promptPresetId: "preset_1",
+      insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, storyPlanEnabled: false }),
+    });
+    const rawRow = db.select().from(schema.chats).where(eq(schema.chats.id, explicitOff.id)).get();
+    expect(JSON.parse(rawRow!.insightsConfigJson)).toMatchObject({ storyPlanEnabled: false, objectiveEnabled: true });
+    expect((await store.getById(explicitOff.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+
+    // Toggle on then back off without losing unrelated flags.
+    const turnedOn = await store.updateInsightsConfig(explicitOff.id, {
+      insightsConfig: { ...explicitOff.insightsConfig, storyPlanEnabled: true },
+    });
+    expect(turnedOn.insightsConfig.storyPlanEnabled).toBe(true);
+    expect(turnedOn.insightsConfig.objectiveEnabled).toBe(true);
+    expect((await store.getById(explicitOff.id))?.insightsConfig.storyPlanEnabled).toBe(true);
+
+    const turnedOff = await store.updateInsightsConfig(explicitOff.id, {
+      insightsConfig: { ...turnedOn.insightsConfig, storyPlanEnabled: false },
+    });
+    expect(turnedOff.insightsConfig.storyPlanEnabled).toBe(false);
+    expect(turnedOff.insightsConfig.objectiveEnabled).toBe(true);
+    expect((await store.getById(explicitOff.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+  });
 });
 
 describe("ChatStore — scene tracker config (SCN-2)", () => {

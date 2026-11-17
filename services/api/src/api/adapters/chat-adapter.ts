@@ -629,11 +629,12 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 
 		// Toggle PATCH: shallow-merge onto the current config, preserving the
 		// tracker sub-object and every other key (the store replaces wholesale).
-		if (patch && (patch.objectiveEnabled !== undefined || patch.trackerEnabled !== undefined || patch.diceEnabled !== undefined || patch.diceMode !== undefined || patch.diceScriptIds !== undefined || patch.diceActorBindings !== undefined)) {
+		if (patch && (patch.objectiveEnabled !== undefined || patch.trackerEnabled !== undefined || patch.storyPlanEnabled !== undefined || patch.diceEnabled !== undefined || patch.diceMode !== undefined || patch.diceScriptIds !== undefined || patch.diceActorBindings !== undefined)) {
 			const merged = {
 				...existing.insightsConfig,
 				...(patch.objectiveEnabled !== undefined ? { objectiveEnabled: patch.objectiveEnabled } : {}),
 				...(patch.trackerEnabled !== undefined ? { trackerEnabled: patch.trackerEnabled } : {}),
+				...(patch.storyPlanEnabled !== undefined ? { storyPlanEnabled: patch.storyPlanEnabled } : {}),
 				...(patch.diceEnabled !== undefined ? { diceEnabled: patch.diceEnabled } : {}),
 				...(patch.diceMode !== undefined ? { diceMode: patch.diceMode } : {}),
 				// diceScriptIds: null returns to inherit, an array sets the override,

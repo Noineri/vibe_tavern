@@ -66,6 +66,7 @@ import {
   withStoryClockFields,
   type AgentPlan,
   type AgentPlanOwner,
+  type InsightsConfig,
   type StoryDeck,
   type TrackerTemplate,
 } from "@vibe-tavern/domain";
@@ -145,6 +146,8 @@ export interface SidechatRecordProposalDeps {
     getById(chatId: string): Promise<Chat | null>;
     /** The shared (chat, branch) pair check's other half (`ChatBranchLookup`). */
     getBranches(chatId: string): Promise<ChatBranch[]>;
+    /** DK-12b: auto-enable `storyPlanEnabled` on story-plan / story-deck Accept. */
+    updateInsightsConfig(id: string, input: { insightsConfig?: InsightsConfig }): Promise<Chat>;
   };
   readonly agentPlans: {
     get(owner: AgentPlanOwner): Promise<AgentPlan | null>;
@@ -349,6 +352,19 @@ async function objectivePlanCompanion(
   return plan !== null ? { plan } : {};
 }
 
+/** DK-12b: accepting a story-plan or story-deck proposal auto-enables
+ *  `storyPlanEnabled` when currently off, leaving unrelated flags intact. */
+async function ensureStoryPlanEnabled(
+  deps: SidechatRecordProposalDeps,
+  chatId: string,
+): Promise<void> {
+  const chat = await deps.chats.getById(chatId);
+  if (!chat || chat.insightsConfig.storyPlanEnabled) return;
+  await deps.chats.updateInsightsConfig(chatId, {
+    insightsConfig: { ...chat.insightsConfig, storyPlanEnabled: true },
+  });
+}
+
 // ─── The one registry (G1) ───────────────────────────────────────────────────
 
 /**
@@ -452,6 +468,7 @@ export const SIDECHAT_RECORD_PROPOSAL_REGISTRY: Readonly<
       if (body.enableAutoCheck === true) {
         await deps.updateObjectiveConfig(chatId, { autoCheckFrequency: 1 });
       }
+      await ensureStoryPlanEnabled(deps, chatId);
       return { plan };
     },
     reject: async ({ deps, chatId, proposal }) => ({
@@ -518,6 +535,7 @@ export const SIDECHAT_RECORD_PROPOSAL_REGISTRY: Readonly<
         body: card.body,
       }));
       await deps.storyDecks.save(chatId, branchId, { cards: [...deck.cards, ...freshCards] });
+      await ensureStoryPlanEnabled(deps, chatId);
       // No companion — the bare `{ proposal }` response (the objective
       // handler's no-plan convention; the deck has no wire companion slot).
       return undefined;

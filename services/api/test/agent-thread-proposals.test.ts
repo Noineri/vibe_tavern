@@ -587,6 +587,60 @@ describe("POST /api/agent/threads/:threadId/proposals/:toolCallId/{apply,reject}
 		expect(state.autoCheckFrequency).toBe(0);
 	});
 
+	test("story-plan apply auto-enables storyPlanEnabled while preserving unrelated insightsConfig flags, and reject/failure leaves it off (DK-12b)", async () => {
+		const chat = await newPlainChat();
+		await stores.chats.updateInsightsConfig(chat.id, {
+			insightsConfig: {
+				...chat.insightsConfig,
+				storyPlanEnabled: false,
+				trackerEnabled: true,
+				diceEnabled: true,
+				diceMode: "immersive",
+			},
+		});
+		const branchId = chat.activeBranchId as string;
+
+		// Reject leaves storyPlanEnabled false.
+		const rejSeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_PLAN_TOOL_NAME,
+			makeStoryPlanProposal("tc_plan_dk12b_rej", branchId, PLAN),
+		);
+		expect((await post(rejectUrl(rejSeed.threadId, rejSeed.toolCallId))).status).toBe(200);
+		expect((await stores.chats.getById(chat.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+
+		// Invalid plan (422) leaves storyPlanEnabled false.
+		const badSeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_PLAN_TOOL_NAME,
+			makeStoryPlanProposal("tc_plan_dk12b_bad", branchId, {
+				goal: "X",
+				constraints: [],
+				tasks: [
+					{ id: "t1", title: "One", body: "", status: "active" },
+					{ id: "t2", title: "Two", body: "", status: "active" },
+				],
+			}),
+		);
+		expect((await post(applyUrl(badSeed.threadId, badSeed.toolCallId))).status).toBe(422);
+		expect((await stores.chats.getById(chat.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+
+		// Accept turns storyPlanEnabled true while keeping tracker/dice/auto-projected objective flags intact.
+		const applySeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_PLAN_TOOL_NAME,
+			makeStoryPlanProposal("tc_plan_dk12b_ok", branchId, PLAN),
+		);
+		const applyRes = await post(applyUrl(applySeed.threadId, applySeed.toolCallId));
+		expect(applyRes.status).toBe(200);
+		const updated = (await stores.chats.getById(chat.id))!.insightsConfig;
+		expect(updated.storyPlanEnabled).toBe(true);
+		expect(updated.objectiveEnabled).toBe(true);
+		expect(updated.trackerEnabled).toBe(true);
+		expect(updated.diceEnabled).toBe(true);
+		expect(updated.diceMode).toBe("immersive");
+	});
+
 	test("story-plan apply with enableAutoCheck turns the tracker's auto-check on (A6: frequency 1)", async () => {
 		const chat = await newTrackerChat(true);
 		const branchId = chat.activeBranchId as string;
@@ -944,6 +998,53 @@ describe("story-deck apply — append with fresh ids through the registry (DK-5a
 		// (the thread's OWN branch) is untouched.
 		expect(await rowStatus(foreign.threadId, foreign.toolCallId)).toBe("pending");
 		expect((await storedDeck(chat))?.cards ?? []).toEqual([]);
+	});
+
+	test("story-deck apply auto-enables storyPlanEnabled while keeping unrelated flags untouched, and reject/404 leaves it false (DK-12b)", async () => {
+		const chat = await newPlainChat();
+		await stores.chats.updateInsightsConfig(chat.id, {
+			insightsConfig: {
+				...chat.insightsConfig,
+				storyPlanEnabled: false,
+				objectiveEnabled: false,
+				trackerEnabled: true,
+				diceEnabled: true,
+				diceMode: "immersive",
+			},
+		});
+		const branchId = chat.activeBranchId as string;
+
+		// Reject does NOT turn storyPlanEnabled on.
+		const rejSeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_DECK_TOOL_NAME,
+			makeDeckProposal("tc_deck_dk12b_rej", branchId, PROPOSED_CARDS),
+		);
+		expect((await post(rejectUrl(rejSeed.threadId, rejSeed.toolCallId))).status).toBe(200);
+		expect((await stores.chats.getById(chat.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+
+		// Foreign target branch (404) does NOT turn storyPlanEnabled on.
+		const foreignSeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_DECK_TOOL_NAME,
+			makeDeckProposal("tc_deck_dk12b_foreign", "branch_missing", PROPOSED_CARDS),
+		);
+		expect((await post(applyUrl(foreignSeed.threadId, foreignSeed.toolCallId))).status).toBe(404);
+		expect((await stores.chats.getById(chat.id))?.insightsConfig.storyPlanEnabled).toBe(false);
+
+		// Accept turns storyPlanEnabled on while leaving objectiveEnabled=false and tracker/dice flags untouched.
+		const okSeed = await seedRecordProposal(
+			chat,
+			SIDECHAT_PROPOSE_DECK_TOOL_NAME,
+			makeDeckProposal("tc_deck_dk12b_ok", branchId, PROPOSED_CARDS),
+		);
+		expect((await post(applyUrl(okSeed.threadId, okSeed.toolCallId))).status).toBe(200);
+		const updated = (await stores.chats.getById(chat.id))!.insightsConfig;
+		expect(updated.storyPlanEnabled).toBe(true);
+		expect(updated.objectiveEnabled).toBe(false);
+		expect(updated.trackerEnabled).toBe(true);
+		expect(updated.diceEnabled).toBe(true);
+		expect(updated.diceMode).toBe("immersive");
 	});
 });
 
