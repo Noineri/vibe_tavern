@@ -224,6 +224,8 @@ describe("agent run events feature", () => {
     // shared workspace data tree instead of an isolated fixture.
     const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-run-events-"));
     const stores = await createStoreContainer(":memory:", dataRoot);
+    // Pin this real adapter fixture; the isolation case below constructs different stores.
+    expect(stores.content.fileStore.dataRoot).toBe(resolve(dataRoot));
     await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
     const adapter = new ExperienceCopilotAdapter(stores);
     const h = setup(adapter.agentRuns);
