@@ -35,6 +35,13 @@ import type { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonst
 import type { streamProviderExecutor } from "../src/infrastructure/ai/stream-provider-executor.js";
 import type { StreamTextPart } from "./provider-boundary-test-builders.js";
 import { makeSidechatProviderProfile, makeStreamTextDouble } from "./provider-boundary-test-builders.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
+
+// TS-7: seed capability-bearing cached models (beforeAll below) so the fake RP
+// endpoint's /models discovery is never attempted, and prove it — a caught
+// fetch error is not a no-network assertion, so any attempt at the fake host
+// fails the suite.
+guardModelDiscovery("rp-provider.invalid");
 
 // ════════════════════════════════════════════════════════════════════════════
 // DMT-24 (director message tools) — an allowed `request_message_swipe` runs
@@ -205,6 +212,14 @@ beforeAll(async () => {
 		maxTokens: 512,
 		bindPerModel: false,
 	});
+	// TS-7: the fixture's single effective model ("test-model" — the profile
+	// default; no overrides anywhere in the suite), seeded with explicit
+	// capabilities so resolveCachedModels (every send/regenerate's reply-media
+	// resolution) serves from the cache instead of attempting a REAL /models
+	// discovery fetch at the fake endpoint.
+	await stores.providers.saveCachedModels(providerRow.id, [
+		{ modelSlug: "test-model", modelName: "Test model", contextLength: null, capabilities: { vision: false } },
+	]);
 	await profiles.activateProviderProfile(providerRow.id);
 	runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => profiles.resolveActiveProviderProfile() });
 	const created = await runtime.character.createFromScratch({
