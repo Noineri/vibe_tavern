@@ -181,13 +181,12 @@ function AgentShellSession({
   const detailSource = shellFeed.detailSource;
   const planOwner = host.planOwner?.({ owner });
   const agentPlan = useAgentPlan(planOwner);
-  // DR-9 (P1): the DESKTOP sidechat panel drops its plan section — the story
-  // plan's desktop presentation becomes the chat column's strip (DR-11); the
-  // mobile sidechat pane keeps the section (the phone's strip lives in the
-  // Chat pane, mockup §9). One pane prop from here — the pane itself stays
-  // viewport-agnostic; script/mini-app owners (kind "script") keep their
-  // section on both viewports.
-  const showPlanSection = !(planOwner?.kind === "chatBranch" && !isMobile);
+  // DK-13a: StoryPlanStrip in PlayModeChatPane is the single owner of `chatBranch`
+  // plans on both desktop and phone, so mobile sidechat drops its duplicate
+  // AgentPlanSection; script/mini-app owners (kind "script") keep their section
+  // on both viewports. The shell still loads `useAgentPlan(planOwner)` for
+  // starter/handoff awareness.
+  const showPlanSection = planOwner?.kind !== "chatBranch";
 
   // Characters come from the live snapshot store (already app-wide); the other
   // four catalog sources are fetched ONCE per shell mount (best-effort — a

@@ -352,6 +352,16 @@ describe("AgentShell plan section from the host (SC-0i)", () => {
 		expect(planUrls.some((url) => url.includes("/api/scripts/sc0i-shell-script/agent-plan"))).toBe(true);
 	});
 
+	it("a script host with planOwner still renders the panel on mobile (DK-13a)", async () => {
+		const { getByTestId } = render(
+			withIsolatedI18n(
+				<AgentShell kind="sc0i-plan-host" owner={{ kind: "script", scriptId: "sc0i-shell-script-mobile" }} isMobile />,
+			),
+		);
+		await waitFor(() => expect(getByTestId("agent-plan-panel")).toBeDefined());
+		expect(planUrls.some((url) => url.includes("/api/scripts/sc0i-shell-script-mobile/agent-plan"))).toBe(true);
+	});
+
 	it("a host without planOwner performs no plan fetch and renders no plan block", async () => {
 		const { getByTestId, queryByTestId } = render(
 			withIsolatedI18n(
@@ -467,16 +477,14 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 	it("hidden while the branch plan has events (tasks); the host's four starters stay", async () => {
 		dr7ChatProfileId = null;
 		dr7Plan = PLAN; // one task = one story event
-		// DR-9 (P1) moved this pin to MOBILE: the desktop sidechat no longer
-		// renders the plan section (the strip, DR-11, becomes its home), so the
-		// panel-mounted anchor below lives in the mobile «Сайдчат» pane.
+		// DK-13a: mobile sidechat no longer mounts a duplicate AgentPlanSection
+		// in AgentChatPane, while still loading useAgentPlan(planOwner) so the
+		// hand-off row hides once the branch plan with a task resolves.
 		const { getByTestId, queryByTestId } = renderSidechat("planned", true);
-		// Terminal state: the plan PANEL mounts once the branch plan with a
-		// task lands — only then is the row's absence stable (before it, the
-		// still-empty cache would render the row).
-		await waitFor(() => expect(getByTestId("agent-plan-panel")).toBeDefined());
+		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-planned"))).toBe(true));
 		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap"));
-		expect(queryByTestId("agent-handoff-row")).toBeNull();
+		await waitFor(() => expect(queryByTestId("agent-handoff-row")).toBeNull());
+		expect(queryByTestId("agent-plan-panel")).toBeNull();
 		expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap");
 		expect(getByTestId("agent-starter-1").textContent).toBe("agent_starter_sidechat_feelings");
 		expect(getByTestId("agent-starter-2").textContent).toBe("agent_starter_sidechat_twists");
@@ -528,35 +536,32 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 	});
 });
 
-// ─── DR-9 (P1): the sidechat plan section is desktop-hidden only ───────────
-// The REAL sidechat host on a chat+branch owner: the DESKTOP sidechat panel
-// drops its plan section (the story plan's desktop home becomes the chat
-// column's strip, DR-11); the MOBILE «Сайдчат» pane keeps it (mockup §9 —
-// the phone's strip lives in the «Чат» pane). Script hosts keep their
-// section on both viewports (pinned by the SC-0i describe above).
-describe("AgentShell sidechat plan section (DR-9 P1)", () => {
+// ─── DK-13a (supersedes DR-9 P1): chatBranch omits AgentPlanSection everywhere
+// StoryPlanStrip in PlayModeChatPane is the single owner on both desktop and
+// phone, so AgentShell hides `agent-plan-panel` for `chatBranch` on BOTH
+// viewports (preventing mobile duplication) while still fetching the plan for
+// starter/handoff awareness. Script hosts keep their section on both viewports.
+describe("AgentShell sidechat plan section deduplication (DK-13a)", () => {
 	// Same shape as the DR-7 suite's ownerFor — local so this describe stands
 	// alone (per-test owners: `useAgentPlan`'s cache is keyed by owner).
 	function p1Owner(branchId: string) {
 		return { kind: "chat" as const, chatId: `dr7-chat-${branchId}`, branchId, agentKind: "sidechat-ooc" };
 	}
 
-	it("hidden on desktop, kept on mobile — same host, same plan", async () => {
+	it("omits AgentPlanSection on both desktop and mobile for chatBranch while still loading the plan", async () => {
 		dr7ChatProfileId = null;
 		dr7Plan = PLAN; // one task = one story event (the plan is fetched on both)
 
 		const desktop = render(withIsolatedI18n(<AgentShell kind="sidechat-ooc" owner={p1Owner("p1-desktop")} isMobile={false} />));
-		// Settle: the loaded-session branch (the input) plus the plan GET
-		// having been issued; the desktop pane's absence is prop-gated (the
-		// section is unmounted), so it cannot race the fetch.
 		await waitFor(() => expect(desktop.getByTestId("copilot-chat-input")).toBeDefined());
 		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-p1-desktop"))).toBe(true));
 		expect(desktop.queryByTestId("agent-plan-panel")).toBeNull();
 		desktop.unmount();
 
 		const mobile = render(withIsolatedI18n(<AgentShell kind="sidechat-ooc" owner={p1Owner("p1-mobile")} isMobile />));
-		// Terminal state: the panel mounts once the branch plan lands.
-		await waitFor(() => expect(mobile.getByTestId("agent-plan-panel")).toBeDefined());
+		await waitFor(() => expect(mobile.getByTestId("copilot-chat-input")).toBeDefined());
+		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-p1-mobile"))).toBe(true));
+		expect(mobile.queryByTestId("agent-plan-panel")).toBeNull();
 		mobile.unmount();
 	});
 });

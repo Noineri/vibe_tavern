@@ -32,6 +32,7 @@ import type { ExperienceConfigUpdateRequest } from "../../../api/types.js";
 type InsightsConfigPatch = {
   objectiveEnabled?: boolean;
   trackerEnabled?: boolean;
+  storyPlanEnabled?: boolean;
   diceEnabled?: boolean;
   diceMode?: "normal" | "immersive";
   diceScriptIds?: string[] | null;
@@ -39,13 +40,13 @@ type InsightsConfigPatch = {
 };
 
 /** Pending mutation lock. The `which` field discriminates the two independent
- *  write paths: the original insights-config PATCH (objective/tracker/dice) and
+ *  write paths: the original insights-config PATCH (objective/tracker/storyPlan/dice) and
  *  the Experience config PATCH (a separate endpoint, NOT insightsConfig). One
  *  mutation in flight locks ALL feature rows so rapid/concurrent responses
  *  cannot overwrite each other; feature rows never dim while the network is in
  *  flight. */
 type Pending =
-  | { chatId: ChatId; which: "objective" | "tracker" | "dice"; patch: InsightsConfigPatch }
+  | { chatId: ChatId; which: "objective" | "tracker" | "storyPlan" | "dice"; patch: InsightsConfigPatch }
   | { chatId: ChatId; branchId: string; which: "experience"; patch: ExperienceConfigUpdateRequest };
 
 // Fail-closed normalization of the DB config row's broad string fields into the
@@ -149,6 +150,9 @@ export function InsightsPanel() {
     ?? activeChat.insightsConfig.objectiveEnabled;
   const trackerEnabled = pendingPatch?.trackerEnabled
     ?? activeChat.insightsConfig.trackerEnabled;
+  const storyPlanEnabled = Boolean(
+    pendingPatch?.storyPlanEnabled ?? activeChat.insightsConfig.storyPlanEnabled,
+  );
   const diceEnabled = pendingPatch?.diceEnabled
     ?? activeChat.insightsConfig.diceEnabled;
   const diceMode = pendingPatch?.diceMode
@@ -234,7 +238,7 @@ export function InsightsPanel() {
     setTemplateConfirm("save");
   }
 
-  async function persist(patch: InsightsConfigPatch, which: "objective" | "tracker" | "dice") {
+  async function persist(patch: InsightsConfigPatch, which: "objective" | "tracker" | "storyPlan" | "dice") {
     if (pending) return;
     setPending({ chatId, which, patch });
     try {
@@ -323,6 +327,14 @@ export function InsightsPanel() {
       />
       {trackerEnabled && <TrackerConfig chatId={chatId} />}
       <FeatureToggleRow
+        icon={<Ic.listCheck />}
+        title={t("insights_story_plan_title")}
+        desc={t("insights_story_plan_desc")}
+        checked={storyPlanEnabled}
+        disabled={pending !== null}
+        onChange={(v) => void persist({ storyPlanEnabled: v }, "storyPlan")}
+      />
+      <FeatureToggleRow
         icon={<Ic.dice />}
         title={t("insights_dice_title")}
         desc={t("insights_dice_desc")}
@@ -363,7 +375,7 @@ export function InsightsPanel() {
           pending={pending !== null}
         />
       )}
-      {!objectiveEnabled && !trackerEnabled && !diceEnabled && !experienceEnabled && (
+      {!objectiveEnabled && !trackerEnabled && !storyPlanEnabled && !diceEnabled && !experienceEnabled && (
         <p className="px-1 pt-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-relaxed text-t4">
           {t("insights_coming_soon_hint")}
         </p>
@@ -417,7 +429,7 @@ function FeatureToggleRow({ icon, title, desc, checked, disabled, onChange }: {
         <div className="mt-0.5 font-ui text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t3">{desc}</div>
       </div>
       <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-        <Toggle checked={checked} onChange={onChange} disabled={disabled} />
+        <Toggle checked={checked} onChange={onChange} disabled={disabled} aria-label={title} />
       </div>
     </div>
   );
