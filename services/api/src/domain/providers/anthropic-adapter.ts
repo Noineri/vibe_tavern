@@ -16,6 +16,7 @@ import {
 	PROBE_TIMEOUT_MS,
 	MODEL_LIST_TIMEOUT_MS,
 	TEST_CHAT_TIMEOUT_MS,
+	openRouterHeadersForEndpoint,
 	tryParseUrl,
 	wrapProviderNetworkError,
 	type ProviderConnectionInput,
@@ -44,6 +45,7 @@ export async function probeAnthropicConnection(input: ProbeInput): Promise<Provi
 	const headers: Record<string, string> = {
 		Accept: "application/json",
 		"anthropic-version": "2023-06-01",
+		...(openRouterHeadersForEndpoint(baseUrl) ?? {}),
 	};
 	if (input.apiKey) {
 		headers["x-api-key"] = input.apiKey;
@@ -89,6 +91,7 @@ export async function testAnthropicChat(input: ProviderConnectionInput): Promise
 				"Content-Type": "application/json",
 				"anthropic-version": "2023-06-01",
 				...(input.apiKey ? { "x-api-key": input.apiKey } : {}),
+				...(openRouterHeadersForEndpoint(baseUrl) ?? {}),
 			},
 			body: JSON.stringify({
 				model: input.model,
@@ -148,6 +151,7 @@ export async function listAnthropicModels(input: ListModelsInput): Promise<Provi
 			headers: {
 				Accept: "application/json",
 				...(input.apiKey ? { "x-api-key": input.apiKey, "anthropic-version": "2023-06-01" } : {}),
+				...(openRouterHeadersForEndpoint(baseUrl) ?? {}),
 			},
 			signal: controller.signal,
 		});
@@ -195,9 +199,11 @@ export const anthropicProtocol: ProtocolAdapter = {
 	resolveModel(profile, model, fetch?: ProviderFetch) {
 		const endpoint = (profile.endpoint || "").replace(/\/+$/, "");
 		const apiKey = profile.apiKey ?? "";
+		const openRouterHeaders = endpoint ? openRouterHeadersForEndpoint(endpoint) : undefined;
 		const provider = createAnthropic({
 			apiKey: apiKey || "not-needed",
 			baseURL: endpoint || undefined,
+			...(openRouterHeaders ? { headers: openRouterHeaders } : {}),
 			...(fetch ? { fetch } : {}),
 		});
 		return provider(model);

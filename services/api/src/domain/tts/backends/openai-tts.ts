@@ -381,7 +381,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
         `${cfg.endpoint}/audio/speech`,
         {
           method: "POST",
-          headers: buildHeaders(cfg.apiKey, true),
+          headers: buildHeaders(cfg.apiKey, true, cfg.endpoint),
           body: JSON.stringify(body),
           // TPE-16: chain the caller's abort signal (stop button →
           // client disconnect → here). Deliberately NO timeout signal —
@@ -408,7 +408,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
         url,
         {
           method: "GET",
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal: AbortSignal.timeout(TTS_VOICE_LIST_TIMEOUT_MS),
         },
         "model list",
@@ -521,7 +521,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
             url,
             {
               method: "GET",
-              headers: buildHeaders(cfg.apiKey),
+              headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
               signal: AbortSignal.timeout(TTS_VOICE_LIST_TIMEOUT_MS),
             },
             "voice list",
@@ -556,7 +556,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
       if (siliconflow) {
         try {
           const response = await fetch(`${cfg.endpoint}/audio/voice/list`, {
-            headers: buildHeaders(cfg.apiKey),
+            headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
             signal: AbortSignal.timeout(TTS_VOICE_LIST_TIMEOUT_MS),
           });
           if (response.ok) {
@@ -571,7 +571,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
       }
       try {
         const voicesResponse = await fetch(`${cfg.endpoint}/audio/voices`, {
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal: AbortSignal.timeout(TTS_VOICE_LIST_TIMEOUT_MS),
         });
         if (voicesResponse.ok) {
@@ -590,7 +590,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
         // to null — the manual voice input floor stays honest.
         if (kind === "plain") {
           const libraryResponse = await fetch(`${cfg.endpoint}/voices`, {
-            headers: buildHeaders(cfg.apiKey),
+            headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
             signal: AbortSignal.timeout(TTS_VOICE_LIST_TIMEOUT_MS),
           });
           if (libraryResponse.ok) {
@@ -658,7 +658,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
         try {
           response = await fetch(`${cfg.endpoint}/uploads/audio/voice`, {
             method: "POST",
-            headers: buildHeaders(cfg.apiKey),
+            headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
             body: form,
             signal: AbortSignal.timeout(TTS_CLONE_TIMEOUT_MS),
           });
@@ -702,7 +702,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
       try {
         response = await fetch(`${cfg.endpoint}/voices`, {
           method: "POST",
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           body: form,
           signal: AbortSignal.timeout(TTS_CLONE_TIMEOUT_MS),
         });
@@ -734,7 +734,7 @@ export const openAiCompatTtsFactory: TtsBackendFactory = (config) => {
     async probe(): Promise<TtsProbeResult> {
       try {
         const response = await fetch(`${cfg.endpoint}/models`, {
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         });
         if (!response.ok) {

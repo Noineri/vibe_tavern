@@ -11,6 +11,7 @@ import type { AssistantContent, LanguageModel, ModelMessage, ToolCallPart, ToolC
 import type { JSONSchema7 } from "@ai-sdk/provider";
 import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_TYPE, normalizeProviderType, resolveNativeTextCompletion, type CoauthorTransport, type GenerationMode, type ProviderType, log } from "@vibe-tavern/domain";
 import { resolveProtocol } from "../../domain/providers/protocol-registry.js";
+import { openRouterHeadersForEndpoint } from "../../domain/providers/provider-transport.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
 import type { CompletionFormatHandoff } from "../../domain/providers/protocol-types.js";
 import { generationFormatToTemplate, DEFAULT_COMPLETION_TEMPLATE } from "../../domain/providers/completion-prompt.js";
@@ -145,9 +146,12 @@ function resolveResponsesModel(
 ): LanguageModel {
   const endpoint = (profile.endpoint || "").replace(/\/+$/, "");
   const apiKey = profile.apiKey ?? "";
+  const baseURL = endpoint || "https://api.openai.com/v1";
+  const openRouterHeaders = openRouterHeadersForEndpoint(baseURL);
   const provider = createOpenAI({
     apiKey: apiKey || "not-needed",
-    baseURL: endpoint || "https://api.openai.com/v1",
+    baseURL,
+    ...(openRouterHeaders ? { headers: openRouterHeaders } : {}),
     // Inject the proxy-aware fetch so the Responses transport honors the
     // profile's proxy policy; omit when direct to keep the SDK's default fetch.
     ...(fetch ? { fetch } : {}),

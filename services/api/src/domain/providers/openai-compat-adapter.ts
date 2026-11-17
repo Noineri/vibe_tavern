@@ -55,7 +55,7 @@ export async function probeOpenAiCompatibleConnection(input: ProbeInput): Promis
 		const doFetch: typeof fetch = input.fetch ?? fetch;
 		response = await doFetch(buildDefaultModelsUrl(baseUrl), {
 			method: "GET",
-			headers: buildHeaders(input.apiKey),
+			headers: buildHeaders(input.apiKey, false, baseUrl),
 			signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
 		});
 	} catch (error) {
@@ -84,7 +84,7 @@ export async function testOpenAiCompatChat(input: ProviderConnectionInput): Prom
 	try {
 		const response = await doFetch(`${baseUrl}/chat/completions`, {
 			method: "POST",
-			headers: buildHeaders(input.apiKey, true),
+			headers: buildHeaders(input.apiKey, true, baseUrl),
 			body: JSON.stringify({
 				model: input.model,
 				messages: [{ role: "user", content: "Hi" }],
@@ -153,7 +153,7 @@ export async function listOpenAiCompatModels(input: ListModelsInput): Promise<Pr
 	try {
 		response = await doFetch(url, {
 			method: "GET",
-			headers: buildHeaders(input.apiKey),
+			headers: buildHeaders(input.apiKey, false, baseUrl),
 			signal: controller.signal,
 		});
 		clearTimeout(timer);

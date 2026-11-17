@@ -189,7 +189,7 @@ export const openAiCompatSttFactory = (config: Record<string, unknown>): SttBack
           method: "POST",
           // buildHeaders without withBody sets no Content-Type — fetch fills
           // in the multipart boundary itself (same as the TTS clone upload).
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           body: form,
           signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
         },
@@ -229,7 +229,7 @@ export const openAiCompatSttFactory = (config: Record<string, unknown>): SttBack
         `${cfg.endpoint}/models?output_modalities=transcription`,
         {
           method: "GET",
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal: AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS),
         },
         "model list",
@@ -287,7 +287,7 @@ export const openAiCompatSttFactory = (config: Record<string, unknown>): SttBack
     async probe(): Promise<SttProbeResult> {
       try {
         const response = await fetch(`${cfg.endpoint}/models`, {
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
         });
         if (!response.ok) {

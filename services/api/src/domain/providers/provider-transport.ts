@@ -126,9 +126,37 @@ export function normalizeKoboldCppBaseUrl(baseUrl: string): string {
 // Fetch helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * OpenRouter App Attribution headers (verified against openrouter.ai/docs).
+ * Attached only when the target endpoint resolves to an `openrouter.ai` host.
+ */
+export const OPENROUTER_ATTRIBUTION_HEADERS = {
+	"HTTP-Referer": "https://github.com/Noineri/vibe_tavern",
+	"X-OpenRouter-Title": "Vibe Tavern",
+	"X-OpenRouter-Categories": "roleplay,creative-writing",
+} as const satisfies Record<string, string>;
+
+/** True when `endpoint` resolves to an HTTP(S) URL on `openrouter.ai` (or a subdomain). */
+export function isOpenRouterEndpoint(endpoint: string): boolean {
+	const trimmed = endpoint.trim();
+	if (!trimmed) return false;
+	const candidate = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+	const parsed = tryParseUrl(candidate);
+	if (!parsed) return false;
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+	const host = parsed.hostname.toLowerCase();
+	return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+}
+
+/** Return a fresh copy of OpenRouter attribution headers when `endpoint` targets
+ *  `openrouter.ai`, otherwise `undefined`. */
+export function openRouterHeadersForEndpoint(endpoint: string): Record<string, string> | undefined {
+	return isOpenRouterEndpoint(endpoint) ? { ...OPENROUTER_ATTRIBUTION_HEADERS } : undefined;
+}
+
 /** Builds the auth/content-type header record fetch accepts as-is (a plain
  *  string→string record is a HeadersInit in the bun/undici fetch types). */
-export function buildHeaders(apiKey: string, withBody = false): Record<string, string> {
+export function buildHeaders(apiKey: string, withBody = false, endpoint?: string): Record<string, string> {
 	const headers: Record<string, string> = {
 		Accept: "application/json",
 	};
@@ -137,6 +165,12 @@ export function buildHeaders(apiKey: string, withBody = false): Record<string, s
 	}
 	if (apiKey) {
 		headers.Authorization = `Bearer ${apiKey}`;
+	}
+	if (endpoint) {
+		const openRouterHeaders = openRouterHeadersForEndpoint(endpoint);
+		if (openRouterHeaders) {
+			Object.assign(headers, openRouterHeaders);
+		}
 	}
 	return headers;
 }

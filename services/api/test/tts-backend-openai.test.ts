@@ -992,4 +992,29 @@ describe("OpenAI-compatible TTS generate has no timeout ceiling (TPE-17)", () =>
     expect(result.mime).toBe("audio/mpeg");
     expect(observedSignal).toBeNull();
   });
+
+  test("attaches OpenRouter attribution headers only when endpoint targets openrouter.ai", async () => {
+    const { captured } = captureFetch(() => audioResponse());
+    const orBackend = openAiCompatTtsFactory({
+      endpoint: "https://openrouter.ai/api/v1",
+      apiKey: "sk-or-tts",
+      model: "openai/tts-1",
+    });
+    await orBackend.generate({ text: "Hello", voiceId: "alloy" });
+    const orHeaders = headersOf(captured()!.init);
+    expect(orHeaders["http-referer"]).toBe("https://github.com/Noineri/vibe_tavern");
+    expect(orHeaders["x-openrouter-title"]).toBe("Vibe Tavern");
+    expect(orHeaders["x-openrouter-categories"]).toBe("roleplay,creative-writing");
+
+    const localBackend = openAiCompatTtsFactory({
+      endpoint: "http://localhost:8880/v1",
+      apiKey: "sk-local",
+      model: "kokoro",
+    });
+    await localBackend.generate({ text: "Hello", voiceId: "af_bella" });
+    const localHeaders = headersOf(captured()!.init);
+    expect(localHeaders["http-referer"]).toBeUndefined();
+    expect(localHeaders["x-openrouter-title"]).toBeUndefined();
+    expect(localHeaders["x-openrouter-categories"]).toBeUndefined();
+  });
 });

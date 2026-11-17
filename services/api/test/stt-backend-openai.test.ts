@@ -252,4 +252,29 @@ describe("rosters + registration", () => {
     expect(typeof backend.probe).toBe("function");
     expect(typeof backend.dispose).toBe("function");
   });
+
+  test("attaches OpenRouter attribution headers only when endpoint targets openrouter.ai", async () => {
+    const { captured } = captureFetch(() => jsonResponse(200, { text: "hello" }));
+    const orBackend = openAiCompatSttFactory({
+      endpoint: "https://openrouter.ai/api/v1",
+      apiKey: "sk-or-stt",
+      model: "openai/whisper-1",
+    });
+    await orBackend.transcribe(Buffer.from([1, 2, 3]), { mime: "audio/mpeg" });
+    const orHeaders = headersOf(captured()!.init);
+    expect(orHeaders["http-referer"]).toBe("https://github.com/Noineri/vibe_tavern");
+    expect(orHeaders["x-openrouter-title"]).toBe("Vibe Tavern");
+    expect(orHeaders["x-openrouter-categories"]).toBe("roleplay,creative-writing");
+
+    const localBackend = openAiCompatSttFactory({
+      endpoint: "http://localhost:8000/v1",
+      apiKey: "sk-local",
+      model: "whisper-1",
+    });
+    await localBackend.transcribe(Buffer.from([1, 2, 3]), { mime: "audio/mpeg" });
+    const localHeaders = headersOf(captured()!.init);
+    expect(localHeaders["http-referer"]).toBeUndefined();
+    expect(localHeaders["x-openrouter-title"]).toBeUndefined();
+    expect(localHeaders["x-openrouter-categories"]).toBeUndefined();
+  });
 });

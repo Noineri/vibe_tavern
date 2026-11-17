@@ -303,7 +303,7 @@ export const openRouterImageGenFactory = (config: ImageGenAdapterConfig): ImageG
         `${cfg.endpoint}/chat/completions`,
         {
           method: "POST",
-          headers: buildHeaders(cfg.apiKey, true),
+          headers: buildHeaders(cfg.apiKey, true, cfg.endpoint),
           body: JSON.stringify({
             model,
             modalities: ["image", "text"],
@@ -379,7 +379,7 @@ export const openRouterImageGenFactory = (config: ImageGenAdapterConfig): ImageG
         `${cfg.endpoint}/models?output_modalities=image`,
         {
           method: "GET",
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal,
         },
         "model list",
@@ -401,7 +401,7 @@ export const openRouterImageGenFactory = (config: ImageGenAdapterConfig): ImageG
       try {
         const response = await cfg.fetch(`${cfg.endpoint}/models?output_modalities=image`, {
           method: "GET",
-          headers: buildHeaders(cfg.apiKey),
+          headers: buildHeaders(cfg.apiKey, false, cfg.endpoint),
           signal,
         });
         if (!response.ok) {
