@@ -1,3 +1,6 @@
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { LanguageModel, ModelMessage } from 'ai';
 import { createStoreContainer, deleteCopilotTurn } from '@vibe-tavern/db';
@@ -8,8 +11,9 @@ import { makeStreamTextDouble, type StreamTextCall, type StreamTextPart } from '
 
 // T2: real generic loop, store, patch writer, media step and gate. Only the
 // external model and vision-description calls are fake; DBs use the template.
-// Restore spies between tests and after the file; no fixed paths, global state,
-// sleeps, i18n initialization or platform/order assumptions.
+// Each fixture owns a unique mkdtemp data root (TS-4). Restore spies between
+// tests and after the file; no fixed paths, global state, sleeps, i18n
+// initialization or platform/order assumptions.
 const spies: Array<{ mockRestore(): void }> = [];
 function restore() { for (const spy of spies.splice(0)) spy.mockRestore(); }
 beforeEach(restore);
@@ -20,7 +24,8 @@ const image: Attachment = { id: 'image', assetId: 'image-asset', type: 'image', 
 const file: Attachment = { id: 'file', assetId: 'file-asset', type: 'file', name: 'notes.md', mimeType: 'text/markdown', sizeBytes: 12, tokenCount: 1200 };
 const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 async function fixture(hasVision = false, visionModel: string | null = null) {
-  const stores = await createStoreContainer(':memory:');
+  const dataRoot = await mkdtemp(join(tmpdir(), 'vt-agent-attachments-stream-'));
+  const stores = await createStoreContainer(':memory:', dataRoot);
   const profile = await stores.providers.create({ name: 'Test', providerPreset: 'openai_compat', endpoint: 'https://provider.invalid/v1', defaultModel: 'model', proxyMode: 'direct' });
   const thread = await stores.experienceCopilot.startNewSession('script');
   const store = stores.experienceCopilot;
@@ -58,7 +63,7 @@ async function fixture(hasVision = false, visionModel: string | null = null) {
     for await (const event of streamAgentTurn({ threadId: thread.id, providerProfileId: profile.id, content: 'Look', ...request }, { ...deps, ...overrides }, seams)) events.push(event);
     return events;
   }
-  return { stores, store, thread, deps, seams, run, stream, loader, resolveVisionAssets, messages: () => captured };
+  return { stores, store, thread, deps, seams, run, stream, loader, resolveVisionAssets, messages: () => captured, dataRoot };
 }
 
 describe('generic agent attachments (CA-4b1)', () => {
@@ -178,5 +183,18 @@ describe('generic agent attachments (CA-4b1)', () => {
     const base = { id: 'm', content: 'Text', toolCallId: null, toolCallsJson: null };
     expect(storeMessagesToHistory([{ ...base, role: 'user', attachments: [{ ...file, includeInPrompt: false }] }])).toEqual([{ role: 'user', content: 'Text' }]);
     expect(storeMessagesToHistory([{ ...base, role: 'assistant', attachments: [image] }])).toEqual([{ role: 'assistant', content: 'Text' }]);
+  });
+  test('each fixture owns a unique data root, isolated from the workspace tree (TS-4)', async () => {
+    const first = await fixture();
+    const second = await fixture();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath('personas', markerName);
+    await first.stores.content.fileStore.writeText(marker, 'fixture-owned');
+    expect(await first.stores.content.fileStore.readText(marker)).toBe('fixture-owned');
+    const secondMarker = second.stores.content.fileStore.resolvePath('personas', markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), 'data', 'personas', markerName)).exists()).toBe(false);
   });
 });

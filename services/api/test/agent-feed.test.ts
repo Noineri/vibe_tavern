@@ -1,3 +1,6 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   agentThreadContextEvents,
@@ -14,8 +17,10 @@ import type { RuntimeApi } from "../src/api/contract/runtime-api.js";
 import { createApp } from "../src/server/app-factory.js";
 
 // AFP-11 L1: (1) relative imports only, no absolute/out-of-repo paths;
-// (2) no global/env/registry mutations — each app is created per fixture and
-// the container DBs close through the suite's preload sweep; (3) resolved-
+// (2) no global/env/registry mutations — each app is created per fixture over
+// a unique mkdtemp data root (TS-4; a one-argument container scanned the
+// shared workspace data tree) and the container DBs close through the suite's
+// preload sweep; (3) resolved-
 // state assertions on committed responses, no sleeps; (4) fixed ids/
 // timestamps, no OS/order assumptions; (5) real Hono app + real adapters over
 // real template-backed container DBs (T1: no doubles at all — the app factory
@@ -44,7 +49,8 @@ interface FeedWire {
 }
 
 async function setup(options: { mobileAccessToken?: string } = {}) {
-  const stores = await createStoreContainer(":memory:");
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-feed-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   // The partial runtime follows the attachment-routes precedent: every route
   // module is mounted (real composition), only the slices this suite requests
   // are backed by real adapters over the SAME container.
@@ -57,7 +63,7 @@ async function setup(options: { mobileAccessToken?: string } = {}) {
       ? { runtime }
       : { runtime, mobileAccessToken: options.mobileAccessToken },
   );
-  return { stores, db: stores.db, app };
+  return { stores, db: stores.db, app, dataRoot };
 }
 
 function msg(id: string, seq: number, role: string, extra: Partial<{ content: string; toolCallsJson: string | null; toolCallId: string | null }> = {}) {
@@ -373,5 +379,21 @@ describe("AFP-11 app-level integration", () => {
     // The SAME per-message wire the legacy route serves — one toMessageWire
     // derivation, observable at both routes over the same rows.
     expect(feedPage.messages).toEqual(legacy);
+  });
+});
+
+describe("AFP-11 fixture isolation (TS-4)", () => {
+  test("each app fixture owns a unique data root, isolated from the workspace tree", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

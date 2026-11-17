@@ -1,3 +1,6 @@
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { describe, expect, mock, test } from 'bun:test';
 import type { LanguageModel, ModelMessage } from 'ai';
 import { createStoreContainer } from '@vibe-tavern/db';
@@ -13,12 +16,14 @@ import { makeStreamTextDouble } from './provider-boundary-test-builders.js';
 
 // T2: the real provider-deps builder, stores, every kind's stream entry and
 // generic core. Only the model call is fake (the established streamText seam).
-// Template-backed DBs per test, local fixture state, no global patches,
-// registry resets, timers, i18n initialization or platform/order assumptions.
+// Template-backed DBs per test with a unique mkdtemp data root each (TS-4),
+// local fixture state, no global patches, registry resets, timers, i18n
+// initialization or platform/order assumptions.
 const image: Attachment = { id: 'image', assetId: 'image-asset', type: 'image', name: 'a.png', mimeType: 'image/png', sizeBytes: 4 };
 const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 async function fixture() {
-  const stores = await createStoreContainer(':memory:');
+  const dataRoot = await mkdtemp(join(tmpdir(), 'vt-agent-attachments-wiring-'));
+  const stores = await createStoreContainer(':memory:', dataRoot);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const profile = await stores.providers.create({ name: 'Test', endpoint: 'https://provider.invalid/v1', providerPreset: 'openai_compat', defaultModel: 'model', visionModel: 'fallback', proxyMode: 'direct' });
   await stores.providers.saveCachedModels(profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: true } }]);
@@ -35,7 +40,7 @@ async function fixture() {
     // a separate network boundary already characterized by CA-4b0.
     return { ...assets, visionModel: null };
   });
-  return { stores, profile, loader, provider, resolveVisionAssets, streamText, messages: () => captured };
+  return { stores, profile, loader, provider, resolveVisionAssets, streamText, messages: () => captured, dataRoot };
 }
 
 describe('agent provider/vision wiring (CA-4b2)', () => {
@@ -90,4 +95,17 @@ describe('agent provider/vision wiring (CA-4b2)', () => {
       expect(parts).toContainEqual({ type: 'image', image: bytes, mediaType: 'image/png' });
     });
   }
+  test('each fixture owns a unique data root, isolated from the workspace tree (TS-4)', async () => {
+    const first = await fixture();
+    const second = await fixture();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath('personas', markerName);
+    await first.stores.content.fileStore.writeText(marker, 'fixture-owned');
+    expect(await first.stores.content.fileStore.readText(marker)).toBe('fixture-owned');
+    const secondMarker = second.stores.content.fileStore.resolvePath('personas', markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), 'data', 'personas', markerName)).exists()).toBe(false);
+  });
 });

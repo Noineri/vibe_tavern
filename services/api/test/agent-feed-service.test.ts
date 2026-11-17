@@ -1,3 +1,6 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   agentThreadContextEvents,
@@ -12,8 +15,10 @@ import { DomainError, isDomainError } from "../src/shared/errors.js";
 import { loadAgentEventDetail, loadAgentFeedPage, type AgentFeedServiceDeps } from "../src/domain/agent/agent-feed-service.js";
 
 // AFP-10 L1: (1) relative imports only, no absolute/out-of-repo paths;
-// (2) no global/env/registry mutations — the container DB closes through the
-// suite's preload sweep; (3) resolved-state assertions on committed reads,
+// (2) no global/env/registry mutations — each fixture owns a unique mkdtemp
+// data root (TS-4; a one-argument container scanned the shared workspace data
+// tree) and the container DB closes through the suite's preload sweep;
+// (3) resolved-state assertions on committed reads,
 // no sleeps; (4) fixed timestamps/ids, no OS/order assumptions; (5) real
 // store container (template-backed) + one narrow T1 stub deps for
 // request-building pins, no module mocks; (6) invariant reads at rest;
@@ -28,14 +33,15 @@ const NOW = "2026-11-04T12:00:00.000Z";
 type Db = Awaited<ReturnType<typeof createStoreContainer>>["db"];
 
 async function setup() {
-  const stores = await createStoreContainer(":memory:");
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-feed-service-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   const db = stores.db;
   db.insert(experienceCopilotThreads).values([
     { id: "t1", createdAt: NOW, updatedAt: NOW },
     { id: "t2", createdAt: NOW, updatedAt: NOW },
   ]).run();
   const store = new ExperienceCopilotStore(db);
-  return { db, deps: { store } satisfies AgentFeedServiceDeps };
+  return { stores, db, dataRoot, deps: { store } satisfies AgentFeedServiceDeps };
 }
 
 /** The wire entry point: raw query-string shaped input → parsed AgentFeedQuery. */
@@ -454,5 +460,21 @@ describe("AFP-10 request building (policy defaults + cursor decode)", () => {
     expect(detail()?.request).toEqual({ limit: 50 });
     await rejects(() => loadAgentEventDetail(deps, "t1", "e1", token({ v: 1, threadId: "t1", eventId: "e1", epoch: 2, offset: 50 })));
     expect(detail()?.request).toMatchObject({ limit: 50, cursor: { threadId: "t1", eventId: "e1", epoch: 2, offset: 50 } });
+  });
+});
+
+describe("AFP-10 fixture isolation (TS-4)", () => {
+  test("each fixture owns a unique data root, isolated from the workspace tree", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

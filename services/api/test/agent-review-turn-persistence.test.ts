@@ -1,5 +1,8 @@
 /** BR-2b3: real kind/core stream and SQLite, provider transport injected.
  * The oracle drives the actual web stores/serializer, not a copied envelope. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import type { LanguageModel } from "ai";
 import { AgentReviewRoundStore, createStoreContainer } from "@vibe-tavern/db";
@@ -33,7 +36,10 @@ const call = (id: string, target: "rules" | "visual", content: string, toolName 
 const result = (id: string, target: "rules" | "visual", proposed: string, toolName = "edit_buffer"): StreamTextPart => ({ type: "tool-result", toolCallId: id, toolName, input: {}, output: { target, proposed, summary: `Changed ${target}` } });
 
 async function setup(parts: StreamTextPart[], options: { error?: Error; abort?: AbortController; gate?: ReturnType<typeof deferred>; entered?: ReturnType<typeof deferred> } = {}) {
-  const stores = await createStoreContainer(":memory:");
+  // TS-4: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-review-turns-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   let tick = 0;
   stores.agentReviewRounds = new AgentReviewRoundStore(stores.db, { clock: { now: () => new Date(Date.UTC(2026, 9, 29) + tick++ * 1000).toISOString() } });
   const script = await stores.scripts.create({ name: "Review", code: "Saved rules", scriptKind: "interactive" });
@@ -61,7 +67,7 @@ async function setup(parts: StreamTextPart[], options: { error?: Error; abort?: 
     streamText: makeStreamTextDouble(() => ({ parts: provider() }), "agent-review streamText"),
   };
   const request = { threadId: thread.id, content: "Revise", providerProfileId: profile.id, rules: "Old rules", visual: "Old visual" };
-  return { stores, thread, service, deps, request };
+  return { stores, thread, service, deps, request, dataRoot };
 }
 async function collect(stream: AsyncIterable<ExperienceCopilotStreamEvent>) {
   const events: ExperienceCopilotStreamEvent[] = [];
@@ -233,5 +239,19 @@ describe("server-written agent review", () => {
       gate.resolve();
       await collect(runner.experienceCopilotSubscribeRun(h.thread.id, 0)!);
     }
+  });
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-4)", async () => {
+    const first = await setup([{ type: "text-delta", id: "arp-ts4", text: "Isolation" }]);
+    const second = await setup([{ type: "text-delta", id: "arp-ts4", text: "Isolation" }]);
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });
