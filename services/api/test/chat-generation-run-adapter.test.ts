@@ -1,4 +1,7 @@
 /** BR-4a ownership over real SQLite and registry; only turn producers are injected. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { createStoreContainer, DiceBindError, ExperienceBindError } from "@vibe-tavern/db";
 import type { AgentRunNotification, ChatMode } from "@vibe-tavern/domain";
@@ -13,7 +16,10 @@ function deferred() {
   return { promise, resolve };
 }
 async function setup(mode: ChatMode = "rp") {
-  const stores = await createStoreContainer(":memory:");
+  // TS-5: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-chat-generation-run-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
   const created = await runtime.character.createFromScratch({ name: "Run character", firstMessage: "Hello" });
@@ -23,7 +29,7 @@ async function setup(mode: ChatMode = "rp") {
   const adapter = new ChatGenerationRunAdapter(stores);
   const events: AgentRunNotification[] = [];
   adapter.agentRuns.onLifecycle((event) => { events.push(event); });
-  return { stores, chat, adapter, events };
+  return { stores, chat, adapter, events, dataRoot };
 }
 
 for (const mode of ["rp", "coauthor"] as const) {
@@ -152,4 +158,18 @@ test("a bound replay retains its run identity when the next run replaces the key
   const nextContext = chatGenerationContextSchema.parse(JSON.parse(next[0]!.data));
   expect(nextContext.runId).not.toBe(previousContext.runId);
   expect(nextContext).toMatchObject({ operation: "continue", messageId: "assistant" });
+});
+
+test("each fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+  const first = await setup();
+  const second = await setup();
+  expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+  expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+  const markerName = `ts5-${basename(first.dataRoot)}.txt`;
+  const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+  await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+  expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+  const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+  expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+  expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
 });

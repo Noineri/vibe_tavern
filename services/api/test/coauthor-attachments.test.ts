@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createStoreContainer, type Message } from "@vibe-tavern/db";
 import { brandId, EventBus, type Attachment, type ChatId } from "@vibe-tavern/domain";
@@ -22,7 +22,9 @@ import { strictTestDouble } from "./strict-test-double.js";
 
 // T1: real assembly, bundled prompts and compaction; a deterministic tokenizer
 // at its external boundary, restored between tests and after the file. Fresh
-// template-compatible stores supply complete typed rows, without disk fixtures.
+// template-compatible stores (each over its own unique mkdtemp data root —
+// TS-5; a one-argument container scanned the shared workspace data tree)
+// supply complete typed rows, without disk fixtures.
 let counter: ReturnType<typeof spyOn> | undefined;
 function restore() { counter?.mockRestore(); counter = undefined; }
 beforeEach(() => { restore(); counter = spyOn(pipeline, "estimateTokens").mockImplementation((text: string) => text.length); });
@@ -30,7 +32,8 @@ afterEach(restore);
 afterAll(restore);
 
 async function fixture() {
-  const stores = await createStoreContainer(":memory:");
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-coauthor-attachments-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   const character = await stores.characters.create({ name: "Attachment probe", description: "A test card", firstMessage: "Hello" });
   const chat = await stores.chats.createChat({ characterId: character.id, title: "Probe", mode: "coauthor", promptPresetId: null });
   const messages: Message[] = [];
@@ -52,7 +55,7 @@ async function fixture() {
     messages.push({ ...message, ...extra });
     return messages[messages.length - 1]!;
   }
-  return { input, row, messages };
+  return { input, row, messages, stores, dataRoot };
 }
 
 const image: Attachment = { id: "image", assetId: "asset-image", type: "image", name: "scene.png", mimeType: "image/png", sizeBytes: 4, description: "A red tower" };
@@ -194,4 +197,18 @@ describe("Co-Author attachments (CA-3a)", () => {
       });
     }
   }
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+    const first = await fixture();
+    const second = await fixture();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts5-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
+  });
 });

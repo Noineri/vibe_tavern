@@ -1,4 +1,7 @@
 /** BR-1c: real registry/bus/SSE, with parked turn generators at the existing registry seam. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { createStoreContainer } from "@vibe-tavern/db";
@@ -217,7 +220,10 @@ describe("agent run events feature", () => {
   });
 
   test("the production adapter publishes real script, mini-app and chat names", async () => {
-    const stores = await createStoreContainer(":memory:");
+    // TS-5: a unique mkdtemp data root — a one-argument container scanned the
+    // shared workspace data tree instead of an isolated fixture.
+    const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-run-events-"));
+    const stores = await createStoreContainer(":memory:", dataRoot);
     await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
     const adapter = new ExperienceCopilotAdapter(stores);
     const h = setup(adapter.agentRuns);
@@ -262,5 +268,21 @@ describe("agent run events feature", () => {
     const response = await h.app.request("/api/agent-runs/events", { signal: client.signal });
     expect(await response.text()).toBe("");
     expect(h.events.listenerCount("agent.run")).toBe(0);
+  });
+
+  test("the production-adapter store fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+    const firstRoot = await mkdtemp(join(tmpdir(), "vt-agent-run-events-"));
+    const first = await createStoreContainer(":memory:", firstRoot);
+    const secondRoot = await mkdtemp(join(tmpdir(), "vt-agent-run-events-"));
+    const second = await createStoreContainer(":memory:", secondRoot);
+    expect(first.content.fileStore.dataRoot).toBe(resolve(firstRoot));
+    expect(second.content.fileStore.dataRoot).not.toBe(first.content.fileStore.dataRoot);
+    const markerName = `ts5-${basename(firstRoot)}.txt`;
+    const marker = first.content.fileStore.resolvePath("personas", markerName);
+    await first.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

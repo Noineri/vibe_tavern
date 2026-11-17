@@ -1,4 +1,7 @@
 /** Real routes/adapter/SQLite; verifies ChatAdapter.updateInsightsConfig persists storyPlanEnabled alone and preserves unrelated flags (DK-12b). */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { HTTPException } from "hono/http-exception";
@@ -17,7 +20,10 @@ interface InsightsPatchResponse {
 }
 
 async function setup() {
-  const stores = await createStoreContainer(":memory:");
+  // TS-5: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-chat-insights-config-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   await Promise.all([
     stores.personas.ensureDefault(),
     stores.presets.ensureDefault(),
@@ -53,7 +59,7 @@ async function setup() {
     });
   }
 
-  return { stores, chatId, patchInsights };
+  return { stores, chatId, patchInsights, dataRoot };
 }
 
 describe("PATCH /api/chats/:chatId/insights-config storyPlanEnabled (DK-12b)", () => {
@@ -129,5 +135,19 @@ describe("PATCH /api/chats/:chatId/insights-config storyPlanEnabled (DK-12b)", (
     const { patchInsights } = await setup();
     const res = await patchInsights({ insightsConfig: { storyPlanEnabled: true } }, "chat_missing");
     expect(res.status).toBe(404);
+  });
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts5-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

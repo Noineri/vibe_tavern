@@ -1,3 +1,6 @@
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { createStoreContainer } from '@vibe-tavern/db';
 import { ChatAdapter } from '../src/api/adapters/chat-adapter.js';
@@ -6,10 +9,13 @@ import { createProviderProfileService } from '../src/domain/providers/provider-p
 import { createApp } from '../src/server/app-factory.js';
 
 // T2: real Hono, profile resolution, cache, stores and error mapping. Unused
-// generation dependencies are inert; no network/globals/waits/paths. Fresh
-// template-backed DB per test, no shared ordering or mutable fixture state.
+// generation dependencies are inert; no network/globals/waits. Fresh
+// template-backed DB per test over a unique mkdtemp data root (TS-5 — a
+// one-argument container scanned the shared workspace data tree), no shared
+// ordering or mutable fixture state.
 async function setup(mode: 'rp' | 'coauthor' = 'rp') {
-  const stores = await createStoreContainer(':memory:');
+  const dataRoot = await mkdtemp(join(tmpdir(), 'vt-chat-image-route-'));
+  const stores = await createStoreContainer(':memory:', dataRoot);
   await stores.uiSettings.ensureDefaults();
   const providers = createProviderProfileService(stores.providers, stores.proxies);
   const rp = await providers.saveProviderProfile({ name: 'RP', providerPreset: 'openai_compat', defaultModel: 'rp-model' });
@@ -24,7 +30,7 @@ async function setup(mode: 'rp' | 'coauthor' = 'rp') {
   async function cache(profileId: string, modelSlug: string, vision: boolean) {
     await stores.providers.saveCachedModels(profileId, [{ modelSlug, modelName: modelSlug, contextLength: null, capabilities: { vision } }]);
   }
-  return { stores, providers, rp, coauthor, chat, cache, request: (id = chat.id) => app.request(`http://localhost/api/chats/${id}/image-route`) };
+  return { stores, providers, rp, coauthor, chat, cache, dataRoot, request: (id = chat.id) => app.request(`http://localhost/api/chats/${id}/image-route`) };
 }
 
 describe('chat image route (CA-1h1)', () => {
@@ -67,5 +73,18 @@ describe('chat image route (CA-1h1)', () => {
     const response = await h.request();
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: { kind: 'Validation', message: 'Choose a model for the Co-Author.', details: { code: 'coauthor_model_required' } } });
+  });
+  test('each fixture owns a unique data root, isolated from the workspace tree (TS-5)', async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts5-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath('personas', markerName);
+    await first.stores.content.fileStore.writeText(marker, 'fixture-owned');
+    expect(await first.stores.content.fileStore.readText(marker)).toBe('fixture-owned');
+    const secondMarker = second.stores.content.fileStore.resolvePath('personas', markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), 'data', 'personas', markerName)).exists()).toBe(false);
   });
 });
