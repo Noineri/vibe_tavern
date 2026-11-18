@@ -220,7 +220,7 @@ export function BottomSheet({
               <div
                 ref={portalAnchorRef}
                 data-overlay-portal="bottom-sheet"
-                style={{ position: "fixed", top: 0, left: 0, width: 0, height: 0, overflow: "visible", pointerEvents: "auto" }}
+                style={{ position: "fixed", top: 0, left: 0, width: 0, height: 0, overflow: "visible", pointerEvents: "auto", zIndex: 1 }}
               />
             )}
           </Drawer.Viewport>

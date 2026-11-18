@@ -699,4 +699,29 @@ describe("StoryDeckView → StoryCardDialog wiring & locale canon (DK-17b)", () 
       "Preview from the director's proposal — editing and playing become available after saving to the deck.",
     );
   });
+
+  it("isolates card stacking context and lifts modal/sheet portal anchors above z-auto card layers", async () => {
+    decksByBranch.set("dk17b-b15", DECK);
+    const desktopView = render(
+      <DialogHarness chatId="dk17b-chat-15" branchId="dk17b-b15" locked={false} request={{ kind: "card", cardId: "c1" }} />,
+    );
+    const card = await waitFor(() => desktopView.getByTestId("story-card"));
+    expect(card.className).toContain("isolate");
+    const modalPortal = document.body.querySelector<HTMLElement>('[data-overlay-portal="modal"]');
+    expect(modalPortal).not.toBeNull();
+    expect(modalPortal!.style.zIndex).toBe("1");
+
+    await pickSuitFromDropdown(desktopView, "mystery");
+    await waitFor(() => expect(card.getAttribute("data-suit")).toBe("mystery"));
+    desktopView.unmount();
+
+    stubMedia({ mobile: true });
+    const phoneView = render(
+      <DialogHarness chatId="dk17b-chat-15m" branchId="dk17b-b15" locked={false} request={{ kind: "card", cardId: "c1" }} />,
+    );
+    await waitFor(() => phoneView.getByTestId("story-card"));
+    const sheetPortal = document.body.querySelector<HTMLElement>('[data-overlay-portal="bottom-sheet"]');
+    expect(sheetPortal).not.toBeNull();
+    expect(sheetPortal!.style.zIndex).toBe("1");
+  });
 });

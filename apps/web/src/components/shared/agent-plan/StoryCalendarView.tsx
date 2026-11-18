@@ -28,6 +28,7 @@ import { ActionSheet } from "../ActionSheet.js";
 import { getModalPortal } from "../modal-helpers.js";
 import { Ic } from "../icons.js";
 import { ScrollArea } from "../scroll-area.js";
+import { CustomTooltip, TooltipProvider } from "../Tooltip.js";
 import { NodeGlyph } from "./AgentPlanPanel.js";
 import { PART_LABEL_KEYS } from "./story-event-time.js";
 
@@ -125,6 +126,22 @@ export function StoryCalendarView({
       tasks: plan.tasks.map((task) => (
         task.id === taskId ? { ...task, at: { day: cell.day, part: cell.part } } : task
       )),
+    })
+      .catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : t("story_cal_write_error"));
+      })
+      .finally(endWrite);
+  };
+
+  const unassignTask = (taskId: string) => {
+    if (!beginWrite()) return;
+    void save({
+      ...plan,
+      tasks: plan.tasks.map((task) => {
+        if (task.id !== taskId) return task;
+        const { at: _removed, ...rest } = task;
+        return rest;
+      }),
     })
       .catch((error: unknown) => {
         toast.error(error instanceof Error ? error.message : t("story_cal_write_error"));
@@ -235,6 +252,7 @@ export function StoryCalendarView({
   const pastRange = pastDays.length <= 1 ? "1" : `1–${pastDays[pastDays.length - 1]}`;
 
   return (
+    <TooltipProvider>
     <div className="flex min-w-0 flex-col">
       {/* Clock header */}
       <div data-testid="story-cal-header" className="flex flex-wrap items-center gap-x-2 gap-y-1 pb-2">
@@ -372,7 +390,13 @@ export function StoryCalendarView({
                         )}
                       >
                         {chips.map((task) => (
-                          <CalendarChip key={task.id} task={task} onOpenEvent={onOpenEvent} />
+                          <CalendarChip
+                            key={task.id}
+                            task={task}
+                            disabled={writeDisabled}
+                            onOpenEvent={onOpenEvent}
+                            onUnassign={unassignTask}
+                          />
                         ))}
                         {chips.length === 0 && state !== "past" && undatedPending.length > 0 && (
                           <button
@@ -444,6 +468,7 @@ export function StoryCalendarView({
                 disabled={writeDisabled}
                 onOpenEvent={onOpenEvent}
                 onPick={assignTask}
+                onUnassign={unassignTask}
                 partLabel={partLabel}
               />
             ))}
@@ -501,6 +526,7 @@ export function StoryCalendarView({
         </ol>
       </div>
     </div>
+    </TooltipProvider>
   );
 }
 
@@ -519,26 +545,53 @@ const PART_ROWS: Array<{
 
 function CalendarChip({
   task,
+  disabled,
   onOpenEvent,
+  onUnassign,
 }: {
   task: AgentPlanTask;
+  disabled: boolean;
   onOpenEvent: (taskId: string) => void;
+  onUnassign: (taskId: string) => void;
 }) {
+  const { t } = useT();
   return (
-    <button
-      type="button"
-      data-testid="story-cal-chip"
-      data-task-id={task.id}
-      onClick={() => onOpenEvent(task.id)}
+    <div
       className={cn(
-        "block w-full cursor-pointer whitespace-normal break-words rounded-[5px] border border-border2 bg-s2 px-1.5 py-1 text-left font-ui text-[calc(var(--ui-fs)-3px)] leading-snug transition-colors hover:bg-s3 hover:text-t1",
-        task.status === "active" && "border-accent text-accent-t",
-        task.status === "completed" && "border-success-text/30 text-success-text line-through opacity-75",
-        task.status === "abandoned" && "text-t4 line-through opacity-75",
+        "flex w-full items-start gap-0.5 rounded-[5px] border border-border2 bg-s2 p-0.5 transition-colors hover:bg-s3",
+        task.status === "active" && "border-accent",
+        task.status === "completed" && "border-success-text/30 opacity-75",
+        task.status === "abandoned" && "opacity-75",
       )}
     >
-      {task.title}
-    </button>
+      <button
+        type="button"
+        data-testid="story-cal-chip"
+        data-task-id={task.id}
+        onClick={() => onOpenEvent(task.id)}
+        className={cn(
+          "min-w-0 flex-1 cursor-pointer whitespace-normal break-words rounded-[4px] px-1 py-0.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t2 transition-colors hover:text-t1",
+          task.status === "active" && "text-accent-t",
+          task.status === "completed" && "text-success-text line-through",
+          task.status === "abandoned" && "text-t4 line-through",
+        )}
+      >
+        {task.title}
+      </button>
+      <CustomTooltip content={t("story_cal_unassign")}>
+        <button
+          type="button"
+          data-testid="story-cal-unassign"
+          data-task-id={task.id}
+          disabled={disabled}
+          aria-label={t("story_cal_unassign_aria", { title: task.title })}
+          onClick={() => onUnassign(task.id)}
+          className="flex h-6 w-6 max-md:h-8 max-md:w-8 shrink-0 cursor-pointer items-center justify-center rounded text-t3 transition-colors hover:bg-s2 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40 [&_svg]:h-3 [&_svg]:w-3 max-md:[&_svg]:h-3.5 max-md:[&_svg]:w-3.5"
+        >
+          <Ic.close />
+        </button>
+      </CustomTooltip>
+    </div>
   );
 }
 
@@ -553,6 +606,7 @@ function DesktopCellRow({
   disabled,
   onOpenEvent,
   onPick,
+  onUnassign,
   partLabel,
 }: {
   part: StoryDayPart;
@@ -565,6 +619,7 @@ function DesktopCellRow({
   disabled: boolean;
   onOpenEvent: (taskId: string) => void;
   onPick: (taskId: string, cell: { day: number; part: StoryDayPart }) => void;
+  onUnassign: (taskId: string) => void;
   partLabel: (part: StoryDayPart | null) => string;
 }) {
   return (
@@ -588,7 +643,13 @@ function DesktopCellRow({
             )}
           >
             {chips.map((task) => (
-              <CalendarChip key={task.id} task={task} onOpenEvent={onOpenEvent} />
+              <CalendarChip
+                key={task.id}
+                task={task}
+                disabled={disabled}
+                onOpenEvent={onOpenEvent}
+                onUnassign={onUnassign}
+              />
             ))}
             {state !== "past" && chips.length === 0 && undated.length > 0 && (
               <CellPlus

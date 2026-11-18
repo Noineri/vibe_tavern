@@ -292,7 +292,7 @@ export function AgentPlanEditorModal({ owner, open, onClose, locked, focusTaskId
                 <div className="flex flex-col gap-2">
                   {draft.constraints.map((constraint, index) => (
                     <div key={index} className="flex items-start gap-2">
-                      <AutoTextarea aria-label={`${t("agent_plan_constraints")} ${index + 1}`} value={constraint} disabled={locked} minRows={1} onChange={(event) => setDraft((current) => ({ ...current, constraints: current.constraints.map((item, itemIndex) => itemIndex === index ? event.target.value : item) }))} />
+                      <AutoTextarea aria-label={`${t("agent_plan_constraints")} ${index + 1}`} value={constraint} disabled={locked} minRows={1} containerClassName="min-w-0 flex-1" onChange={(event) => setDraft((current) => ({ ...current, constraints: current.constraints.map((item, itemIndex) => itemIndex === index ? event.target.value : item) }))} />
                       <button type="button" aria-label={t("agent_plan_remove")} disabled={locked} onClick={() => removeConstraint(index)} className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded text-t4 transition-colors hover:bg-s2 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"><Ic.close /></button>
                     </div>
                   ))}

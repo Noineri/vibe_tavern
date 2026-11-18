@@ -3586,6 +3586,8 @@ export default interface Resources {
     "story_cal_past_events_one": "{count} event",
     "story_cal_past_events_other": "{count} events",
     "story_cal_past_status": "past",
+    "story_cal_unassign": "Remove from calendar",
+    "story_cal_unassign_aria": "Remove \"{title}\" from calendar",
     "story_cal_undated_title": "Undated — run in order",
     "story_cal_upcoming_status": "upcoming",
     "story_cal_write_error": "Failed to update the story calendar. Please try again.",

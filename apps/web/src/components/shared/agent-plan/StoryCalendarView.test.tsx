@@ -664,4 +664,34 @@ describe("StoryCalendarView — shared write lock (DK-18)", () => {
     await waitFor(() => expect(view.getByTestId("story-cal-next-part").getAttribute("disabled")).toBeNull());
     expect(view.getByTestId("story-cal-add-day").getAttribute("disabled")).toBeNull();
   });
+
+  it("removes a dated event back to the undated list via the chip unassign button without opening the editor", async () => {
+    const view = await mountCalendar({ branchId: "b-unassign" });
+    const vetCell = view.getByTestId("story-cal-cell-4-evening");
+    const unassignBtn = within(vetCell).getByTestId("story-cal-unassign");
+    expect(unassignBtn.getAttribute("data-task-id")).toBe("ev3");
+    expect(unassignBtn.getAttribute("aria-label")).toContain("story_cal_unassign_aria");
+
+    fireEvent.click(unassignBtn);
+    await waitFor(() => expect(planPuts).toHaveLength(1));
+    expect(onOpenEvent).not.toHaveBeenCalled();
+
+    const updated = planPuts[0]!.body;
+    expect(updated.tasks.find((task) => task.id === "ev3")?.at).toBeUndefined();
+    expect(within(view.getByTestId("story-cal-cell-4-evening")).queryByTestId("story-cal-chip")).toBeNull();
+    expect(within(view.getByTestId("story-cal-cell-4-evening")).getByTestId("story-cal-plus-4-evening")).toBeDefined();
+    expect(
+      view.getAllByTestId("story-cal-undated-item").map((btn) => btn.getAttribute("data-undated-task-id")),
+    ).toEqual(["ev2", "ev3", "ev4"]);
+  });
+
+  it("mobile agenda also unassigns a scheduled event in one tap", async () => {
+    isMobile = true;
+    const view = await mountCalendar({ branchId: "b-unassign-mobile" });
+    const vetCell = view.getByTestId("story-cal-cell-4-evening");
+    fireEvent.click(within(vetCell).getByTestId("story-cal-unassign"));
+    await waitFor(() => expect(planPuts).toHaveLength(1));
+    expect(onOpenEvent).not.toHaveBeenCalled();
+    expect(planPuts[0]!.body.tasks.find((task) => task.id === "ev3")?.at).toBeUndefined();
+  });
 });

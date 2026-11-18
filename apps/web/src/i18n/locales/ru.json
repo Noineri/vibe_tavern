@@ -3283,6 +3283,8 @@
 	"story_cal_past_days_show": "Прошедшие дни: {range} ({summary})",
 	"story_cal_past_days_hide": "Скрыть прошедшие дни ({range})",
 	"story_cal_write_error": "Не удалось обновить календарь сюжета. Попробуйте ещё раз.",
+	"story_cal_unassign": "Убрать с даты",
+	"story_cal_unassign_aria": "Убрать «{title}» с даты",
 	"copilot_ask_skip": "Пропустить",
 	"copilot_ask_placeholder": "Введите ответ…",
 	"copilot_ask_submit": "Отправить ответ",

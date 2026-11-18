@@ -174,6 +174,10 @@ describe("AgentPlanEditorModal — story labels for a branch owner (DR-9)", () =
     expect(queryAllByPlaceholderText("agent_plan_task_body_placeholder")).toHaveLength(0);
     // The event's status selector stays as today (§7 note).
     expect(getByTestId("agent-plan-status-0")).toBeDefined();
+    // Rule AutoTextarea container fills the horizontal flex row instead of collapsing.
+    const ruleArea = getByLabelText("agent_plan_constraints 1").closest<HTMLElement>("[data-scroll-area]");
+    expect(ruleArea?.className).toContain("flex-1");
+    expect(ruleArea?.className).toContain("min-w-0");
   });
 
   it("saves the story plan through the BRANCH route (the hook's owner routing)", async () => {

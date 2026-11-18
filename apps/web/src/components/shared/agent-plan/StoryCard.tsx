@@ -225,7 +225,7 @@ export function StoryCardFace({
       data-card-id={card.id}
       data-card-style={activeStyle}
       className={cn(
-        "relative flex shrink-0 flex-col overflow-hidden text-left",
+        "relative isolate flex shrink-0 flex-col overflow-hidden text-left",
         surface.shell,
         cls.card,
         className,

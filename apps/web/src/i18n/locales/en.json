@@ -3225,6 +3225,8 @@
 	"story_cal_past_days_show": "Past days: {range} ({summary})",
 	"story_cal_past_days_hide": "Hide past days ({range})",
 	"story_cal_write_error": "Failed to update the story calendar. Please try again.",
+	"story_cal_unassign": "Remove from calendar",
+	"story_cal_unassign_aria": "Remove \"{title}\" from calendar",
 	"copilot_ask_skip": "Skip",
 	"copilot_ask_placeholder": "Type your answer…",
 	"copilot_ask_submit": "Send the answer",

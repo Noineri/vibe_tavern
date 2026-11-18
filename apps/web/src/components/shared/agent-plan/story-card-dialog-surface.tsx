@@ -166,7 +166,7 @@ export function StoryCardSurface({
       data-suit={card.suit}
       data-card-style={activeStyle}
       className={cn(
-        "relative flex max-h-[calc(100dvh-48px)] max-md:max-h-[calc(100dvh-36px)] w-full flex-col overflow-hidden rounded-[14px]",
+        "relative isolate flex max-h-[calc(100dvh-48px)] max-md:max-h-[calc(100dvh-36px)] w-full flex-col overflow-hidden rounded-[14px]",
         surface.shell,
       )}
     >
