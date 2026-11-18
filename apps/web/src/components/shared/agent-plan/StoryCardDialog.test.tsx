@@ -53,9 +53,14 @@ installI18nContextSeam();
 
 let StoryCardDialog: typeof import("./StoryCardDialog.js").StoryCardDialog;
 let StoryDeckView: typeof import("./StoryDeckView.js").StoryDeckView;
+let STORY_CARD_STYLE_STORAGE_KEY: typeof import("../../../stores/story-card-style-store.js").STORY_CARD_STYLE_STORAGE_KEY;
+let useStoryCardStyleStore: typeof import("../../../stores/story-card-style-store.js").useStoryCardStyleStore;
 beforeAll(async () => {
   StoryCardDialog = (await import("./StoryCardDialog.js")).StoryCardDialog;
   StoryDeckView = (await import("./StoryDeckView.js")).StoryDeckView;
+  const styleStoreMod = await import("../../../stores/story-card-style-store.js");
+  STORY_CARD_STYLE_STORAGE_KEY = styleStoreMod.STORY_CARD_STYLE_STORAGE_KEY;
+  useStoryCardStyleStore = styleStoreMod.useStoryCardStyleStore;
 });
 
 type StoryCardDialogRequest = import("./StoryCardDialog.js").StoryCardDialogRequest;
@@ -130,14 +135,20 @@ beforeEach(() => {
   playResponses = [];
   installFetch();
   useStoryCurtainTabStore.setState({ tabsByChat: {} });
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
 });
 
 afterAll(() => {
   globalThis.fetch = originalFetch;
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
 });
 
 // ── The matchMedia stub (useIsMobile's max-width query + the flip's
@@ -192,10 +203,13 @@ describe("StoryCardDialog — view (§2)", () => {
     const dialog = await waitFor(() => view.getByTestId("story-card-dialog"));
     const face = view.getByTestId("story-card");
     expect(face.getAttribute("data-card-id")).toBe("c1");
-    // The big face: full height/width geometry, the body NOT clamped (the
-    // big face shows the full body).
-    expect(face.className).toContain("h-[420px]");
+    // The big face: unclipped height (`min-h-[420px]`), w-[300px], centered header/title, left-aligned body.
+    expect(face.className).toContain("min-h-[420px]");
     expect(face.className).toContain("w-[300px]");
+    expect(face.getAttribute("data-card-style")).toBe("playing");
+    expect(face.querySelector("div.font-body")?.className).toContain("text-center");
+    expect(face.querySelector("p")?.className).toContain("text-left");
+    expect(face.querySelector("p")?.className).not.toContain("line-clamp");
     expect(face.textContent).toContain("Vet visit");
     // The §2 footer: all four actions, named by their i18n keys.
     expect(within(dialog).getByTestId("story-card-dialog-remove").textContent).toBe("story_deck_dialog_remove");
@@ -221,6 +235,22 @@ describe("StoryCardDialog — view (§2)", () => {
     expect(view.getByTestId("story-card-dialog-edit").getAttribute("disabled")).toBe("");
     expect(view.getByTestId("story-card-dialog-remove").getAttribute("disabled")).toBe("");
     expect(view.getByTestId("story-card-dialog-close").getAttribute("disabled")).toBeNull();
+  });
+
+  it("reflects persisted #3 engraved style on opened card and draw back", async () => {
+    decksByBranch.set("dkd-b-engraved", DECK);
+    useStoryCardStyleStore.getState().setStyle("engraved");
+    const view = render(<DialogHarness chatId="dkd-chat-engraved" branchId="dkd-b-engraved" locked={false} request={{ kind: "card", cardId: "c1" }} />);
+    await waitFor(() => view.getByTestId("story-card-dialog"));
+    const face = view.getByTestId("story-card");
+    expect(face.getAttribute("data-card-style")).toBe("engraved");
+    expect(face.className).toContain("bg-[#1c252b]");
+    expect(view.getByTestId("story-card-suit-engraving").getAttribute("data-suit")).toBe("threat");
+    view.unmount();
+
+    const drawView = render(<DialogHarness chatId="dkd-chat-engraved" branchId="dkd-b-engraved" locked={false} request={{ kind: "draw" }} />);
+    await waitFor(() => drawView.getByTestId("story-card-dialog"));
+    expect(drawView.getByTestId("story-card-back").getAttribute("data-card-style")).toBe("engraved");
   });
 });
 

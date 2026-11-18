@@ -54,9 +54,16 @@ mock.module("../../../stores/sidechat-call-director-store.js", () => ({
 
 let StoryDeckView: typeof import("./StoryDeckView.js").StoryDeckView;
 let StoryCardFace: typeof import("./StoryCard.js").StoryCardFace;
+let StoryCardBack: typeof import("./StoryCard.js").StoryCardBack;
+let STORY_CARD_STYLE_STORAGE_KEY: typeof import("../../../stores/story-card-style-store.js").STORY_CARD_STYLE_STORAGE_KEY;
+let useStoryCardStyleStore: typeof import("../../../stores/story-card-style-store.js").useStoryCardStyleStore;
 beforeAll(async () => {
   StoryDeckView = (await import("./StoryDeckView.js")).StoryDeckView;
   StoryCardFace = (await import("./StoryCard.js")).StoryCardFace;
+  StoryCardBack = (await import("./StoryCard.js")).StoryCardBack;
+  const styleStoreMod = await import("../../../stores/story-card-style-store.js");
+  STORY_CARD_STYLE_STORAGE_KEY = styleStoreMod.STORY_CARD_STYLE_STORAGE_KEY;
+  useStoryCardStyleStore = styleStoreMod.useStoryCardStyleStore;
 });
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -73,16 +80,25 @@ const DECK: StoryDeck = {
 const EMPTY_DECK: StoryDeck = { cards: [] };
 
 /** The branch GET through the real use-story-deck seam — per-branch decks. */
-const decksByBranch = new Map<string, StoryDeck>();
+const decksByBranch = new Map<string, StoryDeck | "error">();
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
   decksByBranch.clear();
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
   globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
     const url = String(input);
     if (url.includes("/deck")) {
       const branchId = url.split("/branches/")[1]?.split("/")[0] ?? "";
-      return new Response(JSON.stringify({ deck: decksByBranch.get(branchId) ?? EMPTY_DECK }), {
+      const fixture = decksByBranch.get(branchId);
+      if (fixture === "error") {
+        return new Response(JSON.stringify({ error: "unavailable" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ deck: fixture ?? EMPTY_DECK }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -95,10 +111,14 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
 });
 
 afterAll(() => {
   globalThis.fetch = originalFetch;
+  window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
+  useStoryCardStyleStore.setState({ style: "playing" });
 });
 
 // ── The phone stub (resizable-side-pane's matchMedia pattern) ───────────────
@@ -222,16 +242,82 @@ describe("StoryDeckView (DK-6)", () => {
     expect(add.textContent).toBe("story_deck_empty_add");
   });
 
-  it("phone (§7, matchMedia stub): the same pieces render — the deck is never hidden on mobile", async () => {
+  it("phone (§7 / R09, matchMedia stub): true two-column CSS grid owns column sizing without nested percentage widths", async () => {
     stubMobile(true);
     decksByBranch.set("dkv-b5", DECK);
     const view = render(<StoryDeckView chatId="dkv-chat-5" branchId="dkv-b5" locked={false} />);
     await waitFor(() => expect(view.getAllByTestId("story-card")).toHaveLength(5));
     expect(view.getByTestId("story-deck-header")).toBeDefined();
-    expect(view.getByTestId("story-deck-add-card")).toBeDefined();
-    // The phone grid card carries the two-per-row sizing (§7's 165×220 budget).
-    const first = view.getByTestId("story-deck-grid").querySelector<HTMLElement>('[data-testid="story-card"]');
-    expect(first?.className).toContain("max-md:w-[calc(50%-6px)]");
+    const grid = view.getByTestId("story-deck-grid");
+    expect(grid.className).toContain("grid");
+    expect(grid.className).toContain("max-md:grid-cols-2");
+
+    const openBtn = view.getAllByTestId("story-deck-card-open")[0]!;
+    expect(openBtn.className).toContain("w-full");
+    expect(openBtn.className).toContain("h-full");
+
+    const first = grid.querySelector<HTMLElement>('[data-testid="story-card"]');
+    expect(first?.className).toContain("w-full");
+    expect(first?.className).not.toContain("max-md:w-[calc(50%-6px)]");
+
+    // Add-card tile matches grid cell height/width scaling with --ui-fs.
+    const addTile = view.getByTestId("story-deck-add-card");
+    expect(addTile.className).toContain("w-full");
+    expect(addTile.className).toContain("h-[calc(var(--ui-fs)*18)]");
+    expect(first?.className).toContain("h-[calc(var(--ui-fs)*18)]");
+  });
+
+  it("DK-16 toolbar switcher: defaults to #2 playing card, switches to #3 engraved, persists in localStorage", async () => {
+    decksByBranch.set("dkv-b-style", DECK);
+    const view = render(<StoryDeckView chatId="dkv-chat-style" branchId="dkv-b-style" locked={false} />);
+    await waitFor(() => expect(view.getAllByTestId("story-card")).toHaveLength(5));
+
+    const switcher = view.getByTestId("story-deck-style-switch");
+    expect(switcher.querySelector('[role="radiogroup"]')?.getAttribute("aria-label")).toBe("story_deck_style_aria");
+    const playingOpt = view.getByRole("radio", { name: "story_deck_style_playing" });
+    const engravedOpt = view.getByRole("radio", { name: "story_deck_style_engraved" });
+    expect(playingOpt.getAttribute("aria-checked")).toBe("true");
+    expect(engravedOpt.getAttribute("aria-checked")).toBe("false");
+    expect(view.getAllByTestId("story-card")[0]!.getAttribute("data-card-style")).toBe("playing");
+
+    fireEvent.click(engravedOpt);
+    expect(window.localStorage.getItem(STORY_CARD_STYLE_STORAGE_KEY)).toBe("engraved");
+    expect(view.getAllByTestId("story-card")[0]!.getAttribute("data-card-style")).toBe("engraved");
+    expect(view.getAllByTestId("story-card-suit-engraving")).toHaveLength(5);
+
+    view.unmount();
+    // Remount picks up persisted choice from localStorage via store.
+    useStoryCardStyleStore.getState().syncFromStorage();
+    const remount = render(<StoryDeckView chatId="dkv-chat-style" branchId="dkv-b-style" locked={false} />);
+    await waitFor(() => expect(remount.getAllByTestId("story-card")).toHaveLength(5));
+    expect(remount.getAllByTestId("story-card")[0]!.getAttribute("data-card-style")).toBe("engraved");
+  });
+
+  it("DK-16 empty state & error recovery: supports manual add while director is locked and retries failed GET", async () => {
+    decksByBranch.set("dkv-b-err", "error");
+    const onOpenDialog = mock();
+    const view = render(
+      <StoryDeckView chatId="dkv-chat-err" branchId="dkv-b-err" locked onOpenDialog={onOpenDialog} />,
+    );
+    const errorBox = await waitFor(() => view.getByTestId("story-deck-error"));
+    expect(errorBox.textContent).toContain("story_curtain_load_error_title");
+
+    // Manual add works even on error/locked without calling director.
+    fireEvent.click(view.getByTestId("story-deck-empty-add"));
+    expect(onOpenDialog).toHaveBeenCalledWith({ kind: "new" });
+    expect(mocks.callDirector).not.toHaveBeenCalled();
+
+    // Retry recovers into the empty state, where manual add also works without director while locked.
+    decksByBranch.set("dkv-b-err", EMPTY_DECK);
+    fireEvent.click(view.getByTestId("story-deck-retry"));
+    const empty = await waitFor(() => view.getByTestId("story-deck-empty"));
+    expect(empty.textContent).toContain("story_deck_empty_no_director_hint");
+    expect(view.getByTestId("story-deck-empty-call").getAttribute("disabled")).toBe("");
+    const addEmpty = view.getByTestId("story-deck-empty-add");
+    expect(addEmpty.getAttribute("disabled")).toBeNull();
+    fireEvent.click(addEmpty);
+    expect(onOpenDialog).toHaveBeenCalledTimes(2);
+    expect(mocks.callDirector).not.toHaveBeenCalled();
   });
 
   it("§7 fidelity (class pins — happy-dom applies no CSS): the title group hides on the phone and the refill button renders both label spans", async () => {
@@ -258,9 +344,9 @@ describe("StoryDeckView (DK-6)", () => {
   });
 });
 
-// ── StoryCardFace sizes ──────────────────────────────────────────────────────
+// ── StoryCardFace sizes, styles & alignment ─────────────────────────────────
 
-describe("StoryCardFace (DK-6)", () => {
+describe("StoryCardFace (DK-6 / DK-16)", () => {
   it("sm clamps to two lines; big shows the full body and no clamp", () => {
     const card = DECK.cards[0]!;
     const small = render(<StoryCardFace card={card} size="sm" />);
@@ -270,6 +356,75 @@ describe("StoryCardFace (DK-6)", () => {
     const bigBody = big.getByTestId("story-card").querySelector("p");
     expect(bigBody?.className).not.toContain("line-clamp");
     big.unmount();
+  });
+
+  it("centers suit header and title while left-aligning body prose across grid, sm, and big in both styles", () => {
+    const card = DECK.cards[0]!;
+    for (const style of ["playing", "engraved"] as const) {
+      for (const size of ["grid", "sm", "big"] as const) {
+        const view = render(<StoryCardFace card={card} size={size} style={style} />);
+        const header = view.getByTestId("story-card-header");
+        const title = view.getByTestId("story-card").querySelector("div.font-body");
+        const body = view.getByTestId("story-card").querySelector("p");
+        expect(header.className).toContain("justify-center");
+        expect(header.className).toContain("text-center");
+        expect(title?.className).toContain("text-center");
+        expect(body?.className).toContain("text-left");
+        view.unmount();
+      }
+    }
+  });
+
+  it("uses opaque card materials and renders 5 suit silhouettes (#2) and 5 engravings (#3) plus matching backs", () => {
+    for (const card of DECK.cards) {
+      const playing = render(<StoryCardFace card={card} size="grid" style="playing" />);
+      const playingRoot = playing.getByTestId("story-card");
+      expect(playingRoot.className).toContain("bg-[#f4efe2]");
+      expect(playingRoot.className).not.toContain("bg-glass");
+      expect(playing.getAllByTestId("story-card-pip")).toHaveLength(2);
+      const silhouettes = playing.getAllByTestId("story-card-suit-silhouette");
+      expect(silhouettes).toHaveLength(3);
+      expect(silhouettes.some((el) => el.getAttribute("data-variant") === "center" && el.getAttribute("data-suit") === card.suit)).toBe(true);
+      playing.unmount();
+
+      const engraved = render(<StoryCardFace card={card} size="grid" style="engraved" />);
+      const engravedRoot = engraved.getByTestId("story-card");
+      expect(engravedRoot.className).toContain("bg-[#1c252b]");
+      expect(engravedRoot.className).toContain("text-[#e4d6b6]");
+      expect(engraved.queryAllByTestId("story-card-pip")).toHaveLength(0);
+      expect(engraved.getByTestId("story-card-suit-engraving").getAttribute("data-suit")).toBe(card.suit);
+      engraved.unmount();
+    }
+
+    const backPlaying = render(<StoryCardBack size="sm" style="playing" />);
+    expect(backPlaying.getByTestId("story-card-back").className).toContain("bg-[#66312b]");
+    backPlaying.unmount();
+    const backEngraved = render(<StoryCardBack size="sm" style="engraved" />);
+    expect(backEngraved.getByTestId("story-card-back").className).toContain("bg-[#1c252b]");
+    backEngraved.unmount();
+  });
+
+  it("handles empty body, unbroken long tokens, and multiline prose without dropping content", () => {
+    const emptyBodyCard = { id: "edge-1", suit: "mystery" as const, title: "Silent omen", body: "" };
+    const emptyView = render(<StoryCardFace card={emptyBodyCard} size="grid" />);
+    expect(emptyView.getByTestId("story-card").querySelector("p")).toBeNull();
+    emptyView.unmount();
+
+    const longWord = "UnbrokenSupercalifragilisticexpialidociousToken".repeat(2);
+    const multilineCard = {
+      id: "edge-2",
+      suit: "change" as const,
+      title: longWord,
+      body: `First paragraph ${longWord}\n\nSecond paragraph\nLine three`,
+    };
+    const bigView = render(<StoryCardFace card={multilineCard} size="big" />);
+    const bigTitle = bigView.getByTestId("story-card").querySelector("div.font-body");
+    const bigBody = bigView.getByTestId("story-card").querySelector("p");
+    expect(bigTitle?.className).toContain("break-words");
+    expect(bigBody?.className).toContain("break-words");
+    expect(bigBody?.className).toContain("whitespace-pre-wrap");
+    expect(bigBody?.textContent).toContain("Line three");
+    bigView.unmount();
   });
 });
 
