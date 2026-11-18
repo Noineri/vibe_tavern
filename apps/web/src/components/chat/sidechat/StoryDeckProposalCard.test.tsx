@@ -49,6 +49,7 @@ const { fireEvent, render, renderHook, waitFor } = await import("@testing-librar
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useStoryDeck } from "../../../hooks/use-story-deck.js";
 
+let isMobile = false;
 const mocks = {
   applyObjectiveProposal: mock(),
   rejectObjectiveProposal: mock(),
@@ -57,9 +58,15 @@ const mocks = {
 };
 const realProposalsApi = { ...(await import("../../../api/agent-thread-proposals-api.js")) };
 const realChatActions = { ...(await import("../../../stores/api-actions/chat-actions.js")) };
+const realMobileHook = { ...(await import("../../../hooks/use-mobile.js")) };
 const realSonner = { ...(await import("sonner")) };
 
 installI18nContextSeam();
+
+mock.module("../../../hooks/use-mobile.js", () => ({
+  ...realMobileHook,
+  useIsMobile: () => isMobile,
+}));
 
 mock.module("sonner", () => ({
   ...realSonner,
@@ -103,6 +110,7 @@ const deckGets = new Map<string, number>();
 
 const originalFetch = globalThis.fetch;
 beforeEach(() => {
+  isMobile = false;
   decksByBranch.clear();
   deckGets.clear();
   globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
@@ -216,28 +224,86 @@ describe("StoryDeckProposalCard (DK-8)", () => {
       "agent.story_plan_proposal.status_pending",
     );
     expect(getByTestId("story-deck-proposal-accept").getAttribute("disabled")).toBeNull();
-    // Mock §4's dual-mode fan, pinned as class strings (happy-dom applies no
-    // CSS): desktop wraps, the phone scrolls horizontally.
+    // Behavior change (DK-18): raw overflow-x-auto replaced by shared responsive ScrollArea
+    // (wraps in vertical lane on desktop, horizontal scroll viewport on mobile).
+    const scrollRoot = getByTestId("story-deck-proposal-scroll");
+    expect(scrollRoot.getAttribute("data-scroll-area")).toBe("thin");
+    expect(scrollRoot.querySelector("[data-scroll-viewport]")).not.toBeNull();
     const fan = getByTestId("story-deck-proposal-fan");
     expect(fan.className).toContain("flex-wrap");
     expect(fan.className).toContain("max-md:flex-nowrap");
-    expect(fan.className).toContain("max-md:overflow-x-auto");
+  });
+
+  it("phone fan switches ScrollArea to horizontal orientation and clickable cards open read-only StoryCardDialog without GET /deck (DK-18)", async () => {
+    isMobile = true;
+    const view = await mountCard({ branchId: "b-preview-mobile" });
+    const scrollRoot = view.getByTestId("story-deck-proposal-scroll");
+    const viewport = scrollRoot.querySelector<HTMLElement>("[data-scroll-viewport]");
+    expect(viewport).not.toBeNull();
+    expect(viewport?.style.overflowY).toBe("hidden");
+    expect(view.getByTestId("story-deck-proposal-fan").className).toContain("flex-nowrap");
+
+    const triggers = view.getAllByTestId("story-deck-proposal-card-trigger");
+    expect(triggers).toHaveLength(5);
+    expect(triggers[1]!.getAttribute("aria-label")).toBe("story_deck_proposal_open_card_aria");
+
+    // Click p2 ("The former owner") -> opens shared StoryCardDialog in read-only proposal mode on mobile sheet card chrome.
+    fireEvent.click(triggers[1]!);
+    const dialog = await waitFor(() => document.body.querySelector<HTMLElement>('[data-testid="story-card-dialog"]'));
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("A woman puts up lost-cat posters.");
+    expect(dialog!.querySelector('[data-testid="story-card-proposal-note"]')).not.toBeNull();
+    expect(dialog!.querySelector('[data-testid="story-card-edit-title-btn"]')).toBeNull();
+    expect(dialog!.querySelector('[data-testid="story-card-edit-body-btn"]')).toBeNull();
+    expect(dialog!.querySelector('[data-testid="story-card-dialog-play"]')).toBeNull();
+    expect(dialog!.closest(".glass-blur")).toBeNull();
+    expect(deckGets.get("b-preview-mobile") ?? 0).toBe(0);
+
+    fireEvent.click(dialog!.querySelector<HTMLElement>('[data-testid="story-card-dialog-close"]')!);
+    await waitFor(() => expect(document.body.querySelector('[data-testid="story-card-dialog"]')).toBeNull());
+    view.unmount();
+
+    // Desktop click preview also opens read-only StoryCardDialog inside Modal and closes cleanly.
+    isMobile = false;
+    const desktopView = await mountCard({ branchId: "b-preview-desktop" });
+    fireEvent.click(desktopView.getAllByTestId("story-deck-proposal-card-trigger")[0]!);
+    const desktopDialog = await waitFor(() => document.body.querySelector<HTMLElement>('[data-testid="story-card-dialog"]'));
+    expect(desktopDialog).not.toBeNull();
+    expect(desktopDialog!.textContent).toContain("The neighbor already rings the doorbell.");
+    expect(desktopDialog!.querySelector('[data-testid="story-card-proposal-note"]')).not.toBeNull();
+    expect(deckGets.get("b-preview-desktop") ?? 0).toBe(0);
+    fireEvent.click(desktopDialog!.querySelector<HTMLElement>('[data-testid="story-card-dialog-close"]')!);
+    await waitFor(() => expect(document.body.querySelector('[data-testid="story-card-dialog"]')).toBeNull());
   });
 
   it("Accept calls the accept route, re-runs refreshStoryDeck, and refreshes chat snapshot (DK-13b)", async () => {
     // Seed BEFORE the hook mounts: its lazy GET must serve the stored deck.
     decksByBranch.set("b-accept", { cards: [CARDS[0]!, CARDS[1]!] });
     seedChat("b-accept");
+    expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(false);
     const hook = renderHook(() => useStoryDeck("c1", "b-accept"));
     await waitFor(() => expect(hook.result.current.deck.cards).toHaveLength(2));
     const getsBefore = deckGets.get("b-accept") ?? 0;
-    // The refreshed GET will serve the deck WITH the accepted cards.
+    // The refreshed GET will serve the deck WITH the accepted cards, and
+    // fetchChatAction surfaces DK-12b's auto-enabled storyPlanEnabled immediately.
     decksByBranch.set("b-accept", { cards: [...CARDS] });
     mocks.applyObjectiveProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }) });
-    const { getByTestId } = await mountCard({
-      branchId: "b-accept",
-      proposal: proposal({ targetId: "b-accept" }),
+    mocks.fetchChatAction.mockImplementation(async () => {
+      useSnapshotStore.getState().ingestSnapshot({
+        activeChat: wireChat({
+          id: brandId<ChatId>("c1"),
+          activeBranchId: brandId<ChatBranchId>("b-accept"),
+          insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false, storyPlanEnabled: true }),
+        }),
+      });
     });
+    const view = render(
+      <StoryDeckProposalCard
+        proposal={proposal({ targetId: "b-accept" })}
+        threadId="thread-1"
+      />,
+    );
+    const { getByTestId } = view;
 
     fireEvent.click(getByTestId("story-deck-proposal-accept"));
 
@@ -249,6 +315,9 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     expect(deckGets.get("b-accept")).toBe(getsBefore + 1);
     await waitFor(() => expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1));
     expect(mocks.fetchChatAction).toHaveBeenCalledWith(brandId<ChatId>("c1"));
+    await waitFor(() =>
+      expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(true),
+    );
     await waitFor(() =>
       expect(getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("applied"),
     );

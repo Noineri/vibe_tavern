@@ -111,7 +111,11 @@ function StoryCardSession({
 }) {
   const { t } = useT();
   const isMobile = useIsMobile();
-  const { deck, save, play } = useStoryDeck(chatId, branchId);
+  const isProposalRequest = request.kind === "proposal";
+  const { deck, save, play } = useStoryDeck(
+    isProposalRequest ? null : chatId,
+    isProposalRequest ? null : branchId,
+  );
   const dialogContentRef = useRef<HTMLDivElement | null>(null);
 
   const [mode, setMode] = useState<StoryCardDialogMode>(() => initialModeFor(request));

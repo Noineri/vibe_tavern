@@ -410,19 +410,45 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
     // Seed BEFORE the hook mounts: its lazy GET must serve the stored plan.
     storedPlansByBranch.set("b-ingest", planOf(STORED_TASKS));
     seedChat({ branchId: "b-ingest" });
+    expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(false);
     const hook = renderHook(() => useAgentPlan({ kind: "chatBranch", chatId: "c1", branchId: "b-ingest" }));
     const { getByTestId } = await mountCard({ branchId: "b-ingest" });
     await waitFor(() => expect(hook.result.current.plan.tasks).toHaveLength(5));
     const getsBefore = fetchCalls.length;
     mocks.applyStoryPlanProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }), plan: APPLIED_PLAN });
-    mocks.fetchChatAction.mockResolvedValue(undefined);
+    mocks.fetchChatAction.mockImplementation(async () => {
+      useSnapshotStore.getState().ingestSnapshot({
+        activeChat: wireChat({
+          id: brandId<ChatId>("c1"),
+          activeBranchId: brandId<ChatBranchId>("b-ingest"),
+          insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false, storyPlanEnabled: true }),
+        }),
+      });
+    });
 
     fireEvent.click(getByTestId("story-plan-proposal-accept"));
 
     await waitFor(() => expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1));
     expect(mocks.fetchChatAction).toHaveBeenCalledWith("c1");
+    await waitFor(() =>
+      expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(true),
+    );
     await waitFor(() => expect(hook.result.current.plan.tasks).toHaveLength(3));
     expect(fetchCalls.length).toBe(getsBefore);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("Accept swallows a transient fetchChatAction error without reverting or toasting (DK-18)", async () => {
+    const { getByTestId } = await mountCard({ branchId: "b-accept-chat-fail" });
+    mocks.applyStoryPlanProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }), plan: APPLIED_PLAN });
+    mocks.fetchChatAction.mockRejectedValue(new Error("chat refetch failed"));
+
+    fireEvent.click(getByTestId("story-plan-proposal-accept"));
+
+    await waitFor(() =>
+      expect(getByTestId("story-plan-proposal-card").getAttribute("data-status")).toBe("applied"),
+    );
+    expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1);
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 

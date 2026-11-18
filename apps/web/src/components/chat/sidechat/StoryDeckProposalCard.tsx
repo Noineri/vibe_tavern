@@ -69,6 +69,7 @@ import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { storyDeckSchema, type RecordProposal, type StoryCard } from "@vibe-tavern/api-contracts";
 import { toast } from "sonner";
 import type { RecordProposalCardProps } from "../../../lib/agent-host-registry.js";
+import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { fetchChatAction } from "../../../stores/api-actions/chat-actions.js";
 import {
@@ -79,7 +80,9 @@ import {
 } from "../../../api/agent-thread-proposals-api.js";
 import { refreshStoryDeck } from "../../../hooks/use-story-deck.js";
 import { StoryCardFace } from "../../shared/agent-plan/StoryCard.js";
+import { StoryCardDialog } from "../../shared/agent-plan/StoryCardDialog.js";
 import { Ic } from "../../shared/icons.js";
+import { ScrollArea } from "../../shared/scroll-area.js";
 import { cn } from "../../../lib/cn.js";
 import { useT } from "../../../i18n/context.js";
 
@@ -127,10 +130,14 @@ function statusChipClass(status: RecordProposal["status"]): string {
 
 export function StoryDeckProposalCard({ proposal, threadId, onResolved }: RecordProposalCardProps) {
   const { t } = useT();
+  const isMobile = useIsMobile();
+  const activeChatId = useSnapshotStore((s) => s.activeChat?.id ?? "");
+  const branchId = typeof proposal.targetId === "string" ? proposal.targetId : "";
   // The stored status seeds the card: a reloaded thread renders the persisted
   // `applied` / `rejected` (the status rides the tool row — the DR-5 write).
   const [status, setStatus] = useState<RecordProposal["status"]>(proposal.status);
   const [busy, setBusy] = useState(false);
+  const [previewCard, setPreviewCard] = useState<StoryCard | null>(null);
 
   const { cards, summary } = readStoryDeckPayload(proposal.payload);
 
@@ -143,6 +150,7 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
           ? await applyObjectiveProposal(threadId, proposal.id)
           : await rejectObjectiveProposal(threadId, proposal.id);
       setStatus(resolved.proposal.status);
+      setPreviewCard(null);
       // 2026-11 remount-resurrection guard: the live feed's cached copy of
       // this proposal is now stale — hand the final row to the host.
       onResolved?.(resolved.proposal);
@@ -222,18 +230,38 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
             </div>
           )}
 
-          {/* The proposed cards' fan (mock §4): desktop wraps, the phone
-              scrolls horizontally (the faces keep their 96×134 footprint). */}
+          {/* The proposed cards' fan inside the shared responsive ScrollArea:
+              desktop wraps in vertical lane, phone scrolls horizontally cleanly. */}
           {cards.length > 0 && (
             <>
-              <div
-                data-testid="story-deck-proposal-fan"
-                className="flex min-w-0 flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto"
+              <ScrollArea
+                orientation={isMobile ? "horizontal" : "vertical"}
+                scrollbarSize="thin"
+                data-testid="story-deck-proposal-scroll"
+                className="w-full"
               >
-                {cards.map((card) => (
-                  <StoryCardFace key={card.id} card={card} size="sm" />
-                ))}
-              </div>
+                <div
+                  data-testid="story-deck-proposal-fan"
+                  className={cn(
+                    "flex min-w-0 gap-1.5 py-0.5",
+                    isMobile ? "flex-nowrap pb-1.5" : "flex-wrap max-md:flex-nowrap",
+                  )}
+                >
+                  {cards.map((card) => (
+                    <button
+                      key={card.id}
+                      type="button"
+                      data-testid="story-deck-proposal-card-trigger"
+                      data-card-id={card.id}
+                      aria-label={t("story_deck_proposal_open_card_aria", { title: card.title })}
+                      onClick={() => setPreviewCard(card)}
+                      className="shrink-0 cursor-pointer rounded-[10px] text-left transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent active:scale-[0.98]"
+                    >
+                      <StoryCardFace card={card} size="sm" />
+                    </button>
+                  ))}
+                </div>
+              </ScrollArea>
 
               <div className="flex items-center gap-2">
                 <button
@@ -273,6 +301,13 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
           {t("agent.story_deck_proposal.rejected_line")}
         </div>
       )}
+      <StoryCardDialog
+        chatId={activeChatId}
+        branchId={branchId}
+        locked={false}
+        request={previewCard !== null ? { kind: "proposal", card: previewCard } : null}
+        onClose={() => setPreviewCard(null)}
+      />
     </div>
   );
 }

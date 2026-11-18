@@ -249,6 +249,10 @@ async function mountCalendar(over: {
 } = {}) {
   const branchId = over.branchId ?? "b1";
   plansByBranch.set(branchId, over.plan ?? PLAN);
+  const currentDay = typeof over.sceneState?.story_day === "number"
+    ? over.sceneState.story_day
+    : over.seed?.messages?.[0]?.sceneTracker?.sceneState?.story_day;
+  const effectiveToday = typeof currentDay === "number" ? currentDay : 3;
   seed({
     ...over.seed,
     messages: over.seed?.messages ?? [msg("m1", { rec: record("m1-v0", over.sceneState ?? { story_day: 3, story_time: "evening", story_date: "Tuesday, October 14", mood: "tense" }) })],
@@ -261,16 +265,20 @@ async function mountCalendar(over: {
       onOpenEvent={onOpenEvent}
     />,
   );
-  // The grid exists even while the plan GET is pending; wait for the loaded
+  const boardTestId = isMobile ? "story-cal-agenda" : "story-cal-grid";
+  // The board exists even while the plan GET is pending; wait for the loaded
   // plan's contents, not the shell (otherwise the assign affordance can be absent).
-  await waitFor(() => expect(view.queryByTestId("story-cal-grid")).not.toBeNull());
+  await waitFor(() => expect(view.queryByTestId(boardTestId)).not.toBeNull());
   await waitFor(() => {
     const rendered = [...view.container.querySelectorAll("[data-task-id]")]
       .map((element) => element.getAttribute("data-task-id"));
-    for (const task of (over.plan ?? PLAN).tasks.filter((task) => task.at !== undefined)) expect(rendered).toContain(task.id);
+    for (const item of (over.plan ?? PLAN).tasks.filter((tItem) => tItem.at !== undefined)) {
+      if (isMobile && item.at!.day < effectiveToday) continue;
+      expect(rendered).toContain(item.id);
+    }
     const undated = view.getByTestId("story-cal-undated-list");
-    const expectedUndated = (over.plan ?? PLAN).tasks.filter((task) => task.at === undefined);
-    expect([...undated.children].map((element) => element.lastElementChild?.textContent)).toEqual(expectedUndated.map((task) => task.title));
+    const expectedUndated = (over.plan ?? PLAN).tasks.filter((tItem) => tItem.at === undefined);
+    expect([...undated.children].map((element) => element.lastElementChild?.textContent)).toEqual(expectedUndated.map((tItem) => tItem.title));
   });
   return view;
 }
@@ -391,16 +399,44 @@ describe("StoryCalendarView — the grid (§5)", () => {
     // The today column header carries the «· сегодня» suffix (desktop).
     expect(view.getByTestId("story-cal-day-header-3").textContent).toContain("story_cal_day_today");
     expect(view.getByTestId("story-cal-day-header-2").textContent).toContain("story_cal_day_column");
+    // Fluid CSS grid template + min-height >= 40px blank rows + sticky label lane.
+    const grid = view.getByTestId("story-cal-grid");
+    expect(grid.style.gridTemplateColumns).toContain("minmax(128px, 1fr)");
+    expect(view.getByTestId("story-cal-cell-4-morning").className).toContain("min-h-[48px]");
+    expect(view.getByTestId("story-cal-cell-3-evening").className).toContain("bg-accent-dim");
+    expect(view.getByTestId("story-cal-cell-2-evening").className).toContain("bg-s2/40");
   });
 
-  it("today scrolls into view on mount (the viewport scrolls when the grid overflows)", async () => {
-    const view = await mountCalendar({
-      branchId: "b-scroll",
-      sceneState: { story_day: 8, story_time: "morning" },
+  it("today scrolls into view on mount using measured DOM offsets", async () => {
+    const origOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetLeft");
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("sticky") && this.getAttribute("data-testid") === null ? 96 : 140;
+      },
     });
-    const viewport = view.container.querySelector<HTMLElement>("[data-scroll-viewport]");
-    expect(viewport).not.toBeNull();
-    await waitFor(() => expect((viewport?.scrollLeft ?? 0)).toBeGreaterThan(0));
+    Object.defineProperty(HTMLElement.prototype, "offsetLeft", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.getAttribute("data-testid") === "story-cal-day-header-8" ? 912 : 0;
+      },
+    });
+    try {
+      const view = await mountCalendar({
+        branchId: "b-scroll",
+        sceneState: { story_day: 8, story_time: "morning" },
+      });
+      const viewport = view.container.querySelector<HTMLElement>("[data-scroll-viewport]");
+      expect(viewport).not.toBeNull();
+      // 912 (measured header.offsetLeft) - 96 (measured corner.offsetWidth) - 8 = 808.
+      await waitFor(() => expect(viewport?.scrollLeft).toBe(808));
+    } finally {
+      if (origOffsetLeft) Object.defineProperty(HTMLElement.prototype, "offsetLeft", origOffsetLeft);
+      else delete (HTMLElement.prototype as { offsetLeft?: unknown }).offsetLeft;
+      if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, "offsetWidth", origOffsetWidth);
+      else delete (HTMLElement.prototype as { offsetWidth?: unknown }).offsetWidth;
+    }
   });
 
   it("a chip opens the plan editor at that event (the onOpenEvent seam)", async () => {
@@ -445,7 +481,7 @@ describe("StoryCalendarView — assigning an undated event", () => {
       return view;
     });
     try {
-      await waitFor(() => expect(within(document.body).queryByTestId("story-cal-grid")).not.toBeNull());
+      await waitFor(() => expect(within(document.body).queryByTestId("story-cal-agenda")).not.toBeNull());
       await act(async () => {});
       // Prove the helper cannot mistake the mounted shell for a loaded plan.
       expect(mounted).toBe(false);
@@ -497,5 +533,135 @@ describe("StoryCalendarView — the undated list + injection (§5/§8)", () => {
 
     const view2 = await mountCalendar({ branchId: "b-inject2" });
     expect(view2.queryByTestId("story-cal-inject-off")).toBeNull();
+  });
+
+  it("undated events click through to onOpenEvent without mutations", async () => {
+    const view = await mountCalendar({ branchId: "b-undated-click" });
+    const undatedButtons = view.getAllByTestId("story-cal-undated-item");
+    expect(undatedButtons.map((btn) => btn.getAttribute("data-undated-task-id"))).toEqual(["ev2", "ev4"]);
+    fireEvent.click(undatedButtons[1]!);
+    expect(onOpenEvent).toHaveBeenCalledTimes(1);
+    expect(onOpenEvent).toHaveBeenCalledWith("ev4");
+    expect(planPuts).toHaveLength(0);
+    expect(sceneEdits).toHaveLength(0);
+  });
+});
+
+// ── Mobile vertical day-agenda (DK-18) ─────────────────────────────────────────
+
+describe("StoryCalendarView — mobile day-agenda (DK-18)", () => {
+  it("renders today at top, collapses past days behind toggle, and expands on click with localized slots", async () => {
+    isMobile = true;
+    const view = await mountCalendar({ branchId: "b-agenda" });
+    const agenda = view.getByTestId("story-cal-agenda");
+    expect(view.queryByTestId("story-cal-grid")).toBeNull();
+
+    // Past days 1–2 collapsed by default; day 3 (today) is first rendered day section.
+    expect(view.queryByTestId("story-cal-agenda-day-1")).toBeNull();
+    expect(view.queryByTestId("story-cal-agenda-day-2")).toBeNull();
+    const sectionsCollapsed = [...agenda.querySelectorAll("section")];
+    expect(sectionsCollapsed.map((s) => s.getAttribute("data-testid"))).toEqual([
+      "story-cal-agenda-day-3",
+      "story-cal-agenda-day-4",
+      "story-cal-agenda-day-5",
+      "story-cal-agenda-day-6",
+    ]);
+
+    const toggle = view.getByTestId("story-cal-past-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("story_cal_past_days_show");
+    expect(view.getByTestId("story-cal-day-header-3").textContent).toContain("story_cal_now_status");
+    expect(view.getByTestId("story-cal-cell-3-evening").getAttribute("data-cell-state")).toBe("now");
+
+    // Wide slot rows carry localized slot labels + assign text on open empty slots.
+    const morning4 = view.getByTestId("story-cal-cell-4-morning");
+    expect(morning4.textContent).toContain("story_cal_part_morning_label");
+    expect(within(morning4).getByTestId("story-cal-plus-4-morning").textContent).toContain("story_cal_assign_button");
+
+    // Expanding past-days toggle reveals Day 1 and Day 2 above today.
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toContain("story_cal_past_days_hide");
+    expect(view.getByTestId("story-cal-agenda-day-1")).not.toBeNull();
+    expect(view.getByTestId("story-cal-agenda-day-2")).not.toBeNull();
+    const doneChip = within(view.getByTestId("story-cal-cell-1-morning")).getByTestId("story-cal-chip");
+    expect(doneChip.className).toContain("line-through");
+  });
+});
+
+// ── Shared pending write lock across writeClock & assignTask (DK-18) ───────────
+
+describe("StoryCalendarView — shared write lock (DK-18)", () => {
+  it("guards concurrent writeClock and assignTask calls until the active request settles", async () => {
+    const view = await mountCalendar({ branchId: "b-lock" });
+    const baseFetch = globalThis.fetch;
+    const gate = Promise.withResolvers<void>();
+    let editCalls = 0;
+    let putCalls = 0;
+    globalThis.fetch = testFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://gateway.test").pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (/\/scene\/edit$/.test(path)) {
+        editCalls += 1;
+        await gate.promise;
+        return baseFetch(input, init);
+      }
+      if (/\/plan$/.test(path) && method === "PUT") {
+        putCalls += 1;
+        return baseFetch(input, init);
+      }
+      return baseFetch(input, init);
+    });
+
+    // Trigger writeClock and verify header buttons & empty-cell '+' disable immediately.
+    fireEvent.click(view.getByTestId("story-cal-next-part"));
+    await waitFor(() => expect(editCalls).toBe(1));
+    expect(view.getByTestId("story-cal-next-part").getAttribute("disabled")).toBe("");
+    expect(view.getByTestId("story-cal-add-day").getAttribute("disabled")).toBe("");
+    expect(view.getByTestId("story-cal-plus-4-morning").getAttribute("disabled")).toBe("");
+
+    // Rapid second click while pending does not start a concurrent write.
+    fireEvent.click(view.getByTestId("story-cal-add-day"));
+    expect(editCalls).toBe(1);
+    expect(putCalls).toBe(0);
+
+    gate.resolve();
+    await waitFor(() => expect(view.getByTestId("story-cal-next-part").getAttribute("disabled")).toBeNull());
+    expect(view.getByTestId("story-cal-plus-4-morning").getAttribute("disabled")).toBeNull();
+  });
+
+  it("pending assignTask disables clock buttons and releases the lock even if PUT fails", async () => {
+    const view = await mountCalendar({ branchId: "b-lock-assign" });
+    const baseFetch = globalThis.fetch;
+    const putGate = Promise.withResolvers<void>();
+    let putCalls = 0;
+    let editCalls = 0;
+    globalThis.fetch = testFetch(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://gateway.test").pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (/\/plan$/.test(path) && method === "PUT") {
+        putCalls += 1;
+        await putGate.promise;
+        return new Response(null, { status: 500 });
+      }
+      if (/\/scene\/edit$/.test(path)) {
+        editCalls += 1;
+      }
+      return baseFetch(input, init);
+    });
+
+    fireEvent.click(view.getByTestId("story-cal-plus-4-morning"));
+    const option = await waitFor(() => document.body.querySelector<HTMLElement>('[data-testid="story-cal-assign-option"]'));
+    fireEvent.click(option!);
+
+    await waitFor(() => expect(putCalls).toBe(1));
+    expect(view.getByTestId("story-cal-next-part").getAttribute("disabled")).toBe("");
+    expect(view.getByTestId("story-cal-add-day").getAttribute("disabled")).toBe("");
+    fireEvent.click(view.getByTestId("story-cal-next-part"));
+    expect(editCalls).toBe(0);
+
+    putGate.resolve();
+    await waitFor(() => expect(view.getByTestId("story-cal-next-part").getAttribute("disabled")).toBeNull());
+    expect(view.getByTestId("story-cal-add-day").getAttribute("disabled")).toBeNull();
   });
 });
