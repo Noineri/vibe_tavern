@@ -123,7 +123,7 @@
 	"insights_tracker_title": "Scene Tracker",
 	"insights_tracker_desc": "Extracts a structured scene state each turn and feeds it back to the model.",
 	"insights_story_plan_title": "Story plan",
-	"insights_story_plan_desc": "Opens the story plan curtain with events, twist deck, and calendar. Turning it off hides only the entry without deleting plan/deck data or changing Objective or Scene Tracker execution.",
+	"insights_story_plan_desc": "Opens the story plan curtain with events, twist deck, and calendar.",
 	"insights_dice_title": "Dice System",
 	"insights_dice_desc": "Evaluates rolls or checks during RP and injects them into the prompt.",
 	"insights_dice_mode_normal": "Normal",

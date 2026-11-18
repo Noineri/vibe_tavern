@@ -1897,7 +1897,7 @@ export default interface Resources {
     "insights_objective_desc": "Tracks the current goal and active task from the conversation and injects it into the prompt.",
     "insights_objective_title": "Objective Tracker",
     "insights_save_failed": "Failed to save chat add-ons settings.",
-    "insights_story_plan_desc": "Opens the story plan curtain with events, twist deck, and calendar. Turning it off hides only the entry without deleting plan/deck data or changing Objective or Scene Tracker execution.",
+    "insights_story_plan_desc": "Opens the story plan curtain with events, twist deck, and calendar.",
     "insights_story_plan_title": "Story plan",
     "insights_template_apply_body": "This chat's Scene Tracker and Objective Tracker will be replaced with the character template. Dice and mini-apps will not change.",
     "insights_template_apply_title": "Replace tracker settings?",
