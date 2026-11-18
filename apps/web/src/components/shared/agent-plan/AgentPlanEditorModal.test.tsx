@@ -8,6 +8,7 @@ useDomEnv();
 
 const { act, fireEvent, render, waitFor, within } = await import("@testing-library/react");
 const { AgentPlanEditorModal } = await import("./AgentPlanEditorModal.js");
+const { ingestAgentPlan } = await import("../../../hooks/use-agent-plan.js");
 
 const originalFetch = globalThis.fetch;
 let putBody: unknown = null;
@@ -395,5 +396,108 @@ describe("AgentPlanEditorModal — the when-row (DK-10, mockup §6)", () => {
     await waitFor(() => expect(putBody).not.toBeNull());
     expect((putBody as { plan: AgentPlan }).plan.tasks[0]!.at).toBeUndefined();
     view.unmount();
+  });
+});
+
+// ─── DK-15 / R18: dirty-close protection, background cache refresh & Escape ─
+describe("AgentPlanEditorModal — dirty-close, remote-refresh & top-layer Escape (DK-15 / R18)", () => {
+  function renderBranch(branchId: string) {
+    const onClose = mock();
+    const owner = { kind: "chatBranch" as const, chatId: "safe-chat", branchId };
+    const view = render(<AgentPlanEditorModal owner={owner} open onClose={onClose} locked={false} />);
+    return { ...view, owner, onClose };
+  }
+
+  it("clean editor closes immediately on Cancel and Escape without ConfirmCloseModal", async () => {
+    const { getByLabelText, getByTestId, queryByText, onClose, unmount } = renderBranch("safe-clean-1");
+    await waitFor(() => expect((getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    fireEvent.click(getByTestId("agent-plan-cancel"));
+    expect(queryByText("unsaved_changes_title")).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    const second = renderBranch("safe-clean-2");
+    await waitFor(() => expect((second.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    expect(second.queryByText("unsaved_changes_title")).toBeNull();
+    expect(second.onClose).toHaveBeenCalledTimes(1);
+    second.unmount();
+  });
+
+  it("dirty editor asks ConfirmCloseModal on Cancel/Escape; keep_editing preserves draft, second Escape dismisses confirm only", async () => {
+    const { getByLabelText, getByTestId, getByText, queryByText, onClose, unmount } = renderBranch("safe-dirty-1");
+    await waitFor(() => expect((getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    const goal = getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement;
+
+    fireEvent.change(goal, { target: { value: "Unsaved local edit" } });
+    fireEvent.click(getByTestId("agent-plan-cancel"));
+    expect(getByText("unsaved_changes_title")).toBeDefined();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Keep editing preserves draft and stays open.
+    fireEvent.click(getByText("keep_editing"));
+    await waitFor(() => expect(queryByText("unsaved_changes_title")).toBeNull());
+    expect((getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Unsaved local edit");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Escape on dirty editor opens ConfirmCloseModal; Escape inside it closes ONLY ConfirmCloseModal (top-layer).
+    fireEvent.keyDown(goal, { key: "Escape" });
+    expect(getByText("unsaved_changes_title")).toBeDefined();
+    expect(onClose).not.toHaveBeenCalled();
+
+    const confirmTitle = getByText("unsaved_changes_title");
+    fireEvent.keyDown(confirmTitle, { key: "Escape" });
+    await waitFor(() => expect(queryByText("unsaved_changes_title")).toBeNull());
+    expect((getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Unsaved local edit");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Confirming discard closes the editor.
+    fireEvent.click(getByTestId("agent-plan-cancel"));
+    fireEvent.click(getByText("close_without_saving"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it("background plan refresh keeps dirty draft with an explicit apply notice, while clean editor syncs silently", async () => {
+    const cleanView = renderBranch("safe-remote-clean");
+    await waitFor(() => expect((cleanView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    await act(async () => {
+      ingestAgentPlan(cleanView.owner, { ...INITIAL_PLAN, goal: "Updated cleanly from server" });
+    });
+    expect((cleanView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Updated cleanly from server");
+    expect(cleanView.queryByTestId("agent-plan-remote-notice")).toBeNull();
+    cleanView.unmount();
+
+    const dirtyView = renderBranch("safe-remote-dirty");
+    await waitFor(() => expect((dirtyView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    const goal = dirtyView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement;
+    fireEvent.change(goal, { target: { value: "My precious unsaved draft" } });
+
+    await act(async () => {
+      ingestAgentPlan(dirtyView.owner, { ...INITIAL_PLAN, goal: "Background server update" });
+    });
+    expect((dirtyView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("My precious unsaved draft");
+    expect(dirtyView.getByTestId("agent-plan-remote-notice").textContent).toContain("story_plan_remote_updated_notice");
+
+    fireEvent.click(dirtyView.getByTestId("agent-plan-apply-remote"));
+    expect((dirtyView.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Background server update");
+    expect(dirtyView.queryByTestId("agent-plan-remote-notice")).toBeNull();
+    dirtyView.unmount();
+  });
+
+  it("preserves unsaved draft on API save failure", async () => {
+    rejectPut = true;
+    const { getByLabelText, getByTestId, getByText, getAllByText, onClose, unmount } = renderModal("safe-fail-save");
+    await waitFor(() => expect((getByLabelText("agent_plan_goal") as HTMLTextAreaElement).value).toBe("Build the editor"));
+    const goal = getByLabelText("agent_plan_goal") as HTMLTextAreaElement;
+    fireEvent.change(goal, { target: { value: "Draft surviving failed save" } });
+    fireEvent.click(getByTestId("agent-plan-status-1"));
+    fireEvent.click(getAllByText("agent_plan_status_active").at(-1)!);
+    fireEvent.click(getByTestId("agent-plan-save"));
+
+    await waitFor(() => expect(getByText("At most one task can be active.")).toBeDefined());
+    expect((getByLabelText("agent_plan_goal") as HTMLTextAreaElement).value).toBe("Draft surviving failed save");
+    expect(onClose).not.toHaveBeenCalled();
+    unmount();
   });
 });

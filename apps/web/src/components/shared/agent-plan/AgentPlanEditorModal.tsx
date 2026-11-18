@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AgentPlan, AgentPlanOwner, AgentPlanTask, AgentPlanTaskStatus } from "@vibe-tavern/domain";
 import { STORY_DAY_PART, type StoryClock, type StoryDayPart } from "@vibe-tavern/domain";
 import { useAgentPlan } from "../../../hooks/use-agent-plan.js";
@@ -7,10 +7,11 @@ import { useT } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
 import { lblCls } from "../../../lib/field-tokens.js";
 import { AutoTextarea } from "../auto-textarea.js";
+import { ConfirmCloseModal } from "../confirm-close-modal.js";
 import { DropdownSelect } from "../DropdownSelect.js";
 import { Ic } from "../icons.js";
 import { Modal } from "../Modal.js";
-import { modalPanelCls } from "../modal-helpers.js";
+import { getTopmostOverlayPortal, modalPanelCls } from "../modal-helpers.js";
 import { NumberInput } from "../NumberInput.js";
 import { ScrollArea } from "../scroll-area.js";
 import { SegmentedControl } from "../SegmentedControl.js";
@@ -59,7 +60,43 @@ const STATUS_OPTIONS: Array<{ id: AgentPlanTaskStatus; labelKey: "agent_plan_sta
 ];
 
 function clonePlan(plan: AgentPlan): AgentPlan {
-  return { goal: plan.goal, constraints: [...plan.constraints], tasks: plan.tasks.map((task) => ({ ...task })) };
+  return {
+    goal: plan.goal,
+    constraints: [...plan.constraints],
+    tasks: plan.tasks.map((task) => ({
+      ...task,
+      ...(task.at !== undefined ? { at: { ...task.at } } : {}),
+    })),
+  };
+}
+
+function eventTimesEqual(a: AgentPlanTask["at"], b: AgentPlanTask["at"]): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.day === b.day && a.part === b.part;
+}
+
+function plansEqual(a: AgentPlan, b: AgentPlan): boolean {
+  if (a.goal !== b.goal) return false;
+  if (a.constraints.length !== b.constraints.length) return false;
+  for (let i = 0; i < a.constraints.length; i++) {
+    if (a.constraints[i] !== b.constraints[i]) return false;
+  }
+  if (a.tasks.length !== b.tasks.length) return false;
+  for (let i = 0; i < a.tasks.length; i++) {
+    const ta = a.tasks[i]!;
+    const tb = b.tasks[i]!;
+    if (
+      ta.id !== tb.id ||
+      ta.title !== tb.title ||
+      ta.body !== tb.body ||
+      ta.status !== tb.status ||
+      !eventTimesEqual(ta.at, tb.at)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function newTask(): AgentPlanTask {
@@ -74,8 +111,21 @@ export function AgentPlanEditorModal({ owner, open, onClose, locked, focusTaskId
   // DR-9 (mockup §7): the label set derives from the owner kind — a branch
   // owner (the story plan) gets the story wording, a script owner today's.
   const labels = agentPlanEditorLabels(owner);
+  const [baseline, setBaseline] = useState<AgentPlan>(() => clonePlan(plan));
   const [draft, setDraft] = useState<AgentPlan>(() => clonePlan(plan));
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const dirty = !plansEqual(draft, baseline);
+  const hasRemoteUpdate = open && dirty && !plansEqual(plan, baseline);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const baselineRef = useRef(baseline);
+  baselineRef.current = baseline;
+
   // DK-10 (mockup §6): the when-row gate — a chatBranch story plan while the
   // clock READS (not merely clockOn: a marked schema without a readable
   // record shows nothing, matching the calendar's off state). Every write
@@ -91,10 +141,27 @@ export function AgentPlanEditorModal({ owner, open, onClose, locked, focusTaskId
     { value: ANYTIME_PART, label: t("story_plan_when_anytime") },
   ];
 
+  // R18: open initializes baseline+draft; remote cache refreshes sync only
+  // when the draft is clean so background updates never clobber unsaved edits.
   useEffect(() => {
-    if (open) {
-      setDraft(clonePlan(plan));
+    if (!open) {
+      wasOpenRef.current = false;
+      setConfirmCloseOpen(false);
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const next = clonePlan(plan);
+      setBaseline(next);
+      setDraft(clonePlan(next));
       setSaveError(null);
+      setConfirmCloseOpen(false);
+      return;
+    }
+    if (!dirtyRef.current && !plansEqual(plan, baselineRef.current)) {
+      const next = clonePlan(plan);
+      setBaseline(next);
+      setDraft(clonePlan(next));
     }
   }, [open, plan]);
 
@@ -127,32 +194,81 @@ export function AgentPlanEditorModal({ owner, open, onClose, locked, focusTaskId
   });
 
   const handleSave = async () => {
-    if (locked) return;
+    if (locked || saving) return;
     setSaveError(null);
+    setSaving(true);
     try {
       await save(draft);
+      setBaseline(clonePlan(draft));
       onClose();
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
 
-  const close = () => {
-    if (!locked) onClose();
+  const applyRemotePlan = () => {
+    const next = clonePlan(plan);
+    setBaseline(next);
+    setDraft(clonePlan(next));
+    setSaveError(null);
+  };
+
+  const isTopmostModal = (): boolean => {
+    const topmost = getTopmostOverlayPortal();
+    if (topmost === null) return true;
+    const ownDialog = panelRef.current?.closest('[role="dialog"]');
+    const ownPortal = ownDialog?.querySelector<HTMLElement>('[data-overlay-portal="modal"]') ?? null;
+    return ownPortal === null || topmost === ownPortal;
+  };
+
+  const requestClose = () => {
+    if (locked || saving || confirmCloseOpen || !isTopmostModal()) return;
+    if (dirty) {
+      setConfirmCloseOpen(true);
+      return;
+    }
+    onClose();
   };
 
   return (
-    <Modal open={open} onClose={close} title={t(labels.title)} description={t(labels.title)}>
-      <div className={cn(
-        "flex flex-col",
-        isMobile
-          ? "glass-blur-under h-full w-full overflow-hidden"
-          : cn(modalPanelCls, "max-h-[calc(100vh-60px)] w-[1080px] max-w-[calc(100vw-32px)]"),
-      )}>
-        <div className={cn("shrink-0 border-b border-border", isMobile ? "px-4 pb-3 pt-4" : "px-6 pb-4 pt-5")}>
-          <h2 className="font-ui text-[calc(var(--ui-fs)+2px)] font-medium text-t1">{t(labels.title)}</h2>
-          {locked && <p className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("agent_plan_locked")}</p>}
-        </div>
+    <>
+      <Modal open={open} onClose={requestClose} title={t(labels.title)} description={t(labels.title)}>
+        <div
+          ref={panelRef}
+          className={cn(
+            "flex flex-col",
+            isMobile
+              ? "glass-blur-under h-full w-full overflow-hidden"
+              : cn(modalPanelCls, "max-h-[calc(100vh-60px)] w-[1080px] max-w-[calc(100vw-32px)]"),
+          )}
+        >
+          <div className={cn("shrink-0 border-b border-border", isMobile ? "px-4 pb-3 pt-4" : "px-6 pb-4 pt-5")}>
+            <h2 className="font-ui text-[calc(var(--ui-fs)+2px)] font-medium text-t1">{t(labels.title)}</h2>
+            {locked && <p className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("agent_plan_locked")}</p>}
+          </div>
+          {hasRemoteUpdate && (
+            <div
+              role="status"
+              data-testid="agent-plan-remote-notice"
+              className={cn(
+                "flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/30 bg-warning-dim py-2 font-ui text-[calc(var(--ui-fs)-2px)] text-warning-text",
+                isMobile ? "px-4" : "px-6",
+              )}
+            >
+              <span>{t("story_plan_remote_updated_notice")}</span>
+              <button
+                type="button"
+                data-testid="agent-plan-apply-remote"
+                disabled={locked || saving}
+                onClick={applyRemotePlan}
+                className="cursor-pointer rounded border border-warning/40 bg-surface px-2.5 py-1 font-ui text-[calc(var(--ui-fs)-3px)] font-medium text-t1 transition-colors hover:bg-s2 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {t("story_plan_apply_remote")}
+              </button>
+            </div>
+          )}
         {/* CNR-8h: the editor body rides the thin ScrollArea lane (3px
             rest / 5px hover) instead of the native 8px fallback — the CNR-8g
             modal-body idiom: ONE wrapper for both viewports (shared body;
@@ -290,11 +406,21 @@ export function AgentPlanEditorModal({ owner, open, onClose, locked, focusTaskId
         <div className={cn("shrink-0 border-t border-border bg-surface", isMobile ? "px-4 py-3" : "px-6 py-3")}>
           {saveError && <p role="alert" className="mb-2 font-ui text-[calc(var(--ui-fs)-2px)] text-danger">{saveError}</p>}
           <div className="flex items-center justify-end gap-2">
-            <button type="button" disabled={locked} onClick={onClose} className="h-[37px] cursor-pointer rounded-md bg-transparent px-4 py-0 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 transition-all hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40">{t("agent_plan_cancel")}</button>
-            <button type="button" data-testid="agent-plan-save" disabled={locked || isLoading} onClick={() => { void handleSave(); }} className="h-[37px] cursor-pointer rounded-md bg-accent px-[21px] py-0 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-on-accent transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50">{t("agent_plan_save")}</button>
+            <button type="button" data-testid="agent-plan-cancel" disabled={locked || saving} onClick={requestClose} className="h-[37px] cursor-pointer rounded-md bg-transparent px-4 py-0 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 transition-all hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40">{t("agent_plan_cancel")}</button>
+            <button type="button" data-testid="agent-plan-save" disabled={locked || isLoading || saving} onClick={() => { void handleSave(); }} className="h-[37px] cursor-pointer rounded-md bg-accent px-[21px] py-0 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-on-accent transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50">{t("agent_plan_save")}</button>
           </div>
         </div>
       </div>
-    </Modal>
+      </Modal>
+      {confirmCloseOpen && (
+        <ConfirmCloseModal
+          onCancel={() => setConfirmCloseOpen(false)}
+          onConfirm={() => {
+            setConfirmCloseOpen(false);
+            onClose();
+          }}
+        />
+      )}
+    </>
   );
 }

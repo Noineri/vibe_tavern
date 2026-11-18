@@ -363,3 +363,87 @@ describe("AgentPlanPanel — dated events (DK-10, mockup §6)", () => {
     expect(clockless.getByTestId("agent-plan-panel").textContent).toContain("Vet visit");
   });
 });
+
+// ─── DK-15: timeline hierarchy, collapsible premise, and event actions ──────
+describe("AgentPlanPanel — DK-15 timeline hierarchy, collapsible premise & actions", () => {
+  it("renders collapsible premise, current event badge/body hierarchy, wrapping titles, and add-event button", () => {
+    const onOpenEditor = mock();
+    const longPlan: AgentPlan = {
+      goal: "Uncover the truth behind the velvet curtain.",
+      constraints: [],
+      tasks: [
+        { id: "done", title: "Arrived at the club", body: "Done body", status: "completed" },
+        { id: "live", title: "A very long event title that must wrap cleanly across lines without truncation", body: "Secondary-tone description for the active beat.", status: "active" },
+        { id: "next", title: "Talk to the owner", body: "Pending body", status: "pending" },
+      ],
+    };
+    const view = render(<AgentPlanPanel plan={longPlan} onOpenEditor={onOpenEditor} locked={false} presentation="curtain" />);
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+
+    // Collapsible premise disclosure.
+    const premiseText = view.getByTestId("agent-plan-premise");
+    const details = premiseText.closest("details");
+    expect(details).not.toBeNull();
+    expect(details!.querySelector("summary")?.textContent).toBe("story_plan_premise_toggle");
+    expect(premiseText.textContent).toBe("Uncover the truth behind the velvet curtain.");
+    expect(premiseText.getAttribute("translate")).toBe("yes");
+
+    // Current event hierarchy.
+    const activeRow = view.getByTestId("agent-plan-task-active");
+    expect(activeRow.getAttribute("data-current")).toBe("true");
+    expect(view.getByTestId("agent-plan-current-badge").textContent).toBe("story_plan_current_badge");
+    const body = view.getByTestId("agent-plan-current-body");
+    expect(body.textContent).toBe("Secondary-tone description for the active beat.");
+    expect(body.className).toContain("text-t2");
+    expect(body.className).toContain("break-words");
+
+    // Long title wraps without truncate.
+    const activeTitle = view.getByText(longPlan.tasks[1]!.title);
+    expect(activeTitle.className).toContain("break-words");
+    expect(activeTitle.className).not.toContain("truncate");
+
+    // Non-current tasks do not render bodies.
+    expect(view.queryByText("Done body")).toBeNull();
+    expect(view.queryByText("Pending body")).toBeNull();
+    expect(view.getByTestId("agent-plan-task-completed").getAttribute("data-current")).toBe("false");
+
+    // Editor button uses aria-label and no bare title attribute.
+    const editBtn = view.getByTestId("agent-plan-open-editor");
+    expect(editBtn.getAttribute("aria-label")).toBe("story_plan_edit_tooltip");
+    expect(editBtn.getAttribute("title")).toBeNull();
+
+    // "+ Add event" button triggers editor open.
+    const addBtn = view.getByTestId("story-plan-add-event");
+    expect(addBtn.textContent).toContain("story_plan_add_event");
+    fireEvent.click(addBtn);
+    expect(onOpenEditor).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps action row accessible even when all events are resolved (current === null) and leaves inline mode unchanged", () => {
+    const resolvedPlan: AgentPlan = {
+      goal: "Premise",
+      constraints: [],
+      tasks: [{ id: "c1", title: "Finished", body: "Done", status: "completed" }],
+    };
+    const curtain = render(
+      <AgentPlanPanel
+        plan={resolvedPlan}
+        onOpenEditor={mock()}
+        locked={false}
+        presentation="curtain"
+        actions={<button type="button" data-testid="dummy-dir" aria-label="dir">D</button>}
+      />,
+    );
+    fireEvent.click(curtain.getByTestId("agent-plan-toggle"));
+    expect(curtain.getByTestId("agent-plan-event-actions")).toBeDefined();
+    expect(curtain.getByTestId("dummy-dir")).toBeDefined();
+    expect(curtain.getByTestId("agent-plan-open-editor")).toBeDefined();
+    curtain.unmount();
+
+    const inline = render(<AgentPlanPanel plan={PLAN} onOpenEditor={mock()} locked={false} />);
+    fireEvent.click(inline.getByTestId("agent-plan-toggle"));
+    expect(inline.queryByTestId("agent-plan-current-badge")).toBeNull();
+    expect(inline.queryByTestId("story-plan-add-event")).toBeNull();
+    expect(inline.container.querySelector("details")).toBeNull();
+  });
+});

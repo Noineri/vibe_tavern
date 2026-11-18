@@ -116,13 +116,16 @@ export function NodeGlyph({ status }: { status: TaskStatus }) {
 }
 
 /** The panel's text-button chrome — the editor button's (`agent_plan_editor`) classes.
- *  Exported since DR-11: the story strip's call-director button composes THE
- *  SAME base (mock §1: "the composed classes of today's editor button
- *  text button + shrink-0 whitespace-nowrap" — the base already carries
- *  `shrink-0`), so the strip's action can never drift from the row's own
- *  button. */
+ *  Exported since DR-11: the inline panel's editor button and legacy text
+ *  call sites share this base. */
 export const agentPlanTextButtonCls =
   "shrink-0 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40";
+
+/** DK-15 (story-curtain-rework.html §events): compact icon-button chrome for
+ *  the three current-event actions (check-now, editor, call-director).
+ *  44px touch target on mobile, 32px compact square on md+ desktop. */
+export const storyEventIconButtonCls =
+  "flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-s2 text-t2 transition-colors hover:border-border2 hover:bg-s3 hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40 md:h-8 md:w-8";
 
 function Chevron({ open }: { open: boolean }) {
   return (
@@ -181,7 +184,7 @@ export function AgentPlanPanel({
   // glyph (mutually exclusive per change: the strip picks the tone).
   const flashing = curtain && typeof flashTitle === "string" && flashTitle !== "";
   const accentFlash = flashing && flashTone === "accent";
-  const editorButton = (
+  const inlineEditorButton = (
     <button
       type="button"
       data-testid="agent-plan-open-editor"
@@ -191,6 +194,21 @@ export function AgentPlanPanel({
     >
       {t("agent_plan_editor")}
     </button>
+  );
+
+  const curtainEditorButton = (
+    <CustomTooltip content={t("story_plan_edit_tooltip")}>
+      <button
+        type="button"
+        data-testid="agent-plan-open-editor"
+        aria-label={t("story_plan_edit_tooltip")}
+        disabled={locked}
+        onClick={onOpenEditor}
+        className={storyEventIconButtonCls}
+      >
+        <Ic.edit />
+      </button>
+    </CustomTooltip>
   );
 
   // Curtain-only (R4): the revert-to-work button on completed events — a
@@ -230,7 +248,7 @@ export function AgentPlanPanel({
     );
   };
 
-  const taskList = (withRevert: boolean) => (
+  const inlineTaskList = (
     <ol className="flex flex-col">
       {plan.tasks.map((task) => (
         <li key={task.id} data-testid={`agent-plan-task-${task.status}`} className="flex items-start gap-1.5 py-0.5">
@@ -238,12 +256,11 @@ export function AgentPlanPanel({
           <span className="min-w-0 flex-1">
             {/* The MODEL's task titles and the active task's detail —
                 page-translatable (owner follow-up 2026-10-24). */}
-            <span translate="yes" className={cn("block font-ui text-[calc(var(--ui-fs)-3px)]", curtain ? "break-words" : "truncate", task.status === "completed" && "text-success-text line-through", task.status === "abandoned" && "text-t4 line-through", task.status === "active" && "text-t2", task.status === "pending" && "text-t3")}>{task.title}</span>
+            <span translate="yes" className={cn("block truncate font-ui text-[calc(var(--ui-fs)-3px)]", task.status === "completed" && "text-success-text line-through", task.status === "abandoned" && "text-t4 line-through", task.status === "active" && "text-t2", task.status === "pending" && "text-t3")}>{task.title}</span>
             {task.status === "active" && task.body && <span translate="yes" className="mt-0.5 block whitespace-pre-wrap font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{task.body}</span>}
           </span>
           {timeChip(task)}
           {waitMark(task)}
-          {withRevert && task.status === "completed" && onRevertTask !== undefined && revertButton(task)}
         </li>
       ))}
     </ol>
@@ -267,7 +284,7 @@ export function AgentPlanPanel({
             <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>
             <Chevron open={false} />
           </button>
-          {showEditorInCollapsedRow && editorButton}
+          {showEditorInCollapsedRow && inlineEditorButton}
           {actions}
         </div>
       );
@@ -280,16 +297,121 @@ export function AgentPlanPanel({
           <span className="text-[calc(var(--ui-fs)-4px)] font-semibold uppercase tracking-[0.06em] text-t4">{t("agent_plan_title")}</span>
           <span className="shrink-0 tabular-nums text-t4">{remaining} {t("agent_plan_remaining")}</span>
           {headerActionsBefore}
-          {editorButton}
+          {inlineEditorButton}
           {actions}
           <button type="button" onClick={() => setOpen(false)} aria-label={t("agent_plan_collapse")} className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-t4 transition-colors hover:bg-s2 hover:text-t2 md:h-5 md:w-5">
             <Chevron open />
           </button>
         </div>
-        {taskList(false)}
+        {inlineTaskList}
       </div>
     );
   }
+
+  const curtainActionRow = (
+    <div data-testid="agent-plan-event-actions" className="ml-auto flex shrink-0 items-center gap-1 md:ml-0">
+      {headerActionsBefore}
+      {curtainEditorButton}
+      {actions}
+    </div>
+  );
+
+  const curtainTimeline = (
+    <>
+      {current === null && (
+        <div className="mb-2 flex items-center justify-end">
+          {curtainActionRow}
+        </div>
+      )}
+      <ol className="m-0 flex list-none flex-col p-0">
+        {plan.tasks.map((task) => {
+          const isCurrent = current !== null && task.id === current.id;
+          const isDone = task.status === "completed";
+          const isAbandoned = task.status === "abandoned";
+          const chip = timeChip(task);
+          const wait = waitMark(task);
+          return (
+            <li
+              key={task.id}
+              data-testid={`agent-plan-task-${task.status}`}
+              data-current={isCurrent ? "true" : "false"}
+              className="relative ml-2 border-l border-border2 pb-4 pl-[17px] last:border-l-transparent last:pb-0 md:pl-[23px]"
+            >
+              <span className={cn("absolute -left-[6.5px] top-3 rounded-full bg-surface", isCurrent && "ring-4 ring-accent-dim")}>
+                <NodeGlyph status={task.status} />
+              </span>
+              {isCurrent ? (
+                <>
+                  <div className="flex flex-wrap items-start gap-1 md:flex-nowrap md:gap-3">
+                    <span
+                      translate="yes"
+                      className="min-w-0 basis-full pt-1 font-ui text-[calc(var(--ui-fs)-1px)] font-medium leading-snug text-t1 break-words md:basis-auto md:flex-1"
+                    >
+                      {task.title}
+                    </span>
+                    {curtainActionRow}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span
+                      data-testid="agent-plan-current-badge"
+                      className="shrink-0 whitespace-nowrap rounded bg-accent-dim px-1.5 py-px font-ui text-[calc(var(--ui-fs)-4px)] font-medium text-accent-t"
+                    >
+                      {t("story_plan_current_badge")}
+                    </span>
+                    {chip}
+                  </div>
+                  {task.body !== "" && (
+                    <div
+                      data-testid="agent-plan-current-body"
+                      translate="yes"
+                      className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-border bg-bg px-3.5 py-3 font-ui text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t2"
+                    >
+                      {task.body}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-start justify-between gap-2 pt-1.5">
+                    <span
+                      translate="yes"
+                      className={cn(
+                        "min-w-0 flex-1 font-ui text-[calc(var(--ui-fs)-1px)] font-medium leading-snug break-words",
+                        isDone && "text-success-text line-through",
+                        isAbandoned && "text-t4 line-through",
+                        !isDone && !isAbandoned && "text-t2",
+                      )}
+                    >
+                      {task.title}
+                    </span>
+                    {isDone && onRevertTask !== undefined && revertButton(task)}
+                  </div>
+                  {(chip !== null || wait !== null) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {chip}
+                      {wait}
+                    </div>
+                  )}
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <div className="mt-4 pl-[25px] md:pl-[31px]">
+        <button
+          type="button"
+          data-testid="story-plan-add-event"
+          disabled={locked}
+          onClick={onOpenEditor}
+          className="flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md border border-border/60 bg-transparent px-3 py-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 transition-colors hover:border-border2 hover:bg-s2 hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40 md:min-h-8"
+        >
+          <Ic.plus />
+          <span>{t("story_plan_add_event")}</span>
+        </button>
+      </div>
+    </>
+  );
 
   const summary = stateLabel !== null ? stateLabel : accentFlash
     ? t("story_cal_flash_promoted", { event: flashTitle })
@@ -300,50 +422,69 @@ export function AgentPlanPanel({
   // its absolutely positioned curtain and handle never shift the feed on open.
   // Center the mockup's 780px maximum with 8px phone / 24px desktop gutters.
   return (
-    <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative mx-auto h-11 w-[calc(100%-16px)] max-w-[780px] md:w-[calc(100%-48px)]">
-      <div className="absolute inset-x-0 top-0 z-30 flex flex-col items-center">
-        {/* Presence animates 0 to the clamped height in both directions; a CSS
-            transition on a conditionally mounted full-height div cannot open.
-            Dragging and reduced motion bypass the tween, never the bounds. */}
-        <AnimatedDisclosure
-          open={open}
-          expandedHeight={curtainResize?.height ?? 460}
-          transition={{ duration: reducedMotion || curtainResize?.dragging ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] }}
-          data-testid="agent-plan-curtain"
-          style={{ maxHeight: "var(--story-curtain-available-height, 60vh)" }}
-          className="glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)]"
-        >
+    <TooltipProvider>
+      <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative mx-auto h-11 w-[calc(100%-16px)] max-w-[780px] md:w-[calc(100%-48px)]">
+        <div className="absolute inset-x-0 top-0 z-30 flex flex-col items-center">
+          {/* Presence animates 0 to the clamped height in both directions; a CSS
+              transition on a conditionally mounted full-height div cannot open.
+              Dragging and reduced motion bypass the tween, never the bounds. */}
+          <AnimatedDisclosure
+            open={open}
+            expandedHeight={curtainResize?.height ?? 460}
+            transition={{ duration: reducedMotion || curtainResize?.dragging ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] }}
+            data-testid="agent-plan-curtain"
+            style={{ maxHeight: "var(--story-curtain-available-height, 60vh)" }}
+            className="glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)]"
+          >
             {curtainTabs}
-            <ScrollArea scrollbarSize="thin" data-testid="agent-plan-curtain-scroll" className="min-h-0 flex-1" contentClassName="flex flex-col gap-1 px-4 py-4">
-              {/* Section 5 order: check-now, editor, then call the director. */}
-              <div className="flex flex-wrap items-center gap-4">
-                {headerActionsBefore}{editorButton}{actions}
-              </div>
-          {isLoading ? (
-            <p>{t("story_curtain_loading")}</p>
-          ) : error !== null ? (
-            <EmptyState icon={<Ic.target />} title={t("story_curtain_load_error_title")} sub={t("story_curtain_load_error_hint")} cta={t("story_curtain_retry")} onCta={retry} ctaProminent />
-          ) : curtainBody === undefined && empty ? (
-            <EmptyState icon={<Ic.target />} title={t("story_plan_empty_title")} sub={t("story_plan_empty_hint")} cta={t("story_plan_empty_create")} onCta={() => { if (!locked) onOpenEditor(); }} ctaProminent />
-          ) : curtainBody === undefined ? (
-            <>
-              {/* P2 (§5): the premise as one muted line at the top — a
-                  reminder for the user; it never reaches the RP model. The
-                  goal is model text, so the line opts into page translation. */}
-              {plan.goal !== "" && (
-                <p data-testid="agent-plan-premise" translate="yes" className="my-1 border-l-2 border-border2 py-0.5 pl-2 font-ui text-[calc(var(--ui-fs)-2px)] leading-normal text-t3">
-                  {t("agent_plan_story_premise", { premise: plan.goal })}
-                </p>
+            <ScrollArea scrollbarSize="thin" data-testid="agent-plan-curtain-scroll" className="min-h-0 flex-1" contentClassName="flex flex-col gap-1 px-4 py-4 md:px-5 md:py-5">
+              {isLoading ? (
+                <p className="py-6 text-center font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("story_curtain_loading")}</p>
+              ) : error !== null ? (
+                <EmptyState icon={<Ic.target />} title={t("story_curtain_load_error_title")} sub={t("story_curtain_load_error_hint")} cta={t("story_curtain_retry")} onCta={retry} ctaProminent />
+              ) : curtainBody === undefined && empty ? (
+                <div className="empty-state">
+                  <div className="empty-icon"><Ic.edit /></div>
+                  <div className="empty-title">{t("story_plan_empty_title")}</div>
+                  <div className="empty-sub">{t("story_plan_empty_hint")}</div>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={locked}
+                      onClick={() => { if (!locked) onOpenEditor(); }}
+                      className="empty-cta min-h-11 px-4"
+                    >
+                      {t("story_plan_empty_create")}
+                    </button>
+                    {actions}
+                  </div>
+                </div>
+              ) : curtainBody === undefined ? (
+                <>
+                  {/* Premise is a collapsible disclosure for the user & director;
+                      the model in roleplay never sees it. */}
+                  {plan.goal !== "" && (
+                    <details className="mb-4 border-b border-border pb-3 font-ui text-[calc(var(--ui-fs)-3px)] text-t2">
+                      <summary className="cursor-pointer select-none text-t2 transition-colors hover:text-t1">
+                        {t("story_plan_premise_toggle")}
+                      </summary>
+                      <p
+                        data-testid="agent-plan-premise"
+                        translate="yes"
+                        className="mt-2 whitespace-pre-wrap break-words font-ui text-[calc(var(--ui-fs)-2px)] leading-relaxed text-t2"
+                      >
+                        {plan.goal}
+                      </p>
+                    </details>
+                  )}
+                  {curtainTimeline}
+                </>
+              ) : (
+                /* DK-6: the deck/calendar tab body replaces the default body. */
+                curtainBody
               )}
-              {taskList(true)}
-            </>
-          ) : (
-            /* DK-6: the deck/calendar tab body replaces the default body. */
-            curtainBody
-          )}
             </ScrollArea>
-        </AnimatedDisclosure>
-        <TooltipProvider>
+          </AnimatedDisclosure>
           <CustomTooltip content={summary}>
             {/* The pill is both the resize grab (pointer drag with a 6px
                 threshold) and the click toggle, so both handlers share it.
@@ -369,8 +510,8 @@ export function AgentPlanPanel({
               <Chevron open={open} />
             </button>
           </CustomTooltip>
-        </TooltipProvider>
+        </div>
       </div>
-    </div>
+    </TooltipProvider>
   );
 }

@@ -65,7 +65,9 @@ import { readAgentPlan, refreshAgentPlan, subscribeAgentPlan, useAgentPlan } fro
 import { useStoryCurtainResize, STORY_CURTAIN_DEFAULT_HEIGHT } from "../../../hooks/use-story-curtain-resize.js";
 import { useStorySceneClock } from "../../../hooks/use-story-scene-clock.js";
 import { AgentPlanSection } from "../../shared/agent-shell/AgentPlanSection.js";
-import { agentPlanTextButtonCls } from "../../shared/agent-plan/AgentPlanPanel.js";
+import { storyEventIconButtonCls } from "../../shared/agent-plan/AgentPlanPanel.js";
+import { CustomTooltip } from "../../shared/Tooltip.js";
+import { Ic } from "../../shared/icons.js";
 import { selectSidechatOwner } from "./sidechat-host.js";
 import { agentOwnerKey } from "../../../lib/agent-host-registry.js";
 import { callDirector } from "../../../stores/sidechat-call-director-store.js";
@@ -297,32 +299,52 @@ export function StoryPlanStrip({ onCallDirector }: { onCallDirector?: () => void
 
   if (planOwner === undefined) return null;
 
+  const empty = plan.tasks.length === 0 && plan.goal === "" && plan.constraints.length === 0;
   const checkNowButton = (
-    <button
-      type="button"
-      data-testid="story-plan-check-now"
-      data-busy={checkBusy ? "true" : "false"}
-      disabled={checkBusy}
-      onClick={() => void runCheck()}
-      className={agentPlanTextButtonCls}
-    >
-      {t("story_plan_check_now")}
-    </button>
+    <CustomTooltip content={t("story_plan_check_tooltip")}>
+      <button
+        type="button"
+        data-testid="story-plan-check-now"
+        data-busy={checkBusy ? "true" : "false"}
+        aria-label={t("story_plan_check_tooltip")}
+        aria-busy={checkBusy}
+        disabled={checkBusy}
+        onClick={() => void runCheck()}
+        className={cn(storyEventIconButtonCls, checkBusy && "animate-pulse opacity-60")}
+      >
+        <Ic.regen />
+      </button>
+    </CustomTooltip>
   );
-  // §4/§1: the row's text-button chrome composed with `shrink-0
-  // whitespace-nowrap` (the base already carries shrink-0). Disabled while a
-  // sidechat turn streams; enabled whenever a handler exists — DR-12 wired
-  // the default (the store action), so the interim no-handler state is gone.
-  const callDirectorButton = (
+  // DK-15: film icon ALWAYS calls `callDirector`, disabled only while a
+  // sidechat turn streams. Empty state renders a labeled secondary button
+  // beside manual creation; non-empty renders the compact icon action inside
+  // the current event's heading row.
+  const callDirectorButton = empty ? (
     <button
       type="button"
       data-testid="story-plan-call-director"
+      aria-label={t("story_plan_director_tooltip")}
       disabled={streaming}
       onClick={callDirectorHandler}
-      className={cn(agentPlanTextButtonCls, "whitespace-nowrap")}
+      className="flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s2 px-3.5 py-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t2 transition-colors hover:border-border2 hover:bg-s3 hover:text-t1 disabled:cursor-not-allowed disabled:opacity-40"
     >
-      {t("story_plan_call_director")}
+      <Ic.film />
+      <span>{t("story_plan_call_director")}</span>
     </button>
+  ) : (
+    <CustomTooltip content={t("story_plan_director_tooltip")}>
+      <button
+        type="button"
+        data-testid="story-plan-call-director"
+        aria-label={t("story_plan_director_tooltip")}
+        disabled={streaming}
+        onClick={callDirectorHandler}
+        className={storyEventIconButtonCls}
+      >
+        <Ic.film />
+      </button>
+    </CustomTooltip>
   );
 
   return (

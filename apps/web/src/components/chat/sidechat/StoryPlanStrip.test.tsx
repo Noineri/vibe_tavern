@@ -200,7 +200,7 @@ async function mountStrip(
 // ─── The strip's own contract ────────────────────────────────────────────────
 
 describe("StoryPlanStrip (DR-11)", () => {
-  it("mounts the empty enabled plan without a director call or write", async () => {
+  it("mounts the empty enabled plan without a director call or write, exposing manual create and universal director call", async () => {
     plansByBranch.set("b9", EMPTY_PLAN);
     seedChat("b9", []);
     const view = render(<StoryPlanStrip />);
@@ -210,6 +210,13 @@ describe("StoryPlanStrip (DR-11)", () => {
     expect(view.getByText("story_plan_empty_hint")).toBeDefined();
     expect(view.getByText("story_plan_empty_create")).toBeDefined();
     expect(mocks.callDirector).not.toHaveBeenCalled();
+
+    const directorBtn = view.getByTestId("story-plan-call-director");
+    expect(directorBtn.getAttribute("aria-label")).toBe("story_plan_director_tooltip");
+    expect(directorBtn.getAttribute("title")).toBeNull();
+    fireEvent.click(directorBtn);
+    expect(mocks.callDirector).toHaveBeenCalledTimes(1);
+    expect(mocks.callDirector.mock.calls[0]).toEqual(["chat-1", "b9"]);
   });
 
   it("wires keyboard resizing to the curtain handle", async () => {
@@ -255,7 +262,7 @@ describe("StoryPlanStrip (DR-11)", () => {
     expect(view.queryByTestId("story-plan-call-director")).toBeNull();
   });
 
-  it("curtain overlays below the constant row (no layout shift) with §5's header order + §9's phone own-row wrapper", async () => {
+  it("curtain overlays below the constant row with the three Ic.* actions inside the current event row", async () => {
     const view = await mountStrip();
     fireEvent.click(view.getByTestId("agent-plan-toggle"));
     const panel = view.getByTestId("agent-plan-panel");
@@ -264,12 +271,21 @@ describe("StoryPlanStrip (DR-11)", () => {
     expect(curtain.parentElement?.className).toContain("absolute");
     expect(panel.className).toContain("h-11");
     expect(view.getByTestId("agent-plan-toggle")).toBeDefined();
-    const wrapper = view.getByTestId("agent-plan-curtain-scroll");
-    expect([...wrapper.querySelectorAll("button")].slice(0, 3).map((b) => b.getAttribute("data-testid"))).toEqual([
+    // behavior change: was → top action row before tasks, now → inside the
+    // current event heading row (DK-15 / story-curtain-rework.html §events).
+    const actionRow = view.getByTestId("agent-plan-event-actions");
+    const buttons = [...actionRow.querySelectorAll("button")];
+    expect(buttons.map((b) => b.getAttribute("data-testid"))).toEqual([
       "story-plan-check-now",
       "agent-plan-open-editor",
       "story-plan-call-director",
     ]);
+    expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
+      "story_plan_check_tooltip",
+      "story_plan_edit_tooltip",
+      "story_plan_director_tooltip",
+    ]);
+    for (const button of buttons) expect(button.getAttribute("title")).toBeNull();
   });
 
   it("«Проверить сейчас» calls the goal tracker's existing manual check (P3)", async () => {
