@@ -165,7 +165,7 @@ const SIZE_CLS: Record<StoryCardSize, SizeGeometryCls> = {
   },
 };
 
-const SURFACE_CLS: Record<
+export const STORY_CARD_SURFACE_CLS: Record<
   StoryCardStyle,
   {
     shell: string;
@@ -214,7 +214,7 @@ export function StoryCardFace({
   const activeStyle = style ?? storeStyle;
   const meta = STORY_CARD_SUIT_META[card.suit];
   const cls = SIZE_CLS[size];
-  const surface = SURFACE_CLS[activeStyle];
+  const surface = STORY_CARD_SURFACE_CLS[activeStyle];
   const isPlaying = activeStyle === "playing";
   const suitAccentCls = isPlaying ? meta.playingInkCls : "text-[#d6bc86]";
 
