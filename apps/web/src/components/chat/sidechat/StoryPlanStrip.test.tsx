@@ -221,12 +221,12 @@ describe("StoryPlanStrip (DR-11)", () => {
       const handle = view.getByTestId("agent-plan-toggle");
       fireEvent.click(handle);
       const curtain = view.getByTestId("agent-plan-curtain");
-      expect(curtain.style.height).toBe("460px");
+      await waitFor(() => expect(curtain.style.height).toBe("460px"));
       fireEvent.keyDown(handle, { key: "ArrowUp" });
-      expect(curtain.style.height).toBe("428px");
+      await waitFor(() => expect(curtain.style.height).toBe("428px"));
       expect(handle.getAttribute("aria-label")).toContain("428px");
       fireEvent.keyDown(handle, { key: "Home" });
-      expect(curtain.style.height).toBe("220px");
+      await waitFor(() => expect(curtain.style.height).toBe("220px"));
       expect(view.getByTestId("story-curtain-tabs")).toBeDefined();
       view.unmount();
     } finally {

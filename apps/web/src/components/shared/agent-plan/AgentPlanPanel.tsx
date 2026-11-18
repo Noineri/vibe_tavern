@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useReducedMotion } from "framer-motion";
 import type { AgentPlan, AgentPlanTask } from "@vibe-tavern/api-contracts";
 import { isStoryEventDue, pickCurrentPlanTask, type StoryClock } from "@vibe-tavern/domain";
 import { cn } from "../../../lib/cn.js";
 import { useT } from "../../../i18n/context.js";
 import { Ic } from "../icons.js";
 import { EmptyState } from "../empty-state.js";
+import { AnimatedDisclosure } from "../AnimatedDisclosure.js";
 import { ScrollArea } from "../scroll-area.js";
 import { CustomTooltip, TooltipProvider } from "../Tooltip.js";
 import { getTopmostOverlayPortal } from "../modal-helpers.js";
@@ -155,6 +157,7 @@ export function AgentPlanPanel({
   const [open, setOpen] = useState(false);
   const curtain = presentation === "curtain";
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
     if (!curtain || !open) return;
@@ -299,8 +302,17 @@ export function AgentPlanPanel({
   return (
     <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative mx-auto h-11 w-[calc(100%-16px)] max-w-[780px] md:w-[calc(100%-48px)]">
       <div className="absolute inset-x-0 top-0 z-30 flex flex-col items-center">
-        {open && (
-          <div data-testid="agent-plan-curtain" style={{ height: curtainResize?.height ?? 460, maxHeight: "var(--story-curtain-available-height, 60vh)" }} className={cn("glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)] transition-[height] duration-[240ms] ease-[ease]", curtainResize?.transitionClassName)}>
+        {/* Presence animates 0 to the clamped height in both directions; a CSS
+            transition on a conditionally mounted full-height div cannot open.
+            Dragging and reduced motion bypass the tween, never the bounds. */}
+        <AnimatedDisclosure
+          open={open}
+          expandedHeight={curtainResize?.height ?? 460}
+          transition={{ duration: reducedMotion || curtainResize?.dragging ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] }}
+          data-testid="agent-plan-curtain"
+          style={{ maxHeight: "var(--story-curtain-available-height, 60vh)" }}
+          className="glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)]"
+        >
             {curtainTabs}
             <ScrollArea scrollbarSize="thin" data-testid="agent-plan-curtain-scroll" className="min-h-0 flex-1" contentClassName="flex flex-col gap-1 px-4 py-4">
               {/* Section 5 order: check-now, editor, then call the director. */}
@@ -330,15 +342,16 @@ export function AgentPlanPanel({
             curtainBody
           )}
             </ScrollArea>
-          </div>
-        )}
+        </AnimatedDisclosure>
         <TooltipProvider>
           <CustomTooltip content={summary}>
             {/* The pill is both the resize grab (pointer drag with a 6px
                 threshold) and the click toggle, so both handlers share it.
                 Flash tints use a before layer: background utilities resolve by
                 stylesheet order, not class-string order. The exclusive tone
-                conditions keep exactly one flash tint live at a time. */}
+                conditions keep exactly one flash tint live at a time.
+                Clip the glass pseudo-layer to the pill's rounded border;
+                without overflow-hidden its rectangular fill leaks at rest. */}
             <button
               type="button"
               data-testid="agent-plan-toggle"
@@ -346,7 +359,7 @@ export function AgentPlanPanel({
               onClick={() => setOpen(!open)}
               aria-label={open && curtainResize ? `${t("story_curtain_handle_collapse_aria")}. ${t("story_curtain_resize_aria")}: ${curtainResize.height}px` : t(open ? "story_curtain_handle_collapse_aria" : "story_curtain_handle_expand_aria")}
               aria-expanded={open}
-              className={cn("glass-blur-under relative flex min-h-11 max-w-[440px] cursor-ns-resize touch-none items-center justify-center gap-2 rounded-b-[22px] border border-t-0 border-border2 bg-glass-bg px-5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 after:pointer-events-none after:absolute after:bottom-1 after:left-1/2 after:h-[2px] after:w-[26px] after:-translate-x-1/2 after:rounded-full after:bg-border2", open ? "w-[130px]" : "w-full", flashing && !accentFlash && "text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-success-dim", accentFlash && "text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-accent-dim")}
+              className={cn("glass-blur-under relative flex min-h-11 max-w-[440px] overflow-hidden cursor-ns-resize touch-none items-center justify-center gap-2 rounded-b-[22px] border border-t-0 border-border2 bg-glass-bg px-5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 after:pointer-events-none after:absolute after:bottom-1 after:left-1/2 after:h-[2px] after:w-[26px] after:-translate-x-1/2 after:rounded-full after:bg-border2", open ? "w-[130px]" : "w-full", flashing && !accentFlash && "text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-success-dim", accentFlash && "text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-accent-dim")}
             >
               {!open && <>
                 {stateLabel === null && <NodeGlyph status={flashing ? "completed" : summaryStatus} />}

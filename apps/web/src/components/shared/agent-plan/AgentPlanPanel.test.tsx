@@ -180,13 +180,38 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
     expect(getByTestId("agent-plan-premise")).toBeDefined();
   });
 
+  it("clips the glass underlayer to the rounded handle in every tone and open state", async () => {
+    const view = renderCurtain();
+    for (const flashTone of [undefined, "success", "accent"] as const) {
+      view.rerender(<AgentPlanPanel plan={PLAN} onOpenEditor={mock()} locked={false} presentation="curtain" flashTitle={flashTone === undefined ? undefined : "Event updated"} flashTone={flashTone} />);
+      const handle = view.getByTestId("agent-plan-toggle");
+      for (const open of [true, false]) {
+        expect(handle.classList.contains("rounded-b-[22px]")).toBe(true);
+        expect(handle.classList.contains("overflow-hidden")).toBe(true);
+        fireEvent.click(handle);
+        expect(handle.getAttribute("aria-expanded")).toBe(String(open));
+      }
+      await waitFor(() => expect(view.queryByTestId("agent-plan-curtain")).toBeNull());
+    }
+  });
+
+  it("animates to the full curtain height and retains the body until closing finishes", async () => {
+    const view = renderCurtain();
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    const body = view.getByTestId("agent-plan-curtain");
+    await waitFor(() => expect(body.style.height).toBe("460px"));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    expect(view.getByTestId("agent-plan-curtain")).toBe(body);
+    await waitFor(() => expect(view.queryByTestId("agent-plan-curtain")).toBeNull());
+  });
+
   it("omits the premise line when the plan has no goal", () => {
     const { getByTestId, queryByTestId } = renderCurtain({ plan: { goal: "", constraints: [], tasks: PLAN.tasks } });
     fireEvent.click(getByTestId("agent-plan-toggle"));
     expect(queryByTestId("agent-plan-premise")).toBeNull();
   });
 
-  it("ignores outside clicks and nested overlay Escape, and closes explicitly", () => {
+  it("ignores outside clicks and nested overlay Escape, and closes explicitly", async () => {
     const { getByTestId, queryByTestId } = renderCurtain();
     fireEvent.click(getByTestId("agent-plan-toggle"));
     fireEvent.mouseDown(document.body);
@@ -199,10 +224,10 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
     unregister();
     portal.remove();
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(queryByTestId("agent-plan-curtain")).toBeNull();
+    await waitFor(() => expect(queryByTestId("agent-plan-curtain")).toBeNull());
     fireEvent.click(getByTestId("agent-plan-toggle"));
     fireEvent.click(getByTestId("agent-plan-toggle"));
-    expect(queryByTestId("agent-plan-curtain")).toBeNull();
+    await waitFor(() => expect(queryByTestId("agent-plan-curtain")).toBeNull());
   });
 
   it("keeps actions accessible inside the expanded body", () => {

@@ -54,11 +54,22 @@
 | `textarea-helpers` | — | `textarea-helpers.ts` | Shared utilities for textarea behavior (not a component) |
 | `<DiceFaces>` | per-feature dice markup | `dice-faces.tsx` | Shared 2D SVG dice renderer + pure helpers |
 | `<ResizableSidePane>` | per-panel drag/resize code | `resizable-side-pane.tsx` | Resizable side column: persisted width, drag line, width glide open/close |
+| `<AnimatedDisclosure>` | abrupt conditional body mounts | `AnimatedDisclosure.tsx` | Shared height/opacity open and exit; optional clamped `expandedHeight` and `transition` for resizable bodies |
 | `<ScrollArea>` | Custom-chrome scroll regions | `scroll-area.tsx` | Base UI native viewport with themed overlay chrome: 3px-at-rest thumbs (thin) expanding to 5px over an invisible wider grab lane, static 8px (regular), vertical/horizontal/biaxial via `orientation` |
 | `<AgentFeedScroller>` | Agent virtual-feed scroll chrome | `agent-shell/agent-feed-scroller.tsx` | Store-free core adapter: Virtuoso and the shared thin lane use one viewport, without the RP story rail |
 | `<ChatScrollRail>` / `<ScrollRail>` | Transcript native scrollbar | `chat/scroll-rail.tsx` | Shared RP/Co-Author story map: quiet thread, hover previews, desktop jumps/drag and mobile edge scrub |
 
 ---
+
+## Animated Disclosure
+
+**File:** `AnimatedDisclosure.tsx`.
+The default accordion animates height `0` to `auto` and opacity over 0.25 seconds with `easeOut`, preserving the original LorebookAccordion motion.
+`AnimatePresence` retains a closing body until its exit finishes, then unmounts it; `keepMounted` instead retains collapsed content inert and hidden from the accessibility tree.
+Resizable consumers can pass a clamped numeric `expandedHeight` and an optional Motion `transition` without changing the defaults of existing accordions.
+The story curtain uses the mockup's 0.24-second CSS `ease` curve (`[0.25, 0.1, 0.25, 1]`) and sets duration to zero during a pointer drag or under `prefers-reduced-motion`.
+Its numeric height comes only from `useStoryCurtainResize`, whose bound is the actual chat/composer space; do not duplicate that clamp in the disclosure primitive.
+Do not wrap `AnimatedDisclosure` itself in `open &&`: the primitive must remain mounted to manage both entry and exit.
 
 ## Scroll Area
 
