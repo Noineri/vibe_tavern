@@ -37,6 +37,7 @@
 | `<MasterList>` + `<SortableMasterListRow>` / `<MasterListPhoneRow>` + `<MasterListDragOverlayRow>` | Hand-rolled master-list rows + `@dnd-kit/*` per list | `master-list/master-list.tsx` + `master-list-row.tsx` + `master-list-phone-row.tsx` + `master-list-overlay-row.tsx` | The ONE master-detail list primitive: header/search/sortable/empty-state/footer slots, wrapping title (`rowTitleCls`), second line (`rowSecondCls`), status slot with ★ active marker, handle-only drag, pinned rows without handles |
 | `<ConfirmCloseModal>` | Custom confirm | `confirm-close-modal.tsx` | "Discard changes?" dialog |
 | `<DestructiveConfirmModal>` | Custom confirm | `destructive-confirm-modal.tsx` | "Are you sure?" for delete actions (+ optional secondary) |
+| `<BottomSheet>` | Mobile sheets & card drawers | `BottomSheet.tsx` | Base UI drawer sheet (`.glass-blur` default or opt-in `appearance="card"`, `dirty` guard, overlay-stack isolation) |
 | `<ActionSheet>` | Mobile action menus | `ActionSheet.tsx` | Mobile bottom-sheet action menu (portaled) |
 | `<SaveBar>` / `<SaveButton>` | Custom save buttons | `SaveBar.tsx` | Sticky save button with dirty/saved state |
 | `<TokenCounter>` | Custom token display | `TokenCounter.tsx` | "123 tokens" badge |
@@ -763,6 +764,29 @@ The `right` slot remains one atomic action row; move controls that cannot fit be
 | `secondaryLabel` + `onSecondary` | `string?` + `(() => void)?` | Optional secondary destructive action (lesser scope), rendered as outline-danger between Cancel and confirm. Both must be provided together. |
 
 **Always use before delete/discard operations.** Cancel is the primary button; confirm is the destructive button with danger hover.
+
+---
+
+## BottomSheet
+
+**File:** `BottomSheet.tsx` — Base UI `@base-ui/react/drawer` wrapper providing portal session stabilization, scrim backdrop (`.inset-0`), focus trapping, swipe-to-dismiss, and overlay-stack registration (`data-overlay-portal="bottom-sheet"`).
+
+```tsx
+<BottomSheet open={open} onClose={requestClose} appearance="card" dirty={dirty} title="Card">
+  {children}
+</BottomSheet>
+```
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `open` | `boolean` | — | Visibility |
+| `onClose` | `() => void` | — | User dismissal handler (backdrop tap, swipe down, Escape) |
+| `title` | `ReactNode?` | — | Optional title; visible header in `"sheet"` mode, `sr-only` accessible name in `"card"` mode |
+| `appearance` | `"sheet" \| "card"` | `"sheet"` | `"sheet"` renders the rounded `.glass-blur` frame + grabber; `"card"` removes the outer frame/grabber/visible header so an inner card supplies the single surface within safe-area / `100dvh` bounds |
+| `dirty` | `boolean?` | `false` | Synchronously cancels Base UI's close/swipe transition (`eventDetails.cancel()`) before calling `onClose`, so callers can open `ConfirmCloseModal` without tearing down or hiding the sheet |
+| `children` | `ReactNode` | — | Sheet or card body |
+
+- **Overlay stacking & Escape ordering:** before firing `onClose`, `BottomSheet` checks `getTopmostOverlayPortal()` and `event.defaultPrevented`. When a higher overlay such as Radix `ConfirmCloseModal` or `DestructiveConfirmModal` (`<Modal>`) renders over the sheet, its `[data-overlay-portal="modal"]` sits atop the stack, so `Escape` and outside dismissal close only that topmost confirmation modal while preserving the underlying sheet and draft until confirmation finishes.
 
 ---
 
