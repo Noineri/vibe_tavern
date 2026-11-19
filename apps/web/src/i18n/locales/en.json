@@ -3227,6 +3227,8 @@
 	"story_cal_write_error": "Failed to update the story calendar. Please try again.",
 	"story_cal_unassign": "Remove from calendar",
 	"story_cal_unassign_aria": "Remove \"{title}\" from calendar",
+	"story_cal_drag_aria": "Move \"{title}\" to another calendar slot",
+	"story_cal_drop_undated_hint": "Drop here to remove from calendar",
 	"copilot_ask_skip": "Skip",
 	"copilot_ask_placeholder": "Type your answer…",
 	"copilot_ask_submit": "Send the answer",

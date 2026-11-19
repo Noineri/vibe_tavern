@@ -34,6 +34,8 @@
  * scene-zone pattern) flipped per phone test.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import type { ComponentProps } from "react";
+import type { DragEndEvent, DragStartEvent } from "@dnd-kit/core";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
@@ -52,6 +54,20 @@ let isMobile = false;
 const onOpenEvent = mock((taskId: string) => {});
 const realMobileHook = { ...(await import("../../../hooks/use-mobile.js")) };
 mock.module("../../../hooks/use-mobile.js", () => ({ ...realMobileHook, useIsMobile: () => isMobile }));
+
+const realDndKit = { ...(await import("@dnd-kit/core")) };
+type RealDndContextProps = ComponentProps<typeof realDndKit.DndContext>;
+type RealDragOverlayProps = ComponentProps<typeof realDndKit.DragOverlay>;
+const RealDndContext = realDndKit.DndContext;
+let dndHandlers: RealDndContextProps | null = null;
+mock.module("@dnd-kit/core", () => ({
+  ...realDndKit,
+  DndContext: (props: RealDndContextProps) => {
+    dndHandlers = props;
+    return <RealDndContext {...props} />;
+  },
+  DragOverlay: (props: RealDragOverlayProps) => <>{props.children}</>,
+}));
 
 const { useSnapshotStore } = await import("../../../stores/snapshot-store.js");
 const { SCENE_CLOCK_MARKER } = await import("@vibe-tavern/domain");
@@ -183,6 +199,7 @@ beforeEach(() => {
   configTrackerEnabled = true;
   planGetGate = null;
   isMobile = false;
+  dndHandlers = null;
   onOpenEvent.mockClear();
   globalThis.fetch = testFetch(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = new URL(String(input), "http://gateway.test").pathname;
@@ -693,5 +710,113 @@ describe("StoryCalendarView — shared write lock (DK-18)", () => {
     await waitFor(() => expect(planPuts).toHaveLength(1));
     expect(onOpenEvent).not.toHaveBeenCalled();
     expect(planPuts[0]!.body.tasks.find((task) => task.id === "ev3")?.at).toBeUndefined();
+  });
+});
+
+// ── Cross-slot @dnd-kit drag & drop ─────────────────────────────────────────
+
+function makeDragStart(kind: "dated" | "undated", taskItem: AgentPlan["tasks"][number]): DragStartEvent {
+  const id = kind === "dated" ? `cal-chip:${taskItem.id}` : `cal-undated:${taskItem.id}`;
+  return {
+    activatorEvent: new Event("pointerdown"),
+    active: {
+      id,
+      data: { current: { kind, task: taskItem } },
+      rect: { current: { initial: null, translated: null } },
+    },
+  };
+}
+
+function makeDragEnd(
+  kind: "dated" | "undated",
+  taskItem: AgentPlan["tasks"][number],
+  target: { kind: "slot"; day: number; part: "morning" | "day" | "evening" | "night" } | { kind: "undated" },
+): DragEndEvent {
+  const start = makeDragStart(kind, taskItem);
+  const overId = target.kind === "slot" ? `cal-slot:${target.day}:${target.part}` : "cal-undated";
+  return {
+    activatorEvent: start.activatorEvent,
+    active: start.active,
+    collisions: null,
+    delta: { x: 0, y: 0 },
+    over: {
+      id: overId,
+      data: { current: target },
+      rect: { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 },
+      disabled: false,
+    },
+  };
+}
+
+describe("StoryCalendarView — cross-slot @dnd-kit drag & drop", () => {
+  it("moves a dated chip to another open slot and renders DragOverlay + undated drop hint", async () => {
+    const view = await mountCalendar({ branchId: "b-dnd-move" });
+    const ev3 = PLAN.tasks.find((item) => item.id === "ev3")!;
+    expect(dndHandlers).not.toBeNull();
+
+    await act(async () => {
+      dndHandlers!.onDragStart?.(makeDragStart("dated", ev3));
+    });
+    expect(view.getByTestId("story-cal-drag-overlay").textContent).toContain("The vet visit");
+    expect(view.getByTestId("story-cal-undated-zone").textContent).toContain("story_cal_drop_undated_hint");
+
+    // Dropping back on the exact source cell is a clean no-op.
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("dated", ev3, { kind: "slot", day: 4, part: "evening" }));
+    });
+    expect(planPuts).toHaveLength(0);
+
+    // Moving to Day 5 Day updates `at` cleanly.
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("dated", ev3, { kind: "slot", day: 5, part: "day" }));
+    });
+    await waitFor(() => expect(planPuts).toHaveLength(1));
+    expect(planPuts[0]!.body.tasks.find((item) => item.id === "ev3")?.at).toEqual({ day: 5, part: "day" });
+  });
+
+  it("assigns an undated task dropped into a cell and unassigns a dated chip dropped onto undated zone", async () => {
+    const view = await mountCalendar({ branchId: "b-dnd-undated" });
+    const ev4 = PLAN.tasks.find((item) => item.id === "ev4")!;
+    const ev3 = PLAN.tasks.find((item) => item.id === "ev3")!;
+
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("undated", ev4, { kind: "slot", day: 4, part: "morning" }));
+    });
+    await waitFor(() => expect(planPuts).toHaveLength(1));
+    expect(planPuts[0]!.body.tasks.find((item) => item.id === "ev4")?.at).toEqual({ day: 4, part: "morning" });
+
+    // Dropping an already-undated task onto the undated zone is a no-op.
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("undated", ev4, { kind: "undated" }));
+    });
+    expect(planPuts).toHaveLength(1);
+
+    // Dropping a dated chip onto the undated zone clears `at`.
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("dated", ev3, { kind: "undated" }));
+    });
+    await waitFor(() => expect(planPuts).toHaveLength(2));
+    expect(planPuts[1]!.body.tasks.find((item) => item.id === "ev3")?.at).toBeUndefined();
+    view.unmount();
+  });
+
+  it("renders dedicated touch-none drag handles on phone agenda and suppresses drops while locked", async () => {
+    isMobile = true;
+    const phoneView = await mountCalendar({ branchId: "b-dnd-phone" });
+    const handles = phoneView.getAllByTestId("story-cal-drag-handle");
+    expect(handles.length).toBeGreaterThanOrEqual(4);
+    for (const handle of handles) {
+      expect(handle.className).toContain("touch-none");
+      expect(handle.getAttribute("aria-label")).toContain("story_cal_drag_aria");
+    }
+    phoneView.unmount();
+
+    const lockedView = await mountCalendar({ branchId: "b-dnd-locked", locked: true });
+    expect(lockedView.queryAllByTestId("story-cal-drag-handle")).toHaveLength(0);
+    const ev3 = PLAN.tasks.find((item) => item.id === "ev3")!;
+    await act(async () => {
+      dndHandlers!.onDragEnd?.(makeDragEnd("dated", ev3, { kind: "slot", day: 5, part: "day" }));
+    });
+    expect(planPuts).toHaveLength(0);
   });
 });

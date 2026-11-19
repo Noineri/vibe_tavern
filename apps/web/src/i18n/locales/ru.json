@@ -3285,6 +3285,8 @@
 	"story_cal_write_error": "Не удалось обновить календарь сюжета. Попробуйте ещё раз.",
 	"story_cal_unassign": "Убрать с даты",
 	"story_cal_unassign_aria": "Убрать «{title}» с даты",
+	"story_cal_drag_aria": "Перенести «{title}» в другой слот календаря",
+	"story_cal_drop_undated_hint": "Перетащите сюда, чтобы убрать с даты",
 	"copilot_ask_skip": "Пропустить",
 	"copilot_ask_placeholder": "Введите ответ…",
 	"copilot_ask_submit": "Отправить ответ",

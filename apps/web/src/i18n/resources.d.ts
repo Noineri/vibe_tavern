@@ -3567,6 +3567,8 @@ export default interface Resources {
     "story_cal_day_line": "Day {day} · {part}",
     "story_cal_day_line_unset": "Day — · —",
     "story_cal_day_today": "Day {day} · today",
+    "story_cal_drag_aria": "Move \"{title}\" to another calendar slot",
+    "story_cal_drop_undated_hint": "Drop here to remove from calendar",
     "story_cal_enable": "Enable time",
     "story_cal_enable_tracker_hint": "The Scene Tracker will update the scene after every reply — that is its ordinary model call.",
     "story_cal_flash_promoted": "It is time: {event}",

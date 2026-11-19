@@ -23,13 +23,19 @@ import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useT } from "../../../i18n/context.js";
 import type Resources from "../../../i18n/resources.js";
 import { cn } from "../../../lib/cn.js";
-import { listHeaderCls } from "../../../lib/field-tokens.js";
 import { ActionSheet } from "../ActionSheet.js";
 import { getModalPortal } from "../modal-helpers.js";
 import { Ic } from "../icons.js";
 import { ScrollArea } from "../scroll-area.js";
-import { CustomTooltip, TooltipProvider } from "../Tooltip.js";
+import { TooltipProvider } from "../Tooltip.js";
 import { NodeGlyph } from "./AgentPlanPanel.js";
+import {
+  DraggableCalendarChip,
+  DraggableUndatedItem,
+  DroppableCalendarSlot,
+  DroppableUndatedSection,
+  StoryCalendarDndContext,
+} from "./story-calendar-dnd.js";
 import { PART_LABEL_KEYS } from "./story-event-time.js";
 
 /**
@@ -305,6 +311,12 @@ export function StoryCalendarView({
       )}
 
       {isMobile ? (
+        <StoryCalendarDndContext
+          disabled={writeDisabled}
+          tasks={plan.tasks}
+          onAssign={assignTask}
+          onUnassign={unassignTask}
+        >
         <div data-testid="story-cal-agenda" className="flex flex-col gap-2.5">
           {pastDays.length > 0 && (
             <button
@@ -365,10 +377,13 @@ export function StoryCalendarView({
                   const state = cellState(day, part);
                   const chips = eventsByCell.get(`${day}:${part}`) ?? [];
                   return (
-                    <div
+                    <DroppableCalendarSlot
                       key={part}
-                      data-testid={`story-cal-cell-${day}-${part}`}
-                      data-cell-state={state}
+                      day={day}
+                      part={part}
+                      state={state}
+                      disabled={writeDisabled}
+                      testId={`story-cal-cell-${day}-${part}`}
                       className={cn(
                         "grid grid-cols-[minmax(94px,auto)_minmax(0,1fr)] items-stretch border-b border-border last:border-b-0",
                         state === "now" && "bg-accent-dim shadow-[inset_3px_0_0_var(--accent)]",
@@ -390,10 +405,11 @@ export function StoryCalendarView({
                         )}
                       >
                         {chips.map((task) => (
-                          <CalendarChip
+                          <DraggableCalendarChip
                             key={task.id}
                             task={task}
                             disabled={writeDisabled}
+                            isMobile
                             onOpenEvent={onOpenEvent}
                             onUnassign={unassignTask}
                           />
@@ -417,14 +433,34 @@ export function StoryCalendarView({
                           <span className="px-0.5 py-1 font-ui text-[calc(var(--ui-fs)-3px)] text-t3">—</span>
                         )}
                       </div>
-                    </div>
+                    </DroppableCalendarSlot>
                   );
                 })}
               </section>
             );
           })}
         </div>
+        <DroppableUndatedSection disabled={writeDisabled}>
+          <ol data-testid="story-cal-undated-list" className="flex flex-col gap-0.5">
+            {plan.tasks.filter((task) => task.at === undefined).map((task) => (
+              <DraggableUndatedItem
+                key={task.id}
+                task={task}
+                disabled={writeDisabled}
+                isMobile
+                onOpenEvent={onOpenEvent}
+              />
+            ))}
+          </ol>
+        </DroppableUndatedSection>
+        </StoryCalendarDndContext>
       ) : (
+        <StoryCalendarDndContext
+          disabled={writeDisabled}
+          tasks={plan.tasks}
+          onAssign={assignTask}
+          onUnassign={unassignTask}
+        >
         <ScrollArea
           orientation="horizontal"
           scrollbarSize="thin"
@@ -474,6 +510,20 @@ export function StoryCalendarView({
             ))}
           </div>
         </ScrollArea>
+        <DroppableUndatedSection disabled={writeDisabled}>
+          <ol data-testid="story-cal-undated-list" className="flex flex-col gap-0.5">
+            {plan.tasks.filter((task) => task.at === undefined).map((task) => (
+              <DraggableUndatedItem
+                key={task.id}
+                task={task}
+                disabled={writeDisabled}
+                isMobile={false}
+                onOpenEvent={onOpenEvent}
+              />
+            ))}
+          </ol>
+        </DroppableUndatedSection>
+        </StoryCalendarDndContext>
       )}
 
       {/* Mobile assign sheet */}
@@ -492,39 +542,6 @@ export function StoryCalendarView({
           },
         }))}
       />
-
-      {/* Undated events below, clickable into the plan editor without closing the curtain */}
-      <div className="mt-3">
-        <div data-testid="story-cal-undated-title" className={cn(listHeaderCls, "mb-1")}>
-          {t("story_cal_undated_title")}
-        </div>
-        <ol data-testid="story-cal-undated-list" className="flex flex-col gap-0.5">
-          {plan.tasks.filter((task) => task.at === undefined).map((task) => (
-            <li key={task.id}>
-              <button
-                type="button"
-                data-testid="story-cal-undated-item"
-                data-undated-task-id={task.id}
-                onClick={() => onOpenEvent(task.id)}
-                className="flex w-full cursor-pointer items-center gap-1.5 rounded px-1 py-1 text-left transition-colors hover:bg-s2/70"
-              >
-                <NodeGlyph status={task.status} />
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 break-words font-ui text-[calc(var(--ui-fs)-3px)]",
-                    task.status === "completed" && "text-success-text line-through",
-                    task.status === "abandoned" && "text-t4 line-through",
-                    task.status === "active" && "text-t2",
-                    task.status === "pending" && "text-t3",
-                  )}
-                >
-                  {task.title}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ol>
-      </div>
     </div>
     </TooltipProvider>
   );
@@ -542,58 +559,6 @@ const PART_ROWS: Array<{
   { part: STORY_DAY_PART.evening, Glyph: Ic.sunset, slotLabelKey: "story_cal_part_evening_label" },
   { part: STORY_DAY_PART.night, Glyph: Ic.moon, slotLabelKey: "story_cal_part_night_label" },
 ];
-
-function CalendarChip({
-  task,
-  disabled,
-  onOpenEvent,
-  onUnassign,
-}: {
-  task: AgentPlanTask;
-  disabled: boolean;
-  onOpenEvent: (taskId: string) => void;
-  onUnassign: (taskId: string) => void;
-}) {
-  const { t } = useT();
-  return (
-    <div
-      className={cn(
-        "flex w-full items-start gap-0.5 rounded-[5px] border border-border2 bg-s2 p-0.5 transition-colors hover:bg-s3",
-        task.status === "active" && "border-accent",
-        task.status === "completed" && "border-success-text/30 opacity-75",
-        task.status === "abandoned" && "opacity-75",
-      )}
-    >
-      <button
-        type="button"
-        data-testid="story-cal-chip"
-        data-task-id={task.id}
-        onClick={() => onOpenEvent(task.id)}
-        className={cn(
-          "min-w-0 flex-1 cursor-pointer whitespace-normal break-words rounded-[4px] px-1 py-0.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-t2 transition-colors hover:text-t1",
-          task.status === "active" && "text-accent-t",
-          task.status === "completed" && "text-success-text line-through",
-          task.status === "abandoned" && "text-t4 line-through",
-        )}
-      >
-        {task.title}
-      </button>
-      <CustomTooltip content={t("story_cal_unassign")}>
-        <button
-          type="button"
-          data-testid="story-cal-unassign"
-          data-task-id={task.id}
-          disabled={disabled}
-          aria-label={t("story_cal_unassign_aria", { title: task.title })}
-          onClick={() => onUnassign(task.id)}
-          className="flex h-6 w-6 max-md:h-8 max-md:w-8 shrink-0 cursor-pointer items-center justify-center rounded text-t3 transition-colors hover:bg-s2 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40 [&_svg]:h-3 [&_svg]:w-3 max-md:[&_svg]:h-3.5 max-md:[&_svg]:w-3.5"
-        >
-          <Ic.close />
-        </button>
-      </CustomTooltip>
-    </div>
-  );
-}
 
 function DesktopCellRow({
   part,
@@ -632,10 +597,13 @@ function DesktopCellRow({
         const state = cellState(day, part);
         const chips = eventsByCell.get(`${day}:${part}`) ?? [];
         return (
-          <div
+          <DroppableCalendarSlot
             key={`${day}:${part}`}
-            data-testid={`story-cal-cell-${day}-${part}`}
-            data-cell-state={state}
+            day={day}
+            part={part}
+            state={state}
+            disabled={disabled}
+            testId={`story-cal-cell-${day}-${part}`}
             className={cn(
               "relative flex min-h-[48px] flex-col gap-1 border-b border-r border-border2 p-1.5 last:border-r-0",
               state === "past" && "bg-s2/40 text-t3 opacity-80",
@@ -643,10 +611,11 @@ function DesktopCellRow({
             )}
           >
             {chips.map((task) => (
-              <CalendarChip
+              <DraggableCalendarChip
                 key={task.id}
                 task={task}
                 disabled={disabled}
+                isMobile={false}
                 onOpenEvent={onOpenEvent}
                 onUnassign={onUnassign}
               />
@@ -661,7 +630,7 @@ function DesktopCellRow({
                 onPick={onPick}
               />
             )}
-          </div>
+          </DroppableCalendarSlot>
         );
       })}
     </>
