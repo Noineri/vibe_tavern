@@ -6,6 +6,7 @@ import {
   playAgentBranchDeckCard,
   updateAgentBranchDeck,
 } from "../api/agent-branch-deck-api.js";
+import { refreshAgentPlan } from "./use-agent-plan.js";
 
 /**
  * The story deck cache for one chat branch (DIRECTOR_DECK_CALENDAR_PLAN
@@ -176,6 +177,7 @@ export function useStoryDeck(
     }
     const result = await playAgentBranchDeckCard(current.chatId, current.branchId, cardId, options);
     replaceDeck(entryFor(current.chatId, current.branchId), result.deck);
+    refreshAgentPlan({ kind: "chatBranch", chatId: current.chatId, branchId: current.branchId });
     return result.event;
   }, []);
 

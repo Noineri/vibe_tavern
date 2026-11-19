@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { StoryCard as StoryCardData, StoryDeck } from "@vibe-tavern/api-contracts";
+import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { toast } from "sonner";
 import { StoryDeckForeignGoalsError } from "../../../api/agent-branch-deck-api.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useStoryDeck } from "../../../hooks/use-story-deck.js";
 import { useT } from "../../../i18n/context.js";
+import { fetchChatAction } from "../../../stores/api-actions/chat-actions.js";
+import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { STORY_CURTAIN_TABS, useStoryCurtainTabStore } from "../../../stores/story-curtain-tab-store.js";
 import { BottomSheet } from "../BottomSheet.js";
 import { ConfirmCloseModal } from "../confirm-close-modal.js";
@@ -266,9 +269,13 @@ function StoryCardSession({
     if (!readyToPlay || activeCardId === null || locked || busy) return;
     setBusy(true);
     try {
-      await play(activeCardId, replaceForeignGoals ? { replaceForeignGoals: true } : undefined);
+      const played = await play(activeCardId, replaceForeignGoals ? { replaceForeignGoals: true } : undefined);
       // Read store imperatively inside async completion so we never rely on stale render closures.
       useStoryCurtainTabStore.getState().setTab(chatId, STORY_CURTAIN_TABS.events);
+      toast.success(t("story_deck_played_notice", { title: played.title }));
+      if (useSnapshotStore.getState().activeChat?.id === chatId) {
+        void fetchChatAction(brandId<ChatId>(chatId)).catch(() => {});
+      }
       onClose();
     } catch (error) {
       if (error instanceof StoryDeckForeignGoalsError) {

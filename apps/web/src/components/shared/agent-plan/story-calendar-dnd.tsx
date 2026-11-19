@@ -232,6 +232,11 @@ export function DraggableCalendarChip({
             <Ic.grip />
           </span>
         )}
+        {task.cardSuit !== undefined && (
+          <span data-testid="story-cal-card-icon" aria-hidden="true" className="mt-0.5 shrink-0 text-accent-t [&_svg]:h-3 [&_svg]:w-3">
+            <Ic.cards />
+          </span>
+        )}
         <span className="min-w-0 flex-1">{task.title}</span>
       </button>
       <CustomTooltip content={t("story_cal_unassign")}>
@@ -310,6 +315,11 @@ export function DraggableUndatedItem({
           </span>
         )}
         <NodeGlyph status={task.status} />
+        {task.cardSuit !== undefined && (
+          <span data-testid="story-cal-card-icon" aria-hidden="true" className="shrink-0 text-accent-t [&_svg]:h-3 [&_svg]:w-3">
+            <Ic.cards />
+          </span>
+        )}
         <span
           className={cn(
             "min-w-0 flex-1 break-words font-ui text-[calc(var(--ui-fs)-3px)]",

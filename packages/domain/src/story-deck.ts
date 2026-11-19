@@ -28,7 +28,7 @@ export interface StoryDeck {
 
 export const EMPTY_STORY_DECK: StoryDeck = { cards: [] };
 
-function isStoryCardSuit(value: unknown): value is StoryCardSuit {
+export function isStoryCardSuit(value: unknown): value is StoryCardSuit {
   return Object.values(STORY_CARD_SUIT).some((suit) => suit === value);
 }
 

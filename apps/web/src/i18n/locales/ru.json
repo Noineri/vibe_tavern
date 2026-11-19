@@ -3178,6 +3178,8 @@
 	"story_deck_play_error": "Не удалось разыграть карту.",
 	"story_deck_play_confirm_title": "Разыграть эту карту?",
 	"story_deck_play_confirm_body": "Цели в трекере целей заменятся событиями плана.",
+	"story_deck_played_notice": "Карта «{title}» разыграна — стала текущим событием.",
+	"story_plan_from_card_tooltip": "Разыграна из колоды ({suit})",
 	"story_deck_field_suit": "Масть",
 	"story_deck_field_title": "Название",
 	"story_deck_field_body": "Что произойдёт",

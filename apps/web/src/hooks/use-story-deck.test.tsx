@@ -234,7 +234,13 @@ describe("useStoryDeck", () => {
       expect(event).toEqual(PROMOTED_EVENT);
     });
     expect(result.current.deck).toEqual(EMPTY_STORY_DECK);
-    expect(calls.at(-1)?.url).toContain("/api/agent/chats/c-ops/branches/b-ops/deck/c2/play");
-    expect(JSON.parse(calls.at(-1)?.body ?? "{}")).toEqual({ replaceForeignGoals: true });
+    const playCalls = calls.filter((call) => call.url.includes("/api/agent/chats/c-ops/branches/b-ops/deck/c2/play"));
+    expect(playCalls).toHaveLength(2);
+    expect(JSON.parse(playCalls.at(-1)?.body ?? "{}")).toEqual({ replaceForeignGoals: true });
+    // Playing a card immediately refreshes the branch's agent plan cache so
+    // the Events tab shows the newly promoted card without waiting for a turn.
+    await waitFor(() =>
+      expect(calls.some((call) => call.method === "GET" && call.url.includes("/api/agent/chats/c-ops/branches/b-ops/plan"))).toBe(true),
+    );
   });
 });

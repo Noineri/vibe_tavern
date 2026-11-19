@@ -11,6 +11,7 @@ import { ScrollArea } from "../scroll-area.js";
 import { CustomTooltip, TooltipProvider } from "../Tooltip.js";
 import { getTopmostOverlayPortal } from "../modal-helpers.js";
 import type { useStoryCurtainResize } from "../../../hooks/use-story-curtain-resize.js";
+import { STORY_CARD_SUIT_META } from "./StoryCard.js";
 import { storyEventTimeChipCls, storyEventTimeLabel } from "./story-event-time.js";
 
 export interface AgentPlanPanelProps {
@@ -225,6 +226,27 @@ export function AgentPlanPanel({
     </button>
   );
 
+  const cardBadge = (task: AgentPlanTask): ReactNode => {
+    if (task.cardSuit === undefined) return null;
+    const suitMeta = STORY_CARD_SUIT_META[task.cardSuit];
+    return (
+      <CustomTooltip content={t("story_plan_from_card_tooltip", { suit: t(suitMeta.labelKey) })}>
+        <span
+          data-testid="agent-plan-card-badge"
+          data-card-suit={task.cardSuit}
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-px font-ui text-[calc(var(--ui-fs)-4px)] font-medium [&_svg]:h-3 [&_svg]:w-3",
+            suitMeta.dimBgCls,
+            suitMeta.textCls,
+          )}
+        >
+          <Ic.cards />
+          <span>{t(suitMeta.labelKey)}</span>
+        </span>
+      </CustomTooltip>
+    );
+  };
+
   // DK-10 (mockup §6): the dated rows' muted time chip and the not-yet-due
   // pending rows' "awaits" mark — both only while a readable clock is
   // THREADED (null/undefined prop = today's rendering, byte-identical). The
@@ -330,6 +352,7 @@ export function AgentPlanPanel({
           const isAbandoned = task.status === "abandoned";
           const chip = timeChip(task);
           const wait = waitMark(task);
+          const fromCard = cardBadge(task);
           return (
             <li
               key={task.id}
@@ -358,6 +381,7 @@ export function AgentPlanPanel({
                     >
                       {t("story_plan_current_badge")}
                     </span>
+                    {fromCard}
                     {chip}
                   </div>
                   {task.body !== "" && (
@@ -386,8 +410,9 @@ export function AgentPlanPanel({
                     </span>
                     {isDone && onRevertTask !== undefined && revertButton(task)}
                   </div>
-                  {(chip !== null || wait !== null) && (
+                  {(fromCard !== null || chip !== null || wait !== null) && (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {fromCard}
                       {chip}
                       {wait}
                     </div>
@@ -504,6 +529,11 @@ export function AgentPlanPanel({
             >
               {!open && <>
                 {stateLabel === null && <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
+                {stateLabel === null && !flashing && !accentFlash && current?.cardSuit !== undefined && (
+                  <span data-testid="story-curtain-card-icon" aria-hidden="true" className="shrink-0 text-accent-t [&_svg]:h-3.5 [&_svg]:w-3.5">
+                    <Ic.cards />
+                  </span>
+                )}
                 <span translate="yes" className="min-w-0 truncate">{summary}</span>
                 {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
               </>}

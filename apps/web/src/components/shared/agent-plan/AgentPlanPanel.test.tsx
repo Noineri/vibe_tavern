@@ -5,7 +5,7 @@ import type { StoryClock } from "@vibe-tavern/domain";
 
 useDomEnv();
 
-const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { act, fireEvent, render, waitFor, within } = await import("@testing-library/react");
 const { AgentPlanPanel } = await import("./AgentPlanPanel.js");
 const { registerOverlayPortal } = await import("../modal-helpers.js");
 
@@ -445,5 +445,32 @@ describe("AgentPlanPanel — DK-15 timeline hierarchy, collapsible premise & act
     expect(inline.queryByTestId("agent-plan-current-badge")).toBeNull();
     expect(inline.queryByTestId("story-plan-add-event")).toBeNull();
     expect(inline.container.querySelector("details")).toBeNull();
+  });
+
+  it("shows card icon on collapsed pill and card badge with suit on card-backed events", () => {
+    const planWithPlayedCard: AgentPlan = {
+      goal: "Premise",
+      constraints: [],
+      tasks: [
+        { id: "c_active", title: "Ambush at the gate", body: "Guards close in.", status: "active", cardSuit: "threat" },
+        { id: "c_done", title: "Torn note", body: "", status: "completed", cardSuit: "discovery" },
+        { id: "c_plain", title: "Normal beat", body: "", status: "pending" },
+      ],
+    };
+    const view = render(
+      <AgentPlanPanel plan={planWithPlayedCard} onOpenEditor={mock()} locked={false} presentation="curtain" />,
+    );
+    expect(view.getByTestId("story-curtain-card-icon")).toBeDefined();
+
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    const badges = view.getAllByTestId("agent-plan-card-badge");
+    expect(badges).toHaveLength(2);
+    expect(badges[0]!.getAttribute("data-card-suit")).toBe("threat");
+    expect(badges[0]!.textContent).toContain("story_deck_suit_threat");
+    expect(badges[1]!.getAttribute("data-card-suit")).toBe("discovery");
+    expect(badges[1]!.textContent).toContain("story_deck_suit_discovery");
+
+    const plainRow = view.getByTestId("agent-plan-task-pending");
+    expect(within(plainRow).queryByTestId("agent-plan-card-badge")).toBeNull();
   });
 });

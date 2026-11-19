@@ -1,4 +1,4 @@
-import { AGENT_PLAN_TASK_STATUS, STORY_DAY_PART } from "@vibe-tavern/domain";
+import { AGENT_PLAN_TASK_STATUS, STORY_CARD_SUIT, STORY_DAY_PART } from "@vibe-tavern/domain";
 import { z } from "zod";
 
 /**
@@ -25,6 +25,7 @@ export const agentPlanTaskSchema = z
     body: z.string(),
     status: z.enum(Object.values(AGENT_PLAN_TASK_STATUS)),
     at: storyEventTimeSchema.optional(),
+    cardSuit: z.enum(Object.values(STORY_CARD_SUIT)).optional(),
   })
   .strict();
 export type AgentPlanTask = z.infer<typeof agentPlanTaskSchema>;

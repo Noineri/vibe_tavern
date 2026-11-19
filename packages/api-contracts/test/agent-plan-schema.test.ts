@@ -140,4 +140,26 @@ describe("agentPlanSchema with an invalid at", () => {
     (payload.tasks[0] as Record<string, unknown>).at = { day: 0, part: null };
     expectReject(agentPlanSchema.safeParse(payload));
   });
+
+  it("accepts optional valid cardSuit and rejects unknown cardSuit", () => {
+    const ok = agentPlanTaskSchema.safeParse({
+      id: "task_card",
+      title: "Twist",
+      body: "Body",
+      status: "active",
+      cardSuit: "discovery",
+    });
+    expect(ok.success).toBe(true);
+    if (ok.success) expect(ok.data.cardSuit).toBe("discovery");
+
+    expectReject(
+      agentPlanTaskSchema.safeParse({
+        id: "task_bad_card",
+        title: "Twist",
+        body: "",
+        status: "active",
+        cardSuit: "tarot",
+      }),
+    );
+  });
 });

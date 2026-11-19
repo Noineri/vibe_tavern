@@ -598,8 +598,8 @@ describe("service: playCard (DK-4a)", () => {
     expect(deck).toEqual({ cards: [card("c2", "Ambush", "They know.")] });
     expect((await readDeck(chatId, branchA))?.cards.map((c) => c.id)).toEqual(["c2"]);
 
-    // The played event: the card's text, promoted active, fresh `task_` id, no `at` stamp.
-    expect(event).toEqual({ id: event.id, title: "The sealed letter", body: "Who wrote it?", status: "active" });
+    // The played event: the card's text + suit, promoted active, fresh `task_` id, no `at` stamp.
+    expect(event).toEqual({ id: event.id, title: "The sealed letter", body: "Who wrote it?", status: "active", cardSuit: "threat" });
     expect(event.id.startsWith("task_")).toBe(true);
     expect("at" in event).toBe(false); // cards carry no story time
 
@@ -637,7 +637,7 @@ describe("service: playCard (DK-4a)", () => {
     const plan = await readPlan(chatId, branchA);
     expect(plan.goal).toBe("");
     expect(plan.constraints).toEqual([]);
-    expect(plan.tasks).toEqual([{ id: event.id, title: "A stranger arrives", body: "At the gates.", status: "active" }]);
+    expect(plan.tasks).toEqual([{ id: event.id, title: "A stranger arrives", body: "At the gates.", status: "active", cardSuit: "threat" }]);
     expect(normalizeAgentPlan(plan)).not.toBeNull(); // the strip can render it
 
     // The tracker was projected from the one-event plan (goals mode, tracker on).

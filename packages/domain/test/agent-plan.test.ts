@@ -153,5 +153,21 @@ describe("normalizeAgentPlan task `at` stamps (DK-1)", () => {
 
     expect(plan?.tasks[0]).toEqual({ id: "task_1", title: "T", body: "b", status: "active" });
     expect("at" in (plan?.tasks[0] ?? {})).toBe(false);
+    expect("cardSuit" in (plan?.tasks[0] ?? {})).toBe(false);
+  });
+
+  test("preserves valid cardSuit and drops invalid values without dropping the task", () => {
+    const plan = normalizeAgentPlan({
+      goal: "G",
+      constraints: [],
+      tasks: [
+        { id: "t1", title: "From deck", body: "", status: "active", cardSuit: "mystery" },
+        { id: "t2", title: "Bad suit", body: "", status: "pending", cardSuit: "joker" },
+      ],
+    });
+
+    expect(plan?.tasks[0]).toEqual({ id: "t1", title: "From deck", body: "", status: "active", cardSuit: "mystery" });
+    expect(plan?.tasks[1]).toEqual({ id: "t2", title: "Bad suit", body: "", status: "pending" });
+    expect("cardSuit" in (plan?.tasks[1] ?? {})).toBe(false);
   });
 });

@@ -285,7 +285,7 @@ export function followGoalStatuses(plan: AgentPlan, objective: ObjectiveState): 
  */
 export function insertStoryEventAfterCurrent(
   plan: AgentPlan,
-  event: { id: string; title: string; body: string },
+  event: { id: string; title: string; body: string; cardSuit?: AgentPlanTask["cardSuit"] },
   clock: StoryClock | null = null,
 ): AgentPlan {
   const current = pickCurrentStoryEvent(plan, clock);
@@ -540,6 +540,7 @@ export class StoryPlanSync {
       id: `task_${crypto.randomUUID()}`,
       title: card.title,
       body: card.body,
+      cardSuit: card.suit,
     };
     const withEvent = insertStoryEventAfterCurrent(previous ?? EMPTY_AGENT_PLAN, event, clock);
     const nextPlan = normalizePlanForSave(promoteStoryEvent(withEvent, event.id));
