@@ -324,8 +324,9 @@ function StoryCardSession({
     <TooltipProvider>
       <div
         ref={dialogContentRef}
+        tabIndex={-1}
         data-testid="story-card-dialog"
-        className={isMobile ? "w-full" : "w-[440px] max-w-[calc(100vw-32px)]"}
+        className={isMobile ? "w-full outline-none" : "w-[440px] max-w-[calc(100vw-32px)] outline-none"}
       >
         {mode === "draw" ? (
           <StoryCardDrawStage
@@ -361,6 +362,14 @@ function StoryCardSession({
       onClose={requestClose}
       title={accessibleTitle}
       description={accessibleTitle}
+      onOpenAutoFocus={
+        isProposal || (mode === "draw" && !flipped)
+          ? (event) => {
+              event.preventDefault();
+              dialogContentRef.current?.focus();
+            }
+          : undefined
+      }
     >
       {cardBody}
     </Modal>

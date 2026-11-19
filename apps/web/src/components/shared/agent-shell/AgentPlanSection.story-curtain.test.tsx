@@ -23,6 +23,7 @@
  * i18n seam's identity `t`. Each test uses its OWN chat/branch (both plan
  * and deck caches are module-global).
  */
+import { useState } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../../test/dom-env.js";
@@ -44,8 +45,10 @@ mock.module("../../../stores/sidechat-call-director-store.js", () => ({
 const { useStoryCurtainTabStore } = await import("../../../stores/story-curtain-tab-store.js");
 
 let AgentPlanSection: typeof import("./AgentPlanSection.js").AgentPlanSection;
+let StoryCardDialog: typeof import("../agent-plan/StoryCardDialog.js").StoryCardDialog;
 beforeAll(async () => {
   ({ AgentPlanSection } = await import("./AgentPlanSection.js"));
+  ({ StoryCardDialog } = await import("../agent-plan/StoryCardDialog.js"));
 });
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -68,17 +71,79 @@ const DECK = {
 
 const plansByBranch = new Map<string, AgentPlan>();
 const decksByBranch = new Map<string, { cards: Array<{ id: string; suit: string; title: string; body: string }> }>();
+const foreignGoalsBranches = new Set<string>();
+const playRequests: Array<{ branchId: string; cardId: string; replaceForeignGoals?: boolean }> = [];
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
   plansByBranch.clear();
   decksByBranch.clear();
+  foreignGoalsBranches.clear();
+  playRequests.length = 0;
   useStoryCurtainTabStore.setState({ tabsByChat: {} });
   globalThis.fetch = testFetch(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const path = new URL(String(input), "http://gateway.test").pathname;
     const method = (init?.method ?? "GET").toUpperCase();
+    const playMatch = /\/branches\/([^/]+)\/deck\/([^/]+)\/play$/.exec(path);
+    if (playMatch && method === "POST") {
+      const branchId = playMatch[1] ?? "";
+      const cardId = playMatch[2] ?? "";
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { replaceForeignGoals?: boolean };
+      playRequests.push({ branchId, cardId, replaceForeignGoals: parsed.replaceForeignGoals });
+      if (foreignGoalsBranches.has(branchId) && !parsed.replaceForeignGoals) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Active chat has foreign goals",
+              details: {
+                code: "story_deck_foreign_goals",
+                foreignGoalCount: 2,
+              },
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      const deck = decksByBranch.get(branchId) ?? { cards: [] };
+      const played = deck.cards.find((card) => card.id === cardId);
+      if (!played) {
+        return new Response(JSON.stringify({ error: { message: "Card not found" } }), { status: 404 });
+      }
+      const nextDeck = { cards: deck.cards.filter((card) => card.id !== cardId) };
+      decksByBranch.set(branchId, nextDeck);
+      const event = {
+        id: `played-${played.id}`,
+        title: played.title,
+        body: played.body,
+        status: "active" as const,
+        cardSuit: played.suit as "threat" | "encounter" | "discovery" | "mystery" | "change",
+      };
+      const currentPlan = plansByBranch.get(branchId) ?? { goal: "", constraints: [], tasks: [] };
+      plansByBranch.set(branchId, {
+        ...currentPlan,
+        tasks: [
+          event,
+          ...currentPlan.tasks.map((item) => (item.status === "active" ? { ...item, status: "pending" as const } : item)),
+        ],
+      });
+      return new Response(JSON.stringify({ deck: nextDeck, event }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
     if (/\/deck$/.test(path)) {
       const branchId = path.split("/branches/")[1]?.split("/")[0] ?? "";
+      if (method === "PUT") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          cards?: Array<{ id: string; suit: string; title: string; body: string }>;
+        };
+        const nextDeck = { cards: parsed.cards ?? [] };
+        decksByBranch.set(branchId, nextDeck);
+        return new Response(JSON.stringify({ deck: nextDeck }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
       return new Response(JSON.stringify({ deck: decksByBranch.get(branchId) ?? { cards: [] } }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -253,5 +318,187 @@ describe("AgentPlanSection — the story curtain's tabs (DK-6)", () => {
     } finally {
       window.matchMedia = realMatchMedia;
     }
+  });
+});
+
+// ── Ancestor-mounted portals, Escape isolation & card confirmations (DK-19) ──
+
+describe("AgentPlanSection — ancestor-mounted portals, Escape & confirmations (DK-19)", () => {
+  it("new card: portaled suit DropdownSelect & ConfirmCloseModal top-layer Escape never collapse the ancestor curtain", async () => {
+    const view = await mountOpen("scu-chat-19a", "scu-b19a", { deck: DECK });
+    fireEvent.click(radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))!);
+    await waitFor(() => expect(view.getByTestId("story-deck-add-card")).toBeDefined());
+
+    fireEvent.click(view.getByTestId("story-deck-add-card"));
+    const dialog = await waitFor(() => view.getByTestId("story-card-dialog"));
+    expect(dialog).toBeDefined();
+
+    // Open the portaled Radix DropdownSelect for suit and choose a different suit.
+    const suitTrigger = view.getByTestId("story-card-suit-select");
+    fireEvent.pointerDown(suitTrigger, { button: 0, ctrlKey: false });
+    fireEvent.click(suitTrigger);
+    const encounterOption = await waitFor(() => view.getByRole("option", { name: /story_deck_suit_encounter/ }));
+    fireEvent.click(encounterOption);
+
+    // Edit title so the new draft is dirty; both dialog and ancestor curtain stay open.
+    const titleInput = view.getByLabelText("story_deck_field_title") as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "Midnight knock" } });
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+    expect(view.getByTestId("story-card-dialog")).toBeDefined();
+
+    // 1st Escape: opens ConfirmCloseModal while keeping card dialog and curtain open.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.getByText("unsaved_changes_title")).toBeDefined());
+    expect(view.getByTestId("story-card-dialog")).toBeDefined();
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // 2nd Escape: closes ONLY ConfirmCloseModal; draft and curtain survive.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.queryByText("unsaved_changes_title")).toBeNull());
+    expect((view.getByLabelText("story_deck_field_title") as HTMLInputElement).value).toBe("Midnight knock");
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Confirm discard closes the card dialog while keeping the ancestor curtain open.
+    fireEvent.click(view.getByTestId("story-card-dialog-close"));
+    await waitFor(() => expect(view.getByText("close_without_saving")).toBeDefined());
+    fireEvent.click(view.getByText("close_without_saving"));
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Final Escape with no modal above collapses the curtain cleanly.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed"));
+    view.unmount();
+  });
+
+  it("view card: remove cancel + 409 foreign-goals confirm/retry refreshes Events with cardSuit badge while keeping curtain open", async () => {
+    foreignGoalsBranches.add("scu-b19b");
+    const view = await mountOpen("scu-chat-19b", "scu-b19b", { deck: DECK });
+    fireEvent.click(radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))!);
+    const cards = await waitFor(() => view.getAllByTestId("story-card"));
+    fireEvent.click(cards[0]!);
+    await waitFor(() => expect(view.getByTestId("story-card-dialog")).toBeDefined());
+
+    // Remove confirmation -> Cancel keeps card dialog and curtain open.
+    fireEvent.click(view.getByTestId("story-card-dialog-remove"));
+    await waitFor(() => expect(view.getByText("story_deck_dialog_remove_title")).toBeDefined());
+    fireEvent.click(view.getByText("cancel"));
+    await waitFor(() => expect(view.queryByText("story_deck_dialog_remove_title")).toBeNull());
+    expect(view.getByTestId("story-card-dialog")).toBeDefined();
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Play -> 409 foreign-goals confirm -> confirm retries with replaceForeignGoals: true.
+    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    await waitFor(() => expect(view.getByText("story_deck_play_confirm_title")).toBeDefined());
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+    const confirmButtons = view.getAllByText("story_deck_dialog_play");
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]!);
+
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+    expect(playRequests).toEqual([
+      { branchId: "scu-b19b", cardId: "k1", replaceForeignGoals: undefined },
+      { branchId: "scu-b19b", cardId: "k1", replaceForeignGoals: true },
+    ]);
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Playing a card switches the curtain straight to Events with the new card-origin badge.
+    const badge = await waitFor(() => view.getByTestId("agent-plan-card-badge"));
+    expect(badge.getAttribute("data-card-suit")).toBe("threat");
+    expect(view.getByTestId("agent-plan-task-active").textContent).toContain("Vet visit");
+
+    // Switching back to Deck shows the remaining 1 card.
+    fireEvent.click(radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))!);
+    await waitFor(() => expect(view.getAllByTestId("story-card")).toHaveLength(1));
+    view.unmount();
+  });
+
+  it("draw card: 409 foreign-goals cancel preserves drawn card, deck and ancestor curtain", async () => {
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = (query: string): MediaQueryList => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    });
+    try {
+      foreignGoalsBranches.add("scu-b19c");
+      const view = await mountOpen("scu-chat-19c", "scu-b19c", { deck: DECK });
+      fireEvent.click(radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))!);
+      const drawBtn = await waitFor(() => view.getByTestId("story-deck-draw"));
+      fireEvent.click(drawBtn);
+
+      const playBtn = await waitFor(() => {
+        const btn = view.getByTestId("story-card-dialog-play");
+        expect(btn.getAttribute("disabled")).toBeNull();
+        return btn;
+      });
+      fireEvent.click(playBtn);
+      await waitFor(() => expect(view.getByText("story_deck_play_confirm_title")).toBeDefined());
+
+      // Cancel preserves the drawn card dialog, deck size, and open ancestor curtain.
+      fireEvent.click(view.getByText("cancel"));
+      await waitFor(() => expect(view.queryByText("story_deck_play_confirm_title")).toBeNull());
+      expect(view.getByTestId("story-card-dialog")).toBeDefined();
+      expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+      expect(decksByBranch.get("scu-b19c")?.cards).toHaveLength(2);
+      view.unmount();
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
+
+  it("proposal read-only preview: Escape dismisses preview without collapsing the ancestor curtain", async () => {
+    function ProposalWithCurtain() {
+      const [proposalOpen, setProposalOpen] = useState(false);
+      return (
+        <>
+          <AgentPlanSection owner={{ kind: "chatBranch", chatId: "scu-chat-19d", branchId: "scu-b19d" }} locked={false} />
+          <button type="button" data-testid="open-proposal-preview" onClick={() => setProposalOpen(true)}>
+            open
+          </button>
+          <StoryCardDialog
+            chatId="scu-chat-19d"
+            branchId="scu-b19d"
+            locked={false}
+            request={
+              proposalOpen
+                ? {
+                    kind: "proposal",
+                    card: { id: "prop-1", suit: "mystery", title: "Hidden ledger", body: "Kept behind the vault." },
+                  }
+                : null
+            }
+            onClose={() => setProposalOpen(false)}
+          />
+        </>
+      );
+    }
+
+    plansByBranch.set("scu-b19d", PLAN);
+    decksByBranch.set("scu-b19d", DECK);
+    const view = render(<ProposalWithCurtain />);
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("The fridge raid"));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    await waitFor(() => expect(view.getByTestId("story-curtain-tabs")).toBeDefined());
+
+    fireEvent.click(view.getByTestId("open-proposal-preview"));
+    await waitFor(() => expect(view.getByTestId("story-card-dialog")).toBeDefined());
+    expect(view.getByTestId("story-card-proposal-note")).toBeDefined();
+    expect(view.queryByTestId("story-card-dialog-play")).toBeNull();
+    expect(view.queryByTestId("story-card-dialog-remove")).toBeNull();
+
+    // 1st Escape dismisses ONLY the top-most proposal dialog; ancestor curtain stays expanded.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // 2nd Escape collapses the ancestor curtain cleanly.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed"));
+    view.unmount();
   });
 });

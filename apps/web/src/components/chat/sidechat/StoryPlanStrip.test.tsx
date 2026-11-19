@@ -635,3 +635,102 @@ describe("StoryPlanStrip — locale canon (DR-11)", () => {
     expect(en.story_cal_enable).toBe("Enable time");
   });
 });
+
+// ─── Ancestor-mounted curtain regressions (DK-19) ───────────────────────────
+
+describe("StoryPlanStrip — ancestor-mounted curtain regression (DK-19)", () => {
+  it("pointer drag resizes the curtain and suppresses the trailing click without toggling closed", async () => {
+    const key = "vt.story-curtain.height";
+    const previous = localStorage.getItem(key);
+    localStorage.removeItem(key);
+    try {
+      const view = await mountStrip({ branchId: "drag-resize-branch" });
+      const handle = view.getByTestId("agent-plan-toggle");
+      fireEvent.click(handle);
+      const curtain = view.getByTestId("agent-plan-curtain");
+      await waitFor(() => expect(curtain.style.height).toBe("460px"));
+
+      // Drag upward past the 6px threshold (460 -> 396 within default [220, 460])
+      // and fire the browser's trailing click: height updates & persists, and the
+      // curtain MUST stay expanded instead of toggling closed.
+      fireEvent.pointerDown(handle, { isPrimary: true, pointerId: 1, button: 0, clientX: 100, clientY: 200 });
+      fireEvent.pointerMove(handle, { isPrimary: true, pointerId: 1, button: 0, clientX: 100, clientY: 136 });
+      fireEvent.pointerUp(handle, { isPrimary: true, pointerId: 1, button: 0, clientX: 100, clientY: 136 });
+      fireEvent.click(handle);
+
+      await waitFor(() => expect(curtain.style.height).toBe("396px"));
+      expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+      expect(view.getByTestId("story-curtain-tabs")).toBeDefined();
+      expect(localStorage.getItem(key)).toBe("396");
+
+      // A subsequent clean click (no drag) collapses the curtain; reopening restores 396px.
+      fireEvent.click(handle);
+      await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed"));
+      fireEvent.click(handle);
+      await waitFor(() => expect(view.getByTestId("agent-plan-curtain").style.height).toBe("396px"));
+      view.unmount();
+    } finally {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
+  it("top-layer Escape dismisses ConfirmCloseModal, then editor, before collapsing the ancestor curtain", async () => {
+    const view = await mountStrip({ branchId: "escape-stack-branch" });
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded"));
+
+    // Open the portaled plan editor from inside the curtain and dirty the premise.
+    fireEvent.click(view.getByTestId("agent-plan-open-editor"));
+    const premiseInput = await waitFor(() => view.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement);
+    fireEvent.change(premiseInput, { target: { value: "Edited premise draft" } });
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // 1st Escape: dirty editor opens ConfirmCloseModal; editor and curtain stay open.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.getByText("unsaved_changes_title")).toBeDefined());
+    expect(view.getByLabelText("agent_plan_story_goal")).toBeDefined();
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // 2nd Escape: only ConfirmCloseModal closes; dirty draft and curtain survive.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.queryByText("unsaved_changes_title")).toBeNull());
+    expect((view.getByLabelText("agent_plan_story_goal") as HTMLTextAreaElement).value).toBe("Edited premise draft");
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Confirm discard closes editor, leaving the curtain open.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.getByText("close_without_saving")).toBeDefined());
+    fireEvent.click(view.getByText("close_without_saving"));
+    await waitFor(() => expect(view.queryByLabelText("agent_plan_story_goal")).toBeNull());
+    expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+    // Final Escape with no portals above: curtain collapses cleanly.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed"));
+    view.unmount();
+  });
+
+  it("renders the card-origin icon on the collapsed pill and suit badge inside the expanded curtain", async () => {
+    const cardPlan: AgentPlan = {
+      goal: "Premise",
+      constraints: [],
+      tasks: [
+        { id: "card-ev", title: "Security Sweep", body: "Footsteps outside.", status: "active", cardSuit: "threat" },
+        task("ev2", "Next beat", "", "pending"),
+      ],
+    };
+    plansByBranch.set("card-origin-branch", cardPlan);
+    seedChat("card-origin-branch", [
+      { id: "card-ev", status: "active" },
+      { id: "ev2", status: "pending" },
+    ]);
+    const view = render(<StoryPlanStrip />);
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("Security Sweep"));
+    expect(view.getByTestId("story-curtain-card-icon")).toBeDefined();
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    const badge = await waitFor(() => view.getByTestId("agent-plan-card-badge"));
+    expect(badge.getAttribute("data-card-suit")).toBe("threat");
+    view.unmount();
+  });
+});

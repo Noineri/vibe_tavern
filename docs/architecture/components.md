@@ -691,10 +691,12 @@ Use for entity names/labels in sidebars and lists where truncation is expected b
 | `compact` | `boolean?` | Force centered on mobile (small confirm dialogs); default: fullscreen on mobile |
 | `hideOverlay` | `boolean?` | Skip overlay rendering (nested modals sharing the parent overlay) |
 | `title` | `string?` | Accessible title for Radix Dialog (visually hidden) |
+| `description` | `string?` | Accessible description for Radix Dialog (visually hidden) |
+| `onOpenAutoFocus` | `((event: Event) => void)?` | Optional Radix `Dialog.Content` open auto-focus hook (used by `StoryCardDialog` in read-only/face-down modes so focus moves to the dialog container instead of auto-opening the corner close tooltip) |
 
 **Key behaviors:** focus trap (Tab cycles within), scroll lock, Escape to close, overlay click prevented. Mobile: fullscreen edge-to-edge by default.
 
-**Portal anchor:** renders `<div id="modal-portal">` inside Dialog.Content; `DropdownSelect` portals its popup inside the focus trap via `getModalPortal()`.
+**Portal anchor:** renders `<div id="modal-portal" data-overlay-portal="modal" style={{ ..., zIndex: 1 }}>` inside `Dialog.Content` (lifting portaled popups above `isolate`d card layers) and registers it with `registerOverlayPortal()`; `DropdownSelect` portals its popup inside the focus trap via `getModalPortal()`.
 
 **Nested modals:** `overlayClassName="z-[700]"` + `hideOverlay` on the inner modal.
 
@@ -1170,73 +1172,68 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 
 ## StoryPlanStrip
 
-**File:** `chat/sidechat/StoryPlanStrip.tsx` — the chat column's story-plan row (DR-11): the active branch's plan as a compact, constant-height strip pinned above the message list, mounted as the first child of `PlayModeChatPane` (so the desktop surface and the mobile «Chat» pane share it).
+**File:** `chat/sidechat/StoryPlanStrip.tsx` — the RP chat column's story-plan curtain entry (DR-11, reworked in Wave 4 DK-13c–DK-15): mounted inside `PlayModeChatPane`'s absolute top overlay (`z-30`) so desktop and mobile «Chat» share one entry without reflowing the transcript, while `PlayMode` forwards the strip's measured collapsed height as `MessageList`'s `topInset` and supplies `--story-curtain-available-height`.
 
-- Composition, not a fork: a thin mount of the shared `AgentPlanSection` in curtain presentation — the SAME `useAgentPlan` chatBranch cache, editor modal and revert write the sidechat pane uses — plus the strip's own extras: no editor button in the collapsed row, the goal tracker's manual check («Check now», `story_plan_check_now`) through the panel's `headerActionsBefore` slot, and the call-director button through the `actions` slot (disabled while a sidechat turn streams).
-- Renders NOTHING while the active branch's plan is empty (without a plan the chat pane is byte-identical); after the last event completes the strip stays with the done label (A8).
-- The row refreshes the plan entry (`refreshAgentPlan`) whenever the chat's objective state changes in the snapshot — the server's follow-back writes completed statuses into the plan, and the re-GET is how the row learns the next event (no second fetch path, no second objective derivation).
-- Passed-check flash (R4): a goal-status transition of the plan's current event IS «the check passed this event» (the projection copies ids 1:1), so the strip shows the passed label on the success tint for ~6 s (`STORY_PLAN_FLASH_MS`), then the next event — no toast.
-- Promotion flash (DK-9, second tone): when the server's clock advance promoted a due dated event, the refreshed plan's new current (dated + due against the strip's own `useStorySceneClock` read) flashes the promotion label (`story_cal_flash_promoted`) on the ACCENT tint for ~6 s; the two tones are mutually exclusive per change — the strip picks one, never both.
-- Since DK-6 the section renders the curtain's second header row (the story tab strip) through the panel's `curtainTabs`/`curtainBody` slots — the tab row lives in `AgentPlanSection`, not here, so the deck and calendar tabs appear on BOTH curtain mounts; the events tab is byte-identical to the DR-11 curtain.
-- The call-director default handler runs the `callDirector` store action (open + optional profile switch + one queued message, DR-12); `onCallDirector` stays an override for tests.
+- Visibility gates solely on `activeChat.insightsConfig.storyPlanEnabled` (opt-in Chat additions toggle in `InsightsPanel`, auto-enabled on `story-plan`/`story-deck` proposal Accept): disabled chats render nothing, while enabled empty chats mount the centered handle and expose all three tabs plus manual creation without requiring a director.
+- Centered bounded `780px` curtain (`glass-blur-under` + `bg-glass-bg`, `rounded-b-2xl`) with pinned `StoryCurtainTabs` above one shared `ScrollArea` body; the collapsed handle pill doubles as pointer/keyboard resize grab (`useStoryCurtainResize`, `vt.story-curtain.height`, 6px drag threshold suppressing trailing click), has no outside-click close, and scopes `Escape` through `getTopmostOverlayPortal()` so portaled modals/confirms always dismiss before the curtain.
+- Events tab hierarchy: collapsible `<details>` premise disclosure, vertical timeline with accent ring on the current event, three `CustomTooltip` `Ic.*` actions inside the current event heading row (manual objective check `Ic.regen`, plan editor `Ic.edit`, universal `callDirector` `Ic.film`), optional card-origin suit badge (`Ic.cards` + localized suit label) on card-backed events, and a compact card icon on the collapsed pill when the active event carries `cardSuit` and no flash is active.
+- Refreshes the plan entry (`refreshAgentPlan`) when the chat's objective state changes in the snapshot, with mutually exclusive ~6 s (`STORY_PLAN_FLASH_MS`) flashes for passed checks (`before:bg-success-dim`) and clock-promoted dated events (`before:bg-accent-dim`, `story_cal_flash_promoted`).
+- `AgentPlanEditorModal` tracks baseline/dirty state with `ConfirmCloseModal` on dirty close/Escape, top-layer `Escape` isolation, and remote-refresh reconciliation (syncs when clean, preserves local edits with a notice and explicit apply action when dirty).
 
 ---
 
 ## StoryDeckView
 
-**File:** `shared/agent-plan/StoryDeckView.tsx` — the story curtain's DECK tab body (DK-6/DK-7, mounted by `AgentPlanSection` when the tab strip selects it; data layer in [frontend](./frontend.md#agent-plan-mechanic)).
+**File:** `shared/agent-plan/StoryDeckView.tsx` — the story curtain's DECK tab body (DK-6/DK-7/DK-16, mounted by `AgentPlanSection` when the tab strip selects it; data layer in [frontend](./frontend.md#agent-plan-mechanic)).
 
-- Header: the cards glyph · the twist-deck title (`story_deck_title`) · the muted N-cards count · the draw-random action (`story_deck_draw_random`) · the refill action — the title group is desktop-only (the phone header is just the buttons; the tab row directly above carries the same count), and the refill label switches to its short key (`story_deck_call_director_short`) on the phone per AD-022 row arithmetic.
-- The grid is a wrap row of `StoryCardFace` (132×184 desktop, two per phone row) joined by the dashed «+ own card» tile; a face click opens the card dialog (`StoryCardDialogRequest { kind: "card", cardId }`), the draw opens it face-down (`kind: "draw"`), the tile opens the new-card editor (`kind: "new"`).
-- Empty deck (both viewports, centered): two tilted `StoryCardBack`s, the title + explanation, the primary assemble-the-deck director call (`callDirector` with the deck's own message key, disabled while a sidechat turn streams) and the add-own-card link — the header and grid are not drawn in the empty state.
-- The streaming `locked` prop disables the refill call and rides into the dialog's writes.
+- Toolbar carries the title/count (desktop), the compact `#2` Playing / `#3` Engraved `SegmentedControl` appearance switcher (`useStoryCardStyleStore`, persisted in `localStorage` under `vibe-tavern.story-card-style`), draw-random (`story_deck_draw_random`), and refill-from-director (`story_deck_call_director` / short key on phone).
+- True responsive CSS Grid (`grid-cols-[repeat(auto-fill,minmax(min(100%,calc(var(--ui-fs)*11.5)),1fr))] max-md:grid-cols-2`) of `--ui-fs`-scaled `StoryCardFace` cards joined by the matching dashed «+ own card» tile (`story-deck-add-card`); opening delegates to `AgentPlanSection`'s lifted `StoryCardDialog` (`kind: "card" | "draw" | "new"`).
+- Surfaces honest `isLoading` and `error` + `retry` states via `useStoryDeck`; the empty state renders tilted `StoryCardBack` artwork, director refill call (disabled while streaming), and manual card creation without requiring a director.
 
 ---
 
 ## StoryCard
 
-**File:** `shared/agent-plan/StoryCard.tsx` — the twist-card face and back (DK-6, mockup §1/§3).
+**File:** `shared/agent-plan/StoryCard.tsx` + `story-card-artwork.tsx` — twist-card faces, backs, and five-suit artwork (DK-6/DK-16).
 
-- `StoryCardFace` renders three sizes from one class table: `grid` 132×184 (the deck grid), `sm` 96×134 (the proposal fan), `big` 300×420 (the dialog's open face); the body clamps to three lines (two on `sm`) — an identification context, the full text one click away in the dialog.
-- `STORY_CARD_SUIT_META` is the ONE suit derivation (mockup ruling K1): suit → i18n label key, glyph and tone classes on the theme's tokens (threat=danger, encounter=info, discovery=success, mystery=warning, change=accent) — every suit consumer (the faces, the dialog's suit control, the proposal fan) reads this map and only renders it; the mockup's hexes are never hardcoded.
-- `StoryCardBack` (`sm`/`big`) is the accent field with the diagonal weave and the cards seal — the empty state's tilted pair and the draw's face-down state.
-- Titles and bodies are model text, so they opt into page translation (`translate="yes"`).
+- Exported `STORY_CARD_SURFACE_CLS` is the single source of opaque cardstock chrome across all themes for both appearances: `#2` Playing (default, warm ivory cardstock with five high-contrast suit inks) and `#3` Engraved (dark slate cardstock with antique gold double hairline frame and five bespoke thin-line SVG engravings in `story-card-artwork.tsx` keyed exhaustively to `StoryCard["suit"]` with Roman indices `I`–`V`).
+- `STORY_CARD_SUIT_META` is the single suit derivation (`threat` / `encounter` / `discovery` / `mystery` / `change` → i18n label key, glyph, theme token tones, playing ink, and Roman numeral) shared across card faces, `StoryCardDialog`, `AgentPlanPanel` card badges, and `StoryCalendarView`.
+- `StoryCardFace` isolates its stacking context (`isolate`), centers the suit header and `font-body` title while keeping card prose left-aligned, scales grid faces with `--ui-fs`, clamps `sm` proposal previews to two lines, and marks model text `translate="yes"`.
 
 ---
 
 ## StoryCardDialog
 
-**File:** `shared/agent-plan/StoryCardDialog.tsx` — the twist card's dialog (DK-7, mockup §2/§3/§7): view, edit, draw and play over one body in two shells.
+**File:** `shared/agent-plan/StoryCardDialog.tsx` + `story-card-dialog-surface.tsx` — unified single-card surface across all four entry modes (`proposal`, `view`, `new`, `draw`) and both responsive shells (DK-17b, post-DK-18 play refresh, DK-19 focus fix).
 
-- Responsive dual-mode canon: desktop the shared `Modal` with the canon glass panel (`modalPanelCls`), phone the `BottomSheet` — the phase state lives in the shell so both shells' titles track view→edit (the owner ruling 2026-11-07: the EDIT mode of an existing card carries the visible heading `story_deck_dialog_edit_title`, the same treatment the new-card editor has).
-- View footer (§2): left the remove action (destructive → `DestructiveConfirmModal` — a removed card cannot be restored) + edit, right close + play-now (primary); the footer flex-wraps per the AD-022 row arithmetic, no copy shortened. Draw footer (§3): return · play (primary).
-- Draw: the big face-down `StoryCardBack` flips to the face (`rotateY`, ~450 ms; instant under `prefers-reduced-motion`), then return/play.
-- Play calls `useStoryDeck.play`; the typed 409 (`StoryDeckForeignGoalsError` from `agent-branch-deck-api.ts`) surfaces the calm replace-goals confirm and retries with `{ replaceForeignGoals: true }` — cancel keeps the card; success closes the dialog and switches the curtain to the events tab via the tab store.
-- The streaming `locked` prop disables every deck write (play, remove, edit entry, editor save); view/close stay live.
+- Renders only the painted card surface (no double `modalPanelCls` framing, external headings, or outer modal footers): desktop `Modal` (passing `onOpenAutoFocus` to focus the dialog container in `proposal` and face-down `draw` modes so the corner close tooltip does not auto-open or swallow `Escape`) ↔ phone `BottomSheet appearance="card" dirty={dirty}`.
+- Single draft across inline controls: compact suit `DropdownSelect`, hover/mobile inline pencils switching title (`TextInput`) and body (`AutoTextarea`) in place, `ScrollArea` body for long text, borderless suit-glyph Play trigger (disabled with `story_deck_dialog_save_first` while new or dirty), read-only `proposal` footer note (`story_deck_proposal_read_only_note`, skipping `GET /deck`), and newly saved cards staying open in `view`.
+- Draw mode waits for persisted deck resolution before picking/flipping (R19), flips after ~450 ms (instant under `prefers-reduced-motion`), and shares the exact same play/confirm surface.
+- All four confirmations (`ConfirmCloseModal` for dirty close, `DestructiveConfirmModal` for inline discard and remove, calm `DestructiveConfirmModal` for 409 `StoryDeckForeignGoalsError` retry with `{ replaceForeignGoals: true }`) mount once above the shells with `getTopmostOverlayPortal()` top-layer `Escape` isolation.
+- Successful play triggers immediate `refreshAgentPlan` (inside `useStoryDeck.play`), shows `story_deck_played_notice` toast, refreshes the active chat snapshot (`fetchChatAction`), switches the curtain to the Events tab, and closes the dialog.
 
 ---
 
 ## StoryCalendarView
 
-**File:** `shared/agent-plan/StoryCalendarView.tsx` — the story curtain's CALENDAR tab body (DK-9, mockup §5/§8; the clock read is `use-story-scene-clock.ts`, [frontend](./frontend.md#agent-plan-mechanic)).
+**File:** `shared/agent-plan/StoryCalendarView.tsx` + `story-calendar-dnd.tsx` — adaptive story curtain CALENDAR tab body (DK-9/DK-18, plus post-DK-18 unassign & cross-slot DnD).
 
-- Header: the record's date label rendered VERBATIM in the RP font (display-only per the domain — never client-reformatted), the day line («Day N · part»), and the two clock moves «→ Next» / «+1 day» — both write the latest valid record through the EXISTING scene edit route (`editSceneAction`), the part advancing through the domain's `nextStoryDayPart` (night wraps to the next day's morning) and the day through `addStoryDay`; disabled with a hint while no record exists yet.
-- Grid: one column per story day from day 1 to max(today, the last dated event) + 1 × four part rows with their glyphs; past cells muted, the current cell ringed in accent; dated events render as chips in their (day, part) cell — completed struck through — and a chip opens the plan editor AT that event (the section's `focusTaskId` path; this view never mounts a second editor). Horizontal scroll with today scrolled into view; the phone drops the part glyphs and lets chips wrap inside their cell (user data wraps, never truncates).
-- Assign: an empty open cell shows «+» and opens the undated-pending list — desktop popover, phone `ActionSheet` (dual-mode canon); choosing one writes the event's `at` through the plan hook's save (the SAME write the editor uses), defaulting to the clock's current day with part null.
-- Below the grid: the undated events as «no date — in order» list rows.
-- Off state (no marked day field in the chat's scene schema, mockup §8): the icon + title + explanation + the enable action — adds `STORY_CLOCK_SCENE_FIELDS` to the live schema through the EXISTING tracker config write (`updateInsightsConfigAction`; hash/revision recomputed server-side) and turns the Scene Tracker on when it was off, the cost hint naming the per-reply model call when it did. Scene injection off (`injectLastN === 0`): one muted line under the header.
-- The streaming `locked` prop disables the clock writes and the assign save.
+- Header renders the scene record's date label verbatim in the RP font, day/part line, and «→ Next» / «+1 day» controls writing through `editSceneAction` (`nextStoryDayPart` / `addStoryDay`), guarded by a shared concurrency write lock (`writingRef`/`writing`) alongside assign and unassign.
+- Desktop renders a fluid grid (`minmax(88px, auto) repeat(N, minmax(128px, 1fr))` inside `ScrollArea`, `min-h-[48px]` blank rows, `sticky left-0` capitalized part labels + glyphs, accent ring on current cell, muted past fill, measured DOM `offsetLeft`/`offsetWidth` scroll-to-today, Radix `Popover` assign); mobile (`useIsMobile`) renders a vertical day-agenda with today at top, collapsible past-days summary, full-width part rows, and `ActionSheet` assign.
+- Dated chips show optional card-origin `Ic.cards` icon when `task.cardSuit` is set, open `AgentPlanEditorModal` focused on that event without closing the curtain, offer 1-click `×` unassign (`story-cal-unassign`), and support cross-slot `@dnd-kit/core` drag-and-drop through companion module `story-calendar-dnd.tsx` (`StoryCalendarDndContext`, `DroppableCalendarSlot`, `DraggableCalendarChip` with whole-chip drag on desktop and touch handle on phone, `DraggableUndatedItem`, `DroppableUndatedSection`).
+- Below the grid/agenda, undated events render as clickable rows (`story-cal-undated-item`) opening the plan editor in place and acting as drag sources/drop targets for unassigning.
+- Off state (no marked day field in the chat's scene schema) adds `STORY_CLOCK_SCENE_FIELDS` through `updateInsightsConfigAction` and enables Scene Tracker when off; the streaming `locked` prop disables all clock, assign, unassign, and drag mutations.
 
 ---
 
 ## Sidechat proposal cards
 
-**Files:** `chat/sidechat/ObjectiveProposalCard.tsx` (source), `StoryPlanProposalCard.tsx` (fork #1, DR-10a), `TrackerSceneProposalCard.tsx` (fork #2, DR-10b), `StoryDeckProposalCard.tsx` (fork #4, DK-8) — the review cards for the sidechat's record proposals, registered in the sidechat host's `recordProposalRenderers` (`objective`, `story-plan`, `tracker-scene`, `story-deck`; the Director message pair shares `director-message-proposal-card.tsx`).
+**Files:** `chat/sidechat/ObjectiveProposalCard.tsx` (source), `StoryPlanProposalCard.tsx` (fork #1, DR-10a), `TrackerSceneProposalCard.tsx` (fork #2, DR-10b), `StoryDeckProposalCard.tsx` (fork #4, DK-8/DK-13b/DK-18) — the review cards for the sidechat's record proposals, registered in the sidechat host's `recordProposalRenderers` (`objective`, `story-plan`, `tracker-scene`, `story-deck`; the Director message pair shares `director-message-proposal-card.tsx`).
 
 - The Objective card is the fork source: it is itself fork #1 of the shell's `RecordProposalFallbackCard`, carries the fork count (`forks: 4`) in its header, and each fork's header carries its own correspondence map (the house fork rule).
-- The StoryPlan card shows the model's summary, the proposed events as a pure diff by id against the stored branch plan (new / changed / removed markers, the current event's body), the goals-replacement warning only when Accept will replace goals not from the plan, and the auto-check toggle (only while the tracker's frequency is 0, off by default, sent with Accept).
+- The StoryPlan card shows the model's summary, the proposed events as a pure diff by id against the stored branch plan (new / changed / removed markers, the current event's body), the goals-replacement warning only when Accept will replace goals not from the plan, and the auto-check toggle (only while the tracker's frequency is 0, off by default, sent with Accept); Accept refreshes the active chat snapshot (`fetchChatAction`) so auto-enabled `storyPlanEnabled: true` appears immediately.
 - The TrackerScene card shows the generated scene half through the shared `TrackerTemplateSchemaPreview` — the objective half never rides it (goals come from the plan).
-- The StoryDeck card (DK-8, mockup §4) shows the model's summary plus the proposed cards as a fan of `StoryCardFace size="sm"` (desktop wraps, the phone scrolls horizontally); Accept resolves through the shared apply route and re-runs the branch's deck GET through `refreshStoryDeck` (no chat refetch — the deck is not chat-row state), Reject writes the status only; the stored status seeds the card, so a reload renders the resolved lines with no fetch.
+- The StoryDeck card renders proposed cards as a responsive `ScrollArea` fan of clickable `StoryCardFace size="sm"` buttons (vertical wrap on desktop, horizontal scroll on phone) opening shared `StoryCardDialog` in read-only `proposal` preview mode without triggering `GET /deck`; Accept resolves through the shared apply route, calls `refreshStoryDeck`, and refreshes the chat snapshot via `fetchChatAction` so auto-enabled `storyPlanEnabled: true` surfaces without reloading.
 - The Objective card itself gained a plan mode (R3): while the active branch plan has events it retitles («New story-plan event», «will go next, after …») and Accept inserts the goal as the next plan event; with no plan events it is exactly the original goal card.
 
 ---

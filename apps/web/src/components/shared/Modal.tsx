@@ -23,6 +23,8 @@ export interface ModalProps {
   title?: string;
   /** Accessible description for Radix Dialog. Hidden visually by default. */
   description?: string;
+  /** Optional Radix Dialog.Content auto-focus hook when caller wants to focus the container instead of the first button. */
+  onOpenAutoFocus?: (event: Event) => void;
 }
 
 export function Modal({
@@ -34,6 +36,7 @@ export function Modal({
   hideOverlay,
   title = "Dialog",
   description = "Application dialog",
+  onOpenAutoFocus,
 }: ModalProps) {
   const isMobile = useIsMobile();
   // Stable callback ref; the returned function is React 19's ref-cleanup
@@ -68,6 +71,7 @@ export function Modal({
           )}
           onPointerDownOutside={(e) => e.preventDefault()}
           onInteractOutside={(e) => e.preventDefault()}
+          onOpenAutoFocus={onOpenAutoFocus}
         >
           {/* For hideOverlay callers (the confirm-style modals stacked on top of
               other modals), render the backdrop blur INSIDE Dialog.Content's

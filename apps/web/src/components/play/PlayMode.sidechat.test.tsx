@@ -25,7 +25,8 @@
  *
  * Runner: bun:test with scoped happy-dom.
  */
-import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import {
   CHAT_MODE,
   CHAT_STATUS,
@@ -110,10 +111,14 @@ mock.module("../chat/ImageGenProgressRow.js", () => ({
 }));
 // The shell itself is stubbed: SC-14 pins the real shell; this file pins the
 // mobile surface around it (tabs, panes, handle, open key).
+let lastAgentShellProps: Record<string, unknown> | null = null;
 const realAgentShell = await import("../shared/agent-shell/AgentShell.js");
 mock.module("../shared/agent-shell/AgentShell.js", () => ({
   ...realAgentShell,
-  AgentShell: () => <div data-testid="sidechat-shell-stub" />,
+  AgentShell: (props: Record<string, unknown>) => {
+    lastAgentShellProps = props;
+    return <div data-testid="sidechat-shell-stub" />;
+  },
 }));
 // Auto-narration is outside this unit's boundary (and its voice-map fetch is
 // network-quiet only when no chat is active) — stub the hook, keep the call.
@@ -132,10 +137,11 @@ mock.module("../shared/Tooltip.js", () => ({
 let render: typeof import("@testing-library/react").render;
 let act: typeof import("@testing-library/react").act;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
+let waitFor: typeof import("@testing-library/react").waitFor;
 let PlayMode: typeof import("./PlayMode.js").PlayMode;
 
 beforeAll(async () => {
-  ({ render, act, fireEvent } = await import("@testing-library/react"));
+  ({ render, act, fireEvent, waitFor } = await import("@testing-library/react"));
   ({ PlayMode } = await import("./PlayMode.js"));
 });
 
@@ -233,8 +239,12 @@ function seedChat(chat: ActiveChat, branch: ActiveBranch): void {
   useSnapshotStore.setState({ activeChat: chat, activeBranch: branch });
 }
 
+const originalFetch = globalThis.fetch;
+
 beforeEach(() => {
   mobileOverride = true;
+  lastAgentShellProps = null;
+  globalThis.fetch = originalFetch;
   localStorage.clear();
   // The open flag is shared process state now (SC-18a) — reset it alongside
   // localStorage so no test reads the previous test's in-memory entry.
@@ -242,6 +252,14 @@ beforeEach(() => {
   useSidechatMobileStore.setState({ tab: "chat" });
   seedStores({ [SIDECHAT_AGENT_KIND]: kindEntry(SIDECHAT_AGENT_KIND, [CHAT_MODE.rp]) });
   seedChat(CHAT_A, BRANCH_A);
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+afterAll(() => {
+  globalThis.fetch = originalFetch;
 });
 
 // ── Handle → tabs → switch ──────────────────────────────────────────────────
@@ -435,5 +453,89 @@ describe("PlayMode mobile sidechat — gates (SC-15)", () => {
     // The chat pane itself is untouched.
     expect(getByTestId("message-list")).toBeDefined();
     expect(getByTestId("input-area")).toBeDefined();
+  });
+});
+
+// ── Story curtain ownership & no mobile sidechat duplication (DK-19) ────────
+
+describe("PlayMode mobile sidechat — story curtain ownership & no duplication (DK-19)", () => {
+  it("mounts StoryPlanStrip once in the chat pane only and passes chatBranch+isMobile to AgentShell so mobile sidechat never duplicates it", async () => {
+    globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
+      const path = new URL(String(input), "http://gateway.test").pathname;
+      if (/\/plan$/.test(path)) {
+        return new Response(
+          JSON.stringify({
+            plan: {
+              goal: "Mobile story premise",
+              constraints: [],
+              tasks: [{ id: "ev1", title: "Midnight arrival", body: "", status: "active" }],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (/\/deck$/.test(path)) {
+        return new Response(JSON.stringify({ deck: { cards: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+    });
+
+    const enabledChat = makeActiveChat("chat-mobile-plan", {
+      insightsConfig: {
+        ...normalizeInsightsConfig({ storyPlanEnabled: true }),
+        tracker: createDefaultSceneTrackerConfig(),
+      },
+    });
+    const enabledBranch = makeActiveBranch("chat-mobile-plan");
+    seedChat(enabledChat, enabledBranch);
+
+    const view = render(<PlayMode />);
+    const panel = await waitFor(() => view.getByTestId("agent-plan-panel"));
+    expect(panel.textContent).toContain("Midnight arrival");
+
+    act(() => {
+      useSidechatOpenStore.getState().setOpen("chat-mobile-plan", true);
+      useSidechatMobileStore.getState().setTab("sidechat");
+    });
+
+    // Exactly one story curtain exists, mounted only inside the chat pane (never inside sidechat).
+    expect(view.getAllByTestId("agent-plan-panel")).toHaveLength(1);
+    const chatPane = view.getByTestId("sidechat-mobile-pane-chat");
+    const sidechatPane = view.getByTestId("sidechat-mobile-pane-sidechat");
+    expect(chatPane.contains(panel)).toBe(true);
+    expect(sidechatPane.contains(panel)).toBe(false);
+    expect(sidechatPane.querySelector('[data-testid="agent-plan-panel"]')).toBeNull();
+
+    // AgentShell receives the exact chat-thread owner + isMobile seam props (which map to
+    // chatBranch planOwner and suppress its duplicate section — pinned in AgentShellPlan.test.tsx).
+    expect(lastAgentShellProps).toMatchObject({
+      kind: SIDECHAT_AGENT_KIND,
+      isMobile: true,
+      visible: true,
+      owner: {
+        kind: "chat",
+        agentKind: SIDECHAT_AGENT_KIND,
+        chatId: "chat-mobile-plan",
+        branchId: "chat-mobile-plan-branch",
+      },
+    });
+
+    // Switching back to Chat keeps the same panel DOM node without remount or duplication.
+    fireEvent.click(view.getByRole("tab", { name: "coauthor.tabs.chat" }));
+    expect(view.getAllByTestId("agent-plan-panel")).toHaveLength(1);
+    expect(view.getByTestId("agent-plan-panel")).toBe(panel);
+    view.unmount();
+  });
+
+  it("mounts zero story curtains on mobile and desktop when storyPlanEnabled is false", () => {
+    for (const mobile of [true, false]) {
+      mobileOverride = mobile;
+      const view = render(<PlayMode />);
+      expect(view.queryByTestId("agent-plan-panel")).toBeNull();
+      view.unmount();
+    }
   });
 });
