@@ -1,8 +1,34 @@
 export { pronounFormsSchema, createPersonaSchema, updatePersonaSchema, setPersonaSchema, personaExportQuerySchema, personaExportBulkQuerySchema, personaExportAvatarSchema, personaExportVtSchema, personaExportVtBulkSchema, stPronounSchema, stPersonaBackupSchema } from "./persona-schema.js";
 export { agentPlanSchema, agentPlanTaskSchema } from "./agent-plan-schema.js";
 export type { AgentPlan, AgentPlanTask } from "./agent-plan-schema.js";
-export { storyDeckSchema, storyCardSchema, storyDeckPlaySchema } from "./story-deck-schema.js";
-export type { StoryDeck, StoryCard, StoryDeckPlayRequest } from "./story-deck-schema.js";
+export {
+  storyDeckSchema,
+  storyCardSchema,
+  storyDeckModeSchema,
+  storyTarotPresetSchema,
+  storyTarotCardSchema,
+  storyTarotDeckSchema,
+  storyStagedEventCardSchema,
+  storyStagedTarotCardSchema,
+  storyStagedCardSchema,
+  messageStoryCardSnapshotSchema,
+  storyCardCommitSchema,
+  storyDeckPlaySchema,
+} from "./story-deck-schema.js";
+export type {
+  StoryDeck,
+  StoryCard,
+  StoryDeckMode,
+  StoryTarotPreset,
+  StoryTarotCard,
+  StoryTarotDeck,
+  StoryStagedEventCard,
+  StoryStagedTarotCard,
+  StoryStagedCard,
+  MessageStoryCardSnapshot,
+  StoryCardCommitRequest,
+  StoryDeckPlayRequest,
+} from "./story-deck-schema.js";
 export {
   agentToolStatusSchema, agentTodoActivityResultSchema, agentAskStateSchema,
   agentPermissionStateSchema, agentToolActivitySchema, agentReviewActivitySchema,
