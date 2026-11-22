@@ -1,5 +1,10 @@
 import type { ReactElement } from "react";
-import type { StoryCard as StoryCardData } from "@vibe-tavern/api-contracts";
+import type { StoryCard as StoryCardData, StoryTarotCard } from "@vibe-tavern/api-contracts";
+import {
+  findStoryTarotCatalogEntry,
+  resolveStoryTarotArtKey,
+  type StoryTarotCatalogEntry,
+} from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
 import type Resources from "../../../i18n/resources.js";
 import { cn } from "../../../lib/cn.js";
@@ -12,17 +17,10 @@ import {
 } from "./story-card-artwork.js";
 
 /**
- * StoryCard (DIRECTOR_DECK_CALENDAR_PLAN DK-16) — shared face & back across
- * the deck grid (`grid`), sidechat proposal fan (`sm`), and opened card view
- * (`big`), supporting the `#2` Playing-card default and `#3` Engraved card
- * appearance:
- * - Opaque cardstock materials across Coffee, Milk Coffee, dark-lava, and
- *   light-lava themes so glass backdrops never bleed behind card copy.
- * - Suit header & card title centered; card body prose left-aligned across
- *   all sizes.
- * - Grid faces fill their CSS Grid tracks and scale height/artwork cleanly with
- *   `--ui-fs`, keeping 2-line title / 3-line body clamps, while `big` opened
- *   faces stay unclipped.
+ * StoryCard (DIRECTOR_DECK_CALENDAR_PLAN DK-16 + Wave 5 DK-22b) — shared
+ * Event and Tarot card faces & bespoke backs across the deck grid (`grid`),
+ * sidechat proposal fan (`sm`), and opened card view (`big`), supporting the
+ * `#2` Playing-card default and `#3` Engraved card appearance.
  */
 
 /** Suit → { i18n label key, glyph, tone classes, Roman index, #2 high-contrast ink }. */
@@ -88,6 +86,66 @@ export const STORY_CARD_SUIT_META = {
 export type StoryCardSuitName = StoryCardData["suit"];
 
 export type StoryCardSize = "grid" | "sm" | "big";
+
+/** CSS color-tint filters that turn the transparent pitch-black `.webp` Tarot
+ *  engravings into `#2` deep crimson ink or `#3` antique gold ink. */
+export const TAROT_ART_TINT_CLS: Record<StoryCardStyle, string> = {
+  playing:
+    "[filter:brightness(0)_saturate(100%)_invert(23%)_sepia(55%)_saturate(1940%)_hue-rotate(339deg)_brightness(86%)_contrast(92%)]",
+  engraved:
+    "[filter:brightness(0)_saturate(100%)_invert(79%)_sepia(24%)_saturate(510%)_hue-rotate(3deg)_brightness(92%)_contrast(88%)]",
+};
+
+export function storyTarotArtSrc(catalogKey: string | undefined): string {
+  return `/story-cards/${resolveStoryTarotArtKey(catalogKey)}.webp`;
+}
+
+export function storyCardBackSrc(style: StoryCardStyle): string {
+  return style === "playing" ? "/story-cards/back-playing.webp" : "/story-cards/back-engraved.webp";
+}
+
+/** Localizes lettered minor pips (`A`/`P`/`Kn`/`Q`/`K`) while keeping Roman numerals intact. */
+export function resolveTarotPipText(
+  entry: StoryTarotCatalogEntry | undefined,
+  t: (key: keyof Resources["en"]) => string,
+): string {
+  if (!entry) return "✦";
+  if (entry.arcana === "major") return entry.roman;
+  switch (entry.rank) {
+    case "ace":
+      return t("story_tarot_pip_ace");
+    case "page":
+      return t("story_tarot_pip_page");
+    case "knight":
+      return t("story_tarot_pip_knight");
+    case "queen":
+      return t("story_tarot_pip_queen");
+    case "king":
+      return t("story_tarot_pip_king");
+    default:
+      return entry.roman;
+  }
+}
+
+export function resolveTarotGroupLabel(
+  entry: StoryTarotCatalogEntry | undefined,
+  t: (key: keyof Resources["en"]) => string,
+): string {
+  if (!entry) return t("story_tarot_arcana_custom");
+  if (entry.arcana === "major") return t("story_tarot_arcana_major");
+  switch (entry.suit) {
+    case "cups":
+      return t("story_tarot_filter_cups");
+    case "swords":
+      return t("story_tarot_filter_swords");
+    case "wands":
+      return t("story_tarot_filter_wands");
+    case "pentacles":
+      return t("story_tarot_filter_pentacles");
+    default:
+      return t("story_tarot_arcana_custom");
+  }
+}
 
 interface SizeGeometryCls {
   card: string;
@@ -201,12 +259,15 @@ export function StoryCardFace({
   card,
   size = "grid",
   style,
+  staged = false,
   className,
 }: {
   card: StoryCardData;
   size?: StoryCardSize;
   /** Optional override used in tests/previews; defaults to the persisted device style. */
   style?: StoryCardStyle;
+  /** True when staged onto the active branch's next RP reply. */
+  staged?: boolean;
   className?: string;
 }) {
   const { t } = useT();
@@ -224,9 +285,11 @@ export function StoryCardFace({
       data-suit={card.suit}
       data-card-id={card.id}
       data-card-style={activeStyle}
+      data-staged={staged ? "true" : undefined}
       className={cn(
         "relative isolate flex shrink-0 flex-col overflow-hidden text-left",
         surface.shell,
+        staged && "ring-2 ring-accent",
         cls.card,
         className,
       )}
@@ -234,6 +297,15 @@ export function StoryCardFace({
       <span aria-hidden="true" className={cn("pointer-events-none absolute", surface.outerFrame, cls.outerFrame)} />
       {!isPlaying && size !== "sm" && (
         <span aria-hidden="true" className={cn("pointer-events-none absolute", surface.innerFrame, cls.innerFrame)} />
+      )}
+
+      {staged && size !== "sm" && (
+        <span
+          data-testid="story-card-staged-badge"
+          className="pointer-events-none absolute right-2 top-2 z-[3] rounded-full bg-accent px-1.5 py-0.5 font-ui text-[calc(var(--ui-fs)-5px)] font-semibold leading-none text-on-accent shadow-sm"
+        >
+          {t("story_deck_card_staged_badge")}
+        </span>
       )}
 
       {isPlaying && (
@@ -334,20 +406,166 @@ export function StoryCardFace({
   );
 }
 
-/** Opaque card BACK for `#2` Playing card (printed crimson diamond weave) and
- *  `#3` Engraved (dark slate radial seal) across empty-deck and draw flip. */
+/**
+ * StoryTarotCardFace (Wave 5, DK-22b) — shared Tarot card face across the
+ * Tarot deck grid (`grid`), proposal fan (`sm`), and draw/review cards (`big`),
+ * rendering our 27 monochrome Gothic-arch engravings tinted to `#2` crimson or
+ * `#3` antique gold without ever overlapping pips or titles.
+ */
+export function StoryTarotCardFace({
+  card,
+  size = "grid",
+  style,
+  staged = false,
+  selected = false,
+  className,
+}: {
+  card: StoryTarotCard;
+  size?: StoryCardSize;
+  style?: StoryCardStyle;
+  staged?: boolean;
+  selected?: boolean;
+  className?: string;
+}) {
+  const { t } = useT();
+  const storeStyle = useStoryCardStyleStore((s) => s.style);
+  const activeStyle = style ?? storeStyle;
+  const surface = STORY_CARD_SURFACE_CLS[activeStyle];
+  const cls = SIZE_CLS[size];
+  const isPlaying = activeStyle === "playing";
+  const entry = findStoryTarotCatalogEntry(card.catalogKey);
+  const pip = resolveTarotPipText(entry, t);
+  const accentCls = isPlaying ? "text-[#9f342e]" : "text-[#d6bc86]";
+  const artSrc = storyTarotArtSrc(card.catalogKey);
+
+  return (
+    <div
+      data-testid="story-tarot-card"
+      data-card-id={card.id}
+      data-catalog-key={card.catalogKey ?? ""}
+      data-card-style={activeStyle}
+      data-staged={staged ? "true" : undefined}
+      data-selected={selected ? "true" : undefined}
+      className={cn(
+        "relative isolate flex shrink-0 flex-col overflow-hidden text-left",
+        surface.shell,
+        (staged || selected) && "ring-2 ring-accent",
+        cls.card,
+        size === "grid" && "px-2.5 pb-2.5 pt-2.5",
+        size === "sm" && "px-1.5 pb-1.5 pt-2",
+        className,
+      )}
+    >
+      <span aria-hidden="true" className={cn("pointer-events-none absolute", surface.outerFrame, cls.outerFrame)} />
+      {!isPlaying && size !== "sm" && (
+        <span aria-hidden="true" className={cn("pointer-events-none absolute", surface.innerFrame, cls.innerFrame)} />
+      )}
+
+      {staged && size !== "sm" && (
+        <span
+          data-testid="story-tarot-staged-badge"
+          className="pointer-events-none absolute right-2 top-2 z-[3] rounded-full bg-accent px-1.5 py-0.5 font-ui text-[calc(var(--ui-fs)-5px)] font-semibold leading-none text-on-accent shadow-sm"
+        >
+          {t("story_deck_card_staged_badge")}
+        </span>
+      )}
+
+      {isPlaying ? (
+        <>
+          <span
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute z-[2] flex flex-col items-center font-body font-semibold",
+              accentCls,
+              cls.pipTop,
+              cls.pip,
+            )}
+          >
+            <span>{pip}</span>
+          </span>
+          <span
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute z-[2] flex rotate-180 flex-col items-center font-body font-semibold",
+              accentCls,
+              cls.pipBottom,
+              cls.pip,
+            )}
+          >
+            <span>{pip}</span>
+          </span>
+        </>
+      ) : (
+        <div
+          className={cn(
+            "relative z-[2] flex shrink-0 items-center justify-center gap-1 text-center font-body uppercase tracking-[0.1em]",
+            accentCls,
+            size === "sm" ? "text-[calc(var(--ui-fs)-5px)]" : "text-[calc(var(--ui-fs)-4px)]",
+          )}
+        >
+          <span>{pip}</span>
+        </div>
+      )}
+
+      {/* Gothic-arch Tarot engraving — strictly flex-contained so it never overlaps title. */}
+      <div
+        className={cn(
+          "relative z-[2] flex min-h-0 flex-1 items-center justify-center overflow-hidden",
+          size === "sm" ? "px-1 py-0.5" : "px-2 py-1",
+        )}
+      >
+        <img
+          src={artSrc}
+          alt=""
+          aria-hidden="true"
+          loading="lazy"
+          draggable={false}
+          className={cn(
+            "h-full w-full max-w-full object-contain select-none",
+            TAROT_ART_TINT_CLS[activeStyle],
+          )}
+        />
+      </div>
+
+      {/* Centered Tarot title — names only, zero meanings. */}
+      <div
+        translate="yes"
+        className={cn(
+          "relative z-[2] shrink-0 break-words px-3 text-center font-body font-medium leading-tight",
+          surface.title,
+          size === "sm"
+            ? "pt-0.5 text-[calc(var(--ui-fs)-4px)] line-clamp-2 px-1"
+            : size === "big"
+              ? "pt-2 text-[calc(var(--ui-fs)+3px)]"
+              : "pt-1 text-[calc(var(--ui-fs)-1px)] line-clamp-2",
+        )}
+      >
+        {card.name}
+      </div>
+    </div>
+  );
+}
+
+/** Opaque card BACK for `#2` Playing card and `#3` Engraved using our bespoke
+ *  card-back illustrations (`/story-cards/back-*.webp`). */
 export function StoryCardBack({
   size = "sm",
   style,
   className,
 }: {
-  size?: "sm" | "big";
+  size?: StoryCardSize;
   style?: StoryCardStyle;
   className?: string;
 }) {
   const storeStyle = useStoryCardStyleStore((s) => s.style);
   const activeStyle = style ?? storeStyle;
   const isPlaying = activeStyle === "playing";
+  const sizeCls =
+    size === "sm"
+      ? "h-[134px] w-24 rounded-[10px]"
+      : size === "grid"
+        ? "h-[calc(var(--ui-fs)*18)] min-h-[calc(var(--ui-fs)*18)] w-full rounded-[12px]"
+        : "h-[420px] w-[300px] rounded-[14px]";
 
   return (
     <div
@@ -357,29 +575,19 @@ export function StoryCardBack({
       className={cn(
         "relative flex shrink-0 items-center justify-center overflow-hidden shadow-sm",
         isPlaying
-          ? "border-[4px] border-[#eee4d1] bg-[#66312b] text-[#e5c9a2] [background-image:repeating-linear-gradient(45deg,#87382f_0_2px,#66312b_2px_7px)]"
-          : "border border-[#78715d] bg-[#1c252b] text-[#cbb07b] [background-image:repeating-radial-gradient(circle_at_center,#1c252b_0_6px,rgba(203,176,123,0.14)_6px_7px,#1c252b_7px_14px)]",
-        size === "sm" ? "h-[134px] w-24 rounded-[10px]" : "h-[420px] w-[300px] rounded-[14px]",
+          ? "border-[3px] border-[#eee4d1] bg-[#66312b]"
+          : "border border-[#78715d] bg-[#1c252b]",
+        sizeCls,
         className,
       )}
     >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "pointer-events-none absolute inset-1.5 rounded-[6px] border",
-          isPlaying ? "border-[#e5c9a2]/65" : "border-[#7f765f]/70",
-          size === "big" && "inset-2 rounded-[9px]",
-        )}
+      <img
+        src={storyCardBackSrc(activeStyle)}
+        alt=""
+        loading="lazy"
+        draggable={false}
+        className="h-full w-full object-cover select-none"
       />
-      <span
-        className={cn(
-          "flex items-center justify-center rounded-full border-[1.5px]",
-          isPlaying ? "border-[#e5c9a2]/75 bg-[#66312b]" : "border-[#cbb07b]/70 bg-[#1c252b]",
-          size === "sm" ? "h-10 w-10" : "h-[58px] w-[58px]",
-        )}
-      >
-        <Ic.cards className={size === "sm" ? "h-[18px] w-[18px]" : "h-[26px] w-[26px]"} />
-      </span>
     </div>
   );
 }

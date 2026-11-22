@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { StoryCard as StoryCardData, StoryDeck } from "@vibe-tavern/api-contracts";
-import { brandId, type ChatId } from "@vibe-tavern/domain";
+import type { StoryCard as StoryCardData, StoryDeck, StoryTarotCard } from "@vibe-tavern/api-contracts";
+import { brandId, STORY_STAGED_CARD_KIND, type ChatId } from "@vibe-tavern/domain";
 import { toast } from "sonner";
 import { StoryDeckForeignGoalsError } from "../../../api/agent-branch-deck-api.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
@@ -22,34 +22,47 @@ import {
   type StoryCardDialogMode,
   type StoryCardEditField,
 } from "./story-card-dialog-surface.js";
+import { StoryTarotCardSurface } from "./story-tarot-card-dialog-surface.js";
 
 /**
- * StoryCardDialog (DIRECTOR_DECK_CALENDAR_PLAN DK-17b) — unified single card
- * surface across all four entry modes (`proposal`, `view`, `new`, `draw`) and
- * both responsive shells (desktop `Modal` without a secondary `modalPanelCls`
- * frame, mobile `BottomSheet` with opt-in `appearance="card"`).
+ * StoryCardDialog (DIRECTOR_DECK_CALENDAR_PLAN DK-17b + Wave 5 DK-22b) —
+ * unified single card surface across event cards (`proposal`, `view`, `new`,
+ * `draw`) AND Tarot cards (`tarot-card`, `tarot-new`, `tarot-proposal`) in
+ * both responsive shells (desktop `Modal`, mobile `BottomSheet appearance="card"`).
  *
- * Confirmations (`ConfirmCloseModal` for dirty discard on close,
- * `DestructiveConfirmModal` for delete, inline edit undo, and 409 foreign-goals
- * override) mount once above shell and phase branches so every phase and both
- * viewports behave identically.
+ * Wave 5 event-card contract:
+ * - Big card emblem (`story-card-dialog-play`): stages/unstages the card onto
+ *   the active branch's next RP reply (zero plan/goal/calendar mutation).
+ * - Secondary bottom-bar button (`story-card-dialog-play-to-plan`): promotes
+ *   the card into the Story Plan (`playToPlan` + 409 foreign-goals confirm).
  */
 
 export type StoryCardDialogRequest =
   | { kind: "card"; cardId: string }
   | { kind: "draw" }
   | { kind: "new" }
-  | { kind: "proposal"; card: StoryCardData };
+  | { kind: "proposal"; card: StoryCardData }
+  | { kind: "tarot-card"; cardId: string }
+  | { kind: "tarot-new" }
+  | { kind: "tarot-proposal"; card: StoryTarotCard };
 
 const DRAW_FLIP_DELAY_MS = 450;
 const REDUCED_MOTION_MQ = "(prefers-reduced-motion: reduce)";
 const FIRST_SUIT = Object.keys(STORY_CARD_SUIT_META)[0] as StoryCardSuitName;
 
 function initialModeFor(request: StoryCardDialogRequest): StoryCardDialogMode {
-  if (request.kind === "proposal") return "proposal";
-  if (request.kind === "new") return "new";
+  if (request.kind === "proposal" || request.kind === "tarot-proposal") return "proposal";
+  if (request.kind === "new" || request.kind === "tarot-new") return "new";
   if (request.kind === "draw") return "draw";
   return "view";
+}
+
+function isTarotRequest(request: StoryCardDialogRequest): boolean {
+  return (
+    request.kind === "tarot-card" ||
+    request.kind === "tarot-new" ||
+    request.kind === "tarot-proposal"
+  );
 }
 
 function pickRandomCardId(deck: StoryDeck): string | null {
@@ -76,8 +89,6 @@ export function StoryCardDialog({
   const [session, setSession] = useState(0);
 
   if (request !== lastRequest && request !== null) {
-    // Adjust state during render so each reopened dialog starts from clean session state,
-    // while keeping `lastRequest` alive during close animations.
     setLastRequest(request);
     setSession((current) => current + 1);
   }
@@ -114,8 +125,9 @@ function StoryCardSession({
 }) {
   const { t } = useT();
   const isMobile = useIsMobile();
-  const isProposalRequest = request.kind === "proposal";
-  const { deck, save, play } = useStoryDeck(
+  const isTarot = isTarotRequest(request);
+  const isProposalRequest = request.kind === "proposal" || request.kind === "tarot-proposal";
+  const { deck, tarot, staged, stagedRevision, save, playToPlan, stageCard, unstageCard } = useStoryDeck(
     isProposalRequest ? null : chatId,
     isProposalRequest ? null : branchId,
   );
@@ -123,12 +135,14 @@ function StoryCardSession({
 
   const [mode, setMode] = useState<StoryCardDialogMode>(() => initialModeFor(request));
   const [savedNewCardId, setSavedNewCardId] = useState<string | null>(null);
-  const [newCardId] = useState<string>(() => `card_${crypto.randomUUID()}`);
+  const [newCardId] = useState<string>(() => (isTarot ? `tarot_${crypto.randomUUID()}` : `card_${crypto.randomUUID()}`));
   const [drawnId, setDrawnId] = useState<string | null>(null);
   const [flipped, setFlipped] = useState(false);
 
   const [edits, setEdits] = useState<{ suit?: StoryCardSuitName; title?: string; body?: string }>({});
+  const [tarotNameEdit, setTarotNameEdit] = useState<string | undefined>(undefined);
   const [editField, setEditField] = useState<StoryCardEditField>(null);
+  const [editingTarotName, setEditingTarotName] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
@@ -137,8 +151,10 @@ function StoryCardSession({
   const [foreignGoalsConfirmOpen, setForeignGoalsConfirmOpen] = useState(false);
 
   const isProposal = mode === "proposal";
-  const isUnsavedNew = request.kind === "new" && savedNewCardId === null;
-  const activeCardId =
+  const isUnsavedNew = (request.kind === "new" || request.kind === "tarot-new") && savedNewCardId === null;
+
+  // ── Event-card derivation ──────────────────────────────────────────────────
+  const activeEventCardId =
     request.kind === "card"
       ? request.cardId
       : request.kind === "draw"
@@ -147,14 +163,14 @@ function StoryCardSession({
           ? savedNewCardId
           : null;
 
-  const persistedCard: StoryCardData | null =
+  const persistedEventCard: StoryCardData | null =
     request.kind === "proposal"
       ? request.card
-      : activeCardId !== null
-        ? deck.cards.find((card) => card.id === activeCardId) ?? null
+      : !isTarot && activeEventCardId !== null
+        ? deck.cards.find((card) => card.id === activeEventCardId) ?? null
         : null;
 
-  const draft: StoryCardData = isProposal && request.kind === "proposal"
+  const eventDraft: StoryCardData = isProposal && request.kind === "proposal"
     ? request.card
     : isUnsavedNew
       ? {
@@ -163,8 +179,8 @@ function StoryCardSession({
           title: edits.title ?? "",
           body: edits.body ?? "",
         }
-      : persistedCard !== null
-        ? { ...persistedCard, ...edits }
+      : persistedEventCard !== null
+        ? { ...persistedEventCard, ...edits }
         : {
             id: "",
             suit: edits.suit ?? FIRST_SUIT,
@@ -172,39 +188,77 @@ function StoryCardSession({
             body: edits.body ?? "",
           };
 
+  // ── Tarot-card derivation ──────────────────────────────────────────────────
+  const activeTarotCardId =
+    request.kind === "tarot-card"
+      ? request.cardId
+      : request.kind === "tarot-new"
+        ? savedNewCardId
+        : null;
+
+  const persistedTarotCard: StoryTarotCard | null =
+    request.kind === "tarot-proposal"
+      ? request.card
+      : isTarot && activeTarotCardId !== null
+        ? tarot.cards.find((card) => card.id === activeTarotCardId) ?? null
+        : null;
+
+  const tarotDraft: StoryTarotCard =
+    request.kind === "tarot-proposal"
+      ? request.card
+      : isUnsavedNew
+        ? { id: newCardId, name: tarotNameEdit ?? "" }
+        : persistedTarotCard !== null
+          ? { ...persistedTarotCard, ...(tarotNameEdit !== undefined ? { name: tarotNameEdit } : {}) }
+          : { id: "", name: tarotNameEdit ?? "" };
+
   const dirty = isProposal
     ? false
-    : isUnsavedNew
-      ? draft.suit !== FIRST_SUIT || draft.title !== "" || draft.body !== ""
-      : persistedCard !== null &&
-        ((edits.suit !== undefined && edits.suit !== persistedCard.suit) ||
-          (edits.title !== undefined && edits.title !== persistedCard.title) ||
-          (edits.body !== undefined && edits.body !== persistedCard.body));
+    : isTarot
+      ? isUnsavedNew
+        ? tarotDraft.name !== ""
+        : persistedTarotCard !== null && tarotNameEdit !== undefined && tarotNameEdit !== persistedTarotCard.name
+      : isUnsavedNew
+        ? eventDraft.suit !== FIRST_SUIT || eventDraft.title !== "" || eventDraft.body !== ""
+        : persistedEventCard !== null &&
+          ((edits.suit !== undefined && edits.suit !== persistedEventCard.suit) ||
+            (edits.title !== undefined && edits.title !== persistedEventCard.title) ||
+            (edits.body !== undefined && edits.body !== persistedEventCard.body));
 
-  // Wait for deck load before picking a card and before allowing flip/play (R19).
+  // Wait for deck load before picking an event card and before allowing flip/play (R19).
   useEffect(() => {
-    if (mode !== "draw" || drawnId !== null) return;
+    if (isTarot || mode !== "draw" || drawnId !== null) return;
     const picked = pickRandomCardId(deck);
     if (picked !== null) setDrawnId(picked);
-  }, [mode, deck, drawnId]);
+  }, [isTarot, mode, deck, drawnId]);
 
   useEffect(() => {
-    if (mode !== "draw" || persistedCard === null) return;
+    if (isTarot || mode !== "draw" || persistedEventCard === null) return;
     if (window?.matchMedia?.(REDUCED_MOTION_MQ)?.matches ?? false) {
       setFlipped(true);
       return;
     }
     const timer = window.setTimeout(() => setFlipped(true), DRAW_FLIP_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [mode, persistedCard]);
+  }, [isTarot, mode, persistedEventCard]);
 
-  const cardLoading = !isProposal && !isUnsavedNew && persistedCard === null;
+  const cardLoading = !isProposal && !isUnsavedNew && (isTarot ? persistedTarotCard === null : persistedEventCard === null);
   const readyToPlay =
     !isProposal &&
     !isUnsavedNew &&
-    persistedCard !== null &&
+    (isTarot ? persistedTarotCard !== null : persistedEventCard !== null) &&
     !dirty &&
     (mode !== "draw" || flipped);
+
+  const isEventStaged =
+    !isTarot &&
+    persistedEventCard !== null &&
+    staged.some((item) => item.kind === STORY_STAGED_CARD_KIND.event && item.id === persistedEventCard.id);
+
+  const isTarotStaged =
+    isTarot &&
+    persistedTarotCard !== null &&
+    staged.some((item) => item.kind === STORY_STAGED_CARD_KIND.tarot && item.id === persistedTarotCard.id);
 
   const hasOpenConfirm =
     confirmCloseOpen || discardInlineConfirmOpen || removeConfirmOpen || foreignGoalsConfirmOpen;
@@ -230,16 +284,51 @@ function StoryCardSession({
 
   const saveDraft = async () => {
     if (isProposal || locked || busy || cardLoading) return;
-    if (draft.title.trim() === "") return;
-    const nextCards = isUnsavedNew
-      ? [...deck.cards, draft]
-      : persistedCard !== null
-        ? deck.cards.map((card) => (card.id === persistedCard.id ? draft : card))
-        : deck.cards;
-
     setBusy(true);
     try {
-      await save({ cards: nextCards });
+      if (isTarot) {
+        const trimmedName = tarotDraft.name.trim();
+        if (trimmedName === "") return;
+        const normalizedCard: StoryTarotCard = { ...tarotDraft, name: trimmedName };
+        const nextTarotCards = isUnsavedNew
+          ? [...tarot.cards, normalizedCard]
+          : persistedTarotCard !== null
+            ? tarot.cards.map((card) => (card.id === persistedTarotCard.id ? normalizedCard : card))
+            : tarot.cards;
+        const nextStaged = staged.map((item) =>
+          item.kind === STORY_STAGED_CARD_KIND.tarot && item.id === normalizedCard.id
+            ? { ...item, name: trimmedName }
+            : item,
+        );
+        await save({
+          ...deck,
+          tarot: { ...tarot, initialized: true, cards: nextTarotCards },
+          ...(deck.staged !== undefined ? { staged: nextStaged } : {}),
+        });
+        if (isUnsavedNew) setSavedNewCardId(newCardId);
+        setTarotNameEdit(undefined);
+        setEditingTarotName(false);
+        setMode("view");
+        toast.success(t("story_deck_dialog_saved_notice"));
+        return;
+      }
+
+      if (eventDraft.title.trim() === "") return;
+      const nextCards = isUnsavedNew
+        ? [...deck.cards, eventDraft]
+        : persistedEventCard !== null
+          ? deck.cards.map((card) => (card.id === persistedEventCard.id ? eventDraft : card))
+          : deck.cards;
+      const nextStaged = staged.map((item) =>
+        item.kind === STORY_STAGED_CARD_KIND.event && item.id === eventDraft.id
+          ? { kind: STORY_STAGED_CARD_KIND.event, id: eventDraft.id, suit: eventDraft.suit, title: eventDraft.title, body: eventDraft.body }
+          : item,
+      );
+      await save({
+        ...deck,
+        cards: nextCards,
+        ...(deck.staged !== undefined ? { staged: nextStaged } : {}),
+      });
       if (isUnsavedNew) setSavedNewCardId(newCardId);
       setEdits({});
       setEditField(null);
@@ -253,10 +342,37 @@ function StoryCardSession({
   };
 
   const removeCard = async () => {
-    if (isProposal || isUnsavedNew || activeCardId === null || locked || busy) return;
+    if (isProposal || isUnsavedNew || locked || busy) return;
     setBusy(true);
     try {
-      await save({ cards: deck.cards.filter((card) => card.id !== activeCardId) });
+      if (isTarot) {
+        if (activeTarotCardId === null) return;
+        const nextStaged = staged.filter(
+          (item) => !(item.kind === STORY_STAGED_CARD_KIND.tarot && item.id === activeTarotCardId),
+        );
+        const stagedChanged = nextStaged.length !== staged.length;
+        await save({
+          ...deck,
+          tarot: {
+            ...tarot,
+            cards: tarot.cards.filter((card) => card.id !== activeTarotCardId),
+          },
+          ...(stagedChanged ? { staged: nextStaged, stagedRevision: stagedRevision + 1 } : {}),
+        });
+        onClose();
+        return;
+      }
+
+      if (activeEventCardId === null) return;
+      const nextStaged = staged.filter(
+        (item) => !(item.kind === STORY_STAGED_CARD_KIND.event && item.id === activeEventCardId),
+      );
+      const stagedChanged = nextStaged.length !== staged.length;
+      await save({
+        ...deck,
+        cards: deck.cards.filter((card) => card.id !== activeEventCardId),
+        ...(stagedChanged ? { staged: nextStaged, stagedRevision: stagedRevision + 1 } : {}),
+      });
       onClose();
     } catch {
       toast.error(t("story_deck_dialog_save_error"));
@@ -265,12 +381,54 @@ function StoryCardSession({
     }
   };
 
-  const playCard = async (replaceForeignGoals: boolean) => {
-    if (!readyToPlay || activeCardId === null || locked || busy) return;
+  const toggleStageNextReply = async () => {
+    if (!readyToPlay || locked || busy) return;
     setBusy(true);
     try {
-      const played = await play(activeCardId, replaceForeignGoals ? { replaceForeignGoals: true } : undefined);
-      // Read store imperatively inside async completion so we never rely on stale render closures.
+      if (isTarot && persistedTarotCard !== null) {
+        if (isTarotStaged) {
+          await unstageCard(STORY_STAGED_CARD_KIND.tarot, persistedTarotCard.id);
+        } else {
+          await stageCard({
+            kind: STORY_STAGED_CARD_KIND.tarot,
+            id: persistedTarotCard.id,
+            ...(persistedTarotCard.catalogKey ? { catalogKey: persistedTarotCard.catalogKey } : {}),
+            name: persistedTarotCard.name,
+          });
+          onClose();
+        }
+        return;
+      }
+
+      if (!isTarot && persistedEventCard !== null) {
+        if (isEventStaged) {
+          await unstageCard(STORY_STAGED_CARD_KIND.event, persistedEventCard.id);
+        } else {
+          await stageCard({
+            kind: STORY_STAGED_CARD_KIND.event,
+            id: persistedEventCard.id,
+            suit: persistedEventCard.suit,
+            title: persistedEventCard.title,
+            body: persistedEventCard.body,
+          });
+          onClose();
+        }
+      }
+    } catch {
+      toast.error(t("story_deck_play_error"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const promoteCardToPlan = async (replaceForeignGoals: boolean) => {
+    if (isTarot || !readyToPlay || activeEventCardId === null || locked || busy) return;
+    setBusy(true);
+    try {
+      const played = await playToPlan(
+        activeEventCardId,
+        replaceForeignGoals ? { replaceForeignGoals: true } : undefined,
+      );
       useStoryCurtainTabStore.getState().setTab(chatId, STORY_CURTAIN_TABS.events);
       toast.success(t("story_deck_played_notice", { title: played.title }));
       if (useSnapshotStore.getState().activeChat?.id === chatId) {
@@ -288,16 +446,22 @@ function StoryCardSession({
     }
   };
 
-  const accessibleTitle =
-    mode === "new"
+  const accessibleTitle = isTarot
+    ? mode === "new"
+      ? t("story_tarot_new_title")
+      : tarotDraft.name.trim() !== ""
+        ? tarotDraft.name
+        : t("story_deck_mode_tarot")
+    : mode === "new"
       ? t("story_deck_dialog_new_title")
-      : draft.title.trim() !== ""
-        ? draft.title
+      : eventDraft.title.trim() !== ""
+        ? eventDraft.title
         : t("story_deck_title");
 
-  const surfaceProps = {
+  const eventSurfaceProps = {
     dirty,
     readyToPlay,
+    staged: isEventStaged,
     locked,
     busy,
     editField,
@@ -309,10 +473,13 @@ function StoryCardSession({
       void saveDraft();
     },
     onPlay: () => {
-      void playCard(false);
+      void toggleStageNextReply();
+    },
+    onPlayToPlan: () => {
+      void promoteCardToPlan(false);
     },
     onRequestRemove: () => {
-      if (!locked && !busy && !isUnsavedNew && persistedCard !== null) setRemoveConfirmOpen(true);
+      if (!locked && !busy && !isUnsavedNew && persistedEventCard !== null) setRemoveConfirmOpen(true);
     },
     onRequestDiscardInline: () => {
       if (dirty && !locked && !busy) setDiscardInlineConfirmOpen(true);
@@ -328,17 +495,44 @@ function StoryCardSession({
         data-testid="story-card-dialog"
         className={isMobile ? "w-full outline-none" : "w-[440px] max-w-[calc(100vw-32px)] outline-none"}
       >
-        {mode === "draw" ? (
+        {isTarot ? (
+          <StoryTarotCardSurface
+            mode={mode === "draw" ? "view" : mode}
+            card={tarotDraft}
+            loading={cardLoading}
+            dirty={dirty}
+            readyToPlay={readyToPlay}
+            staged={isTarotStaged}
+            locked={locked}
+            busy={busy}
+            editingName={editingTarotName}
+            onEditingNameChange={setEditingTarotName}
+            onNameChange={(name) => setTarotNameEdit(name)}
+            onSave={() => {
+              void saveDraft();
+            }}
+            onToggleStage={() => {
+              void toggleStageNextReply();
+            }}
+            onRequestRemove={() => {
+              if (!locked && !busy && !isUnsavedNew && persistedTarotCard !== null) setRemoveConfirmOpen(true);
+            }}
+            onRequestDiscardInline={() => {
+              if (dirty && !locked && !busy) setDiscardInlineConfirmOpen(true);
+            }}
+            onRequestClose={requestClose}
+          />
+        ) : mode === "draw" ? (
           <StoryCardDrawStage
             flipped={flipped}
-            drawnCard={persistedCard !== null ? draft : null}
-            surfaceProps={surfaceProps}
+            drawnCard={persistedEventCard !== null ? eventDraft : null}
+            surfaceProps={eventSurfaceProps}
           />
         ) : (
           <StoryCardSurface
-            {...surfaceProps}
+            {...eventSurfaceProps}
             mode={mode}
-            card={draft}
+            card={eventDraft}
             loading={cardLoading}
           />
         )}
@@ -375,11 +569,12 @@ function StoryCardSession({
     </Modal>
   );
 
+  const removeCardTitle = isTarot ? persistedTarotCard?.name ?? "" : persistedEventCard?.title ?? "";
+
   return (
     <>
       {shell}
 
-      {/* Consolidated confirmations above shell and phase branches */}
       {open && confirmCloseOpen && (
         <ConfirmCloseModal
           onConfirm={() => {
@@ -399,15 +594,17 @@ function StoryCardSession({
             setDiscardInlineConfirmOpen(false);
             setEdits({});
             setEditField(null);
+            setTarotNameEdit(undefined);
+            setEditingTarotName(false);
           }}
           onCancel={() => setDiscardInlineConfirmOpen(false)}
         />
       )}
 
-      {open && removeConfirmOpen && persistedCard !== null && (
+      {open && removeConfirmOpen && (persistedEventCard !== null || persistedTarotCard !== null) && (
         <DestructiveConfirmModal
           title={t("story_deck_dialog_remove_title")}
-          body={t("story_deck_dialog_remove_body", { title: persistedCard.title })}
+          body={t("story_deck_dialog_remove_body", { title: removeCardTitle })}
           confirmLabel={t("story_deck_dialog_remove")}
           onConfirm={() => {
             setRemoveConfirmOpen(false);
@@ -425,7 +622,7 @@ function StoryCardSession({
           confirmLabel={t("story_deck_dialog_play")}
           onConfirm={() => {
             setForeignGoalsConfirmOpen(false);
-            void playCard(true);
+            void promoteCardToPlan(true);
           }}
           onCancel={() => setForeignGoalsConfirmOpen(false)}
         />

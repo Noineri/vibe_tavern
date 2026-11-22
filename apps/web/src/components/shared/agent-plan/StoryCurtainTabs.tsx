@@ -1,3 +1,4 @@
+import { STORY_DECK_MODE } from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
 import { useStoryDeck } from "../../../hooks/use-story-deck.js";
 import {
@@ -31,7 +32,8 @@ export function StoryCurtainTabs({
   const { t } = useT();
   const tab = useStoryCurtainTabStore((s) => s.tabsByChat[chatId] ?? DEFAULT_STORY_CURTAIN_TAB);
   const setTab = useStoryCurtainTabStore((s) => s.setTab);
-  const { deck } = useStoryDeck(chatId, branchId);
+  const { deck, activeMode, tarot } = useStoryDeck(chatId, branchId);
+  const deckCount = activeMode === STORY_DECK_MODE.tarot ? tarot.cards.length : deck.cards.length;
   const countCls = "text-[calc(var(--ui-fs)-3px)] tabular-nums text-t4";
   return (
     <div data-testid="story-curtain-tabs" className="flex shrink-0 justify-center px-3 pt-3">
@@ -53,7 +55,7 @@ export function StoryCurtainTabs({
             value: STORY_CURTAIN_TABS.deck,
             label: (
               <>
-                {t("story_deck_tab_deck")} <span className={countCls}>{deck.cards.length}</span>
+                {t("story_deck_tab_deck")} <span className={countCls}>{deckCount}</span>
               </>
             ),
           },

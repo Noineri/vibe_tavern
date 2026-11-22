@@ -87,10 +87,19 @@ beforeEach(() => {
   decksByBranch.clear();
   window.localStorage.removeItem(STORY_CARD_STYLE_STORAGE_KEY);
   useStoryCardStyleStore.setState({ style: "playing" });
-  globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
+  globalThis.fetch = testFetch(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
     if (url.includes("/deck")) {
       const branchId = url.split("/branches/")[1]?.split("/")[0] ?? "";
+      if (method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { deck: StoryDeck };
+        decksByBranch.set(branchId, body.deck);
+        return new Response(JSON.stringify({ deck: body.deck }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
       const fixture = decksByBranch.get(branchId);
       if (fixture === "error") {
         return new Response(JSON.stringify({ error: "unavailable" }), {
@@ -341,6 +350,51 @@ describe("StoryDeckView (DK-6)", () => {
     ]);
     expect(labels[0]?.className).toBe("md:hidden");
     expect(labels[1]?.className).toBe("hidden md:inline");
+  });
+
+  it("Wave 5 Tarot mode: switches from empty Events to lazy 22 Major, toggles 78 Full + suit filter, draws & stages cards, and calls Tarot director", async () => {
+    decksByBranch.set("dkv-tarot-1", EMPTY_DECK);
+    const view = render(<StoryDeckView chatId="dkv-chat-tarot" branchId="dkv-tarot-1" locked={false} />);
+    await waitFor(() => view.getByTestId("story-deck-empty"));
+
+    // Mode switcher is available even when Events deck is empty.
+    const tarotTab = view.getByRole("radio", { name: "story_deck_mode_tarot" });
+    fireEvent.click(tarotTab);
+
+    // Lazy initialization populates all 22 Major Arcana cards and hides redundant filter bar.
+    await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(22));
+    expect(view.queryByTestId("story-tarot-filter")).toBeNull();
+
+    // Switching to 78 Full expands the deck and reveals the suit filter bar.
+    fireEvent.click(view.getByRole("radio", { name: "story_tarot_preset_full78" }));
+    await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(78));
+    expect(view.getByTestId("story-tarot-filter")).toBeDefined();
+
+    // Filter to Cups -> 14 cards.
+    fireEvent.click(view.getByRole("radio", { name: "story_tarot_filter_cups" }));
+    await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(14));
+
+    // Switch #2 -> #3 style stays independent of mode.
+    fireEvent.click(view.getByRole("radio", { name: "story_deck_style_engraved" }));
+    expect(view.getAllByTestId("story-tarot-card")[0]!.getAttribute("data-card-style")).toBe("engraved");
+
+    // Draw button opens StoryTarotDrawDialog (default drawCount=3); Apply stages all 3.
+    fireEvent.click(view.getByTestId("story-tarot-draw-btn"));
+    await waitFor(() => view.getByTestId("story-tarot-draw-dialog"));
+    expect(view.getAllByTestId("story-tarot-draw-card")).toHaveLength(3);
+    fireEvent.click(view.getByTestId("story-tarot-draw-apply"));
+    await waitFor(() => expect(view.queryByTestId("story-tarot-draw-dialog")).toBeNull());
+    const persisted = decksByBranch.get("dkv-tarot-1") as StoryDeck;
+    expect(persisted.staged).toHaveLength(3);
+    expect(persisted.staged?.every((s) => s.kind === "tarot")).toBe(true);
+
+    // Director call in Tarot mode uses the Tarot message key.
+    fireEvent.click(view.getByTestId("story-tarot-call-director"));
+    expect(mocks.callDirector).toHaveBeenCalledWith(
+      "dkv-chat-tarot",
+      "dkv-tarot-1",
+      "story_tarot_call_director_message",
+    );
   });
 });
 

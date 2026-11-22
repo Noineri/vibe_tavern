@@ -8,7 +8,12 @@ import { Ic } from "../icons.js";
 import { ScrollArea } from "../scroll-area.js";
 import { TextInput } from "../text-input.js";
 import { CustomTooltip } from "../Tooltip.js";
-import { STORY_CARD_SUIT_META, StoryCardBack, STORY_CARD_SURFACE_CLS, type StoryCardSuitName } from "./StoryCard.js";
+import {
+  STORY_CARD_SUIT_META,
+  STORY_CARD_SURFACE_CLS,
+  StoryCardBack,
+  type StoryCardSuitName,
+} from "./StoryCard.js";
 import { StoryCardArtwork } from "./story-card-artwork.js";
 
 export type StoryCardDialogMode = "proposal" | "view" | "new" | "draw";
@@ -20,7 +25,7 @@ function isSuitName(value: string): value is StoryCardSuitName {
   return value in STORY_CARD_SUIT_META;
 }
 
-interface CardTonePalette {
+export interface CardTonePalette {
   iconBtn: string;
   dangerBtn: string;
   input: string;
@@ -32,7 +37,7 @@ interface CardTonePalette {
   playGlowEngraved: string;
 }
 
-const PLAYING_PALETTE: CardTonePalette = {
+export const PLAYING_PALETTE: CardTonePalette = {
   iconBtn:
     "text-[#6b5e53] hover:bg-black/[0.06] hover:text-[#2c2421] disabled:cursor-not-allowed disabled:opacity-40",
   dangerBtn:
@@ -49,7 +54,7 @@ const PLAYING_PALETTE: CardTonePalette = {
   playGlowEngraved: "",
 };
 
-const ENGRAVED_PALETTE: CardTonePalette = {
+export const ENGRAVED_PALETTE: CardTonePalette = {
   iconBtn:
     "text-[#c0b397] hover:bg-white/[0.08] hover:text-[#e4d6b6] disabled:cursor-not-allowed disabled:opacity-40",
   dangerBtn:
@@ -75,6 +80,8 @@ export interface StoryCardSurfaceProps {
   dirty: boolean;
   /** True when the card can immediately execute `onPlay` (persisted, clean, loaded). */
   readyToPlay: boolean;
+  /** True when this card is already staged for the next RP reply (Wave 5). */
+  staged?: boolean;
   locked: boolean;
   busy: boolean;
   editField: StoryCardEditField;
@@ -83,7 +90,10 @@ export interface StoryCardSurfaceProps {
   onTitleChange: (title: string) => void;
   onBodyChange: (body: string) => void;
   onSave: () => void;
+  /** Primary big-emblem action: stage/unstage for next RP reply (Wave 5). */
   onPlay: () => void;
+  /** Secondary bottom-bar action: promote into the Story Plan as current event. */
+  onPlayToPlan?: () => void;
   onRequestRemove: () => void;
   onRequestDiscardInline: () => void;
   onRequestClose: () => void;
@@ -101,6 +111,7 @@ export function StoryCardSurface({
   loading = false,
   dirty,
   readyToPlay,
+  staged = false,
   locked,
   busy,
   editField,
@@ -110,6 +121,7 @@ export function StoryCardSurface({
   onBodyChange,
   onSave,
   onPlay,
+  onPlayToPlan,
   onRequestRemove,
   onRequestDiscardInline,
   onRequestClose,
@@ -130,7 +142,11 @@ export function StoryCardSurface({
   const canMutate = !isProposal && !loading && !locked && !busy;
 
   const unsavedPlayBlocked = isNew || dirty;
-  const playLabel = unsavedPlayBlocked ? t("story_deck_dialog_save_first") : t("story_deck_dialog_play");
+  const playLabel = unsavedPlayBlocked
+    ? t("story_deck_dialog_save_first")
+    : staged
+      ? t("story_deck_card_unstage")
+      : t("story_deck_play_next_reply");
   const playDisabled = unsavedPlayBlocked || !readyToPlay || locked || busy;
 
   const suitOptions = SUIT_KEYS.map((suitKey) => {
@@ -282,6 +298,11 @@ export function StoryCardSurface({
                   <span className="font-ui text-[calc(var(--ui-fs)-3px)] font-medium">
                     {playLabel}
                   </span>
+                  {!unsavedPlayBlocked && !staged && (
+                    <span className={cn("font-ui text-[calc(var(--ui-fs)-4px)]", palette.muted)}>
+                      {t("story_deck_play_next_reply_sub")}
+                    </span>
+                  )}
                 </button>
               </CustomTooltip>
             )}
@@ -462,6 +483,24 @@ export function StoryCardSurface({
                   )}
                 >
                   <Ic.cards className="h-4 w-4" />
+                </button>
+              </CustomTooltip>
+            )}
+            {(mode === "view" || isDraw) && onPlayToPlan !== undefined && (
+              <CustomTooltip content={t("story_deck_play_to_plan_tip")}>
+                <button
+                  type="button"
+                  data-testid="story-card-dialog-play-to-plan"
+                  aria-label={t("story_deck_play_to_plan")}
+                  disabled={playDisabled}
+                  onClick={onPlayToPlan}
+                  className={cn(
+                    "flex h-9 max-md:h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium transition-colors",
+                    palette.iconBtn,
+                  )}
+                >
+                  <Ic.listCheck />
+                  <span>{t("story_deck_play_to_plan")}</span>
                 </button>
               </CustomTooltip>
             )}

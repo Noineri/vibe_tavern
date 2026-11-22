@@ -387,8 +387,8 @@ describe("AgentPlanSection — ancestor-mounted portals, Escape & confirmations 
     expect(view.getByTestId("story-card-dialog")).toBeDefined();
     expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
 
-    // Play -> 409 foreign-goals confirm -> confirm retries with replaceForeignGoals: true.
-    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    // Play to Story Plan -> 409 foreign-goals confirm -> confirm retries with replaceForeignGoals: true.
+    fireEvent.click(view.getByTestId("story-card-dialog-play-to-plan"));
     await waitFor(() => expect(view.getByText("story_deck_play_confirm_title")).toBeDefined());
     expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
     const confirmButtons = view.getAllByText("story_deck_dialog_play");
@@ -432,7 +432,7 @@ describe("AgentPlanSection — ancestor-mounted portals, Escape & confirmations 
       fireEvent.click(drawBtn);
 
       const playBtn = await waitFor(() => {
-        const btn = view.getByTestId("story-card-dialog-play");
+        const btn = view.getByTestId("story-card-dialog-play-to-plan");
         expect(btn.getAttribute("disabled")).toBeNull();
         return btn;
       });

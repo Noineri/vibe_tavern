@@ -65,8 +65,13 @@
  */
 
 import { useState } from "react";
-import { brandId, type ChatId } from "@vibe-tavern/domain";
-import { storyDeckSchema, type RecordProposal, type StoryCard } from "@vibe-tavern/api-contracts";
+import { brandId, STORY_DECK_MODE, type ChatId, type StoryDeckMode } from "@vibe-tavern/domain";
+import {
+  storyDeckSchema,
+  type RecordProposal,
+  type StoryCard,
+  type StoryTarotCard,
+} from "@vibe-tavern/api-contracts";
 import { toast } from "sonner";
 import type { RecordProposalCardProps } from "../../../lib/agent-host-registry.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
@@ -79,8 +84,8 @@ import {
   ObjectiveProposalApiError,
 } from "../../../api/agent-thread-proposals-api.js";
 import { refreshStoryDeck } from "../../../hooks/use-story-deck.js";
-import { StoryCardFace } from "../../shared/agent-plan/StoryCard.js";
-import { StoryCardDialog } from "../../shared/agent-plan/StoryCardDialog.js";
+import { StoryCardFace, StoryTarotCardFace } from "../../shared/agent-plan/StoryCard.js";
+import { StoryCardDialog, type StoryCardDialogRequest } from "../../shared/agent-plan/StoryCardDialog.js";
 import { Ic } from "../../shared/icons.js";
 import { ScrollArea } from "../../shared/scroll-area.js";
 import { cn } from "../../../lib/cn.js";
@@ -95,25 +100,45 @@ import { useT } from "../../../i18n/context.js";
  *  string. */
 export const STORY_DECK_RECORD_TYPE = "story-deck";
 
-/** The deck payload contract (`propose_deck` tool input verbatim): at least
- *  one proposed twist card plus an optional one-line summary for the card. */
+/** The deck payload contract (`propose_deck` tool input verbatim): either
+ *  event twist cards or Wave 5 Tarot cards plus an optional one-line summary. */
 interface StoryDeckPayload {
+  mode: StoryDeckMode;
   cards: StoryCard[];
+  tarotCards: StoryTarotCard[];
   summary?: string;
 }
 
 /** Defensive narrow of the opaque proposal payload, the sibling cards'
- *  field-by-field discipline: the cards parse through the SAME contracts
- *  schema the wire deck validates against (`storyDeckSchema` — what the
- *  registry's parse gate admits), and an unshaped payload renders empty,
- *  never a throw. */
+ *  field-by-field discipline: cards parse through the SAME contracts schema
+ *  the wire deck validates against (`storyDeckSchema` — what the registry's
+ *  parse gate admits), and an unshaped payload renders empty, never a throw. */
 function readStoryDeckPayload(payload: unknown): StoryDeckPayload {
-  if (typeof payload !== "object" || payload === null) return { cards: [] };
+  if (typeof payload !== "object" || payload === null) {
+    return { mode: STORY_DECK_MODE.events, cards: [], tarotCards: [] };
+  }
   const record = payload as Record<string, unknown>;
+  const summary = typeof record.summary === "string" && record.summary !== "" ? record.summary : undefined;
+  if (record.mode === STORY_DECK_MODE.tarot) {
+    const parsedTarot = storyDeckSchema.safeParse({
+      cards: [],
+      tarot: {
+        initialized: true,
+        preset: "major22",
+        drawCount: 3,
+        cards: record.tarotCards,
+      },
+    });
+    const tarotCards = parsedTarot.success ? (parsedTarot.data.tarot?.cards ?? []) : [];
+    return summary === undefined
+      ? { mode: STORY_DECK_MODE.tarot, cards: [], tarotCards }
+      : { mode: STORY_DECK_MODE.tarot, cards: [], tarotCards, summary };
+  }
   const parsed = storyDeckSchema.safeParse({ cards: record.cards });
   const cards = parsed.success ? parsed.data.cards : [];
-  const summary = typeof record.summary === "string" && record.summary !== "" ? record.summary : undefined;
-  return summary === undefined ? { cards } : { cards, summary };
+  return summary === undefined
+    ? { mode: STORY_DECK_MODE.events, cards, tarotCards: [] }
+    : { mode: STORY_DECK_MODE.events, cards, tarotCards: [], summary };
 }
 
 /** The status chip tint (mock §4: pending accent, applied success, rejected
@@ -137,9 +162,11 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
   // `applied` / `rejected` (the status rides the tool row — the DR-5 write).
   const [status, setStatus] = useState<RecordProposal["status"]>(proposal.status);
   const [busy, setBusy] = useState(false);
-  const [previewCard, setPreviewCard] = useState<StoryCard | null>(null);
+  const [previewRequest, setPreviewRequest] = useState<StoryCardDialogRequest | null>(null);
 
-  const { cards, summary } = readStoryDeckPayload(proposal.payload);
+  const { mode, cards, tarotCards, summary } = readStoryDeckPayload(proposal.payload);
+  const isTarot = mode === STORY_DECK_MODE.tarot;
+  const hasReviewableCards = isTarot ? tarotCards.length > 0 : cards.length > 0;
 
   async function runResolve(decision: "apply" | "reject"): Promise<void> {
     if (busy || status !== "pending") return;
@@ -150,7 +177,7 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
           ? await applyObjectiveProposal(threadId, proposal.id)
           : await rejectObjectiveProposal(threadId, proposal.id);
       setStatus(resolved.proposal.status);
-      setPreviewCard(null);
+      setPreviewRequest(null);
       // 2026-11 remount-resurrection guard: the live feed's cached copy of
       // this proposal is now stale — hand the final row to the host.
       onResolved?.(resolved.proposal);
@@ -207,6 +234,14 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
         <span className="min-w-0 flex-1 self-center font-ui text-[calc(var(--ui-fs)-1px)] font-medium leading-snug text-t2">
           {t("story_deck_title")}
         </span>
+        {isTarot && (
+          <span
+            data-testid="story-deck-proposal-tarot-badge"
+            className="shrink-0 rounded-full border border-border bg-s2 px-1.5 py-px font-ui text-[calc(var(--ui-fs)-4px)] text-t2"
+          >
+            {t("story_cards_proposal_tarot_badge")}
+          </span>
+        )}
         <span data-testid="story-deck-proposal-status" className={statusChipClass(status)}>
           {status === "pending"
             ? t("agent.story_plan_proposal.status_pending")
@@ -232,7 +267,7 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
 
           {/* The proposed cards' fan inside the shared responsive ScrollArea:
               desktop wraps in vertical lane, phone scrolls horizontally cleanly. */}
-          {cards.length > 0 && (
+          {hasReviewableCards && (
             <>
               <ScrollArea
                 orientation={isMobile ? "horizontal" : "vertical"}
@@ -247,19 +282,33 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
                     isMobile ? "flex-nowrap pb-1.5" : "flex-wrap max-md:flex-nowrap",
                   )}
                 >
-                  {cards.map((card) => (
-                    <button
-                      key={card.id}
-                      type="button"
-                      data-testid="story-deck-proposal-card-trigger"
-                      data-card-id={card.id}
-                      aria-label={t("story_deck_proposal_open_card_aria", { title: card.title })}
-                      onClick={() => setPreviewCard(card)}
-                      className="shrink-0 cursor-pointer rounded-[10px] text-left transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent active:scale-[0.98]"
-                    >
-                      <StoryCardFace card={card} size="sm" />
-                    </button>
-                  ))}
+                  {isTarot
+                    ? tarotCards.map((card) => (
+                        <button
+                          key={card.id}
+                          type="button"
+                          data-testid="story-deck-proposal-card-trigger"
+                          data-card-id={card.id}
+                          aria-label={t("story_tarot_open_card_aria", { name: card.name })}
+                          onClick={() => setPreviewRequest({ kind: "tarot-proposal", card })}
+                          className="shrink-0 cursor-pointer rounded-[10px] text-left transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent active:scale-[0.98]"
+                        >
+                          <StoryTarotCardFace card={card} size="sm" />
+                        </button>
+                      ))
+                    : cards.map((card) => (
+                        <button
+                          key={card.id}
+                          type="button"
+                          data-testid="story-deck-proposal-card-trigger"
+                          data-card-id={card.id}
+                          aria-label={t("story_deck_proposal_open_card_aria", { title: card.title })}
+                          onClick={() => setPreviewRequest({ kind: "proposal", card })}
+                          className="shrink-0 cursor-pointer rounded-[10px] text-left transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent active:scale-[0.98]"
+                        >
+                          <StoryCardFace card={card} size="sm" />
+                        </button>
+                      ))}
                 </div>
               </ScrollArea>
 
@@ -305,8 +354,8 @@ export function StoryDeckProposalCard({ proposal, threadId, onResolved }: Record
         chatId={activeChatId}
         branchId={branchId}
         locked={false}
-        request={previewCard !== null ? { kind: "proposal", card: previewCard } : null}
-        onClose={() => setPreviewCard(null)}
+        request={previewRequest}
+        onClose={() => setPreviewRequest(null)}
       />
     </div>
   );

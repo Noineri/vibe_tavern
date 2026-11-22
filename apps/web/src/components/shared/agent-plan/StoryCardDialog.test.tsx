@@ -200,8 +200,9 @@ describe("StoryCardDialog — single card surface (DK-17b)", () => {
     const play = within(face).getByTestId("story-card-dialog-play");
     expect(play.className).toContain("border-0");
     expect(play.className).toContain("bg-transparent");
-    expect(play.textContent).toContain("story_deck_dialog_play");
+    expect(play.textContent).toContain("story_deck_play_next_reply");
     expect(play.getAttribute("title")).toBeNull();
+    expect(within(face).getByTestId("story-card-dialog-play-to-plan")).toBeDefined();
 
     const closeBtn = within(face).getByTestId("story-card-dialog-close");
     expect(closeBtn.getAttribute("title")).toBeNull();
@@ -359,7 +360,7 @@ describe("StoryCardDialog — inline editing & single draft (DK-17b)", () => {
     expect(view.queryByTestId("story-card-dialog-discard")).toBeNull();
     expect(view.getByTestId("story-card-dialog")).toBeDefined();
     expect(view.getByTestId("story-card-dialog-play").getAttribute("disabled")).toBeNull();
-    expect(view.getByTestId("story-card-dialog-play").textContent).toContain("story_deck_dialog_play");
+    expect(view.getByTestId("story-card-dialog-play").textContent).toContain("story_deck_play_next_reply");
   });
 
   it("inline discard button reverts edits through DestructiveConfirmModal without closing the card", async () => {
@@ -450,18 +451,36 @@ describe("StoryCardDialog — new card (DK-17b)", () => {
 
     const playBtn = view.getByTestId("story-card-dialog-play");
     expect(playBtn.getAttribute("disabled")).toBeNull();
-    expect(playBtn.textContent).toContain("story_deck_dialog_play");
-    fireEvent.click(playBtn);
+    expect(playBtn.textContent).toContain("story_deck_play_next_reply");
+    // Secondary "to story plan" action promotes the newly saved card via POST /play.
+    fireEvent.click(view.getByTestId("story-card-dialog-play-to-plan"));
     await waitFor(() => expect(playCalls).toHaveLength(1));
     expect(playCalls[0]!.cardId).toBe(created.id);
     await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
   });
 });
 
-// ── Play & typed 409 across desktop + phone + draw ──────────────────────────
+// ── Play (next-reply staging + to-plan 409) & Tarot surfaces ────────────────
 
-describe("StoryCardDialog — play & consolidated 409/remove confirms (DK-17b)", () => {
-  it("desktop view play success: POSTs {}, switches curtain to events, closes", async () => {
+describe("StoryCardDialog — play & consolidated 409/remove confirms (DK-17b / Wave 5)", () => {
+  it("desktop view primary emblem stages & unstages event card for next reply via PUT /deck without POST /play", async () => {
+    decksByBranch.set("dk17b-b7-stage", DECK);
+    const view = render(
+      <DialogHarness chatId="dk17b-chat-7-stage" branchId="dk17b-b7-stage" locked={false} request={{ kind: "card", cardId: "c1" }} />,
+    );
+    await waitFor(() => expect(view.getByTestId("story-card").getAttribute("data-card-id")).toBe("c1"));
+    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    await waitFor(() => expect(capturedPutDeck).not.toBeNull());
+    const stagedDeck = (capturedPutDeck as { deck: StoryDeck }).deck;
+    expect(stagedDeck.staged).toEqual([
+      { kind: "event", id: "c1", suit: "threat", title: "Vet visit", body: "The neighbor already rings the doorbell." },
+    ]);
+    expect(stagedDeck.stagedRevision).toBe(1);
+    expect(playCalls).toHaveLength(0);
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+  });
+
+  it("desktop view secondary play-to-plan success: POSTs {}, switches curtain to events, closes", async () => {
     decksByBranch.set("dk17b-b7", DECK);
     playResponses = [
       { status: 200, body: { deck: { cards: DECK.cards.slice(1) }, event: { id: "t1", title: "Vet visit", body: "", status: "active" } } },
@@ -470,7 +489,7 @@ describe("StoryCardDialog — play & consolidated 409/remove confirms (DK-17b)",
       <DialogHarness chatId="dk17b-chat-7" branchId="dk17b-b7" locked={false} request={{ kind: "card", cardId: "c1" }} />,
     );
     await waitFor(() => expect(view.getByTestId("story-card").getAttribute("data-card-id")).toBe("c1"));
-    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    fireEvent.click(view.getByTestId("story-card-dialog-play-to-plan"));
     await waitFor(() => expect(playCalls).toHaveLength(1));
     expect(playCalls[0]).toEqual({ cardId: "c1", body: {} });
     await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
@@ -499,7 +518,7 @@ describe("StoryCardDialog — play & consolidated 409/remove confirms (DK-17b)",
     );
     await waitFor(() => expect(view.getByTestId("story-card-draw-flip").getAttribute("data-flipped")).toBe("true"));
     const drawnCardId = view.getByTestId("story-card").getAttribute("data-card-id")!;
-    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    fireEvent.click(view.getByTestId("story-card-dialog-play-to-plan"));
 
     await waitFor(() => view.getByText("story_deck_play_confirm_title"));
     // Top-layer Escape closes only the 409 confirm modal, keeping the drawn card open.
@@ -510,12 +529,62 @@ describe("StoryCardDialog — play & consolidated 409/remove confirms (DK-17b)",
     expect(view.getByTestId("story-card").getAttribute("data-card-id")).toBe(drawnCardId);
 
     // Retry from confirm button works identically on phone draw.
-    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    fireEvent.click(view.getByTestId("story-card-dialog-play-to-plan"));
     await waitFor(() => view.getByText("story_deck_play_confirm_body"));
     fireEvent.click(view.getByRole("button", { name: "story_deck_dialog_play" }));
     await waitFor(() => expect(playCalls).toHaveLength(3));
     expect(playCalls[2]).toEqual({ cardId: drawnCardId, body: { replaceForeignGoals: true } });
     await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+  });
+
+  it("Tarot card surface supports view/rename/stage, custom card creation, and read-only proposal preview (DK-22b)", async () => {
+    decksByBranch.set("dk22b-tarot", {
+      cards: [],
+      activeMode: "tarot",
+      tarot: {
+        initialized: true,
+        preset: "major22",
+        drawCount: 3,
+        cards: [{ id: "t1", name: "The Tower", catalogKey: "major-16-tower" }],
+      },
+    });
+    const view = render(
+      <DialogHarness chatId="dk22b-chat-t1" branchId="dk22b-tarot" locked={false} request={{ kind: "tarot-card", cardId: "t1" }} />,
+    );
+    await waitFor(() => expect(view.getByTestId("story-tarot-card-dialog-surface").getAttribute("data-card-id")).toBe("t1"));
+    expect(view.getByTestId("story-card-dialog-title").textContent).toBe("The Tower");
+
+    // Inline rename saves via PUT /deck and keeps card open.
+    fireEvent.click(view.getByTestId("story-card-edit-title-btn"));
+    fireEvent.change(view.getByLabelText("story_tarot_name_placeholder"), { target: { value: "The Shattered Spire" } });
+    fireEvent.click(view.getByTestId("story-card-dialog-save"));
+    await waitFor(() => expect(capturedPutDeck).not.toBeNull());
+    expect((capturedPutDeck as { deck: StoryDeck }).deck.tarot?.cards[0]?.name).toBe("The Shattered Spire");
+
+    // Primary Tarot button stages the card onto next reply and closes.
+    capturedPutDeck = null;
+    fireEvent.click(view.getByTestId("story-card-dialog-play"));
+    await waitFor(() => expect(capturedPutDeck).not.toBeNull());
+    expect((capturedPutDeck as { deck: StoryDeck }).deck.staged).toEqual([
+      { kind: "tarot", id: "t1", name: "The Shattered Spire", catalogKey: "major-16-tower" },
+    ]);
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+    view.unmount();
+
+    // Proposal read-only preview renders engraving + read-only note without edit/play controls.
+    const propView = render(
+      <DialogHarness
+        chatId="dk22b-chat-t2"
+        branchId="dk22b-tarot"
+        locked={false}
+        request={{ kind: "tarot-proposal", card: { id: "tp1", name: "The Lantern" } }}
+      />,
+    );
+    await waitFor(() => propView.getByTestId("story-tarot-card-dialog-surface"));
+    expect(propView.getByTestId("story-card-dialog-title").textContent).toBe("The Lantern");
+    expect(propView.getByTestId("story-card-proposal-note")).toBeDefined();
+    expect(propView.queryByTestId("story-card-dialog-play")).toBeNull();
+    expect(propView.queryByTestId("story-card-edit-title-btn")).toBeNull();
   });
 
   it("phone remove DestructiveConfirmModal works above BottomSheet", async () => {

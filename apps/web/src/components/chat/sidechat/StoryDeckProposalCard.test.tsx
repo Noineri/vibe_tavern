@@ -526,4 +526,46 @@ describe("StoryDeckProposalCard (DK-8)", () => {
     expect(record["agent_tool_propose_deck"]).toBe("Propose a twist deck");
     expect(ruRecord["agent_tool_propose_deck"]).toBe("Предлагать колоду поворотов");
   });
+
+  it("Wave 5 Tarot proposal: renders Tarot badge, StoryTarotCardFace fan, read-only Tarot preview, and Accept refreshes deck", async () => {
+    const tarotProposal = proposal({
+      targetId: "b-tarot-prop",
+      payload: {
+        mode: "tarot",
+        summary: "Three setting-themed motifs.",
+        tarotCards: [
+          { id: "tp1", name: "The Iron Lantern", catalogKey: "major-09-hermit" },
+          { id: "tp2", name: "The Sunken Bell" },
+        ],
+      },
+    });
+    mocks.applyObjectiveProposal.mockResolvedValue({ proposal: { ...tarotProposal, status: "applied" } });
+    const view = await mountCard({ branchId: "b-tarot-prop", proposal: tarotProposal });
+
+    expect(view.getByTestId("story-deck-proposal-tarot-badge").textContent).toBe("story_cards_proposal_tarot_badge");
+    const faces = view.getAllByTestId("story-tarot-card");
+    expect(faces).toHaveLength(2);
+
+    // Clicking a proposed Tarot card opens read-only Tarot preview without GET /deck.
+    fireEvent.click(view.getAllByTestId("story-deck-proposal-card-trigger")[0]!);
+    const dialog = await waitFor(() =>
+      document.body.querySelector<HTMLElement>('[data-testid="story-tarot-card-dialog-surface"]'),
+    );
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("The Iron Lantern");
+    expect(dialog!.querySelector('[data-testid="story-card-proposal-note"]')).not.toBeNull();
+    expect(deckGets.get("b-tarot-prop") ?? 0).toBe(0);
+
+    fireEvent.click(dialog!.querySelector<HTMLElement>('[data-testid="story-card-dialog-close"]')!);
+    await waitFor(() =>
+      expect(document.body.querySelector('[data-testid="story-tarot-card-dialog-surface"]')).toBeNull(),
+    );
+
+    // Accept resolves and refreshes the branch deck.
+    fireEvent.click(view.getByTestId("story-deck-proposal-accept"));
+    await waitFor(() =>
+      expect(view.getByTestId("story-deck-proposal-card").getAttribute("data-status")).toBe("applied"),
+    );
+    expect(deckGets.get("b-tarot-prop")).toBe(1);
+  });
 });
