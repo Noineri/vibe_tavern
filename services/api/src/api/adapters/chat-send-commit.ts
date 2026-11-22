@@ -21,3 +21,12 @@ export function resolveExperienceCommit(body: { experienceAttachmentId?: string;
 	}
 	return undefined;
 }
+
+/** Map the validated send body's optional Story Deck commit intent (Wave 5,
+ *  DK-21b). Absent => undefined (byte-for-byte existing send path). */
+export function resolveStoryCardCommit(body: { storyCardCommit?: { stagedRevision: number } }): { stagedRevision: number } | undefined {
+	if (body.storyCardCommit !== undefined) {
+		return { stagedRevision: body.storyCardCommit.stagedRevision };
+	}
+	return undefined;
+}

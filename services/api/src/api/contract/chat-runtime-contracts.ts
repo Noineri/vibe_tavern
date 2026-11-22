@@ -11,6 +11,7 @@ export interface ChatSendBody {
   attachments?: Attachment[];
   diceMode?: "normal" | "immersive";
   pendingRevision?: number;
+  storyCardCommit?: { stagedRevision: number };
   prefill?: string;
   coauthorEditorState?: CoauthorEditorState;
 }

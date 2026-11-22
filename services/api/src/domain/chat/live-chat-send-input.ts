@@ -26,6 +26,8 @@ export interface LiveChatSendInput {
    *  bind when both are present). Absent ⇒ no-experience send behavior.
    *  Streaming uses this shared input, so it has the same preparation contract. */
   experienceCommit?: SendMessageRequest["experienceCommit"];
+  /** Wave 5 (DK-21b): optional Story Deck staged-cards commit intent. */
+  storyCardCommit?: SendMessageRequest["storyCardCommit"];
   /** Optional live co-author editor snapshot; absent preserves legacy assembly. */
   coauthorEditorState?: CoauthorEditorState;
 }

@@ -3,7 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { serveStatic } from "hono/bun";
 import { compress } from "hono/compress";
 import { resolve } from "node:path";
-import { DiceBindError, ExperienceBindError } from "@vibe-tavern/db";
+import { DiceBindError, ExperienceBindError, StoryCardBindError } from "@vibe-tavern/db";
 import { isDomainError, httpStatusForDomainError, domainErrorToJson } from "../shared/errors.js";
 import { ProviderExecutionError } from "../infrastructure/ai/provider-execution-types.js";
 import { AgentRunActiveError } from "../domain/agent/agent-run-registry.js";
@@ -127,7 +127,7 @@ export async function createApp(deps: AppDeps): Promise<Hono> {
 				502,
 			);
 		}
-		if (err instanceof DiceBindError || err instanceof ExperienceBindError) {
+		if (err instanceof DiceBindError || err instanceof ExperienceBindError || err instanceof StoryCardBindError) {
 			// Send-path bind conflicts (DICE-B11 / IR-70H): the atomic-send bind
 			// step throws DiceBindError (a plain Error, NOT a DomainError) when the
 			// send-time dice commit has a stale lane revision or an unresolved

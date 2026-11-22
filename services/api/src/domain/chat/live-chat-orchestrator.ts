@@ -113,7 +113,7 @@ export class LiveChatOrchestrator {
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
     const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
     const prepared = await this.withTokenContext(provider, () =>
-      this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState),
+      this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
     notifyUserMessageCreated(this.events, input.chatId, prepared.userMessage);
     logSendDebug("live.send.prepare.done", {
@@ -346,7 +346,7 @@ export class LiveChatOrchestrator {
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
     const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
     const prepared = await this.withTokenContext(provider, () =>
-      this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState),
+      this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
     notifyUserMessageCreated(this.events, input.chatId, prepared.userMessage);
     // Stored from here on: a later error leaves it in the chat — the client reloads, not restores the draft.

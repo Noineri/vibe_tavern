@@ -2,7 +2,7 @@
  * threads. HTTP owns only the subscription; all turn inputs live in its factory. */
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { AgentRunOwner } from "@vibe-tavern/domain";
-import { DiceBindError, ExperienceBindError } from "@vibe-tavern/db";
+import { DiceBindError, ExperienceBindError, StoryCardBindError } from "@vibe-tavern/db";
 import { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
 import type { ChatGenerationTurn, ChatMessageRuntimeApi } from "../contract/chat-runtime-contracts.js";
 import { notFound } from "../../shared/errors.js";
@@ -55,7 +55,7 @@ export class ChatGenerationRunAdapter {
       // now recorded even when no browser remains to observe the failure.
       const message = extractProviderErrorMessage(error);
       const category = classifyProviderError(error);
-      const code = error instanceof DiceBindError || error instanceof ExperienceBindError ? error.code : undefined;
+      const code = error instanceof DiceBindError || error instanceof ExperienceBindError || error instanceof StoryCardBindError ? error.code : undefined;
       logSendDebug("api.route.sse.error", { message, category, ...(code ? { code } : {}) });
       yield { event: "error", data: JSON.stringify({ message, category, ...(code ? { code } : {}) }) };
     }

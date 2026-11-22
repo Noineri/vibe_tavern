@@ -20,7 +20,7 @@ import { isTextMime } from "@vibe-tavern/domain";
 import { createChatAttachmentActions, type AttachmentSummaryExecutor } from "./chat-attachment-actions.js";
 import { resolveChatImageRoute } from "./chat-image-route.js";
 import { ChatGenerationQueueAdapter } from "./chat-generation-queue-adapter.js";
-import { resolveDiceCommit, resolveExperienceCommit } from "./chat-send-commit.js";
+import { resolveDiceCommit, resolveExperienceCommit, resolveStoryCardCommit } from "./chat-send-commit.js";
 import type { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
 import type { AgentRunOwner } from "@vibe-tavern/domain";
 import type { ChatGenerationTurn } from "../contract/chat-runtime-contracts.js";
@@ -236,6 +236,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 			prefill: body.prefill,
 			diceCommit: resolveDiceCommit(body),
 			experienceCommit: resolveExperienceCommit(body),
+			storyCardCommit: resolveStoryCardCommit(body),
 			coauthorEditorState: body.coauthorEditorState,
 			...await this.resolveReplyMediaAssets(profile),
 		});
@@ -263,6 +264,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				prefill: body.prefill,
 				diceCommit: resolveDiceCommit(body),
 				experienceCommit: resolveExperienceCommit(body),
+				storyCardCommit: resolveStoryCardCommit(body),
 				coauthorEditorState: body.coauthorEditorState,
 				...await this.resolveReplyMediaAssets(profile),
 			});
