@@ -129,7 +129,7 @@ export function streamReplayEndpoint(url: string, after: number, opts: StreamOpt
 /** Convenience: send message stream */
 export const sendStream = (
   chatId: string,
-  input: { content: string; attachments?: z.infer<typeof attachmentSchema>[]; diceMode?: DiceMode; pendingRevision?: number; experienceAttachmentId?: string; experienceQueueRevision?: number; experienceSessionRevision?: number; prefill?: string },
+  input: { content: string; attachments?: z.infer<typeof attachmentSchema>[]; diceMode?: DiceMode; pendingRevision?: number; experienceAttachmentId?: string; experienceQueueRevision?: number; experienceSessionRevision?: number; storyCardCommit?: { stagedRevision: number }; prefill?: string },
   opts: StreamOpts,
 ) => {
   const state = useSnapshotStore.getState();

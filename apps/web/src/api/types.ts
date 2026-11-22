@@ -279,6 +279,14 @@ export interface ExperienceSendCommitIntent {
   experienceSessionRevision: number;
 }
 
+/** Optional Story Deck staged-cards commit intent threaded onto stream and
+ *  non-stream send bodies (Wave 5, DK-22a). Omitted leaves send byte-identical. */
+export interface StoryCardSendCommitIntent {
+  storyCardCommit: {
+    stagedRevision: number;
+  };
+}
+
 // ─── Experience (interactive runtime) ───────────────────────────────────────
 //
 // Request bodies derive from the api-contracts schemas (`z.input`); responses

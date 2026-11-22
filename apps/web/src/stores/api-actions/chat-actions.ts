@@ -3,7 +3,7 @@ import { brandId, parseStoredAttachments } from "@vibe-tavern/domain";
 import type { SidechatProposalMessageCompanion } from "../../api/agent-thread-proposals-api.js";
 import type { AppMode } from "../../components/layout/app-shell-types.js";
 import { createMessageVariant, setVariantTtsAnnotation, updateChatDynamicPrompt, type CreateMessageVariantInput, type WireAttachment } from "../../api/chat-api.js";
-import type { DiceSendCommitIntent, ExperienceSendCommitIntent } from "../../api/types.js";
+import type { DiceSendCommitIntent, ExperienceSendCommitIntent, StoryCardSendCommitIntent } from "../../api/types.js";
 import { activateBranch, createChat, deleteBranch, renameBranch, deleteChat, clearChat, deleteChatMessage, deleteMessageVariant, editChatMessage, fetchChat, forkBranch, generateReply, generateChatSummary, listChatSummaries, reorderChatSummaries, createChatSummary, updateChatSummary, deleteChatSummary, updateMemorySettings, updateInsightsConfig, generateObjectiveTasks, checkObjectiveCompletion, addObjectiveTask, updateObjectiveTask, reorderObjectiveTasks, deleteObjectiveTask, setObjectiveDescription, setObjectiveMode, updateObjectiveLongTermGoal, addObjectiveShortTermGoal, updateObjectiveShortTermGoal, deleteObjectiveShortTermGoal, selectObjectiveShortTermGoal, updateObjectiveConfig, previewScene, generateScene, editScene, deleteScene, cancelScene, getSceneStatus, startSceneBackfill, getSceneBackfillStatus, cancelSceneBackfill, retrySceneBackfill, saveChatSummary, summarizeChat, regenerateChatMessage, continueChatMessage, continueChatMessageStream, renameChat, setGreetingIndex, setCoauthorContextLinks, setCoauthorModule, selectMessageVariant, sendChatMessage, setChatPersona } from "../../api/chat-api.js";
 import { listCoauthorModules, createCoauthorModule, updateCoauthorModule, deleteCoauthorModule } from "../../api/coauthor-module-api.js";
 import { countTokens } from "../../utils/tokenizer.js";
@@ -19,6 +19,7 @@ import { useNavigationStore } from "../navigation-store.js";
 import { useChatNotifications } from "../chat-notifications-store.js";
 import { extractPersistedCoauthorActivities, useCoauthorTurnStore } from "../coauthor-turn-store.js";
 import { fetchBootstrapAction } from "./bootstrap-actions.js";
+import { refreshStoryDeckIfLoaded } from "../../hooks/use-story-deck.js";
 import { toast } from "sonner";
 import { startInsightsCompletionRefreshFromSnapshot } from "./insights-completion-actions.js";
 
@@ -183,16 +184,19 @@ export async function setCoauthorModuleAction(chatId: ChatId, moduleId: string |
   syncSnapshot(snapshot);
 }
 
-export async function sendChatMessageAction(chatId: ChatId, content: string, attachments?: WireAttachment[], diceCommit?: DiceSendCommitIntent, signal?: AbortSignal, experienceCommit?: ExperienceSendCommitIntent, prefill?: string): Promise<void> {
+export async function sendChatMessageAction(chatId: ChatId, content: string, attachments?: WireAttachment[], diceCommit?: DiceSendCommitIntent, signal?: AbortSignal, experienceCommit?: ExperienceSendCommitIntent, prefill?: string, storyCardCommit?: StoryCardSendCommitIntent): Promise<void> {
   useCoauthorTurnStore.getState().clearTurn(chatId);
   // Spread the optional commit intents into the wire body; absent ⇒ a plain
-  // send, byte-identical to before. DICE-F3 (dice) + IR-51 (experience).
-  // LS-4b: `prefill` is the one-shot per-send override; absent ⇒ the preset
-  // prefill cascade is untouched.
-  const snapshot = await sendChatMessage(chatId, { content, attachments, ...diceCommit, ...experienceCommit, ...(prefill !== undefined ? { prefill } : {}) }, { signal });
+  // send, byte-identical to before. DICE-F3 (dice) + IR-51 (experience) +
+  // Wave 5 DK-22a (story cards).
+  const snapshot = await sendChatMessage(chatId, { content, attachments, ...diceCommit, ...experienceCommit, ...storyCardCommit, ...(prefill !== undefined ? { prefill } : {}) }, { signal });
   syncChatSnapshotIfActive(chatId, snapshot);
   syncCommittedCoauthorTurn(chatId);
   startInsightsCompletionRefreshFromSnapshot(chatId, snapshot);
+  const activeBranchId = snapshot.activeChat?.activeBranchId ?? useSnapshotStore.getState().activeChat?.activeBranchId;
+  if (activeBranchId) {
+    refreshStoryDeckIfLoaded(chatId, activeBranchId);
+  }
 }
 
 export async function continueMessageAction(chatId: ChatId, messageId: string, signal?: AbortSignal): Promise<void> {
@@ -230,6 +234,10 @@ export async function deleteMessageAction(chatId: ChatId, messageId: string): Pr
   const snapshot = await deleteChatMessage(chatId, messageId);
   syncSnapshot(snapshot);
   useMessageAiEditorStore.getState().clearStars(brandId<MessageId>(messageId));
+  const activeBranchId = snapshot.activeChat?.activeBranchId ?? useSnapshotStore.getState().activeChat?.activeBranchId;
+  if (activeBranchId) {
+    refreshStoryDeckIfLoaded(chatId, activeBranchId);
+  }
 }
 
 export async function deleteVariantAction(chatId: ChatId, messageId: string, variantIndex: number): Promise<void> {

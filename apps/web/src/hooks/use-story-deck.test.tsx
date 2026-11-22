@@ -24,7 +24,13 @@ useDomEnv();
 
 const { act, renderHook, waitFor } = await import("@testing-library/react");
 const { StoryDeckForeignGoalsError } = await import("../api/agent-branch-deck-api.js");
-const { refreshStoryDeck, useStoryDeck } = await import("./use-story-deck.js");
+const {
+  pickUniqueRandomTarotCards,
+  readCachedStoryDeck,
+  refreshStoryDeck,
+  refreshStoryDeckIfLoaded,
+  useStoryDeck,
+} = await import("./use-story-deck.js");
 
 const originalFetch = globalThis.fetch;
 const calls: Array<{ url: string; method: string; body?: string }> = [];
@@ -242,5 +248,113 @@ describe("useStoryDeck", () => {
     await waitFor(() =>
       expect(calls.some((call) => call.method === "GET" && call.url.includes("/api/agent/chats/c-ops/branches/b-ops/plan"))).toBe(true),
     );
+  });
+
+  it("supports two-mode switching with lazy Major-22 seeding, 22<->78 preset preservation, staging, and unique draw (Wave 5 DK-22a)", async () => {
+    let serverDeck: StoryDeck = { cards: [...DECK_A.cards] };
+    customHandler = (_url, method, body) => {
+      if (method === "PUT" && body) {
+        const parsed = JSON.parse(body) as { deck: StoryDeck };
+        serverDeck = parsed.deck;
+        return Promise.resolve(response({ deck: serverDeck }));
+      }
+      return Promise.resolve(response({ deck: serverDeck }));
+    };
+
+    expect(readCachedStoryDeck("c-w5", "b-w5")).toBeNull();
+    // refreshStoryDeckIfLoaded is a no-op before first mount.
+    refreshStoryDeckIfLoaded("c-w5", "b-w5");
+    expect(calls).toHaveLength(0);
+
+    const { result } = renderHook(() => useStoryDeck("c-w5", "b-w5"));
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.activeMode).toBe("events");
+    expect(result.current.tarot.initialized).toBe(false);
+    expect(readCachedStoryDeck("c-w5", "b-w5")).toEqual(serverDeck);
+
+    // First switch to Tarot lazily seeds 22 Major Arcana with optional translator.
+    await act(async () => {
+      await result.current.setMode("tarot", (entry) => `TR:${entry.defaultName}`);
+    });
+    expect(result.current.activeMode).toBe("tarot");
+    expect(result.current.tarot.initialized).toBe(true);
+    expect(result.current.tarot.preset).toBe("major22");
+    expect(result.current.tarot.cards).toHaveLength(22);
+    expect(result.current.tarot.cards[0]?.name).toBe("TR:The Fool");
+    // Event cards untouched.
+    expect(result.current.deck.cards).toEqual(DECK_A.cards);
+
+    // Add a custom Tarot card, then switch to 78 Full and back to 22 Major.
+    await act(async () => {
+      await result.current.save({
+        ...result.current.deck,
+        tarot: {
+          ...result.current.tarot,
+          cards: [...result.current.tarot.cards, { id: "custom_oracle", name: "Velvet Curtain" }],
+        },
+      });
+    });
+    await act(async () => {
+      await result.current.setTarotPreset("full78");
+    });
+    expect(result.current.tarot.preset).toBe("full78");
+    expect(result.current.tarot.cards).toHaveLength(79);
+    expect(result.current.tarot.cards.some((c) => c.id === "custom_oracle")).toBe(true);
+
+    await act(async () => {
+      await result.current.setTarotPreset("major22");
+    });
+    expect(result.current.tarot.preset).toBe("major22");
+    expect(result.current.tarot.cards).toHaveLength(23);
+    expect(result.current.tarot.cards.some((c) => c.id === "custom_oracle")).toBe(true);
+
+    // Draw count update + local unique draw (zero network calls).
+    await act(async () => {
+      await result.current.setTarotDrawCount(4);
+    });
+    expect(result.current.tarot.drawCount).toBe(4);
+    const callsBeforeDraw = calls.length;
+    const drawn = result.current.drawTarot();
+    expect(drawn).toHaveLength(4);
+    expect(new Set(drawn.map((c) => c.id)).size).toBe(4);
+    expect(calls.length).toBe(callsBeforeDraw);
+
+    // Stage event + Tarot cards (stacked, deduplicated, monotonic stagedRevision).
+    await act(async () => {
+      await result.current.stageCards([
+        { kind: "event", id: "c1", suit: "threat", title: "Sudden knock", body: "Someone is at the door." },
+        { kind: "tarot", id: "tarot_major-00-fool", catalogKey: "major-00-fool", name: "TR:The Fool" },
+      ]);
+    });
+    expect(result.current.staged).toHaveLength(2);
+    expect(result.current.stagedRevision).toBe(1);
+
+    // Duplicate stage is a no-op (no PUT).
+    const callsBeforeDup = calls.length;
+    await act(async () => {
+      await result.current.stageCard({
+        kind: "tarot",
+        id: "tarot_major-00-fool",
+        catalogKey: "major-00-fool",
+        name: "TR:The Fool",
+      });
+    });
+    expect(calls.length).toBe(callsBeforeDup);
+
+    // Unstage one card, then clear all.
+    await act(async () => {
+      await result.current.unstageCard("event", "c1");
+    });
+    expect(result.current.staged).toHaveLength(1);
+    expect(result.current.stagedRevision).toBe(2);
+
+    await act(async () => {
+      await result.current.clearStaged();
+    });
+    expect(result.current.staged).toEqual([]);
+    expect(result.current.stagedRevision).toBe(3);
+
+    // Pure draw helper clamps cleanly to deck size.
+    expect(pickUniqueRandomTarotCards([{ id: "a", name: "A" }], 5)).toEqual([{ id: "a", name: "A" }]);
   });
 });
