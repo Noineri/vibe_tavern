@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { DiceRollSnapshot, ExperienceMessageReport } from "@vibe-tavern/domain";
+import type { DiceRollSnapshot, ExperienceMessageReport, MessageStoryCardSnapshot } from "@vibe-tavern/domain";
 import type { AppMessage } from "../api/types.js";
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -73,6 +73,8 @@ export interface MessageMetaContext {
   diceRolls: DiceRollSnapshot[];
   /** Message-owned public reports; absent on unrelated/legacy contexts. */
   experienceReports?: ExperienceMessageReport[];
+  /** Message-owned frozen story cards bound to this user message (Wave 5, DK-22c). */
+  storyCards?: MessageStoryCardSnapshot[];
 }
 
 /**

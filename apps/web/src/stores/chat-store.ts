@@ -1,7 +1,15 @@
 import { create } from "zustand";
-import type { ChatId, Attachment, DiceRollSnapshot, ExperienceMessageReport } from "@vibe-tavern/domain";
+import {
+  resolveStoryDeckStaged,
+  type ChatId,
+  type Attachment,
+  type DiceRollSnapshot,
+  type ExperienceMessageReport,
+  type MessageStoryCardSnapshot,
+} from "@vibe-tavern/domain";
 import type { ChatGenerationStatus } from "../api/types.js";
 import type { GenerationMetadata } from "../lib/generation-metadata.js";
+import { readCachedStoryDeck } from "../hooks/use-story-deck.js";
 import { useSnapshotStore } from "./snapshot-store.js";
 import { useDiceStore } from "./dice-store.js";
 import type { ChatGenerationContext } from "@vibe-tavern/api-contracts";
@@ -48,6 +56,8 @@ export interface ChatGenerationState {
   pendingDiceRolls: DiceRollSnapshot[];
   /** Public report captured together with the exact outgoing attachment intent. */
   pendingExperienceReport: ExperienceMessageReport | null;
+  /** Frozen snapshot of staged story cards captured at send start (Wave 5, DK-22c). */
+  pendingStoryCards?: MessageStoryCardSnapshot[];
   abortController: AbortController | null;
 }
 
@@ -66,6 +76,7 @@ function defaultGenState(): ChatGenerationState {
     pendingUserMessageAttachments: [],
     pendingDiceRolls: [],
     pendingExperienceReport: null,
+    pendingStoryCards: [],
     abortController: null,
   };
 }
@@ -91,6 +102,27 @@ function captureBindableDiceRolls(chatId: string): DiceRollSnapshot[] {
   const lane = useDiceStore.getState().byScope[`${chatId}|${branchId}`]?.lanes?.[diceMode] ?? null;
   if (!lane) return [];
   return lane.rolls.filter((r) => r.included);
+}
+
+/** Snapshot staged story cards at send start so the pending-user shell renders
+ *  the applied-cards badge smoothly until the committed message lands. */
+function captureStagedStoryCards(chatId: string): MessageStoryCardSnapshot[] {
+  const snap = useSnapshotStore.getState();
+  if (snap.activeChat?.id !== chatId) return [];
+  const branchId = snap.activeBranch?.id ?? snap.activeChat?.activeBranchId ?? null;
+  if (!branchId) return [];
+  const deck = readCachedStoryDeck(chatId, branchId);
+  if (!deck) return [];
+  return resolveStoryDeckStaged(deck).map((card) =>
+    card.kind === "event"
+      ? { kind: "event" as const, id: card.id, suit: card.suit, title: card.title, body: card.body }
+      : {
+          kind: "tarot" as const,
+          id: card.id,
+          name: card.name,
+          ...(card.catalogKey !== undefined ? { catalogKey: card.catalogKey } : {}),
+        },
+  );
 }
 
 // ── UI State (ephemeral, non-persisted) ────────────────────────────────
@@ -210,6 +242,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
   startGeneration: (chatId, pendingContent, pendingAttachments, streamingMessageId = null, pendingExperienceReport = null) => {
     const controller = new AbortController();
     const pendingDiceRolls = captureBindableDiceRolls(chatId);
+    const pendingStoryCards = pendingContent != null && streamingMessageId === null ? captureStagedStoryCards(chatId) : [];
     set((s) => ({
       generations: {
         ...s.generations,
@@ -222,6 +255,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           pendingUserMessageAttachments: pendingAttachments ?? [],
           pendingDiceRolls,
           pendingExperienceReport: pendingContent != null && streamingMessageId === null ? pendingExperienceReport : null,
+          pendingStoryCards,
           abortController: controller,
         },
       },
@@ -314,6 +348,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             pendingUserMessageAttachments: [],
             pendingDiceRolls: [],
             pendingExperienceReport: null,
+            pendingStoryCards: [],
             abortController: null,
           },
         },
@@ -344,6 +379,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             pendingUserMessageContent: null,
             pendingDiceRolls: [],
             pendingExperienceReport: null,
+            pendingStoryCards: [],
             abortController: null,
           },
         },

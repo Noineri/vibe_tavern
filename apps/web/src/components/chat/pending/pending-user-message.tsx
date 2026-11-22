@@ -79,6 +79,7 @@ export function PendingUserMessage() {
         createdAt: new Date().toISOString(),
         diceRolls: pendingDiceRolls,
         experienceReports: activeGen.pendingExperienceReport ? [activeGen.pendingExperienceReport] : [],
+        storyCards: activeGen.pendingStoryCards ?? [],
       } satisfies MessageMetaContext}
       copied={false}
       slotExtras={{}}

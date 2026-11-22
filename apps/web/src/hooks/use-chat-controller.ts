@@ -46,13 +46,18 @@ import {
   renameBranchAction,
 } from "../stores/api-actions/chat-actions.js";
 import { usePerSendPrefillStore } from "../stores/per-send-prefill-store.js";
-import { useExperienceStore } from "../stores/experience-store.js";
 import { readExperienceSendState } from "./experience-send-state.js";
 import { findCurrentInsightsCompletionTarget, startInsightsCompletionRefreshFromSnapshot } from "../stores/api-actions/insights-completion-actions.js";
 import { ProviderStreamError } from "../api/provider-stream-error.js";
 import { gateErrorCode } from "./chat-controller-error-codes.js";
 export { diceSendBlockReason, type DiceSendBlock } from "./dice-send-gate.js";
-import { readDiceSendState, tryHandleDiceSendConflict, tryHandleExperienceSendConflict } from "./chat-send-conflict-handlers.js";
+import {
+  readDiceSendState,
+  readStoryCardSendState,
+  refreshPostSendBindings,
+  tryHandleSendConflicts,
+} from "./chat-send-conflict-handlers.js";
+import { refreshStoryDeckIfLoaded } from "./use-story-deck.js";
 import { captureQuickSwitchGenerationMetadata, type GenerationMetadata } from "../lib/generation-metadata.js";
 import { getActiveChatId, getDraft, getEditingDraft, getEditingMessageId, getIsSending } from "./chat-controller-store-reads.js";
 
@@ -223,6 +228,9 @@ export function useChatController(): ChatControllerActions {
           if (stopRequested) requestStop();
         },
         onUserMessageSaved: () => {
+          const snap = useSnapshotStore.getState();
+          const savedBranchId = snap.activeChat?.id === chatId ? (snap.activeBranch?.id ?? snap.activeChat?.activeBranchId ?? null) : null;
+          if (savedBranchId) refreshStoryDeckIfLoaded(chatId, savedBranchId);
           if (replaying && owns()) userRefresh = userRefresh.then(refresh).catch((error: unknown) => console.warn("[chat-run] user refresh failed", error));
         },
         ...chatStreamToolCallbacks(chatId, owns),
@@ -278,17 +286,7 @@ export function useChatController(): ChatControllerActions {
       }
       onFailure?.(error);
       const settleDraft = () => replaying ? refresh() : settleFailedSendDraft(error, chatId, refreshChatSnapshotCache, pendingUserContent, pendingAttachments);
-      // DICE-F3: a dice commit conflict (stale revision / unresolved choose)
-      // resyncs the lane and keeps the draft — not a provider error.
-      if (tryHandleDiceSendConflict(error, chatId, pendingUserContent, pendingAttachments)) {
-        useChatStore.getState().setGenerationStatus(chatId, "failed");
-        return "failed";
-      }
-      // IR-73D: an experience bind conflict (not_found / already_bound /
-      // stale_queue / stale_session) restores the draft — not a provider
-      // error. The authoritative attachment refresh is handled by the
-      // post-settlement refresh in handleSend.
-      if (tryHandleExperienceSendConflict(error, pendingUserContent, pendingAttachments)) {
+      if (tryHandleSendConflicts(error, chatId, pendingUserContent, pendingAttachments)) {
         useChatStore.getState().setGenerationStatus(chatId, "failed");
         return "failed";
       }
@@ -452,6 +450,7 @@ export function useChatController(): ChatControllerActions {
     // target (activeChatId) is passed so a transient snapshot mismatch fails
     // closed instead of capturing the wrong chat's intent.
     const exp = readExperienceSendState(activeChatId);
+    const storyCards = readStoryCardSendState(activeChatId);
 
     // LS-4b: one-shot per-send prefill — consumed HERE (read + clear) so the
     // override applies to exactly the next send and the preset value stays
@@ -464,7 +463,7 @@ export function useChatController(): ChatControllerActions {
       csStore.clearDraftAttachments();
       const outcome = await executeStreamAction(
         activeChatId,
-        (opts) => sendChatMessageStream(activeChatId, { content: trimmed, attachments: attachments.length > 0 ? attachments : undefined, ...dice.commitIntent, ...exp.commitIntent, ...(perSendPrefill !== undefined ? { prefill: perSendPrefill } : {}) }, opts),
+        (opts) => sendChatMessageStream(activeChatId, { content: trimmed, attachments: attachments.length > 0 ? attachments : undefined, ...dice.commitIntent, ...exp.commitIntent, ...storyCards.commitIntent, ...(perSendPrefill !== undefined ? { prefill: perSendPrefill } : {}) }, opts),
         draft,
         currentAttachments,
         null,
@@ -483,20 +482,14 @@ export function useChatController(): ChatControllerActions {
       // treats abort as a settled "cancelled" outcome without invoking onError.
       const outcome = await executeNonStreamAction(
         activeChatId,
-        (signal) => sendChatMessageAction(activeChatId, trimmed, attachments.length > 0 ? attachments : undefined, dice.commitIntent, signal, exp.commitIntent, perSendPrefill),
+        (signal) => sendChatMessageAction(activeChatId, trimmed, attachments.length > 0 ? attachments : undefined, dice.commitIntent, signal, exp.commitIntent, perSendPrefill, storyCards.commitIntent),
         {
           pendingUserContent: draft,
           pendingAttachments: currentAttachments,
           pendingExperienceReport: exp.pendingReport,
           onError: async (error) => {
             const settleDraft = () => settleFailedSendDraft(error, activeChatId, refreshChatSnapshotCache, draft, currentAttachments);
-            // DICE-F3: a dice commit conflict resyncs the lane and keeps the
-            // draft — it is not a provider failure.
-            if (tryHandleDiceSendConflict(error, activeChatId, draft, currentAttachments)) return;
-            // IR-73D: an experience bind conflict restores the draft — not a
-            // provider failure. The authoritative attachment refresh is
-            // handled by the post-settlement refresh below.
-            if (tryHandleExperienceSendConflict(error, draft, currentAttachments)) return;
+            if (tryHandleSendConflicts(error, activeChatId, draft, currentAttachments)) return;
             if (gateErrorCode(error) === "vision_not_supported") {
               toast.error(getT()("vision_not_supported"), {
                 description: getT()("vision_not_supported_desc"),
@@ -525,18 +518,7 @@ export function useChatController(): ChatControllerActions {
       notifyUserTurnSettled(outcome === "done");
     }
 
-    // IR-73D settlement/rollback parity: if an experience intent was captured,
-    // refresh that exact scope's queued attachment after EVERY send settlement
-    // (success, typed conflict, generic error, and abort). This lets server
-    // truth clear a bound attachment or restore/replace an unbound/compensated
-    // one. A no-experience send issues no experience refresh. The refresh is
-    // AWAITED (not fire-and-forget) so handleSend does not resolve until the
-    // authoritative attachment state is settled — otherwise a rapid second send
-    // could capture the already-bound stale intent before the refresh completes.
-    // The store action records its own errors, so a failure here does not throw.
-    if (exp.commitIntent && exp.scope) {
-      await useExperienceStore.getState().refreshAttachment(exp.scope.chatId, exp.scope.branchId);
-    }
+    await refreshPostSendBindings(exp, storyCards);
   }, []);
 
   const handleResend = useCallback(async (): Promise<void> => {

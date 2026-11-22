@@ -633,6 +633,7 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
     createdAt: selectedVariant?.createdAt ?? msg.createdAt,
     diceRolls: msg.diceRolls ?? [],
     experienceReports: msg.experienceReports,
+    storyCards: msg.storyCards,
   };
 
   return (
