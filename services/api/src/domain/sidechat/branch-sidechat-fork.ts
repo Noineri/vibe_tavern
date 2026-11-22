@@ -68,7 +68,7 @@ import type {
 	MessageVariant,
 	StoreContainer,
 } from "@vibe-tavern/db";
-import { isRecord } from "@vibe-tavern/domain";
+import { isRecord, type StoryDeck } from "@vibe-tavern/domain";
 import { notFound, validation } from "../../shared/errors.js";
 import { parseFrontier } from "@vibe-tavern/db";
 import {
@@ -439,18 +439,24 @@ export async function forkBranchSidechat(
 		await deps.plans.save({ kind: "chatBranch", chatId, branchId: targetBranch.id }, plan);
 	}
 
-	// The story deck (DK-3): the source's deck copies onto the target branch
-	// under the same rules as the plan above — a source with no deck row
-	// copies nothing (the target keeps whatever deck it already has; GET reads
-	// a missing row as the empty deck); a stored deck (an empty one included)
-	// copies verbatim. The deck write joins the fork's copy phase — the same
-	// sequential unit of work the plan copy runs in.
+	// The story deck (DK-3 + Wave 5 DK-20b): the source's deck copies onto the
+	// target branch preserving both Event (`cards`) and Tarot (`tarot`)
+	// collections and `activeMode`, while clearing any unsent `staged` drafts
+	// and `stagedRevision` so the forked branch starts with a clean composer.
+	// Legacy `{ cards }` rows stay byte-identical on copy.
 	const deck = await deps.decks.get(chatId, sourceBranch.id);
 	if (deck !== null) {
-		await deps.decks.save(chatId, targetBranch.id, deck);
+		await deps.decks.save(chatId, targetBranch.id, stripStagedCardsForFork(deck));
 	}
 
 	return copied;
+}
+
+function stripStagedCardsForFork(deck: StoryDeck): StoryDeck {
+	const copy: StoryDeck = { cards: deck.cards };
+	if (deck.activeMode !== undefined) copy.activeMode = deck.activeMode;
+	if (deck.tarot !== undefined) copy.tarot = deck.tarot;
+	return copy;
 }
 
 /**

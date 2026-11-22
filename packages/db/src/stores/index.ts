@@ -263,3 +263,6 @@ export type {
 
 export { TokenCountStore, tokenCountKey } from './token-count-store.js';
 export type { TokenCountKey, TokenCountRow, TokenCountPut } from './token-count-store.js';
+
+export { StoryDeckStore, StoryCardBindError } from './story-deck-store.js';
+export type { StoryCardBindErrorCode } from './story-deck-store.js';

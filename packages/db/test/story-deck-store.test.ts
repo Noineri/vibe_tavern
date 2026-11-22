@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import type { StoryDeck } from "@vibe-tavern/domain";
 import { createDb } from "../src/db-connection.js";
 import * as schema from "../src/db-schema.js";
-import { StoryDeckStore } from "../src/stores/story-deck-store.js";
+import { StoryCardBindError, StoryDeckStore } from "../src/stores/story-deck-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
 
 // DIRECTOR_DECK_CALENDAR_PLAN DK-3 — the per-branch story deck store. Mirrors
@@ -161,5 +161,164 @@ describe("StoryDeckStore (DK-3)", () => {
       .run();
 
     expect(await store.get(PAIR.chatId, PAIR.branchId)).toBeNull();
+  });
+});
+
+function insertUserMessage(
+  db: Awaited<ReturnType<typeof createDb>>,
+  id: string,
+  chatId: string,
+  branchId: string,
+  position: number,
+) {
+  db.insert(schema.messages)
+    .values({
+      id,
+      chatId,
+      branchId,
+      role: "user",
+      authorType: "user",
+      content: `msg ${id}`,
+      state: "final",
+      position,
+      createdAt: FIXED_NOW,
+      updatedAt: FIXED_NOW,
+    })
+    .run();
+}
+
+describe("StoryDeckStore message-bound lifecycle (Wave 5 DK-20b)", () => {
+  const TWO_MODE_STAGED_DECK: StoryDeck = {
+    cards: [
+      { id: "card_1", suit: "threat", title: "The door won't hold", body: "Something pushes back." },
+      { id: "card_2", suit: "discovery", title: "A hidden ledger", body: "Tucked behind the hearth." },
+    ],
+    activeMode: "tarot",
+    tarot: {
+      initialized: true,
+      preset: "major22",
+      drawCount: 3,
+      cards: [
+        { id: "tarot_major-13-death", catalogKey: "major-13-death", name: "Death" },
+        { id: "tarot_major-08-strength", catalogKey: "major-08-strength", name: "Strength" },
+      ],
+    },
+    staged: [
+      { kind: "event", id: "card_1", suit: "threat", title: "The door won't hold", body: "Something pushes back." },
+      { kind: "tarot", id: "tarot_major-13-death", catalogKey: "major-13-death", name: "Death" },
+    ],
+    stagedRevision: 2,
+  };
+
+  test("bindStagedAndConsumeInTx atomically binds stacked cards, consumes event cards, and keeps tarot cards", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, TWO_MODE_STAGED_DECK);
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+
+    const boundCount = db.transaction((tx) =>
+      store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 2, "msg_u1"),
+    );
+
+    expect(boundCount).toBe(2);
+    expect(await store.getCardsForMessage("msg_u1")).toEqual(TWO_MODE_STAGED_DECK.staged!);
+
+    const after = await store.get(PAIR.chatId, PAIR.branchId);
+    expect(after?.cards.map((c) => c.id)).toEqual(["card_2"]);
+    expect(after?.tarot?.cards.map((c) => c.id)).toEqual([
+      "tarot_major-13-death",
+      "tarot_major-08-strength",
+    ]);
+    expect(after?.staged).toEqual([]);
+    expect(after?.stagedRevision).toBe(3);
+  });
+
+  test("bindStagedAndConsumeInTx throws StoryCardBindError on stale stagedRevision without mutating DB", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, TWO_MODE_STAGED_DECK);
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+
+    expect(() =>
+      db.transaction((tx) =>
+        store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 1, "msg_u1"),
+      ),
+    ).toThrow(StoryCardBindError);
+
+    expect(await store.getCardsForMessage("msg_u1")).toEqual([]);
+    expect(await store.get(PAIR.chatId, PAIR.branchId)).toEqual(TWO_MODE_STAGED_DECK);
+  });
+
+  test("bindStagedAndConsumeInTx returns 0 when staged is empty", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, { cards: DECK.cards, staged: [], stagedRevision: 1 });
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+
+    const boundCount = db.transaction((tx) =>
+      store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 1, "msg_u1"),
+    );
+
+    expect(boundCount).toBe(0);
+    expect(await db.select().from(schema.messageStoryCards).all()).toEqual([]);
+  });
+
+  test("rollbackRelease removes binding, restores consumed event cards, and re-stages rolled-back cards", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, TWO_MODE_STAGED_DECK);
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+    db.transaction((tx) =>
+      store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 2, "msg_u1"),
+    );
+
+    await store.rollbackRelease("msg_u1");
+
+    expect(await store.getCardsForMessage("msg_u1")).toEqual([]);
+    const after = await store.get(PAIR.chatId, PAIR.branchId);
+    expect(after?.cards.map((c) => c.id)).toEqual(["card_2", "card_1"]);
+    expect(after?.staged).toEqual(TWO_MODE_STAGED_DECK.staged);
+    expect(after?.stagedRevision).toBe(4);
+  });
+
+  test("restoreEventCardsFromMessage restores event cards idempotently without duplicating or touching tarot/staged", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, TWO_MODE_STAGED_DECK);
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+    db.transaction((tx) =>
+      store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 2, "msg_u1"),
+    );
+
+    expect(await store.restoreEventCardsFromMessage("msg_u1")).toBe(1);
+    expect(await store.restoreEventCardsFromMessage("msg_u1")).toBe(0);
+
+    const after = await store.get(PAIR.chatId, PAIR.branchId);
+    expect(after?.cards.map((c) => c.id)).toEqual(["card_2", "card_1"]);
+    expect(after?.staged).toEqual([]);
+    expect(after?.tarot?.cards).toHaveLength(2);
+
+    // Deleting the message cascades message_story_cards.
+    db.delete(schema.messages).where(eq(schema.messages.id, "msg_u1")).run();
+    expect(await store.getCardsForMessage("msg_u1")).toEqual([]);
+  });
+
+  test("getCardsForMessages batches reads and forkCopyMessageCardsInTx clones rows onto new branch", async () => {
+    const { db, store } = await setup();
+    await store.save(PAIR.chatId, PAIR.branchId, TWO_MODE_STAGED_DECK);
+    insertUserMessage(db, "msg_u1", PAIR.chatId, PAIR.branchId, 0);
+    insertUserMessage(db, "msg_u2", PAIR.chatId, PAIR.branchId, 1);
+    db.transaction((tx) =>
+      store.bindStagedAndConsumeInTx(tx, PAIR.chatId, PAIR.branchId, 2, "msg_u1"),
+    );
+
+    const batch = await store.getCardsForMessages(["msg_u1", "msg_u2"]);
+    expect(batch.get("msg_u1")).toEqual(TWO_MODE_STAGED_DECK.staged!);
+    expect(batch.has("msg_u2")).toBe(false);
+
+    insertUserMessage(db, "msg_fork_u1", PAIR.chatId, OTHER_PAIR.branchId, 0);
+    const copied = db.transaction((tx) =>
+      store.forkCopyMessageCardsInTx(tx, new Map([["msg_u1", "msg_fork_u1"], ["msg_u2", "msg_fork_u2"]]), OTHER_PAIR.branchId),
+    );
+    expect(copied).toBe(1);
+
+    // Deleting source branch leaves forked message cards intact on target branch.
+    db.delete(schema.chatBranches).where(eq(schema.chatBranches.id, PAIR.branchId)).run();
+    expect(await store.getCardsForMessage("msg_fork_u1")).toEqual(TWO_MODE_STAGED_DECK.staged!);
   });
 });

@@ -2170,6 +2170,24 @@ export const storyBranchDecks = sqliteTable('story_branch_decks', {
   chatBranchUnique: uniqueIndex('idx_story_branch_decks_chat_branch').on(table.chatId, table.branchId),
 }));
 
+// ─── messageStoryCards (DIRECTOR_DECK_CALENDAR_PLAN Wave 5 / DK-20b) ─────────
+// Immutable card snapshot(s) bound atomically to a sent user message at send
+// time (`cards_json` holds an ordered array of MessageStoryCardSnapshot). All
+// three owner columns carry hard FKs with CASCADE so message/branch/chat
+// deletes leave zero orphan rows; explicit deleteMessage restores any bound
+// "event" cards back into the branch deck before deleting the message.
+export const messageStoryCards = sqliteTable('message_story_cards', {
+  id: text('id').primaryKey(),
+  chatId: text('chat_id').notNull().references(() => chats.id, { onDelete: 'cascade' }),
+  branchId: text('branch_id').notNull().references(() => chatBranches.id, { onDelete: 'cascade' }),
+  messageId: text('message_id').notNull().references(() => messages.id, { onDelete: 'cascade' }),
+  cardsJson: text('cards_json').notNull(),
+  createdAt: text('created_at').notNull(),
+}, (table) => ({
+  messageUnique: uniqueIndex('idx_message_story_cards_message').on(table.messageId),
+  chatBranchIdx: index('idx_message_story_cards_chat_branch').on(table.chatId, table.branchId),
+}));
+
 // ─── agentKindSettings (SIDECHAT_PLAN SC-0d) ────────────────────────────────
 // Per-agent-kind model binding + profile default: one row per kind id, the
 // UI default a kind's shell boots with (the stream still takes its actual
