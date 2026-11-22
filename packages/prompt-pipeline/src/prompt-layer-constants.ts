@@ -82,6 +82,10 @@ export const PROMPT_LAYER_PRIORITY = {
   objectiveTask: 180,
   objectiveLongTerm: 178,
   sceneState: 175,
+  // Story Deck cards (Wave 5, DK-21a): dedicated budgeted layer emitted ONLY
+  // from the trailing user message's bound cards at depth 1 (just after
+  // objectiveTask at 180 and before requestInstruction at 190).
+  storyCards: 185,
   // Director message tools (DMT-12): the one-shot request-local instruction is
   // a `user` layer at depth 1. Same-depth in_chat layers splice into the
   // history in ASCENDING priority order, so 190 places it after the 175–180
@@ -127,6 +131,8 @@ export const PROMPT_LAYER_ID = {
   objectiveTask: "objective_task",
   objectiveLongTerm: "objective_long_term",
   sceneState: "scene_state",
+  // Story Deck cards (Wave 5, DK-21a) — trailing-user-only card influence layer.
+  storyCards: "story_cards",
   // Director message tools (DMT-12) — one-shot request-local instruction.
   requestInstruction: "request_instruction",
   insightsInstruction: "insights_instruction",
@@ -159,6 +165,8 @@ export const PROMPT_LAYER_SOURCE_TYPE = {
   objectiveTask: "objective_task",
   objectiveLongTerm: "objective_long_term",
   sceneState: "scene_state",
+  // Story Deck cards (Wave 5, DK-21a) — trailing-user-only card influence layer.
+  storyCards: "story_cards",
   // Director message tools (DMT-12) — one-shot request-local instruction.
   requestInstruction: "request_instruction",
   insightsInstruction: "insights_instruction",

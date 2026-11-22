@@ -22,6 +22,8 @@ export { buildPromptVariableContext } from "./prompt-variable-context.js";
 export { buildAssemblyVariableContext } from "./assembly-variable-context.js";
 export { MacroVariableScope } from "./macro-variable-scope.js";
 export { PROMPT_LAYER_ID, PROMPT_LAYER_PRIORITY, PROMPT_LAYER_SOURCE_TYPE, PROMPT_FORMAT, createLoreLayerId } from "./prompt-layer-constants.js";
+export { buildStoryCardsLayer } from "./layer-factory.js";
+export { formatStoryCardsPromptBlock } from "./story-cards-format.js";
 export { formatSceneHistory, escapeXml, type SceneInjectionEntry, type SceneInjectionFormat } from "./scene-injection.js";
 export { setTokenCountFn, setModelHint, setSeparatorSideFn, estimateMessageArrayTokens, findSafeCompactionBoundary, planHistoryCompaction, estimateTokens, type SeparatorSide } from "./compaction.js";
 export { countHistoryPieces, countHistoryTokens, formatHistoryPiece, formatRecentMessages } from "./history-token-count.js";

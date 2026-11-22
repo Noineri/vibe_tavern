@@ -14,6 +14,7 @@ import {
   PROMPT_LAYER_REASON,
   PROMPT_LAYER_SOURCE_TYPE,
 } from "./prompt-layer-constants.js";
+import { formatStoryCardsPromptBlock } from "./story-cards-format.js";
 import type { PromptAssemblyContext, PromptLayer, PromptLayerPosition } from "./types.js";
 
 export function joinNonEmpty(parts: Array<string | null | undefined>, separator = "\n"): string {
@@ -93,4 +94,44 @@ export function buildRequestInstructionLayer(context: PromptAssemblyContext): Pr
   });
   layer.injectionDepth = 1;
   return layer;
+}
+
+/**
+ * Dedicated budgeted `story_cards` layer emitted ONLY from the trailing `user`
+ * message of `context.chat.recentMessages` (Wave 5, DK-21a). Skipped on
+ * `config.summary === true`, never leaks from older turns, and returns `null`
+ * (byte-identical no-op) when the trailing user message has no bound cards.
+ */
+export function buildStoryCardsLayer(context: PromptAssemblyContext): PromptLayer | null {
+  if (context.config?.summary) return null;
+  const trailing = context.chat.recentMessages.at(-1);
+  if (!trailing || trailing.role !== "user" || !trailing.storyCards?.length) return null;
+
+  const text = formatStoryCardsPromptBlock(trailing.storyCards);
+  if (!text) return null;
+
+  const layer = makeLayer({
+    id: PROMPT_LAYER_ID.storyCards,
+    sourceType: PROMPT_LAYER_SOURCE_TYPE.storyCards,
+    sourceId: trailing.id,
+    sourceName: "Story Cards",
+    position: "in_chat",
+    priority: PROMPT_LAYER_PRIORITY.storyCards,
+    role: "system",
+    reason: "included from trailing user message story cards at depth 1",
+    text,
+  });
+  layer.injectionDepth = 1;
+  return layer;
+}
+
+/** Builds all turn-ephemeral depth-1 layers (story cards + request instruction)
+ *  before history-compaction budgeting in assemble.ts. */
+export function buildTurnEphemeralLayers(context: PromptAssemblyContext): PromptLayer[] {
+  const result: PromptLayer[] = [];
+  const storyCardsLayer = buildStoryCardsLayer(context);
+  if (storyCardsLayer) result.push(storyCardsLayer);
+  const requestInstructionLayer = buildRequestInstructionLayer(context);
+  if (requestInstructionLayer) result.push(requestInstructionLayer);
+  return result;
 }

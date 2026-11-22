@@ -1,4 +1,4 @@
-import type { DiceRollSnapshot, ExperienceReportSnapshot, GenerationFormat, PromptLayerPosition, PronounForms, RegexPreset } from "@vibe-tavern/domain";
+import type { DiceRollSnapshot, ExperienceReportSnapshot, GenerationFormat, MessageStoryCardSnapshot, PromptLayerPosition, PronounForms, RegexPreset } from "@vibe-tavern/domain";
 import type { MacroVariableScope } from "./macro-variable-scope.js";
 
 export type { PromptLayerPosition };
@@ -69,6 +69,12 @@ export interface RecentMessage {
    *  never executes experience scripts, never projects state, and never reads
    *  hidden checkpoints. Already-bound snapshots: assembly is read-only. */
   experienceReports?: ExperienceReportSnapshot[];
+  /** Bound immutable Story Deck card snapshots for this message (Wave 5, DK-21a).
+   *  Present on user messages carrying staged event and/or Tarot cards at send
+   *  time. Only the TRAILING user message in the prompt window emits the
+   *  dedicated `story_cards` layer (skipped on `summary: true`, never leaks to
+   *  subsequent turns). */
+  storyCards?: MessageStoryCardSnapshot[];
 }
 
 export interface PromptAssemblyContext {

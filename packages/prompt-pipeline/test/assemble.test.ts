@@ -1440,4 +1440,98 @@ describe("assemblePrompt", () => {
       expect(layer.text).toContain("Prior summary:\nNo label body.");
     });
   });
+
+  describe("story_cards layer (Wave 5 DK-21a)", () => {
+    const EVENT_CARD = {
+      kind: "event" as const,
+      id: "ev_1",
+      suit: "threat" as const,
+      title: "Alarms sound",
+      body: "Guards seal the courtyard gates.",
+    };
+    const TAROT_CARD = {
+      kind: "tarot" as const,
+      id: "t_1",
+      catalogKey: "major-13-death",
+      name: "Death",
+    };
+
+    it("emits a budgeted story_cards layer at depth 1 strictly before the trailing user message", () => {
+      setTokenCountFn((text) => text.length);
+      try {
+        const result = assemblePrompt(baseContext({
+          chat: {
+            recentMessages: [
+              { id: "msg_1", role: "user", content: "First turn." },
+              { id: "msg_2", role: "assistant", content: "Reply." },
+              { id: "msg_3", role: "user", content: "I step outside.", storyCards: [EVENT_CARD, TAROT_CARD] },
+            ],
+          },
+        }));
+
+        const layer = result.layers.find((l) => l.id === "story_cards");
+        expect(layer).toBeTruthy();
+        expect(layer!.sourceType).toBe("story_cards");
+        expect(layer!.sourceId).toBe("msg_3");
+        expect(layer!.position).toBe("in_chat");
+        expect(layer!.injectionDepth).toBe(1);
+        expect(layer!.tokenCount).toBeGreaterThan(0);
+        expect(layer!.text).toContain("Alarms sound: Guards seal the courtyard gates.");
+        expect(layer!.text).toContain("Death");
+
+        const payloadMessages = result.finalPayload.messages as Array<{ role: string; layerId?: string; messageId?: string }>;
+        const cardsIndex = payloadMessages.findIndex((m) => m.layerId === "story_cards");
+        const userIndex = payloadMessages.findIndex((m) => m.messageId === "msg_3");
+        expect(cardsIndex).toBeGreaterThan(-1);
+        expect(userIndex).toBe(cardsIndex + 1);
+      } finally {
+        setTokenCountFn(() => 0);
+      }
+    });
+
+    it("does NOT leak older user message cards once an assistant reply or newer turn follows", () => {
+      const afterAssistant = assemblePrompt(baseContext({
+        chat: {
+          recentMessages: [
+            { id: "msg_1", role: "user", content: "Turn with card.", storyCards: [EVENT_CARD] },
+            { id: "msg_2", role: "assistant", content: "Assistant already responded." },
+          ],
+        },
+      }));
+      expect(afterAssistant.layers.find((l) => l.id === "story_cards")).toBeUndefined();
+
+      const nextUserTurn = assemblePrompt(baseContext({
+        chat: {
+          recentMessages: [
+            { id: "msg_1", role: "user", content: "Turn with card.", storyCards: [EVENT_CARD] },
+            { id: "msg_2", role: "assistant", content: "Assistant already responded." },
+            { id: "msg_3", role: "user", content: "Plain follow-up." },
+          ],
+        },
+      }));
+      expect(nextUserTurn.layers.find((l) => l.id === "story_cards")).toBeUndefined();
+    });
+
+    it("skips story_cards during summary generation (summary: true)", () => {
+      const summaryResult = getSummaryStrategy().assemble(baseContext({
+        preset: { id: "p1", text: "", summary: "Summarize the scene." },
+        chat: {
+          recentMessages: [
+            { id: "msg_1", role: "user", content: "Turn with card.", storyCards: [EVENT_CARD, TAROT_CARD] },
+          ],
+        },
+      }));
+      expect(summaryResult.layers.find((l) => l.id === "story_cards")).toBeUndefined();
+    });
+
+    it("is a byte-identical no-op when storyCards is absent or empty", () => {
+      const withoutField = assemblePrompt(baseContext({
+        chat: { recentMessages: [{ id: "msg_1", role: "user", content: "Hello." }] },
+      }));
+      const withEmpty = assemblePrompt(baseContext({
+        chat: { recentMessages: [{ id: "msg_1", role: "user", content: "Hello.", storyCards: [] }] },
+      }));
+      expect(withEmpty).toEqual(withoutField);
+    });
+  });
 });

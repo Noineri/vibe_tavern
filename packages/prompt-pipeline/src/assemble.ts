@@ -27,7 +27,7 @@ import {
   createRetrievalMemoryLayerId,
   createSummaryMemoryLayerId,
 } from "./prompt-layer-constants.js";
-import { buildRequestInstructionLayer, joinNonEmpty, makeLayer } from "./layer-factory.js";
+import { buildTurnEphemeralLayers, joinNonEmpty, makeLayer } from "./layer-factory.js";
 
 // The generic layer factory (joinNonEmpty/makeLayer) moved to layer-factory.ts
 // (arch-gate file-size ratchet); re-exported so the existing import path from
@@ -989,12 +989,10 @@ function buildLayers(
     layers.push(layer);
   }
 
-  // Request-local one-shot instruction (director message tools DMT-12) — the
-  // build rule lives in layer-factory.ts. Pushed BEFORE the compaction planner
-  // below so its tokens are budgeted, traced, and depth-interleaved like every
-  // ordinary layer.
-  const requestInstructionLayer = buildRequestInstructionLayer(context);
-  if (requestInstructionLayer) layers.push(requestInstructionLayer);
+  // Turn-ephemeral depth-1 layers (Story Deck cards DK-21a + request-local
+  // one-shot instruction DMT-12) live in layer-factory.ts. Pushed BEFORE the
+  // compaction planner so their tokens are budgeted, traced, and interleaved.
+  layers.push(...buildTurnEphemeralLayers(context));
 
   // All non-history layers must exist before planning. The planner measures the
   // exact formatted history suffix, including role labels and separators.
