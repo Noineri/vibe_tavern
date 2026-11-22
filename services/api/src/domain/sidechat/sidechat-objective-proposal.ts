@@ -63,11 +63,13 @@ import {
   EMPTY_AGENT_PLAN,
   EMPTY_STORY_DECK,
   OBJECTIVE_MODE,
+  resolveStoryTarotDeck,
   withStoryClockFields,
   type AgentPlan,
   type AgentPlanOwner,
   type InsightsConfig,
   type StoryDeck,
+  type StoryTarotCard,
   type TrackerTemplate,
 } from "@vibe-tavern/domain";
 import type { Chat, ChatBranch, ExperienceCopilotMessage, ExperienceCopilotThread, Message, MessageVariant } from "@vibe-tavern/db";
@@ -525,16 +527,35 @@ export const SIDECHAT_RECORD_PROPOSAL_REGISTRY: Readonly<
       await requireChatBranch(deps.chats, chatId, branchId);
       const payload = sidechatDeckProposalInputSchema.parse(proposal.payload);
       const deck = (await deps.storyDecks.get(chatId, branchId)) ?? EMPTY_STORY_DECK;
-      // Fresh ids only — the deck twin of the plan event's `task_` + uuid
-      // convention (StoryPlanSync.insertNextEvent): the model's proposed ids
-      // are NEVER reused. Cards keep suit/title/body verbatim.
-      const freshCards = payload.cards.map((card) => ({
-        id: `card_${crypto.randomUUID()}`,
-        suit: card.suit,
-        title: card.title,
-        body: card.body,
-      }));
-      await deps.storyDecks.save(chatId, branchId, { cards: [...deck.cards, ...freshCards] });
+      if (payload.mode === "tarot") {
+        const currentTarot = resolveStoryTarotDeck(deck);
+        const freshTarotCards: StoryTarotCard[] = (payload.tarotCards ?? []).map((card) => ({
+          id: `tarot_${crypto.randomUUID()}`,
+          ...(card.catalogKey ? { catalogKey: card.catalogKey } : {}),
+          name: card.name,
+        }));
+        const nextDeck: StoryDeck = {
+          ...deck,
+          tarot: {
+            ...currentTarot,
+            initialized: true,
+            cards: [...currentTarot.cards, ...freshTarotCards],
+          },
+        };
+        await deps.storyDecks.save(chatId, branchId, nextDeck);
+      } else {
+        // Fresh ids only — the deck twin of the plan event's `task_` + uuid
+        // convention (StoryPlanSync.insertNextEvent): the model's proposed ids
+        // are NEVER reused. Cards keep suit/title/body verbatim, and any
+        // existing Tarot collection or staged state is preserved via `...deck`.
+        const freshCards = (payload.cards ?? []).map((card) => ({
+          id: `card_${crypto.randomUUID()}`,
+          suit: card.suit,
+          title: card.title,
+          body: card.body,
+        }));
+        await deps.storyDecks.save(chatId, branchId, { ...deck, cards: [...deck.cards, ...freshCards] });
+      }
       await ensureStoryPlanEnabled(deps, chatId);
       // No companion — the bare `{ proposal }` response (the objective
       // handler's no-plan convention; the deck has no wire companion slot).

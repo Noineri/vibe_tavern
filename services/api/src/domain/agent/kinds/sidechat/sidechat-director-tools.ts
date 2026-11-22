@@ -79,6 +79,8 @@ import {
 import {
   agentPlanSchema,
   storyCardSchema,
+  storyDeckModeSchema,
+  storyTarotCardSchema,
   type RecordProposal,
 } from "@vibe-tavern/api-contracts";
 import type { TrackerDelegate } from "../../../coauthor/tracker/tracker-delegate.js";
@@ -159,20 +161,43 @@ export const sidechatTrackerProposalInputSchema = z.object({
  *  shape's requirement; the APPLY mints fresh deck ids and never reuses a
  *  proposed one. Exported so the registry's parse gate (a safeParse, the
  *  DMT-22 pattern) pins against the same schema the loop enforces. */
-export const sidechatDeckProposalInputSchema = z.object({
-  cards: z
-    .array(storyCardSchema)
-    .min(1)
-    .describe(
-      "The proposed twist cards, each with its suit, title, body and a throwaway id (ids are NOT kept — fresh deck ids are minted when the user accepts). Propose the whole set you want added, in play order.",
-    ),
-  summary: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe("One line for the user explaining what these twists set up. Omit when the cards speak for themselves."),
-});
+export const sidechatDeckProposalInputSchema = z
+  .object({
+    mode: storyDeckModeSchema
+      .optional()
+      .describe(
+        'Target deck collection: "events" (default — twist cards with suit, title, and body) or "tarot" (setting-themed Tarot cards with evocative names only, no meanings).',
+      ),
+    cards: z
+      .array(storyCardSchema)
+      .min(1)
+      .optional()
+      .describe(
+        'For mode "events" (default): proposed twist cards, each with its suit, title, body and a throwaway id (ids are NOT kept — fresh deck ids are minted when the user accepts). Propose the whole set you want added, in play order.',
+      ),
+    tarotCards: z
+      .array(storyTarotCardSchema)
+      .min(1)
+      .optional()
+      .describe(
+        'For mode "tarot": proposed setting-themed Tarot cards, each with a throwaway id and evocative name (optional catalogKey). Never include interpretations or meanings.',
+      ),
+    summary: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe("One line for the user explaining what these twists or Tarot cards add. Omit when the cards speak for themselves."),
+  })
+  .refine(
+    (data) =>
+      data.mode === "tarot"
+        ? Array.isArray(data.tarotCards) && data.tarotCards.length > 0
+        : Array.isArray(data.cards) && data.cards.length > 0,
+    {
+      message: 'Events proposals require non-empty "cards"; Tarot proposals (mode: "tarot") require non-empty "tarotCards".',
+    },
+  );
 
 /** The chat-side grounding the tracker proposal reads through (structural —
  *  the concrete chat row satisfies it; the derivation stays testable here). */
@@ -333,27 +358,32 @@ export function buildSidechatDirectorTools(input: SidechatDirectorToolsInput): T
 
     [SIDECHAT_PROPOSE_DECK_TOOL_NAME]: tool({
       description:
-        "Propose twist cards for this chat branch's story deck — the deck the user draws from to steer the story. " +
-        "Each card is one twist: its suit (threat, encounter, discovery, mystery or change), a short title, and a body saying what happens when it is played. " +
+        "Propose cards for this chat branch's story deck — either event twist cards (default mode \"events\": suit, title, body) or setting-themed Tarot cards (mode \"tarot\": tarotCards with evocative names only, no meanings). " +
         "This is a PROPOSAL: the user reviews it and decides; the deck changes nothing until they accept it, so never assume the cards were added. " +
         "Propose complete, ready-to-play cards — an empty proposal is refused.",
       inputSchema: sidechatDeckProposalInputSchema,
-      execute: async ({ cards, summary }, options): Promise<RecordProposal> => {
+      execute: async ({ mode, cards, tarotCards, summary }, options): Promise<RecordProposal> => {
+        const isTarot = mode === "tarot";
+        const count = isTarot ? (tarotCards?.length ?? 0) : (cards?.length ?? 0);
         logger.info(
-          "propose_deck IN cards=%d summary=%s",
-          cards.length,
+          "propose_deck IN mode=%s cards=%d summary=%s",
+          isTarot ? "tarot" : "events",
+          count,
           summary === undefined ? "(none)" : "yes",
         );
+        const payload = isTarot
+          ? { mode: "tarot" as const, tarotCards: tarotCards ?? [], ...(summary !== undefined ? { summary } : {}) }
+          : { ...(mode !== undefined ? { mode } : {}), cards: cards ?? [], ...(summary !== undefined ? { summary } : {}) };
         const proposal: RecordProposal = {
           kind: "record",
           id: options.toolCallId,
           recordType: STORY_DECK_RECORD_TYPE,
           op: "update",
           targetId: input.owner.branchId,
-          payload: summary !== undefined ? { cards, summary } : { cards },
+          payload,
           status: "pending",
         };
-        logger.info("propose_deck OK id=%s cards=%d", options.toolCallId, cards.length);
+        logger.info("propose_deck OK id=%s mode=%s cards=%d", options.toolCallId, isTarot ? "tarot" : "events", count);
         return proposal;
       },
     }),

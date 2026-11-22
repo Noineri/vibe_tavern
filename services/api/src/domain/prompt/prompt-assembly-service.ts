@@ -469,12 +469,23 @@ export class PromptAssemblyService {
       windowedMessages.map((message) => message.id),
     );
 
+    // Batch-load bound Story Deck card snapshots for the windowed messages
+    // (Wave 5, DK-21c). Only the trailing user message emits the dedicated
+    // `story_cards` layer inside the pure prompt pipeline; earlier user turns
+    // carry snapshots harmlessly without leaking into prompt layers.
+    const storyCardsByMessage = "storyDecks" in this.stores
+      ? await this.stores.storyDecks.getCardsForMessages(
+          windowedMessages.map((message) => message.id),
+        )
+      : new Map();
+
     const recentMessages = windowedMessages.map((message) => {
       const rolls = diceRollsByMessage.get(message.id);
       const attachments = attachmentsByMessage.get(message.id);
       const reports = attachments
         ?.map(storeAttachmentToReportSnapshot)
         .filter((r): r is NonNullable<typeof r> => r !== null) ?? [];
+      const storyCards = storyCardsByMessage.get(message.id);
       return {
         id: message.id as MessageId,
         role: message.role as 'system' | 'user' | 'assistant' | 'tool',
@@ -482,6 +493,7 @@ export class PromptAssemblyService {
         ...(message.attachmentsJson ? { attachments: promptVisibleAttachmentsOf(message.attachmentsJson) } : {}),
         ...(rolls?.length ? { diceRolls: rolls.map(storeRollToSnapshot) } : {}),
         ...(reports.length ? { experienceReports: reports } : {}),
+        ...(storyCards?.length ? { storyCards } : {}),
       };
     });
     const idleDuration = formatIdleDuration(new Date(), priorUserMessageCreatedAt(branchMessages));

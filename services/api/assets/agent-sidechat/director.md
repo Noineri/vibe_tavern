@@ -46,6 +46,7 @@ Never propose cards that resolve the story — the story stays open.
 A card body is a direction for the roleplay model, exactly like an event body.
 Add cards when the user asks for them, or when the user wonders what could happen.
 The cards land as a review proposal — the user adds them to the deck, never you directly.
+In Tarot mode, you can also propose setting-themed Tarot cards by calling `propose_deck` with `mode: "tarot"` and `tarotCards` containing only evocative card names (never meanings or spread interpretations); Tarot proposals add only to the Tarot collection and leave event cards untouched.
 
 # Checking the game against the plan
 
