@@ -341,7 +341,7 @@ export function StoryDeckView({
                   disabled={tarot.cards.length === 0 || tarotBusy}
                   onChange={handleDrawCountChange}
                   inputTestId="story-tarot-draw-count"
-                  className="w-[104px] shrink-0"
+                  className="w-[104px] max-md:w-[92px] shrink-0"
                 />
               </div>
               <button
@@ -349,7 +349,7 @@ export function StoryDeckView({
                 data-testid="story-tarot-draw-btn"
                 disabled={tarot.cards.length === 0 || tarotBusy}
                 onClick={handleOpenTarotDraw}
-                className={deckButtonCls}
+                className={cn(deckButtonCls, "max-md:whitespace-nowrap")}
               >
                 <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
                 <span>{t("story_tarot_draw_button", { count: effectiveDrawCount })}</span>

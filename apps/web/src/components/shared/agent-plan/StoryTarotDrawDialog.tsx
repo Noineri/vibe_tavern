@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { StoryTarotCard } from "@vibe-tavern/api-contracts";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useT } from "../../../i18n/context.js";
@@ -43,6 +43,7 @@ export function StoryTarotDrawDialog({
   const { t } = useT();
   const isMobile = useIsMobile();
   const cardStyle = useStoryCardStyleStore((s) => s.style);
+  const panelRef = useRef<HTMLDivElement | null>(null);
 
   const [drawn, setDrawn] = useState<StoryTarotCard[]>(cards);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(cards.map((card) => card.id)));
@@ -248,8 +249,19 @@ export function StoryTarotDrawDialog({
           {body}
         </BottomSheet>
       ) : (
-        <Modal open={open} onClose={onClose}>
-          <div className={cn(modalPanelCls, "flex max-h-[calc(100dvh-48px)] w-[min(92vw,760px)] flex-col")}>
+        <Modal
+          open={open}
+          onClose={onClose}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            panelRef.current?.focus();
+          }}
+        >
+          <div
+            ref={panelRef}
+            tabIndex={-1}
+            className={cn(modalPanelCls, "flex max-h-[calc(100dvh-48px)] w-[min(92vw,760px)] flex-col outline-none")}
+          >
             {body}
           </div>
         </Modal>

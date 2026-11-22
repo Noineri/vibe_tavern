@@ -1184,33 +1184,43 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 
 ## StoryDeckView
 
-**File:** `shared/agent-plan/StoryDeckView.tsx` — the story curtain's DECK tab body (DK-6/DK-7/DK-16, mounted by `AgentPlanSection` when the tab strip selects it; data layer in [frontend](./frontend.md#agent-plan-mechanic)).
+**File:** `shared/agent-plan/StoryDeckView.tsx` — the story curtain's DECK tab body (DK-6/DK-7/DK-16, extended for two-mode Events/Tarot in Wave 5 DK-22b, mounted by `AgentPlanSection` when the tab strip selects it; data layer in [frontend](./frontend.md#agent-plan-mechanic)).
 
-- Toolbar carries the title/count (desktop), the compact `#2` Playing / `#3` Engraved `SegmentedControl` appearance switcher (`useStoryCardStyleStore`, persisted in `localStorage` under `vibe-tavern.story-card-style`), draw-random (`story_deck_draw_random`), and refill-from-director (`story_deck_call_director` / short key on phone).
-- True responsive CSS Grid (`grid-cols-[repeat(auto-fill,minmax(min(100%,calc(var(--ui-fs)*11.5)),1fr))] max-md:grid-cols-2`) of `--ui-fs`-scaled `StoryCardFace` cards joined by the matching dashed «+ own card» tile (`story-deck-add-card`); opening delegates to `AgentPlanSection`'s lifted `StoryCardDialog` (`kind: "card" | "draw" | "new"`).
-- Surfaces honest `isLoading` and `error` + `retry` states via `useStoryDeck`; the empty state renders tilted `StoryCardBack` artwork, director refill call (disabled while streaming), and manual card creation without requiring a director.
+- Renders an inner `SegmentedControl` mode switcher (`Events` / `Tarot`) above the deck body (including empty states); switching to Tarot lazily seeds the localized 22 Major Arcana preset via `useStoryDeck.setMode`.
+- Events toolbar carries the title/count (desktop), the independent `#2` Playing / `#3` Engraved `SegmentedControl` appearance switcher (`useStoryCardStyleStore`), draw-random (`story_deck_draw_random`), and refill-from-director (`story_deck_call_director` / short key on phone).
+- Tarot toolbar carries the `22 Major` / `78 Full` preset `SegmentedControl`, the same `#2`/`#3` style switcher, `NumberInput` draw count (default `3`), Draw N button opening `StoryTarotDrawDialog`, director suggestion call (`story_tarot_call_director_message`), and a dynamic suit filter `SegmentedControl` when multiple arcana/suit groups exist.
+- Both modes share the responsive CSS Grid (`grid-cols-[repeat(auto-fill,minmax(min(100%,calc(var(--ui-fs)*11.5)),1fr))] max-md:grid-cols-2`) of `--ui-fs`-scaled `StoryCardFace` / `StoryTarotCardFace` cards with staged badges and a matching dashed add-card tile.
+- Surfaces honest `isLoading` and `error` + `retry` states via `useStoryDeck`; empty states render tilted bespoke `StoryCardBack` artwork, director refill call (disabled while streaming), and manual card creation without requiring a director.
 
 ---
 
 ## StoryCard
 
-**File:** `shared/agent-plan/StoryCard.tsx` + `story-card-artwork.tsx` — twist-card faces, backs, and five-suit artwork (DK-6/DK-16).
+**File:** `shared/agent-plan/StoryCard.tsx` + `story-card-artwork.tsx` — Event and Tarot card faces, bespoke WebP backs, and artwork (DK-6/DK-16 + Wave 5 DK-22b).
 
 - Exported `STORY_CARD_SURFACE_CLS` is the single source of opaque cardstock chrome across all themes for both appearances: `#2` Playing (default, warm ivory cardstock with five high-contrast suit inks) and `#3` Engraved (dark slate cardstock with antique gold double hairline frame and five bespoke thin-line SVG engravings in `story-card-artwork.tsx` keyed exhaustively to `StoryCard["suit"]` with Roman indices `I`–`V`).
-- `STORY_CARD_SUIT_META` is the single suit derivation (`threat` / `encounter` / `discovery` / `mystery` / `change` → i18n label key, glyph, theme token tones, playing ink, and Roman numeral) shared across card faces, `StoryCardDialog`, `AgentPlanPanel` card badges, and `StoryCalendarView`.
+- `STORY_CARD_SUIT_META` is the single suit derivation (`threat` / `encounter` / `discovery` / `mystery` / `change` → i18n label key, glyph, theme token tones, playing ink, and Roman numeral) shared across card faces, `StoryCardDialog`, `StoryCardsPendingChip`, `message-meta/story-cards.tsx`, `AgentPlanPanel` card badges, and `StoryCalendarView`.
+- `StoryTarotCardFace` renders the 27 bundled Gothic-arch WebP engravings (`/story-cards/*.webp`, CSS-tinted crimson for `#2` and antique gold for `#3`), localized pips, `staged`/`selected` states, and names-only titles; `StoryCardBack` renders `/story-cards/back-{playing,engraved}.webp` across `sm`, `grid`, and `big` sizes.
 - `StoryCardFace` isolates its stacking context (`isolate`), centers the suit header and `font-body` title while keeping card prose left-aligned, scales grid faces with `--ui-fs`, clamps `sm` proposal previews to two lines, and marks model text `translate="yes"`.
 
 ---
 
-## StoryCardDialog
+## StoryCardDialog & StoryTarotDrawDialog
 
-**File:** `shared/agent-plan/StoryCardDialog.tsx` + `story-card-dialog-surface.tsx` — unified single-card surface across all four entry modes (`proposal`, `view`, `new`, `draw`) and both responsive shells (DK-17b, post-DK-18 play refresh, DK-19 focus fix).
+**Files:** `shared/agent-plan/StoryCardDialog.tsx`, `story-card-dialog-surface.tsx`, `story-tarot-card-dialog-surface.tsx`, and `StoryTarotDrawDialog.tsx` — unified single-card surface across Event (`proposal`, `view`, `new`, `draw`) and Tarot (`tarot-card`, `tarot-new`, `tarot-proposal`) modes plus the multi-card Tarot draw overlay (DK-17b–DK-19, Wave 5 DK-22b).
 
-- Renders only the painted card surface (no double `modalPanelCls` framing, external headings, or outer modal footers): desktop `Modal` (passing `onOpenAutoFocus` to focus the dialog container in `proposal` and face-down `draw` modes so the corner close tooltip does not auto-open or swallow `Escape`) ↔ phone `BottomSheet appearance="card" dirty={dirty}`.
-- Single draft across inline controls: compact suit `DropdownSelect`, hover/mobile inline pencils switching title (`TextInput`) and body (`AutoTextarea`) in place, `ScrollArea` body for long text, borderless suit-glyph Play trigger (disabled with `story_deck_dialog_save_first` while new or dirty), read-only `proposal` footer note (`story_deck_proposal_read_only_note`, skipping `GET /deck`), and newly saved cards staying open in `view`.
-- Draw mode waits for persisted deck resolution before picking/flipping (R19), flips after ~450 ms (instant under `prefers-reduced-motion`), and shares the exact same play/confirm surface.
-- All four confirmations (`ConfirmCloseModal` for dirty close, `DestructiveConfirmModal` for inline discard and remove, calm `DestructiveConfirmModal` for 409 `StoryDeckForeignGoalsError` retry with `{ replaceForeignGoals: true }`) mount once above the shells with `getTopmostOverlayPortal()` top-layer `Escape` isolation.
-- Successful play triggers immediate `refreshAgentPlan` (inside `useStoryDeck.play`), shows `story_deck_played_notice` toast, refreshes the active chat snapshot (`fetchChatAction`), switches the curtain to the Events tab, and closes the dialog.
+- Single cards render only the painted card surface (desktop `Modal` with `onOpenAutoFocus` ↔ phone `BottomSheet appearance="card" dirty={dirty}`): primary big-emblem click stages/unstages the card for the next RP reply (`stageCard`/`unstageCard`), while Event cards expose a secondary bottom-bar «Send to story plan» trigger (`playToPlan` + 409 `StoryDeckForeignGoalsError` confirm + Events tab switch).
+- `StoryTarotDrawDialog` renders a responsive multi-card Tarot spread (`Modal` with `modalPanelCls` on desktop ↔ `BottomSheet` on phone) with per-card selection toggles, «Show backs / Reveal cards» flip control, local unique redraw, zero-write «Return to deck», and «Apply (N)» staging all selected Tarot cards.
+- All confirmations (`ConfirmCloseModal` for dirty close, `DestructiveConfirmModal` for inline discard, remove, and 409 foreign-goals retry) mount once above the shells with `getTopmostOverlayPortal()` top-layer `Escape` isolation.
+
+---
+
+## StoryCardsPendingChip & User Message-Meta Chip
+
+**Files:** `chat/StoryCardsPendingChip.tsx` and `chat/message-meta/story-cards.tsx` (Wave 5 DK-22c).
+
+- `StoryCardsPendingChip` docks inside `PlayMode`'s shared launcher bar beside `DicePanel` and `ExperienceLauncher`, returns `null` with zero fetches when `storyPlanEnabled` is off or `staged` is empty, and opens a desktop Radix `Popover` / mobile `BottomSheet` listing armed Event & Tarot cards with kind/suit badges, per-card `×` removal, and «Clear all».
+- `message-meta/story-cards.tsx` registers `story-cards` (`order: 7`, `roles: ["user"]`) via `message-meta/badges.tsx` and renders frozen `ctx.storyCards` snapshots (populated from `PendingUserMessage` while streaming and `MessageDto.storyCards` after commit) in a read-only desktop `Popover` / mobile `BottomSheet`.
 
 ---
 
@@ -1233,7 +1243,7 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 - The Objective card is the fork source: it is itself fork #1 of the shell's `RecordProposalFallbackCard`, carries the fork count (`forks: 4`) in its header, and each fork's header carries its own correspondence map (the house fork rule).
 - The StoryPlan card shows the model's summary, the proposed events as a pure diff by id against the stored branch plan (new / changed / removed markers, the current event's body), the goals-replacement warning only when Accept will replace goals not from the plan, and the auto-check toggle (only while the tracker's frequency is 0, off by default, sent with Accept); Accept refreshes the active chat snapshot (`fetchChatAction`) so auto-enabled `storyPlanEnabled: true` appears immediately.
 - The TrackerScene card shows the generated scene half through the shared `TrackerTemplateSchemaPreview` — the objective half never rides it (goals come from the plan).
-- The StoryDeck card renders proposed cards as a responsive `ScrollArea` fan of clickable `StoryCardFace size="sm"` buttons (vertical wrap on desktop, horizontal scroll on phone) opening shared `StoryCardDialog` in read-only `proposal` preview mode without triggering `GET /deck`; Accept resolves through the shared apply route, calls `refreshStoryDeck`, and refreshes the chat snapshot via `fetchChatAction` so auto-enabled `storyPlanEnabled: true` surfaces without reloading.
+- The StoryDeck card renders proposed Event cards (`StoryCardFace size="sm"`) or Wave 5 Tarot cards (`StoryTarotCardFace size="sm"` + Tarot badge) as a responsive `ScrollArea` fan of clickable buttons (vertical wrap on desktop, horizontal scroll on phone) opening shared `StoryCardDialog` in read-only `proposal` / `tarot-proposal` preview mode without triggering `GET /deck`; Accept resolves through the shared apply route, calls `refreshStoryDeck`, and refreshes the chat snapshot via `fetchChatAction` so auto-enabled `storyPlanEnabled: true` surfaces without reloading.
 - The Objective card itself gained a plan mode (R3): while the active branch plan has events it retitles («New story-plan event», «will go next, after …») and Accept inserts the goal as the next plan event; with no plan events it is exactly the original goal card.
 
 ---

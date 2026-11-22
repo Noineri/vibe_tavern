@@ -28,7 +28,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock 
 import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
-import type { AgentPlan } from "@vibe-tavern/api-contracts";
+import { brandId, normalizeInsightsConfig, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
+import type { AgentPlan, StoryDeck } from "@vibe-tavern/api-contracts";
+import { wireChat } from "../../../../test/wire-fixtures.js";
+import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 
 useDomEnv();
 const { fireEvent, render, waitFor } = await import("@testing-library/react");
@@ -46,9 +49,11 @@ const { useStoryCurtainTabStore } = await import("../../../stores/story-curtain-
 
 let AgentPlanSection: typeof import("./AgentPlanSection.js").AgentPlanSection;
 let StoryCardDialog: typeof import("../agent-plan/StoryCardDialog.js").StoryCardDialog;
+let StoryCardsPendingChip: typeof import("../../chat/StoryCardsPendingChip.js").StoryCardsPendingChip;
 beforeAll(async () => {
   ({ AgentPlanSection } = await import("./AgentPlanSection.js"));
   ({ StoryCardDialog } = await import("../agent-plan/StoryCardDialog.js"));
+  ({ StoryCardsPendingChip } = await import("../../chat/StoryCardsPendingChip.js"));
 });
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -62,7 +67,7 @@ const PLAN: AgentPlan = {
     { id: "next", title: "House rules", body: "", status: "pending" },
   ],
 };
-const DECK = {
+const DECK: StoryDeck = {
   cards: [
     { id: "k1", suit: "threat", title: "Vet visit", body: "The neighbor already rings the doorbell." },
     { id: "k2", suit: "discovery", title: "A collar with an address", body: "Engraved with another city." },
@@ -70,7 +75,7 @@ const DECK = {
 };
 
 const plansByBranch = new Map<string, AgentPlan>();
-const decksByBranch = new Map<string, { cards: Array<{ id: string; suit: string; title: string; body: string }> }>();
+const decksByBranch = new Map<string, StoryDeck>();
 const foreignGoalsBranches = new Set<string>();
 const playRequests: Array<{ branchId: string; cardId: string; replaceForeignGoals?: boolean }> = [];
 const originalFetch = globalThis.fetch;
@@ -134,10 +139,8 @@ beforeEach(() => {
     if (/\/deck$/.test(path)) {
       const branchId = path.split("/branches/")[1]?.split("/")[0] ?? "";
       if (method === "PUT") {
-        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
-          cards?: Array<{ id: string; suit: string; title: string; body: string }>;
-        };
-        const nextDeck = { cards: parsed.cards ?? [] };
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { deck?: StoryDeck; cards?: StoryDeck["cards"] };
+        const nextDeck: StoryDeck = parsed.deck ?? { cards: parsed.cards ?? [] };
         decksByBranch.set(branchId, nextDeck);
         return new Response(JSON.stringify({ deck: nextDeck }), {
           status: 200,
@@ -500,5 +503,71 @@ describe("AgentPlanSection — ancestor-mounted portals, Escape & confirmations 
     fireEvent.keyDown(document.body, { key: "Escape" });
     await waitFor(() => expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("collapsed"));
     view.unmount();
+  });
+
+  it("Wave 5 DK-23: stage Event card + switch to Tarot + draw/apply stacks onto StoryCardsPendingChip while keeping curtain open", async () => {
+    const chatId = "scu-chat-w5";
+    const branchId = "scu-b-w5";
+    plansByBranch.set(branchId, PLAN);
+    decksByBranch.set(branchId, DECK);
+    useSnapshotStore.getState().ingestSnapshot({
+      activeChat: wireChat({
+        id: brandId<ChatId>(chatId),
+        activeBranchId: brandId<ChatBranchId>(branchId),
+        insightsConfig: normalizeInsightsConfig({ storyPlanEnabled: true }),
+      }),
+    });
+
+    try {
+      const view = render(
+        <>
+          <AgentPlanSection owner={{ kind: "chatBranch", chatId, branchId }} locked={false} />
+          <StoryCardsPendingChip docked />
+        </>,
+      );
+
+      await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("The fridge raid"));
+      expect(view.queryByTestId("story-cards-pending-trigger")).toBeNull();
+
+      // Open curtain -> switch to Deck -> open first event card -> primary "Play on next reply".
+      fireEvent.click(view.getByTestId("agent-plan-toggle"));
+      await waitFor(() => view.getByTestId("story-curtain-tabs"));
+      fireEvent.click(radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))!);
+      const eventCards = await waitFor(() => view.getAllByTestId("story-card"));
+      fireEvent.click(eventCards[0]!);
+      await waitFor(() => view.getByTestId("story-card-dialog"));
+      fireEvent.click(view.getByTestId("story-card-dialog-play"));
+
+      await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
+      // Pending chip surfaces immediately without mutating Story Plan or collapsing the curtain.
+      await waitFor(() => view.getByTestId("story-cards-pending-trigger"));
+      expect(playRequests).toHaveLength(0);
+      expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+      // Switch deck mode to Tarot -> lazy 22 Major init updates Deck tab count to 22.
+      fireEvent.click(view.getByRole("radio", { name: "story_deck_mode_tarot" }));
+      await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(22));
+      expect(
+        radioButtons(view).find((s) => s.textContent?.includes("story_deck_tab_deck"))?.textContent,
+      ).toContain("22");
+
+      // Draw 3 -> StoryTarotDrawDialog opens above curtain -> Apply stacks 3 Tarot cards onto the 1 Event card.
+      fireEvent.click(view.getByTestId("story-tarot-draw-btn"));
+      await waitFor(() => view.getByTestId("story-tarot-draw-dialog"));
+      fireEvent.click(view.getByTestId("story-tarot-draw-apply"));
+      await waitFor(() => expect(view.queryByTestId("story-tarot-draw-dialog")).toBeNull());
+      expect(view.getByTestId("agent-plan-panel").getAttribute("data-state")).toBe("expanded");
+
+      // Open pending chip Popover -> 4 stacked rows (1 event + 3 tarot).
+      fireEvent.click(view.getByTestId("story-cards-pending-trigger"));
+      await waitFor(() => view.getByTestId("story-cards-pending-popover"));
+      const rows = view.getAllByTestId("story-cards-pending-row");
+      expect(rows).toHaveLength(4);
+      expect(rows.filter((r) => r.getAttribute("data-card-kind") === "event")).toHaveLength(1);
+      expect(rows.filter((r) => r.getAttribute("data-card-kind") === "tarot")).toHaveLength(3);
+      view.unmount();
+    } finally {
+      useSnapshotStore.setState({ activeChat: null, activeBranch: null });
+    }
   });
 });
