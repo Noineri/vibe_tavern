@@ -117,8 +117,20 @@ export function AgentMessageList({
   const liveAsk = useMemo(() => model.atThreadHead ? selectAgentLiveAsk({ feed, activities,
     messages: pageWindows?.at(-1)?.messages ?? messages, pendingAskAnswer, isSending }) : null,
     [feed, activities, messages, pendingAskAnswer, isSending, model.atThreadHead, pageWindows]);
-  const anchorCtx = useMemo(() => buildAgentAnchorContext({ kind, threadId, liveAsk, lastActivityId, isSending: isSending || !model.atThreadHead, onAnswer, pendingAskAnswer, pendingPermissionAnswer }),
-    [kind, threadId, liveAsk, lastActivityId, isSending, onAnswer, pendingAskAnswer, pendingPermissionAnswer, model.atThreadHead]);
+  const anchorCtx = useMemo(() => buildAgentAnchorContext({
+    kind, threadId, liveAsk, lastActivityId, isSending: isSending || !model.atThreadHead, onAnswer, pendingAskAnswer, pendingPermissionAnswer,
+    onProposalResolved: (toolCallId) => {
+      if (!paging) return;
+      // Resolution edits a persisted tool row, not just the live activity.
+      // Use the assistant-edit invalidation path even for an older window.
+      const row = messages.find((message) => message.role === "tool" && message.toolCallId === toolCallId);
+      if (row) {
+        paging.applyLocalOutcome({ editedMessageIds: [row.id] });
+        paging.loadAround(row.id);
+      }
+      paging.refresh();
+    },
+  }), [kind, threadId, liveAsk, lastActivityId, isSending, onAnswer, pendingAskAnswer, pendingPermissionAnswer, model.atThreadHead, messages, paging]);
   const host = useMemo(() => {
     try { return getAgentHost(kind); } catch { return undefined; }
   }, [kind]);

@@ -4,7 +4,7 @@ import { brandId, normalizeInsightsConfig, type CharacterId, type ChatBranchId, 
 import type { ChatGenerationOperation } from "@vibe-tavern/api-contracts";
 import type { AppSnapshot, ProviderProfileRecord } from "../api/types.js";
 import { useDomEnv } from "../../test/dom-env.js";
-import { wireBranch, wireCharacter, wireChat, wireMessage } from "../../test/wire-fixtures.js";
+import { wireBranch, wireCharacter, wireChat, wireMessage, wireVariant } from "../../test/wire-fixtures.js";
 import { testFetch } from "@vibe-tavern/test-fetch";
 
 useDomEnv();
@@ -17,10 +17,12 @@ const { useCoauthorTurnStore } = await import("../stores/coauthor-turn-store.js"
 const { useProviderStore } = await import("../stores/provider-store.js");
 const { useProviderDataStore } = await import("../stores/provider-data-store.js");
 const { useGenerationQueueStore } = await import("../stores/generation-queue-store.js");
+const { useChatRunActivityStore } = await import("../stores/chat-run-activity-store.js");
+const { useIsStreamingTarget } = await import("../stores/chat-selectors.js");
 const { cancelQueueJob } = await import("./use-generation-queue.js");
 
 const originalFetch = globalThis.fetch;
-const stores = [useChatStore, useSnapshotStore, useCoauthorTurnStore, useProviderStore, useProviderDataStore, useGenerationQueueStore] as const;
+const stores = [useChatStore, useSnapshotStore, useCoauthorTurnStore, useProviderStore, useProviderDataStore, useGenerationQueueStore, useChatRunActivityStore] as const;
 // Each store's own closure preserves its type; no process-global reset leaks.
 const restores = stores.map((store) => {
   const state = store.getState();
@@ -107,6 +109,7 @@ function setup(mode: "rp" | "coauthor", operation: ChatGenerationOperation) {
   useProviderDataStore.setState({ profiles: [{ id: "provider", isActive: true, defaultModel: "model" } as ProviderProfileRecord] });
   useProviderStore.setState((s) => ({ connection: { ...s.connection, streamResponse: true } }));
   useGenerationQueueStore.setState({ jobsByChat: {}, recordsByChat: {}, batchesByChat: {} });
+  useChatRunActivityStore.setState({ running: {}, ready: {} });
   const h = {
     requests, readers, context, unmount: undefined as (() => void) | undefined,
     mount() {
@@ -120,8 +123,8 @@ function setup(mode: "rp" | "coauthor", operation: ChatGenerationOperation) {
     delaySnapshot(fn: () => Promise<Response>) { snapshotOverride = fn; },
     delayReplay(barrier: Promise<void>) { replayBarrier = barrier; },
     loseRetainedRun() { noRetainedRun = true; },
-    finish(cancelled = false) {
-      active = false; current = snapshot(A, mode, cancelled ? "Partial reply" : "Final reply");
+    finish(cancelled = false, finalSnapshot?: AppSnapshot) {
+      active = false; current = finalSnapshot ?? snapshot(A, mode, cancelled ? "Partial reply" : "Final reply");
       for (const reader of readers) if (!reader.closed) {
         send(reader, cancelled ? "abort" : "finish", cancelled ? { partialLength: 13 } : { finishReason: "stop" });
         reader.writer.close(); reader.closed = true;
@@ -335,5 +338,95 @@ test("a run disappearing between discovery and GET settles from the canonical sn
     expect(useChatStore.getState().generations[A]?.isSending).toBe(false);
     expect(h.requests.filter((request) => request.startsWith("POST"))).toEqual([]);
     expect(h.readers).toHaveLength(0);
+  });
+});
+
+test("a sidechat-started swipe wakes the idle chat, exposes its streaming target and refreshes variants without navigation", async () => {
+  await fixture("rp", { operation: "regenerate", messageId: "assistant" }, async (h) => {
+    h.setActive(false); h.mount();
+    await waitFor(() => expect(h.requests).toContain(`GET /api/chats/${A}`));
+    const target = renderHook(() => useIsStreamingTarget("assistant"));
+    try {
+      expect(target.result.current).toBe(false);
+      await act(async () => { h.setActive(true); useChatRunActivityStore.getState().setRunning(A, true); });
+      await waitFor(() => expect(target.result.current).toBe(true));
+      expect(useChatStore.getState().generations[A]?.context).toEqual(h.context);
+      expect(useChatStore.getState().draft).toBe("Keep my draft");
+      const final = snapshot(A, "rp", "Directed swipe");
+      final.messages = final.messages!.map((message) => message.id === "assistant" ? {
+        ...message, selectedVariantIndex: 1,
+        variants: [wireVariant("assistant", 0, { content: "Old assistant" }), wireVariant("assistant", 1, { content: "Directed swipe", isSelected: true })],
+      } : message);
+      await act(async () => { h.finish(false, final); useChatRunActivityStore.getState().setRunning(A, false); });
+      await waitFor(() => expect(target.result.current).toBe(false));
+      const stored = useSnapshotStore.getState().messagesById.assistant;
+      expect(stored?.content).toBe("Directed swipe");
+      expect(stored?.selectedVariantIndex).toBe(1);
+      expect(stored?.variants.map((variant) => variant.content)).toEqual(["Old assistant", "Directed swipe"]);
+      expect(h.readers).toHaveLength(1);
+      expect(h.requests.filter((request) => request.startsWith("POST"))).toEqual([]);
+    } finally { target.unmount(); }
+  });
+});
+
+test("a sidechat-started swipe uses the ordinary Stop and persists partial output before clearing busy state", async () => {
+  await fixture("rp", { operation: "regenerate", messageId: "assistant" }, async (h) => {
+    h.setActive(false); const hook = h.mount();
+    await waitFor(() => expect(h.requests).toContain(`GET /api/chats/${A}`));
+    await act(async () => { h.setActive(true); useChatRunActivityStore.getState().setRunning(A, true); });
+    await waitFor(() => expect(useChatStore.getState().generations[A]?.context).toEqual(h.context));
+    await act(async () => { hook.result.current.handleCancelGeneration(); hook.result.current.handleCancelGeneration(); });
+    expect(h.requests.filter((request) => request.endsWith("/stop"))).toHaveLength(1);
+    expect(useChatStore.getState().generations[A]?.isSending).toBe(true);
+    expect(useChatStore.getState().generations[A]?.abortController?.signal.aborted).toBe(false);
+    await act(async () => { h.finish(true); useChatRunActivityStore.getState().setRunning(A, false); });
+    await waitFor(() => expect(useChatStore.getState().generations[A]?.isSending).toBe(false));
+    expect(useSnapshotStore.getState().messagesById.assistant?.content).toBe("Partial reply");
+  });
+});
+
+test("a lifecycle wake retained during a local reader attaches the next run after local settlement", async () => {
+  await fixture("rp", { operation: "regenerate", messageId: "assistant" }, async (h) => {
+    h.mount();
+    await waitFor(() => expect(h.readers).toHaveLength(1));
+    await act(async () => {
+      h.finish(); h.nextRun();
+      useChatRunActivityStore.getState().setRunning(A, true);
+    });
+    await waitFor(() => expect(h.readers).toHaveLength(2));
+    expect(useChatStore.getState().generations[A]?.context?.runId).toBe("run-b");
+    expect(h.requests.filter((request) => request.startsWith("POST"))).toEqual([]);
+    await act(async () => { h.finish(); useChatRunActivityStore.getState().setRunning(A, false); });
+    await waitFor(() => expect(useChatStore.getState().generations[A]?.isSending).toBe(false));
+  });
+});
+
+test("a swipe finishing before lifecycle discovery still refreshes the selected variant", async () => {
+  await fixture("rp", { operation: "regenerate", messageId: "assistant" }, async (h) => {
+    h.setActive(false); h.mount();
+    await waitFor(() => expect(h.requests).toContain(`GET /api/chats/${A}`));
+    await act(async () => {
+      h.finish();
+      useChatRunActivityStore.getState().setRunning(A, true);
+      useChatRunActivityStore.getState().setRunning(A, false);
+    });
+    await waitFor(() => expect(useSnapshotStore.getState().messagesById.assistant?.content).toBe("Final reply"));
+    expect(h.readers).toHaveLength(0);
+    expect(useChatStore.getState().draft).toBe("Keep my draft");
+  });
+});
+
+test("a background run lifecycle never attaches over the visible chat", async () => {
+  await fixture("rp", { operation: "regenerate", messageId: "assistant" }, async (h) => {
+    useChatStore.setState({ activeChatId: B });
+    useSnapshotStore.getState().ingestSnapshot(snapshot(B, "rp", "Other chat"));
+    h.setActive(false); h.mount();
+    await waitFor(() => expect(h.requests).toContain(`GET /api/chats/${B}`));
+    const before = h.requests.length;
+    await act(async () => { h.setActive(true); useChatRunActivityStore.getState().setRunning(A, true); });
+    expect(h.requests).toHaveLength(before);
+    expect(h.readers).toHaveLength(0);
+    expect(useSnapshotStore.getState().activeChat?.id).toBe(B);
+    expect(useSnapshotStore.getState().messagesById.assistant?.content).toBe("Other chat");
   });
 });
