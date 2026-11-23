@@ -443,23 +443,33 @@ export function AgentPlanPanel({
     : flashing ? t("agent_plan_story_flash_done", { title: flashTitle })
       : current ? current.title : t("agent_plan_story_done");
 
-  // The constant h-11 anchor reserves the collapsed handle's clearance;
+  // The constant h-11 anchor reserves the collapsed floating pill's clearance;
   // its absolutely positioned curtain and handle never shift the feed on open.
   // Center the mockup's 780px maximum with 8px phone / 24px desktop gutters.
+  const dragging = curtainResize?.dragging ?? false;
   return (
     <TooltipProvider>
       <div data-testid="agent-plan-panel" data-state={open ? "expanded" : "collapsed"} ref={rootRef} className="relative mx-auto h-11 w-[calc(100%-16px)] max-w-[780px] md:w-[calc(100%-48px)]">
-        <div className="absolute inset-x-0 top-0 z-30 flex flex-col items-center">
+        <div
+          className="absolute inset-x-0 top-0 z-30 flex flex-col items-center"
+          style={open ? { clipPath: "inset(0px -48px -48px -48px)" } : undefined}
+        >
           {/* Presence animates 0 to the clamped height in both directions; a CSS
               transition on a conditionally mounted full-height div cannot open.
-              Dragging and reduced motion bypass the tween, never the bounds. */}
+              Dragging and reduced motion bypass the tween, never the bounds.
+              `pb-7` reserves the 28px bottom lip inside the curtain so the
+              integrated open handle sits flush at the bottom edge with 0px
+              protrusion over chat prose and zero overlap with scrolled items. */}
           <AnimatedDisclosure
             open={open}
             expandedHeight={curtainResize?.height ?? 460}
-            transition={{ duration: reducedMotion || curtainResize?.dragging ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] }}
+            transition={{ duration: reducedMotion || dragging ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] }}
             data-testid="agent-plan-curtain"
             style={{ maxHeight: "var(--story-curtain-available-height, 60vh)" }}
-            className="glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg shadow-[var(--shadow-md)]"
+            className={cn(
+              "glass-blur-under flex w-full min-w-0 flex-col overflow-hidden rounded-b-2xl border border-t-0 border-border2 bg-glass-bg pb-7 shadow-[var(--shadow-md)]",
+              dragging && "border-b-accent/60",
+            )}
           >
             {curtainTabs}
             <ScrollArea scrollbarSize="thin" data-testid="agent-plan-curtain-scroll" className="min-h-0 flex-1" contentClassName="flex flex-col gap-1 px-4 py-4 md:px-5 md:py-5">
@@ -511,13 +521,13 @@ export function AgentPlanPanel({
             </ScrollArea>
           </AnimatedDisclosure>
           <CustomTooltip content={summary}>
-            {/* The pill is both the resize grab (pointer drag with a 6px
-                threshold) and the click toggle, so both handlers share it.
-                Flash tints use a before layer: background utilities resolve by
-                stylesheet order, not class-string order. The exclusive tone
-                conditions keep exactly one flash tint live at a time.
-                Clip the glass pseudo-layer to the pill's rounded border;
-                without overflow-hidden its rectangular fill leaks at rest. */}
+            {/* Single persistent handle across collapsed (Closed B floating pill)
+                and expanded (Variant 1 integrated bottom lip) so focus, keyboard
+                resize, and pointer drag never detach across state flips.
+                No transition utility on the button itself (reduced-motion flash
+                tone swaps stay instant); subtle hover/drag transitions live on
+                the inner lip elements. Clip glass/flash pseudo-layers via
+                overflow-hidden to rounded-full (closed) / rounded-b-2xl (open). */}
             <button
               type="button"
               data-testid="agent-plan-toggle"
@@ -525,19 +535,71 @@ export function AgentPlanPanel({
               onClick={() => setOpen(!open)}
               aria-label={open && curtainResize ? `${t("story_curtain_handle_collapse_aria")}. ${t("story_curtain_resize_aria")}: ${curtainResize.height}px` : t(open ? "story_curtain_handle_collapse_aria" : "story_curtain_handle_expand_aria")}
               aria-expanded={open}
-              className={cn("glass-blur-under relative flex min-h-11 max-w-[440px] overflow-hidden cursor-ns-resize touch-none items-center justify-center gap-2 rounded-b-[22px] border border-t-0 border-border2 bg-glass-bg px-5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 after:pointer-events-none after:absolute after:bottom-1 after:left-1/2 after:h-[2px] after:w-[26px] after:-translate-x-1/2 after:rounded-full after:bg-border2", open ? "w-[130px]" : "w-full", flashing && !accentFlash && "text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-success-dim", accentFlash && "text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-b-[22px] before:bg-accent-dim")}
+              className={cn(
+                "group/lip relative flex touch-none items-center justify-center overflow-hidden font-ui text-[calc(var(--ui-fs)-3px)] text-t3",
+                open
+                  ? "-mt-7 z-10 h-7 w-full cursor-ns-resize rounded-b-2xl border-0 bg-transparent"
+                  : "glass-blur-under mt-2 h-[30px] max-md:mt-1.5 max-md:h-8 w-auto max-w-[440px] cursor-pointer gap-2 rounded-full border border-border bg-glass-bg px-3.5 opacity-80 shadow-[var(--shadow-sm)] hover:border-accent/45 hover:bg-s2 hover:text-t1 hover:opacity-100 focus-visible:border-accent/45 focus-visible:text-t1 focus-visible:opacity-100",
+                flashing && !accentFlash && (open
+                  ? "text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-b-2xl before:bg-success-dim"
+                  : "opacity-100 text-success-text before:pointer-events-none before:absolute before:inset-0 before:rounded-full before:bg-success-dim"),
+                accentFlash && (open
+                  ? "text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-b-2xl before:bg-accent-dim"
+                  : "opacity-100 text-accent-t before:pointer-events-none before:absolute before:inset-0 before:rounded-full before:bg-accent-dim"),
+              )}
             >
-              {!open && <>
-                {stateLabel === null && <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
-                {stateLabel === null && !flashing && !accentFlash && current?.cardSuit !== undefined && (
-                  <span data-testid="story-curtain-card-icon" aria-hidden="true" className="shrink-0 text-accent-t [&_svg]:h-3.5 [&_svg]:w-3.5">
-                    <Ic.cards />
+              {!open ? (
+                <>
+                  {stateLabel === null && <NodeGlyph status={flashing ? "completed" : summaryStatus} />}
+                  {stateLabel === null && !flashing && !accentFlash && current?.cardSuit !== undefined && (
+                    <span data-testid="story-curtain-card-icon" aria-hidden="true" className="shrink-0 text-accent-t [&_svg]:h-3.5 [&_svg]:w-3.5">
+                      <Ic.cards />
+                    </span>
+                  )}
+                  <span translate="yes" className="min-w-0 truncate">{summary}</span>
+                  {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
+                  <Chevron open={false} />
+                </>
+              ) : (
+                <>
+                  <span
+                    className={cn(
+                      "relative inline-flex h-4 items-center justify-center rounded-full px-2.5 transition-all duration-150",
+                      !dragging && "group-hover/lip:bg-t1/[0.06] group-hover/lip:px-4 group-focus-visible/lip:bg-t1/[0.06] group-focus-visible/lip:px-4",
+                    )}
+                  >
+                    <span
+                      data-testid="agent-plan-lip-bar"
+                      className={cn(
+                        "h-[3px] rounded-full transition-all duration-150",
+                        dragging
+                          ? "w-14 bg-accent opacity-100"
+                          : "w-9 bg-border2/80 opacity-75 group-hover/lip:w-4 group-hover/lip:opacity-0 group-focus-visible/lip:w-4 group-focus-visible/lip:opacity-0",
+                      )}
+                    />
+                    <span
+                      className={cn(
+                        "absolute flex items-center justify-center transition-all duration-150",
+                        dragging
+                          ? "opacity-0"
+                          : "translate-y-0.5 text-t2 opacity-0 group-hover/lip:translate-y-0 group-hover/lip:text-t1 group-hover/lip:opacity-100 group-focus-visible/lip:translate-y-0 group-focus-visible/lip:text-t1 group-focus-visible/lip:opacity-100",
+                      )}
+                    >
+                      <Chevron open={true} />
+                    </span>
                   </span>
-                )}
-                <span translate="yes" className="min-w-0 truncate">{summary}</span>
-                {stateLabel === null && <span className="shrink-0 tabular-nums text-t4">· {remaining} {t("agent_plan_remaining")}</span>}
-              </>}
-              <Chevron open={open} />
+                  <span
+                    aria-hidden="true"
+                    data-testid="agent-plan-lip-seam"
+                    className={cn(
+                      "pointer-events-none absolute inset-x-6 bottom-0 h-[2px] rounded-full bg-accent transition-all duration-150",
+                      dragging
+                        ? "scale-x-100 opacity-95"
+                        : "scale-x-[0.35] opacity-0 group-hover/lip:scale-x-[0.55] group-hover/lip:opacity-40 group-focus-visible/lip:scale-x-[0.55] group-focus-visible/lip:opacity-45",
+                    )}
+                  />
+                </>
+              )}
             </button>
           </CustomTooltip>
         </div>

@@ -180,17 +180,32 @@ describe("AgentPlanPanel — curtain presentation (DR-9)", () => {
     expect(getByTestId("agent-plan-premise")).toBeDefined();
   });
 
-  it("clips the glass underlayer to the rounded handle in every tone and open state", async () => {
+  // behavior change: was → hanging rounded-b-[22px] chin in both open and
+  // closed states, now → floating rounded-full pill (Closed B) when collapsed
+  // and integrated rounded-b-2xl bottom lip (Variant 1, 0px protrusion) when
+  // expanded (owner choice 2026-11-23).
+  it("clips the glass/flash underlayer to the floating pill (closed) and integrated bottom lip (open) in every tone", async () => {
     const view = renderCurtain();
     for (const flashTone of [undefined, "success", "accent"] as const) {
       view.rerender(<AgentPlanPanel plan={PLAN} onOpenEditor={mock()} locked={false} presentation="curtain" flashTitle={flashTone === undefined ? undefined : "Event updated"} flashTone={flashTone} />);
       const handle = view.getByTestId("agent-plan-toggle");
-      for (const open of [true, false]) {
-        expect(handle.classList.contains("rounded-b-[22px]")).toBe(true);
-        expect(handle.classList.contains("overflow-hidden")).toBe(true);
-        fireEvent.click(handle);
-        expect(handle.getAttribute("aria-expanded")).toBe(String(open));
-      }
+      // Closed: floating rounded-full pill with clipped glass underlayer.
+      expect(handle.classList.contains("rounded-full")).toBe(true);
+      expect(handle.classList.contains("overflow-hidden")).toBe(true);
+      expect(handle.classList.contains("glass-blur-under")).toBe(true);
+      expect(view.queryByTestId("agent-plan-lip-bar")).toBeNull();
+
+      // Open: integrated bottom lip flush inside the curtain's rounded-b-2xl edge.
+      fireEvent.click(handle);
+      expect(handle.getAttribute("aria-expanded")).toBe("true");
+      expect(handle.classList.contains("rounded-b-2xl")).toBe(true);
+      expect(handle.classList.contains("overflow-hidden")).toBe(true);
+      expect(view.getByTestId("agent-plan-lip-bar")).toBeDefined();
+      expect(view.getByTestId("agent-plan-lip-seam")).toBeDefined();
+
+      // Back to closed.
+      fireEvent.click(handle);
+      expect(handle.getAttribute("aria-expanded")).toBe("false");
       await waitFor(() => expect(view.queryByTestId("agent-plan-curtain")).toBeNull());
     }
   });
