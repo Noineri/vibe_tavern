@@ -166,6 +166,21 @@ afterAll(() => {
   else Reflect.deleteProperty(window, "matchMedia");
 });
 
+async function pickDropdownOption(
+  view: { baseElement: HTMLElement; getByTestId: (id: string) => HTMLElement },
+  triggerTestId: string,
+  optionText: string,
+): Promise<void> {
+  const trigger = view.getByTestId(triggerTestId);
+  fireEvent.click(trigger);
+  await waitFor(() => expect(view.baseElement.querySelector("[cmdk-list]")).toBeTruthy());
+  const items = [...view.baseElement.querySelectorAll("[cmdk-item]")];
+  const item = items.find((el) => (el.textContent ?? "").includes(optionText));
+  if (!item) throw new Error(`no cmdk item containing "${optionText}"`);
+  fireEvent.click(item);
+  await waitFor(() => expect(view.baseElement.querySelector("[cmdk-list]")).toBeNull());
+}
+
 // ── The deck grid ────────────────────────────────────────────────────────────
 
 describe("StoryDeckView (DK-6)", () => {
@@ -189,8 +204,9 @@ describe("StoryDeckView (DK-6)", () => {
     // The title rides the RP font (`font-body`).
     const titleEl = cards[0]!.querySelector("div.font-body");
     expect(titleEl?.textContent).toBe("Vet visit");
-    // The muted count: «N карт» from cards.length.
-    expect(view.getByTestId("story-deck-header").textContent).toContain("story_deck_cards_count");
+    // The muted count sits directly on the Events sub-tab (no duplicate title row).
+    expect(view.getByRole("radio", { name: "story_deck_mode_events" }).textContent).toContain("5");
+    expect(view.getByTestId("story-deck-header")).toBeDefined();
     // DK-7's live actions: enabled, no placeholder title (the dialog flows
     // live in StoryCardDialog's suite; the wiring pins are DK-7's).
     const draw = view.getByTestId("story-deck-draw");
@@ -276,21 +292,21 @@ describe("StoryDeckView (DK-6)", () => {
     expect(first?.className).toContain("h-[calc(var(--ui-fs)*18)]");
   });
 
-  it("DK-16 toolbar switcher: defaults to #2 playing card, switches to #3 engraved, persists in localStorage", async () => {
+  it("DK-16 toolbar switcher: defaults to #2 playing card, switches to #3 engraved via neutral DropdownSelect, persists in localStorage", async () => {
     decksByBranch.set("dkv-b-style", DECK);
     const view = render(<StoryDeckView chatId="dkv-chat-style" branchId="dkv-b-style" locked={false} />);
     await waitFor(() => expect(view.getAllByTestId("story-card")).toHaveLength(5));
 
     const switcher = view.getByTestId("story-deck-style-switch");
-    expect(switcher.querySelector('[role="radiogroup"]')?.getAttribute("aria-label")).toBe("story_deck_style_aria");
-    const playingOpt = view.getByRole("radio", { name: "story_deck_style_playing" });
-    const engravedOpt = view.getByRole("radio", { name: "story_deck_style_engraved" });
-    expect(playingOpt.getAttribute("aria-checked")).toBe("true");
-    expect(engravedOpt.getAttribute("aria-checked")).toBe("false");
+    expect(switcher.getAttribute("aria-label")).toBe("story_deck_style_aria");
+    const trigger = view.getByTestId("story-deck-style-trigger");
+    expect(trigger.textContent).toContain("story_deck_style_playing");
+    expect(trigger.textContent).not.toContain("story_deck_style_playing_tip");
     expect(view.getAllByTestId("story-card")[0]!.getAttribute("data-card-style")).toBe("playing");
 
-    fireEvent.click(engravedOpt);
+    await pickDropdownOption(view, "story-deck-style-trigger", "story_deck_style_engraved");
     expect(window.localStorage.getItem(STORY_CARD_STYLE_STORAGE_KEY)).toBe("engraved");
+    expect(view.getByTestId("story-deck-style-trigger").textContent).toContain("story_deck_style_engraved");
     expect(view.getAllByTestId("story-card")[0]!.getAttribute("data-card-style")).toBe("engraved");
     expect(view.getAllByTestId("story-card-suit-engraving")).toHaveLength(5);
 
@@ -329,17 +345,16 @@ describe("StoryDeckView (DK-6)", () => {
     expect(mocks.callDirector).not.toHaveBeenCalled();
   });
 
-  it("§7 fidelity (class pins — happy-dom applies no CSS): the title group hides on the phone and the refill button renders both label spans", async () => {
+  it("§7 fidelity (class pins — happy-dom applies no CSS): sub-tabs carry the count without a duplicate title row, and the refill button renders both label spans", async () => {
     decksByBranch.set("dkv-b6", DECK);
     const view = render(<StoryDeckView chatId="dkv-chat-6" branchId="dkv-b6" locked={false} />);
     await waitFor(() => expect(view.getAllByTestId("story-card")).toHaveLength(5));
-    // The title group (glyph + title + count) is one span hidden under
-    // max-md: §7's phone header is ONLY the button row — the tab row above
-    // already carries the same count (StoryCurtainTabs).
-    const titleGroup = view.getByText("story_deck_title").parentElement;
-    expect(titleGroup?.tagName).toBe("SPAN");
-    expect(titleGroup?.className).toContain("max-md:hidden");
-    expect(titleGroup?.textContent).toContain("story_deck_cards_count");
+    // Variant B decluttered header: the Events sub-tab carries the count on
+    // Row 1 and Row 2 is only the action bar (no duplicate title row).
+    expect(view.queryByText("story_deck_title")).toBeNull();
+    const eventsTab = view.getByRole("radio", { name: "story_deck_mode_events" });
+    expect(eventsTab.getAttribute("aria-checked")).toBe("true");
+    expect(eventsTab.textContent).toContain("5");
     // The refill button carries BOTH labels as responsive copy: the short
     // §7 «Пополнить» under max-md (the full label bleeds out of the flex-1
     // half-row — AD-022), the full §1 «Пополнить у режиссёра» on md+.
@@ -363,10 +378,11 @@ describe("StoryDeckView (DK-6)", () => {
 
     // Lazy initialization populates all 22 Major Arcana cards and hides redundant filter bar.
     await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(22));
+    expect(view.getByRole("radio", { name: "story_deck_mode_tarot" }).textContent).toContain("22");
     expect(view.queryByTestId("story-tarot-filter")).toBeNull();
 
-    // Switching to 78 Full expands the deck and reveals the suit filter bar.
-    fireEvent.click(view.getByRole("radio", { name: "story_tarot_preset_full78" }));
+    // Switching to 78 Full via the neutral preset dropdown expands the deck and reveals flat suit filter chips.
+    await pickDropdownOption(view, "story-tarot-preset-trigger", "story_tarot_preset_full78");
     await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(78));
     expect(view.getByTestId("story-tarot-filter")).toBeDefined();
 
@@ -374,8 +390,8 @@ describe("StoryDeckView (DK-6)", () => {
     fireEvent.click(view.getByRole("radio", { name: "story_tarot_filter_cups" }));
     await waitFor(() => expect(view.getAllByTestId("story-tarot-card")).toHaveLength(14));
 
-    // Switch #2 -> #3 style stays independent of mode.
-    fireEvent.click(view.getByRole("radio", { name: "story_deck_style_engraved" }));
+    // Switch #2 -> #3 style via neutral style dropdown stays independent of mode.
+    await pickDropdownOption(view, "story-deck-style-trigger", "story_deck_style_engraved");
     expect(view.getAllByTestId("story-tarot-card")[0]!.getAttribute("data-card-style")).toBe("engraved");
 
     // Draw button opens StoryTarotDrawDialog (default drawCount=3); Apply stages all 3.

@@ -5,6 +5,7 @@ import {
   STORY_STAGED_CARD_KIND,
   STORY_TAROT_PRESET,
   findStoryTarotCatalogEntry,
+  isStoryTarotPreset,
   type StoryDeckMode,
   type StoryTarotCatalogEntry,
   type StoryTarotPreset,
@@ -18,11 +19,10 @@ import { callDirector } from "../../../stores/sidechat-call-director-store.js";
 import {
   STORY_CARD_STYLES,
   useStoryCardStyleStore,
-  type StoryCardStyle,
 } from "../../../stores/story-card-style-store.js";
+import { DropdownSelect } from "../DropdownSelect.js";
 import { Ic } from "../icons.js";
 import { NumberInput } from "../NumberInput.js";
-import { SegmentedControl } from "../SegmentedControl.js";
 import { TooltipProvider } from "../Tooltip.js";
 import { StoryCardBack, StoryCardFace, StoryTarotCardFace } from "./StoryCard.js";
 import { StoryCardDialog, type StoryCardDialogRequest } from "./StoryCardDialog.js";
@@ -218,43 +218,117 @@ export function StoryDeckView({
   const effectiveDrawCount = Math.min(Math.max(1, tarot.drawCount), Math.max(1, tarot.cards.length));
 
   const styleSwitcher = (
-    <div data-testid="story-deck-style-switch" className="max-md:w-full">
-      <SegmentedControl<StoryCardStyle>
-        compact
-        mobileFill
-        ariaLabel={t("story_deck_style_aria")}
+    <div
+      data-testid="story-deck-style-switch"
+      role="group"
+      aria-label={t("story_deck_style_aria")}
+      className="max-md:min-w-0 max-md:flex-1"
+    >
+      <DropdownSelect
         value={cardStyle}
-        onChange={setCardStyle}
+        searchable={false}
+        triggerDetail={false}
+        contentWidth={230}
+        triggerTestId="story-deck-style-trigger"
+        triggerClassName={deckSelectTriggerCls}
+        onChange={(next) => {
+          if (next === STORY_CARD_STYLES.playing || next === STORY_CARD_STYLES.engraved) {
+            setCardStyle(next);
+          }
+        }}
         options={[
           {
-            value: STORY_CARD_STYLES.playing,
+            id: STORY_CARD_STYLES.playing,
             label: t("story_deck_style_playing"),
-            tooltip: t("story_deck_style_playing_tip"),
+            detail: t("story_deck_style_playing_tip"),
           },
           {
-            value: STORY_CARD_STYLES.engraved,
+            id: STORY_CARD_STYLES.engraved,
             label: t("story_deck_style_engraved"),
-            tooltip: t("story_deck_style_engraved_tip"),
+            detail: t("story_deck_style_engraved_tip"),
           },
         ]}
       />
     </div>
   );
 
+  const presetSwitcher = (
+    <div
+      data-testid="story-tarot-preset-switch"
+      role="group"
+      aria-label={t("story_tarot_preset_aria")}
+      className="max-md:min-w-0 max-md:flex-1"
+    >
+      <DropdownSelect
+        value={tarot.preset}
+        disabled={tarotBusy}
+        searchable={false}
+        triggerDetail={false}
+        contentWidth={168}
+        triggerTestId="story-tarot-preset-trigger"
+        triggerClassName={deckSelectTriggerCls}
+        onChange={(next) => {
+          if (isStoryTarotPreset(next)) handlePresetChange(next);
+        }}
+        options={[
+          { id: STORY_TAROT_PRESET.major22, label: t("story_tarot_preset_major22") },
+          { id: STORY_TAROT_PRESET.full78, label: t("story_tarot_preset_full78") },
+        ]}
+      />
+    </div>
+  );
+
   const modeBar = (
-    <div data-testid="story-deck-mode-bar" className="flex w-full flex-wrap items-center gap-2">
-      <div data-testid="story-deck-mode-switch" className="max-md:w-full">
-        <SegmentedControl<StoryDeckMode>
-          compact
-          mobileFill
-          ariaLabel={t("story_deck_mode_aria")}
-          value={activeMode}
-          onChange={handleModeChange}
-          options={[
-            { value: STORY_DECK_MODE.events, label: t("story_deck_mode_events") },
-            { value: STORY_DECK_MODE.tarot, label: t("story_deck_mode_tarot") },
-          ]}
-        />
+    <div
+      data-testid="story-deck-mode-bar"
+      className="flex w-full flex-wrap items-end justify-between gap-x-3 gap-y-2 md:border-b md:border-border"
+    >
+      <div
+        data-testid="story-deck-mode-switch"
+        role="radiogroup"
+        aria-label={t("story_deck_mode_aria")}
+        className="flex items-center gap-4 max-md:w-full max-md:border-b max-md:border-border"
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={activeMode === STORY_DECK_MODE.events}
+          aria-label={t("story_deck_mode_events")}
+          disabled={tarotBusy}
+          onClick={() => handleModeChange(STORY_DECK_MODE.events)}
+          className={cn(
+            deckSubTabCls,
+            activeMode === STORY_DECK_MODE.events ? deckSubTabActiveCls : deckSubTabIdleCls,
+          )}
+        >
+          <span>{t("story_deck_mode_events")}</span>
+          <span aria-hidden="true" className="text-[calc(var(--ui-fs)-3px)] tabular-nums text-t4">
+            {deck.cards.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={activeMode === STORY_DECK_MODE.tarot}
+          aria-label={t("story_deck_mode_tarot")}
+          disabled={tarotBusy}
+          onClick={() => handleModeChange(STORY_DECK_MODE.tarot)}
+          className={cn(
+            deckSubTabCls,
+            activeMode === STORY_DECK_MODE.tarot ? deckSubTabActiveCls : deckSubTabIdleCls,
+          )}
+        >
+          <span>{t("story_deck_mode_tarot")}</span>
+          {(tarot.initialized || tarot.cards.length > 0) && (
+            <span aria-hidden="true" className="text-[calc(var(--ui-fs)-3px)] tabular-nums text-t4">
+              {tarot.cards.length}
+            </span>
+          )}
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pb-1.5 max-md:w-full max-md:pb-0">
+        {activeMode === STORY_DECK_MODE.tarot && presetSwitcher}
+        {styleSwitcher}
       </div>
     </div>
   );
@@ -303,83 +377,75 @@ export function StoryDeckView({
     content = (
       <div className="flex min-w-0 flex-col gap-3">
         {modeBar}
-        <div data-testid="story-tarot-header" className="flex w-full flex-wrap items-center gap-2">
-          <span className="flex items-center gap-2 max-md:hidden">
-            <Ic.cards className="shrink-0 text-accent" />
-            <span className="whitespace-nowrap text-[calc(var(--ui-fs)-1px)] font-medium text-t1">
-              {t("story_deck_mode_tarot")}
-            </span>
-            <span className="shrink-0 whitespace-nowrap tabular-nums text-t4">
-              · {t("story_deck_cards_count", { count: tarot.cards.length })}
-            </span>
-          </span>
-          <div className="flex flex-wrap items-center gap-2 max-md:w-full md:ml-auto">
-            <div data-testid="story-tarot-preset-switch" className="max-md:w-full">
-              <SegmentedControl<StoryTarotPreset>
-                compact
-                mobileFill
-                ariaLabel={t("story_tarot_preset_aria")}
-                value={tarot.preset}
-                onChange={handlePresetChange}
-                options={[
-                  { value: STORY_TAROT_PRESET.major22, label: t("story_tarot_preset_major22") },
-                  { value: STORY_TAROT_PRESET.full78, label: t("story_tarot_preset_full78") },
-                ]}
+        <div data-testid="story-tarot-header" className="flex w-full flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 max-md:w-full">
+            <div
+              role="group"
+              aria-label={t("story_tarot_draw_count_aria")}
+              className="flex shrink-0 items-center"
+            >
+              <NumberInput
+                value={effectiveDrawCount}
+                min={1}
+                max={Math.max(1, tarot.cards.length)}
+                disabled={tarot.cards.length === 0 || tarotBusy}
+                onChange={handleDrawCountChange}
+                inputTestId="story-tarot-draw-count"
+                className="w-[100px] shrink-0 max-md:w-[92px]"
               />
             </div>
-            {styleSwitcher}
-            <div className="flex flex-wrap items-center gap-2 max-md:w-full">
-              <div
-                role="group"
-                aria-label={t("story_tarot_draw_count_aria")}
-                className="flex shrink-0 items-center"
-              >
-                <NumberInput
-                  value={effectiveDrawCount}
-                  min={1}
-                  max={Math.max(1, tarot.cards.length)}
-                  disabled={tarot.cards.length === 0 || tarotBusy}
-                  onChange={handleDrawCountChange}
-                  inputTestId="story-tarot-draw-count"
-                  className="w-[104px] max-md:w-[92px] shrink-0"
-                />
-              </div>
-              <button
-                type="button"
-                data-testid="story-tarot-draw-btn"
-                disabled={tarot.cards.length === 0 || tarotBusy}
-                onClick={handleOpenTarotDraw}
-                className={cn(deckButtonCls, "max-md:whitespace-nowrap")}
-              >
-                <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
-                <span>{t("story_tarot_draw_button", { count: effectiveDrawCount })}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="story-tarot-call-director"
-                disabled={locked}
-                onClick={callRefill}
-                className={deckButtonCls}
-              >
-                <Ic.film className="h-3.5 w-3.5 shrink-0" />
-                <span className="md:hidden">{t("story_deck_call_director_short")}</span>
-                <span className="hidden md:inline">{t("story_deck_call_director")}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              data-testid="story-tarot-draw-btn"
+              disabled={tarot.cards.length === 0 || tarotBusy}
+              onClick={handleOpenTarotDraw}
+              className={cn(deckPrimaryButtonCls, "max-md:whitespace-nowrap")}
+            >
+              <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
+              <span>{t("story_tarot_draw_button", { count: effectiveDrawCount })}</span>
+            </button>
           </div>
+          <button
+            type="button"
+            data-testid="story-tarot-call-director"
+            disabled={locked}
+            onClick={callRefill}
+            className={cn(deckButtonCls, "md:ml-auto max-md:w-full")}
+          >
+            <Ic.film className="h-3.5 w-3.5 shrink-0" />
+            <span className="md:hidden">{t("story_deck_call_director_short")}</span>
+            <span className="hidden md:inline">{t("story_deck_call_director")}</span>
+          </button>
         </div>
 
         {tarotFilterOptions.length > 0 && (
-          <div data-testid="story-tarot-filter" className="w-full">
-            <SegmentedControl<TarotFilter>
-              compact
-              wrap
-              mobileFill
-              ariaLabel={t("story_tarot_filter_aria")}
-              value={effectiveTarotFilter}
-              onChange={setTarotFilter}
-              options={tarotFilterOptions}
-            />
+          <div
+            data-testid="story-tarot-filter"
+            role="radiogroup"
+            aria-label={t("story_tarot_filter_aria")}
+            className="flex w-full flex-wrap items-center gap-1.5"
+          >
+            {tarotFilterOptions.map((opt) => {
+              const active = opt.value === effectiveTarotFilter;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => setTarotFilter(opt.value)}
+                  className={cn(
+                    "inline-flex h-[26px] cursor-pointer items-center rounded-full border px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium transition-colors",
+                    "max-md:h-7",
+                    active
+                      ? "border-border2 bg-s3 text-t1"
+                      : "border-transparent bg-transparent text-t3 hover:bg-s2 hover:text-t2",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -478,39 +544,27 @@ export function StoryDeckView({
     content = (
       <div className="flex min-w-0 flex-col gap-3">
         {modeBar}
-        <div data-testid="story-deck-header" className="flex w-full flex-wrap items-center gap-2">
-          <span className="flex items-center gap-2 max-md:hidden">
-            <Ic.cards className="shrink-0 text-accent" />
-            <span className="whitespace-nowrap text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("story_deck_title")}</span>
-            <span className="shrink-0 whitespace-nowrap tabular-nums text-t4">
-              · {t("story_deck_cards_count", { count: deck.cards.length })}
-            </span>
-          </span>
-          <div className="flex flex-wrap items-center gap-2 max-md:w-full md:ml-auto">
-            {styleSwitcher}
-            <div className="flex flex-wrap gap-2 max-md:w-full">
-              <button
-                type="button"
-                data-testid="story-deck-draw"
-                onClick={() => openDialog({ kind: "draw" })}
-                className={deckButtonCls}
-              >
-                <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
-                {t("story_deck_draw_random")}
-              </button>
-              <button
-                type="button"
-                data-testid="story-deck-call-director"
-                disabled={locked}
-                onClick={callRefill}
-                className={deckButtonCls}
-              >
-                <Ic.film className="h-3.5 w-3.5 shrink-0" />
-                <span className="md:hidden">{t("story_deck_call_director_short")}</span>
-                <span className="hidden md:inline">{t("story_deck_call_director")}</span>
-              </button>
-            </div>
-          </div>
+        <div data-testid="story-deck-header" className="flex w-full flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="story-deck-draw"
+            onClick={() => openDialog({ kind: "draw" })}
+            className={deckPrimaryButtonCls}
+          >
+            <Ic.shuffle className="h-3.5 w-3.5 shrink-0" />
+            {t("story_deck_draw_random")}
+          </button>
+          <button
+            type="button"
+            data-testid="story-deck-call-director"
+            disabled={locked}
+            onClick={callRefill}
+            className={cn(deckButtonCls, "md:ml-auto")}
+          >
+            <Ic.film className="h-3.5 w-3.5 shrink-0" />
+            <span className="md:hidden">{t("story_deck_call_director_short")}</span>
+            <span className="hidden md:inline">{t("story_deck_call_director")}</span>
+          </button>
         </div>
         <div
           data-testid="story-deck-grid"
@@ -567,10 +621,35 @@ export function StoryDeckView({
   );
 }
 
-/** The deck header's compact action button (`34px+` on phone, `28px` on desktop). */
+/** Level-2 underline sub-tab inside the Deck view (`Events` / `Tarot`). */
+const deckSubTabCls = cn(
+  "relative -mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 pt-1",
+  "font-ui text-[calc(var(--ui-fs)-1px)] font-medium transition-colors",
+  "disabled:cursor-not-allowed disabled:opacity-50",
+);
+const deckSubTabActiveCls = "border-accent text-t1";
+const deckSubTabIdleCls = "border-transparent text-t3 hover:text-t1";
+
+/** Compact neutral DropdownSelect trigger for deck configuration (preset / cardstock style). */
+const deckSelectTriggerCls = cn(
+  "h-[30px] w-auto cursor-pointer rounded-md border border-border bg-transparent px-2.5",
+  "text-[calc(var(--ui-fs)-2px)] font-medium text-t2 hover:border-border2 hover:bg-s2 hover:text-t1",
+  "max-md:h-[34px] max-md:w-full",
+);
+
+/** forks: 1 — StoryCalendarView.tsx (cellButtonCls)
+ *  The deck header's action button (`32px` on desktop matching `NumberInput`, `34px+` on phone). */
 const deckButtonCls = cn(
-  "flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-s3 px-2.5",
-  "font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1",
+  "flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-s2 px-3",
+  "font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t2 transition-colors hover:border-border2 hover:bg-s3 hover:text-t1",
+  "disabled:cursor-not-allowed disabled:opacity-40",
+  "max-md:h-auto max-md:min-h-[34px] max-md:min-w-0 max-md:flex-1 max-md:justify-center max-md:whitespace-normal max-md:py-1.5 max-md:text-center",
+);
+
+/** Soft accent-tinted primary draw button matching `deckButtonCls` geometry. */
+const deckPrimaryButtonCls = cn(
+  "flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-accent/40 bg-accent-dim px-3",
+  "font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t1 transition-colors hover:border-accent/60 hover:bg-accent/20 [&_svg]:text-accent",
   "disabled:cursor-not-allowed disabled:opacity-40",
   "max-md:h-auto max-md:min-h-[34px] max-md:min-w-0 max-md:flex-1 max-md:justify-center max-md:whitespace-normal max-md:py-1.5 max-md:text-center",
 );
