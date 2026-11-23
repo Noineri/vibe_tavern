@@ -26,6 +26,8 @@ export const FIELD_LABEL_KEYS: Partial<Record<ServicePromptFieldKey, string>> = 
 	objective_generate_goals: "promptManager.servicePrompts.field.objective_generate_goals",
 	objective_check: "promptManager.servicePrompts.field.objective_check",
 	scene_generate: "promptManager.servicePrompts.field.scene_generate",
+	story_event_cards: "promptManager.servicePrompts.field.story_event_cards",
+	story_tarot: "promptManager.servicePrompts.field.story_tarot",
 	tracker_template: "promptManager.servicePrompts.field.tracker_template",
 	coauthor_base: "promptManager.servicePrompts.field.coauthor_base",
 	copilot_base: "promptManager.servicePrompts.field.copilot_base",

@@ -38,11 +38,13 @@ export const SERVICE_PROMPT_FIELDS = {
   skill: { family: SERVICE_PROMPT_FIELD_FAMILIES.assistant },
   // summary (1)
   summary: { family: SERVICE_PROMPT_FIELD_FAMILIES.summary },
-  // insights (4)
+  // insights (6)
   objective_generate: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
   objective_generate_goals: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
   objective_check: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
   scene_generate: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
+  story_event_cards: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
+  story_tarot: { family: SERVICE_PROMPT_FIELD_FAMILIES.insights },
   // bases (12)
   coauthor_base: { family: SERVICE_PROMPT_FIELD_FAMILIES.bases },
   coauthor_summary: { family: SERVICE_PROMPT_FIELD_FAMILIES.bases },
@@ -82,6 +84,8 @@ export const SERVICE_PROMPT_FIELD_KEYS = [
   "objective_generate_goals",
   "objective_check",
   "scene_generate",
+  "story_event_cards",
+  "story_tarot",
   "coauthor_base",
   "coauthor_summary",
   "copilot_base",

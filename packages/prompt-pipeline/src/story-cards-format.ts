@@ -9,13 +9,26 @@
  */
 
 import {
+  STORY_EVENT_CARDS_DEFAULT_INSTRUCTION,
+  STORY_EVENT_CARDS_PROMPT_HEADER,
   STORY_STAGED_CARD_KIND,
+  STORY_TAROT_DEFAULT_INSTRUCTION,
+  STORY_TAROT_DRAWN_PREFIX,
+  STORY_TAROT_PROMPT_HEADER,
   type MessageStoryCardSnapshot,
   type StoryStagedEventCard,
   type StoryStagedTarotCard,
 } from "@vibe-tavern/domain";
 
-function formatEventCardsSection(events: readonly StoryStagedEventCard[]): string {
+export interface StoryCardsPromptInstructions {
+  eventInstruction?: string;
+  tarotInstruction?: string;
+}
+
+function formatEventCardsSection(
+  events: readonly StoryStagedEventCard[],
+  eventInstruction?: string,
+): string {
   const lines = events
     .map((card) => {
       const title = card.title.trim();
@@ -25,19 +38,25 @@ function formatEventCardsSection(events: readonly StoryStagedEventCard[]): strin
     })
     .filter((line) => line.length > 0);
   if (lines.length === 0) return "";
+  const instruction = eventInstruction?.trim() || STORY_EVENT_CARDS_DEFAULT_INSTRUCTION;
   return [
-    "[Story Event Cards — weave into this reply]",
+    STORY_EVENT_CARDS_PROMPT_HEADER,
     ...lines,
+    instruction,
   ].join("\n");
 }
 
-function formatTarotCardsSection(tarot: readonly StoryStagedTarotCard[]): string {
+function formatTarotCardsSection(
+  tarot: readonly StoryStagedTarotCard[],
+  tarotInstruction?: string,
+): string {
   const names = tarot.map((card) => card.name.trim()).filter((name) => name.length > 0);
   if (names.length === 0) return "";
+  const instruction = tarotInstruction?.trim() || STORY_TAROT_DEFAULT_INSTRUCTION;
   return [
-    "[Story Tarot — creative inspiration for this reply]",
-    `Drawn cards: ${names.join(", ")}.`,
-    "Use these names purely as subtle thematic, symbolic, or tonal inspiration for this reply; do not mention cards unless part of the scene.",
+    STORY_TAROT_PROMPT_HEADER,
+    `${STORY_TAROT_DRAWN_PREFIX} ${names.join(", ")}.`,
+    instruction,
   ].join("\n");
 }
 
@@ -47,6 +66,7 @@ function formatTarotCardsSection(tarot: readonly StoryStagedTarotCard[]): string
  */
 export function formatStoryCardsPromptBlock(
   cards: readonly MessageStoryCardSnapshot[],
+  instructions?: StoryCardsPromptInstructions,
 ): string {
   if (cards.length === 0) return "";
   const events: StoryStagedEventCard[] = [];
@@ -59,8 +79,8 @@ export function formatStoryCardsPromptBlock(
     }
   }
   const sections = [
-    formatEventCardsSection(events),
-    formatTarotCardsSection(tarot),
+    formatEventCardsSection(events, instructions?.eventInstruction),
+    formatTarotCardsSection(tarot, instructions?.tarotInstruction),
   ].filter((section) => section.length > 0);
   return sections.join("\n\n");
 }

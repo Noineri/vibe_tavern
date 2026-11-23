@@ -1,4 +1,4 @@
-import { brandId, promptVisibleAttachmentsOf, OBJECTIVE_MODE, OBJECTIVE_TASK_STATUS, normalizeSceneTrackerConfig, resolveEffectiveGenerationFormat, CUSTOM_TEMPLATE_SELECTION_PREFIX, GENERATION_FORMAT_MODE, log, type ProviderGenerationFormat } from "@vibe-tavern/domain";
+import { brandId, promptVisibleAttachmentsOf, OBJECTIVE_MODE, OBJECTIVE_TASK_STATUS, STORY_STAGED_CARD_KIND, normalizeSceneTrackerConfig, resolveEffectiveGenerationFormat, CUSTOM_TEMPLATE_SELECTION_PREFIX, GENERATION_FORMAT_MODE, log, type ProviderGenerationFormat } from "@vibe-tavern/domain";
 import type {
   AssemblePromptResponse,
   CustomInjection,
@@ -11,6 +11,7 @@ import type {
   LoreEntry,
   LoreEntryId,
   MessageId,
+  MessageStoryCardSnapshot,
   PromptPresetId,
   PromptTrace,
   PromptTraceId,
@@ -35,6 +36,7 @@ import { mapPromptLayerDto } from "./prompt-layer-dto.js";
 import { priorUserMessageCreatedAt } from "./idle-duration.js";
 import { sanitizeGenerationFormatPayload } from "./generation-format-payload.js";
 import type { PromptAssemblyResolver } from "./prompt-assembly-resolver.js";
+import { resolveServicePromptText } from "../service-prompts/service-prompt-resolver.js";
 
 // The resolver seam lives in prompt-assembly-resolver.ts (SC-4c extraction);
 // re-exported here so every existing importer keeps its path.
@@ -477,7 +479,7 @@ export class PromptAssemblyService {
       ? await this.stores.storyDecks.getCardsForMessages(
           windowedMessages.map((message) => message.id),
         )
-      : new Map();
+      : new Map<string, MessageStoryCardSnapshot[]>();
 
     const recentMessages = windowedMessages.map((message) => {
       const rolls = diceRollsByMessage.get(message.id);
@@ -584,6 +586,30 @@ export class PromptAssemblyService {
     // off, injectLastN is 0, or no current-scene records exist in the window.
     const sceneState = await this.resolveSceneInjection(chat.insightsConfig, branchId);
 
+    // Resolve editable Story Deck card instructions from the active service
+    // prompt profile ONLY when the trailing user message actually carries
+    // bound cards on a live chat turn (zero extra DB reads on ordinary turns).
+    let storyCardsPrompts: { eventInstruction?: string; tarotInstruction?: string } | undefined;
+    const trailingMessage = recentMessages.at(-1);
+    if (
+      !input.summary
+      && trailingMessage?.role === "user"
+      && trailingMessage.storyCards?.length
+      && "db" in this.stores
+      && this.stores.db
+    ) {
+      const hasEvent = trailingMessage.storyCards.some((c) => c.kind === STORY_STAGED_CARD_KIND.event);
+      const hasTarot = trailingMessage.storyCards.some((c) => c.kind === STORY_STAGED_CARD_KIND.tarot);
+      const [eventInstruction, tarotInstruction] = await Promise.all([
+        hasEvent ? resolveServicePromptText(this.stores.db, "story_event_cards") : Promise.resolve(undefined),
+        hasTarot ? resolveServicePromptText(this.stores.db, "story_tarot") : Promise.resolve(undefined),
+      ]);
+      storyCardsPrompts = {
+        ...(eventInstruction ? { eventInstruction } : {}),
+        ...(tarotInstruction ? { tarotInstruction } : {}),
+      };
+    }
+
     const pipelineContext = {
       macroVariableScope,
       identity: {
@@ -685,6 +711,7 @@ export class PromptAssemblyService {
       // pipeline emits its depth-1 user layer from it and nothing else reads
       // it. Absent key → byte-identical assembly to before DMT-13.
       ...(input.requestInstruction?.trim() ? { requestInstruction: input.requestInstruction } : {}),
+      ...(storyCardsPrompts ? { storyCardsPrompts } : {}),
       config: {
         contextBudget: input.contextBudget ?? null,
         responseReserve: input.responseReserve ?? 0,

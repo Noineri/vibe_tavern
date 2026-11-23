@@ -52,4 +52,33 @@ describe("formatStoryCardsPromptBlock (Wave 5 DK-21a)", () => {
     expect(block).toContain("- Sealed envelope: Slipped under the door.");
     expect(block).toContain("Strength");
   });
+
+  it("applies custom event & Tarot instructions while preserving fixed headers and card data lines", () => {
+    const cards: MessageStoryCardSnapshot[] = [
+      { kind: "event", id: "e1", suit: "threat", title: "Alarm bells", body: "Ringing across the docks." },
+      { kind: "tarot", id: "t1", catalogKey: "major-16-tower", name: "The Tower" },
+      { kind: "tarot", id: "t2", catalogKey: "major-06-lovers", name: "The Lovers" },
+    ];
+    const block = formatStoryCardsPromptBlock(cards, {
+      eventInstruction: "Trigger this twist abruptly at the end of the turn.",
+      tarotInstruction: "Lean heavily into dramatic tension inspired by these cards.",
+    });
+
+    expect(block).toContain("[Story Event Cards]\n- Alarm bells: Ringing across the docks.\nTrigger this twist abruptly at the end of the turn.");
+    expect(block).toContain("[Story Tarot]\nDrawn cards: The Tower, The Lovers.\nLean heavily into dramatic tension inspired by these cards.");
+  });
+
+  it("falls back to default instructions when custom overrides are blank", () => {
+    const cards: MessageStoryCardSnapshot[] = [
+      { kind: "event", id: "e1", suit: "change", title: "Power cut", body: "Lights flicker out." },
+      { kind: "tarot", id: "t1", catalogKey: "major-14-temperance", name: "Temperance" },
+    ];
+    const block = formatStoryCardsPromptBlock(cards, {
+      eventInstruction: "   ",
+      tarotInstruction: "\n",
+    });
+
+    expect(block).toContain("Weave these event cards naturally into this reply");
+    expect(block).toContain("Use these names purely as subtle thematic, symbolic, or tonal inspiration");
+  });
 });

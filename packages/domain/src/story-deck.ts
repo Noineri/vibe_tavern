@@ -264,3 +264,17 @@ export function normalizeStoryDeck(raw: unknown): StoryDeck | null {
 
   return deck;
 }
+
+/**
+ * Single source of truth for the fixed (non-editable) Story Deck prompt framing
+ * and canonical fallback instructions. Shared between `packages/prompt-pipeline`
+ * (serialization) and `apps/web` (`ServicePromptsPane` read-only prefix display).
+ */
+export const STORY_EVENT_CARDS_PROMPT_HEADER = "[Story Event Cards]" as const;
+export const STORY_EVENT_CARDS_DEFAULT_INSTRUCTION =
+  "Weave these event cards naturally into this reply as concrete plot developments or twists; do not mention cards unless part of the scene." as const;
+
+export const STORY_TAROT_PROMPT_HEADER = "[Story Tarot]" as const;
+export const STORY_TAROT_DRAWN_PREFIX = "Drawn cards:" as const;
+export const STORY_TAROT_DEFAULT_INSTRUCTION =
+  "Use these names purely as subtle thematic, symbolic, or tonal inspiration for this reply; do not mention cards unless part of the scene." as const;

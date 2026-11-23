@@ -3,7 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RecordProposal } from "@vibe-tavern/api-contracts";
-import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, ServicePromptProfileStore, type StoreContainer } from "@vibe-tavern/db";
 import {
   brandId,
   type ChatBranchId,
@@ -234,5 +234,52 @@ describe("Director propose_deck Tarot mode (Wave 5 DK-21c)", () => {
     const afterBoth = await stores.storyDecks.get(chatId, branchId);
     expect(afterBoth?.cards).toHaveLength(2);
     expect(afterBoth?.tarot?.cards).toHaveLength(2);
+  });
+
+  it("applies active Service Prompt Profile overrides for story_event_cards and story_tarot while keeping fixed headers intact", async () => {
+    const { stores, chatApp, promptService, chatId, branchId } = await setupChat();
+    const profileStore = new ServicePromptProfileStore(stores.db);
+    await profileStore.ensureDefaultServicePromptProfile();
+    const customProfile = await profileStore.createServicePromptProfile({
+      name: "Dramatic Deck",
+      overrides: {
+        story_event_cards: "Escalate this event immediately with visible consequences.",
+        story_tarot: "Let the drawn Tarot motifs strongly color the scene's emotional turn.",
+      },
+    });
+    await stores.uiSettings.update({ activeServicePromptProfileId: customProfile.id });
+
+    const deck: StoryDeck = {
+      cards: [{ id: "ev_1", suit: "threat", title: "Shattered lantern", body: "Oil pools across the floorboards." }],
+      activeMode: "tarot",
+      tarot: {
+        initialized: true,
+        preset: "major22",
+        drawCount: 3,
+        cards: [
+          { id: "tarot_major-16-tower", catalogKey: "major-16-tower", name: "The Tower" },
+          { id: "tarot_major-06-lovers", catalogKey: "major-06-lovers", name: "The Lovers" },
+        ],
+      },
+      staged: [
+        { kind: "event", id: "ev_1", suit: "threat", title: "Shattered lantern", body: "Oil pools across the floorboards." },
+        { kind: "tarot", id: "tarot_major-16-tower", catalogKey: "major-16-tower", name: "The Tower" },
+        { kind: "tarot", id: "tarot_major-06-lovers", catalogKey: "major-06-lovers", name: "The Lovers" },
+      ],
+      stagedRevision: 1,
+    };
+    await stores.storyDecks.save(chatId, branchId, deck);
+
+    await chatApp.appendUserMessage(
+      chatId,
+      { content: "I reach for the lamp.", mode: "reply", storyCardCommit: { stagedRevision: 1 } },
+      branchId,
+    );
+
+    const assembled = await promptService.assembleForChat({ chatId, branchId, model: "test-model" });
+    const layer = assembled.prompt.layers.find((l) => l.id === "story_cards");
+    expect(layer).toBeDefined();
+    expect(layer!.text).toContain("[Story Event Cards]\n- Shattered lantern: Oil pools across the floorboards.\nEscalate this event immediately with visible consequences.");
+    expect(layer!.text).toContain("[Story Tarot]\nDrawn cards: The Tower, The Lovers.\nLet the drawn Tarot motifs strongly color the scene's emotional turn.");
   });
 });

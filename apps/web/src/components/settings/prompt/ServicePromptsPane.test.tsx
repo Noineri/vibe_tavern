@@ -599,4 +599,42 @@ describe("ServicePromptsPane", () => {
 		expect(row.querySelector(".truncate")).toBeNull();
 		expect(row.querySelector(".break-words")).toBeTruthy();
 	});
+
+	test("story_event_cards and story_tarot display a read-only fixed header/data prefix in both Default and custom profiles", async () => {
+		const def = makeDefaultProfile();
+		const p2 = makeProfile({ id: "p2", name: "Custom Deck", sortOrder: 1, overrides: {} });
+		listMock.mockResolvedValue({ profiles: [def, p2], activeProfileId: null });
+		getDetailMock.mockImplementation(async (id: string) => ({
+			profile: id === "default" ? def : p2,
+			resolved: makeResolved(),
+		}));
+
+		const { getByTestId } = render(<Harness active={true} />);
+		await waitFor(() => expect(getDetailMock).toHaveBeenCalled());
+		const detail = getByTestId("detail");
+		await waitFor(() => expect(detail.textContent).toContain("promptManager.servicePrompts.family.insights"));
+		await openAllFamilies(detail);
+
+		// Default (read-only) profile renders the locked header/data prefix for both story card fields only.
+		const eventPrefixDefault = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_event_cards"]');
+		const tarotPrefixDefault = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_tarot"]');
+		expect(eventPrefixDefault).toBeTruthy();
+		expect(eventPrefixDefault?.textContent).toContain("[Story Event Cards]");
+		expect(eventPrefixDefault?.textContent).toContain("promptManager.servicePrompts.fixedPrefixLabel");
+		expect(tarotPrefixDefault).toBeTruthy();
+		expect(tarotPrefixDefault?.textContent).toContain("[Story Tarot]");
+		expect(tarotPrefixDefault?.textContent).toContain("Drawn cards:");
+		expect(detail.querySelector('[data-testid="service-prompt-fixed-prefix-scene_generate"]')).toBeNull();
+
+		// Switching to an editable custom profile preserves the non-editable prefix above the editable textarea.
+		await act(async () => { fireEvent.pointerDown(getByTestId("service-row-p2")); });
+		await waitFor(() => expect(getDetailMock.mock.calls.some((c) => c[0] === "p2")).toBe(true));
+		const eventPrefixCustom = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_event_cards"]');
+		const tarotPrefixCustom = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_tarot"]');
+		expect(eventPrefixCustom).toBeTruthy();
+		expect(eventPrefixCustom?.querySelector("textarea")).toBeNull();
+		expect(tarotPrefixCustom).toBeTruthy();
+		expect(tarotPrefixCustom?.querySelector("textarea")).toBeNull();
+		expect(detail.querySelectorAll("textarea").length).toBe(SERVICE_PROMPT_FIELD_KEYS.length);
+	});
 });

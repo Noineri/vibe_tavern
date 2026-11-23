@@ -107,7 +107,7 @@ export function buildStoryCardsLayer(context: PromptAssemblyContext): PromptLaye
   const trailing = context.chat.recentMessages.at(-1);
   if (!trailing || trailing.role !== "user" || !trailing.storyCards?.length) return null;
 
-  const text = formatStoryCardsPromptBlock(trailing.storyCards);
+  const text = formatStoryCardsPromptBlock(trailing.storyCards, context.storyCardsPrompts);
   if (!text) return null;
 
   const layer = makeLayer({

@@ -4,6 +4,9 @@ import {
 	SERVICE_PROMPT_FIELD_FAMILIES,
 	SERVICE_PROMPT_FIELD_KEYS,
 	SERVICE_PROMPT_FIELDS,
+	STORY_EVENT_CARDS_PROMPT_HEADER,
+	STORY_TAROT_DRAWN_PREFIX,
+	STORY_TAROT_PROMPT_HEADER,
 	type ServicePromptFieldFamily,
 	type ServicePromptFieldKey,
 } from "@vibe-tavern/domain";
@@ -18,7 +21,7 @@ import { AutoTextarea } from "../../shared/auto-textarea.js";
 import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
 import { MasterDetailFooter } from "../../shared/MasterDetailModal.js";
 import { SaveButton } from "../../shared/SaveBar.js";
-import { lblCls, codeQuoteFrameCls, codeQuoteBodyCls, listHeaderCls } from "../../../lib/field-tokens.js";
+import { lblCls, codeQuoteCls, codeQuoteFrameCls, codeQuoteBodyCls, listHeaderCls } from "../../../lib/field-tokens.js";
 import { TextInput } from "../../shared/text-input.js";
 import { InlineRenameInput } from "../../shared/InlineRenameInput.js";
 import { FIELD_LABEL_KEYS } from "./service-prompt-field-labels.js";
@@ -598,10 +601,29 @@ export function ServicePromptsPane({
 		const hasOverride = overrideValue.trim().length > 0;
 		const defaultText = resolved?.default ?? "";
 		const placeholder = truncateForPlaceholder(defaultText);
+		const fixedPrefix =
+			field === "story_event_cards"
+				? `${STORY_EVENT_CARDS_PROMPT_HEADER}\n${t("promptManager.servicePrompts.fixedPrefix.story_event_cards_item")}`
+				: field === "story_tarot"
+					? `${STORY_TAROT_PROMPT_HEADER}\n${STORY_TAROT_DRAWN_PREFIX} ${t("promptManager.servicePrompts.fixedPrefix.story_tarot_cards")}.`
+					: null;
+		const fixedPrefixBlock = fixedPrefix ? (
+			<div
+				data-testid={`service-prompt-fixed-prefix-${field}`}
+				className={cn(codeQuoteCls, "border-dashed bg-s1/60 text-t3", isDefaultSelected && "mb-1.5")}
+			>
+				<div className="mb-1 flex items-center gap-1.5 font-ui text-[calc(var(--ui-fs)-4px)] uppercase tracking-[0.06em] text-t4">
+					<Icons.Lock />
+					<span>{t("promptManager.servicePrompts.fixedPrefixLabel")}</span>
+				</div>
+				<div>{fixedPrefix}</div>
+			</div>
+		) : null;
 		if (isDefaultSelected) {
 			return (
 				<div key={field} className="flex flex-col">
 					<label className={lblCls}>{tDynamic(labelKey)}</label>
+					{fixedPrefixBlock}
 					{/* CNR-8i: the read-only canon quote scrolls on the shared thin
 					lane (3px rest / 5px hover); the frame + `max-h-40` cap ride the
 					ScrollArea root (border stays fixed at the cap), the quote body
@@ -635,6 +657,7 @@ export function ServicePromptsPane({
 						)}
 					</div>
 				</div>
+				{fixedPrefixBlock}
 				<AutoTextarea
 					mono
 					value={overrideValue}

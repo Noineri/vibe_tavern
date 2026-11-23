@@ -239,6 +239,14 @@ export interface PromptAssemblyContext {
    *  injections (canvas slots) and history (persisted messages).
    *  Null/undefined/blank = no layer; the output is unchanged. */
   requestInstruction?: string | null;
+  /** Resolved editable instructions for message-bound Story Deck cards (from
+   *  the active service prompt profile or default assets). Absent/blank falls
+   *  back to canonical defaults from `@vibe-tavern/domain`; fixed headers and
+   *  card data lines stay non-editable in `story-cards-format.ts`. */
+  storyCardsPrompts?: {
+    eventInstruction?: string;
+    tarotInstruction?: string;
+  };
   /** Insights — Objective Tracker: the active task injected as an `in_chat` layer (priority 180). `null`/undefined = objective off or no active task. */
   objectiveTask?: { description: string; injectPrompt: string; injectionDepth: number } | null;
   /** Insights — Objective Tracker (OGM, goals mode): the enduring long-term goal injected as an `in_chat` layer (priority 178), just above the active short-term objective. `null`/undefined = goals mode off, no long-term goal, or the goal is completed/abandoned (completed goals are not injected). */
