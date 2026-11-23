@@ -9,6 +9,7 @@
  */
 
 import {
+  findStoryTarotCatalogEntry,
   STORY_EVENT_CARDS_DEFAULT_INSTRUCTION,
   STORY_EVENT_CARDS_PROMPT_HEADER,
   STORY_STAGED_CARD_KIND,
@@ -46,11 +47,20 @@ function formatEventCardsSection(
   ].join("\n");
 }
 
+function resolveTarotPromptName(card: StoryStagedTarotCard): string {
+  // Always emit canonical English names for built-in 78-card catalog entries
+  // regardless of UI locale so LLM symbolic associations stay sharp; custom
+  // cards without a catalog entry keep their authored name.
+  const catalogEntry = findStoryTarotCatalogEntry(card.catalogKey);
+  if (catalogEntry) return catalogEntry.defaultName;
+  return card.name.trim();
+}
+
 function formatTarotCardsSection(
   tarot: readonly StoryStagedTarotCard[],
   tarotInstruction?: string,
 ): string {
-  const names = tarot.map((card) => card.name.trim()).filter((name) => name.length > 0);
+  const names = tarot.map(resolveTarotPromptName).filter((name) => name.length > 0);
   if (names.length === 0) return "";
   const instruction = tarotInstruction?.trim() || STORY_TAROT_DEFAULT_INSTRUCTION;
   return [

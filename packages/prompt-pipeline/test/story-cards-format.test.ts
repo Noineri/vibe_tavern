@@ -81,4 +81,18 @@ describe("formatStoryCardsPromptBlock (Wave 5 DK-21a)", () => {
     expect(block).toContain("Weave these event cards naturally into this reply");
     expect(block).toContain("Use these names purely as subtle thematic, symbolic, or tonal inspiration");
   });
+
+  it("emits canonical English names for catalog Tarot cards regardless of localized display name, while keeping custom card names", () => {
+    const cards: MessageStoryCardSnapshot[] = [
+      { kind: "tarot", id: "t1", catalogKey: "major-00-fool", name: "Le Mat" },
+      { kind: "tarot", id: "t2", catalogKey: "minor-cups-01-ace", name: "As de Coupes" },
+      { kind: "tarot", id: "t3", catalogKey: "suit-cups", name: "Broken Chalice" },
+      { kind: "tarot", id: "t4", name: "Velvet Curtain" },
+    ];
+    const block = formatStoryCardsPromptBlock(cards);
+
+    expect(block).toContain("Drawn cards: The Fool, Ace of Cups, Broken Chalice, Velvet Curtain.");
+    expect(block).not.toContain("Le Mat");
+    expect(block).not.toContain("As de Coupes");
+  });
 });

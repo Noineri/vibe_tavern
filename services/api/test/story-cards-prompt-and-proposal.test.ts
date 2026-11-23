@@ -282,4 +282,51 @@ describe("Director propose_deck Tarot mode (Wave 5 DK-21c)", () => {
     expect(layer!.text).toContain("[Story Event Cards]\n- Shattered lantern: Oil pools across the floorboards.\nEscalate this event immediately with visible consequences.");
     expect(layer!.text).toContain("[Story Tarot]\nDrawn cards: The Tower, The Lovers.\nLet the drawn Tarot motifs strongly color the scene's emotional turn.");
   });
+
+  it("injects canonical English catalog Tarot names into the assembled prompt while preserving localized display names in message DTOs", async () => {
+    const { stores, chatApp, promptService, chatId, branchId } = await setupChat();
+    const deck: StoryDeck = {
+      cards: [],
+      activeMode: "tarot",
+      tarot: {
+        initialized: true,
+        preset: "full78",
+        drawCount: 3,
+        cards: [
+          { id: "tarot_major-16-tower", catalogKey: "major-16-tower", name: "La Tour" },
+          { id: "tarot_minor-cups-01-ace", catalogKey: "minor-cups-01-ace", name: "As de Coupes" },
+          { id: "tarot_custom_1", name: "Velvet Curtain" },
+        ],
+      },
+      staged: [
+        { kind: "tarot", id: "tarot_major-16-tower", catalogKey: "major-16-tower", name: "La Tour" },
+        { kind: "tarot", id: "tarot_minor-cups-01-ace", catalogKey: "minor-cups-01-ace", name: "As de Coupes" },
+        { kind: "tarot", id: "tarot_custom_1", name: "Velvet Curtain" },
+      ],
+      stagedRevision: 1,
+    };
+    await stores.storyDecks.save(chatId, branchId, deck);
+
+    const userMsg = await chatApp.appendUserMessage(
+      chatId,
+      { content: "I draw the cards.", mode: "reply", storyCardCommit: { stagedRevision: 1 } },
+      branchId,
+    );
+
+    const assembled = await promptService.assembleForChat({ chatId, branchId, model: "test-model" });
+    const layer = assembled.prompt.layers.find((l) => l.id === "story_cards");
+    expect(layer).toBeDefined();
+    expect(layer!.text).toContain("Drawn cards: The Tower, Ace of Cups, Velvet Curtain.");
+    expect(layer!.text).not.toContain("La Tour");
+    expect(layer!.text).not.toContain("As de Coupes");
+
+    const allMsgs = await stores.messages.getMessages(branchId);
+    const dtos = await buildMessagesWithVariants(stores, allMsgs, branchId);
+    const dto = dtos.find((m) => m.id === userMsg.id);
+    expect(dto?.storyCards?.map((c) => (c.kind === "tarot" ? c.name : ""))).toEqual([
+      "La Tour",
+      "As de Coupes",
+      "Velvet Curtain",
+    ]);
+  });
 });
