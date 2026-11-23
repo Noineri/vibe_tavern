@@ -53,7 +53,13 @@ describe("AgentPlanPanel", () => {
     expect(retry).toHaveBeenCalledTimes(1);
     view.rerender(<AgentPlanPanel plan={plan} locked={false} presentation="curtain" onOpenEditor={create} retry={retry} />);
     expect(view.getByTestId("agent-plan-curtain").textContent).toContain("story_plan_empty_hint");
-    fireEvent.click(view.getByText("story_plan_empty_create"));
+    const createBtn = view.getByText("story_plan_empty_create");
+    // Must not carry `.empty-cta` (its baked `margin-top: 4px` misaligns with sibling action buttons).
+    expect(createBtn.className).not.toContain("empty-cta");
+    expect(createBtn.className).toContain("min-h-11");
+    expect(createBtn.className).toContain("py-2");
+    expect(createBtn.className).toContain("text-[calc(var(--ui-fs)-2px)]");
+    fireEvent.click(createBtn);
     expect(create).toHaveBeenCalledTimes(1);
   });
 

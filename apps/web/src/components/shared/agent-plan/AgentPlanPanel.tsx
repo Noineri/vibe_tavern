@@ -487,7 +487,7 @@ export function AgentPlanPanel({
                       type="button"
                       disabled={locked}
                       onClick={() => { if (!locked) onOpenEditor(); }}
-                      className="empty-cta min-h-11 px-4"
+                      className="flex min-h-11 shrink-0 cursor-pointer items-center justify-center rounded-md border border-accent/35 bg-accent-dim px-4 py-2 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-accent-t transition-colors hover:border-accent/60 hover:bg-accent hover:text-on-accent disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       {t("story_plan_empty_create")}
                     </button>
