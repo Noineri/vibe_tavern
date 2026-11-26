@@ -51,6 +51,7 @@ export * from "./russian-case-forms.js";
 export * from "./sampler-params.js";
 export * from "./scene-tracker-constants.js";
 export * from "./service-prompts.js";
+export * from "./sidechat-search-query.js";
 export * from "./story-clock.js";
 export * from "./story-clock-scene.js";
 export * from "./story-deck.js";

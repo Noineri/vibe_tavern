@@ -85,6 +85,21 @@ export type {
   AgentEventDetailErrorCode,
   AgentEventDetailError,
 } from "./agent-feed-schema.js";
+export {
+  SIDECHAT_SEARCH_POLICY,
+  sidechatSearchQuerySchema,
+  sidechatSearchCursorPayloadSchema,
+  sidechatSearchResultSchema,
+  sidechatSearchResponseSchema,
+  sidechatSearchStaleErrorSchema,
+} from "./sidechat-search-schema.js";
+export type {
+  SidechatSearchQuery,
+  SidechatSearchCursorPayload,
+  SidechatSearchResult,
+  SidechatSearchResponse,
+  SidechatSearchStaleError,
+} from "./sidechat-search-schema.js";
 export { agentThreadProposalApplyRequestSchema } from "./agent-thread-proposal-schema.js";
 export type { AgentThreadProposalApplyRequest } from "./agent-thread-proposal-schema.js";
 export {
