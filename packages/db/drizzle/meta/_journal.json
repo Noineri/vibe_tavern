@@ -981,6 +981,20 @@
       "when": 1795309199667,
       "tag": "0139_kind_the_stranger",
       "breakpoints": true
+    },
+    {
+      "idx": 140,
+      "version": "6",
+      "when": 1795700284722,
+      "tag": "0140_sidechat-search-documents",
+      "breakpoints": true
+    },
+    {
+      "idx": 141,
+      "version": "6",
+      "when": 1795700285768,
+      "tag": "0141_sidechat-search",
+      "breakpoints": true
     }
   ]
 }

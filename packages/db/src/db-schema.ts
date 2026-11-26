@@ -2084,6 +2084,17 @@ export const experienceCopilotMessages = sqliteTable('experience_copilot_message
   feedSeekIdx: index('idx_experience_copilot_messages_feed_seek').on(table.threadId, table.seq, table.createdAt, table.id),
 }));
 
+// SQC-2a: stable integer FTS document identity, independent of the messages'
+// implicit rowids (VACUUM may change those). All content remains canonical in
+// experience_copilot_messages; the custom migration owns the derived source
+// view, FTS virtual table and maintenance triggers, never sqliteTable shadows.
+export const sidechatSearchDocuments = sqliteTable('sidechat_search_documents', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  messageId: text('message_id').notNull().unique().references(() => experienceCopilotMessages.id, {
+    onDelete: 'cascade', onUpdate: 'cascade',
+  }),
+});
+
 // ─── agentThreadContextEvents (SIDECHAT_PLAN SC-1) ──────────────────────────
 // Frozen context events on agent threads: chat-state milestones (rp sync,
 // variant attach, selection change, branch fork) recorded on the thread's
