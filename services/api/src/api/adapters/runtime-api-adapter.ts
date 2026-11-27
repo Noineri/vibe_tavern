@@ -53,6 +53,7 @@ import { ExperienceAdapter } from "./experience-adapter.js";
 import { ExperienceCopilotAdapter } from "./experience-copilot-adapter.js";
 import { AgentThreadProposalAdapter } from "./agent-thread-proposal-adapter.js";
 import { AgentFeedAdapter } from "./agent-feed-adapter.js";
+import { SidechatSearchAdapter } from "./sidechat-search-adapter.js";
 import { runDirectorMessageEditorDelegate } from "../../domain/director/director-message-editor-delegate.js";
 import { createDirectorSwipeGenerationDelegate } from "../../domain/director/director-swipe-delegate.js";
 import { createAiAssistantDeps } from "../../domain/ai-assistant/ai-assistant-deps.js";
@@ -113,6 +114,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 	readonly experienceCopilot: ExperienceCopilotAdapter;
 	readonly agentThreadProposals: AgentThreadProposalAdapter;
 	readonly agentFeed: AgentFeedAdapter;
+	readonly sidechatSearch: SidechatSearchAdapter;
 
 	constructor(
 		stores: StoreContainer,
@@ -237,6 +239,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		// AFP-11: the additive feed/detail reads over the AFP-10 domain
 		// projection (store-only — no services, no orchestrators).
 		this.agentFeed = new AgentFeedAdapter(stores);
+		this.sidechatSearch = new SidechatSearchAdapter(stores);
 		// One registry for every app-visible agent/chat generation and lifecycle.
 		this.chat = new ChatAdapter(
 			stores, sessionRuntime, liveChatOrchestrator,

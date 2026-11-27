@@ -12,6 +12,7 @@ import type {
 } from "./runtime-api.js";
 import type { TrackerTemplateApi } from "./tracker-template-api.js";
 import type { AgentFeedRuntimeApi } from "./agent-feed-api.js";
+import type { SidechatSearchRuntimeApi } from "./sidechat-search-api.js";
 import type { UserThemeRuntimeApi } from "./user-theme-api.js";
 import type { SystemRuntimeApi } from "./system-api.js";
 import type { DiagnosticsRuntimeApi } from "./diagnostics-api.js";
@@ -55,6 +56,8 @@ export interface RuntimeApi extends TrackerTemplateApi {
   /** Agent-feed paged reads (AFP-11) — the additive feed/detail pair over the
    * AFP-10 domain projection; the legacy full-list reads stay untouched. */
   agentFeed: AgentFeedRuntimeApi;
+  /** Existing-session, bounded sidechat-only message search (SQC-3b). */
+  sidechatSearch: SidechatSearchRuntimeApi;
   copilotProfiles: CopilotProfileRuntimeApi;
   agentPlan: AgentPlanRuntimeApi;
   /** The per-branch story deck pair (DK-3) — its own adapter, like every

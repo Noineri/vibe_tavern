@@ -25,6 +25,7 @@ export function makeRuntimeApi(
 ): RuntimeApi {
 	const uncalled = <K extends keyof RuntimeApi>(k: K) =>
 		strictTestDouble<RuntimeApi[K]>({}, `${label}: ${String(k)} (uncalled seam)`);
+	// New runtime slices must fail at compile time, not during unrelated route tests.
 	return strictTestDouble<RuntimeApi>(
 		{
 			userThemes: uncalled("userThemes"),
@@ -58,6 +59,7 @@ export function makeRuntimeApi(
 			experienceCopilot: uncalled("experienceCopilot"),
 			agentThreadProposals: uncalled("agentThreadProposals"),
 			agentFeed: uncalled("agentFeed"),
+			sidechatSearch: uncalled("sidechatSearch"),
 			copilotProfiles: uncalled("copilotProfiles"),
 			agentPlan: uncalled("agentPlan"),
 			storyDeck: uncalled("storyDeck"),
@@ -65,7 +67,7 @@ export function makeRuntimeApi(
 			formatTemplates: uncalled("formatTemplates"),
 			aiInstructionTemplates: uncalled("aiInstructionTemplates"),
 			...provided,
-		},
+		} satisfies Record<keyof RuntimeApi, unknown>,
 		label,
 	);
 }
