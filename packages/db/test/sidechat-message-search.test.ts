@@ -339,6 +339,32 @@ test("canonical content rejects stale FTS positives and transactional rebuild re
   expect(db.$client.query("SELECT rowid,content FROM sidechat_message_search ORDER BY rowid").all()).toEqual(indexed);
 });
 
+test.each(["cross-chat", "moved-owner", "missing-chat", "missing-branch", "mixed-script", "mixed-draft"])(
+  "the search snapshot refuses invalid ownership or a changed server-prechecked owner: %s", async (change) => {
+    const { db, store } = await setup();
+    insert(db, "body", "alpha");
+    const request = { q: "alpha", limit: 30, expectedOwner: { chatId: "chat", branchId: "branch" } };
+    expect(ready(await store.searchMessages("t1", request)).results.map((hit) => hit.messageId)).toEqual(["body"]);
+    db.insert(schema.chats).values({ id: "other-chat", characterId: "character", activeBranchId: "other-branch", title: "Other", summary: "", status: "active", createdAt: NOW, updatedAt: NOW }).run();
+    db.insert(schema.chatBranches).values({ id: "other-branch", chatId: "other-chat", label: "Other", createdAt: NOW }).run();
+    if (change === "cross-chat") db.$client.exec("UPDATE experience_copilot_threads SET branch_id='other-branch' WHERE id='t1'");
+    if (change === "moved-owner") db.$client.exec("UPDATE experience_copilot_threads SET chat_id='other-chat', branch_id='other-branch' WHERE id='t1'");
+    if (change === "mixed-draft") db.$client.exec("UPDATE experience_copilot_threads SET draft_session_id='draft-other' WHERE id='t1'");
+    if (["missing-chat", "missing-branch", "mixed-script"].includes(change)) {
+      db.$client.exec("PRAGMA foreign_keys = OFF");
+      try {
+        if (change === "missing-chat") db.$client.exec("DELETE FROM chats WHERE id='chat'");
+        if (change === "missing-branch") db.$client.exec("DELETE FROM chat_branches WHERE id='branch'");
+        if (change === "mixed-script") db.$client.exec("UPDATE experience_copilot_threads SET script_id='missing-script' WHERE id='t1'");
+      } finally { db.$client.exec("PRAGMA foreign_keys = ON"); }
+    }
+    expect(await store.searchMessages("t1", request)).toEqual({ status: "missing-thread" });
+    if (change === "moved-owner") {
+      expect(ready(await store.searchMessages("t1", { ...request, expectedOwner: { chatId: "other-chat", branchId: "other-branch" } })).results.map((hit) => hit.messageId)).toEqual(["body"]);
+    }
+  },
+);
+
 test("empty and invalid queries/limits do not broaden a search or expose unrelated history", async () => {
   const { db, store } = await setup();
   const empty = ready(await store.searchMessages("t1", { q: "alpha", limit: 30 }));

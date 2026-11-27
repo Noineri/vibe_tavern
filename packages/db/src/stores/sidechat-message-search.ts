@@ -26,6 +26,8 @@ export interface SidechatSearchRequest {
   q: string;
   limit: number;
   cursor?: SidechatSearchCursor;
+  /** Server-derived assertion, never browser/query ownership hints. */
+  expectedOwner?: Readonly<{ chatId: string; branchId: string }>;
 }
 export interface SidechatSearchMatch {
   messageId: string;
@@ -180,10 +182,19 @@ export function readSidechatMessageSearch(db: AppDb, threadId: string, request: 
   // head, candidates, current bodies and index reads share this snapshot.
   return client.transaction((): SidechatSearchPageResult => {
     const thread = client.query<{
-      historyEpoch: number; agentKind: string | null; chatId: string | null; branchId: string | null;
-    }, [string]>(`SELECT history_epoch AS historyEpoch, agent_kind AS agentKind,
-      chat_id AS chatId, branch_id AS branchId FROM experience_copilot_threads WHERE id = ?`).get(threadId);
-    if (!thread || thread.agentKind !== 'sidechat-ooc' || thread.chatId === null || thread.branchId === null) return { status: 'missing-thread' };
+      historyEpoch: number; agentKind: string | null; chatId: string; branchId: string;
+      scriptId: string | null; draftSessionId: string | null;
+    }, [string]>(`SELECT thread.history_epoch AS historyEpoch, thread.agent_kind AS agentKind,
+      thread.chat_id AS chatId, thread.branch_id AS branchId,
+      thread.script_id AS scriptId, thread.draft_session_id AS draftSessionId
+      FROM experience_copilot_threads AS thread
+      JOIN chats AS owner_chat ON owner_chat.id = thread.chat_id
+      JOIN chat_branches AS owner_branch ON owner_branch.id = thread.branch_id AND owner_branch.chat_id = owner_chat.id
+      WHERE thread.id = ?`).get(threadId);
+    if (!thread || thread.agentKind !== 'sidechat-ooc' || thread.scriptId !== null || thread.draftSessionId !== null
+      || request.expectedOwner && (thread.chatId !== request.expectedOwner.chatId || thread.branchId !== request.expectedOwner.branchId)) {
+      return { status: 'missing-thread' };
+    }
     const { historyEpoch } = thread;
     const cursor = request.cursor;
     if (cursor) {

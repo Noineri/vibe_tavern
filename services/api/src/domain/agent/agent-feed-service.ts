@@ -12,9 +12,9 @@
  *   maps the store messages this layer returns (one derivation, unchanged).
  *   Everything else on the response IS wire-shaped — summaries, boundary,
  *   cursors, epoch/head/range come back ready for the coherent read.
- * - Cursor ENCODING (base64url JSON of the AFP-7 payload contract) is owned
- *   by this module — the single server-side derivation. AFP-11 routes echo
- *   strings; it never re-encodes.
+ * - Cursor PAYLOADS remain owned by this module; base64url JSON mechanics
+ *   moved to agent-cursor-token.ts for feed/detail/search reuse (SQC-3a).
+ *   AFP-11 routes echo strings and never re-encode or reinterpret payloads.
  * - Frozen validation runs through the EXISTING shared parser
  *   (`mapTimelineEvent`, sidechat-timeline-payloads.ts — the same parsers
  *   the context loader and compaction service run). No second validator;
@@ -70,6 +70,7 @@ import type {
   ExperienceCopilotThreadId,
 } from "@vibe-tavern/domain";
 import { conflict, notFound, unprocessable, validation } from "../../shared/errors.js";
+import { decodeCursorToken, encodeCursorToken } from "./agent-cursor-token.js";
 import { mapTimelineEvent } from "../sidechat/sidechat-timeline-payloads.js";
 import type { MappedAgentTimelineEvent } from "../sidechat/sidechat-timeline-payloads.js";
 
@@ -95,24 +96,7 @@ export interface AgentFeedPage {
   readonly boundary: AgentFeedBoundary;
 }
 
-// ─── Cursor codec (the one server-side encoding derivation) ──────────────────
-
-/** Opaque cursor token: base64url of the JSON payload. Clients echo it and
- *  never decode it; only this module and the tests know the format. */
-function encodeCursorToken(payload: AgentFeedCursorPayload | AgentEventDetailCursorPayload): string {
-  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-}
-
-/** Decode a cursor token's raw JSON, refusing malformed input as a typed 400
- *  (never guess another era's encoding — the payload schema checks the
- *  version literal next). */
-function decodeCursorToken(raw: string, what: string): unknown {
-  try {
-    return JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
-  } catch {
-    throw validation(`${what} is not a valid cursor token.`);
-  }
-}
+// ─── Protocol-specific cursor payloads (transport codec is shared) ───────────
 
 function decodeFeedCursor(raw: string): AgentFeedCursorPayload {
   const parsed = agentFeedCursorPayloadSchema.safeParse(decodeCursorToken(raw, "The feed cursor"));
