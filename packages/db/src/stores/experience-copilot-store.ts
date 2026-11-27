@@ -4,12 +4,13 @@ import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { brandId, type Attachment, type AttachmentPatch, type PromptAttachment, type ExperienceCopilotThreadId, type ExperienceCopilotMessageId, type AgentThreadContextEventId } from '@vibe-tavern/domain';
 import { parseContextLinks, type CopilotContextMetrics, type CopilotContextLink, type CopilotTodoItem } from './experience-copilot-row-parse.js';
-import { mapThread, mapMessage, mapEvent } from './experience-copilot-row-mappers.js';
+import { mapThread, mapMessage, mapEvent, type ExperienceCopilotThread, type ExperienceCopilotMessage } from './experience-copilot-row-mappers.js';
 import { compareTimelineEntries, parseFrontier, type AgentThreadContextEvent, type AgentThreadContextEventKind, type AgentThreadRpFrontier, type AgentThreadTimelineEntry, type RpSyncWritePlan } from './agent-thread-context-events.js';
 import { forkChatThreadToBranch, type ForkThreadRemap } from './experience-copilot-fork-copy.js';
 import { updateAssistantMessageContent, type CopilotMessageEditResult } from './experience-copilot-message-edit.js';
 import { readAgentFeedPage, readAgentEventDetail, type AgentEventDetailRequest } from './agent-feed-store.js';
 import type { AgentFeedPageRequest } from './agent-feed-order.js';
+import { readSidechatMessageSearch, rebuildSidechatSearchIndex, type SidechatSearchRequest } from './sidechat-message-search.js';
 import { applyFirstMessageAutoTitle } from './experience-copilot-auto-title.js';
 import { startNewSession, startNewChatSession } from './experience-copilot-session-start.js';
 import {
@@ -48,71 +49,7 @@ export interface AppendMessageInput {
 // when this file hit the arch-gate size cap; re-exported from the stores
 // barrel, so consumers see no difference.
 
-/**
- * Store-level copilot thread — domain projection of an
- * `experience_copilot_threads` row. `scriptId` is a plain string (a cross-domain
- * soft link, kept unbranded to stay local/minimal per ER-3); the thread's own
- * id and the message's threadId reference ARE branded at the DB edge.
- */
-export interface ExperienceCopilotThread {
-  id: ExperienceCopilotThreadId;
-  scriptId: string | null;
-  draftSessionId: string | null;
-  /** Chat-owner triple (SC-0a): set together on chat-owned threads, null on
-   *  script-owned and draft rows. Plain strings, same as scriptId — the store
-   *  projection keeps cross-domain links unbranded (ER-3). */
-  chatId: string | null;
-  branchId: string | null;
-  /** Agent-shell kind slug on chat-owned threads; null on script/draft rows
-   *  (their kind is derived from the script). */
-  agentKind: string | null;
-  title: string;
-  /** NULL = the active session for this script_id; non-null ISO = archived. */
-  archivedAt: string | null;
-  /** Parsed context metrics from the last turn, or null before the first turn
-   *  (or when the stored JSON is malformed — logged, never fatal). */
-  contextMetrics: CopilotContextMetrics | null;
-  /** Pinned-context links (CX-1); `[]` when none pinned or the stored JSON is
-   *  malformed (logged, never fatal). */
-  contextLinks: CopilotContextLink[];
-  /** The model's session-scoped checklist (TAG-2, restored PM-7); `[]` until
-   *  the first todo call or when the stored JSON is malformed (logged, never
-   *  fatal). */
-  todo: CopilotTodoItem[];
-  /** The provider/model the thread last used (persisted from the stream finish
-   *  path); null before the first turn. */
-  lastProviderProfileId: string | null;
-  lastModel: string | null;
-  /** Auto-compact toggle (default on). */
-  autoCompact: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ExperienceCopilotMessage {
-  id: ExperienceCopilotMessageId;
-  threadId: ExperienceCopilotThreadId;
-  role: string;
-  content: string;
-  /** Full stored set, including excluded items; absent when empty. */
-  attachments?: Attachment[];
-  /** Frozen prompt snapshots; absent when none were recorded. */
-  promptAttachments?: PromptAttachment[];
-  toolCallsJson: string | null;
-  toolCallId: string | null;
-  /** AP-28: the turn's reasoning (first assistant row of the turn only);
-   *  null on every other row, on turns without reasoning, and on rows
-   *  written before the column existed (additive migration, no backfill). */
-  reasoning: string | null;
-  /** AP-28: summed per-burst reasoning elapsed ms; null whenever `reasoning`
-   *  is null. */
-  reasoningDurationMs: number | null;
-  /** Frozen-context seq (SC-1): allocated from the thread's next_seq on
-   *  chat-owned threads (interleaving with context events); NULL on
-   *  script/draft threads and on rows written before SC-1. */
-  seq: number | null;
-  createdAt: string;
-}
+export type { ExperienceCopilotThread, ExperienceCopilotMessage } from './experience-copilot-row-mappers.js';
 
 // ─── Frozen context (SIDECHAT_PLAN SC-1) ─────────────────────────────
 // The SC-1 read-model vocabulary (event kinds, event/frontier/timeline
@@ -151,6 +88,14 @@ export class ExperienceCopilotStore {
 
   async readEventDetail(threadId: string, eventId: string, request: AgentEventDetailRequest) {
     return readAgentEventDetail(this.db, threadId, eventId, request);
+  }
+
+  async searchMessages(threadId: string, request: SidechatSearchRequest) {
+    return readSidechatMessageSearch(this.db, threadId, request);
+  }
+
+  rebuildSearchIndex(): void {
+    rebuildSidechatSearchIndex(this.db);
   }
 
   /** The single active thread (archived_at IS NULL) for a script, or null. */
