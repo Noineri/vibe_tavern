@@ -21,6 +21,19 @@ The web suite is orchestrated by [`scripts/test-web.ts`](../../scripts/test-web.
 
 `--randomize` (optionally `--seed <n>`) shuffles test order for the run, replacing the old `--reverse` flag: per-file isolation makes in-process file-order dependence structurally impossible, and a seed makes a shuffled failure replayable.
 
+### Opt-in gentle profile
+
+`bun run test:gentle` runs the same suite selection, assertions, timeouts, quarantine verdicts and JUnit/zero-test checks with one suite at a time and one isolated web worker (`--parallel=1`, not a shared module registry).
+`bun run test:gentle web` selects only web; the web orchestrator also accepts `--gentle` directly.
+The ordinary `bun run test` command and CI defaults remain unchanged: the root pool is still CPU-derived and web still uses eight workers unless the profile is explicitly selected.
+`VIBE_TAVERN_TEST_PROFILE=gentle` is the equivalent explicit environment opt-in for gate integrations; unset/empty/`normal` retains normal behavior and an invalid value fails before dispatch.
+Resource policy and the priority launcher live only in `scripts/test-profile.ts`; pure command-building APIs default to normal rather than reading ambient environment.
+When using the optional Pi `vt_gates_quick` / `vt_gates_full` integration, explicitly pass `gentle: true` to run every gate workload through that launcher; reload Pi after updating its extension so the new parameter is actually available.
+The launcher lowers its own CPU priority before starting the workload, whose children inherit the lower nice level / Windows priority class; it never raises an already lower priority or changes the caller's priority.
+A priority-setting failure aborts before the workload rather than silently running it at normal priority, and `--no-orphans` remains in the launch chain.
+This is a concurrency/CPU-priority trade-off, not a hard RAM, I/O or total-process sandbox: individual tests may intentionally spawn children, and unrelated applications and language servers remain outside its control.
+The profile does not prove that a previous browser hang was an out-of-memory event or guarantee host responsiveness under arbitrary background load.
+
 `bun run test` invokes the runner as `bun --no-orphans scripts/test.ts`. The runner fans out to four suite subprocesses, and `web`'s orchestrator forks eight more, none of which see a signal aimed at the runner: killing it with SIGTERM/SIGKILL (IDE stop button, `kill`, a crashed shell) left **16** live processes behind — the parallel workers, `scripts/test-web.ts`, and whatever a test had spawned, including a `bun add -g` pointed at a hanging registry. With the flag the same kill leaves none. Real Ctrl+C in a terminal was never the problem: the tty sends SIGINT to the whole foreground process group, which already takes the tree down. The flag is not a substitute for signal handlers — it makes bun exit when its *parent* dies and kill its live descendants on the way out, so re-parented grandchildren (a browser launched through `xdg-open`, whose opener already exited) are deliberately out of scope.
 
 CI runs three blocking root jobs — `typecheck`, `test-linux` and `test-windows` (`.github/workflows/ci.yml`; no job carries `continue-on-error`). The local `bun run check` is still the wider gate, because it adds `i18n:types`/`i18n:check` on top. See [CONTRIBUTING.md → Running the gates](../../CONTRIBUTING.md#running-the-gates) for the typecheck caveat (always `bun run typecheck` from the repo root; bare `tsc` from `apps/web/` emits ~80 false errors).
