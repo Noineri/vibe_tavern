@@ -46,6 +46,7 @@ import type {
   streamExperienceCopilot,
 } from "../api/experience-copilot-api.js";
 import type { getAgentEventDetail, getAgentFeedPage } from "../api/agent-feed-api.js";
+import type { getSidechatSearchPage } from "../api/sidechat-search-api.js";
 
 /** A host tried to register under a kind that is already taken. */
 export class AgentHostAlreadyRegisteredError extends Error {
@@ -316,6 +317,10 @@ export interface AgentHostTransport {
     page: typeof getAgentFeedPage;
     detail: typeof getAgentEventDetail;
   };
+  /** SQC-4: bounded selected-session search, independently opt-in (sidechat
+   * only today). Omission preserves existing hosts and legacy reads; it is
+   * never emulated by downloading or filtering listMessages/feed results. */
+  search?: typeof getSidechatSearchPage;
   /** Archive the current active thread (if any) and start a fresh one. */
   startSession: (owner: AgentThreadOwner, title?: string) => Promise<ExperienceCopilotThreadWire>;
   /** All sessions (active + archived) for an owner, newest first. */

@@ -1,4 +1,5 @@
 /**
+ * forks: 1 — sidechat-search-api.test.ts (SQC-4; search-specific assertions).
  * AFP-12 — the paged feed/detail client (`api/agent-feed-api.ts`) against the
  * AFP-11 routes, plus the host-contract half: every REGISTERED built-in host
  * wires `transport.feed` to the client fns by IDENTITY — no wrapper, so the

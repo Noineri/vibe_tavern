@@ -1,4 +1,5 @@
 /**
+ * forks: 1 — sidechat-search-api.ts (SQC-4; search-specific wire protocol).
  * Agent-feed paged read client (AGENT_FEED_PERFORMANCE_PLAN, Wave 3 / AFP-12)
  * — the typed twin of the AFP-11 routes:
  *
