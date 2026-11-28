@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { Attachment } from "@vibe-tavern/domain";
 import { cn } from "../../../lib/cn.js";
@@ -46,6 +46,8 @@ export interface AgentInputAreaProps {
    *  dispatching the turn — the user presses send themselves. Applied whenever
    *  a new object arrives (replaces the current draft). */
   prefill?: { text: string };
+  /** Optional read-only host binding; never a second source of draft text. */
+  bindDraft?: (read: () => string) => () => void;
   /** CX-6: catalog for the @-mention popover (shared MentionAutocompleteItem
    *  shape). Default [] — absent means the picker is inert. */
   mentionCatalog?: readonly MentionAutocompleteItem[];
@@ -75,6 +77,14 @@ export interface AgentInputAreaProps {
   contextMetrics?: AgentComposerMetrics | null;
 }
 
+/** Both composer arms expose the same live reader and exact cleanup. No
+ * keystroke writes to a global text cache, prefill or another local draft. */
+export function useAgentComposerDraftReader(draft: string, bind: AgentInputAreaProps["bindDraft"]) {
+  const current = useRef(draft);
+  current.current = draft;
+  useLayoutEffect(() => bind?.(() => current.current), [bind]);
+}
+
 export function AgentInputArea(props: AgentInputAreaProps) {
   const {
     isSending,
@@ -85,6 +95,7 @@ export function AgentInputArea(props: AgentInputAreaProps) {
     onProviderChange,
     modelCaption,
     prefill,
+    bindDraft,
     mentionCatalog,
     pinnedContext,
     onPinContext,
@@ -95,6 +106,7 @@ export function AgentInputArea(props: AgentInputAreaProps) {
   } = props;
 
   const [draft, setDraft] = useState("");
+  useAgentComposerDraftReader(draft, bindDraft);
   // CX-6: the @-popover anchors to the input CARD (not the textarea —
   // AutoTextarea forwards no ref).
   const cardRef = useRef<HTMLDivElement | null>(null);

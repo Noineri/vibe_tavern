@@ -479,6 +479,9 @@ export interface AgentHostDescriptor {
     onResolved: (owner: AgentThreadOwner, threadId: string | null) => void;
     allowAutoCreate: (owner: AgentThreadOwner) => boolean;
   };
+  /** Read-only access to the mounted composer's actual local text. The
+   * returned cleanup releases only that reader, never the draft itself. */
+  bindComposerDraft?: (ctx: AgentHostContext, read: () => string) => () => void;
   /** Absent = chat-only host (no editor pane). */
   renderEditorPane?: (ctx: AgentHostContext) => ReactNode;
   /** The per-turn send options. AS-6b2: the live options come from the host

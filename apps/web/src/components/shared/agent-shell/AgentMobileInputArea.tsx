@@ -11,7 +11,7 @@ import { AttachmentPreview } from "../../chat/AttachmentPreview.js";
 import { AttachmentOverflowWarning } from "../../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../../chat/attachment-vision-warning.js";
 import { useAgentComposerAttachments } from "./use-agent-composer-attachments.js";
-import type { AgentInputAreaProps } from "./AgentInputArea.js";
+import { useAgentComposerDraftReader, type AgentInputAreaProps } from "./AgentInputArea.js";
 
 /**
  * Experience-copilot input area (ER-11c, mobile). Same props + controlled
@@ -35,6 +35,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
     onProviderChange,
     modelCaption,
     prefill,
+    bindDraft,
     mentionCatalog,
     pinnedContext,
     onPinContext,
@@ -45,6 +46,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
   } = props;
 
   const [draft, setDraft] = useState("");
+  useAgentComposerDraftReader(draft, bindDraft);
   // CX-6: the @-popover anchors to the input CARD (not the textarea —
   // AutoTextarea forwards no ref).
   const cardRef = useRef<HTMLDivElement | null>(null);

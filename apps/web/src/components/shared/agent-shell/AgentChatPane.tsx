@@ -317,6 +317,10 @@ export function AgentChatPane({
   const attachmentActions = threadId !== null
     ? { threadId, providerProfileId, ...(model !== undefined ? { model } : {}), refreshMessages }
     : null;
+  const bindDraft = useMemo(() => {
+    const bind = host.bindComposerDraft;
+    return bind === undefined ? undefined : (read: () => string) => bind(hostCtx, read);
+  }, [host.bindComposerDraft, ownerKey, threadId]);
 
   return (
     <AgentFeedUiStateProvider sessionKey={agentThreadKey(kind, threadId ?? "")}>
@@ -464,6 +468,7 @@ export function AgentChatPane({
           <AgentPendingStrip kind={kind} threadId={threadId} />
           {isMobile ? (
             <AgentMobileInputArea
+              bindDraft={bindDraft}
               answeringAsk={answeringAsk}
               isSending={ctrl.isSending}
               prefill={inputPrefill ?? undefined}
@@ -482,6 +487,7 @@ export function AgentChatPane({
             />
           ) : (
             <AgentInputArea
+              bindDraft={bindDraft}
               answeringAsk={answeringAsk}
               isSending={ctrl.isSending}
               prefill={inputPrefill ?? undefined}

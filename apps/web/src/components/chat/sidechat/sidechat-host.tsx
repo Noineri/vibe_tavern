@@ -21,7 +21,7 @@
 import { DIRECTOR_MESSAGE_RECORD_TYPES, SIDECHAT_OOC_TOOL_KEYS } from "@vibe-tavern/api-contracts";
 import type { AgentThreadOwner } from "@vibe-tavern/domain";
 import { agentThreadRuns } from "../../../api/agent-run-api.js";
-import { openSidechatAgent } from "../../../lib/agent-host-navigation.js";
+import { openSidechatAgent, registerSidechatComposerDraft, selectSidechatOwner } from "../../../lib/agent-host-navigation.js";
 import {
   chatOwnerTriple,
   agentOwnerKey,
@@ -74,13 +74,7 @@ import { SidechatVariantChips } from "./SidechatVariantChips.js";
  * `selectSidechatServedChatModes` selector's answer, never a second
  * hard-coded mode check here.
  */
-export function selectSidechatOwner(
-  activeChat: { id: string } | null,
-  activeBranch: { id: string } | null,
-): AgentThreadOwner | null {
-  if (activeChat === null || activeBranch === null) return null;
-  return { kind: "chat", chatId: activeChat.id, branchId: activeBranch.id, agentKind: SIDECHAT_AGENT_KIND };
-}
+export { selectSidechatOwner } from "../../../lib/agent-host-navigation.js";
 
 function currentQuoteOwnerKey(): string | null {
   const snapshot = useSnapshotStore.getState();
@@ -220,6 +214,7 @@ registerAgentHost({
   // Chat-only host: no editor pane (absent = the shell's chat pane, the
   // mini-app assistant's chat pane) and no buffers to edit.
   bufferSpecs: [],
+  bindComposerDraft: (ctx, read) => registerSidechatComposerDraft(ctx.owner, ctx.threadId, read),
   sessionLifecycle: {
     ownership: {
       getSnapshot: () => quoteOwnerRevision,
