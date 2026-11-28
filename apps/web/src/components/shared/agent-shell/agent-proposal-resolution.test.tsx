@@ -52,9 +52,12 @@ function row(id: string, role: ExperienceCopilotMessageWire["role"], content: st
     reasoning: null, reasoningDurationMs: null, createdAt: new Date(Date.UTC(2026, 10, 18, 0, 0, seq)).toISOString() };
 }
 
-for (const location of ["head", "older"] as const) for (const decision of ["apply", "reject"] as const) {
-  test(`${location}: ${decision} revalidates the tool row and cannot resurrect controls after a list remount`, async () => {
-    let proposal = PENDING, epoch = 0;
+for (const legacy of [true, false]) for (const location of ["head", "older"] as const) for (const decision of ["apply", "reject"] as const) {
+  test(`${legacy ? "legacy" : "independent"} ${location}: ${decision} revalidates the tool row and cannot resurrect controls after a list remount`, async () => {
+    const reference = legacy ? "review-tool" : "review-independent";
+    const originalId = legacy ? TOOL_CALL : reference;
+    const expectedStatus = decision === "apply" ? "applied" : "rejected";
+    let proposal: RecordProposal = { ...PENDING, id: originalId }, epoch = 0;
     const requests: string[] = [];
     const messages = () => [
       row("review-user", "user", "Correct the reply.", 0),
@@ -67,10 +70,12 @@ for (const location of ["head", "older"] as const) for (const decision of ["appl
       const url = new URL(String(input), "http://gateway.test");
       const method = init?.method ?? "GET";
       requests.push(`${method} ${url.pathname}${url.search}`);
-      if (method === "POST" && url.pathname.endsWith(`/proposals/${TOOL_CALL}/${decision}`)) {
-        proposal = { ...PENDING, status: decision === "apply" ? "applied" : "rejected" };
+      if (method === "POST" && url.pathname.endsWith(`/proposals/${reference}/${decision}`)) {
+        proposal = { ...proposal, status: expectedStatus };
         epoch++;
-        return Response.json({ proposal });
+        // Match the real route: storage changes status only; response echoes
+        // the stable card reference, including exact-row legacy aliases.
+        return Response.json({ proposal: { ...proposal, id: reference } });
       }
       if (method === "GET" && url.pathname.endsWith(`/threads/${THREAD}/feed`)) {
         const all = messages();
@@ -104,6 +109,7 @@ for (const location of ["head", "older"] as const) for (const decision of ["appl
       await waitFor(() => expect(view.getByTestId("director-message-proposal-card").getAttribute("data-status")).toBe("pending"));
       const before = requests.length;
       fireEvent.click(view.getByTestId(`director-message-proposal-${decision}`));
+      await waitFor(() => expect(proposal.status).toBe(expectedStatus));
       await waitFor(() => expect(view.getByTestId("director-message-proposal-card").getAttribute("data-status")).toBe(proposal.status));
       await waitFor(() => {
         const cached = currentFeed?.messages.find((message) => message.id === "review-tool");
@@ -118,6 +124,12 @@ for (const location of ["head", "older"] as const) for (const decision of ["appl
       expect(view.queryByTestId("director-message-proposal-apply")).toBeNull();
       expect(view.queryByTestId("director-message-proposal-reject")).toBeNull();
       expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(1);
+      // The DOM harness can prefix relative URLs with its null origin;
+      // pin the complete API route, not that harness-specific prefix.
+      expect(requests.filter((request) => request.startsWith("POST")).map((request) => request.slice(request.indexOf("/api/")))).toEqual([
+        `/api/agent/threads/${THREAD}/proposals/${reference}/${decision}`,
+      ]);
+      expect(proposal.id).toBe(originalId);
     } finally { view.unmount(); }
   });
 }

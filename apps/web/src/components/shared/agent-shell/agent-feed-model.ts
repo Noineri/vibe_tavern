@@ -27,7 +27,7 @@ import { agentFeedAccordionUnitId } from "./agent-feed-window.js";
 import type { OrderedCopilotMessage } from "../../../lib/copilot-context.js";
 import { orderMessagesWithDigests } from "../../../lib/copilot-context.js";
 import type { AgentToolActivity } from "../../../stores/agent-turn-store.js";
-import { extractHistoricalTurnActivities } from "../../../stores/agent-turn-store.js";
+import { extractHistoricalTurnActivities, persistedAgentActivityId } from "../../../stores/agent-turn-store.js";
 import { agentEventAnchors } from "./agent-event-anchors.js";
 import { agentFlowBoundaries, type AgentFlowBoundaries } from "./agent-flow-boundaries.js";
 import { recordProposalOf, type CopilotTurnAnchorItem } from "./agent-anchor-items.js";
@@ -143,7 +143,7 @@ function buildWindowModel(input: AgentFeedModelInput, window?: AgentFeedWindow):
   let lastHistoryActivityId: string | null = null;
   for (const m of messages) {
     if (m.role === "tool") {
-      const activity = historyActivities.get(m.toolCallId ?? m.id);
+      const activity = historyActivities.get(persistedAgentActivityId(m));
       if (!activity || liveToolCallIds.has(activity.toolCallId)) continue;
       lastHistoryActivityId = activity.toolCallId;
       if (activity.ask) {

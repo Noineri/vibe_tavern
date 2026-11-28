@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { agentThreadKey, type AgentKind } from "../lib/agent-host-registry.js";
 import {
   decodeAgentPermissionState,
+  isRecordProposal,
   isAgentPermissionToolName,
   experienceCopilotToolOutputSchema,
   coauthorSkillReadOutputSchema,
@@ -144,14 +145,13 @@ export function extractPersistedAgentActivities(
   // result without a matching call (a malformed/historical row) still renders —
   // it just carries no name/args preview.
   const toolCallInfoById = new Map<string, { name: string; args: unknown }>();
+  const activities: AgentToolActivity[] = [];
   for (const message of turnMessages) {
+    // Native IDs can repeat in later steps: a result belongs to the most
+    // recent PRECEDING carrier, never a later call that reused its ID.
     for (const toolCall of messageToolCalls(message)) {
       toolCallInfoById.set(toolCall.id, { name: toolCall.name, args: toolCall.args });
     }
-  }
-
-  const activities: AgentToolActivity[] = [];
-  for (const message of turnMessages) {
     if (message.role !== "tool") continue;
     const toolCallId = messageToolCallId(message) ?? message.id ?? "";
     const info = toolCallInfoById.get(toolCallId);
@@ -165,7 +165,19 @@ export function extractPersistedAgentActivities(
     // (persistTurn). Unwrap it; a raw (unwrapped) output — the legacy fixture
     // shape — passes through unchanged.
     const { output: rawOutput, toolName: wrappedToolName } = unwrapPersistedToolContent(rawContent);
-    const toolName = info?.name ?? wrappedToolName ?? "";
+    const toolName = wrappedToolName ?? info?.name ?? "";
+    const record = recordProposalWithId(rawOutput);
+    if (record) {
+      const id = persistedAgentActivityId(message, rawOutput);
+      const projected = { ...record, id };
+      activities.push({
+        toolCallId: id, toolName, args: info?.args, status: "done",
+        summary: id === record.id ? message.content : JSON.stringify(
+          isPersistedToolResultWrapper(rawContent) ? { ...rawContent, output: projected } : projected,
+        ),
+      });
+      continue;
+    }
     // A read_skill_file result is {path, content} — NOT a proposal, so it must
     // not be flagged as an error (the proposal-schema parse below would).
     // Recognize it first so the card renders as a normal done read.
@@ -309,6 +321,29 @@ function unwrapPersistedToolContent(rawContent: unknown): { output: unknown; too
     };
   }
   return { output: rawContent };
+}
+
+/** Record review references are logical activity IDs, NOT provider IDs. */
+function recordProposalWithId(output: unknown): RecordProposal | null {
+  return isRecordProposal(output) && typeof output.id === "string" && output.id.length > 0 ? output : null;
+}
+
+function recordProposalContent(content: string): RecordProposal | null {
+  try {
+    return recordProposalWithId(unwrapPersistedToolContent(JSON.parse(content)).output);
+  } catch {
+    return null;
+  }
+}
+
+/** ONE identity rule for extraction and the AFP anchor lookup. Legacy
+ * proposals copied a provider ID; their persisted primary key disambiguates
+ * them without rewriting saved JSON. New review IDs survive live/history. */
+export function persistedAgentActivityId(message: AgentToolSourceMessage, output?: unknown): string {
+  const nativeId = messageToolCallId(message) ?? message.id ?? "";
+  const proposal = output === undefined ? recordProposalContent(message.content) : recordProposalWithId(output);
+  if (!proposal) return nativeId;
+  return proposal.id === nativeId && message.id ? message.id : proposal.id;
 }
 
 /** Structural read of a record field as a string (undefined when absent or
@@ -526,7 +561,7 @@ interface AgentTurnState {
    *  thread (mirrors the backend thread row's `todo_json`; see the header
    *  lifecycle note). */
   todoByThread: Record<string, CopilotTodoItem[]>;
-  /** Insert or merge (by toolCallId) an activity for a thread. */
+  /** Merge native placeholders; finalized record reviews use their own IDs. */
   upsertActivity: (kind: AgentKind, threadId: string, activity: AgentToolActivity) => void;
   /** 2026-11 remount-resurrection guard: patch ONE live activity's cached
    *  record-proposal payload to the server's final row (Accept/Reject/409).
@@ -570,14 +605,30 @@ export const useAgentTurnStore = create<AgentTurnState>((set, get) => ({
     const key = agentThreadKey(kind, threadId);
     set((s) => {
       const list = s.turnsByThread[key] ?? [];
-      const idx = list.findIndex((a) => a.toolCallId === activity.toolCallId);
-      // Merge by index so a streaming placeholder is finalized in place by the
-      // later tool-result event (preserves order; later fields win on conflict).
-      const next =
-        idx === -1
-          ? [...list, activity]
-          : list.map((a, i) => (i === idx ? { ...a, ...activity } : a));
-      return { turnsByThread: { ...s.turnsByThread, [key]: next } };
+      const proposal = activity.status === "done" && activity.summary ? recordProposalContent(activity.summary) : null;
+      const id = proposal?.id ?? activity.toolCallId;
+      let idx = list.findIndex((a) => a.toolCallId === id);
+      if (idx === -1) idx = list.findIndex((a) => a.toolCallId === activity.toolCallId);
+      const previous = idx < 0 ? null : recordProposalContent(list[idx]!.summary ?? "");
+      const settled = previous?.id === id && (previous.status === "applied" || previous.status === "rejected");
+      const merged = { ...(idx < 0 ? {} : list[idx]), ...activity, toolCallId: id,
+        ...(settled ? { summary: list[idx]!.summary } : {}),
+      };
+      const next = idx === -1 ? [...list, merged] : list.flatMap((a, i) =>
+        i === idx ? [merged] : id !== activity.toolCallId && a.toolCallId === activity.toolCallId ? [] : [a]);
+      const feed = s.feedByThread[key];
+      if (id === activity.toolCallId || feed === undefined) return { turnsByThread: { ...s.turnsByThread, [key]: next } };
+      // Callbacks append the native ref BEFORE upsert. Move it in place,
+      // removing replay duplicates without moving text or sibling reviews.
+      const seen = new Set<string>();
+      const nextFeed = feed.map((entry) => entry.kind === "activity" && entry.id === activity.toolCallId
+        ? { ...entry, id } : entry).filter((entry) => {
+          if (entry.kind !== "activity") return true;
+          if (seen.has(entry.id)) return false;
+          seen.add(entry.id);
+          return true;
+        });
+      return { turnsByThread: { ...s.turnsByThread, [key]: next }, feedByThread: { ...s.feedByThread, [key]: nextFeed } };
     });
     // ER-10 wires draft persistence (experience-copilot-draft.ts) — not yet available.
   },

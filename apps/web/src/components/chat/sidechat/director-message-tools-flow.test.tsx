@@ -49,6 +49,7 @@ import {
   DIRECTOR_MESSAGE_RECORD_TYPES,
   type AgentKindSettingsWire,
   type DirectorSwipeGrantedReceipt,
+  type DirectorMessageEditProposal,
   type ExperienceCopilotMessageWire,
   type RecordProposal,
 } from "@vibe-tavern/api-contracts";
@@ -70,6 +71,7 @@ import type { ProviderProfileRecord } from "../../../api/types.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { useDirectorSwipeDraftStore } from "../../../stores/director-swipe-draft-store.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
+import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import { brandId, type ChatBranchId, type ChatId, type MessageId, type MessageVariantId } from "@vibe-tavern/domain";
 import type { AppMessage } from "../../../api/types.js";
 
@@ -113,6 +115,7 @@ let waitFor: typeof import("@testing-library/react").waitFor;
 let AgentShell: typeof import("../../shared/agent-shell/AgentShell.js").AgentShell;
 
 const realFetch = globalThis.fetch;
+const originalTurnState = useAgentTurnStore.getState();
 
 beforeAll(async () => {
   ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
@@ -126,6 +129,7 @@ afterAll(() => {
   globalThis.fetch = realFetch;
   toastError.mockRestore();
   i18nT.mockRestore();
+  useAgentTurnStore.setState(originalTurnState);
 });
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -401,7 +405,7 @@ function makeIsolatedI18n() {
 function renderShell(over: { owner?: AgentThreadOwner } = {}) {
   return render(
     <I18nextProvider i18n={makeIsolatedI18n()}>
-      <AgentShell kind={SIDECHAT_AGENT_KIND} owner={over.owner ?? CHAT_OWNER} isMobile={false} />
+      <AgentShell kind={SIDECHAT_AGENT_KIND} owner={over.owner ?? CHAT_OWNER} isMobile={mobileOverride} />
     </I18nextProvider>,
   );
 }
@@ -603,6 +607,102 @@ describe("director message tools — the swipe answer", () => {
 
 // ── Replay ──────────────────────────────────────────────────────────────────
 
+describe("director message tools — reused provider IDs", () => {
+  function reviewedEdit(id: string, label: string, targetId: string): RecordProposal {
+    const base = EDIT_PROPOSAL.payload as DirectorMessageEditProposal;
+    return { ...EDIT_PROPOSAL, id, targetId, payload: {
+      ...base, instruction: label, candidate: `${label} candidate.`,
+      source: { ...base.source, messageId: targetId, variantId: `variant-${targetId}` },
+    } };
+  }
+
+  function cardWithLabel(queries: { getAllByTestId: (id: string) => HTMLElement[] }, label: string): HTMLElement {
+    const card = queries.getAllByTestId("director-message-proposal-card").find((node) => node.textContent?.includes(label));
+    if (!card) throw new Error(`Missing review card: ${label}`);
+    return card;
+  }
+
+  for (const mobile of [false, true]) {
+    it(`recovers legacy call_0 cards with exact row references and stable remount status (mobile: ${mobile})`, async () => {
+      mobileOverride = mobile;
+      const first = reviewedEdit("call_0", "First legacy edit", "m1");
+      const second = reviewedEdit("call_0", "Second legacy edit", "m2");
+      router.feedMessages = [
+        plainRow("user", "user", "Review both messages."),
+        toolRow("skill-read", "read_skill_file", "call_0", { path: "writing/SKILL.md", content: "Read only." }),
+        toolRow("legacy-first", "propose_message_edit", "call_0", first),
+        toolRow("legacy-second", "propose_message_edit", "call_0", second),
+        plainRow("answer", "assistant", "Both previews are ready."),
+      ];
+      const originalContent = router.feedMessages.map((row) => row.content);
+      router.applyOutcomes["legacy-first"] = { status: 200, body: { proposal: { ...first, id: "legacy-first", status: "applied" }, message: {
+        chatId: "chat-1", branchId: "branch-1",
+        message: { id: "m1", position: 3, content: "First legacy edit candidate.", updatedAt: "2026-11-28T02:00:00Z" },
+        variants: [{ id: "variant-m1", variantIndex: 0, content: "First legacy edit candidate.", isSelected: true, modelId: null, presetName: null }],
+      } } };
+      router.applyOutcomes["legacy-second"] = { status: 200, body: { proposal: { ...second, id: "legacy-second", status: "rejected" } } };
+      const queries = renderShell();
+      await flushSessionLoad();
+      await waitFor(() => expect(queries.getAllByTestId("director-message-proposal-card")).toHaveLength(2));
+      expect(cardWithLabel(queries, "First legacy edit").getAttribute("data-status")).toBe("pending");
+      expect(cardWithLabel(queries, "Second legacy edit").getAttribute("data-status")).toBe("pending");
+      expect(router.feedMessages.map((row) => row.content)).toEqual(originalContent);
+      expect(router.proposalPosts).toEqual([]);
+      fireEvent.click(cardWithLabel(queries, "First legacy edit").querySelector('[data-testid="director-message-proposal-apply"]')!);
+      await waitFor(() => expect(cardWithLabel(queries, "First legacy edit").getAttribute("data-status")).toBe("applied"));
+      expect(cardWithLabel(queries, "Second legacy edit").getAttribute("data-status")).toBe("pending");
+      await waitFor(() => expect(fetchRouter.mock.calls.some(([input]) =>
+        new URL(String(input), "http://localhost").searchParams.get("aroundMessageId") === "legacy-first")).toBe(true));
+      fireEvent.click(cardWithLabel(queries, "Second legacy edit").querySelector('[data-testid="director-message-proposal-reject"]')!);
+      await waitFor(() => expect(cardWithLabel(queries, "Second legacy edit").getAttribute("data-status")).toBe("rejected"));
+      expect(router.proposalPosts.map((path) => path.slice(path.indexOf("/proposals/")))).toEqual(["/proposals/legacy-first/apply", "/proposals/legacy-second/reject"]);
+      expect(router.streamBodies).toEqual([]);
+
+      // Model status-only server writes, then reload the raw legacy JSON.
+      router.feedMessages = router.feedMessages.map((row) => row.id === "legacy-first"
+        ? toolRow(row.id, "propose_message_edit", "call_0", { ...first, status: "applied" })
+        : row.id === "legacy-second" ? toolRow(row.id, "propose_message_edit", "call_0", { ...second, status: "rejected" }) : row);
+      queries.unmount();
+      const reloaded = renderShell();
+      await flushSessionLoad();
+      await waitFor(() => expect(cardWithLabel(reloaded, "First legacy edit").getAttribute("data-status")).toBe("applied"));
+      expect(cardWithLabel(reloaded, "Second legacy edit").getAttribute("data-status")).toBe("rejected");
+      expect(reloaded.getAllByTestId("director-message-proposal-card")).toHaveLength(2);
+      expect(router.proposalPosts).toHaveLength(2);
+      expect((JSON.parse(router.feedMessages.find((row) => row.id === "legacy-first")!.content) as { output: RecordProposal }).output.id).toBe("call_0");
+    });
+  }
+
+  it("keeps new reviews through real live callbacks, paged refresh and independent cached resolution", async () => {
+    const first = reviewedEdit("review-first", "First live edit", "m1");
+    const second = reviewedEdit("review-second", "Second live edit", "m2");
+    const queries = renderShell();
+    await flushSessionLoad();
+    router.feedMessages = [
+      plainRow("user", "user", "Review both messages."),
+      toolRow("new-first", "propose_message_edit", "call_0", first),
+      toolRow("new-second", "propose_message_edit", "call_0", second),
+      plainRow("saved-anchor", "assistant", "Saved review anchor."),
+    ];
+    router.streamScript = [first, second].flatMap((output): StreamFrame[] => [
+      { event: "tool-call", data: { toolCallId: "call_0", toolName: "propose_message_edit", args: { position: 3, instruction: (output.payload as DirectorMessageEditProposal).instruction } } },
+      { event: "tool-result", data: { toolCallId: "call_0", toolName: "propose_message_edit", output, isError: false } },
+    ]).concat(FINISH);
+    router.applyOutcomes["review-second"] = { status: 200, body: { proposal: { ...second, status: "rejected" } } };
+    await sendComposerTurn(queries.getByTestId, "Show both reviews.");
+    await waitFor(() => expect(queries.getByText("Saved review anchor.")).toBeDefined());
+    expect(queries.getAllByTestId("director-message-proposal-card")).toHaveLength(2);
+    expect(useAgentTurnStore.getState().getActivities(SIDECHAT_AGENT_KIND, THREAD).map((activity) => activity.toolCallId)).toEqual(["review-first", "review-second"]);
+    fireEvent.click(cardWithLabel(queries, "Second live edit").querySelector('[data-testid="director-message-proposal-reject"]')!);
+    await waitFor(() => expect(cardWithLabel(queries, "Second live edit").getAttribute("data-status")).toBe("rejected"));
+    expect(cardWithLabel(queries, "First live edit").getAttribute("data-status")).toBe("pending");
+    expect(useAgentTurnStore.getState().getActivities(SIDECHAT_AGENT_KIND, THREAD).map((activity) => (JSON.parse(activity.summary!) as RecordProposal).status)).toEqual(["pending", "rejected"]);
+    expect(router.proposalPosts[0]).toContain("/proposals/review-second/reject");
+    expect(router.proposalPosts).toHaveLength(1);
+    expect(router.streamBodies).toHaveLength(1);
+  });
+});
+
 describe("director message tools — run replay", () => {
   it("replay re-projects the three cards through the same callbacks and NEVER re-fires the outcome toast nor an answer POST", async () => {
     router.feedMessages = []; // the replay alone drives the cards
@@ -656,7 +756,7 @@ describe("director message tools — review resolution through the apply route",
 
   it("a stale-base 409 from the REAL route pins the conflict line, keeps pending, disables Apply, keeps Reject", async () => {
     router.feedMessages = historyRows();
-    router.applyOutcomes[EDIT_TOOL_CALL_ID] = {
+    router.applyOutcomes["row-edit"] = {
       status: 409,
       body: { error: { message: "The selected message variant's content changed before this edit could be applied." } },
     };
@@ -690,7 +790,7 @@ describe("director message tools — review resolution through the apply route",
       ],
     };
     router.feedMessages = historyRows();
-    router.applyOutcomes[EDIT_TOOL_CALL_ID] = {
+    router.applyOutcomes["row-edit"] = {
       status: 200,
       body: { proposal: { ...EDIT_PROPOSAL, status: "applied" }, message: companion },
     };

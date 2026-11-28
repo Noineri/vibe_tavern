@@ -3,7 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { AgentFeedEventSummary, AgentThreadEventWire, ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import type { AgentFeedWindow } from "./agent-feed-reconcile.js";
 import type { Attachment } from "@vibe-tavern/domain";
-import { useAgentTurnStore, type AgentFeedEntry, type AgentToolActivity } from "../../../stores/agent-turn-store.js";
+import { useAgentTurnStore, persistedAgentActivityId, type AgentFeedEntry, type AgentToolActivity } from "../../../stores/agent-turn-store.js";
 import { useDirectorSwipeDraftStore } from "../../../stores/director-swipe-draft-store.js";
 import { agentLiveReasoningOf, agentLiveTextOf, useAgentLiveStreamStore } from "../../../stores/agent-live-stream-store.js";
 import { selectAgentLiveAsk } from "../../../stores/agent-live-ask.js";
@@ -123,7 +123,7 @@ export function AgentMessageList({
       if (!paging) return;
       // Resolution edits a persisted tool row, not just the live activity.
       // Use the assistant-edit invalidation path even for an older window.
-      const row = messages.find((message) => message.role === "tool" && message.toolCallId === toolCallId);
+      const row = messages.find((message) => message.role === "tool" && persistedAgentActivityId(message) === toolCallId);
       if (row) {
         paging.applyLocalOutcome({ editedMessageIds: [row.id] });
         paging.loadAround(row.id);
