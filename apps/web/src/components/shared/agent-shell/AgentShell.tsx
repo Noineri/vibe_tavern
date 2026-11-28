@@ -14,6 +14,7 @@ import { agentOwnerKey, agentThreadKey, getAgentHost, scriptOwnerId, type AgentH
 import { useAgentController, type AgentSendOptions } from "./use-agent-controller.js";
 import { useAgentThreadRefresh } from "./use-agent-thread-refresh.js";
 import { useAgentShellFeed } from "./use-agent-shell-feed.js";
+import { useAgentSessionAuthority } from "./use-agent-session-authority.js";
 import { AgentEventDetailProvider } from "./agent-event-detail.js";
 import { AgentFeedFeedbackProvider } from "./agent-feed-scroller.js";
 import { useVisibleAgentThread } from "../../../lib/agent-run-visibility.js";
@@ -169,6 +170,7 @@ function AgentShellSession({
   // changed key still refetches with the current owner.
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
+  const beginSessionOperation = useAgentSessionAuthority(host, owner);
 
   // ── AFP-14: paged feed lifecycle (the whole wiring lives in
   //  `use-agent-shell-feed.ts`, extracted by the file-size ratchet) ─────────
@@ -336,10 +338,12 @@ function AgentShellSession({
 
   // ── Session load (mount + retry) ─────────────────────────────────────────
   const loadSession = useCallback(async () => {
+    const current = beginSessionOperation();
     setSessionLoading(true);
     setSessionError(null);
     try {
       const active = await transport.getActiveThread(ownerRef.current);
+      if (!current(active?.id ?? null)) return;
       if (active) {
         setThreadId(active.id);
         setContextLinks(active.contextLinks ?? []); // CX-6: seed the pinned pills
@@ -352,7 +356,12 @@ function AgentShellSession({
         // AFP-14 (paged host): the feed hook commits this thread's initial
         // page atomically on the `threadId` change above — no full-list read.
       } else {
+        if (host.sessionLifecycle?.allowAutoCreate(ownerRef.current) === false) {
+          setThreadId(null);
+          return;
+        }
         const thread = await transport.startSession(ownerRef.current);
+        if (!current(thread.id)) return;
         setThreadId(thread.id);
         setContextLinks(thread.contextLinks ?? []); // CX-6: a fresh thread has no pins
         setThreadTodo(thread.todo); // TAG-8 (restored PM-7): a fresh thread has no checklist
@@ -360,11 +369,11 @@ function AgentShellSession({
         setEvents([]);
       }
     } catch (error) {
-      setSessionError(error instanceof Error ? error.message : t("agent_load_session_error"));
+      if (current()) setSessionError(error instanceof Error ? error.message : t("agent_load_session_error"));
     } finally {
-      setSessionLoading(false);
+      if (current()) setSessionLoading(false);
     }
-  }, [ownerKey, transport, fetchEvents, isPagedFeed]);
+  }, [ownerKey, transport, fetchEvents, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
 
   // Session list (active + archived) for the switcher. Fetched in parallel with
   // `loadSession` on mount, then refetched after every switch/new so the active
@@ -484,13 +493,16 @@ function AgentShellSession({
   const handleActivate = useCallback(
     async (targetThreadId: string) => {
       if (ctrl.isSending) return;
+      const current = beginSessionOperation();
       try {
         const activated = await transport.activateSession(targetThreadId);
+        if (!current()) return;
         if (!activated) {
           toast.error(t("agent_switch_error"));
           return;
         }
-        setThreadId(targetThreadId);
+        current(activated.id);
+        setThreadId(activated.id);
         setContextLinks(activated.contextLinks ?? []); // CX-6: switch → that thread's pins
         setThreadTodo(activated.todo); // TAG-8 (restored PM-7): switch → that thread's checklist
         if (!isPagedFeed) {
@@ -503,16 +515,18 @@ function AgentShellSession({
         await fetchSessions();
       } catch {
         // Best-effort — leave threadId/messages unchanged and surface the error.
-        toast.error(t("agent_switch_error"));
+        if (current()) toast.error(t("agent_switch_error"));
       }
     },
-    [ctrl.isSending, fetchSessions, fetchEvents, transport, t, isPagedFeed],
+    [ctrl.isSending, fetchSessions, fetchEvents, transport, t, isPagedFeed, beginSessionOperation],
   );
 
   const handleNewSession = useCallback(async () => {
     if (ctrl.isSending) return;
+    const current = beginSessionOperation();
     try {
       const thread = await transport.startSession(ownerRef.current);
+      if (!current(thread.id)) return;
       setThreadId(thread.id);
       setContextLinks(thread.contextLinks ?? []); // CX-6: new session → no pins
       setThreadTodo(thread.todo); // TAG-8 (restored PM-7): new session → no checklist
@@ -525,9 +539,9 @@ function AgentShellSession({
       await fetchSessions();
     } catch {
       // Best-effort — leave threadId/messages unchanged and surface the error.
-      toast.error(t("agent_new_session_error"));
+      if (current()) toast.error(t("agent_new_session_error"));
     }
-  }, [ctrl.isSending, ownerKey, transport, fetchSessions, t, isPagedFeed]);
+  }, [ctrl.isSending, ownerKey, transport, fetchSessions, t, isPagedFeed, beginSessionOperation]);
 
   // ── Session rename (2026-08-17) ──────────────────────────────────────────
   // Fire-and-refresh: the switcher exits rename mode immediately and the shell

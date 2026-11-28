@@ -79,23 +79,8 @@ mock.module("../../hooks/use-mobile.js", () => ({
   useIsMobile: () => mocks.mobile,
 }));
 
-mock.module("../../stores/snapshot-store.js", () => ({
-  ...realSnapshotStore,
-  useSnapshotStore: (selector: (state: {
-    activeChat: typeof mocks.activeChat;
-    activeBranch: typeof mocks.activeBranch;
-    character: typeof mocks.character;
-    persona: typeof mocks.persona;
-    chatIds: string[];
-    chatsById: Record<string, unknown>;
-    messagesById: Record<string, unknown>;
-    messageOrder: string[];
-    branches: unknown[];
-    summaries: unknown[];
-    promptTrace: null;
-    swipeDirection: 1 | -1;
-    allCharacters: unknown[];
-  }) => unknown) => selector({
+function readSnapshotFixture() {
+  return {
     activeChat: mocks.activeChat,
     activeBranch: mocks.activeBranch,
     character: mocks.character,
@@ -112,7 +97,16 @@ mock.module("../../stores/snapshot-store.js", () => ({
     promptTrace: null,
     swipeDirection: 1,
     allCharacters: [],
-  }),
+  };
+}
+mock.module("../../stores/snapshot-store.js", () => ({
+  ...realSnapshotStore,
+  // This read-only fixture is updated through explicit test rerenders, not
+  // live store writes. Keep the Zustand read/subscription contract for hosts.
+  useSnapshotStore: Object.assign(
+    (selector: (state: ReturnType<typeof readSnapshotFixture>) => unknown) => selector(readSnapshotFixture()),
+    { getState: readSnapshotFixture, subscribe: () => () => undefined },
+  ),
 }));
 
 mock.module("../../stores/dice-store.js", () => {

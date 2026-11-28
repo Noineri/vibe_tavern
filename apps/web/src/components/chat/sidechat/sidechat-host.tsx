@@ -24,6 +24,7 @@ import { agentThreadRuns } from "../../../api/agent-run-api.js";
 import { openSidechatAgent } from "../../../lib/agent-host-navigation.js";
 import {
   chatOwnerTriple,
+  agentOwnerKey,
   registerAgentHost,
   type AgentDefaultModelContext,
   type AgentPlanOwnerContext,
@@ -50,6 +51,8 @@ import { getAgentEventDetail, getAgentFeedPage } from "../../../api/agent-feed-a
 import { getSidechatSearchPage } from "../../../api/sidechat-search-api.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { useChatStore } from "../../../stores/chat-store.js";
+import { useSnapshotStore } from "../../../stores/snapshot-store.js";
+import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
 import { useSidechatMobileStore } from "../../../stores/sidechat-mobile-store.js";
 import {
   readPendingVariantAttachments,
@@ -78,6 +81,25 @@ export function selectSidechatOwner(
   if (activeChat === null || activeBranch === null) return null;
   return { kind: "chat", chatId: activeChat.id, branchId: activeBranch.id, agentKind: SIDECHAT_AGENT_KIND };
 }
+
+function currentQuoteOwnerKey(): string | null {
+  const snapshot = useSnapshotStore.getState();
+  const owner = selectSidechatOwner(snapshot.activeChat, snapshot.activeBranch);
+  return owner === null ? null : agentOwnerKey(owner);
+}
+
+let quoteOwnerRevision = 0;
+const quoteOwnerListeners = new Set<() => void>();
+
+// App-lifetime canonical ownership, not pane lifetime: a hidden/unmounted
+// phone pane must not retain an old owner's quotes through A-B-A navigation.
+useSnapshotStore.subscribe((snapshot, previous) => {
+  if (snapshot.activeChat?.id === previous.activeChat?.id && snapshot.activeBranch?.id === previous.activeBranch?.id) return;
+  const state = useSidechatQuoteStore.getState();
+  if (state.scope !== null && state.scope.ownerKey !== currentQuoteOwnerKey()) state.clear(state.scope);
+  quoteOwnerRevision++;
+  for (const notify of quoteOwnerListeners) notify();
+});
 
 /** Read one non-empty string field off an opaque tool-call args object. */
 function readArgsField(args: unknown, field: string): string | undefined {
@@ -198,6 +220,28 @@ registerAgentHost({
   // Chat-only host: no editor pane (absent = the shell's chat pane, the
   // mini-app assistant's chat pane) and no buffers to edit.
   bufferSpecs: [],
+  sessionLifecycle: {
+    ownership: {
+      getSnapshot: () => quoteOwnerRevision,
+      subscribe(notify) {
+        quoteOwnerListeners.add(notify);
+        return () => { quoteOwnerListeners.delete(notify); };
+      },
+    },
+    onOwner(owner) {
+      const key = agentOwnerKey(owner);
+      const state = useSidechatQuoteStore.getState();
+      if (key === currentQuoteOwnerKey() && state.scope?.ownerKey !== key) state.activate(key, null);
+    },
+    onResolved(owner, threadId) {
+      const key = agentOwnerKey(owner);
+      if (key === currentQuoteOwnerKey()) useSidechatQuoteStore.getState().activate(key, threadId);
+    },
+    allowAutoCreate(owner) {
+      const state = useSidechatQuoteStore.getState();
+      return state.scope?.ownerKey !== agentOwnerKey(owner) || state.scope.threadId !== null || state.quotes.length === 0;
+    },
+  },
   // The transport seam — the experience client's thread-keyed members (the
   // server dispatches the thread routes by the thread's kind) composed with
   // the SC-0c chat client's owner-keyed members (chat owners route to the

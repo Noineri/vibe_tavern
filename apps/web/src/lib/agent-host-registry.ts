@@ -469,6 +469,16 @@ export interface AgentHostDescriptor {
    *  refetch) and the controller (stream + ask-answer) make goes through
    *  here, so the generic modules never import a kind-specific client. */
   transport: AgentHostTransport;
+  /** Optional destination state follows real session authority, never a pane
+   * remount or an inferred session. Hosts without it retain auto-creation. */
+  sessionLifecycle?: {
+    /** Revision changes on actual canonical ownership transitions, including
+     * A-B-A transitions batched before React can mount the intermediate host. */
+    ownership: { subscribe: (notify: () => void) => () => void; getSnapshot: () => number };
+    onOwner: (owner: AgentThreadOwner) => void;
+    onResolved: (owner: AgentThreadOwner, threadId: string | null) => void;
+    allowAutoCreate: (owner: AgentThreadOwner) => boolean;
+  };
   /** Absent = chat-only host (no editor pane). */
   renderEditorPane?: (ctx: AgentHostContext) => ReactNode;
   /** The per-turn send options. AS-6b2: the live options come from the host
