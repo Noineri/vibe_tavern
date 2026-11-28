@@ -983,6 +983,64 @@ async function readTool(type: string, id: string): Promise<{ title: string; cont
 	return (await tool.execute({ type, id })) as { title: string; content: string };
 }
 
+describe("record proposal identity at the generic stream boundary", () => {
+	it("emits and persists distinct stable review IDs while preserving reused provider IDs and signatures", async () => {
+		const { threadId } = await makeSidechatThread();
+		const outputs: RecordProposal[] = ["first", "second"].map((description) => ({
+			kind: "record", id: "call_0", recordType: "objective", op: "create",
+			payload: { description }, status: "pending",
+		}));
+		fakeParts = outputs.flatMap((output, index): StreamTextPart[] => [
+			{
+				type: "tool-call", toolCallId: "call_0", toolName: "propose_objective", input: output.payload,
+				providerMetadata: { google: { thoughtSignature: `signature-${index}` } },
+			},
+			{ type: "tool-result", toolCallId: "call_0", toolName: "propose_objective", input: output.payload, output },
+		]);
+		const events = await drainTurn(threadId, "Propose both objectives.");
+		expect(events.map((event) => event.event)).toContain("finish");
+		const emitted = events.filter((event) => event.event === "tool-result").map((event) =>
+			JSON.parse(event.data) as { toolCallId: string; output: RecordProposal });
+		expect(emitted).toHaveLength(2);
+		expect(emitted.map((event) => event.toolCallId)).toEqual(["call_0", "call_0"]);
+		const ids = emitted.map((event) => event.output.id);
+		expect(new Set(ids).size).toBe(2);
+		for (const id of ids) { expect(id.length).toBeGreaterThan(0); expect(id).not.toBe("call_0"); }
+		for (const [index, event] of emitted.entries()) expect(event.output).toEqual({ ...outputs[index]!, id: ids[index] });
+		expect(outputs.map((output) => output.id)).toEqual(["call_0", "call_0"]);
+		const rows = await stores.experienceCopilot.listMessages(threadId);
+		const results = rows.filter((row) => row.role === "tool");
+		expect(results.map((row) => row.toolCallId)).toEqual(["call_0", "call_0"]);
+		expect(results.map((row) => (JSON.parse(row.content) as { output: RecordProposal }).output)).toEqual(emitted.map((event) => event.output));
+		const calls = rows.filter((row) => row.toolCallsJson !== null).flatMap((row) => JSON.parse(row.toolCallsJson!) as Array<{ toolCallId: string; providerOptions: unknown }>);
+		expect(calls.map((call) => call.toolCallId)).toEqual(["call_0", "call_0"]);
+		expect(calls.map((call) => call.providerOptions)).toEqual([0, 1].map((index) => ({ google: { thoughtSignature: `signature-${index}` } })));
+
+		// A later provider turn consumes the SAME persisted review IDs. The
+		// conversational tool pairing still carries its native call_0 IDs.
+		fakeParts = null;
+		await drainTurn(threadId, "Continue without another proposal.");
+		const history = JSON.stringify(capturedMessages);
+		for (const id of ids) expect(history).toContain(id);
+		expect(history).toContain('"toolCallId":"call_0"');
+		expect(history).toContain("signature-0");
+		expect(history).toContain("signature-1");
+		expect((await stores.experienceCopilot.listMessages(threadId)).filter((row) => row.role === "tool").map((row) => row.content)).toEqual(results.map((row) => row.content));
+	});
+
+	it("does not rewrite ordinary tool output or ask/permission marker identity", async () => {
+		const { threadId } = await makeSidechatThread();
+		const outputs = [{ id: "call_0", content: "An ordinary read." }, { status: "awaiting_answer", question: "Which one?" }, { status: "awaiting_permission", position: 1 }];
+		fakeParts = outputs.map((output, index) => ({ type: "tool-result", toolCallId: `call_${index}`, toolName: "read_context_item", input: {}, output }));
+		const events = await drainTurn(threadId, "Read only.");
+		const emitted = events.filter((event) => event.event === "tool-result").map((event) => JSON.parse(event.data) as { output: unknown });
+		expect(emitted.map((event) => event.output)).toEqual(outputs);
+		const rows = (await stores.experienceCopilot.listMessages(threadId)).filter((row) => row.role === "tool");
+		expect(rows.map((row) => (JSON.parse(row.content) as { output: unknown }).output)).toEqual(outputs);
+		expect(rows.map((row) => row.toolCallId)).toEqual(["call_0", "call_1", "call_2"]);
+	});
+});
+
 describe("streamSidechatTurn search tools (SC-10)", () => {
 	it("serves the pair on the seed's toggles; a stored {{user}} comes back RESOLVED with neighbours and the current-text mark", async () => {
 		const { threadId, chatId, branchId } = await makeSidechatThread(

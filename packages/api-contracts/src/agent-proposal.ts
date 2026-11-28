@@ -43,10 +43,10 @@ export interface RecordProposal {
 export type AgentProposal = BufferProposal | RecordProposal;
 
 /**
- * Narrow an `AgentProposal` to the record shape. Buffer proposals carry no
+ * Narrow an opaque tool output to the record shape. Buffer proposals carry no
  * `kind` field (see above), so the guard reads it structurally: only an
  * object whose `kind` is the `"record"` literal counts.
  */
-export function isRecordProposal(proposal: AgentProposal): proposal is RecordProposal {
+export function isRecordProposal(proposal: unknown): proposal is RecordProposal {
   return typeof proposal === "object" && proposal !== null && "kind" in proposal && proposal.kind === "record";
 }

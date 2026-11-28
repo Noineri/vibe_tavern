@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll } from "bun:test";
+import { describe, test, it, expect, beforeAll } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1162,6 +1162,160 @@ describe("the one record-proposal registry (DMT-22 registration)", () => {
 		expect(SIDECHAT_RECORD_PROPOSAL_REGISTRY[STORY_DECK_RECORD_TYPE]?.toolName).toBe(
 			SIDECHAT_PROPOSE_DECK_TOOL_NAME,
 		);
+	});
+});
+
+describe("record proposal identity with reused provider tool IDs", () => {
+	// Real HTTP/domain/guarded edits and template-backed stores; no provider,
+	// global patches, sleeps, shared mutable chat or additional fixture root.
+	async function seedCollision(independentReviewIds = false) {
+		const chat = await newPlainChat();
+		const firstTarget = await addReply(chat, ["First reviewed source."]);
+		const secondTarget = await addReply(chat, ["Second reviewed source."]);
+		const thread = await stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId as string, "sidechat-ooc");
+		const neighbor = await stores.experienceCopilot.appendMessage(thread.id, {
+			role: "tool", toolCallId: "call_0",
+			content: JSON.stringify({ toolName: "read_skill_file", output: "Unrelated skill text." }),
+		});
+		const rows = [];
+		for (const [index, target] of [firstTarget, secondTarget].entries()) {
+			const variants = await replyVariants(target);
+			expect(variants).toHaveLength(1);
+			const proposal = makeEditProposal(independentReviewIds ? `review_${index}` : "call_0", target, variants[0]!);
+			rows.push(await stores.experienceCopilot.appendMessage(thread.id, {
+				role: "tool", toolCallId: "call_0",
+				content: JSON.stringify({ toolName: DIRECTOR_MESSAGE_TOOLS.proposeMessageEdit, output: proposal }),
+			}));
+		}
+		const carrier = await stores.experienceCopilot.appendMessage(thread.id, {
+			role: "assistant", toolCallId: "call_0", content: "Unrelated assistant row.",
+		});
+		return { threadId: thread.id, firstTarget, secondTarget, first: rows[0]!, second: rows[1]!, neighbor, carrier };
+	}
+
+	async function storedProposal(threadId: string, rowId: string): Promise<RecordProposal> {
+		const rows = await stores.experienceCopilot.listMessages(threadId);
+		const row = rows.find((candidate) => candidate.id === rowId);
+		if (!row) throw new Error("fixture: exact tool row vanished");
+		return (JSON.parse(row.content) as { output: RecordProposal }).output;
+	}
+
+	it("recovers both legacy pending edits by row identity without touching a reused-ID read or assistant row", async () => {
+		const f = await seedCollision();
+		const response = await post(applyUrl(f.threadId, f.first.id));
+		expect(response.status).toBe(200);
+		expect(((await response.json()) as { proposal: RecordProposal }).proposal).toMatchObject({ id: f.first.id, status: "applied" });
+		expect((await replyVariants(f.firstTarget))[0]!.content).toBe(EDIT_CANDIDATE);
+		expect((await replyVariants(f.secondTarget))[0]!.content).toBe("Second reviewed source.");
+		expect(await storedProposal(f.threadId, f.first.id)).toMatchObject({ id: "call_0", status: "applied" });
+		expect(await storedProposal(f.threadId, f.second.id)).toMatchObject({ id: "call_0", status: "pending" });
+		expect((await post(applyUrl(f.threadId, f.second.id))).status).toBe(200);
+		expect((await replyVariants(f.secondTarget))[0]!.content).toBe(EDIT_CANDIDATE);
+		const rows = await stores.experienceCopilot.listMessages(f.threadId);
+		for (const original of [f.neighbor, f.carrier]) expect(rows.find((row) => row.id === original.id)).toEqual(original);
+		const again = await post(applyUrl(f.threadId, f.first.id));
+		expect(again.status).toBe(409);
+		expect(((await again.json()) as ErrorWire).error.details?.code).toBe("objective_proposal_already_resolved");
+	});
+
+	it("resolves separate review IDs despite identical provider IDs, with independent apply/reject status", async () => {
+		const f = await seedCollision(true);
+		const [apply, reject] = await Promise.all([
+			post(applyUrl(f.threadId, "review_0")), post(rejectUrl(f.threadId, "review_1")),
+		]);
+		expect([apply.status, reject.status]).toEqual([200, 200]);
+		expect((await storedProposal(f.threadId, f.first.id)).status).toBe("applied");
+		expect((await storedProposal(f.threadId, f.second.id)).status).toBe("rejected");
+		expect((await replyVariants(f.firstTarget))[0]!.content).toBe(EDIT_CANDIDATE);
+		expect((await replyVariants(f.secondTarget))[0]!.content).toBe("Second reviewed source.");
+		expect((await stores.experienceCopilot.listMessages(f.threadId)).find((row) => row.id === f.neighbor.id)).toEqual(f.neighbor);
+	});
+
+	for (const independentReviewIds of [false, true]) {
+		it(`refuses ambiguous raw-ID apply/reject without any writes (independent review IDs: ${independentReviewIds})`, async () => {
+			const f = await seedCollision(independentReviewIds);
+			const before = await stores.experienceCopilot.listMessages(f.threadId);
+			const threadBefore = await stores.experienceCopilot.getById(f.threadId);
+			for (const url of [applyUrl(f.threadId, "call_0"), rejectUrl(f.threadId, "call_0")]) {
+				const response = await post(url);
+				expect(response.status).toBe(409);
+				expect(((await response.json()) as ErrorWire).error.details?.code).toBe("ambiguous_proposal_reference");
+			}
+			expect(await stores.experienceCopilot.listMessages(f.threadId)).toEqual(before);
+			expect(await stores.experienceCopilot.getById(f.threadId)).toEqual(threadBefore);
+			expect((await replyVariants(f.firstTarget))[0]!.content).toBe("First reviewed source.");
+			expect((await replyVariants(f.secondTarget))[0]!.content).toBe("Second reviewed source.");
+		});
+	}
+
+	for (const secondDecision of ["apply", "reject"] as const) {
+		it(`serializes row-ID and review-ID aliases of one proposal (apply/${secondDecision})`, async () => {
+			const f = await seedCollision(true);
+			const secondUrl = secondDecision === "apply" ? applyUrl : rejectUrl;
+			const responses = await Promise.all([
+				post(applyUrl(f.threadId, f.first.id)), post(secondUrl(f.threadId, "review_0")),
+			]);
+			expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+			const refused = responses.find((response) => response.status === 409)!;
+			expect(((await refused.json()) as ErrorWire).error.details?.code).toBe("objective_proposal_already_resolved");
+			expect((await storedProposal(f.threadId, f.second.id)).status).toBe("pending");
+			expect((await replyVariants(f.secondTarget))[0]!.content).toBe("Second reviewed source.");
+		});
+	}
+
+	it("never accepts a foreign tool-row ID or a non-tool row as an exact proposal", async () => {
+		const own = await seedCollision();
+		const foreign = await seedCollision();
+		const before = await stores.experienceCopilot.listMessages(own.threadId);
+		const foreignBefore = await stores.experienceCopilot.listMessages(foreign.threadId);
+		for (const rowId of [foreign.first.id, own.carrier.id, "missing-row"]) {
+			expect((await post(applyUrl(own.threadId, rowId))).status).toBe(404);
+		}
+		expect(await stores.experienceCopilot.listMessages(own.threadId)).toEqual(before);
+		expect(await stores.experienceCopilot.listMessages(foreign.threadId)).toEqual(foreignBefore);
+	});
+
+	it("targets exactly one stored result and refuses foreign/non-tool row IDs", async () => {
+		const f = await seedCollision();
+		const foreign = await seedCollision();
+		const before = await stores.experienceCopilot.listMessages(f.threadId);
+		const payload = { toolName: DIRECTOR_MESSAGE_TOOLS.proposeMessageEdit, output: { ...(await storedProposal(f.threadId, f.first.id)), status: "rejected" } };
+		for (const rowId of [foreign.first.id, f.carrier.id, "missing-row"]) {
+			expect(await stores.experienceCopilot.setToolResultOutput(f.threadId, "call_0", payload, rowId)).toBeNull();
+		}
+		const rewritten = await stores.experienceCopilot.setToolResultOutput(f.threadId, "call_0", payload, f.first.id);
+		expect(rewritten?.id).toBe(f.first.id);
+		const after = await stores.experienceCopilot.listMessages(f.threadId);
+		for (const original of before.filter((row) => row.id !== f.first.id)) expect(after.find((row) => row.id === original.id)).toEqual(original);
+		expect((await storedProposal(f.threadId, f.first.id)).status).toBe("rejected");
+	});
+
+	it("refuses duplicate independent review IDs and ignores malformed neighboring JSON when resolving an exact review", async () => {
+		const f = await seedCollision(true);
+		const malformed = await stores.experienceCopilot.appendMessage(f.threadId, {
+			role: "tool", toolCallId: "broken", content: "{not valid JSON",
+		});
+		const duplicate = await stores.experienceCopilot.appendMessage(f.threadId, {
+			role: "tool", toolCallId: "call_9",
+			content: JSON.stringify({ toolName: DIRECTOR_MESSAGE_TOOLS.proposeMessageEdit, output: await storedProposal(f.threadId, f.first.id) }),
+		});
+		const before = await stores.experienceCopilot.listMessages(f.threadId);
+		const ambiguous = await post(applyUrl(f.threadId, "review_0"));
+		expect(ambiguous.status).toBe(409);
+		expect(((await ambiguous.json()) as ErrorWire).error.details?.code).toBe("ambiguous_proposal_reference");
+		expect(await stores.experienceCopilot.listMessages(f.threadId)).toEqual(before);
+		expect((await post(applyUrl(f.threadId, "review_1"))).status).toBe(200);
+		const after = await stores.experienceCopilot.listMessages(f.threadId);
+		for (const original of [f.first, malformed, duplicate]) expect(after.find((row) => row.id === original.id)).toEqual(original);
+	});
+
+	it("the legacy store rewrite refuses a reused raw ID instead of overwriting every matching result", async () => {
+		const f = await seedCollision();
+		const before = await stores.experienceCopilot.listMessages(f.threadId);
+		const threadBefore = await stores.experienceCopilot.getById(f.threadId);
+		expect(await stores.experienceCopilot.setToolResultOutput(f.threadId, "call_0", { toolName: "read_skill_file", output: "wrong" })).toBeNull();
+		expect(await stores.experienceCopilot.listMessages(f.threadId)).toEqual(before);
+		expect(await stores.experienceCopilot.getById(f.threadId)).toEqual(threadBefore);
 	});
 });
 

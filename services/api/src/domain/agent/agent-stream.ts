@@ -23,6 +23,7 @@ import { streamText, isStepCount } from "ai";
 import type { LanguageModel, ToolCallPart, ToolResultPart, StopCondition } from "ai";
 import type { ToolSet } from "ai";
 import type { ProviderProfile, CopilotContextMetrics } from "@vibe-tavern/db";
+import { isRecordProposal } from "@vibe-tavern/api-contracts";
 import { buildContextMetrics, type AgentTokenAccounting } from "./agent-context-metrics.js";
 import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
@@ -645,17 +646,23 @@ export async function* streamAgentTurn<
         };
       } else if (chunk.type === "tool-result") {
         const isError = chunk.isError ?? false;
+        // Provider-local IDs (e.g. call_0) may repeat across steps/turns.
+        // Assign review identity ONCE before SSE + persistence; keep native
+        // call/result pairing and provider metadata entirely unchanged.
+        const output = !isError && isRecordProposal(chunk.output)
+          ? { ...chunk.output, id: `proposal_${crypto.randomUUID()}` }
+          : chunk.output;
         segments.push({
           kind: "toolResult",
           toolCallId: chunk.toolCallId,
           toolName: chunk.toolName,
-          output: chunk.output,
+          output,
           isError,
         });
         debug("tool-result", { threadId: request.threadId, toolCallId: chunk.toolCallId, toolName: chunk.toolName, isError });
         yield {
           event: "tool-result",
-          data: JSON.stringify({ toolCallId: chunk.toolCallId, toolName: chunk.toolName, output: chunk.output, isError }),
+          data: JSON.stringify({ toolCallId: chunk.toolCallId, toolName: chunk.toolName, output, isError }),
         };
       }
       // tool-input-start / tool-input-delta are progressive tool-arg streaming

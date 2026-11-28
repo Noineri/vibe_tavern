@@ -8,9 +8,10 @@
  * 1. the THREAD: loaded by id; it must be a CHAT-OWNED `sidechat-ooc`
  *    thread — anything else (missing, script-owned, another kind) is a 404
  *    (a thread this kind cannot own is not this route's proposal source).
- * 2. the TOOL ROW: `toolCallId` must address a `role: "tool"` row of THAT
- *    thread whose persisted `{ toolName, output }` payload is a
- *    `RecordProposal` whose `recordType` has an entry in the ONE registry
+ * 2. the TOOL ROW: the route's historical `toolCallId` parameter addresses
+ *    an exact row/review ID (or a UNIQUE legacy native ID) in THAT thread;
+ *    ambiguous native IDs refuse with 409. Its `{ toolName, output }` wrapper
+ *    must contain a `RecordProposal` with an entry in the ONE registry
  *    ({@link SIDECHAT_RECORD_PROPOSAL_REGISTRY} — G1) and whose toolName and
  *    payload match that entry — a foreign toolCallId, a non-proposal row, or
  *    a corrupt payload is a 404, never a 5xx. An UNKNOWN recordType (a row
@@ -53,7 +54,7 @@
  * suite is characterization).
  *
  * CONCURRENCY: the pending-check and the writes are serialized per
- * (thread, toolCallId) by an in-process FIFO — the single-process server
+ * (thread, persisted row ID), across all aliases, by an in-process FIFO — the single-process server
  * makes one process the whole world for a proposal row, so a racing double
  * click always resolves sequentially and the second caller observes the
  * first's status (409), never a second tracker write.
@@ -93,6 +94,7 @@ import {
   sidechatDeckProposalInputSchema,
 } from "../agent/kinds/sidechat/sidechat-director-tools.js";
 import { DIRECTOR_MESSAGE_PROPOSAL_ENTRIES } from "../director/director-message-proposals.js";
+import { selectSidechatProposalRow } from "./sidechat-proposal-row.js";
 
 /** Typed 409 code for a tracker that is off at Accept time (the plan's own
  *  spelling — lowercase, the `not_an_rp_chat` family). */
@@ -142,6 +144,7 @@ export interface SidechatRecordProposalDeps {
       threadId: string,
       toolCallId: string,
       payload: { toolName: string; output: unknown },
+      messageId?: string,
     ): Promise<ExperienceCopilotMessage | null>;
   };
   readonly chats: {
@@ -717,12 +720,13 @@ export async function resolveSidechatRecordProposal(
   decision: SidechatRecordProposalDecision,
   body: AgentThreadProposalApplyRequest = {},
 ): Promise<SidechatRecordProposalResolution> {
-  return withProposalLock(`${threadId}:${toolCallId}`, async () => {
+  await loadSidechatThread(deps, threadId);
+  const selected = selectSidechatProposalRow(await deps.store.listMessages(threadId), threadId, toolCallId);
+  // All review/native/row aliases serialize on the SAME persisted row. Read
+  // again under that lock so a waiting alias cannot apply a stale pending copy.
+  return withProposalLock(`${threadId}:${selected?.id ?? toolCallId}`, async () => {
     const thread = await loadSidechatThread(deps, threadId);
-    // The row lookup mirrors setToolResultOutput's own scoping (this thread,
-    // role "tool", the given toolCallId) — a foreign id finds nothing here.
-    const messages = await deps.store.listMessages(threadId);
-    const row = messages.find((m) => m.role === "tool" && m.toolCallId === toolCallId);
+    const row = selected && selectSidechatProposalRow(await deps.store.listMessages(threadId), threadId, selected.id);
     if (!row) {
       throw notFound(
         "ExperienceCopilotThread",
@@ -753,10 +757,10 @@ export async function resolveSidechatRecordProposal(
     const companion =
       decision === "apply" ? await entry.apply(ctx) : await entry.reject(ctx);
 
-    const rewritten = await deps.store.setToolResultOutput(threadId, toolCallId, {
+    const rewritten = await deps.store.setToolResultOutput(threadId, row.toolCallId, {
       toolName: entry.toolName,
       output: { ...proposal, status: nextStatus },
-    });
+    }, row.id);
     if (!rewritten) {
       // The row vanished between the list read and this write: report it the
       // same way a stale toolCallId reports (see the module header's order
@@ -766,7 +770,9 @@ export async function resolveSidechatRecordProposal(
         `Tool call '${toolCallId}' was not found in thread '${threadId}'.`,
       );
     }
-    const resolved: RecordProposal = { ...proposal, status: nextStatus };
+    // Echo the caller's stable card reference; old persisted IDs remain
+    // untouched (the status is the ONLY field rewritten in a legacy row).
+    const resolved: RecordProposal = { ...proposal, id: toolCallId, status: nextStatus };
     return companion === undefined ? { proposal: resolved } : { proposal: resolved, companion };
   });
 }

@@ -660,27 +660,30 @@ export class ExperienceCopilotStore {
    *  (TAG-5 split-turn): the user answered a pending `ask_user` question, and
    *  the answer REPLACES the awaiting marker in that row — there is no
    *  separate user message row for an answer turn. Scoped to role "tool" rows
-   * of THIS thread (the toolCallId is unique per tool row; the role guard
-   *  keeps an assistant toolCallId-carrying row from ever matching). Bumps
-   *  updated_at so the thread surfaces as touched. Returns null when no row
-   *  matches (stale/foreign toolCallId — the caller decides whether that is an
-   *  error). */
+   *  of THIS thread. Provider IDs may repeat: review callers supply the
+   *  exact messageId; legacy callers must match exactly ONE result. The role
+   *  guard excludes assistant carriers. Bumps updated_at only after a write;
+   *  stale, foreign or ambiguous references return null without any writes. */
   async setToolResultOutput(
     threadId: string,
     toolCallId: string,
     payload: { toolName: string; output: unknown },
+    messageId?: string,
   ): Promise<ExperienceCopilotMessage | null> {
+    const scope = and(
+      eq(experienceCopilotMessages.threadId, threadId),
+      eq(experienceCopilotMessages.toolCallId, toolCallId),
+      eq(experienceCopilotMessages.role, "tool"),
+      messageId === undefined ? undefined : eq(experienceCopilotMessages.id, messageId),
+    );
+    const matches = this.db.select({ id: experienceCopilotMessages.id })
+      .from(experienceCopilotMessages).where(scope).limit(2).all();
+    if (matches.length !== 1) return null;
     const now = this.clock.now();
     const [row] = await this.db
       .update(experienceCopilotMessages)
       .set({ content: JSON.stringify(payload) })
-      .where(
-        and(
-          eq(experienceCopilotMessages.threadId, threadId),
-          eq(experienceCopilotMessages.toolCallId, toolCallId),
-          eq(experienceCopilotMessages.role, "tool"),
-        ),
-      )
+      .where(and(scope, eq(experienceCopilotMessages.id, matches[0]!.id)))
       .returning();
     if (!row) return null;
     await this.db
