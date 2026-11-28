@@ -65,6 +65,7 @@ function createFakeStore() {
         reasoning: (input.reasoning as string | null) ?? null,
         reasoningDurationMs: (input.reasoningDurationMs as number | null) ?? null,
       });
+      return { id: `saved-row-${rows.length}` };
     },
     async setToolResultOutput() {},
     async updateContextMetrics() {},

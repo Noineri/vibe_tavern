@@ -100,7 +100,8 @@ export type AgentStreamAppendInput = AgentTurnAppendInput;
 export interface AgentStreamStore<THREAD extends AgentStreamThread = AgentStreamThread> {
   getById(threadId: string): Promise<THREAD | null>;
   listMessages(threadId: string): Promise<readonly AgentStreamStoredMessage[]>;
-  appendMessage(threadId: string, input: AgentTurnAppendInput): Promise<unknown>;
+  /** A returned identity names the committed row; legacy no-ID appends remain valid. */
+  appendMessage(threadId: string, input: AgentTurnAppendInput): Promise<Pick<AgentStreamStoredMessage, "id"> | void>;
   updateMessageAttachment?(messageId: string, attachmentId: string, patch: AttachmentPatch): Promise<Attachment | null>;
   setToolResultOutput(
     threadId: string,

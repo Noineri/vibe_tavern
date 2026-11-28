@@ -15,26 +15,23 @@
 import { describe, expect, it } from "bun:test";
 import type { LanguageModel } from "ai";
 import type { ProviderProfile } from "@vibe-tavern/db";
+import { makeProviderProfileRow } from "./copilot-test-builders.js";
+import { makeStreamTextDouble } from "./provider-boundary-test-builders.js";
 import { streamAgentTurn, type AgentStreamDeps, type AgentStreamSeams, type AgentStreamThread } from "../src/domain/agent/agent-stream.js";
 
 /** The options object the loop handed to streamText — the thing under test. */
 let capturedArgs: Record<string, unknown> | null = null;
 
-/** The streamText double: captures the options the loop handed in (the thing
- *  under test) and returns a settled single-attempt result. One cast at this
- *  definition site (callable literal → the SDK function type); the baseline
- *  entry moves with it. */
+/** Capture the actual SDK options; only the external provider is doubled. */
 function makeCapturingStreamText(): AgentStreamDeps["streamText"] {
-  return ((options: Record<string, unknown>) => {
+  return makeStreamTextDouble((options) => {
     capturedArgs = options;
-    async function* gen(): AsyncGenerator<unknown, void, unknown> {
-      yield { type: "text-delta", text: "Answer" };
-    }
-    return { stream: gen(), finishReason: Promise.resolve("stop"), usage: Promise.resolve(undefined) };
-  }) as unknown as AgentStreamDeps["streamText"];
+    return { parts: [{ type: "text-delta", id: "retry-guard", text: "Answer" }] };
+  }, "retry guard streamText");
 }
 
 function makeFakeStore() {
+  let sequence = 0;
   const thread: AgentStreamThread = { id: "thread_1", scriptId: "script_1", contextLinks: [] };
   return {
     async getById() {
@@ -43,14 +40,14 @@ function makeFakeStore() {
     async listMessages() {
       return [] as const;
     },
-    async appendMessage() {},
+    async appendMessage() { return { id: `saved-row-${++sequence}` }; },
     async setToolResultOutput() {},
     async updateContextMetrics() {},
   };
 }
 
 function makeProfile(): ProviderProfile {
-  return {
+  return makeProviderProfileRow({
     id: "prov_1",
     providerPreset: "openai",
     endpoint: "http://test",
@@ -58,7 +55,7 @@ function makeProfile(): ProviderProfile {
     defaultModel: "test-model",
     proxyMode: "inherit",
     proxyId: null,
-  } as unknown as ProviderProfile;
+  });
 }
 
 describe("streamAgentTurn - retry-storm guard (maxRetries: 0)", () => {
