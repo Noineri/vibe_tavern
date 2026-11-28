@@ -13,10 +13,13 @@ useDomEnv();
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let act: typeof import("@testing-library/react").act;
+let waitFor: typeof import("@testing-library/react").waitFor;
+let VirtuosoMockContext: typeof import("react-virtuoso").VirtuosoMockContext;
 let MessageScrollerCore: typeof import("./message-scroller-core.js").MessageScrollerCore;
 
 beforeAll(async () => {
-  ({ render, fireEvent, act } = await import("@testing-library/react"));
+  ({ render, fireEvent, act, waitFor } = await import("@testing-library/react"));
+  ({ VirtuosoMockContext } = await import("react-virtuoso"));
   ({ MessageScrollerCore } = await import("./message-scroller-core.js"));
 });
 
@@ -44,6 +47,28 @@ function detach(view: ReturnType<typeof render>, scroller: HTMLElement): void {
 }
 
 describe("MessageScrollerCore", () => {
+  it("real Virtuoso seeks an array-relative prefix index despite nonzero inverse coordinates", async () => {
+    const landed: HTMLElement[] = [];
+    const controller = new AbortController();
+    const view = render(<VirtuosoMockContext.Provider value={{ viewportHeight: 400, itemHeight: 40 }}>
+      <MessageScrollerCore resetKey="inverse-seek" displayIds={ids(1000)} firstItemIndex={1000}
+        renderItem={(_index, id) => <div>{id}</div>}
+        overlay={(api) => <button type="button" onClick={() => api.scrollToItem(3, (row) => landed.push(row), {
+          signal: controller.signal, keepDetached: true, waitForMount: true,
+        })}>seek old row</button>}
+        renderJumpToBottom={(jump) => <button type="button" onClick={jump}>return bottom</button>} />
+    </VirtuosoMockContext.Provider>);
+    try {
+      fireEvent.click(view.getByRole("button", { name: "seek old row" }));
+      await waitFor(() => expect(landed).toHaveLength(1));
+      expect(landed[0]?.dataset.scrollerMessageId).toBe("m3");
+      expect(landed[0]?.getAttribute("data-item-index")).toBe("1003");
+      expect(view.container.contains(landed[0]!)).toBe(true);
+      expect(view.container.querySelectorAll("[data-scroller-message-id]").length).toBeLessThan(300);
+      expect(view.getByRole("button", { name: "return bottom" })).toBeDefined();
+    } finally { controller.abort(); }
+  });
+
   it("uses the default top spacer and updates an explicit clearance", () => {
     const content = (height?: number) => <MessageScrollerCore resetKey="inset" displayIds={ids(1)} renderItem={(_, id) => <div>{id}</div>} topSpacerHeight={height} />;
     const view = render(content());

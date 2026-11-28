@@ -4,7 +4,18 @@ import type { RevealMessageStart } from "./message-scroll-context.js";
 import { isScrollLayoutNotification } from "./scroll-layout-notification.js";
 
 /** A stale completion must not align a row or change the pin. */
-export type CompleteExplicitNavigation = (target?: HTMLElement | null) => boolean;
+export type CompleteExplicitNavigation = ((target?: HTMLElement | null) => boolean) & {
+  /** Virtualizer retries must also stop BEFORE they initiate another seek. */
+  isCurrent?: () => boolean;
+  /** One estimated seek, still owned here; keyed mount later completes it. */
+  seekBy?: (delta: number) => void;
+};
+
+/** Opt-in reading ownership; ordinary RP jumps retain their existing pin rule. */
+export interface ExplicitNavigationOptions {
+  signal?: AbortSignal;
+  keepDetached?: boolean;
+}
 
 /** The stable row-identity attribute every scroller row carries (virtualized
  *  and stable-tail alike) — the prepend anchor and the jump math address rows
@@ -28,7 +39,7 @@ export interface StickToBottom {
   /** Explicit reading navigation; temporarily wins over bottom follow. */
   revealStart: RevealMessageStart;
   /** Detach until the virtualizer completes; optionally align a mounted row. */
-  beginExplicitNavigation: () => CompleteExplicitNavigation;
+  beginExplicitNavigation: (options?: ExplicitNavigationOptions) => CompleteExplicitNavigation;
   /** AFP-2 (AGENT_FEED_PERFORMANCE_PLAN Wave 1 step 3): anchor the first
    *  visible stable row for a pending prepend. Call BEFORE the prepend
    *  commits (older pages landing above the reading position); the returned
@@ -96,6 +107,7 @@ function isNestedScrollInput(event: Event, direction = 0): boolean {
 export function useStickToBottom(resetKey: string, suppressFollow: boolean = false, options: {
   isAtBottom?: (metrics: ScrollMetrics) => boolean;
   onViewportLayoutChange?: (viewport: HTMLElement) => void;
+  onScrollIntent?: () => void;
 } = {}): StickToBottom {
   const scrollerElementRef = useRef<HTMLElement | null>(null);
   const stableTailObserverRef = useRef<ResizeObserver | null>(null);
@@ -107,7 +119,8 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
   const manualReadingRef = useRef(false);
   const lastScrollTopRef = useRef(0);
   const readingNavigationRef = useRef<{ target: HTMLElement } | null>(null);
-  const explicitNavigationRef = useRef<object | null>(null);
+  const explicitNavigationRef = useRef<{ cleanup: () => void } | null>(null);
+  const explicitReadingRef = useRef(false);
   const prependAnchorRef = useRef<{ rowId: string; rowViewportTop: number; retainThroughLayout: boolean } | null>(null);
   const [pinned, setPinnedState] = useState(true);
   // Latest-flag mirror: the observers close over reconcileAfterLayoutChange,
@@ -120,6 +133,14 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
   atBottomRef.current = options.isAtBottom ?? isAtBottom;
   const notifyLayoutRef = useRef(options.onViewportLayoutChange);
   notifyLayoutRef.current = options.onViewportLayoutChange;
+  const notifyIntentRef = useRef(options.onScrollIntent);
+  notifyIntentRef.current = options.onScrollIntent;
+
+  const cancelExplicitNavigation = useCallback(() => {
+    const previous = explicitNavigationRef.current;
+    explicitNavigationRef.current = null;
+    previous?.cleanup();
+  }, []);
 
   const setPinned = useCallback((next: boolean) => {
     if (pinnedRef.current === next) return;
@@ -192,7 +213,8 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
   const revealStart = useCallback<RevealMessageStart>((target) => {
     const element = scrollerElementRef.current;
     if (!element?.contains(target)) return () => {};
-    explicitNavigationRef.current = null;
+    cancelExplicitNavigation();
+    explicitReadingRef.current = false;
     cancelPrependAnchor();
     const navigation = { target };
     readingNavigationRef.current = navigation;
@@ -209,17 +231,29 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
       const current = scrollerElementRef.current;
       if (current) setPinned(atBottomRef.current(readMetrics(current)));
     };
-  }, [revealReadingStart, setPinned]);
+  }, [revealReadingStart, setPinned, cancelExplicitNavigation]);
 
-  const beginExplicitNavigation = useCallback((): CompleteExplicitNavigation => {
-    const navigation = {};
+  const beginExplicitNavigation = useCallback((navigationOptions: ExplicitNavigationOptions = {}): CompleteExplicitNavigation => {
+    if (navigationOptions.signal?.aborted) return () => false;
+    cancelExplicitNavigation();
+    const navigation: { cleanup: () => void } = {
+      cleanup: () => navigationOptions.signal?.removeEventListener("abort", abort),
+    };
+    const abort = () => {
+      if (explicitNavigationRef.current !== navigation) return;
+      cancelExplicitNavigation();
+      explicitReadingRef.current = true;
+      setPinned(false);
+    };
     explicitNavigationRef.current = navigation;
+    navigationOptions.signal?.addEventListener("abort", abort, { once: true });
+    explicitReadingRef.current = navigationOptions.keepDetached === true;
     readingNavigationRef.current = null;
     cancelPrependAnchor();
     userScrollIntentRef.current = false;
     manualReadingRef.current = false;
     setPinned(false);
-    return (target) => {
+    const complete: CompleteExplicitNavigation = (target) => {
       if (explicitNavigationRef.current !== navigation) return false;
       const element = scrollerElementRef.current;
       if (element && target && element.contains(target)) {
@@ -227,12 +261,20 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
         const delta = target.getBoundingClientRect().top - top;
         element.scrollTop = Math.max(0, Math.min(element.scrollHeight - element.clientHeight, element.scrollTop + delta));
       }
-      explicitNavigationRef.current = null;
+      cancelExplicitNavigation();
       if (element) lastScrollTopRef.current = element.scrollTop;
-      if (element) setPinned(prependAnchorRef.current?.retainThroughLayout ? false : atBottomRef.current(readMetrics(element)));
+      if (element) setPinned(explicitReadingRef.current || prependAnchorRef.current?.retainThroughLayout ? false : atBottomRef.current(readMetrics(element)));
       return true;
     };
-  }, [setPinned]);
+    complete.isCurrent = () => explicitNavigationRef.current === navigation;
+    complete.seekBy = (delta) => {
+      const element = scrollerElementRef.current;
+      if (explicitNavigationRef.current !== navigation || !element || !Number.isFinite(delta)) return;
+      element.scrollTop = Math.max(0, Math.min(element.scrollHeight - element.clientHeight, element.scrollTop + delta));
+      lastScrollTopRef.current = element.scrollTop;
+    };
+    return complete;
+  }, [setPinned, cancelExplicitNavigation, cancelPrependAnchor]);
 
   const reconcileAfterLayoutChange = useCallback(() => {
     const element = scrollerElementRef.current;
@@ -252,7 +294,7 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
       }
       // An input may precede its first native scroll frame. Do not overwrite
       // that frame or re-pin a reader merely because layout is still near-bottom.
-      if (userScrollIntentRef.current || manualReadingRef.current) return;
+      if (explicitReadingRef.current || userScrollIntentRef.current || manualReadingRef.current) return;
       if (pinnedRef.current) {
         // Suppressed: leave the position alone; re-evaluate the pin so an
         // out-of-reach bottom surfaces the "to the end" button instead of a
@@ -278,6 +320,7 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
       restorePrependAnchor();
       return;
     }
+    if (explicitReadingRef.current) return;
     if (pinnedRef.current && !userScrollIntentRef.current && !manualReadingRef.current) {
       // Firefox can restore a nested scroll container after React's layout
       // effects have already aligned a freshly loaded chat. That browser-owned
@@ -303,16 +346,18 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
   }, [followBottom, setPinned, restorePrependAnchor]);
 
   const markUserScrollIntent = useCallback(() => {
-    explicitNavigationRef.current = null;
+    cancelExplicitNavigation();
+    explicitReadingRef.current = false;
     readingNavigationRef.current = null;
     cancelPrependAnchor();
+    notifyIntentRef.current?.();
     const element = scrollerElementRef.current;
     if (!element || element.scrollHeight <= element.clientHeight) return;
     if (!userScrollIntentRef.current && !manualReadingRef.current) {
       lastScrollTopRef.current = element.scrollTop;
     }
     userScrollIntentRef.current = true;
-  }, [cancelPrependAnchor]);
+  }, [cancelPrependAnchor, cancelExplicitNavigation]);
 
   const finishPointerIntent = useCallback(() => {
     const element = scrollerElementRef.current;
@@ -391,24 +436,26 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
   }, [reconcileAfterLayoutChange]);
 
   const scrollToBottom = useCallback(() => {
-    explicitNavigationRef.current = null;
+    cancelExplicitNavigation();
+    explicitReadingRef.current = false;
     readingNavigationRef.current = null;
     cancelPrependAnchor();
     userScrollIntentRef.current = false;
     manualReadingRef.current = false;
     setPinned(true);
     followBottom();
-  }, [followBottom, setPinned, cancelPrependAnchor]);
+  }, [followBottom, setPinned, cancelPrependAnchor, cancelExplicitNavigation]);
 
   useLayoutEffect(() => {
-    explicitNavigationRef.current = null;
+    cancelExplicitNavigation();
+    explicitReadingRef.current = false;
     readingNavigationRef.current = null;
     cancelPrependAnchor();
     userScrollIntentRef.current = false;
     manualReadingRef.current = false;
     setPinned(true);
     followBottom();
-  }, [followBottom, resetKey, setPinned, cancelPrependAnchor]);
+  }, [followBottom, resetKey, setPinned, cancelPrependAnchor, cancelExplicitNavigation]);
 
   useEffect(() => {
     // The thin thumb is a viewport sibling and may release outside the feed.
@@ -417,7 +464,7 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
     return () => {
       document.removeEventListener("pointerup", finishPointerIntent);
       document.removeEventListener("pointercancel", finishPointerIntent);
-      explicitNavigationRef.current = null;
+      cancelExplicitNavigation();
       const element = scrollerElementRef.current;
       element?.removeEventListener("scroll", handleScroll);
       element?.removeEventListener("wheel", markWheelScrollIntent);
@@ -427,7 +474,7 @@ export function useStickToBottom(resetKey: string, suppressFollow: boolean = fal
       stableTailObserverRef.current?.disconnect();
       viewportObserverRef.current?.disconnect();
     };
-  }, [finishPointerIntent, handleScroll, markDirectPointerIntent, markKeyboardScrollIntent, markTouchScrollIntent, markWheelScrollIntent]);
+  }, [finishPointerIntent, handleScroll, markDirectPointerIntent, markKeyboardScrollIntent, markTouchScrollIntent, markWheelScrollIntent, cancelExplicitNavigation]);
 
   return {
     scrollerRef,

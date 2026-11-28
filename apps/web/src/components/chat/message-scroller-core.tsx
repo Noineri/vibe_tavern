@@ -3,10 +3,10 @@ import { Virtuoso } from "react-virtuoso";
 import type { Components, ContextProp, VirtuosoHandle } from "react-virtuoso";
 import { cn } from "../../lib/cn.js";
 import type { ScrollMetrics } from "../../lib/stick-to-bottom.js";
-import { useStickToBottom, type CompleteExplicitNavigation } from "./use-stick-to-bottom.js";
+import { useStickToBottom, type StickToBottom } from "./use-stick-to-bottom.js";
 import { partitionMessageRenderWindow, type MessageRenderWindow } from "./message-render-window.js";
 import type { RevealMessageStart } from "./message-scroll-context.js";
-import { jumpToMessage } from "./message-jump.js";
+import { jumpToMessage, type MessageJumpNavigation } from "./message-jump.js";
 
 /**
  * The store-free virtualized list core (AFP-2, AGENT_FEED_PERFORMANCE_PLAN
@@ -36,13 +36,13 @@ export interface MessageScrollerCoreApi {
   /** Explicit reading navigation (variant starts); wins over bottom-follow. */
   revealStart: RevealMessageStart;
   /** Detach until the virtualizer completes; optionally align a mounted row. */
-  beginExplicitNavigation: () => CompleteExplicitNavigation;
+  beginExplicitNavigation: StickToBottom["beginExplicitNavigation"];
   /** Anchor the first visible row for a pending prepend; the returned
    *  restore realigns it after the prepend commits. Optional retention keeps
    *  that core-owned anchor through delayed measurements until reader input. */
   beginPrependAnchor: (retainThroughLayout?: boolean) => () => void;
   /** Jump to a display index (stable-tail shortcut or virtualizer seek). */
-  scrollToItem: (index: number, onLand?: (target: HTMLElement) => void) => void;
+  scrollToItem: (index: number, onLand?: (target: HTMLElement) => void, navigation?: MessageJumpNavigation) => void;
   /** The live scroller element (rail/thumb chrome needs it). Null pre-attach. */
   scrollerElement: HTMLElement | null;
   /** Global index of the first stable-tail row (jump math). */
@@ -55,6 +55,8 @@ export interface MessageScrollerCoreProps {
   /** Notify overlay chrome when virtual content changes without resizing its
    * viewport or normal-flow content wrapper. Does not own scroll writes. */
   onViewportLayoutChange?: (viewport: HTMLElement) => void;
+  /** Accepted wheel/touch/key/thumb reading, not programmatic scroll events. */
+  onScrollIntent?: () => void;
   /** Identity for scroll-state reset: changing this re-pins to the bottom
    *  (the adapter derives it from its own stores, e.g. `chat:branch`). */
   resetKey: string;
@@ -186,6 +188,7 @@ const components: Components<string, MessageScrollerCoreContext> = {
 export function MessageScrollerCore({
   isAtBottom,
   onViewportLayoutChange,
+  onScrollIntent: notifyScrollIntent,
   resetKey,
   suppressFollow = false,
   displayIds,
@@ -217,7 +220,7 @@ export function MessageScrollerCore({
     revealStart,
     beginExplicitNavigation,
     beginPrependAnchor,
-  } = useStickToBottom(resetKey, suppressFollow, { isAtBottom, onViewportLayoutChange });
+  } = useStickToBottom(resetKey, suppressFollow, { isAtBottom, onViewportLayoutChange, onScrollIntent: notifyScrollIntent });
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const scrollId = useId();
   const [scrollerElement, setScrollerElement] = useState<HTMLElement | null>(null);
@@ -226,18 +229,18 @@ export function MessageScrollerCore({
     setScrollerElement(node instanceof HTMLElement ? node : null);
   }, [scrollerRef]);
 
-  const scrollToItem = useCallback((index: number, onLand?: (target: HTMLElement) => void) => {
+  const scrollToItem = useCallback((index: number, onLand?: (target: HTMLElement) => void, navigation?: MessageJumpNavigation) => {
     jumpToMessage({
       index,
       displayIds,
       stableTailStartIndex,
-      virtualIndexBase: firstItemIndex ?? 0,
       scroller: scrollerElement,
       virtualizer: virtuosoRef.current,
       beginExplicitNavigation,
       onLand,
+      navigation,
     });
-  }, [displayIds, stableTailStartIndex, firstItemIndex, scrollerElement, beginExplicitNavigation]);
+  }, [displayIds, stableTailStartIndex, scrollerElement, beginExplicitNavigation]);
 
   const api = useMemo<MessageScrollerCoreApi>(() => ({
     pinned,
