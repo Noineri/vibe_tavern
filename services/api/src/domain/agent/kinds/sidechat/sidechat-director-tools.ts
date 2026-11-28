@@ -48,9 +48,9 @@
  * validation text — the `propose_plan` self-correction pattern); the
  * execute itself needs no grounding and cannot fail.
  *
- * The proposal `id` is the tool call's own `toolCallId` (the objective tool's
- * convention): one stable id shared by the persisted tool row and the route
- * that resolves it.
+ * Like the objective builder, execute returns a provisional `id: toolCallId`.
+ * The generic stream assigns the final independent review ID ONCE before
+ * SSE/persistence; native provider IDs remain unchanged and may repeat.
  */
 
 // fork #1 of sidechat-objective-tools.ts
