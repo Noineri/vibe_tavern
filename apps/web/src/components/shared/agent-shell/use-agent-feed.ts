@@ -39,6 +39,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentFeedEventSummary, AgentFeedResponse, ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import { AgentFeedStaleError } from "../../../api/agent-feed-api.js";
+import { RpcError } from "../../../api/unwrap.js";
 import type { getAgentFeedPage } from "../../../api/agent-feed-api.js";
 import type { AgentKind } from "../../../lib/agent-host-registry.js";
 import {
@@ -88,6 +89,43 @@ interface AgentFeedControllerState {
   aroundError: string | null;
 }
 
+interface AgentFeedAroundIdentity {
+  sessionKey: string;
+  threadId: string | null;
+  messageId: string;
+  generation: number;
+  requestId: number;
+}
+type AroundCancelReason = "explicit" | "superseded" | "scope-changed" | "invalidated";
+
+/** A fulfilled completion, never an ignored-caller unhandled rejection.
+ * `ready` names the actual applied epoch and an exact target in that page;
+ * a changed snapshot is `stale`, not permission to navigate old results. */
+export type AgentFeedAroundOutcome = AgentFeedAroundIdentity & (
+  | { status: "ready"; threadId: string; historyEpoch: number }
+  | { status: "missing"; threadId: string; historyEpoch: number | null }
+  | { status: "stale"; threadId: string; historyEpoch: number }
+  | { status: "failure"; threadId: string; error: string }
+  | { status: "cancelled"; reason: AroundCancelReason }
+);
+
+/** Not thenable: existing synchronous-ignore AFP callbacks stay synchronous.
+ * Cancel settles THIS operation, not a newer request. The current transport
+ * has no wire-abort seam; late replies are independently refused. */
+export interface AgentFeedAroundOperation {
+  completion: Promise<AgentFeedAroundOutcome>;
+  cancel: () => void;
+}
+interface AroundScope { sessionKey: string; generation: number }
+interface AroundRequest {
+  identity: AgentFeedAroundIdentity & { threadId: string };
+  scope: AroundScope;
+  started: boolean;
+  settled: boolean;
+  resolve: (outcome: AgentFeedAroundOutcome) => void;
+  start: () => void;
+}
+
 /** The hook's public surface (consumed by AFP-14's `AgentShell` wiring). */
 export interface UseAgentFeedResult {
   /** The covered-range/epoch-aware state — null before the session's first
@@ -110,9 +148,12 @@ export interface UseAgentFeedResult {
   loadOlder: () => void;
   loadingOlder: boolean;
   olderError: string | null;
-  /** Read one bounded neighborhood of a message (the later search plan's
-   *  seam; also the revalidation path). Never bridges toward it. */
-  loadAround: (messageId: string) => void;
+  /** Read one bounded neighborhood, waiting for this session's initial
+   * page if needed. Latest request wins; completion/cancel are observable.
+   * An optional search epoch guards that snapshot, not the possibly stale
+   * local feed epoch. Legacy revalidation may load a newer server epoch.
+   * Never bridges toward the target or rejects an ignored completion. */
+  loadAround: (messageId: string, expectedHistoryEpoch?: number) => AgentFeedAroundOperation;
   loadingAround: boolean;
   aroundError: string | null;
   canLoadOlder: boolean;
@@ -167,7 +208,9 @@ export function useAgentFeed(args: {
   const generationRef = useRef(0);
   const readingAnchorRef = useRef<string | null>(null);
   const refreshInFlightRef = useRef(false);
-  const aroundInFlightRef = useRef(false);
+  const aroundRequestRef = useRef<AroundRequest | null>(null);
+  const aroundScopeRef = useRef<AroundScope | null>(null);
+  const aroundSequenceRef = useRef(0);
   const olderInFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -182,6 +225,21 @@ export function useAgentFeed(args: {
     controllerRef.current = { ...controllerRef.current };
     setView(controllerRef.current);
   }, []);
+
+  const finishAround = useCallback((request: AroundRequest, outcome: AgentFeedAroundOutcome, error: string | null = null) => {
+    if (request.settled) return;
+    request.settled = true;
+    if (aroundRequestRef.current === request) {
+      aroundRequestRef.current = null;
+      controllerRef.current = { ...controllerRef.current, loadingAround: false, aroundError: error };
+      commit();
+    }
+    request.resolve(outcome);
+  }, [commit]);
+
+  const cancelAround = useCallback((request: AroundRequest, reason: AroundCancelReason) => {
+    finishAround(request, { ...request.identity, status: "cancelled", reason });
+  }, [finishAround]);
 
   /** Apply one authoritative page to the controller's feed (identity- and
    *  epoch-guarded inside `applyAgentFeedPage`). Returns false when there is
@@ -202,14 +260,19 @@ export function useAgentFeed(args: {
 
   // ── Initial load (mount / session switch / retry) ────────────────────────
   const [reloadToken, setReloadToken] = useState(0);
+  // Referential lifetime also rejects an old A callback invoked after A-B-A.
+  const aroundScope = useMemo(() => ({ sessionKey, generation: 0 }), [sessionKey, feedPage, reloadToken]);
 
   useEffect(() => {
     // The session switch itself: synchronous atomic reset — thread identity
     // and the first page commit together, never new key with old rows.
+    const pending = aroundRequestRef.current;
+    if (pending !== null) cancelAround(pending, "scope-changed");
     generationRef.current += 1;
     const generation = generationRef.current;
+    aroundScope.generation = generation;
+    aroundScopeRef.current = aroundScope;
     refreshInFlightRef.current = false;
-    aroundInFlightRef.current = false;
     olderInFlightRef.current.clear();
     readingAnchorRef.current = null;
     controllerRef.current = {
@@ -225,7 +288,12 @@ export function useAgentFeed(args: {
       aroundError: null,
     };
     commit();
-    if (threadId === null) return;
+    const dispose = () => {
+      if (aroundScopeRef.current === aroundScope) aroundScopeRef.current = null;
+      const request = aroundRequestRef.current;
+      if (request?.scope === aroundScope) cancelAround(request, "scope-changed");
+    };
+    if (threadId === null) return dispose;
     void (async () => {
       try {
         const page = await feedPage(threadId);
@@ -234,15 +302,18 @@ export function useAgentFeed(args: {
         // refused there — no rows ever stitch across threads.
         controllerRef.current.feed = applyAgentFeedPage(initAgentFeedState(threadId), page);
         controllerRef.current.loading = false;
+        aroundRequestRef.current?.start();
         commit();
       } catch (error) {
         if (generation !== generationRef.current || !mountedRef.current) return;
         controllerRef.current.loading = false;
         controllerRef.current.error = messageOf(error);
+        aroundRequestRef.current?.start();
         commit();
       }
     })();
-  }, [sessionKey, threadId, feedPage, reloadToken, commit]);
+    return dispose;
+  }, [sessionKey, threadId, feedPage, reloadToken, commit, aroundScope, cancelAround]);
 
   const retry = useCallback(() => {
     setReloadToken((token) => token + 1);
@@ -250,30 +321,86 @@ export function useAgentFeed(args: {
 
   // ── Bounded neighborhood read (the search seam + the revalidation path) ──
   const loadAround = useCallback(
-    (messageId: string) => {
-      if (threadId === null || controllerRef.current.feed === null) return;
-      if (aroundInFlightRef.current) return;
-      aroundInFlightRef.current = true;
-      const generation = generationRef.current;
-      readingAnchorRef.current = messageId;
-      controllerRef.current = { ...controllerRef.current, loadingAround: true, aroundError: null };
-      commit();
-      void (async () => {
-        try {
-          const page = await feedPage(threadId, { aroundMessageId: messageId });
-          if (generation === generationRef.current) applyPageInto(page);
-        } catch (error) {
-          if (generation === generationRef.current) controllerRef.current.aroundError = messageOf(error);
-        } finally {
-          aroundInFlightRef.current = false;
-          if (generation === generationRef.current) {
-            controllerRef.current.loadingAround = false;
-            commit();
-          }
+    (messageId: string, expectedHistoryEpoch?: number): AgentFeedAroundOperation => {
+      const identity: AgentFeedAroundIdentity = {
+        sessionKey, threadId, messageId,
+        generation: aroundScopeRef.current === aroundScope ? generationRef.current : aroundScope.generation,
+        requestId: ++aroundSequenceRef.current,
+      };
+      let request: AroundRequest | null = null;
+      const completion = new Promise<AgentFeedAroundOutcome>((resolve) => {
+        if (threadId === null || !mountedRef.current || aroundScopeRef.current !== aroundScope
+          || controllerRef.current.sessionKey !== sessionKey) {
+          resolve({ ...identity, status: "cancelled", reason: "scope-changed" });
+          return;
         }
-      })();
+        const previous = aroundRequestRef.current;
+        if (previous !== null) cancelAround(previous, "superseded");
+        const entry: AroundRequest = {
+          identity: { ...identity, threadId }, scope: aroundScope, started: false, settled: false, resolve,
+          start: () => {
+            if (entry.settled || entry.started) return;
+            const isCurrent = () => mountedRef.current && aroundRequestRef.current === entry
+              && aroundScopeRef.current === entry.scope && generationRef.current === entry.identity.generation;
+            if (!isCurrent()) { cancelAround(entry, "invalidated"); return; }
+            const current = controllerRef.current;
+            if (current.feed === null) {
+              if (current.loading) return; // queued until this exact initial load settles
+              const error = current.error ?? "Agent feed request failed";
+              finishAround(entry, { ...entry.identity, status: "failure", error }, error);
+              return;
+            }
+            const expectedEpoch = expectedHistoryEpoch;
+            if (expectedEpoch !== undefined && current.feed.historyEpoch !== null && expectedEpoch < current.feed.historyEpoch) {
+              finishAround(entry, { ...entry.identity, status: "stale", historyEpoch: current.feed.historyEpoch });
+              return;
+            }
+            entry.started = true;
+            void (async () => {
+              try {
+                const page = await feedPage(threadId, { aroundMessageId: messageId });
+                if (!isCurrent()) { cancelAround(entry, "invalidated"); return; }
+                const feed = controllerRef.current.feed;
+                if (feed === null) { cancelAround(entry, "invalidated"); return; }
+                if (page.threadId !== threadId) throw new Error("The neighborhood response belongs to another thread.");
+                if (feed.historyEpoch !== null && page.historyEpoch < feed.historyEpoch) {
+                  finishAround(entry, { ...entry.identity, status: "stale", historyEpoch: feed.historyEpoch });
+                  return;
+                }
+                controllerRef.current.feed = applyAgentFeedPage(feed, page);
+                if (expectedEpoch !== undefined && page.historyEpoch !== expectedEpoch) {
+                  finishAround(entry, { ...entry.identity, status: "stale", historyEpoch: page.historyEpoch });
+                } else {
+                  const found = page.messages.some((row) => row.id === messageId && row.threadId === threadId);
+                  finishAround(entry, { ...entry.identity, status: found ? "ready" : "missing", historyEpoch: page.historyEpoch });
+                }
+              } catch (error) {
+                if (!isCurrent()) { cancelAround(entry, "invalidated"); return; }
+                const message = messageOf(error);
+                const feed = controllerRef.current.feed;
+                if (error instanceof AgentFeedStaleError && feed !== null) {
+                  const stale = staleAgentFeedWindows(feed, error.historyEpoch);
+                  controllerRef.current.feed = stale;
+                  finishAround(entry, { ...entry.identity, status: "stale", historyEpoch: stale.historyEpoch ?? error.historyEpoch }, message);
+                } else if (error instanceof RpcError && error.status === 404) {
+                  finishAround(entry, { ...entry.identity, status: "missing", historyEpoch: feed?.historyEpoch ?? null }, message);
+                } else {
+                  finishAround(entry, { ...entry.identity, status: "failure", error: message }, message);
+                }
+              }
+            })();
+          },
+        };
+        request = entry;
+        aroundRequestRef.current = entry;
+        readingAnchorRef.current = messageId;
+        controllerRef.current = { ...controllerRef.current, loadingAround: true, aroundError: null };
+        commit();
+        entry.start();
+      });
+      return { completion, cancel: () => { if (request !== null) cancelAround(request, "explicit"); } };
     },
-    [threadId, feedPage, commit, applyPageInto],
+    [threadId, sessionKey, aroundScope, feedPage, commit, finishAround, cancelAround],
   );
 
   // ── Older-page walk (single-flight per cursor) ───────────────────────────
@@ -413,11 +540,13 @@ export function useAgentFeed(args: {
       // regardless of the epoch arithmetic (a page computed before the local
       // write can re-add a row the shell already watched die).
       generationRef.current += 1;
+      const pending = aroundRequestRef.current;
+      if (pending !== null) cancelAround(pending, "invalidated");
       refreshInFlightRef.current = false;
       controllerRef.current.feed = applyAgentFeedLocalMutation(controllerRef.current.feed, mutation);
       commit();
     },
-    [commit],
+    [commit, cancelAround],
   );
 
   const setReadingAnchor = useCallback((messageId: string | null) => {

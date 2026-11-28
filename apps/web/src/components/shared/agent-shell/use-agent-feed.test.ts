@@ -15,7 +15,8 @@ import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentFeedBoundary, AgentFeedQuery, AgentFeedOrderPosition, AgentFeedResponse, ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { AgentFeedStaleError } from "../../../api/agent-feed-api.js";
-import { useAgentFeed } from "./use-agent-feed.js";
+import { useAgentFeed, type AgentFeedAroundOperation } from "./use-agent-feed.js";
+import { RpcError } from "../../../api/unwrap.js";
 
 useDomEnv();
 const { act, renderHook, waitFor } = await import("@testing-library/react");
@@ -98,9 +99,9 @@ function seqPage(seqs: number[], over: Partial<AgentFeedResponse> = {}): AgentFe
 }
 
 function renderFeed(threadId: string | null) {
-  return renderHook(
-    ({ thread }: { thread: string | null }) =>
-      useAgentFeed({ kind: "sidechat-ooc", ownerKey: "own", threadId: thread, feedPage: fakeFeedPage }),
+  return renderHook<ReturnType<typeof useAgentFeed>, { thread: string | null; ownerKey?: string }>(
+    ({ thread, ownerKey = "own" }) =>
+      useAgentFeed({ kind: "sidechat-ooc", ownerKey, threadId: thread, feedPage: fakeFeedPage }),
     { initialProps: { thread: threadId } },
   );
 }
@@ -379,5 +380,345 @@ describe("use-agent-feed — older pages, around reads, local outcomes", () => {
     });
     await waitFor(() => expect(idsOf(result.current)).toEqual(["m4", "m5", "m6"]));
     expect(result.current.error).toBeNull();
+  });
+});
+
+describe("use-agent-feed — observable scoped neighborhoods (SQC-5a)", () => {
+  function park() {
+    let resolve!: (page: AgentFeedResponse) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<AgentFeedResponse>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  }
+  const targets = () => calls.flatMap(({ query }) => query.aroundMessageId === undefined ? [] : [query.aroundMessageId]);
+
+  it("starts the second target, cancels the first and never lets its late result clear the current load", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const first = park(), second = park();
+    script = (_thread, query) => query.aroundMessageId === "m1" ? first.promise : second.promise;
+    let one!: AgentFeedAroundOperation, two!: AgentFeedAroundOperation;
+    try {
+      act(() => { one = result.current.loadAround("m1"); two = result.current.loadAround("m2"); });
+      expect(targets()).toEqual(["m1", "m2"]);
+      expect(one).toBeDefined(); expect(two).toBeDefined();
+      expect("then" in two).toBe(false);
+      const cancelled = await one.completion;
+      expect(cancelled).toMatchObject({ status: "cancelled", reason: "superseded", threadId: "A", messageId: "m1" });
+      await act(async () => { first.resolve(seqPage([1])); });
+      expect(result.current.loadingAround).toBe(true);
+      expect(idsOf(result.current)).not.toContain("m1");
+      await act(async () => { second.resolve(seqPage([2])); });
+      const ready = await two.completion;
+      expect(ready).toMatchObject({ status: "ready", threadId: "A", messageId: "m2", historyEpoch: 0 });
+      expect(ready.requestId).toBeGreaterThan(cancelled.requestId);
+      expect(ready.sessionKey).toBe(cancelled.sessionKey);
+      expect(result.current.loadingAround).toBe(false);
+      expect(idsOf(result.current)).toContain("m2");
+    } finally { await act(async () => { first.resolve(seqPage([1])); second.resolve(seqPage([2])); }); }
+  });
+
+  it("waits for the same session's initial page and only dispatches its latest queued target", async () => {
+    const initial = park();
+    script = (_thread, query) => query.aroundMessageId === undefined ? initial.promise : seqPage([2]);
+    const { result } = renderFeed("A");
+    let one!: AgentFeedAroundOperation, two!: AgentFeedAroundOperation;
+    try {
+      act(() => { one = result.current.loadAround("m1"); two = result.current.loadAround("m2"); });
+      expect(result.current.loadingAround).toBe(true);
+      expect(targets()).toEqual([]);
+      expect(one).toBeDefined(); expect(two).toBeDefined();
+      expect(await one.completion).toMatchObject({ status: "cancelled", reason: "superseded" });
+      await act(async () => { initial.resolve(seqPage([10])); });
+      expect(await two.completion).toMatchObject({ status: "ready", threadId: "A", messageId: "m2", historyEpoch: 0 });
+      expect(targets()).toEqual(["m2"]);
+      expect(calls.every(({ threadId }) => threadId === "A")).toBe(true);
+      expect(result.current.loading).toBe(false);
+      expect(result.current.loadingAround).toBe(false);
+    } finally { await act(async () => { initial.resolve(seqPage([10])); }); }
+  });
+
+  it("cancels a queued initial-load target without dispatching it later", async () => {
+    const initial = park();
+    script = () => initial.promise;
+    const { result } = renderFeed("A");
+    let operation!: AgentFeedAroundOperation;
+    try {
+      act(() => { operation = result.current.loadAround("m1"); });
+      expect(operation).toBeDefined();
+      act(() => operation.cancel());
+      expect(await operation.completion).toMatchObject({ status: "cancelled", reason: "explicit", messageId: "m1" });
+      await act(async () => { initial.resolve(seqPage([10])); });
+      expect(targets()).toEqual([]);
+      expect(result.current.loadingAround).toBe(false);
+      expect(result.current.aroundError).toBeNull();
+    } finally { await act(async () => { initial.resolve(seqPage([10])); }); }
+  });
+
+  it("settles an initial-load failure instead of hanging or inventing another session", async () => {
+    const initial = park();
+    script = () => initial.promise;
+    const { result } = renderFeed("A");
+    let operation!: AgentFeedAroundOperation;
+    try {
+      act(() => { operation = result.current.loadAround("m1"); });
+      expect(operation).toBeDefined();
+      await act(async () => { initial.reject(new Error("initial offline")); });
+      expect(await operation.completion).toMatchObject({ status: "failure", error: "initial offline", messageId: "m1" });
+      expect(targets()).toEqual([]);
+      expect(result.current.feed).toBeNull();
+      expect(result.current.loadingAround).toBe(false);
+      expect(result.current.aroundError).toBe("initial offline");
+    } finally { await act(async () => { initial.resolve(seqPage([10])); }); }
+  });
+
+  it("explicit cancellation settles immediately, is idempotent and rejects an uncancellable late transport result", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const pending = park();
+    script = () => pending.promise;
+    let operation!: AgentFeedAroundOperation;
+    try {
+      act(() => { operation = result.current.loadAround("m1"); });
+      expect(operation).toBeDefined();
+      act(() => { operation.cancel(); operation.cancel(); });
+      const cancelled = await operation.completion;
+      expect(cancelled).toMatchObject({ status: "cancelled", reason: "explicit", messageId: "m1" });
+      expect(result.current.loadingAround).toBe(false);
+      await act(async () => { pending.resolve(seqPage([1], { historyEpoch: 9 })); });
+      expect(await operation.completion).toBe(cancelled);
+      expect(idsOf(result.current)).toEqual(["m10"]);
+      expect(result.current.feed?.historyEpoch).toBe(0);
+      expect(result.current.aroundError).toBeNull();
+    } finally { await act(async () => { pending.resolve(seqPage([1])); }); }
+  });
+
+  for (const missing of ["404", "absent-target"] as const) {
+    it(`reports a missing target, never a neighboring substitute (${missing})`, async () => {
+      script = () => seqPage([10]);
+      const { result } = renderFeed("A");
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      script = () => missing === "404" ? Promise.reject(new RpcError("message gone", 404)) : seqPage([3]);
+      let operation!: AgentFeedAroundOperation;
+      act(() => { operation = result.current.loadAround("m1"); });
+      expect(operation).toBeDefined();
+      const outcome = await operation.completion;
+      expect(outcome).toMatchObject({ status: "missing", messageId: "m1", threadId: "A", historyEpoch: 0 });
+      expect(result.current.messages.some((row) => row.id === "m10")).toBe(true);
+      expect(targets()).toEqual(["m1"]);
+      await waitFor(() => expect(result.current.loadingAround).toBe(false));
+    });
+  }
+
+  it("fulfills a plain failure, retains rows and permits an explicit successful retry", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const retained = result.current.messages;
+    script = () => Promise.reject(new Error("around offline"));
+    let failed!: AgentFeedAroundOperation, retry!: AgentFeedAroundOperation;
+    act(() => { failed = result.current.loadAround("m1"); });
+    expect(failed).toBeDefined();
+    const failure = await failed.completion;
+    expect(failure).toMatchObject({ status: "failure", error: "around offline", messageId: "m1" });
+    await waitFor(() => expect(result.current.aroundError).toBe("around offline"));
+    expect(result.current.messages).toBe(retained);
+    script = () => seqPage([1]);
+    act(() => { retry = result.current.loadAround("m1"); });
+    const ready = await retry.completion;
+    expect(ready.status).toBe("ready");
+    expect(ready.requestId).toBeGreaterThan(failure.requestId);
+    await waitFor(() => expect(result.current.aroundError).toBeNull());
+    expect(targets()).toEqual(["m1", "m1"]);
+  });
+
+  it("returns a typed stale refusal, adopts its epoch and never retries the target implicitly", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    script = () => Promise.reject(new AgentFeedStaleError("stale target", "AGENT_FEED_STALE_WINDOW", 4));
+    let operation!: AgentFeedAroundOperation;
+    act(() => { operation = result.current.loadAround("m1"); });
+    expect(operation).toBeDefined();
+    expect(await operation.completion).toMatchObject({ status: "stale", historyEpoch: 4, messageId: "m1" });
+    await waitFor(() => expect(result.current.feed?.historyEpoch).toBe(4));
+    expect(result.current.feed?.windows.every((window) => window.stale)).toBe(true);
+    expect(idsOf(result.current)).toEqual(["m10"]);
+    expect(targets()).toEqual(["m1"]);
+    expect(result.current.aroundError).toBe("stale target");
+  });
+
+  it("does not report ready when a concurrent refresh has already advanced the epoch", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const pending = park();
+    script = (_thread, query) => query.aroundMessageId === undefined ? seqPage([10, 11], { historyEpoch: 3 }) : pending.promise;
+    let operation!: AgentFeedAroundOperation;
+    try {
+      act(() => { operation = result.current.loadAround("m1"); result.current.refresh(); });
+      expect(operation).toBeDefined();
+      await waitFor(() => expect(result.current.refreshing).toBe(false));
+      await act(async () => { pending.resolve(seqPage([1])); });
+      expect(await operation.completion).toMatchObject({ status: "stale", historyEpoch: 3 });
+      expect(result.current.feed?.historyEpoch).toBe(3);
+      expect(idsOf(result.current)).toEqual(["m10", "m11"]);
+    } finally { await act(async () => { pending.resolve(seqPage([1])); }); }
+  });
+
+  it("refuses a known older expected snapshot without another neighborhood read", async () => {
+    script = () => seqPage([10], { historyEpoch: 2 });
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    script = () => seqPage([1], { historyEpoch: 2 });
+    let operation!: AgentFeedAroundOperation;
+    act(() => { operation = result.current.loadAround("m1", 1); });
+    expect(await operation.completion).toMatchObject({ status: "stale", historyEpoch: 2, messageId: "m1" });
+    expect(targets()).toEqual([]);
+    expect(idsOf(result.current)).toEqual(["m10"]);
+  });
+
+  it("loads forward when the selected search snapshot is ahead of the initial feed", async () => {
+    const initial = park();
+    script = (_thread, query) => query.aroundMessageId === undefined ? initial.promise : seqPage([1], { historyEpoch: 2 });
+    const { result } = renderFeed("A");
+    let operation!: AgentFeedAroundOperation;
+    try {
+      act(() => { operation = result.current.loadAround("m1", 2); });
+      await act(async () => { initial.resolve(seqPage([10])); });
+      expect(await operation.completion).toMatchObject({ status: "ready", historyEpoch: 2, messageId: "m1" });
+      expect(targets()).toEqual(["m1"]);
+      expect(result.current.feed?.historyEpoch).toBe(2);
+    } finally { await act(async () => { initial.resolve(seqPage([10])); }); }
+  });
+
+  it("reports a newly applied epoch as stale rather than claiming the old snapshot is ready", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    script = () => seqPage([1], { historyEpoch: 2, head: msgPos("m10", 10) });
+    let operation!: AgentFeedAroundOperation;
+    act(() => { operation = result.current.loadAround("m1", 0); });
+    expect(operation).toBeDefined();
+    expect(await operation.completion).toMatchObject({ status: "stale", historyEpoch: 2, messageId: "m1" });
+    await waitFor(() => expect(result.current.feed?.historyEpoch).toBe(2));
+    expect(idsOf(result.current)).toContain("m1");
+  });
+
+  it("rejects A-B-A results and old callback closures without clearing a new A request", async () => {
+    const old = park(), current = park();
+    script = (thread, query) => query.aroundMessageId === "m1" ? old.promise
+      : query.aroundMessageId === "m2" ? current.promise
+      : seqPage([10], { threadId: thread, messages: [message("m10", 10, { threadId: thread })] });
+    const { result, rerender } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const oldCallback = result.current.loadAround;
+    let one!: AgentFeedAroundOperation, two!: AgentFeedAroundOperation, obsolete!: AgentFeedAroundOperation;
+    try {
+      act(() => { one = oldCallback("m1"); });
+      expect(one).toBeDefined();
+      rerender({ thread: "B" }); rerender({ thread: "A" });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(await one.completion).toMatchObject({ status: "cancelled", reason: "scope-changed" });
+      act(() => { two = result.current.loadAround("m2"); obsolete = oldCallback("m3"); });
+      expect(await obsolete.completion).toMatchObject({ status: "cancelled", reason: "scope-changed", messageId: "m3" });
+      expect(targets()).toEqual(["m1", "m2"]);
+      await act(async () => { old.resolve(seqPage([1], { historyEpoch: 9 })); });
+      expect(result.current.loadingAround).toBe(true);
+      expect(result.current.feed?.historyEpoch).toBe(0);
+      await act(async () => { current.resolve(seqPage([2])); });
+      const ready = await two.completion;
+      expect(ready).toMatchObject({ status: "ready", messageId: "m2", historyEpoch: 0 });
+      expect(ready.generation).toBeGreaterThan((await one.completion).generation);
+      expect(idsOf(result.current)).not.toContain("m1");
+    } finally { await act(async () => { old.resolve(seqPage([1])); current.resolve(seqPage([2])); }); }
+  });
+
+  it("does not confuse different owners of the same thread ID", async () => {
+    script = () => seqPage([10]);
+    const { result, rerender } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const pending = park();
+    script = (_thread, query) => query.aroundMessageId === "m1" ? pending.promise : seqPage(query.aroundMessageId === "m2" ? [2] : [10]);
+    let one!: AgentFeedAroundOperation, two!: AgentFeedAroundOperation;
+    try {
+      act(() => { one = result.current.loadAround("m1"); });
+      expect(one).toBeDefined();
+      rerender({ thread: "A", ownerKey: "other" });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      act(() => { two = result.current.loadAround("m2"); });
+      const cancelled = await one.completion, ready = await two.completion;
+      expect(cancelled.status).toBe("cancelled"); expect(ready.status).toBe("ready");
+      expect(ready.sessionKey).not.toBe(cancelled.sessionKey);
+      await act(async () => { pending.resolve(seqPage([1], { historyEpoch: 9 })); });
+      expect(result.current.feed?.historyEpoch).toBe(0);
+      expect(idsOf(result.current)).not.toContain("m1");
+    } finally { await act(async () => { pending.resolve(seqPage([1])); }); }
+  });
+
+  it("local invalidation cancels the old request and its late result cannot resurrect a deletion or unlock the next request", async () => {
+    script = () => seqPage([1, 2, 10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const old = park(), current = park();
+    script = (_thread, query) => query.aroundMessageId === "m1" ? old.promise : current.promise;
+    let one!: AgentFeedAroundOperation, two!: AgentFeedAroundOperation;
+    try {
+      act(() => { one = result.current.loadAround("m1"); });
+      expect(one).toBeDefined();
+      act(() => { result.current.applyLocalOutcome({ deletedMessageIds: ["m1"] }); two = result.current.loadAround("m2"); });
+      expect(await one.completion).toMatchObject({ status: "cancelled", reason: "invalidated" });
+      await act(async () => { old.resolve(seqPage([1])); });
+      expect(result.current.loadingAround).toBe(true);
+      expect(idsOf(result.current)).not.toContain("m1");
+      await act(async () => { current.resolve(seqPage([2], { historyEpoch: 1 })); });
+      expect(await two.completion).toMatchObject({ status: "ready", messageId: "m2", historyEpoch: 1 });
+      expect(result.current.loadingAround).toBe(false);
+    } finally { await act(async () => { old.resolve(seqPage([1])); current.resolve(seqPage([2])); }); }
+  });
+
+  for (const phase of ["initial", "active"] as const) {
+    it(`settles cancellation on unmount with a parked ${phase} read`, async () => {
+      const initial = park(), around = park();
+      script = (_thread, query) => query.aroundMessageId !== undefined ? around.promise : phase === "initial" ? initial.promise : seqPage([10]);
+      const view = renderFeed("A");
+      if (phase === "active") await waitFor(() => expect(view.result.current.loading).toBe(false));
+      let operation!: AgentFeedAroundOperation;
+      try {
+        act(() => { operation = view.result.current.loadAround("m1"); });
+        expect(operation).toBeDefined();
+        view.unmount();
+        expect(await operation.completion).toMatchObject({ status: "cancelled", reason: "scope-changed" });
+        expect(targets()).toHaveLength(phase === "active" ? 1 : 0);
+      } finally { await act(async () => { initial.resolve(seqPage([10])); around.resolve(seqPage([1])); }); }
+    });
+  }
+
+  it("never binds a request made without a resolved thread to a later session", async () => {
+    const { result, rerender } = renderFeed(null);
+    let operation!: AgentFeedAroundOperation;
+    act(() => { operation = result.current.loadAround("m1"); });
+    expect(operation).toBeDefined();
+    expect(await operation.completion).toMatchObject({ status: "cancelled", threadId: null, messageId: "m1" });
+    script = () => seqPage([10]);
+    rerender({ thread: "A" });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(targets()).toEqual([]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("refuses a foreign-thread neighborhood without reporting ready or stitching its rows", async () => {
+    script = () => seqPage([10]);
+    const { result } = renderFeed("A");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    script = () => seqPage([1], { threadId: "B", messages: [message("m1", 1, { threadId: "B" })] });
+    let operation!: AgentFeedAroundOperation;
+    act(() => { operation = result.current.loadAround("m1"); });
+    expect(operation).toBeDefined();
+    expect((await operation.completion).status).toBe("failure");
+    expect(idsOf(result.current)).toEqual(["m10"]);
+    expect(result.current.feed?.threadId).toBe("A");
   });
 });
