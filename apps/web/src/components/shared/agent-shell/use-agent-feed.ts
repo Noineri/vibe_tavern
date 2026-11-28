@@ -167,6 +167,12 @@ export interface UseAgentFeedResult {
   retry: () => void;
 }
 
+/** One identity for feed operations and their search/navigation consumers.
+ * Machine-generated kind/owner/thread keys do not contain newlines. */
+export function agentFeedSessionKey(kind: AgentKind, ownerKey: string, threadId: string | null): string {
+  return `${kind}\n${ownerKey}\n${threadId ?? ""}`;
+}
+
 /**
  * The paged feed's session state machine. `feedPage` is the host transport's
  * paged read (`transport.feed.page` — the built-in hosts wire the typed
@@ -180,9 +186,7 @@ export function useAgentFeed(args: {
   feedPage: typeof getAgentFeedPage;
 }): UseAgentFeedResult {
   const { kind, ownerKey, threadId, feedPage } = args;
-  // "\n" separators — kind/ownerKey/threadId are free-form strings that never
-  // contain newlines; the key must not admit cross-field collisions.
-  const sessionKey = `${kind}\n${ownerKey}\n${threadId ?? ""}`;
+  const sessionKey = agentFeedSessionKey(kind, ownerKey, threadId);
 
   // ── Synchronous truth + React mirror ─────────────────────────────────────
   // Async chains mutate the controller ref directly (reads INSIDE callbacks
