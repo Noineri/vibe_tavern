@@ -3496,6 +3496,7 @@ export default interface Resources {
     "sidechat_meter_rp_messages": "RP messages",
     "sidechat_meter_rp_summaries": "RP summaries",
     "sidechat_meter_story_plan": "Story plan",
+    "sidechat_quote_selection": "Quote in sidechat",
     "sidechat_read_caption": "Opened: {title}",
     "sidechat_search_caption": "Search: {query} — {count} found",
     "sidechat_search_changed": "This message changed. Refresh search.",
