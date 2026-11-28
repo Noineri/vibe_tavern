@@ -1,4 +1,4 @@
-import { memo, useContext, useState, useMemo, useRef, useEffect, useLayoutEffect } from "react";
+import { memo, useContext, useState, useMemo, useRef, useEffect, useLayoutEffect, type ReactNode } from "react";
 import { motion, AnimatePresence, useAnimationControls, type PanInfo } from "framer-motion";
 import { cn } from "../../lib/cn.js";
 import type { MessageMetaContext } from "../../lib/message-meta-registry.js";
@@ -10,7 +10,7 @@ import { BottomSheet } from "../shared/BottomSheet.js";
 import * as Select from "@radix-ui/react-select";
 import { useDisplayMessage, useMacroContext, useMessageAuthor, useIsStreamingTarget, useStreamingRevealedFor, useEditingDraftFor } from "../../stores/chat-selectors.js";
 import { useChatStore, useIsSending } from "../../stores/index.js";
-import { usePendingUserContent } from "../../stores/chat-store.js";
+import { generationMatchesBranch, usePendingUserContent } from "../../stores/chat-store.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useMessageAiEditorStore } from "../../stores/message-ai-editor-store.js";
@@ -52,6 +52,7 @@ import type { SwipeDirection, VariantPickerItem } from "./variants/types.js";
 import { deriveVariantPickerItems } from "./variants/variant-picker-items.js";
 import { PendingUserMessage } from "./pending/pending-user-message.js";
 import { PendingAssistantMessage } from "./pending/pending-assistant-message.js";
+import { SidechatQuoteSource } from "./sidechat/sidechat-quote-source.js";
 
 /** Stable empty array for the pickerItems fallback (variantCount <= 6). */
 const EMPTY_PICKER_ITEMS: VariantPickerItem[] = [];
@@ -76,6 +77,7 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
 
   // Read ALL display data from memoized selector — re-renders only when THIS message changes
   const msg = useDisplayMessage(input.messageId);
+  const quoteVersion = useSnapshotStore((s) => s.messagesById[input.messageId]);
   const authorInfo = useMessageAuthor();
   const macroContext = useMacroContext();
 
@@ -338,10 +340,19 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
   // sidechat serves (the served-modes selector, never a hard-coded mode).
   // Empty before the bootstrap kind-settings land, so the entry stays hidden
   // until the map arrives.
-  const canDiscussInSidechat =
-    msg.role === "assistant" &&
-    activeChatMode !== undefined &&
-    selectSidechatServedChatModes(agentKindSettings).includes(activeChatMode);
+  const isSidechatServed = activeChatMode !== undefined && selectSidechatServedChatModes(agentKindSettings).includes(activeChatMode);
+  const canDiscussInSidechat = msg.role === "assistant" && isSidechatServed;
+  const quoteBody = (content: ReactNode) => selectedVariant && quoteVersion && isSidechatServed && (msg.state === "complete" || msg.state === "edited")
+    && (msg.role === "user" || msg.role === "assistant") && !isEditing && !isStreamingTarget ? (
+      <SidechatQuoteSource version={quoteVersion}
+        source={{ kind: "rp", chatId: msg.chatId, branchId: msg.branchId, messageId: msg.id, variantId: selectedVariant.id }}
+        label={t("sidechat_quote_rp_source", { speaker: author.name, n: selectedVariantIndex + 1 })}
+        isCurrent={() => {
+          const state = useChatStore.getState(), generation = state.generations[msg.chatId];
+          return useSnapshotStore.getState().messagesById[msg.id] === quoteVersion && state.editingMessageId !== msg.id
+            && !(generation?.isSending && generation.streamingMessageId === msg.id && generationMatchesBranch(generation, msg.branchId));
+        }}>{content}</SidechatQuoteSource>
+    ) : content;
   // TPE-14: the inverse gate — "prepare for narration" is offered on
   // greetings only (the editor opens directly in annotate mode).
   const canAiAnnotate = isGreeting && !isCoauthorMode && msg.role === "assistant" && !!selectedVariant;
@@ -469,7 +480,7 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
   ) : isUser ? (
     <div className={isMobile ? "my-0.5 rounded-md bg-user-bg" : "my-0.5 rounded-md bg-user-bg px-4 py-[13px]"} style={isMobile ? { padding: '10px 12px' } : undefined}>
       <div translate="yes" className="font-body text-[length:var(--mfs)] leading-[1.65] text-msg-t1 opacity-88 [&_em]:italic [&_em]:text-msg-t2">
-        <Markdown text={renderContent} />
+        {quoteBody(<Markdown text={renderContent} />)}
       </div>
       <AttachmentGrid attachments={msg.attachments} messageId={msg.id} />
     </div>
@@ -499,7 +510,12 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
           isBusy={isBusy}
           swipeWhileBusy={isPureImageSlot}
           onSelectVariant={handleSelectVariant}
-          renderPanel={renderImagePanel}
+          renderPanel={renderImagePanel ?? ((position) => (
+            <div className="font-body text-[length:var(--mfs)] leading-[1.65] text-msg-t1 [&_em]:italic [&_em]:text-msg-t2">
+              {position === selectedVariantIndex ? quoteBody(<Markdown text={displayVariants[position]?.content ?? ""} />)
+                : <Markdown text={displayVariants[position]?.content ?? ""} />}
+            </div>
+          ))}
         />
       ) : (
         <div className="relative overflow-hidden">
@@ -515,7 +531,7 @@ export const MessageBlock = memo(function MessageBlock(input: MessageBlockProps)
               {/* IG-CF6: a pure image slot has no text body — the empty
                   Markdown shell renders nothing and only adds a stray
                   zero-content block above the image. */}
-              {!isPureImageSlot && <Markdown text={renderContent} />}
+              {!isPureImageSlot && quoteBody(<Markdown text={renderContent} />)}
             </motion.div>
           </AnimatePresence>
         </div>

@@ -58,7 +58,7 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
   const mutationRef = useRef<MutationObserver | null>(null);
   useLayoutEffect(() => {
     activeRef.current = authority;
-    candidateRef.current = null; setCandidate(null); armedRef.current = false; consumedRef.current = false;
+    candidateRef.current = null; setCandidate(null); armedRef.current = false;
     const body = bodyRef.current;
     if (!body) return () => { activeRef.current = null; };
     const doc = body.ownerDocument;
@@ -108,6 +108,9 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
     }
     return () => {
       if (activeRef.current === authority) activeRef.current = null;
+      // The native range can remain selected across an authority change.
+      // Neither keyup nor copy is fresh selection intent for that old range.
+      if (candidateRef.current !== null) consumedRef.current = true;
       candidateRef.current = null; armedRef.current = false;
       observer.disconnect();
       if (mutationRef.current === observer) mutationRef.current = null;

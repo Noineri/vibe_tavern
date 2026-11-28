@@ -1,5 +1,10 @@
 {
 	"sidechat_quote_selection": "Цитировать в сайдчат",
+"sidechat_quote_rp_source": "{speaker} · вариант {n}",
+"sidechat_quote_unavailable": "Сайдчат недоступен для этого чата. Выделенный текст не добавлен.",
+"sidechat_quote_source_changed": "Сообщение или сессия сайдчата изменились. Выделите текст заново.",
+"sidechat_quote_too_long": "Цитаты и ваш текст превышают лимит сообщения. Ничего не удалено: выделите фрагмент покороче или сократите черновик.",
+"sidechat_quote_navigation_failed": "Цитата сохранена в черновике, но открыть сайдчат не удалось. Откройте его вручную; не добавляйте ту же цитату повторно.",
 	"sidechat_search_title": "Поиск по сессии",
 	"sidechat_search_placeholder": "Поиск по этой сессии…",
 	"sidechat_search_clear": "Очистить поиск",
