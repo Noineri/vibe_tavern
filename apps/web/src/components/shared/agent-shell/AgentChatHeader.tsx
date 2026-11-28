@@ -33,6 +33,7 @@ export function AgentChatHeader({
   leading,
   profileChip,
   contextRing,
+  searchAction,
   sessions,
   activeThreadId,
   disabled,
@@ -44,6 +45,7 @@ export function AgentChatHeader({
   leading?: ReactNode;
   profileChip?: ReactNode;
   contextRing?: ReactNode;
+  searchAction?: ReactNode;
   sessions: ExperienceCopilotThreadWire[];
   activeThreadId: string;
   disabled: boolean;
@@ -66,6 +68,7 @@ export function AgentChatHeader({
       />
       {profileChip}
       {contextRing}
+      {searchAction}
       <button
         type="button"
         data-testid="copilot-profile-gear-btn"

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { useCallback, useMemo, useRef, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { toast } from "sonner";
 import { copyText } from "../../../lib/clipboard.js";
 import type {
@@ -11,7 +11,7 @@ import type { Attachment } from "@vibe-tavern/domain";
 import { Icons } from "../icons.js";
 import { EmptyState } from "../empty-state.js";
 import { useT } from "../../../i18n/context.js";
-import { agentThreadKey, type AgentHostContext, type AgentHostDescriptor, type AgentI18nKey, type AgentKind, type AgentSendOptions } from "../../../lib/agent-host-registry.js";
+import { agentOwnerKey, agentThreadKey, type AgentHostContext, type AgentHostDescriptor, type AgentI18nKey, type AgentKind, type AgentSendOptions } from "../../../lib/agent-host-registry.js";
 import type { AgentBuiltinProfileHandoff, AgentBuiltinProfilePresentation } from "../../../lib/agent-builtin-profiles.js";
 import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import { selectAgentLiveAsk } from "../../../stores/agent-live-ask.js";
@@ -20,6 +20,10 @@ import type { AgentController } from "./use-agent-controller.js";
 import type { CopilotContextController } from "../../../hooks/use-copilot-context.js";
 import type { MentionAutocompleteItem } from "../mention-autocomplete-query.js";
 import { AgentChatHeader } from "./AgentChatHeader.js";
+import { SidechatSearch } from "./SidechatSearch.js";
+import { useSidechatSearch } from "./use-sidechat-search.js";
+import { agentFeedSessionKey, type UseAgentFeedResult } from "./use-agent-feed.js";
+import { useAgentFeedFeedback } from "./agent-feed-scroller.js";
 import { AgentContextRing } from "./AgentContextRing.js";
 import { AgentTodoSection } from "./AgentTodoSection.js";
 import { AgentPlanSection } from "./AgentPlanSection.js";
@@ -66,6 +70,11 @@ import { AgentAttachmentActionsContext } from "./agent-attachment-actions-contex
  *  PRIMITIVES (the derived ask id), so the arrays are only parser inputs). */
 const EMPTY_FEED: never[] = [];
 const EMPTY_ACTIVITIES: never[] = [];
+// No session is manufactured for a nonpaged host; it has no search capability.
+const noSearchNeighborhood: UseAgentFeedResult["loadAround"] = () => ({
+  completion: Promise.resolve({ status: "cancelled", reason: "scope-changed", sessionKey: "", threadId: null, messageId: "", generation: 0, requestId: 0 }),
+  cancel: () => {},
+});
 
 export interface AgentChatPaneProps {
   kind: AgentKind;
@@ -189,6 +198,12 @@ export function AgentChatPane({
   refreshMessages,
 }: AgentChatPaneProps) {
   const { t } = useT();
+  const paging = useAgentFeedFeedback();
+  const ownerKey = agentOwnerKey(hostCtx.owner);
+  const searchTrigger = useRef<HTMLButtonElement>(null);
+  const search = useSidechatSearch({ kind, ownerKey, threadId, search: host.transport.search,
+    feed: paging?.feed ?? null, loadAround: paging?.loadAround ?? noSearchNeighborhood });
+  const closeSearch = () => { search.close(); searchTrigger.current?.focus(); };
 
   // AFP-14: the composer's ask routing gates on the loaded feed reaching the
   // thread HEAD — the same `atThreadHead` rule the list's ask cards derive
@@ -328,6 +343,13 @@ export function AgentChatPane({
         <>
           <AgentChatHeader
             leading={host.toolbarSlot?.(hostCtx)}
+            searchAction={host.transport.search !== undefined ? (
+              <button ref={searchTrigger} type="button" aria-label={t("sidechat_search_title")} aria-expanded={search.isOpen}
+                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-t3 transition-colors hover:bg-s2 hover:text-t1"
+                onClick={() => search.isOpen ? closeSearch() : search.open()}>
+                <Icons.Search className="h-3.5 w-3.5" />
+              </button>
+            ) : undefined}
             profileChip={profileChip}
             contextRing={
               <AgentContextRing
@@ -360,6 +382,7 @@ export function AgentChatPane({
             onRename={handleRenameSession}
             onOpenSettings={() => setSettingsModalOpen(true)}
           />
+          {host.transport.search !== undefined && search.isOpen && <SidechatSearch search={search} onClose={closeSearch} />}
           {/* TAG-8 (restored PM-7): the pinned session-checklist section sits
               DIRECTLY below the meter and DIRECTLY ABOVE the plan section
               (never scrolls with the feed); hidden until the model's first
@@ -393,6 +416,7 @@ export function AgentChatPane({
               messages={messages}
               events={events}
               pageWindows={pageWindows}
+              searchNavigation={host.transport.search !== undefined ? { sessionKey: agentFeedSessionKey(kind, ownerKey, threadId), search } : undefined}
               pendingUserContent={ctrl.pendingUserContent}
               pendingUserAttachments={ctrl.pendingUserAttachments}
               isSending={ctrl.isSending}
