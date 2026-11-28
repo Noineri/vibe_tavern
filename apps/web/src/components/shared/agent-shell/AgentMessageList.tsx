@@ -14,6 +14,8 @@ import { agentThreadKey, getAgentHost, type AgentI18nKey, type AgentKind } from 
 import type { AgentBuiltinProfileHandoff } from "../../../lib/agent-builtin-profiles.js";
 import { AgentFeedFeedback, AgentFeedScroller, useAgentFeedFeedback } from "./agent-feed-scroller.js";
 import { AgentJumpToBottom } from "./AgentJumpToBottom.js";
+import type { MessageScrollerCoreApi } from "../../chat/message-scroller-core.js";
+import { AgentFeedNavigation, type AgentFeedSearchNavigation } from "./agent-feed-navigation.js";
 import { AgentMessageBlock } from "./AgentMessageBlock.js";
 import { AgentTimelineSeparator } from "./AgentTimelineSeparator.js";
 import { syntheticAgentMessage, PENDING_USER_MESSAGE_ID } from "./agent-synthetic-message.js";
@@ -60,6 +62,8 @@ export interface AgentMessageListProps {
   messages?: readonly ExperienceCopilotMessageWire[];
   /** AFP-15: authoritative covered intervals, never treated as full history. */
   pageWindows?: readonly AgentFeedWindow[];
+  /** SQC-5c: optional search intent; the core remains the only scroll owner. */
+  searchNavigation?: AgentFeedSearchNavigation;
   /** Optional host override; the shared separator otherwise renders summaries. */
   renderEventSummary?: (event: AgentFeedEventSummary) => ReactNode;
   pendingUserContent: string;
@@ -85,7 +89,7 @@ export interface AgentMessageListProps {
 }
 
 export function AgentMessageList({
-  kind, threadId, messages: legacyMessages = EMPTY_MESSAGES, pageWindows, renderEventSummary,
+  kind, threadId, messages: legacyMessages = EMPTY_MESSAGES, pageWindows, renderEventSummary, searchNavigation,
   pendingUserContent, pendingUserAttachments = EMPTY_ATTACHMENTS,
   isSending = false, isRegenerating = false, hiddenRegeneratedIds = null,
   onAnswer, pendingAskAnswer = null, pendingPermissionAnswer = null,
@@ -341,16 +345,20 @@ export function AgentMessageList({
     hasLiveReasoning, liveReasoning, fallbackReasoning.open, fallbackReasoning.toggle, liveText, turnFailure,
     visibleMessages, isSending, onRetryTurn, activityById, liveToolActivities, kind, anchorCtx, feedById]);
 
+  const renderNavigation = (api: MessageScrollerCoreApi | null) => searchNavigation
+    ? <AgentFeedNavigation navigation={searchNavigation} threadId={threadId} feed={paging?.feed ?? null}
+      units={units} displayIds={displayIds} api={api} /> : null;
   const isEmpty = historyUnits.length === 0 && !hasPendingUserContent
     && !hasPendingText && !liveReasoning && feed.length === 0;
-  if (paging?.feed === null) return <AgentFeedFeedback />;
-  if (isEmpty) return <><AgentFeedFeedback /><AgentEmptyState kind={kind} title={emptyTitle ?? t("agent_title")} sub={emptySub ?? t("agent_subtitle")}
+  if (paging?.feed === null) return <><AgentFeedFeedback />{renderNavigation(null)}</>;
+  if (isEmpty) return <><AgentFeedFeedback />{renderNavigation(null)}<AgentEmptyState kind={kind} title={emptyTitle ?? t("agent_title")} sub={emptySub ?? t("agent_subtitle")}
     icon={emptyIcon} starterKeys={starterKeysOverride} handoffRow={handoffRow} onStarterPick={onStarterPick} /></>;
   return (
     <div data-testid="copilot-message-list" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <AgentFeedScroller resetKey={sessionKey} displayIds={displayIds} partition={partition} renderItem={renderItem}
         firstItemIndex={pageWindows ? INVERSE_INDEX_ORIGIN + firstCoordinate : undefined}
-        topSpacerHeight={0} renderJumpToBottom={(jump) => <AgentJumpToBottom onClick={jump} />} />
+        topSpacerHeight={0} overlay={renderNavigation} onScrollIntent={searchNavigation?.search.cancelReveal}
+        renderJumpToBottom={(jump) => <AgentJumpToBottom onClick={() => { searchNavigation?.search.cancelReveal(); jump(); }} />} />
     </div>
   );
 }
