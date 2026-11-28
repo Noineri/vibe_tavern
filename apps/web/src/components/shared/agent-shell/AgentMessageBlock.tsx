@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { cn } from "../../../lib/cn.js";
 import { Markdown } from "../../../lib/markdown.js";
 import { AgentStreamingMarkdown } from "./agent-streaming-markdown.js";
@@ -18,6 +18,7 @@ import { agentLightboxActions } from "./agent-lightbox-actions.js";
 import { useAgentAttachmentActions } from "./agent-attachment-actions-context.js";
 import { useOptionalAgentFeedRowUiState } from "./agent-feed-ui-state.js";
 import { agentFeedMessageUnitId } from "./agent-feed-window.js";
+import { SidechatQuoteSource } from "../../chat/sidechat/sidechat-quote-source.js";
 
 /**
  * One experience-copilot message bubble (ER-11c). Props-driven presentation:
@@ -88,6 +89,9 @@ export interface AgentMessageBlockProps {
    *  message, so the settle handover renders byte-identically to before
    *  this unit (AP-29). */
   isStreaming?: boolean;
+  /** Explicit persisted/current sidechat authority from the history producer;
+   * never supplied to optimistic/live rows, even a closed streaming chunk. */
+  quoteSource?: { label: string; isCurrent: () => boolean };
 }
 
 export const AgentMessageBlock = memo(function AgentMessageBlock({
@@ -102,6 +106,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   onEditAssistant,
   isBusy = false,
   isStreaming = false,
+  quoteSource,
 }: AgentMessageBlockProps) {
   // AP-12: block-local editing state — the draft itself lives in
   // `AgentEditMessage` (local useState; the agent shell has no chat store
@@ -117,11 +122,14 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   const setRetainedDraft = row?.setDraft;
   const [editingLocal, setEditingLocal] = useState(false);
   const editing = row !== null ? retainedDraft !== undefined : editingLocal;
+  const editingRef = useRef(editing); editingRef.current = editing;
   const openEditor = () => {
+    editingRef.current = true;
     if (setRetainedDraft !== undefined) setRetainedDraft(message.content);
     else setEditingLocal(true);
   };
   const closeEditor = () => {
+    editingRef.current = false;
     if (setRetainedDraft !== undefined) setRetainedDraft(undefined);
     else setEditingLocal(false);
   };
@@ -178,7 +186,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
       attachments={attachments}
       renderFile={message.id === PENDING_USER_MESSAGE_ID
         ? undefined
-        : (att) => <AgentFileAttachment attachment={att} messageId={message.id} />}
+        : (att) => <AgentFileAttachment key={att.id || att.assetId} attachment={att} messageId={message.id} />}
       imageActions={attachmentCtx !== null && message.id !== PENDING_USER_MESSAGE_ID
         ? agentLightboxActions(attachmentCtx, message.id)
         : undefined}
@@ -220,6 +228,8 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   // AP-2: the host markup resolves to the Markdown variant ONCE here — the
   // streaming arm below consumes it pre-resolved (one derivation).
   const markdownVariant = messageMarkup === "rp-colors" ? "agent-rp" : "agent-plain";
+  const renderedText = isStreaming ? <AgentStreamingMarkdown text={message.content} variant={markdownVariant} />
+    : <Markdown text={message.content} variant={markdownVariant} />;
   const body = (
     <div translate="yes" className="font-ui text-[calc(var(--ui-fs)-1px)] leading-[1.5] text-msg-t1 [overflow-wrap:anywhere] [&_.md-pre]:[overflow-wrap:normal]">
       {/* overflow-wrap:anywhere — long unbreakable inline tokens (inline
@@ -232,11 +242,11 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
        * plain typography). LAG-4: a live streaming bubble swaps in the
        * block-split renderer; every other body renders the single-`Markdown`
        * path exactly as before. */}
-      {isStreaming ? (
-        <AgentStreamingMarkdown text={message.content} variant={markdownVariant} />
-      ) : (
-        <Markdown text={message.content} variant={markdownVariant} />
-      )}
+      {quoteSource !== undefined && !editing && !isStreaming && (isUser || message.role === "assistant") && message.content.trim() ? (
+        <SidechatQuoteSource version={message} label={quoteSource.label}
+          source={{ kind: "sidechat", threadId: message.threadId, messageId: message.id }}
+          isCurrent={() => !editingRef.current && quoteSource.isCurrent()}>{renderedText}</SidechatQuoteSource>
+      ) : renderedText}
     </div>
   );
 

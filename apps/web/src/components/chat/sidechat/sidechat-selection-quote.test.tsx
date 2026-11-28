@@ -26,6 +26,7 @@ import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
 import { SIDECHAT_OPEN_KEY_PREFIX, useSidechatOpenStore } from "../../../stores/sidechat-open-store.js";
 import { useSidechatMobileStore } from "../../../stores/sidechat-mobile-store.js";
+import { useNavigationStore } from "../../../stores/navigation-store.js";
 import { useSidechatVariantAttachmentsStore } from "../../../stores/sidechat-variant-attachments-store.js";
 
 useDomEnv({ failOnNetwork: true });
@@ -42,7 +43,7 @@ const router = shellRouter({ custom: ({ path, method }) => {
 
 const originals = { snapshot: useSnapshotStore.getState(), chat: useChatStore.getState(), bootstrap: useBootstrapStore.getState(),
   providers: useProviderDataStore.getState(), quotes: useSidechatQuoteStore.getState(), open: useSidechatOpenStore.getState(),
-  mobile: useSidechatMobileStore.getState(), variants: useSidechatVariantAttachmentsStore.getState() };
+  mobile: useSidechatMobileStore.getState(), variants: useSidechatVariantAttachmentsStore.getState(), navigation: useNavigationStore.getState() };
 const realMatchMedia = window.matchMedia;
 let mobile = false;
 const chat = wireChat({ id: brandId<ChatId>("chat-1") });
@@ -55,6 +56,7 @@ function restore() {
   useBootstrapStore.setState(originals.bootstrap, true); useProviderDataStore.setState(originals.providers, true);
   useSidechatOpenStore.setState(originals.open, true); useSidechatMobileStore.setState(originals.mobile, true);
   useSidechatVariantAttachmentsStore.setState(originals.variants, true); useSidechatQuoteStore.setState(originals.quotes, true);
+  useNavigationStore.setState(originals.navigation, true);
   if (originalOpenValue === null) localStorage.removeItem(openKey); else localStorage.setItem(openKey, originalOpenValue);
   document.getSelection()?.removeAllRanges(); seamCalls.length = 0;
 }

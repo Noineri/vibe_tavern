@@ -27,6 +27,8 @@ import { withLiveReasoning, type TurnCaption } from "./agent-turn-captions.js";
 import { MessageReasoning } from "../../chat/MessageReasoning.js";
 import { AgentEmptyState } from "./AgentEmptyState.js";
 import { useT } from "../../../i18n/context.js";
+import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
+import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
 import { buildAgentFeedModel, memoizedAgentFeedModel, EMPTY_AGENT_FEED_EVENTS, EMPTY_AGENT_FEED_LIVE_TOOL_CALL_IDS } from "./agent-feed-model.js";
 import { agentFeedRenderUnits, agentFeedUnitIds, agentFeedCaptionUnitId, agentFeedMessageUnitId, agentFeedEventUnitId, agentFeedAccordionUnitId, partitionAgentFeedWindow, type AgentFeedLiveRow } from "./agent-feed-window.js";
 import { useOptionalAgentFeedUiStateStore, useAgentFeedDisclosure } from "./agent-feed-ui-state.js";
@@ -102,6 +104,11 @@ export function AgentMessageList({
   const messages = useMemo(() => pageWindows?.flatMap(w => w.messages) ?? legacyMessages, [pageWindows, legacyMessages]);
   const events = useMemo(() => pageWindows?.flatMap(w => w.events) ?? legacyEvents, [pageWindows, legacyEvents]);
   const sessionKey = agentThreadKey(kind, threadId);
+  const quoteScope = useSidechatQuoteStore((s) => kind === SIDECHAT_AGENT_KIND && s.scope?.threadId === threadId ? s.scope : null);
+  // Current loaded-row reference authority only: no copied body or retained
+  // all-thread cache. Membership never depends on a synthetic-looking ID.
+  const quoteRows = useMemo(() => new Set(pageWindows ? pageWindows.flatMap((window) => window.stale ? [] : window.messages) : messages), [pageWindows, messages]);
+  const quoteHistory = useRef({ threadId, rows: quoteRows }); quoteHistory.current = { threadId, rows: quoteRows };
   const activities = useAgentTurnStore(useShallow((s) => s.turnsByThread[sessionKey] ?? EMPTY));
   const feed = useAgentTurnStore(useShallow((s) => s.feedByThread[sessionKey] ?? EMPTY_FEED));
   const liveText = useAgentLiveStreamStore((s) => agentLiveTextOf(s, kind, threadId));
@@ -219,7 +226,13 @@ export function AgentMessageList({
         const row = turnRow ? buildAgentTurnRow({ message: unit.message, visibleIndex: visibleIndexes.get(unit.message.id)!,
           lastUserVisibleIndex, lastDigestAnchorVisibleIndex, isSending: isSending || !model.atThreadHead, hostActions: messageActions, callbacks: turnRow })
           : { hostActions: messageActions, turnActions: undefined };
-        const block = <AgentMessageBlock message={unit.message} messageMarkup={messageMarkup}
+        const source = unit.message;
+        const quoteSource = unit.kind === "message" && quoteScope !== null && hostTitle !== null && source.threadId === threadId && quoteRows.has(source)
+          ? { label: source.role === "user" ? t("sidechat_search_role_user") : hostTitle,
+            isCurrent: () => quoteHistory.current.threadId === threadId && quoteHistory.current.rows.has(source)
+              && useSidechatQuoteStore.getState().scope === quoteScope }
+          : undefined;
+        const block = <AgentMessageBlock message={source} messageMarkup={messageMarkup} quoteSource={quoteSource}
           coveredCount={unit.kind === "digest" ? unit.coveredCount : null} messageActions={row.hostActions} turnActions={row.turnActions}
           canEditLast={row.canEditLast === true} onEditLast={onEditLast} canEditAssistant={row.canEditAssistant === true}
           onEditAssistant={onEditAssistant} isBusy={isSending} />;
@@ -230,7 +243,7 @@ export function AgentMessageList({
     }
     return nodes;
   }, [historyUnits, visibleMessages, model, captions, hostTitle, kind, threadId, liveJoinsLastTurn, anchorCtx,
-    turnRow, lastUserVisibleIndex, lastDigestAnchorVisibleIndex, isSending, messageActions, messageMarkup, onEditLast, onEditAssistant, renderEventSummary, pageWindows]);
+    turnRow, lastUserVisibleIndex, lastDigestAnchorVisibleIndex, isSending, messageActions, messageMarkup, onEditLast, onEditAssistant, renderEventSummary, pageWindows, quoteScope, quoteRows, t]);
 
   const liveToolActivities = useMemo(() => feed.flatMap((entry) => {
     const a = entry.kind === "activity" ? activityById.get(entry.id) : undefined;
