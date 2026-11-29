@@ -27,6 +27,8 @@ import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
+import { ModelOracleService } from "../domain/providers/model-oracle-service.js";
+import { replaceModelOracleRuntime } from "../domain/providers/model-oracle-runtime.js";
 import {
 	setProviderFetchFactory,
 	createProviderFetchFactory,
@@ -90,6 +92,9 @@ import { ensurePortAvailable } from "./server-port.js";
 export { apiNotReadyResponse } from "./loading-placeholder.js";
 export { serveErrorResponse } from "./serve-error.js";
 import { runStartupFileChecks } from "./startup-checks.js";
+
+/** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
+export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Everything needed to build the live Hono application: data dirs, startup
@@ -247,6 +252,13 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// importing the other.
 	const events = new EventBus();
 	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events);
+	// Hydrate only local oracle files, then bind before model consumers exist.
+	// Due opted-in work is detached; readiness never waits for catalog HTTP.
+	const modelOracle = await ModelOracleService.create({
+		stores, dataDir: config.dataDir, freshnessMs: MODEL_CATALOG_FRESHNESS_MS,
+	});
+	addRuntimeTeardown(() => modelOracle.dispose());
+	replaceModelOracleRuntime(modelOracle);
 	const proxyService = createProxyService(stores.proxies);
 	const promptPresetService = new PromptPresetService(stores.presets, stores.chats);
 	// Skill library is constructed before SessionRuntime so the catalog can be
@@ -486,6 +498,9 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		if (stats?.skippedByMarker) scheduleBootChunkSweep(stores);
 	});
 
+	// Start optional catalog automation only after successful composition;
+	// the bound reader was already available to every consumer above.
+	modelOracle.start();
 	return app;
 }
 

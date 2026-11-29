@@ -21,13 +21,36 @@
  * - `replace` swaps the active binding (runtime takeover, tests).
  * - `reset` restores the unbound default (test isolation).
  *
- * A bound runtime exposes ONLY read-only catalog facts: enrichment never
- * authorizes a fetch — network I/O happens exclusively inside an explicitly
- * authorized mirror refresh (owner decisions 2026-10-06 / 2026-11-29:
+ * Enrichment consumes ONLY read-only catalog facts from a bound runtime;
+ * the owned service also exposes detached request snapshots and disposal.
+ * Neither lookup nor snapshot authorizes a fetch — network I/O happens
+ * exclusively inside an explicitly authorized mirror refresh (owner decisions 2026-10-06 / 2026-11-29:
  * manual loading only, auto-refresh off by default, no master switch).
  */
 
-import type { ModelCatalogEntry } from "./model-catalog-parser.js";
+import type { ReasoningEffortFallbackDirection, StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import type { ModelCatalogEntry, ModelCapabilityFacts } from "./model-catalog-parser.js";
+
+/** Already-resolved connection settings, never an instruction to load the RP profile. */
+export interface ModelPolicyInput {
+	profile: Pick<StoredProviderProfileRecord, "providerPreset" | "endpoint" | "apiKey"> &
+		Partial<Pick<StoredProviderProfileRecord, "id" | "reasoningEffort" | "generationMode" | "proxyMode" | "proxyId">>;
+	modelId: string;
+	/** The actual request transport, not a preference borrowed from another profile. */
+	transport: string;
+}
+
+/** Detached request authority; configuration is a digest, never a key or private endpoint. */
+export interface ModelPolicySnapshot {
+	readonly providerProfileId: string | null;
+	readonly modelId: string;
+	readonly providerPreset: string;
+	readonly transport: string;
+	readonly configuration: string;
+	readonly requested: string | undefined;
+	readonly direction: ReasoningEffortFallbackDirection;
+	readonly facts: ModelCapabilityFacts;
+}
 
 /** The runtime-owned oracle surface the enrichment service consumes. */
 export interface ModelOracleRuntime {
@@ -37,6 +60,10 @@ export interface ModelOracleRuntime {
 	 * variants). Must never fetch, mutate the snapshot or start a refresh.
 	 */
 	findCatalogEntry(modelId: string, owner?: string): ModelCatalogEntry | undefined;
+	/** Available on the owned service; lookup-only offline/test readers need no store. */
+	capturePolicySnapshot?(input: ModelPolicyInput): Promise<ModelPolicySnapshot>;
+	/** Replacement releases the old owner's timers/subscription and aborts its I/O. */
+	dispose?(): void;
 }
 
 /** The unbound default: no catalog facts — pure static/vendor enrichment. */
@@ -60,15 +87,17 @@ export function bindModelOracleRuntime(runtime: ModelOracleRuntime): void {
 
 /** Swap the active runtime (runtime takeover, test rebinding). */
 export function replaceModelOracleRuntime(runtime: ModelOracleRuntime): void {
+	const previous = activeRuntime;
 	activeRuntime = runtime;
+	if (previous !== runtime) previous.dispose?.();
 }
 
 /** Restore the unbound default (test isolation). */
 export function resetModelOracleRuntime(): void {
-	activeRuntime = unboundRuntime;
+	replaceModelOracleRuntime(unboundRuntime);
 }
 
-/** The active runtime — the unbound default before MCE-2f binds the owned instance. */
+/** The active owned runtime, or the offline default outside a server lifecycle. */
 export function getModelOracleRuntime(): ModelOracleRuntime {
 	return activeRuntime;
 }

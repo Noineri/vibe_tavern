@@ -150,6 +150,25 @@ export class UiSettingsStore {
   private readonly db: AppDb;
   private readonly clock: StoreClock;
   private readonly idGen: StoreIdGenerator;
+  private readonly listeners = new Set<(settings: UiSettings) => void>();
+
+  /** Observe committed settings on this store instance; disposal must unsubscribe. */
+  subscribe(listener: (settings: UiSettings) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private publish(settings: UiSettings): UiSettings {
+    for (const listener of this.listeners) {
+      try {
+        listener(structuredClone(settings));
+      } catch {
+        // The row is already committed: an observer must never report a failed save.
+        console.warn("[settings] A committed-settings observer failed.");
+      }
+    }
+    return settings;
+  }
 
   constructor(db: AppDb, options?: { clock?: StoreClock; idGenerator?: StoreIdGenerator }) {
     this.db = db;
@@ -175,7 +194,7 @@ export class UiSettingsStore {
     if (existing) {
       const values: Partial<typeof uiSettings.$inferInsert> = { ...partial, updatedAt: this.clock.now() };
       const [row] = await this.db.update(uiSettings).set(values).where(eq(uiSettings.id, 'default')).returning();
-      return this.mapRow(row!);
+      return this.publish(this.mapRow(row!));
     }
     const [row] = await this.db.insert(uiSettings).values({
       id: 'default',
@@ -215,7 +234,7 @@ export class UiSettingsStore {
       reasoningEffortFallbackDirection: partial.reasoningEffortFallbackDirection ?? UI_SETTINGS_DEFAULTS.reasoningEffortFallbackDirection,
       updatedAt: this.clock.now(),
     }).returning();
-    return this.mapRow(row!);
+    return this.publish(this.mapRow(row!));
   }
 
   async ensureDefaults(): Promise<UiSettings> {

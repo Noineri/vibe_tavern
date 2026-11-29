@@ -43,7 +43,7 @@ import type { ModelCapabilities } from "@vibe-tavern/domain";
 
 import { mergeModelCapabilityFacts, type ModelCapabilityFacts } from "./model-catalog-parser.js";
 import { findStaticModelCapabilities } from "./model-capability-static-map.js";
-import { getModelOracleRuntime } from "./model-oracle-runtime.js";
+import { getModelOracleRuntime, type ModelOracleRuntime } from "./model-oracle-runtime.js";
 
 // fork #1 of the local preset group in apps/web/src/provider-presets.ts
 // (same nine ids — that table is the owner-facing preset registry; this
@@ -108,14 +108,14 @@ export function enrichModelFacts(input: {
 	providerPreset: string;
 	modelId: string;
 	vendor: ModelCapabilityFacts;
-}): ModelCapabilityFacts {
+}, catalogReader: ModelOracleRuntime = getModelOracleRuntime()): ModelCapabilityFacts {
 	const capabilities = sharedCapabilities(input.vendor.capabilities);
 	const vendor: ModelCapabilityFacts = {
 		...(input.vendor.contextLength !== undefined ? { contextLength: input.vendor.contextLength } : {}),
 		...(capabilities ? { capabilities } : {}),
 	};
 	const documented = findStaticModelCapabilities(input.providerPreset, input.modelId);
-	const catalog = catalogFactsFor(input.providerPreset, input.modelId);
+	const catalog = catalogFactsFor(input.providerPreset, input.modelId, catalogReader);
 	return mergeModelCapabilityFacts(vendor, documented, catalog, true);
 }
 
@@ -128,6 +128,7 @@ export function enrichModelFacts(input: {
 export function enrichModelRecords(
 	models: ReadonlyArray<EnrichableModelRecord>,
 	providerPreset: string,
+	catalogReader: ModelOracleRuntime = getModelOracleRuntime(),
 ): EnrichedModelRecord[] {
 	return models.map((model) => {
 		const facts = enrichModelFacts({
@@ -137,7 +138,7 @@ export function enrichModelRecords(
 				...(model.contextLength !== undefined ? { contextLength: model.contextLength } : {}),
 				...(model.capabilities ? { capabilities: model.capabilities } : {}),
 			},
-		});
+		}, catalogReader);
 		return {
 			id: model.id,
 			label: model.label ?? model.id,
@@ -167,10 +168,15 @@ function sharedCapabilities(capabilities: ModelCapabilities | undefined): ModelC
 	return Object.keys(shared).length > 0 ? shared : undefined;
 }
 
-/** Read-only catalog facts for one model through the runtime seam. */
-function catalogFactsFor(providerPreset: string, modelId: string): ModelCapabilityFacts | undefined {
-	if (LOCAL_CATALOG_EXCLUDED_PRESETS.has(providerPreset)) return undefined;
-	const entry = getModelOracleRuntime().findCatalogEntry(modelId, CATALOG_OWNER_BY_PRESET.get(providerPreset));
+/** The same local/cloud boundary is used by discovery and owned cache refresh. */
+export function isCatalogModelPreset(providerPreset: string): boolean {
+	return !LOCAL_CATALOG_EXCLUDED_PRESETS.has(providerPreset);
+}
+
+/** Read-only catalog facts through the runtime seam, or a captured owner's reader. */
+function catalogFactsFor(providerPreset: string, modelId: string, reader: ModelOracleRuntime): ModelCapabilityFacts | undefined {
+	if (!isCatalogModelPreset(providerPreset)) return undefined;
+	const entry = reader.findCatalogEntry(modelId, CATALOG_OWNER_BY_PRESET.get(providerPreset));
 	if (!entry) return undefined;
 	const { contextLength, capabilities } = entry;
 	return {

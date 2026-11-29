@@ -42,7 +42,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { isRecord, PROXY_MODE } from "@vibe-tavern/domain";
-import type { ModelCatalogError, ModelCatalogStatus } from "@vibe-tavern/api-contracts";
+import { canonicalUtcInstantSchema, type ModelCatalogError, type ModelCatalogStatus } from "@vibe-tavern/api-contracts";
 
 import { findModelCatalogEntry, parseModelCatalog, type ModelCatalogEntry } from "./model-catalog-parser.js";
 import { getProviderFetchFactory, type ProviderFetch, type ProviderFetchFactory, type ProxyLookup } from "./provider-fetch-factory.js";
@@ -76,6 +76,8 @@ export interface ModelCatalogMirrorOptions {
 /** Caller-authorized refresh input: `useProxy` mirrors the persisted modelCatalogUseProxy setting. */
 export interface ModelCatalogRefreshInput {
   useProxy: boolean;
+  /** Owning runtime's shutdown/replacement signal, combined with the refresh bound. */
+  signal?: AbortSignal;
 }
 
 // ─── Mirror ───────────────────────────────────────────────────────────────
@@ -160,7 +162,8 @@ export class ModelCatalogMirror {
       // refresh rewrites the file.
       return;
     }
-    if (!isRecord(raw) || raw.schemaVersion !== 1 || typeof raw.lastSuccessAt !== "string" || raw.lastSuccessAt.length === 0) {
+    if (!isRecord(raw) || raw.schemaVersion !== 1 || typeof raw.lastSuccessAt !== "string" ||
+        !canonicalUtcInstantSchema.safeParse(raw.lastSuccessAt).success) {
       return;
     }
     let entries: ModelCatalogEntry[];
@@ -183,14 +186,19 @@ export class ModelCatalogMirror {
       return this.fail("missing-default-proxy");
     }
 
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const signal = input.signal ? AbortSignal.any([timeout, input.signal]) : timeout;
     let payload: unknown;
     try {
+      signal.throwIfAborted();
       const response = await transport(MODEL_CATALOG_URL, {
         headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal,
       });
       if (!response.ok) return this.fail("fetch-failed");
       payload = await response.json();
+      // Some transports ignore abort; a retired owner still cannot publish their late reply.
+      signal.throwIfAborted();
     } catch {
       // Network error, non-OK status, timeout abort or unparsable transport.
       return this.fail("fetch-failed");
@@ -205,7 +213,7 @@ export class ModelCatalogMirror {
 
     const lastSuccessAt = this.now().toISOString();
     try {
-      await this.persist({ schemaVersion: 1, lastSuccessAt, payload });
+      await this.persist({ schemaVersion: 1, lastSuccessAt, payload }, signal);
     } catch {
       // The file was not replaced; the in-memory snapshot stays the last-good one.
       return this.fail("cache-write-failed");
@@ -250,12 +258,13 @@ export class ModelCatalogMirror {
   }
 
   /** Atomic staged-rename persistence (same directory, same volume). */
-  private async persist(snapshot: { schemaVersion: number; lastSuccessAt: string; payload: unknown }): Promise<void> {
+  private async persist(snapshot: { schemaVersion: number; lastSuccessAt: string; payload: unknown }, signal: AbortSignal): Promise<void> {
     const target = join(this.dataDir, CATALOG_FILE);
     const staging = join(dirname(target), `.${CATALOG_FILE}.${randomUUID()}.tmp`);
     try {
       await mkdir(dirname(target), { recursive: true });
       await Bun.write(staging, JSON.stringify(snapshot));
+      signal.throwIfAborted();
       await rename(staging, target);
     } finally {
       await rm(staging, { recursive: true, force: true });
