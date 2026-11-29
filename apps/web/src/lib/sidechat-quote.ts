@@ -33,7 +33,7 @@ export function formatSidechatQuotes(quotes: readonly SidechatQuote[], typedText
   return blocks.join("\n\n");
 }
 export type SidechatQuoteContent = { ok: true; content: string } | { ok: false; reason: "empty" | "too-long" };
-/** The request contract is the only content-budget authority (UTF-16 units).
+/** The request contract alone measures the complete serialized content.
  * Labels, escaping, separators, quote bodies and typed text all count. */
 export function validateSidechatQuoteContent(quotes: readonly SidechatQuote[], typedText: string): SidechatQuoteContent {
   const content = formatSidechatQuotes(quotes, typedText);

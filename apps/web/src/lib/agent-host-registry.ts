@@ -537,9 +537,9 @@ export interface AgentHostDescriptor {
   /** SC-18: an optional row rendered inside the composer's input card above
    *  the textarea (beside the pinned-context pills) — the host's per-turn
    *  attachments (the sidechat's variant chips). Absent = no row (both
-   *  built-in script hosts omit it). Pure: runs during the shell's render,
-   *  so no hooks inside the function body itself (the returned component
-   *  owns its hooks). */
+   *  built-in script hosts omit it). Pure: runs during the pane's render
+   *  with its canonical ask mode; no hooks inside the function body itself
+   *  (the returned component owns its hooks). */
   composerTopSlot?: (ctx: AgentHostContext) => ReactNode;
   /** AS-8e5: optional per-tool caption — the host translates a machine-shaped
    *  activity (the script `run_script_test` JSON envelope) into an i18n title

@@ -140,6 +140,10 @@ Browser find still cannot search unmounted rows; selected-session transcript sea
 The hook receives the caller's actual body ref, eligibility, scope identity, source and label; it accepts one noncollapsed native range wholly inside that visible body and snapshots its exact `Selection.toString()`.
 Controls, editors, inert/hidden neighbors, media and `data-quote-exclude` regions are not quote bodies, and a missing or stale range never falls back to the whole message.
 `MessageQuoteAction` takes `selection` and `onQuote`; its compact action uses the hook's `actionRef`, `armAction` and final `take()` revalidation before passing the selected `SidechatQuoteInput` to the caller.
+The action floats next to the last viewport-visible fragment of the native selection, not at the message footer, through the existing portal-owner lookup and Radix base Popper virtual anchor with viewport collision handling.
+The positioner follows scroll/resize without a dialog, autofocus, focus trap, Tab loop or native-menu replacement; the button has a touch-sized minimum on narrow screens and compact desktop chrome.
+The hook retains a native Range only for the unused action's live geometry, replaces its anchor even when another occurrence has identical selected text, and never adds Range/DOM data to the frozen quote DTO or store.
+Escape dismisses the active action intent without clearing the browser range or reviving that action on key release/copy; deliberate new selection intent remains available.
 Consuming an intent does not clear native selection or copy behavior; an old consumed range cannot revive on key release/copy, while a deliberate new pointer or Shift-navigation selection may quote again.
 RP and persisted sidechat wrappers own saved-row/selected-variant/live/edit eligibility and destination authority rather than putting those rules into a second selection implementation.
 
