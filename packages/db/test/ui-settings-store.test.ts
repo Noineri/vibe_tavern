@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createDb } from "../src/db-connection.js";
+import { eq } from "drizzle-orm";
+import { promptPresets } from "../src/db-schema.js";
 import { UiSettingsStore } from "../src/stores/ui-settings-store.js";
 import { ProviderStore, type CreateProviderData } from "../src/stores/provider-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
@@ -17,6 +19,18 @@ const baseProfile: CreateProviderData = {
 	providerPreset: "custom",
 	endpoint: "https://localhost/v1",
 };
+
+test("deleting the active prompt preset clears only its settings foreign key", async () => {
+	const db = await createDb(":memory:");
+	const settings = new UiSettingsStore(db, { clock: testClock });
+	const id = "preset_fk";
+	const timestamp = testClock.now();
+	await db.insert(promptPresets).values({ id, name: "Preset", createdAt: timestamp, updatedAt: timestamp }).run();
+	await settings.update({ activePromptPresetId: id, language: "en", theme: "light" });
+	expect((await settings.get()).activePromptPresetId).toBe(id);
+	await db.delete(promptPresets).where(eq(promptPresets.id, id)).run();
+	expect(await settings.get()).toMatchObject({ activePromptPresetId: null, language: "en", theme: "light" });
+});
 
 async function mkSettingsStore() {
 	const dir = await mkdtemp(join(tmpdir(), "vt-ui-set-test-"));

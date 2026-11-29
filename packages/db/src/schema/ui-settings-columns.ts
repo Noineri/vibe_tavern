@@ -1,0 +1,60 @@
+import { integer, text } from 'drizzle-orm/sqlite-core';
+
+export const uiSettingsStarPromptColumns = {
+  // One flag silences both the first-run welcome strip and the periodic modal.
+  // userMessageCount is server-owned and monotonic; nextStarPromptAt is the
+  // count at which the modal is due; starPromptDeferrals selects the backoff
+  // interval and is stored rather than derived, because a suppression guard can
+  // let the count run past the due point before the modal ever opens.
+  githubStarred: integer('github_starred', { mode: 'boolean' }).notNull().default(false),
+  userMessageCount: integer('user_message_count').notNull().default(0),
+  nextStarPromptAt: integer('next_star_prompt_at').notNull().default(10),
+  starPromptDeferrals: integer('star_prompt_deferrals').notNull().default(0),
+};
+
+export const uiSettingsFeatureColumns = {
+  // Experience-copilot generation binding — app-wide, same semantics as the
+  // Co-Author binding (null/dangling → the shell falls back to the first
+  // available profile; no DB-level FK).
+  copilotProviderId: text('copilot_provider_id'),
+  copilotModelName: text('copilot_model_name'),
+  // Service prompt profiles — globally active profile id (SP-2). Null/dangling
+  // → Default profile (id "default") is used. No DB-level FK — mirrors
+  // coauthor/copilot bindings.
+  activeServicePromptProfileId: text('active_service_prompt_profile_id'),
+  // Image prompt profiles (IF-1a) — same pointer semantics as the service
+  // prompt profile pointer above, for the separately-living image prompt
+  // profile collection. Null/dangling → Default (id "default").
+  activeImagePromptProfileId: text('active_image_prompt_profile_id'),
+  // One-time marker (IF-1a): the global-variant → image-profile migration
+  // has completed (existing image_prompt_variants rows were snapshotted into
+  // an "Imported" profile and it was made active — nothing is lost). False on
+  // fresh and pre-IF-1a installs; written once by the startup hook, never reset.
+  imagePromptVariantsMigrated: integer('image_prompt_variants_migrated', { mode: 'boolean' }).notNull().default(false),
+  // One-time marker (SP-7): the preset→profile service-prompt migration has
+  // completed. False on fresh installs (migration runs, finds nothing, flips
+  // to true) and on pre-SP-7 upgrades (migration snapshots preset overrides
+  // into named profiles). Written once by the startup hook, never reset.
+  servicePromptPresetMigrated: integer('service_prompt_preset_migrated', { mode: 'boolean' }).notNull().default(false),
+  /** One-time stock sampler-set seed marker (IF-7b): flips when the four
+   *  built-in preset rows were created — deletes AFTER that stick (the
+   *  seed never resurrects rows; the preset-to-profile marker
+   *  convention). */
+  stockImageGenSamplerSetsSeeded: integer('stock_image_gen_sampler_sets_seeded', { mode: 'boolean' }).notNull().default(false),
+  /** One-time fleet workflow sampler-set seed marker (IF-12a): separate
+   * from IF-7b so upgrades receive these six rows once while later deletes
+   * still stick. */
+  stockImageGenFleetSamplerSetsSeeded: integer('stock_image_gen_fleet_sampler_sets_seeded', { mode: 'boolean' }).notNull().default(false),
+  /** One-time backfill marker (IF-19b): the Krea 2 / Anima stock rows
+   * seeded before they carried a base workflow receive their
+   * `workflowFamily` once; a later user edit of that field sticks. */
+  stockImageGenSetWorkflowFamiliesBackfilled: integer('stock_image_gen_set_workflow_families_backfilled', { mode: 'boolean' }).notNull().default(false),
+  // STT scenario pointers (STT_PLAN ST-1): the profile used by dictation
+  // (mic → transcript) and by voice-message transcription respectively; may
+  // point at the same profile. Null → the isDefault fallback profile / no
+  // transcription. No DB-level FK — mirrors coauthor/copilot/service-prompt
+  // bindings (a dangling id resolves back to the fallback rather than
+  // blocking the profile delete).
+  activeDictationProfileId: text('active_dictation_profile_id'),
+  activeVoiceMessageProfileId: text('active_voice_message_profile_id'),
+};
