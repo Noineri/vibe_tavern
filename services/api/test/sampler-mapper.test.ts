@@ -102,19 +102,10 @@ describe("buildSamplerConfig", () => {
       expect(config.seed).toBe(42);
     });
 
-    it("sets providerOptions.openai_compat with reasoningEffort only (openai_chat has no topK/minP)", () => {
+    it("does not emit providerOptions or reasoning without logitBias (reasoning lives in reasoning-effort-model.ts)", () => {
       const config = buildSamplerConfig(profile("openai"));
-      expect(config.providerOptions).toBeDefined();
-      // openai_chat set: no topK, topA, minP, repetitionPenalty, dry*, xtc*, mirostat*
-      // logitBias is in the set but no matching model entries exist → omitted
-      expect(config.providerOptions!.openai_compat).toEqual({
-        reasoningEffort: "high",
-      });
-    });
-
-    it("adds no native reasoning key — the effort stays in providerOptions.openai_compat", () => {
-      const config = buildSamplerConfig(profile("openai"));
-      expect(config.reasoning).toBeUndefined();
+      expect(config.providerOptions).toBeUndefined();
+      expect("reasoning" in config).toBe(false);
     });
 
     it("includes logit bias for a matching model", () => {
@@ -159,7 +150,7 @@ describe("buildSamplerConfig", () => {
       expect(opts.top_a).toBe(0.4);
       expect(opts.min_p).toBe(0.05);
       expect(opts.repetition_penalty).toBe(1.15);
-      expect(opts.reasoningEffort).toBe("high");
+      expect(opts.reasoningEffort).toBeUndefined();
       // aggregator set does not include mirostat/tfs/typicalP
       expect(opts.mirostat).toBeUndefined();
       expect(opts.tfs_z).toBeUndefined();
@@ -203,7 +194,7 @@ describe("buildSamplerConfig", () => {
       expect(opts.mirostat_tau).toBe(6);
       expect(opts.mirostat_eta).toBe(0.2);
       expect(opts.repetition_penalty).toBe(1.15);
-      expect(opts.reasoningEffort).toBe("high");
+      expect(opts.reasoningEffort).toBeUndefined();
     });
 
     it("omits dry*/xtc (nanogpt set does not have them)", () => {
@@ -229,36 +220,31 @@ describe("buildSamplerConfig", () => {
   // ─── DeepSeek (openai_no_seed — no seed, no topK) ─────────────────────
 
   describe("deepseek (openai_no_seed)", () => {
-    it("sends freqPen, presPen, reasoningEffort but NOT seed", () => {
+    it("sends freqPen, presPen but NOT seed or reasoningEffort", () => {
       const config = buildSamplerConfig(profile("deepseek"));
       expect(config.frequencyPenalty).toBe(0.5);
       expect(config.presencePenalty).toBe(0.3);
       expect(config.seed).toBeUndefined();
-      expect(config.providerOptions!.openai_compat).toEqual({
-        reasoningEffort: "high",
-      });
+      expect(config.providerOptions).toBeUndefined();
     });
   });
 
   // ─── Groq (groq set — no penalties) ────────────────────────────────────
 
   describe("groq", () => {
-    it("sends only seed and reasoningEffort, no penalties", () => {
+    it("sends only seed, no penalties and no reasoningEffort providerOptions", () => {
       const config = buildSamplerConfig(profile("groq"));
       expect(config.frequencyPenalty).toBeUndefined();
       expect(config.presencePenalty).toBeUndefined();
       expect(config.seed).toBe(42);
-      // groq set has reasoningEffort — goes through providerOptions
-      expect(config.providerOptions!.openai_compat).toEqual({
-        reasoningEffort: "high",
-      });
+      expect(config.providerOptions).toBeUndefined();
     });
   });
 
   // ─── Perplexity (topk_limited — no seed/stop/repPen/logitBias) ─────────
 
   describe("perplexity (topk_limited)", () => {
-    it("sends topK, freqPen, presPen via providerOptions, no seed/stop/logitBias", () => {
+    it("sends topK, freqPen, presPen via providerOptions, no seed/stop/logitBias/reasoningEffort", () => {
       const config = buildSamplerConfig(profile("perplexity"));
       expect(config.stopSequences).toBeUndefined(); // not supported
       expect(config.frequencyPenalty).toBe(0.5);
@@ -268,7 +254,7 @@ describe("buildSamplerConfig", () => {
       expect(opts.top_k).toBe(80);
       expect(opts.repetition_penalty).toBeUndefined();
       expect(opts.logit_bias).toBeUndefined();
-      expect(opts.reasoningEffort).toBe("high");
+      expect(opts.reasoningEffort).toBeUndefined();
     });
   });
 
@@ -283,44 +269,36 @@ describe("buildSamplerConfig", () => {
       expect(config.stopSequences).toEqual(["\\n\\n", "STOP"]);
     });
 
-    it("does NOT set freqPen, presPen, seed, topK, providerOptions", () => {
+    it("does NOT set freqPen, presPen, seed, topK, providerOptions, or reasoning", () => {
       const config = buildSamplerConfig(profile("google"));
       expect(config.frequencyPenalty).toBeUndefined();
       expect(config.presencePenalty).toBeUndefined();
       expect(config.seed).toBeUndefined();
       expect(config.topK).toBeUndefined();
       expect(config.providerOptions).toBeUndefined();
+      expect("reasoning" in config).toBe(false);
     });
 
-    it("maps stored reasoningEffort to the SDK-neutral reasoning call setting", () => {
-      const config = buildSamplerConfig(profile("google", { reasoningEffort: "low" }));
-      expect(config.reasoning).toBe("low");
-    });
-
-    it("sends no reasoning when reasoningEffort is auto", () => {
-      const config = buildSamplerConfig(profile("google", { reasoningEffort: "auto" }));
-      expect(config.reasoning).toBeUndefined();
-      expect(config.providerOptions).toBeUndefined();
+    it("delegates stored reasoningEffort serialization to reasoning-effort-model.ts", () => {
+      const low = buildSamplerConfig(profile("google", { reasoningEffort: "low" }));
+      const auto = buildSamplerConfig(profile("google", { reasoningEffort: "auto" }));
+      expect("reasoning" in low).toBe(false);
+      expect("reasoning" in auto).toBe(false);
+      expect(low.providerOptions).toBeUndefined();
+      expect(auto.providerOptions).toBeUndefined();
     });
   });
 
   // ─── Google Interactions (minimal_reasoning) ───────────────────────────
 
   describe("google_interactions (minimal_reasoning)", () => {
-    it("maps stored reasoningEffort to providerOptions.google.thinkingLevel", () => {
-      const config = buildSamplerConfig(profile("google_interactions", { reasoningEffort: "low" }));
-      expect(config.providerOptions).toEqual({ google: { thinkingLevel: "low" } });
-      // The Interactions language model never reads the neutral `reasoning`
-      // call setting (verified against installed @ai-sdk/google 4.0.69), so
-      // emitting it here would be a silent no-op — the effort rides
-      // providerOptions.google.thinkingLevel instead.
-      expect(config.reasoning).toBeUndefined();
-    });
-
-    it("sends nothing when reasoningEffort is auto", () => {
-      const config = buildSamplerConfig(profile("google_interactions", { reasoningEffort: "auto" }));
-      expect(config.reasoning).toBeUndefined();
-      expect(config.providerOptions).toBeUndefined();
+    it("delegates reasoningEffort thinkingLevel serialization to reasoning-effort-model.ts", () => {
+      const low = buildSamplerConfig(profile("google_interactions", { reasoningEffort: "low" }));
+      const auto = buildSamplerConfig(profile("google_interactions", { reasoningEffort: "auto" }));
+      expect(low.providerOptions).toBeUndefined();
+      expect(auto.providerOptions).toBeUndefined();
+      expect("reasoning" in low).toBe(false);
+      expect("reasoning" in auto).toBe(false);
     });
   });
 
@@ -740,55 +718,27 @@ describe("buildSamplerConfig", () => {
       expect(config.stopSequences).toEqual(["\\n\\n", "STOP"]);
     });
 
-    it("maps stored reasoningEffort to the SDK-neutral reasoning call setting", () => {
-      const config = buildSamplerConfig(profile("anthropic"));
-      expect(config.reasoning).toBe("high");
-    });
-
-    it("routes effort through providerOptions.anthropic.effort for either/or families — sampling survives (owner 2026-10-04)", () => {
-      const config = buildSamplerConfig(profile("anthropic"), "claude-sonnet-4-6");
-      // output_config.effort WITHOUT a thinking param — temperature/topK stay
-      // (thinking is off by default on the 4.5/4.6 family, so this is the
-      // owner's chosen tradeoff: sampling over thinking).
-      expect(config.providerOptions).toEqual({ anthropic: { effort: "high" } });
-      expect(config.reasoning).toBeUndefined();
-      expect(config.temperature).toBe(0.9);
-      expect(config.topK).toBe(80);
-    });
-
-    it("either/or families: opus 4.5/4.6, sonnet 4.6+ — incl. dated ids", () => {
-      const eitherOr = [
+    it("delegates Anthropic reasoning serialization to reasoning-effort-model.ts across families", () => {
+      const models = [
         "claude-opus-4-5",
         "claude-opus-4-6",
-        "claude-opus-4-6-20260101",
         "claude-sonnet-4-6",
-        "claude-sonnet-4-9-20260202",
-      ];
-      for (const model of eitherOr) {
-        expect(buildSamplerConfig(profile("anthropic"), model).providerOptions).toEqual({ anthropic: { effort: "high" } });
-      }
-    });
-
-    it("families without effort support keep the neutral thinking-budget path", () => {
-      const legacy = [
         "claude-3-5-sonnet-20240620",
         "claude-opus-4-1",
         "claude-sonnet-4-5",
         "claude-haiku-4-5",
         "",
       ];
-      for (const model of legacy) {
+      for (const model of models) {
         const config = buildSamplerConfig(profile("anthropic"), model);
-        expect(config.reasoning).toBe("high");
+        expect("reasoning" in config).toBe(false);
         expect(config.providerOptions).toBeUndefined();
+        expect(config.temperature).toBe(0.9);
+        expect(config.topK).toBe(80);
       }
-      // No model id at all (conservative default): neutral path too.
-      expect(buildSamplerConfig(profile("anthropic")).reasoning).toBe("high");
-    });
-
-    it("sends no reasoning when reasoningEffort is auto", () => {
-      const config = buildSamplerConfig(profile("anthropic", { reasoningEffort: "auto" }));
-      expect(config.reasoning).toBeUndefined();
+      const auto = buildSamplerConfig(profile("anthropic", { reasoningEffort: "auto" }));
+      expect("reasoning" in auto).toBe(false);
+      expect(auto.providerOptions).toBeUndefined();
     });
   });
 

@@ -18,6 +18,8 @@ import { generationFormatToTemplate, DEFAULT_COMPLETION_TEMPLATE } from "../../d
 import { builtinFormatTemplateBySelection } from "@vibe-tavern/domain";
 import type { GenerationFormat } from "@vibe-tavern/domain";
 import { createOpenAI } from "@ai-sdk/openai";
+import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
+import { wrapModelWithReasoningEffort, type ReasoningEffortModelProfile } from "./reasoning-effort-model.js";
 import type { VisionGateConfig } from "./vision-gate.js";
 import { resolveMultimodalContent, unseenImagePolicy } from "./vision-gate.js";
 
@@ -159,8 +161,14 @@ function resolveResponsesModel(
   return provider.responses(model);
 }
 
+export interface ResolveModelOptions {
+  /** Frozen reasoning policy authority captured before generation starts. */
+  policySnapshot?: ModelPolicySnapshot;
+}
+
 /**
- * Resolve a Vercel AI SDK language model for an explicit execution transport.
+ * Resolve a Vercel AI SDK language model for an explicit execution transport,
+ * wrapped with the shared reasoning-effort policy middleware.
  *
  * The default remains the existing protocol adapter so RP, summaries, vision,
  * AI assistants, and provider tests cannot inherit a profile's Co-Author-only
@@ -168,20 +176,31 @@ function resolveResponsesModel(
  * reaches the Responses resolver.
  */
 export function resolveModel(
-  profile: { providerPreset: string; endpoint: string; apiKey: string | null; generationMode?: GenerationMode },
+  profile: ReasoningEffortModelProfile,
   model: string,
   transport: CoauthorTransport = COAUTHOR_TRANSPORT.chatCompletions,
   fetch?: ProviderFetch,
   format?: CompletionFormatHandoff,
+  options?: ResolveModelOptions,
 ): LanguageModel {
   const providerType = normalizeProviderType(profile.providerPreset);
-  if (transport === COAUTHOR_TRANSPORT.responses) {
-    if (providerType !== PROVIDER_TYPE.openaiCompat) {
-      throw new Error(`Responses transport is available only for OpenAI-compatible providers; '${profile.providerPreset}' uses '${providerType}'.`);
+  const resolvedTransport = options?.policySnapshot?.transport ?? transport;
+  const innerModel = (() => {
+    if (resolvedTransport === COAUTHOR_TRANSPORT.responses) {
+      if (providerType !== PROVIDER_TYPE.openaiCompat) {
+        throw new Error(`Responses transport is available only for OpenAI-compatible providers; '${profile.providerPreset}' uses '${providerType}'.`);
+      }
+      return resolveResponsesModel(profile, model, fetch);
     }
-    return resolveResponsesModel(profile, model, fetch);
-  }
-  return resolveProtocol(providerType).resolveModel(profile, model, fetch, format);
+    return resolveProtocol(providerType).resolveModel(profile, model, fetch, format);
+  })();
+  return wrapModelWithReasoningEffort({
+    model: innerModel,
+    profile,
+    modelId: model,
+    transport: resolvedTransport,
+    policySnapshot: options?.policySnapshot,
+  });
 }
 
 // ---------------------------------------------------------------------------

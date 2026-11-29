@@ -13,6 +13,7 @@ import type { StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
 import type { ProviderMetadata, ToolSet } from "ai";
 import type { VoiceTranscriber } from "./stt-gate.js";
+import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
 
 // ---------------------------------------------------------------------------
 // Provider profile reference (subset needed for generation)
@@ -197,6 +198,8 @@ export interface ProviderExecutionInput {
   maxSteps?: number;
   /** Cached models for the active provider, used for vision capability lookup. */
   cachedModels?: CachedModelEntry[];
+  /** Frozen reasoning-effort policy and capability authority captured for this call. */
+  policySnapshot?: ModelPolicySnapshot;
   /** Vision model slug from the provider profile, used for image description fallback. */
   visionModel?: string | null;
   /** Asset loader for reading attachment files. */
