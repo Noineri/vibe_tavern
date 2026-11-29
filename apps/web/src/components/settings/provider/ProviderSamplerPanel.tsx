@@ -8,7 +8,7 @@ import { LogitBiasPanel } from './LogitBiasPanel.js';
 import { Icons } from '../../shared/icons.js';
 import { cn } from '../../../lib/cn.js';
 import { CustomTooltip } from '../../shared/Tooltip.js';
-import { SegmentedControl } from '../../shared/SegmentedControl.js';
+import { ReasoningEffortControl } from './reasoning-effort-control.js';
 import { SliderField } from '../../shared/SliderField.js';
 import { InlineNumField } from './ProviderSamplerNumberField.js';
 import { TextInput } from '../../shared/text-input.js';
@@ -490,24 +490,10 @@ export function ProviderSamplerPanel({ values, onChange, showTokenPadding = true
           />
         )}
 
-        {/* Reasoning effort */}
-        {supports('reasoningEffort') && (
-          <div>
-            <label className="mb-[7px] block font-ui text-[calc(var(--ui-fs)-3px)] font-medium uppercase tracking-[0.06em] text-t3">
-              {t("reasoning_effort")}
-            </label>
-            <SegmentedControl
-              value={values.reasoningEffort}
-              options={[
-                { value: "low", label: t("effort_low") },
-                { value: "medium", label: t("effort_medium") },
-                { value: "high", label: t("effort_high") },
-              ]}
-              onChange={(v) => onChange('reasoningEffort', v)}
-            />
-          </div>
-        )}
         <NovelaiThinkingModeControl values={values} onChange={onChange} supports={supports} />
+        <div className="min-w-0 sm:col-span-2">
+          <ReasoningEffortControl value={values.reasoningEffort} onChange={(effort) => onChange('reasoningEffort', effort)} />
+        </div>
       </div>
 
       {/* Toggles: Streaming, Reasoning */}

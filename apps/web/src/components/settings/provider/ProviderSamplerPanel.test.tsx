@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, mock, beforeEach, afterEach } from "bun:test";
 import type { ComponentProps, ReactNode } from "react";
+import { resolveSamplerCapabilities } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 import type { FormState } from "../../modals/ProviderModal.js";
@@ -134,6 +135,28 @@ function form(): FormState {
     generationFormat: null,
   };
 }
+
+describe("ProviderSamplerPanel manual reasoning", () => {
+  it.each([
+    undefined,
+    null,
+    { samplers: { ...resolveSamplerCapabilities("openai", "openai_compat"), reasoningEffort: false }, reasoning: false },
+    { reasoningEffort: { supportedEfforts: [] } },
+    { reasoningEffort: { supportedEfforts: ["high"], mandatory: true } },
+  ])("keeps all seven options independent of capabilities (%j)", (capabilities) => {
+    const onChange = mock();
+    const values = { ...form(), customSamplers: false };
+    const view = render(<ProviderSamplerPanel values={values} onChange={onChange} capabilities={capabilities} />);
+    const group = view.getByRole("radiogroup", { name: "reasoning_effort" });
+    expect(group.querySelectorAll('[role="radio"]')).toHaveLength(7);
+    const off = view.getByRole("radio", { name: "effort_off" });
+    expect(off.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(off);
+    expect(onChange).toHaveBeenCalledWith("reasoningEffort", "off");
+    view.rerender(<ProviderSamplerPanel values={{ ...values, reasoningEffort: "off" }} onChange={onChange} capabilities={capabilities} />);
+    expect(off.getAttribute("aria-checked")).toBe("true");
+  });
+});
 
 describe("ProviderSamplerPanel advanced disclosure", () => {
   it("opens the real advanced sampler body from its collapsed header", () => {
