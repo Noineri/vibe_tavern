@@ -1707,6 +1707,20 @@ Generate or regenerate the mobile access token. Invalidates the previous token i
 
 Disable mobile access by revoking the token immediately. Remote `/api/*` access then returns 401 until a new token is generated.
 
+### Model oracle
+
+### `GET /api/settings/model-oracle/status`
+
+Catalog status snapshot — `{ loading, snapshot: { lastSuccessAt, modelCount } | null, error }`. `error` is one of the four displayable contract reasons (`missing-default-proxy` / `fetch-failed` / `invalid-catalog` / `cache-write-failed`) or `null`; a retained snapshot is served together with an error after a failed refresh. Performs no network I/O.
+
+### `POST /api/settings/model-oracle/refresh`
+
+Explicit manual authorization for the keyless OpenRouter catalog download. The body is an empty object — it carries no routing overrides; proxy routing follows the saved `modelCatalogUseProxy` setting and the global default proxy. Concurrent POSTs coalesce into the admitted operation. **Response:** the same status shape as GET.
+
+### `GET /api/settings/model-oracle/events`
+
+SSE (heartbeat every 15 s): `ready` on connect, then `model.oracle` notices — `status` (each time an admitted operation settles), `cache-changed` (`providerProfileIds`; the client refreshes only already-present profiles' cached models), and `effort-fallback` (`{ eventId, providerProfileId, modelId, requested, accepted }`, emitted once for the first learned mapping in its scope). Auth accepts Bearer or the `?token=` query like the other SSE channels. Connections never own or cancel the underlying catalog operation.
+
 ---
 
 ## Debug

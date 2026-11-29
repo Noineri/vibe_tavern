@@ -62,6 +62,8 @@
 | `<SidechatSearch>` | Selected-session transcript search | `agent-shell/SidechatSearch.tsx` | Bounded inline SearchInput/results/continuation surface, using the existing transcript navigation owner |
 | `<SidechatQuoteDrafts>` | Pending selection-quote preview | `agent-shell/SidechatQuoteDrafts.tsx` | Frozen literal inspector and independent removal, desktop popover / mobile BottomSheet |
 | `<ChatScrollRail>` / `<ScrollRail>` | Transcript native scrollbar | `chat/scroll-rail.tsx` | Shared RP/Co-Author story map: quiet thread, hover previews, desktop jumps/drag and mobile edge scrub |
+| `<ReasoningEffortControl>` | hand-rolled effort selects | `settings/provider/reasoning-effort-control.tsx` | The seven-choice reasoning-effort scale (auto…max), domain-derived order, no capability gate |
+| `<ModelCatalogSettingsBlock>` | — | `settings/model-catalog-settings-block.tsx` | Network settings block for the model catalog: manual load, opt-in auto/proxy, fallback direction |
 
 ---
 
@@ -1297,3 +1299,20 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 - **Interactive (trailing awaiting ask):** the question, option chips (click = answer), the single `recommended` chip accent-highlighted with a star marker (defensively only when it is actually one of `options`), a free-text `AutoTextarea` with Enter-submit, and a skip button. Submitting goes through the controller's `handleAnswer` → the stream endpoint in answer mode — the answer resumes the same logical turn (no user row is ever appended).
 - **Read-only states:** answered (shows the answer text), skipped (muted skip label), expired/unanswered (a later activity superseded this ask — rendered muted, non-interactive).
 - State comes from the activity's `ask` payload (`{ question, options?, recommended?, status, answer? }`), produced identically by live SSE ingestion and persisted hydration (the parity parsers in the turn store are the guarantee).
+
+## ReasoningEffortControl
+
+**File:** `settings/provider/reasoning-effort-control.tsx` — the seven-choice reasoning-effort renderer (`auto / off / lowest / low / medium / high / max`), derived from the domain `REASONING_EFFORT` scale order — one label mapping, no hand-written option list and no second derivation.
+
+- Uses the shared `SegmentedControl` with `mobileSelect`: wrapping radio pills on desktop, the shared dropdown on phone — the canonical dual-mode shape, not an inline fork.
+- Controlled component (`value` / `onChange` with the VT scale id); a stored value outside the scale is rendered as-is, never silently normalized to Auto.
+- No metadata/protocol visibility gate by design: all choices stay available for an unknown model and Off is always reachable (owner ruling). `ProviderSamplerPanel` mounts it on a full grid row (both existing modal consumers) with no sampler-enable or capability gate.
+
+## ModelCatalogSettingsBlock
+
+**File:** `settings/model-catalog-settings-block.tsx` — the model-catalog block in Settings → Network, self-registered at boot (`main.tsx` → `registerModelCatalogSettingsBlock()`) into `NETWORK_SETTINGS_ORDER.modelCatalog`, between Proxies and desktop-only Mobile access.
+
+- Layout budget assumes RU at 26 px UI text: vertical heading/description/action/status stack, two shared `Toggle` rows (auto-refresh, use default proxy) and one labelled two-choice wrapping `SegmentedControl` (fallback direction lower/higher) with normal-whitespace labels — copy wraps instead of truncating.
+- Manual Load/refresh button with loading state; `role="status" aria-live="polite"` carries timestamp/count/retained-snapshot facts, `role="alert"` carries errors. A request error does not clear the retained snapshot and leaves the retry button enabled — the owned service coalesces admitted operations.
+- Preferences persist through the real `patchUiSettingsAction` (BootstrapData `uiSettings`); the default-proxy state comes from `useNetworkDefaultProxy()` (AppShell's `NetworkSettingsContext`) — there is no second proxy cache.
+- On mount it leases the store's shared notice connection (`connect()` from `model-oracle-store`); the lease is released on unmount and the last lease closes the EventSource. `registerModelCatalogSettingsBlock({ store })` is the registration export with an injectable store for tests.

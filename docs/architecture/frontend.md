@@ -47,7 +47,7 @@ The script-warning switch remains backed by `useScriptWarningsToggle` and the ex
 `settings-section-registry.ts` is the single source of registered section descriptors and canonical id order; `SettingsModal` renders only registered bodies and uses `MasterDetailModal` for desktop/mobile navigation.
 
 `NetworkSettingsSection` renders blocks from `network-settings-registry.ts`; the core registration at boot adds proxies, then desktop-only mobile access.
-`NETWORK_SETTINGS_ORDER.modelCatalog` is the extension slot between them; the catalog feature registers its own body without editing the section or shipping a placeholder here.
+`NETWORK_SETTINGS_ORDER.modelCatalog` sits between them; the model-catalog block registers itself at boot (`main.tsx` → `registerModelCatalogSettingsBlock()`) without editing the section — see [Model Capability Oracle](#model-capability-oracle).
 Each block can specify the same desktop/mobile layout gate as the section registry; the mobile-access body is not mounted or fetched on phone layouts.
 `NetworkSettingsProvider` supplies AppShell's existing proxy collection/default id and operation callbacks, also used by provider selectors; there is no second proxy cache.
 Proxy drafts stay local to the block, survive parent refreshes, and reset when leaving the section; the shared settings lifecycle host docks editor actions and guards discard on Back, section changes and closing.
@@ -73,6 +73,18 @@ Streaming-target selectors live in `stores/chat-selectors.ts`:
 1. Never return freshly allocated objects from selectors without memoization (`useShallow` or `useMemo`).
 2. Effects that write to Zustand must use primitive dependencies and equality guards.
 3. `AppShell` does NOT receive a large `snapshot` prop — it reads exact fields from stores.
+
+---
+
+## Model Capability Oracle
+
+The oracle's frontend is three owned pieces over the settings-feature API: an operational store, one app-wide event hook, and the Network settings block. Generation-side policy is backend-only (see [Backend — Model Capability Oracle](./backend.md#model-capability-oracle)); the frontend never derives capability facts itself.
+
+- **API** — `api/model-oracle-api.ts`: `getModelCatalogStatus` / `refreshModelCatalog` go through the shared `apiFetch` with the contract schemas and the existing RPC error decoder; `subscribeToModelOracle` is the authenticated SSE subscription (native EventSource with the existing token-query helper, `ready` / `model.oracle` events) that validates every notice against `modelOracleNoticeSchema` before delivery.
+- **Store** — `stores/model-oracle-store.ts`: coalesces manual refresh, preserves the last successful status on request failure, and fences delayed reads by operation/notice ownership; it stores no per-model or proxy data. `connect(onFallback?)` is a reference-counted lease over ONE shared EventSource: leases share the connection, status is re-read after each ready/reconnect (closing the GET/SSE gap), `cache-changed` notices forward through the existing canonical provider-cache action (fetching only already-present affected profiles, patching only their `cachedModels`), and the connection closes at the last release. The typed `effort-fallback` observer port lets the app-wide hook and the settings block share one connection.
+- **App hook** — `hooks/use-model-oracle-events.ts`, mounted once from `useVibeTavernApp`: leases the store's connection and shows one localized requested→accepted toast per `effort-fallback` notice (dedup by `eventId`, bounded seen-set); it never reconnects on locale changes and is disabled when the session is revoked.
+- **Settings block** — `components/settings/model-catalog-settings-block.tsx`, registered at boot into `NETWORK_SETTINGS_ORDER.modelCatalog` (Network, between Proxies and Mobile access): manual Load/refresh action, auto-refresh and use-default-proxy toggles (both off by default), status/timestamp/model count with retained last-good facts on failure, and the lower/higher fallback-direction choice. Preferences save through the real `patchUiSettingsAction` (BootstrapData `uiSettings`); the default-proxy explanation reads AppShell's `NetworkSettingsContext` via `useNetworkDefaultProxy()` — there is no second proxy cache.
+- **Effort scale** — `components/settings/provider/reasoning-effort-control.tsx` renders the seven-choice scale (auto/off/lowest/low/medium/high/max) from the domain `REASONING_EFFORT` order; `ProviderSamplerPanel` mounts it on a full row with no capability or sampler-enable visibility gate, so all choices stay available for unknown models and Off never disappears. A stored value outside the scale is never normalized to Auto.
 
 ---
 
