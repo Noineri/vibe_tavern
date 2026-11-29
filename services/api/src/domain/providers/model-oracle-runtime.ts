@@ -30,6 +30,7 @@
 
 import type { ReasoningEffortFallbackDirection, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import type { ModelCatalogEntry, ModelCapabilityFacts } from "./model-catalog-parser.js";
+import type { ModelEffortCache, ModelEffortScope } from "./model-effort-cache.js";
 
 /** Already-resolved connection settings, never an instruction to load the RP profile. */
 export interface ModelPolicyInput {
@@ -62,6 +63,8 @@ export interface ModelOracleRuntime {
 	findCatalogEntry(modelId: string, owner?: string): ModelCatalogEntry | undefined;
 	/** Available on the owned service; lookup-only offline/test readers need no store. */
 	capturePolicySnapshot?(input: ModelPolicyInput): Promise<ModelPolicySnapshot>;
+	readonly effortCache?: Pick<ModelEffortCache, "lookup" | "forget">;
+	learnEffortFallback?(scope: ModelEffortScope, accepted: string): Promise<void>;
 	/** Replacement releases the old owner's timers/subscription and aborts its I/O. */
 	dispose?(): void;
 }

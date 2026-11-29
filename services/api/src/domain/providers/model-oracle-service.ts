@@ -13,13 +13,13 @@
  * of a later process-binding replacement. No method selects the RP profile
  * or substitutes its settings for an already-captured request connection.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { MODEL_ORACLE_DEFAULTS } from "@vibe-tavern/domain";
 import type { CachedModel, CachedModelData, StoreContainer, UiSettings } from "@vibe-tavern/db";
 import type { ModelCatalogError, ModelCatalogStatus, ModelOracleNotice } from "@vibe-tavern/api-contracts";
 import { ModelCatalogMirror, type ModelCatalogMirrorOptions } from "./model-catalog-mirror.js";
-import { ModelEffortCache } from "./model-effort-cache.js";
+import { ModelEffortCache, type ModelEffortScope } from "./model-effort-cache.js";
 import { findModelCatalogEntry } from "./model-catalog-parser.js";
 import { enrichModelFacts, enrichModelRecords, isCatalogModelPreset } from "./model-enrichment-service.js";
 import {
@@ -53,6 +53,7 @@ export class ModelOracleService implements ModelOracleRuntime {
   private retryAt = 0;
   private operationError: ModelCatalogError | null = null;
   private readonly listeners = new Set<(notice: ModelOracleNotice) => void>();
+  private readonly learnedNotices = new Set<string>();
   private readonly now: () => Date;
   private readonly schedule: NonNullable<ModelOracleServiceOptions["schedule"]>;
 
@@ -140,6 +141,19 @@ export class ModelOracleService implements ModelOracleRuntime {
     this.assertLive();
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  async learnEffortFallback(scope: ModelEffortScope, accepted: string): Promise<void> {
+    if (this.disposed) return;
+    const modelKey = JSON.stringify([scope.providerProfileId, scope.modelId]);
+    const first = !this.learnedNotices.has(modelKey) && !this.effortCache.hasLearnedForModel(scope.providerProfileId, scope.modelId);
+    this.learnedNotices.add(modelKey);
+    try { await this.effortCache.record(scope, accepted); }
+    catch { console.warn("[model-oracle] Accepted effort could not be persisted."); }
+    if (first && !this.disposed) this.emit({
+      kind: "effort-fallback", eventId: randomUUID(), providerProfileId: scope.providerProfileId,
+      modelId: scope.modelId, requested: scope.requested, accepted,
+    });
   }
 
   /** Explicit manual load (or admitted due work); saved proxy policy is the only route input. */

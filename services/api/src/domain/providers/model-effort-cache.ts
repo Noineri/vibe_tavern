@@ -116,6 +116,18 @@ export class ModelEffortCache {
     return this.mappings.get(scopeKey(scope)) ?? null;
   }
 
+  hasLearnedForModel(providerProfileId: string, modelId: string): boolean {
+    return [...this.mappings.values()].some(row => row.providerProfileId === providerProfileId && row.modelId === modelId);
+  }
+
+  /** A stale response may evict only the exact mapping it tried. */
+  async forget(mapping: LearnedEffortMapping): Promise<void> {
+    const key = scopeKey(mapping);
+    if (this.mappings.get(key) !== mapping) return;
+    this.mappings.delete(key);
+    await this.persist();
+  }
+
   /** Number of learned mappings (test/observability seam). */
   size(): number {
     return this.mappings.size;
