@@ -214,6 +214,11 @@ export {
   reorderCoauthorProviderProfilesSchema,
 } from "./provider-schema.js";
 export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue } from "./provider-schema.js";
+export {
+  modelCatalogErrorSchema, modelCatalogStatusSchema,
+  modelCatalogRefreshRequestSchema, modelCatalogRefreshResponseSchema, modelOracleNoticeSchema,
+  type ModelCatalogError, type ModelCatalogStatus, type ModelOracleNotice,
+} from "./model-oracle-schema.js";
 export { reorderTtsProfilesSchema } from "./tts-schema.js";
 export { reorderSttProfilesSchema } from "./stt-schema.js";
 export { reorderImageGenProfilesSchema } from "./image-gen-schema.js";
