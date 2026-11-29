@@ -21,12 +21,19 @@
 import { DIRECTOR_MESSAGE_RECORD_TYPES, SIDECHAT_OOC_TOOL_KEYS } from "@vibe-tavern/api-contracts";
 import type { AgentThreadOwner } from "@vibe-tavern/domain";
 import { agentThreadRuns } from "../../../api/agent-run-api.js";
-import { openSidechatAgent, registerSidechatComposerDraft, selectSidechatOwner } from "../../../lib/agent-host-navigation.js";
+import { captureSidechatQuoteDestination, openSidechatAgent, ownsQuoteDestination, registerSidechatComposerDraft, selectSidechatOwner } from "../../../lib/agent-host-navigation.js";
+import { createAgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
+import { validateSidechatQuoteContent } from "../../../lib/sidechat-quote.js";
+import { getT } from "../../../i18n/locale-helpers.js";
 import {
   chatOwnerTriple,
   agentOwnerKey,
   registerAgentHost,
+  type AgentComposerContentAdapter,
+  type AgentComposerContentCallbacks,
+  type AgentComposerContentRefusal,
   type AgentDefaultModelContext,
+  type AgentHostContext,
   type AgentPlanOwnerContext,
 } from "../../../lib/agent-host-registry.js";
 import type { AgentToolActivity } from "../../../stores/agent-turn-store.js";
@@ -52,7 +59,7 @@ import { getSidechatSearchPage } from "../../../api/sidechat-search-api.js";
 import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 import { useChatStore } from "../../../stores/chat-store.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
-import { useSidechatQuoteStore } from "../../../stores/sidechat-quote-store.js";
+import { useSidechatQuoteStore, type SidechatQuoteRefusalReason } from "../../../stores/sidechat-quote-store.js";
 import { useSidechatMobileStore } from "../../../stores/sidechat-mobile-store.js";
 import {
   readPendingVariantAttachments,
@@ -94,6 +101,73 @@ useSnapshotStore.subscribe((snapshot, previous) => {
   quoteOwnerRevision++;
   for (const notify of quoteOwnerListeners) notify();
 });
+
+/** Stateless normal-send adapter. Only prepare() acquires a batch; only its
+ * own durable receipt can consume it. No source lookup, editor or text cache. */
+function sidechatComposerContent(ctx: AgentHostContext): AgentComposerContentAdapter {
+  const ownerKey = agentOwnerKey(ctx.owner);
+  const threadId = ctx.threadId;
+  const refusal = (reason: SidechatQuoteRefusalReason): AgentComposerContentRefusal => {
+    const message = reason === "scope" ? getT()("sidechat_quote_source_changed")
+      : reason === "waiting" ? getT()("sidechat_quote_waiting_session")
+      : reason === "too-long" ? getT()("sidechat_quote_too_long") : null;
+    return { ok: false, reason, message };
+  };
+  const read = () => {
+    const state = useSidechatQuoteStore.getState();
+    const destination = captureSidechatQuoteDestination();
+    if (destination === null || agentOwnerKey(destination.owner) !== ownerKey) return refusal("scope");
+    if (state.quotes.length === 0 && state.delivery === null) return { ok: true as const, plain: true as const };
+    if (threadId === null) return refusal("waiting");
+    const scope = state.scope;
+    if (scope === null || scope.ownerKey !== ownerKey || scope.threadId !== threadId) return refusal("scope");
+    if (state.delivery !== null) return refusal(state.delivery.status === "sending" ? "busy" : "unconfirmed");
+    return { ok: true as const, plain: false as const, state, scope, destination };
+  };
+  const plainContent = (typedText: string, hasAttachments: boolean) => {
+    const content = typedText.trim();
+    return content.length > 0 || hasAttachments ? { ok: true as const, content } : refusal("empty");
+  };
+  return Object.freeze({
+    getSnapshot: useSidechatQuoteStore.getState,
+    subscribe: (notify: () => void) => useSidechatQuoteStore.subscribe(notify),
+    inspect: (typedText: string, hasAttachments: boolean) => {
+      const source = read();
+      if (!source.ok) return source;
+      if (source.plain) return plainContent(typedText, hasAttachments);
+      const result = validateSidechatQuoteContent(source.state.quotes, typedText);
+      return result.ok ? result : refusal(result.reason);
+    },
+    prepare: (typedText: string, hasAttachments: boolean, { onSubmitted, onSaved }: AgentComposerContentCallbacks = {}) => {
+      const source = read();
+      if (!source.ok) return source;
+      if (source.plain) {
+        const result = plainContent(typedText, hasAttachments);
+        return result.ok ? { ...result, dispatch: null } : result;
+      }
+      // beginDispatch owns the ONE send serialization and synchronous lock.
+      const result = source.state.beginDispatch(source.scope, typedText);
+      if (!result.ok) return refusal(result.reason);
+      const batch = result.dispatch;
+      const isCurrent = () => ownsQuoteDestination(source.destination, source.scope)
+        && useSidechatQuoteStore.getState().delivery?.dispatch === batch;
+      // Store listeners can change canonical ownership synchronously.
+      if (!isCurrent()) {
+        useSidechatQuoteStore.getState().refuse(batch);
+        return refusal("scope");
+      }
+      const dispatch = createAgentComposerDispatch({
+        content: batch.content, isCurrent, onSubmitted,
+        onSaved: (messageId) => {
+          if (useSidechatQuoteStore.getState().confirmSaved(batch, messageId)) onSaved?.(messageId);
+        },
+        onRefused: () => { useSidechatQuoteStore.getState().refuse(batch); },
+        onUnknown: () => { useSidechatQuoteStore.getState().markUnknown(batch); },
+      });
+      return { ok: true as const, content: batch.content, dispatch };
+    },
+  });
+}
 
 /** Read one non-empty string field off an opaque tool-call args object. */
 function readArgsField(args: unknown, field: string): string | undefined {
@@ -215,6 +289,7 @@ registerAgentHost({
   // mini-app assistant's chat pane) and no buffers to edit.
   bufferSpecs: [],
   bindComposerDraft: (ctx, read) => registerSidechatComposerDraft(ctx.owner, ctx.threadId, read),
+  composerContent: sidechatComposerContent,
   sessionLifecycle: {
     ownership: {
       getSnapshot: () => quoteOwnerRevision,

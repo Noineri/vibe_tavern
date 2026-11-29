@@ -57,7 +57,8 @@ export function registerSidechatComposerDraft(owner: AgentThreadOwner, threadId:
   return () => { if (composerDraft === binding) composerDraft = null; };
 }
 
-function ownsQuoteDestination(destination: SidechatQuoteDestination, scope: SidechatQuoteScope | null): boolean {
+/** One canonical owner/revision/exact-scope authority for routing and sends. */
+export function ownsQuoteDestination(destination: SidechatQuoteDestination, scope: SidechatQuoteScope | null): boolean {
   const current = currentQuoteOwner();
   return current !== null && agentOwnerKey(current) === agentOwnerKey(destination.owner)
     && getAgentHost(SIDECHAT_AGENT_KIND).sessionLifecycle?.ownership.getSnapshot() === destination.revision

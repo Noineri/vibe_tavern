@@ -114,6 +114,33 @@ it("a resolved-to-unresolved transition is a real reset, not an opportunity to r
   const h = harness(); h.stage(); const unresolved = h.state().activate("owner", null);
   expect(unresolved.generation).toBeGreaterThan(h.scope.generation); expect(h.state().quotes).toHaveLength(0);
 });
+it("new selections budget only the next batch while the previous batch is sending or unconfirmed", () => {
+  for (const unknown of [false, true]) {
+    const h = harness(); expect(h.stage("a".repeat(30_000)).ok).toBe(true);
+    const first = h.state().quotes[0]!; const sent = dispatch(h, "");
+    if (unknown) h.state().markUnknown(sent);
+    expect(h.stage("b".repeat(30_000)).ok).toBe(true);
+    const next = h.state().quotes[1]!; const before = h.state().quotes;
+    expect(h.state().quotes).toEqual([first, next]);
+    expect(sent.quoteIds).toEqual([first.id]); expect(sent.content).not.toContain("b".repeat(100));
+    expect(h.stage("c".repeat(30_000))).toEqual({ ok: false, reason: "too-long" });
+    expect(h.state().quotes).toBe(before);
+    expect(h.state().confirmSaved(sent, "actual-saved-row")).toBe(true);
+    expect(h.state().quotes).toEqual([next]);
+    expect(dispatch(h, "").quoteIds).toEqual([next.id]);
+  }
+});
+it("a proven refusal retains both large batches and refuses an oversized retry without truncation", () => {
+  const h = harness(); h.stage("a".repeat(30_000)); const sent = dispatch(h, "");
+  expect(h.stage("b".repeat(30_000)).ok).toBe(true);
+  const before = h.state().quotes;
+  expect(h.state().refuse(sent)).toBe(true);
+  expect(h.state().quotes).toBe(before);
+  expect(h.state().beginDispatch(h.scope, "")).toEqual({ ok: false, reason: "too-long" });
+  expect(h.state().quotes).toBe(before); expect(h.state().delivery).toBeNull();
+  expect(h.state().remove(h.scope, sent.quoteIds[0]!)).toBe(true);
+  expect(dispatch(h, "").quoteIds).toEqual([before[1]!.id]);
+});
 it("same-session activation retains state across breakpoint/panel/search remounts; reload starts empty", () => {
   const h = harness(); h.stage(); const quotes = h.state().quotes;
   for (let i = 0; i < 4; i++) expect(h.state().activate("owner", "thread")).toBe(h.scope);

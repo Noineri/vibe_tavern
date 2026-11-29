@@ -14,6 +14,7 @@ export interface SidechatQuoteDispatch {
 }
 export type SidechatQuoteDelivery = Readonly<{ status: "sending" | "unconfirmed"; dispatch: SidechatQuoteDispatch }>;
 type Refusal = { ok: false; reason: "scope" | "empty" | "too-long" | "waiting" | "busy" | "unconfirmed" };
+export type SidechatQuoteRefusalReason = Refusal["reason"];
 export interface SidechatQuoteState {
   scope: SidechatQuoteScope | null;
   quotes: readonly SidechatQuote[];
@@ -29,6 +30,15 @@ export interface SidechatQuoteState {
   /** Only a PROVEN pre-save refusal may release a sending batch. */
   refuse: (dispatch: SidechatQuoteDispatch) => boolean;
   markUnknown: (dispatch: SidechatQuoteDispatch) => boolean;
+}
+/** Sending/unknown IDs belong to a frozen previous input, not the next draft.
+ * One classification serves both the staging budget and preview statuses. */
+export function getSidechatQuoteDraftState(state: Pick<SidechatQuoteState, "quotes" | "delivery">) {
+  const delivery = state.delivery;
+  const captured = new Set(delivery?.dispatch.quoteIds);
+  const statusOf = (id: string): SidechatQuoteDelivery["status"] | "pending" =>
+    delivery !== null && captured.has(id) ? delivery.status : "pending";
+  return { statusOf, pending: delivery === null ? state.quotes : state.quotes.filter(quote => statusOf(quote.id) === "pending") };
 }
 const EMPTY_QUOTES: readonly SidechatQuote[] = Object.freeze([]);
 
@@ -55,7 +65,7 @@ export function createSidechatQuoteStore() {
         if (!owns(scope)) return { ok: false, reason: "scope" };
         if (input.text.trim() === "") return { ok: false, reason: "empty" };
         const quote = createSidechatQuote(`quote_${scope.generation}_${++sequence}`, input);
-        const result = validateSidechatQuoteContent([...get().quotes, quote], typedText);
+        const result = validateSidechatQuoteContent([...getSidechatQuoteDraftState(get()).pending, quote], typedText);
         if (!result.ok) return result;
         set({ quotes: [...get().quotes, quote] });
         return { ok: true, quote };

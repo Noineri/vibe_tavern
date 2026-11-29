@@ -14,7 +14,7 @@ import * as Popover from "@radix-ui/react-popover";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useT } from "../../../i18n/context.js";
 import type { SidechatQuote } from "../../../lib/sidechat-quote.js";
-import { useSidechatQuoteStore, type SidechatQuoteScope } from "../../../stores/sidechat-quote-store.js";
+import { getSidechatQuoteDraftState, useSidechatQuoteStore, type SidechatQuoteScope } from "../../../stores/sidechat-quote-store.js";
 import { BottomSheet } from "../BottomSheet.js";
 import { Icons as Ic } from "../icons.js";
 import { useOverlayPortalSession } from "../modal-helpers.js";
@@ -34,8 +34,8 @@ export function SidechatQuoteDrafts({ scope, answeringAsk = false, isSending = f
   // Retain only UI identity, not another body/source snapshot.
   const [opened, setOpened] = useState<{ scope: SidechatQuoteScope; id: string } | null>(null);
   if (scope === null || activeScope !== scope || (quotes.length === 0 && delivery?.status !== "unconfirmed")) return null;
-  const batch = new Set(delivery?.dispatch.quoteIds ?? []);
-  const hasPending = quotes.some((quote) => !batch.has(quote.id));
+  const { pending, statusOf } = getSidechatQuoteDraftState({ quotes, delivery });
+  const hasPending = pending.length > 0;
   const changeOpen = (id: string, open: boolean) => {
     if (useSidechatQuoteStore.getState().scope !== scope) return;
     // Capture the parent BEFORE opening either shell. Re-resolving during a
@@ -56,7 +56,7 @@ export function SidechatQuoteDrafts({ scope, answeringAsk = false, isSending = f
       <span aria-hidden className="shrink-0"><Ic.alert /></span><span>{t("sidechat_quote_unconfirmed")}</span>
     </p>}
     {quotes.map((quote) => {
-      const state = delivery !== null && batch.has(quote.id) ? delivery.status : "pending";
+      const state = statusOf(quote.id);
       const open = opened?.scope === scope && opened.id === quote.id;
       const body = open && <QuoteInspector quote={quote} mobile={mobile} onClose={() => changeOpen(quote.id, false)} onRemove={() => remove(quote.id)} />;
       return <div key={quote.id} data-quote-id={quote.id} data-quote-state={state}

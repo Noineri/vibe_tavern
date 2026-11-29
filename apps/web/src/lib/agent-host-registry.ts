@@ -28,6 +28,7 @@ import type {
 } from "@vibe-tavern/api-contracts";
 import type { AgentPlanOwner, AgentThreadOwner, Attachment } from "@vibe-tavern/domain";
 import type Resources from "../i18n/resources.js";
+import type { AgentComposerDispatch } from "./agent-composer-dispatch.js";
 import type { AgentToolActivity } from "../stores/agent-turn-store.js";
 import type { ProviderProfileRecord } from "../api/types.js";
 // AS-6c-i: type-only — the thread-scoped transport members mirror today's
@@ -181,6 +182,37 @@ export interface AgentSendOptions {
    *  the ONE send mapper `toSendAttachment`). An attachment-only send omits
    *  `content`. Answers (ask/permission) never carry the field. */
   attachments?: readonly Attachment[];
+}
+
+export interface AgentComposerContentRefusal {
+  readonly ok: false;
+  readonly reason: string;
+  readonly message: string | null;
+}
+export type AgentComposerContentInspection = Readonly<{ ok: true; content: string }> | AgentComposerContentRefusal;
+export type AgentComposerContentPrepared = Readonly<{
+  ok: true;
+  content: string;
+  /** Null keeps the ordinary sender's clearing/default behavior. */
+  dispatch: AgentComposerDispatch | null;
+}> | AgentComposerContentRefusal;
+
+export interface AgentComposerContentCallbacks {
+  readonly onSubmitted?: () => void;
+  /** Composer clearing may follow this actual own receipt, never completion
+   * or a refusal/ambiguous POST. The original row identity stays lossless. */
+  readonly onSaved?: (messageId: string) => void;
+}
+/** Optional host-owned content source, not a second editor/draft cache. */
+export interface AgentComposerContentAdapter {
+  /** Stable opaque identity for useSyncExternalStore; callers never read it. */
+  readonly getSnapshot: () => unknown;
+  readonly subscribe: (notify: () => void) => () => void;
+  /** Read-only derived display/validation; cannot lock or prepare a send. */
+  readonly inspect: (typedText: string, hasAttachments: boolean) => AgentComposerContentInspection;
+  /** Synchronously freezes one send before any draft or attachment clearing.
+   * Callbacks belong only to a non-null ticket's own attempt/actual save. */
+  readonly prepare: (typedText: string, hasAttachments: boolean, callbacks?: AgentComposerContentCallbacks) => AgentComposerContentPrepared;
 }
 
 /**
@@ -482,6 +514,10 @@ export interface AgentHostDescriptor {
   /** Read-only access to the mounted composer's actual local text. The
    * returned cleanup releases only that reader, never the draft itself. */
   bindComposerDraft?: (ctx: AgentHostContext, read: () => string) => () => void;
+  /** Optional normal-message content preflight/ticket. Ask answers and other
+   * action paths bypass it; absent hosts preserve their current defaults.
+   * The adapter reads actual local text only when its consumer calls it. */
+  composerContent?: (ctx: AgentHostContext) => AgentComposerContentAdapter;
   /** Absent = chat-only host (no editor pane). */
   renderEditorPane?: (ctx: AgentHostContext) => ReactNode;
   /** The per-turn send options. AS-6b2: the live options come from the host
