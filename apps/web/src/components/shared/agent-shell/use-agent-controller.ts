@@ -19,6 +19,7 @@ import { toSendAttachment } from "../../../lib/send-attachments.js";
 import { createAgentStreamCallbacks } from "./agent-stream-callbacks.js";
 import { guardAgentStreamCallbacks } from "./agent-stream-guard.js";
 import { useAgentRunAttachment } from "./use-agent-run-attachment.js";
+import { isAgentComposerRequestRefused, type AgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import type { AgentFeedLocalMutation } from "./agent-feed-reconcile.js";
 import {
@@ -163,7 +164,7 @@ export interface AgentController extends AgentTurnActions {
    *  that thread's failure or none); a successful turn clears it; a retry's
    *  failure replaces it. Cancel records nothing. */
   turnFailure: AgentTurnFailure | null;
-  handleSend: (content: string, opts?: AgentSendOptions) => Promise<void>;
+  handleSend: (content: string, opts?: AgentSendOptions, dispatch?: AgentComposerDispatch) => Promise<void>;
   /** TAG-9: answer a pending `ask_user` question (style B split-turn) —
    *  streams the continuation with the `answer` body (no new user row).
    *  SC-23f: also carries the permission decision (`{ decision }` — just
@@ -343,10 +344,14 @@ export function useAgentController(
   });
 
   const handleSend = useCallback(
-    async (content: string, opts?: AgentSendOptions): Promise<void> => {
+    async (content: string, opts?: AgentSendOptions, dispatch?: AgentComposerDispatch): Promise<void> => {
+      // Claim before discovery/preparation awaits; a duplicate invocation cannot
+      // refuse or settle the first invocation's still-active ticket.
+      if (dispatch && !dispatch.claim()) return;
       const discovery = threadId ? attachment.waitForDiscovery(threadId) : undefined;
-      if (discovery && !await discovery) return;
-      const trimmed = content.trim();
+      if (discovery && !await discovery) { dispatch?.refuse(); return; }
+      const sendContent = dispatch?.content ?? content.trim();
+      const hasText = sendContent.trim().length > 0;
       // CA-4e3: an attachment-only send is legal (the schema allows content
       // OR non-empty attachments; an empty string is refused — content is
       // then omitted from the body below).
@@ -355,9 +360,10 @@ export function useAgentController(
 
       // Silent guards (no toast): no text AND no attachments, missing thread,
       // already sending.
-      if ((!trimmed && !hasAttachments) || !threadId || isSendingRef.current) return;
+      if ((!hasText && !hasAttachments) || !threadId || isSendingRef.current) { dispatch?.refuse(); return; }
       // Missing provider is the one guard that deserves feedback.
       if (!providerProfileId) {
+        dispatch?.refuse();
         toast.error(getT()("message_unavailable_no_provider"));
         return;
       }
@@ -366,9 +372,14 @@ export function useAgentController(
       abortRef.current = controller;
       isSendingRef.current = true;
       const failureKey = agentThreadKey(kind, threadId);
+      let requestStarted = false;
+      const ownSaved: CopilotStreamOpts["onUserMessageSaved"] = dispatch
+        ? ({ messageId }) => dispatch.saved(messageId)
+        : undefined;
       const start = async () => {
         const prepared = prepareTurn(threadId, controller.signal);
         if (prepared) await prepared;
+        if (dispatch && !dispatch.submit()) { isSendingRef.current = false; return null; }
         // Preparation is durable before the old activities disappear or the
         // rising-edge effect takes the next turn's snapshot.
         useAgentTurnStore.getState().clearTurn(kind, threadId);
@@ -381,54 +392,59 @@ export function useAgentController(
         // (a settled turn already drained; this is the no-drop belt-and-braces).
         flushDeltaBuffer();
         useAgentLiveStreamStore.getState().clearLiveStreamText(kind, threadId);
-        setPendingUserContent(trimmed);
+        setPendingUserContent(sendContent);
         setPendingUserAttachments(attachments);
 
-        return transport.sendStream(
-          threadId,
-          {
-            // CA-4e3: an attachment-only send omits `content` (the schema
-            // refuses an empty string); the attachments ride the body through
-            // the ONE send mapper.
-            ...(trimmed ? { content: trimmed } : {}),
-            providerProfileId,
-            ...(model ? { model } : {}),
-            ...(hasAttachments ? { attachments: attachments.map(toSendAttachment) } : {}),
-            ...(opts?.rules !== undefined ? { rules: opts.rules } : {}),
-            ...(opts?.visual !== undefined ? { visual: opts.visual } : {}),
-            ...(opts?.code !== undefined ? { code: opts.code } : {}),
-            ...(opts?.scriptKind !== undefined ? { scriptKind: opts.scriptKind } : {}),
-            ...(opts?.codeSaved !== undefined ? { codeSaved: opts.codeSaved } : {}),
-            ...(opts?.contextCharacterId !== undefined ? { contextCharacterId: opts.contextCharacterId } : {}),
-            ...(opts?.contextPersonaId !== undefined ? { contextPersonaId: opts.contextPersonaId } : {}),
-            ...(opts?.step ? { step: opts.step } : {}),
-            ...(opts?.testFeedback !== undefined ? { testFeedback: opts.testFeedback } : {}),
-            ...(opts?.launchContext !== undefined ? { launchContext: opts.launchContext } : {}),
-            ...(opts?.reviewSnapshot !== undefined ? { reviewSnapshot: opts.reviewSnapshot } : {}),
-            ...(opts?.rulesSaved !== undefined ? { rulesSaved: opts.rulesSaved } : {}),
-            ...(opts?.visualSaved !== undefined ? { visualSaved: opts.visualSaved } : {}),
-            // SC-18: the sidechat host maps its pending variant chips here;
-            // absent = not sent (the schema caps the list at 64 pairs).
-            ...(opts?.attachedVariants !== undefined ? { attachedVariants: opts.attachedVariants } : {}),
-            ...(opts?.promptAttachments !== undefined ? { promptAttachments: opts.promptAttachments } : {}),
+        const request: Parameters<AgentHostTransport["sendStream"]>[1] = {
+          // CA-4e3: an attachment-only send omits `content` (the schema
+          // refuses an empty string); the attachments ride the body through
+          // the ONE send mapper.
+          ...(hasText ? { content: sendContent } : {}),
+          providerProfileId,
+          ...(model ? { model } : {}),
+          ...(hasAttachments ? { attachments: attachments.map(toSendAttachment) } : {}),
+          ...(opts?.rules !== undefined ? { rules: opts.rules } : {}),
+          ...(opts?.visual !== undefined ? { visual: opts.visual } : {}),
+          ...(opts?.code !== undefined ? { code: opts.code } : {}),
+          ...(opts?.scriptKind !== undefined ? { scriptKind: opts.scriptKind } : {}),
+          ...(opts?.codeSaved !== undefined ? { codeSaved: opts.codeSaved } : {}),
+          ...(opts?.contextCharacterId !== undefined ? { contextCharacterId: opts.contextCharacterId } : {}),
+          ...(opts?.contextPersonaId !== undefined ? { contextPersonaId: opts.contextPersonaId } : {}),
+          ...(opts?.step ? { step: opts.step } : {}),
+          ...(opts?.testFeedback !== undefined ? { testFeedback: opts.testFeedback } : {}),
+          ...(opts?.launchContext !== undefined ? { launchContext: opts.launchContext } : {}),
+          ...(opts?.reviewSnapshot !== undefined ? { reviewSnapshot: opts.reviewSnapshot } : {}),
+          ...(opts?.rulesSaved !== undefined ? { rulesSaved: opts.rulesSaved } : {}),
+          ...(opts?.visualSaved !== undefined ? { visualSaved: opts.visualSaved } : {}),
+          // SC-18: the sidechat host maps its pending variant chips here;
+          // absent = not sent (the schema caps the list at 64 pairs).
+          ...(opts?.attachedVariants !== undefined ? { attachedVariants: opts.attachedVariants } : {}),
+          ...(opts?.promptAttachments !== undefined ? { promptAttachments: opts.promptAttachments } : {}),
+        };
+        const callbacks: CopilotStreamOpts = {
+          signal: controller.signal,
+          ...buildStreamCallbacks(threadId, { current: false }),
+          // Only this POST owns the ticket. Winner/replay callbacks below
+          // are rebuilt without it; Stop cannot revoke an actual saved row.
+          ...(ownSaved ? { onUserMessageSaved: ownSaved } : {}),
+          onFinish: () => {
+            // Owner contract: success clears; failure keeps for retry. An SSE error's
+            // phase is indistinguishable, so pending honestly means it will attach
+            // to the next message. Regenerations and compactions never submit chips.
+            if (attachment.isCurrent(controller, threadId) && opts?.promptAttachments?.length) {
+              onPromptAttachmentsSent?.(opts.promptAttachments.map((item) => item.presetId));
+            }
           },
-          {
-            signal: controller.signal,
-            ...buildStreamCallbacks(threadId, { current: false }),
-            onFinish: () => {
-              // Owner contract: success clears; failure keeps for retry. An SSE error's
-              // phase is indistinguishable, so pending honestly means it will attach
-              // to the next message. Regenerations and compactions never submit chips.
-              if (attachment.isCurrent(controller, threadId) && opts?.promptAttachments?.length) {
-                onPromptAttachmentsSent?.(opts.promptAttachments.map((item) => item.presetId));
-              }
-            },
-          },
-        );
+        };
+        requestStarted = true;
+        return transport.sendStream(threadId, request, callbacks);
       };
       try {
-        const streamResult = await start().catch((error: unknown) => attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, { current: false })));
-        if (!attachment.isCurrent(controller, threadId)) return;
+        const streamResult = await start().catch((error: unknown) => {
+          if (!requestStarted || isAgentComposerRequestRefused(error)) dispatch?.refuse();
+          return attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, { current: false }));
+        });
+        if (streamResult === null || !attachment.isCurrent(controller, threadId)) return;
 
         // CM-7: surface the finish event's segmented metrics to the meter.
         // The stream return value carries `metrics` (unknown from the parser);
@@ -447,7 +463,9 @@ export function useAgentController(
         isSendingRef.current = false;
         // AP-13: the turn answered — the card clears with the failure.
         writeTurnFailure(failureKey, null);
-        onTurnSettled?.(streamResult.finishReason !== "cancelled");
+        // reader.cancel() can resolve as EOF before its abort rejection wins;
+        // that default "stop" must not turn explicit Stop into success.
+        onTurnSettled?.(streamResult.finishReason !== "cancelled" && !controller.signal.aborted);
       } catch (error) {
         if (!attachment.isCurrent(controller, threadId)) return;
         if (controller.signal.aborted) {
@@ -468,6 +486,7 @@ export function useAgentController(
         // for a retry — same as a failure.
         onTurnSettled?.(false);
       } finally {
+        dispatch?.settle(requestStarted);
         if (attachment.isCurrent(controller, threadId)) {
           abortRef.current = null;
           setPendingUserContent("");

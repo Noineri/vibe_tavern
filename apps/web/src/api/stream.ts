@@ -83,7 +83,11 @@ export async function streamChatEndpoint(
       ? (errorObj.details.category as ProviderErrorCategory)
       : "unknown";
     const code = errorObj?.code ?? (errBody as { code?: string } | null)?.code;
-    throw new ProviderStreamError(message, category, code);
+    throw new ProviderStreamError(message, category, code, {
+      httpStatus: response.status,
+      partialSaved: !!errorObj && "partialSaved" in errorObj && errorObj.partialSaved === true,
+      userMessageSaved: !!errorObj && "userMessageSaved" in errorObj && errorObj.userMessageSaved === true,
+    });
   }
 
   if (response.status === 204) { opts.onStatus("idle"); return { finishReason: "not-running" }; }
