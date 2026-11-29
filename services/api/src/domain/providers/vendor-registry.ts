@@ -22,16 +22,15 @@
  * pure functions, so it cannot form an import cycle with provider-gateway.ts.
  */
 
+import type { ModelCapabilities } from "@vibe-tavern/domain";
+
 // ─── Types ──────────────────────────────────────────────────────────
 
 /**
  * Capability flags extracted from a vendor's model record. All optional: a flag
  * is present only if the vendor's response actually signals it.
  */
-export interface ProviderModelCapabilities {
-	vision?: boolean;
-	reasoning?: boolean;
-	tools?: boolean;
+export interface ProviderModelCapabilities extends ModelCapabilities {
 	webSearch?: boolean;
 	premium?: boolean;
 }

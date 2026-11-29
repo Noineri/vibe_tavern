@@ -7,7 +7,7 @@
  * unchanged until FW-AI2 swaps it.
  */
 
-import type { AssemblePromptResponse, CoauthorTransport, ProviderResponseTrace } from "@vibe-tavern/domain";
+import type { AssemblePromptResponse, CoauthorTransport, ModelCapabilities, ProviderResponseTrace } from "@vibe-tavern/domain";
 import type { ProviderType } from "@vibe-tavern/domain";
 import type { StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
@@ -93,13 +93,10 @@ export interface GenerationResult {
   toolResults?: ExtractedToolResult[];
 }
 
-/** A cached provider model entry as the executor needs it — only the slug +
- *  vision capability are read (vision-gate capability lookup). Lifted into a
- *  named type so the orchestrator's `visionAssets` and `ProviderExecutionInput`
- *  share one definition instead of restating the inline shape (and leaking `any`). */
+/** Cached model identity and facts passed from the orchestrator to execution. */
 export interface CachedModelEntry {
   modelSlug: string;
-  capabilities?: { vision?: boolean };
+  capabilities?: ModelCapabilities;
 }
 
 export interface ExtractedToolCall {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { ModelCapabilities } from "@vibe-tavern/domain";
 import { createDb } from "../src/db-connection.js";
 import { cachedModels, providerProfiles } from "../src/db-schema.js";
 import { ProviderStore } from "../src/stores/provider-store.js";
@@ -24,5 +25,20 @@ describe("ProviderStore cached model capabilities", () => {
     const models = await new ProviderStore(db).getCachedModels("prov_1");
 
     expect(models[0]?.capabilities).toEqual({ reasoning: true, tools: false });
+  });
+
+  test("round-trips per-field provenance, an empty ladder, and known false values", async () => {
+    const store = new ProviderStore(await createDb(":memory:"));
+    const profile = await store.create({ name: "Provider", providerPreset: "openai", endpoint: "https://example.test" });
+    const capabilities: ModelCapabilities = {
+      reasoning: false, tools: true,
+      reasoningEffort: { supportedEfforts: [], defaultEnabled: false, sources: { supportedEfforts: "catalog", defaultEnabled: "vendor" } },
+      sources: { reasoning: "vendor", contextLength: "static" },
+    };
+    await store.saveCachedModels(profile.id, [{ modelSlug: "Owner/Model:Variant", modelName: "Model", contextLength: 32000, capabilities }]);
+    const [model] = await store.getCachedModels(profile.id);
+    expect(model?.modelSlug).toBe("Owner/Model:Variant");
+    expect(model?.contextLength).toBe(32000);
+    expect(model?.capabilities).toStrictEqual(capabilities);
   });
 });
