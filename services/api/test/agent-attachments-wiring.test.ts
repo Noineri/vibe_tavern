@@ -13,12 +13,15 @@ import { PromptAssemblyService } from '../src/domain/prompt/prompt-assembly-serv
 import { StaticPromptResolver } from '../src/domain/prompt/prompt-resolver.js';
 import { RegexHookService } from '../src/domain/regex/regex-hook-service.js';
 import { makeStreamTextDouble } from './provider-boundary-test-builders.js';
+import { guardModelDiscovery } from './model-discovery-guard.js';
+
+guardModelDiscovery('provider.invalid');
 
 // T2: the real provider-deps builder, stores, every kind's stream entry and
 // generic core. Only the model call is fake (the established streamText seam).
 // Template-backed DBs per test with a unique mkdtemp data root each (TS-4),
-// local fixture state, no global patches, registry resets, timers, i18n
-// initialization or platform/order assumptions.
+// local fixture state; discovery guard restores fetch before/between/after
+// tests; no registry resets, timers, i18n or platform/order assumptions.
 const image: Attachment = { id: 'image', assetId: 'image-asset', type: 'image', name: 'a.png', mimeType: 'image/png', sizeBytes: 4 };
 const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 async function fixture() {
@@ -69,7 +72,8 @@ describe('agent provider/vision wiring (CA-4b2)', () => {
       // These getScript/visual seams match the kind harnesses' draft paths.
       const thread = await h.stores.experienceCopilot.startNewSession('script');
       const request = { threadId: thread.id, providerProfileId: h.profile.id, content: 'Look', attachments: [image] };
-      let stream: AsyncIterable<{ event: string }>;
+      let stream: AsyncIterable<{ event: string; data: string }>;
+      let targetThreadId = thread.id;
       if (kind === 'experience') {
         stream = streamExperienceCopilot(request, { ...common, getScript: async () => null, getBoundVisualIds: async () => [], getVisual: async () => null });
       } else if (kind === 'script') {
@@ -78,6 +82,7 @@ describe('agent provider/vision wiring (CA-4b2)', () => {
         const character = await h.stores.characters.create({ name: 'Test' });
         const chat = await h.stores.chats.createChat({ characterId: character.id, title: 'Test', promptPresetId: null });
         const sidechat = await h.stores.experienceCopilot.startNewChatSession(chat.id, chat.activeBranchId, 'sidechat-ooc');
+        targetThreadId = sidechat.id;
         const assembly = new PromptAssemblyService(h.stores, new StaticPromptResolver(h.stores, new RegexHookService(h.stores)), h.stores.content.fileStore);
         const reads = { chats: h.stores.chats, messages: h.stores.messages, assembly, experienceCopilot: h.stores.experienceCopilot };
         // No content: this also proves the CA-4b1 predicate reached sidechat.
@@ -86,9 +91,11 @@ describe('agent provider/vision wiring (CA-4b2)', () => {
           context: { ...reads, characters: h.stores.characters, traces: h.stores.traces, chatSummaries: h.stores.chatSummaries, presets: h.stores.presets, agentPlans: h.stores.agentPlans, storyDecks: h.stores.storyDecks },
         });
       }
-      const events = [];
-      for await (const event of stream) events.push(event.event);
-      expect(events).toEqual(['text-delta', 'finish']);
+      const events = []; let receipt: string | null = null;
+      for await (const event of stream) { events.push(event.event); if (event.event === 'user-message-saved') receipt = event.data; }
+      expect(events).toEqual(['user-message-saved', 'text-delta', 'finish']);
+      const user = (await h.stores.experienceCopilot.listMessages(targetThreadId)).find((row) => row.role === 'user')!;
+      expect(receipt).toBe(JSON.stringify({ messageId: user.id }));
       expect(h.resolveVisionAssets).toHaveBeenCalledTimes(1);
       expect(h.resolveVisionAssets).toHaveBeenCalledWith(h.profile);
       const parts = h.messages().flatMap((message) => Array.isArray(message.content) ? message.content : []);

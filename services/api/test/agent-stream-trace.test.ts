@@ -83,7 +83,7 @@ it("traces the real agent assembly, prepared messages, ordered deltas and exact 
   };
   const events = [];
   for await (const event of streamAgentTurn({ threadId: "thread", content: "Question", providerProfileId: "provider" }, deps, seams)) events.push(event.event);
-  expect(events).toEqual(["text-delta", "reasoning-delta", "text-delta", "reasoning-done", "finish"]);
+  expect(events).toEqual(["user-message-saved", "text-delta", "reasoning-delta", "text-delta", "reasoning-done", "finish"]);
   expect(stored.at(-1)?.content).toBe("Answer.Extra tail.");
   const files = await readdir(dir);
   expect(files).toHaveLength(1);

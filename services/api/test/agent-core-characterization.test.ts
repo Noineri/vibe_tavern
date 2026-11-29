@@ -502,6 +502,7 @@ describe("AS-1 (c) — SSE event types and order for one edit_buffer turn", () =
     );
 
     expect(summarizeEvents(events)).toEqual([
+      "user-message-saved",
       "text-delta",
       "tool-call:edit_buffer",
       "tool-result:edit_buffer",
@@ -593,6 +594,7 @@ describe("AS-1 (d) — untrusted variant (imported, never-enabled script)", () =
     );
 
     expect(summarizeEvents(events)).toEqual([
+      "user-message-saved",
       "text-delta",
       "tool-call:ask_user",
       "tool-result:ask_user",

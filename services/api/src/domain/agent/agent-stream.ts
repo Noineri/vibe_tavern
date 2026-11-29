@@ -430,7 +430,7 @@ export async function* streamAgentTurn<
   // in the split-turn module; the rewrite is validated first (the row must
   // still be awaiting in THIS thread) so a stale or foreign toolCallId can
   // never overwrite another tool's result.
-  let appendedUserRow: unknown;
+  let appendedUserRow: Awaited<ReturnType<AgentStreamStore["appendMessage"]>> = undefined;
   const userPromptAttachments = isAgentContentTurn(request) ? seams.userPromptAttachments?.(context) : undefined;
   if (request.answer) {
     await applyAgentTurnAnswer({
@@ -457,12 +457,18 @@ export async function* streamAgentTurn<
         : {}),
     });
   } else if (isAgentContentTurn(request)) {
+    signal?.throwIfAborted();
     appendedUserRow = await deps.store.appendMessage(request.threadId, {
       role: "user",
       content: request.content ?? "",
       ...(request.attachments?.length ? { attachments: request.attachments } : {}),
       ...(userPromptAttachments?.length ? { promptAttachments: userPromptAttachments } : {}),
     });
+    // Persistence, not assistant completion or Stop, acknowledges this input.
+    // Legacy no-ID stores cannot authorize a receipt from another saved row.
+    if (appendedUserRow && appendedUserRow.id.trim().length > 0) {
+      yield { event: "user-message-saved", data: JSON.stringify({ messageId: appendedUserRow.id }) };
+    }
   } else if (request.regenerate === true) {
     // AP-9 regenerate mode: NO input row — the trimmed thread state (the
     // last user row + the surviving context) IS the turn's input, exactly

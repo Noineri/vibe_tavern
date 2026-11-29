@@ -117,7 +117,7 @@ describe("server-written agent review", () => {
       events.push(event);
       if (event.event === "finish") atFinish = await h.service.get(h.thread.id);
     }
-    expect(events.map((event) => event.event)).toEqual(["tool-call", "tool-result", "tool-call", "tool-result", "finish"]);
+    expect(events.map((event) => event.event)).toEqual(["user-message-saved", "tool-call", "tool-result", "tool-call", "tool-result", "finish"]);
     expect(atFinish).not.toBeNull();
     expect(atFinish).toEqual(webOracle(null, h.request, events));
     expect((await h.stores.experienceCopilot.listMessages(h.thread.id)).filter((row) => row.role === "tool")).toHaveLength(2);

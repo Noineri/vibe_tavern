@@ -8,6 +8,9 @@ import { experienceCopilotRunActiveErrorSchema, experienceCopilotStopRunResponse
 import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot-adapter.js";
 import { createExperienceCopilotRoutes } from "../src/api/routes/experience-copilot.js";
 import "../src/domain/agent/kinds/experience-kind.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
+
+guardModelDiscovery("127.0.0.1");
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -77,6 +80,7 @@ async function setup() {
     name: "Background route provider", providerPreset: "openai_compat", endpoint: `http://127.0.0.1:${server.port}/v1`,
     defaultModel: "model", proxyMode: "direct",
   });
+  await stores.providers.saveCachedModels(profile.id, [{ modelSlug: "model", modelName: "Fixture", contextLength: null, capabilities: { vision: false } }]);
   const adapter = new ExperienceCopilotAdapter(stores);
   const app = createExperienceCopilotRoutes(adapter);
   const thread = await stores.experienceCopilot.startNewSession("script-background", "Background", false);
@@ -107,17 +111,22 @@ async function setup() {
   return { adapter, app, stores, thread, profile, path, lane, send, replay, stored, waitForSavedReply, providerCalls: () => providerCalls, dataRoot };
 }
 
-/** Read through a real delta before disconnecting, without a sleep/timing guess. */
-async function firstDelta(response: Response) {
-  const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  while (!text.includes("\n\n")) {
+/** Read the real saved-row receipt AND original first delta before detaching. */
+async function firstDelta(response: Response, h: Awaited<ReturnType<typeof setup>>, threadId = h.thread.id) {
+  const reader = response.body!.getReader(), decoder = new TextDecoder();
+  let text = "", received: Frame[] = [];
+  while (!received.some((frame) => frame.event === "text-delta")) {
     const next = await reader.read();
     if (next.done) throw new Error("Stream ended before the first delta");
     text += decoder.decode(next.value, { stream: true });
+    const end = text.lastIndexOf("\n\n");
+    if (end >= 0) received = frames(text.slice(0, end + 2));
   }
-  expect(frames(text)).toEqual([{ id: "1", event: "text-delta", data: '{"delta":"First"}' }]);
+  const user = (await h.stores.experienceCopilot.listMessages(threadId)).filter((row) => row.role === "user").at(-1)!;
+  expect(received).toEqual([
+    { id: "1", event: "user-message-saved", data: JSON.stringify({ messageId: user.id }) },
+    { id: "2", event: "text-delta", data: '{"delta":"First"}' },
+  ]);
   return reader;
 }
 
@@ -131,12 +140,12 @@ describe("server-owned copilot routes", () => {
     watchedLane.release.resolve();
     const watchedEvents = frames(await watchedText);
     expect(watchedEvents.map(({ id, event }) => ({ id, event }))).toEqual([
-      { id: "1", event: "text-delta" }, { id: "2", event: "text-delta" }, { id: "3", event: "finish" },
+      { id: "1", event: "user-message-saved" }, { id: "2", event: "text-delta" }, { id: "3", event: "text-delta" }, { id: "4", event: "finish" },
     ]);
 
     const detached = await setup();
     const detachedLane = detached.lane();
-    const reader = await firstDelta(await detached.send());
+    const reader = await firstDelta(await detached.send(), detached);
     await reader.cancel();
     expect(detached.adapter.agentRuns.active()).toHaveLength(1);
     detachedLane.release.resolve();
@@ -144,7 +153,12 @@ describe("server-owned copilot routes", () => {
     await detached.waitForSavedReply("First last");
     const replayed = frames(await (await detached.replay()).text());
     expect(replayed.map(({ id, event }) => ({ id, event }))).toEqual(watchedEvents.map(({ id, event }) => ({ id, event })));
-    expect(replayed.slice(0, 2)).toEqual(watchedEvents.slice(0, 2));
+    expect(replayed.slice(1, 3)).toEqual(watchedEvents.slice(1, 3));
+    const watchedUser = (await watched.stores.experienceCopilot.listMessages(watched.thread.id))[0]!;
+    const detachedUser = (await detached.stores.experienceCopilot.listMessages(detached.thread.id))[0]!;
+    expect(JSON.parse(watchedEvents[0]!.data)).toEqual({ messageId: watchedUser.id });
+    expect(JSON.parse(replayed[0]!.data)).toEqual({ messageId: detachedUser.id });
+    expect(detachedUser.id).not.toBe(watchedUser.id);
     expect(await detached.stored()).toEqual(await watched.stored());
     expect((await detached.stored()).map(({ role, content }) => ({ role, content }))).toEqual([
       { role: "user", content: "Hello" }, { role: "assistant", content: "First last" },
@@ -157,14 +171,14 @@ describe("server-owned copilot routes", () => {
     const current = h.lane();
     const client = new AbortController();
     const response = await h.send(client.signal);
-    const reader = await firstDelta(response);
+    const reader = await firstDelta(response, h);
     client.abort();
     expect(await reader.read()).toMatchObject({ done: true });
     expect(h.adapter.agentRuns.active()).toHaveLength(1);
     current.release.resolve();
-    const replayed = frames(await (await h.replay(1)).text());
+    const replayed = frames(await (await h.replay(2)).text());
     expect(replayed.map(({ id, event }) => ({ id, event }))).toEqual([
-      { id: "2", event: "text-delta" }, { id: "3", event: "finish" },
+      { id: "3", event: "text-delta" }, { id: "4", event: "finish" },
     ]);
     expect((await h.stored()).at(-1)?.content).toBe("First last");
   });
@@ -172,32 +186,34 @@ describe("server-owned copilot routes", () => {
   test("resume tails live events; cancelling one resumed client leaves the others attached", async () => {
     const h = await setup();
     const current = h.lane();
-    await (await firstDelta(await h.send())).cancel();
-    const resumed = await h.replay(1);
-    const cancelled = await h.replay(1);
+    await (await firstDelta(await h.send(), h)).cancel();
+    const resumed = await h.replay(2);
+    const cancelled = await h.replay(2);
     await cancelled.body!.cancel();
     const tail = resumed.text();
     current.release.resolve();
     const events = frames(await tail);
-    expect(events.map(({ id }) => id)).toEqual(["2", "3"]);
+    expect(events.map(({ id }) => id)).toEqual(["3", "4"]);
     expect(events.map(({ event }) => event)).toEqual(["text-delta", "finish"]);
-    expect(await (await h.replay(3)).text()).toBe("");
+    expect(await (await h.replay(4)).text()).toBe("");
   });
 
   test("stop aborts a detached turn, persists its partial reply and permits the next run after exhaustion", async () => {
     const h = await setup();
     h.lane();
-    await (await firstDelta(await h.send())).cancel();
+    await (await firstDelta(await h.send(), h)).cancel();
     const stopped = await h.app.request(`${h.path}/stop`, { method: "POST" });
     expect(stopped.status).toBe(200);
     expect(experienceCopilotStopRunResponseSchema.parse(await stopped.json())).toEqual({ stopped: true });
-    const events = frames(await (await h.replay(1)).text());
-    expect(events).toEqual([{ id: "2", event: "abort", data: '{"partialLength":5}' }]);
+    const events = frames(await (await h.replay(2)).text());
+    expect(events).toEqual([{ id: "3", event: "abort", data: '{"partialLength":5}' }]);
+    const savedUser = (await h.stores.experienceCopilot.listMessages(h.thread.id))[0]!;
+    expect(frames(await (await h.replay()).text())[0]).toEqual({ id: "1", event: "user-message-saved", data: JSON.stringify({ messageId: savedUser.id }) });
     expect((await h.stored()).at(-1)?.content).toBe("First");
     expect(await (await h.app.request(`${h.path}/stop`, { method: "POST" })).json()).toEqual({ stopped: false });
     const next = h.lane();
     const response = await h.send(undefined, "Again");
-    const reader = await firstDelta(response);
+    const reader = await firstDelta(response, h);
     await reader.cancel();
     next.release.resolve();
     expect(frames(await (await h.replay()).text()).at(-1)?.event).toBe("finish");
@@ -207,7 +223,7 @@ describe("server-owned copilot routes", () => {
   test("concurrent sends return JSON 409 before SSE and never persist a second input", async () => {
     const h = await setup();
     const current = h.lane();
-    await (await firstDelta(await h.send())).cancel();
+    await (await firstDelta(await h.send(), h)).cancel();
     const conflicts = await Promise.all([h.send(undefined, "Duplicate A"), h.send(undefined, "Duplicate B")]);
     for (const response of conflicts) {
       expect(response.status).toBe(409);
@@ -216,7 +232,9 @@ describe("server-owned copilot routes", () => {
     }
     expect(h.providerCalls()).toBe(1);
     current.release.resolve();
-    await (await h.replay()).text();
+    const replayed = frames(await (await h.replay()).text());
+    const winner = (await h.stores.experienceCopilot.listMessages(h.thread.id))[0]!;
+    expect(replayed.filter((frame) => frame.event === "user-message-saved")).toEqual([{ id: "1", event: "user-message-saved", data: JSON.stringify({ messageId: winner.id }) }]);
     expect((await h.stored()).filter(({ role }) => role === "user").map(({ content }) => content)).toEqual(["Hello"]);
   });
 
@@ -248,14 +266,14 @@ describe("server-owned copilot routes", () => {
   test("different threads run concurrently with real owner metadata; a new server adapter has no replay", async () => {
     const h = await setup();
     const first = h.lane();
-    await (await firstDelta(await h.send())).cancel();
+    await (await firstDelta(await h.send(), h)).cancel();
     const other = await h.stores.experienceCopilot.startNewSession("other-script", "Other", false);
     const second = h.lane();
     const response = await h.app.request(`/api/experience-copilot/${other.id}/stream`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: "Hello", providerProfileId: h.profile.id }),
     });
-    await (await firstDelta(response)).cancel();
+    await (await firstDelta(response, h, other.id)).cancel();
     expect(h.adapter.agentRuns.active().map(({ threadId, owner }) => ({ threadId, owner }))).toEqual([
       { threadId: h.thread.id, owner: { kind: "script", scriptId: "script-background" } },
       { threadId: other.id, owner: { kind: "script", scriptId: "other-script" } },
