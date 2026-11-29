@@ -995,6 +995,13 @@
       "when": 1795700285768,
       "tag": "0141_sidechat-search",
       "breakpoints": true
+    },
+    {
+      "idx": 142,
+      "version": "6",
+      "when": 1795957354095,
+      "tag": "0142_famous_newton_destine",
+      "breakpoints": true
     }
   ]
 }

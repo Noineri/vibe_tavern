@@ -1,4 +1,5 @@
 import { integer, text } from 'drizzle-orm/sqlite-core';
+import { MODEL_ORACLE_DEFAULTS, type ReasoningEffortFallbackDirection } from '@vibe-tavern/domain';
 
 export const uiSettingsStarPromptColumns = {
   // One flag silences both the first-run welcome strip and the periodic modal.
@@ -57,4 +58,9 @@ export const uiSettingsFeatureColumns = {
   // blocking the profile delete).
   activeDictationProfileId: text('active_dictation_profile_id'),
   activeVoiceMessageProfileId: text('active_voice_message_profile_id'),
+
+  // Network access is opt-in; the fallback direction also applies to cached facts.
+  modelCatalogAutoRefresh: integer('model_catalog_auto_refresh', { mode: 'boolean' }).notNull().default(MODEL_ORACLE_DEFAULTS.modelCatalogAutoRefresh),
+  modelCatalogUseProxy: integer('model_catalog_use_proxy', { mode: 'boolean' }).notNull().default(MODEL_ORACLE_DEFAULTS.modelCatalogUseProxy),
+  reasoningEffortFallbackDirection: text('reasoning_effort_fallback_direction').$type<ReasoningEffortFallbackDirection>().notNull().default(MODEL_ORACLE_DEFAULTS.reasoningEffortFallbackDirection),
 };

@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { MODEL_ORACLE_DEFAULTS } from '@vibe-tavern/domain';
 import { uiSettings } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
@@ -8,7 +9,7 @@ import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../
 /**
  * Store-level UI settings — app preferences projected from a DB row.
  */
-export interface UiSettings {
+export interface UiSettings extends OracleSettings {
   id: string;
   theme: string;
   chatFontSize: number;
@@ -69,7 +70,9 @@ export interface UiSettings {
 
 // ─── Input type ───────────────────────────────────────────────────────────────
 
-export interface UiSettingsUpdate {
+type OracleSettings = Pick<typeof uiSettings.$inferSelect, keyof typeof MODEL_ORACLE_DEFAULTS>;
+
+export interface UiSettingsUpdate extends Partial<OracleSettings> {
   theme?: string;
   chatFontSize?: number;
   uiFontSize?: number;
@@ -138,6 +141,7 @@ const UI_SETTINGS_DEFAULTS: Omit<UiSettings, 'updatedAt'> = {
   stockImageGenSetWorkflowFamiliesBackfilled: false,
   activeDictationProfileId: null,
   activeVoiceMessageProfileId: null,
+  ...MODEL_ORACLE_DEFAULTS,
 };
 
 // ─── Store ────────────────────────────────────────────────────────────────────
@@ -206,6 +210,9 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: partial.stockImageGenSetWorkflowFamiliesBackfilled ?? UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: partial.activeDictationProfileId ?? UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: partial.activeVoiceMessageProfileId ?? UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      modelCatalogAutoRefresh: partial.modelCatalogAutoRefresh ?? UI_SETTINGS_DEFAULTS.modelCatalogAutoRefresh,
+      modelCatalogUseProxy: partial.modelCatalogUseProxy ?? UI_SETTINGS_DEFAULTS.modelCatalogUseProxy,
+      reasoningEffortFallbackDirection: partial.reasoningEffortFallbackDirection ?? UI_SETTINGS_DEFAULTS.reasoningEffortFallbackDirection,
       updatedAt: this.clock.now(),
     }).returning();
     return this.mapRow(row!);
@@ -250,6 +257,7 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      ...MODEL_ORACLE_DEFAULTS,
       updatedAt: this.clock.now(),
     }).returning();
 
@@ -292,6 +300,9 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: row.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: row.activeDictationProfileId ?? null,
       activeVoiceMessageProfileId: row.activeVoiceMessageProfileId ?? null,
+      modelCatalogAutoRefresh: row.modelCatalogAutoRefresh,
+      modelCatalogUseProxy: row.modelCatalogUseProxy,
+      reasoningEffortFallbackDirection: row.reasoningEffortFallbackDirection,
       updatedAt: row.updatedAt,
     };
   }

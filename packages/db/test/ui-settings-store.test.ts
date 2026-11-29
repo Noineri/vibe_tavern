@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -224,5 +224,62 @@ describe("UiSettingsStore — STT scenario pointers (ST-1)", () => {
 		const seeded = await settings.ensureDefaults();
 		expect(seeded.activeDictationProfileId).toBeNull();
 		expect(seeded.activeVoiceMessageProfileId).toBeNull();
+	});
+});
+
+const oracleDefaults = {
+	modelCatalogAutoRefresh: false,
+	modelCatalogUseProxy: false,
+	reasoningEffortFallbackDirection: "higher",
+} as const;
+
+describe("UiSettingsStore — model oracle preferences", () => {
+	test("default reads and singleton creation opt out of both network settings", async () => {
+		const { settings } = await mkSettingsStore();
+		expect(await settings.get()).toMatchObject(oracleDefaults);
+		expect(await settings.ensureDefaults()).toMatchObject(oracleDefaults);
+	});
+
+	test("first insert and partial updates persist independently through reopen", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-oracle-reopen-"));
+		const path = join(dir, "test.db");
+		const db = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(db);
+			await settings.update({ modelCatalogAutoRefresh: true, reasoningEffortFallbackDirection: "lower", theme: "light" });
+			expect(await settings.update({ modelCatalogUseProxy: true })).toMatchObject({
+				modelCatalogAutoRefresh: true, modelCatalogUseProxy: true, reasoningEffortFallbackDirection: "lower", theme: "light",
+			});
+			await settings.update({ modelCatalogAutoRefresh: false });
+		} finally {
+			db.$client.close();
+		}
+		const reopened = new UiSettingsStore(await createDb(path));
+		expect(await reopened.get()).toMatchObject({
+			modelCatalogAutoRefresh: false, modelCatalogUseProxy: true, reasoningEffortFallbackDirection: "lower", theme: "light",
+		});
+	});
+
+	test("upgrade adds defaults to an existing pre-oracle migration state", async () => {
+		const source = join(import.meta.dir, "..", "drizzle");
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-oracle-upgrade-"));
+		const old = join(dir, "pre-oracle");
+		await mkdir(join(old, "meta"), { recursive: true });
+		const journal = await Bun.file(join(source, "meta", "_journal.json")).json() as { entries: Array<{ tag: string }> };
+		const lastLegacyIndex = journal.entries.findIndex(({ tag }) => tag === "0141_sidechat-search");
+		expect(lastLegacyIndex).toBeGreaterThanOrEqual(0);
+		const entries = journal.entries.slice(0, lastLegacyIndex + 1);
+		await Promise.all(entries.map(({ tag }) => copyFile(join(source, `${tag}.sql`), join(old, `${tag}.sql`))));
+		await Bun.write(join(old, "meta", "_journal.json"), JSON.stringify({ ...journal, entries }));
+
+		const path = join(dir, "legacy.db");
+		const legacy = await createDb(path, old);
+		try {
+			legacy.$client.run("INSERT INTO ui_settings (id, theme, language, updated_at) VALUES (?, ?, ?, ?)", ["default", "light", "ru", "legacy"]);
+		} finally {
+			legacy.$client.close();
+		}
+		const upgraded = new UiSettingsStore(await createDb(path));
+		expect(await upgraded.get()).toMatchObject({ ...oracleDefaults, theme: "light", language: "ru", updatedAt: "legacy" });
 	});
 });

@@ -16,6 +16,7 @@
  * specific id.
  */
 import { brandId, normalizeAutoSummaryConfig, normalizeInsightsConfig, normalizeObjectiveState, REGEX_PLACEMENT, REGEX_SUBSTITUTE } from "@vibe-tavern/domain";
+import { MODEL_ORACLE_DEFAULTS } from "@vibe-tavern/domain";
 import type { AssemblePromptResponse, Attachment, ChatBranch, ChatBranchId, CharacterId, ChatId, MessageId, MessageVariantId, PromptPresetDto, RegexPresetId } from "@vibe-tavern/domain";
 import type { AppCharacter, AppMessage, AppSnapshot, ChatListItem, LoreEntryRecord, LorebookRecord, PersonaRecord, ProviderProfileRecord, RegexPresetRecord, ScriptRecord, UiSettingsRecord } from "../src/api/types.js";
 import type { TtsProfileRecord } from "../src/api/tts-api.js";
@@ -99,6 +100,7 @@ export function wireUiSettings(): UiSettingsRecord {
 		stockImageGenSetWorkflowFamiliesBackfilled: false,
 		activeDictationProfileId: null,
 		activeVoiceMessageProfileId: null,
+		...MODEL_ORACLE_DEFAULTS,
 		updatedAt: EPOCH,
 	};
 }
