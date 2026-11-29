@@ -10,17 +10,22 @@
  * (7) template-backed containers, unique vt- roots, capability-bearing model
  * cache and fail-on-discovery guard; no builds, real migration replay or images.
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer } from "@vibe-tavern/db";
-import { agentFeedResponseSchema, sidechatSearchResponseSchema } from "@vibe-tavern/api-contracts";
-import { brandId, isRecord, type ExperienceCopilotMessageId } from "@vibe-tavern/domain";
+import { agentFeedResponseSchema, modelOracleNoticeSchema, sidechatSearchResponseSchema } from "@vibe-tavern/api-contracts";
+import { brandId, EventBus, isRecord, type ExperienceCopilotMessageId } from "@vibe-tavern/domain";
 import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot-adapter.js";
 import { AgentFeedAdapter } from "../src/api/adapters/agent-feed-adapter.js";
 import { SidechatSearchAdapter } from "../src/api/adapters/sidechat-search-adapter.js";
+import { ModelOracleAdapter } from "../src/api/adapters/model-oracle-adapter.js";
+import { createModelOracleFeature } from "../src/api/routes/model-oracle.js";
 import { createApp } from "../src/server/app-factory.js";
+import { ModelOracleService } from "../src/domain/providers/model-oracle-service.js";
+import { getModelOracleRuntime, replaceModelOracleRuntime } from "../src/domain/providers/model-oracle-runtime.js";
+import { FeatureRegistry } from "../src/shared/feature-registry.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
 
@@ -32,10 +37,12 @@ const QUOTE = "> <p>Frozen&#32;source</p>\n>\n> <p>needle&#32;&#38;&#32;&#91;lit
 const MIXED = `${QUOTE}\n\n \tA new question\r\n  `;
 const REPLY = "Fixture provider reply";
 const cleanups: Array<() => Promise<void>> = [];
+const initialOracle = getModelOracleRuntime();
 guardModelDiscovery("127.0.0.1");
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+afterAll(() => replaceModelOracleRuntime(initialOracle));
 
 function deferred() {
   let resolve!: () => void;
@@ -64,7 +71,7 @@ function countInput(request: Record<string, unknown>, content: string): number {
   return request.messages.filter((message) => isRecord(message) && message.role === "user" && message.content === content).length;
 }
 
-async function setup(mode: "success" | "error" | "held" = "success", history = 0) {
+async function setup(mode: "success" | "error" | "held" | "effort-fallback" = "success", history = 0) {
   const dataRoot = await mkdtemp(join(tmpdir(), "vt-sidechat-search-quote-flow-"));
   const stores = await createStoreContainer(":memory:", dataRoot);
   await stores.uiSettings.ensureDefaults();
@@ -89,6 +96,18 @@ async function setup(mode: "success" | "error" | "held" = "success", history = 0
       requests.push(body);
       entered.resolve();
       if (mode === "error") return Response.json({ error: { message: "Fixture provider refusal", type: "invalid_request_error" } }, { status: 400 });
+      if (mode === "effort-fallback" && requests.length === 1) {
+        return Response.json({ error: { message: "Fixture effort refusal", type: "invalid_request_error",
+          param: "reasoning_effort", code: "unsupported_value" } }, { status: 400 });
+      }
+      if (mode === "effort-fallback" && requests.length === 2) {
+        if (!Array.isArray(body.tools) || !body.tools.some(value => isRecord(value) && isRecord(value.function) && value.function.name === "read_plan")) {
+          throw new Error("Expected the real sidechat read_plan tool");
+        }
+        return new Response(chunk({ role: "assistant", tool_calls: [{ index: 0, id: "plan-read", type: "function",
+          function: { name: "read_plan", arguments: "{}" } }] }) + chunk({}, "tool_calls") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+      }
       let cancelled = false;
       request.signal.addEventListener("abort", () => { cancelled = true; release.resolve(); }, { once: true });
       return new Response(new ReadableStream<Uint8Array>({
@@ -107,7 +126,16 @@ async function setup(mode: "success" | "error" | "held" = "success", history = 0
   const profile = await stores.providers.create({
     name: "Quote-flow fixture", providerPreset: "openai_compat", endpoint: `http://127.0.0.1:${provider.port}/v1`,
     defaultModel: "fixture-model", contextBudget: 65_536, maxTokens: 256, proxyMode: "direct",
+    ...(mode === "effort-fallback" ? { reasoningEffort: "medium" } : {}),
   });
+  const features = new FeatureRegistry();
+  if (mode === "effort-fallback") {
+    const oracle = await ModelOracleService.create({ stores, dataDir: dataRoot, freshnessMs: 86_400_000 });
+    cleanups.push(async () => { oracle.dispose(); replaceModelOracleRuntime(initialOracle); });
+    oracle.start();
+    features.register(createModelOracleFeature({ api: new ModelOracleAdapter(oracle), heartbeatMs: 10_000 }));
+    cleanups.push(async () => features.deactivateAll());
+  }
   await stores.providers.saveCachedModels(profile.id, [{ modelSlug: "fixture-model", modelName: "Fixture", contextLength: 65_536, capabilities: { vision: false } }]);
   const character = await stores.characters.create({ name: "Quote fixture", description: "An isolated fixture." });
   const chat = await stores.chats.createChat({ characterId: character.id, promptPresetId: preset.id, title: "Quote fixture" });
@@ -115,7 +143,7 @@ async function setup(mode: "success" | "error" | "held" = "success", history = 0
   const source = await stores.experienceCopilot.appendMessage(thread.id, { role: "assistant", content: `Before ${"padding ".repeat(120)}${RAW}${" tail".repeat(120)} after` });
   for (let index = 0; index < history; index++) await stores.experienceCopilot.appendMessage(thread.id, { role: "assistant", content: `Historical filler ${index}` });
   const adapter = new ExperienceCopilotAdapter(stores);
-  const app = await createApp({ runtime: makeRuntimeApi({
+  const app = await createApp({ configureFeatures: router => features.activateAll({ router, events: new EventBus() }), runtime: makeRuntimeApi({
     experienceCopilot: adapter,
     agentFeed: new AgentFeedAdapter(stores),
     sidechatSearch: new SidechatSearchAdapter(stores),
@@ -139,19 +167,19 @@ async function setup(mode: "success" | "error" | "held" = "success", history = 0
   return { stores, app, thread, source, path, requests, entered, send, feed, replay };
 }
 
-async function expectDurable(fixture: Awaited<ReturnType<typeof setup>>, content: string, events: Frame[]) {
+async function expectDurable(fixture: Awaited<ReturnType<typeof setup>>, content: string, events: Frame[], expectedPosts = 1) {
   const id = savedId(events);
   const stored = await fixture.stores.experienceCopilot.listMessages(fixture.thread.id);
   expect(stored.filter((message) => message.role === "user").map((message) => ({ id: message.id, content: message.content })))
     .toEqual([{ id, content }]);
-  expect(fixture.requests).toHaveLength(1);
-  expect(countInput(fixture.requests[0]!, content)).toBe(1);
+  expect(fixture.requests).toHaveLength(expectedPosts);
+  for (const request of fixture.requests) expect(countInput(request, content)).toBe(1);
   expect(JSON.stringify(fixture.requests)).not.toContain("quoteIds");
   const page = await fixture.feed("limit=100");
   expect(page.messages.find((message) => message.id === id)?.content).toBe(content);
   expect(savedId(await fixture.replay())).toBe(id);
   expect(await fixture.stores.experienceCopilot.listMessages(fixture.thread.id)).toEqual(stored);
-  expect(fixture.requests).toHaveLength(1);
+  expect(fixture.requests).toHaveLength(expectedPosts);
   return id;
 }
 
@@ -189,6 +217,42 @@ test("quote-only own save remains acknowledged after the real provider rejects g
   expect(events[0]?.event).toBe("user-message-saved");
   expect(events.at(-1)?.event).toBe("error");
   await expectDurable(fixture, QUOTE, events);
+});
+
+test("effort refusal retries the exact quoted input once and executes the admitted tool once", async () => {
+  const fixture = await setup("effort-fallback");
+  const notices = await fixture.app.request("/api/settings/model-oracle/events");
+  expect(notices.status).toBe(200);
+  const reader = notices.body!.getReader();
+  cleanups.push(() => reader.cancel());
+  const decoder = new TextDecoder();
+  let pending = "";
+  async function nextFrame() {
+    while (!pending.includes("\n\n")) {
+      const next = await reader.read();
+      if (next.done) throw new Error("Oracle stream closed before the expected event");
+      pending += decoder.decode(next.value, { stream: true });
+    }
+    const boundary = pending.indexOf("\n\n");
+    const frame = pending.slice(0, boundary);
+    pending = pending.slice(boundary + 2);
+    return frame;
+  }
+  expect(await nextFrame()).toContain("event: ready");
+  const response = await fixture.send(MIXED);
+  expect(response.status).toBe(200);
+  const events = frames(await response.text());
+  expect(events[0]?.event).toBe("user-message-saved");
+  expect(events.at(-1)?.event).toBe("finish");
+  await expectDurable(fixture, MIXED, events, 3);
+  expect(fixture.requests.map(body => body.reasoning_effort)).toEqual(["medium", "high", "high"]);
+  expect(fixture.requests[1]).toEqual({ ...fixture.requests[0], reasoning_effort: "high" });
+  const rows = await fixture.stores.experienceCopilot.listMessages(fixture.thread.id);
+  expect(rows.filter(row => row.role === "tool").map(row => row.toolCallId)).toEqual(["plan-read"]);
+  const notice = await nextFrame();
+  expect(notice).toContain("event: model.oracle");
+  expect(modelOracleNoticeSchema.parse(JSON.parse(notice.split("\n").find(line => line.startsWith("data: "))!.slice(6))))
+    .toMatchObject({ kind: "effort-fallback", requested: "medium", accepted: "high", modelId: "fixture-model" });
 });
 
 test("saved quote survives server Stop and replay without another user append or provider POST", async () => {
