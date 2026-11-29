@@ -9,8 +9,8 @@ export async function listProviderProfiles(): Promise<ProviderProfileRecord[]> {
   return unwrapRpc(response);
 }
 
-export async function fetchProviderProfile(providerProfileId: string): Promise<ProviderProfileRecord> {
-  const response = await client.api.providers[":providerId"].$get({ param: { providerId: providerProfileId } });
+export async function fetchProviderProfile(providerProfileId: string, signal?: AbortSignal): Promise<ProviderProfileRecord> {
+  const response = await client.api.providers[":providerId"].$get({ param: { providerId: providerProfileId } }, { init: { signal } });
   return unwrapRpc(response);
 }
 

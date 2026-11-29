@@ -62,14 +62,28 @@ test("refreshes only the announced model cache and ignores the older same-profil
   const other = wireProviderProfile({ id: "untouched" });
   useProviderDataStore.getState().setProfiles([selected, other]);
   const late = Promise.withResolvers<ProviderProfileRecord>();
-  const first = actions.refreshProviderModelCachesAction(["changed"], () => late.promise);
+  const first = actions.refreshProviderModelCachesAction(["changed"], { readProfile: () => late.promise });
   const cachedModels = { cachedAt: "2026-11-29T17:00:00.000Z", models: [{ id: "picked", label: "Picked", capabilities: { vision: true } }] };
-  const read = mock(async (_id: string) => wireProviderProfile({ id: "changed", defaultModel: "stale-selection", cachedModels }));
-  await actions.refreshProviderModelCachesAction(["changed", "changed", "absent"], read);
+  const read = mock(async (_id: string, _signal?: AbortSignal) => wireProviderProfile({ id: "changed", defaultModel: "stale-selection", cachedModels }));
+  await actions.refreshProviderModelCachesAction(["changed", "changed", "absent"], { readProfile: read });
   late.resolve(wireProviderProfile({ id: "changed" }));
   await first;
-  expect(read.mock.calls).toEqual([["changed"]]);
+  expect(read.mock.calls).toEqual([["changed", undefined]]);
   const [updated, untouched] = useProviderDataStore.getState().profiles;
   expect(updated).toEqual({ ...selected, cachedModels });
   expect(untouched).toBe(other);
+});
+
+test("an aborted oracle lease cannot apply an already-sent cache response", async () => {
+  const selected = wireProviderProfile({ id: "aborted", isActive: true, defaultModel: "picked" });
+  useProviderDataStore.getState().setProfiles([selected]);
+  const controller = new AbortController();
+  const late = Promise.withResolvers<ProviderProfileRecord>();
+  const readProfile = mock((_id: string, _signal?: AbortSignal) => late.promise);
+  const pending = actions.refreshProviderModelCachesAction([selected.id], { readProfile, signal: controller.signal });
+  expect(readProfile).toHaveBeenCalledWith(selected.id, controller.signal);
+  controller.abort();
+  late.resolve(wireProviderProfile({ ...selected, cachedModels: { cachedAt: "2026-11-29T17:00:00.000Z", models: [] } }));
+  await pending;
+  expect(useProviderDataStore.getState().profiles[0]).toBe(selected);
 });

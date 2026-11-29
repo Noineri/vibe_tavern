@@ -18,8 +18,8 @@ export async function loadFavoriteModelsAction(profileId: string, scope: ModelFa
   useProviderDataStore.getState().setFavorites(profileId, scope, favorites);
 }
 
-export async function fetchProviderProfileAction(profileId: string): Promise<ProviderProfileRecord> {
-  return await fetchProviderProfile(profileId);
+export async function fetchProviderProfileAction(profileId: string, signal?: AbortSignal): Promise<ProviderProfileRecord> {
+  return await fetchProviderProfile(profileId, signal);
 }
 
 const modelCacheReads = new Map<string, symbol>();
@@ -27,15 +27,16 @@ const modelCacheReads = new Map<string, symbol>();
 /** Read cached profiles only; never discover models or replace profile selections and settings. */
 export async function refreshProviderModelCachesAction(
   profileIds: readonly string[],
-  readProfile = fetchProviderProfileAction,
+  { signal, readProfile = fetchProviderProfileAction }: { signal?: AbortSignal; readProfile?: typeof fetchProviderProfileAction } = {},
 ): Promise<void> {
+  if (signal?.aborted) return;
   const before = useProviderDataStore.getState().profiles;
   const reads = before.filter((profile) => profileIds.includes(profile.id)).map(async (profile) => {
     const ticket = Symbol();
     modelCacheReads.set(profile.id, ticket);
     try {
-      const updated = await readProfile(profile.id);
-      if (modelCacheReads.get(profile.id) !== ticket || updated.id !== profile.id) return;
+      const updated = await readProfile(profile.id, signal);
+      if (signal?.aborted || modelCacheReads.get(profile.id) !== ticket || updated.id !== profile.id) return;
       useProviderDataStore.setState((state) => {
         const current = state.profiles.find((candidate) => candidate.id === profile.id);
         if (!current || current.endpoint !== updated.endpoint || current.providerPreset !== updated.providerPreset) return state;

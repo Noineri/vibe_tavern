@@ -6,7 +6,7 @@ import { refreshProviderModelCachesAction } from "./api-actions/provider-actions
 interface ModelOracleStoreDeps {
   readStatus: typeof getModelCatalogStatus;
   refresh: typeof refreshModelCatalog;
-  refreshProviderCaches: (ids: readonly string[]) => Promise<void>;
+  refreshProviderCaches: (ids: readonly string[], options?: { signal?: AbortSignal }) => Promise<void>;
   subscribe?: typeof subscribeToModelOracle;
 }
 
@@ -20,7 +20,7 @@ interface ModelOracleState {
   requestError: "status" | "refresh" | null;
   readStatus: (signal?: AbortSignal) => Promise<void>;
   refresh: () => Promise<void>;
-  handleNotice: (notice: ModelOracleNotice) => Promise<void>;
+  handleNotice: (notice: ModelOracleNotice, signal?: AbortSignal) => Promise<void>;
   /** Each mounted consumer owns a lease, not another event stream or cache. */
   connect: (onFallback?: FallbackObserver) => () => void;
 }
@@ -63,7 +63,9 @@ export function createModelOracleStore(deps: ModelOracleStoreDeps = {
                 } else {
                   // A cache GET failure must not reject outside the event pump
                   // or replace valid catalog status with an invented error.
-                  void get().handleNotice(notice).catch(() => console.warn("[model-oracle] Provider cache refresh failed."));
+                  void get().handleNotice(notice, controller.signal).catch(() => {
+                    if (!controller.signal.aborted) console.warn("[model-oracle] Provider cache refresh failed.");
+                  });
                 }
               },
             });
@@ -109,14 +111,16 @@ export function createModelOracleStore(deps: ModelOracleStoreDeps = {
         set({ isReading: false, isRefreshing: true, requestError: null });
         return refreshInFlight;
       },
-      async handleNotice(notice) {
+      async handleNotice(notice, signal) {
+        if (signal?.aborted) return;
         if (notice.kind === "status") {
           ++readRevision;
           // A start frame can arrive before the manual POST's terminal response.
           if (!notice.status.loading) ++terminalNoticeRevision;
           set({ status: notice.status, isReading: false, requestError: null });
         } else if (notice.kind === "cache-changed") {
-          await deps.refreshProviderCaches(notice.providerProfileIds);
+          if (signal) await deps.refreshProviderCaches(notice.providerProfileIds, { signal });
+          else await deps.refreshProviderCaches(notice.providerProfileIds);
         }
       },
     };

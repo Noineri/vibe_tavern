@@ -11,6 +11,7 @@ import { restoreNavigationSession } from "../stores/navigation-persistence.js";
 import { useSnapshotStore } from "../stores/snapshot-store.js";
 import { MESSAGE_WIDTH_MAP } from "../lib/local-storage.js";
 import { useInterfaceTheme } from "./use-interface-theme.js";
+import { useModelOracleEvents } from "./use-model-oracle-events.js";
 import { extractTokenFromHash, saveMobileToken, clearMobileToken } from "../lib/mobile-token.js";
 
 function createInitialConnectionState(): ConnectionState {
@@ -66,6 +67,7 @@ export function useVibeTavernApp() {
 
   const isLoading = useBootstrapStore((s) => s.isLoading);
   const bootstrapData = useBootstrapStore((s) => s.data);
+  useModelOracleEvents(Boolean(bootstrapData) && !isLoading && !loadError);
 
   const load = useCallback(async () => {
     setLoadError("");
