@@ -1,10 +1,14 @@
-import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { MODEL_FAVORITE_SCOPE, type ModelFavoriteScope } from "@vibe-tavern/domain";
-import type { FavoriteProviderModelRecord } from "../../api/types.js";
+import type { FavoriteProviderModelRecord, ProviderProfileRecord } from "../../api/types.js";
 import { useProviderDataStore } from "../provider-data-store.js";
+import { wireProviderProfile } from "../../../test/wire-fixtures.js";
+import * as actions from "./provider-actions.js";
 
 const listFavoriteProviderModelsMock = mock();
-const realProviderApi = await import("../../api/provider-api.js");
+const initial = useProviderDataStore.getState();
+afterAll(() => useProviderDataStore.setState(initial, true));
+const realProviderApi = { ...(await import("../../api/provider-api.js")) };
 
 mock.module("../../api/provider-api.js", () => ({
 	...realProviderApi,
@@ -51,4 +55,21 @@ describe("loadFavoriteModelsAction", () => {
       { scope: MODEL_FAVORITE_SCOPE.coauthor },
     ]);
   });
+});
+
+test("refreshes only the announced model cache and ignores the older same-profile response", async () => {
+  const selected = wireProviderProfile({ id: "changed", isActive: true, defaultModel: "picked" });
+  const other = wireProviderProfile({ id: "untouched" });
+  useProviderDataStore.getState().setProfiles([selected, other]);
+  const late = Promise.withResolvers<ProviderProfileRecord>();
+  const first = actions.refreshProviderModelCachesAction(["changed"], () => late.promise);
+  const cachedModels = { cachedAt: "2026-11-29T17:00:00.000Z", models: [{ id: "picked", label: "Picked", capabilities: { vision: true } }] };
+  const read = mock(async (_id: string) => wireProviderProfile({ id: "changed", defaultModel: "stale-selection", cachedModels }));
+  await actions.refreshProviderModelCachesAction(["changed", "changed", "absent"], read);
+  late.resolve(wireProviderProfile({ id: "changed" }));
+  await first;
+  expect(read.mock.calls).toEqual([["changed"]]);
+  const [updated, untouched] = useProviderDataStore.getState().profiles;
+  expect(updated).toEqual({ ...selected, cachedModels });
+  expect(untouched).toBe(other);
 });

@@ -22,6 +22,35 @@ export async function fetchProviderProfileAction(profileId: string): Promise<Pro
   return await fetchProviderProfile(profileId);
 }
 
+const modelCacheReads = new Map<string, symbol>();
+
+/** Read cached profiles only; never discover models or replace profile selections and settings. */
+export async function refreshProviderModelCachesAction(
+  profileIds: readonly string[],
+  readProfile = fetchProviderProfileAction,
+): Promise<void> {
+  const before = useProviderDataStore.getState().profiles;
+  const reads = before.filter((profile) => profileIds.includes(profile.id)).map(async (profile) => {
+    const ticket = Symbol();
+    modelCacheReads.set(profile.id, ticket);
+    try {
+      const updated = await readProfile(profile.id);
+      if (modelCacheReads.get(profile.id) !== ticket || updated.id !== profile.id) return;
+      useProviderDataStore.setState((state) => {
+        const current = state.profiles.find((candidate) => candidate.id === profile.id);
+        if (!current || current.endpoint !== updated.endpoint || current.providerPreset !== updated.providerPreset) return state;
+        const cache = updated.cachedModels;
+        if (current.cachedModels && cache && current.cachedModels.cachedAt > cache.cachedAt) return state;
+        if (!cache && current.cachedModels !== profile.cachedModels) return state;
+        return { profiles: state.profiles.map((candidate) => candidate === current ? { ...current, cachedModels: cache } : candidate) };
+      });
+    } finally {
+      if (modelCacheReads.get(profile.id) === ticket) modelCacheReads.delete(profile.id);
+    }
+  });
+  await Promise.all(reads);
+}
+
 export async function fetchProviderModelsAction(profileId: string) {
   return await fetchProviderProfileModels(profileId);
 }
