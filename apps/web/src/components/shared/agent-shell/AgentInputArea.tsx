@@ -1,5 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { ReactNode, SetStateAction } from "react";
+import { toast } from "sonner";
+import type { AgentComposerContentAdapter } from "../../../lib/agent-host-registry.js";
+import type { AgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
+import { ScrollArea } from "../scroll-area.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import { cn } from "../../../lib/cn.js";
 import { composerCls } from "../../../lib/field-tokens.js";
@@ -31,7 +35,7 @@ import { useAgentComposerAttachments, type AgentComposerMetrics } from "./use-ag
  */
 export interface AgentInputAreaProps {
   isSending: boolean;
-  onSend: (content: string, attachments: Attachment[]) => void;
+  onSend: (content: string, attachments: Attachment[], dispatch?: AgentComposerDispatch) => void;
   onCancel: () => void;
   providerProfileId: string | null;
   model?: string;
@@ -48,6 +52,8 @@ export interface AgentInputAreaProps {
   prefill?: { text: string };
   /** Optional read-only host binding; never a second source of draft text. */
   bindDraft?: (read: () => string) => () => void;
+  /** Optional normal-message inspection/preparation; ask answers bypass it. */
+  contentAdapter?: AgentComposerContentAdapter;
   /** CX-6: catalog for the @-mention popover (shared MentionAutocompleteItem
    *  shape). Default [] — absent means the picker is inert. */
   mentionCatalog?: readonly MentionAutocompleteItem[];
@@ -77,25 +83,103 @@ export interface AgentInputAreaProps {
   contextMetrics?: AgentComposerMetrics | null;
 }
 
-/** Both composer arms expose the same live reader and exact cleanup. No
- * keystroke writes to a global text cache, prefill or another local draft. */
-export function useAgentComposerDraftReader(draft: string, bind: AgentInputAreaProps["bindDraft"]) {
-  const current = useRef(draft);
-  current.current = draft;
-  useLayoutEffect(() => bind?.(() => current.current), [bind]);
+const emptyComposerSnapshot = () => null;
+const subscribeEmptyComposer = () => () => undefined;
+
+/** One controlled local draft for both arms. Its read-only binding also owns
+ * an edit token: batched A-B-A edits are newer input even without a render. */
+export function useAgentComposerContent(props: AgentInputAreaProps, attachment: ReturnType<typeof useAgentComposerAttachments>) {
+  const adapter = props.contentAdapter;
+  const version = useSyncExternalStore(adapter?.subscribe ?? subscribeEmptyComposer,
+    adapter?.getSnapshot ?? emptyComposerSnapshot, adapter?.getSnapshot ?? emptyComposerSnapshot);
+  const [draft, setState] = useState("");
+  const current = useRef<Readonly<{ text: string }>>({ text: "" });
+  const mounted = useRef(false);
+  const setDraft = useCallback((update: SetStateAction<string>) => {
+    const text = typeof update === "function" ? update(current.current.text) : update;
+    current.current = { text };
+    setState(text);
+  }, []);
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // A new scope generation can return to the same owner/thread props.
+  // Rebind the actual reader to that scope, without a second draft cache.
+  useLayoutEffect(() => props.bindDraft?.(() => current.current.text), [props.bindDraft, version]);
+
+  const files = attachment.attachments;
+  const inspection = props.answeringAsk ? undefined : adapter?.inspect(draft, files.length > 0);
+  const notice = inspection !== undefined && !inspection.ok ? inspection.message : null;
+  const canSend = !props.isSending && (props.answeringAsk ? draft.trim().length > 0
+    : inspection !== undefined ? inspection.ok : draft.trim().length > 0 || files.length > 0);
+  const handleSend = () => {
+    if (props.isSending) return;
+    const captured = current.current;
+    const content = captured.text.trim();
+    if (props.answeringAsk) {
+      // Existing text-only answer semantics: quotes and files are untouched.
+      if (!content) return;
+      setDraft("");
+      props.onSend(content, []);
+      return;
+    }
+    const fileIds = files.map((file) => file.id);
+    const prepared = adapter?.prepare(captured.text, files.length > 0, {
+      onSaved: () => {
+        if (!mounted.current) return;
+        if (current.current === captured) setDraft("");
+        for (const id of fileIds) attachment.remove(id);
+      },
+    });
+    if (prepared !== undefined && !prepared.ok) {
+      // A refusal introduced synchronously during preparation may precede a
+      // render; use its localized feedback, never clear or partially send.
+      if (prepared.message !== null && inspection?.ok) toast.error(prepared.message);
+      return;
+    }
+    if (prepared?.dispatch) {
+      try { props.onSend(prepared.content, files, prepared.dispatch); }
+      catch (error) { prepared.dispatch.refuse(); throw error; }
+      return;
+    }
+    const plain = prepared?.content ?? content;
+    if (!plain && files.length === 0) return;
+    // No-ticket hosts/sends keep their original immediate clearing timing.
+    setDraft("");
+    attachment.clear();
+    props.onSend(plain, files);
+  };
+  return { draft, setDraft, canSend, handleSend, notice };
+}
+
+/** Existing attached-row chrome, with a bounded lane only for content-aware
+ * hosts. The same row also exposes unresolved quotes without an input. */
+export function AgentComposerAttachedRow({ children, bounded = false }: { children: ReactNode; bounded?: boolean }) {
+  const row = <div data-testid="agent-attached-row" data-agent-attached-content=""
+    className={cn("flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden", !bounded && "mb-2")}>{children}</div>;
+  return bounded ? <ScrollArea scrollbarSize="thin"
+    className="mb-2 max-h-[min(20dvh,120px)] [&:has([data-agent-attached-content]:empty)]:hidden">{row}</ScrollArea> : row;
+}
+
+export function AgentComposerContentNotice({ message }: { message: string | null }) {
+  return message === null ? null : <p role="status" data-testid="agent-composer-content-notice"
+    className="flex w-full min-w-0 gap-2 rounded-lg border border-border bg-s2 px-2.5 py-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t2">
+    <span className="mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 text-t3 [&>svg]:h-full [&>svg]:w-full" aria-hidden="true"><Icons.alert /></span>
+    <span className="min-w-0 [overflow-wrap:anywhere]">{message}</span>
+  </p>;
+}
+
+export function isAgentComposerComposing(event: React.KeyboardEvent<HTMLTextAreaElement>): boolean {
+  return event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 }
 
 export function AgentInputArea(props: AgentInputAreaProps) {
   const {
     isSending,
-    onSend,
     onCancel,
     providerProfileId,
     model,
     onProviderChange,
     modelCaption,
     prefill,
-    bindDraft,
     mentionCatalog,
     pinnedContext,
     onPinContext,
@@ -105,14 +189,13 @@ export function AgentInputArea(props: AgentInputAreaProps) {
     contextMetrics = null,
   } = props;
 
-  const [draft, setDraft] = useState("");
-  useAgentComposerDraftReader(draft, bindDraft);
   // CX-6: the @-popover anchors to the input CARD (not the textarea —
   // AutoTextarea forwards no ref).
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   const attachment = useAgentComposerAttachments({ providerProfileId, model, contextMetrics, locked: answeringAsk });
   const { attachments } = attachment;
+  const { draft, setDraft, canSend, handleSend, notice } = useAgentComposerContent(props, attachment);
 
   const mention = useAgentMention({
     draft,
@@ -126,27 +209,9 @@ export function AgentInputArea(props: AgentInputAreaProps) {
   // trigger: the Shell mints a fresh object per copy click.
   useEffect(() => {
     if (prefill) setDraft(prefill.text);
-  }, [prefill]);
+  }, [prefill, setDraft]);
 
   const { t } = useT();
-
-  const canSend =
-    (answeringAsk ? draft.trim().length > 0 : draft.trim().length > 0 || attachments.length > 0) && !isSending;
-
-  const handleSend = () => {
-    const content = draft.trim();
-    if (answeringAsk) {
-      // CA-4a1: an answer carries text only — the drafted attachments stay.
-      if (!content || isSending) return;
-      setDraft("");
-      onSend(content, []);
-      return;
-    }
-    if ((!content && attachments.length === 0) || isSending) return;
-    setDraft("");
-    attachment.clear();
-    onSend(content, attachments);
-  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -179,7 +244,8 @@ export function AgentInputArea(props: AgentInputAreaProps) {
           `empty:hidden` keeps the strip gap-free when nothing is attached
           (the host slot's emptiness is only knowable after render, so the
           row is not conditionally mounted). */}
-      <div data-testid="agent-attached-row" className="mb-2 flex flex-wrap items-center gap-1.5 empty:hidden">
+      <AgentComposerAttachedRow bounded={props.contentAdapter !== undefined}>
+        <AgentComposerContentNotice message={notice} />
         <AgentContextPills items={pinnedContext ?? []} onUnpin={(tt, id) => onUnpinContext?.(tt, id)} />
         {topSlot}
         {/* CF13: the composed string is base + these appends — `w-full` and
@@ -188,7 +254,7 @@ export function AgentInputArea(props: AgentInputAreaProps) {
         {attachments.length > 0 && (
           <AttachmentPreview attachments={attachments} onRemove={attachment.remove} className="!w-auto !p-0 !gap-1.5 flex-wrap" />
         )}
-      </div>
+      </AgentComposerAttachedRow>
       <div ref={cardRef} className={cn("relative rounded-lg border bg-input-bg transition-colors duration-150", answeringAsk ? "border-accent focus-within:border-accent" : "border-border focus-within:border-border2")}>
         {attachment.isDragOver && (
           <div className="pointer-events-none absolute inset-0 z-[100] flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent/5">
@@ -212,7 +278,7 @@ export function AgentInputArea(props: AgentInputAreaProps) {
           onClick={mention.handleClick}
           onBlur={mention.handleBlur}
           onPaste={attachment.handlePaste}
-          onKeyDown={(e) => mention.handleKeyDown(e, handleKeyDown)}
+          onKeyDown={(e) => { if (!isAgentComposerComposing(e)) mention.handleKeyDown(e, handleKeyDown); }}
         />
 
         {/* DR-8 (mockup §11): the own-model caption line — directly above

@@ -72,6 +72,18 @@ import { STORY_PLAN_RECORD_TYPE, StoryPlanProposalCard } from "./StoryPlanPropos
 import { TRACKER_SCENE_RECORD_TYPE, TrackerSceneProposalCard } from "./TrackerSceneProposalCard.js";
 import { STORY_DECK_RECORD_TYPE, StoryDeckProposalCard } from "./StoryDeckProposalCard.js";
 import { SidechatVariantChips } from "./SidechatVariantChips.js";
+import { SidechatQuoteDrafts } from "../../shared/agent-shell/SidechatQuoteDrafts.js";
+
+/** One host slot; the pane, not a second selector here, owns ask mode. */
+export function SidechatComposerTopSlot({ ctx }: { ctx: AgentHostContext }) {
+  const scope = useSidechatQuoteStore((state) => state.scope);
+  const triple = chatOwnerTriple(ctx.owner);
+  const destination = scope?.ownerKey === agentOwnerKey(ctx.owner) && scope.threadId === ctx.threadId ? scope : null;
+  return <>
+    <SidechatVariantChips chatId={triple.chatId} branchId={triple.branchId} />
+    <SidechatQuoteDrafts scope={destination} answeringAsk={ctx.answeringAsk} isSending={ctx.isSending} />
+  </>;
+}
 
 /**
  * The sidechat's thread owner for the active chat + active branch (SC-14's
@@ -115,9 +127,11 @@ function sidechatComposerContent(ctx: AgentHostContext): AgentComposerContentAda
   };
   const read = () => {
     const state = useSidechatQuoteStore.getState();
+    // Quote ownership must not gate the existing ordinary-send path.
+    // A retained delivery still owns its lock even after all chips are removed.
+    if (state.quotes.length === 0 && state.delivery === null) return { ok: true as const, plain: true as const };
     const destination = captureSidechatQuoteDestination();
     if (destination === null || agentOwnerKey(destination.owner) !== ownerKey) return refusal("scope");
-    if (state.quotes.length === 0 && state.delivery === null) return { ok: true as const, plain: true as const };
     if (threadId === null) return refusal("waiting");
     const scope = state.scope;
     if (scope === null || scope.ownerKey !== ownerKey || scope.threadId !== threadId) return refusal("scope");
@@ -159,7 +173,9 @@ function sidechatComposerContent(ctx: AgentHostContext): AgentComposerContentAda
       const dispatch = createAgentComposerDispatch({
         content: batch.content, isCurrent, onSubmitted,
         onSaved: (messageId) => {
-          if (useSidechatQuoteStore.getState().confirmSaved(batch, messageId)) onSaved?.(messageId);
+          // Confirmation subscribers may synchronously change session A-B-A.
+          if (useSidechatQuoteStore.getState().confirmSaved(batch, messageId)
+            && ownsQuoteDestination(source.destination, source.scope)) onSaved?.(messageId);
         },
         onRefused: () => { useSidechatQuoteStore.getState().refuse(batch); },
         onUnknown: () => { useSidechatQuoteStore.getState().markUnknown(batch); },
@@ -379,10 +395,7 @@ registerAgentHost({
   },
   // SC-18 / DR-15: the pending chips row above the composer's input card
   // (the shell's attached row renders it after the pinned-context pills).
-  composerTopSlot: (ctx) => {
-    const triple = chatOwnerTriple(ctx.owner);
-    return <SidechatVariantChips chatId={triple.chatId} branchId={triple.branchId} />;
-  },
+  composerTopSlot: (ctx) => <SidechatComposerTopSlot ctx={ctx} />,
   // SC-0i: the sidechat's plan is branch-owned (the shell's plan section
   // reads/writes the branch route through this owner).
   planOwner: (ctx: AgentPlanOwnerContext) => {

@@ -464,9 +464,8 @@ function AgentShellSession({
     hostProps,
     bridge,
   };
-  // SC-18: the host's row inside the composer's input card (the sidechat's
-  // variant chips; undefined for hosts that define no slot).
-  const composerTopSlot = host.composerTopSlot?.(hostCtx);
+  // Host options stay fresh at dispatch; the pane now renders composer slots
+  // with its canonical ask mode.
   const sendWithOptions = (dispatch: (opts?: AgentSendOptions) => void) => {
     dispatch(host.buildSendOptions(hostCtx));
   };
@@ -617,7 +616,6 @@ function AgentShellSession({
       pinnedContext={pinnedContext}
       handlePinContext={handlePinContext}
       handleUnpinContext={handleUnpinContext}
-      composerTopSlot={composerTopSlot}
       onStarterPick={handleStarterPick}
       emptyPresentation={emptyPresentation}
       starterKeysOverride={starterKeys}

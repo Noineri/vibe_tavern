@@ -235,6 +235,8 @@ export interface AgentHostContext {
   /** AS-6b2: true while the host's turn is streaming — freeze/lock
    *  affordances and the review-enable gate read it. */
   isSending: boolean;
+  /** The pane supplies its canonical ask mode when rendering composer slots. */
+  answeringAsk?: boolean;
   /** AS-6b2: the wrapper's host-specific props, opaque to the shell — the
    *  host narrows the type at its own boundary (wrapper and host are a
    *  pair; the shell only forwards). */

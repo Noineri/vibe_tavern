@@ -8,6 +8,7 @@ import type {
 } from "@vibe-tavern/api-contracts";
 import type { AgentPlanOwner } from "@vibe-tavern/domain";
 import type { Attachment } from "@vibe-tavern/domain";
+import type { AgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
 import { Icons } from "../icons.js";
 import { EmptyState } from "../empty-state.js";
 import { useT } from "../../../i18n/context.js";
@@ -32,7 +33,7 @@ import { AgentFeedUiStateProvider } from "./agent-feed-ui-state.js";
 import type { AgentFeedWindow } from "./agent-feed-reconcile.js";
 import { DestructiveConfirmModal } from "../destructive-confirm-modal.js";
 import type { AgentTurnRowCallbacks } from "./use-agent-turn-actions.js";
-import { AgentInputArea } from "./AgentInputArea.js";
+import { AgentComposerAttachedRow, AgentInputArea } from "./AgentInputArea.js";
 import { AgentMobileInputArea } from "./AgentMobileInputArea.js";
 import { AgentPendingStrip } from "./AgentPendingStrip.js";
 import type { AgentContextPillItem } from "./AgentContextPills.js";
@@ -57,8 +58,9 @@ import { AgentAttachmentActionsContext } from "./agent-attachment-actions-contex
  * (send / answer / cancel + pending mirrors), the copilot context
  * controller (metrics / compaction), the mention catalog + pinned-context
  * pills + their handlers, the per-kind model binding, the send-options
- * dispatcher, and the composer top slot. The pane owns NO state and NO
- *  logic of its own; `t` comes from the same i18n context the shell uses.
+ * dispatcher, and an optional composer-slot override. The pane derives the
+ * canonical ask mode, host content adapter and slots; drafts stay local to
+ * the composers. `t` comes from the same i18n context the shell uses.
  *  AFP-14: the feed arrives as EITHER the legacy `messages`+`events` pair
  *  OR the paged `pageWindows` (covered intervals — the list treats them as
  *  authoritative ranges, never full history); the composer's ask routing
@@ -129,7 +131,7 @@ export interface AgentChatPaneProps {
   pinnedContext: AgentContextPillItem[];
   handlePinContext: (item: MentionAutocompleteItem) => void;
   handleUnpinContext: (targetType: string, targetId: string) => void;
-  composerTopSlot: ReactNode;
+  composerTopSlot?: ReactNode;
   /** AP-18: starter-prompt pick from the empty session — the shell turns the
    *  text into a composer prefill (never sent); the pane focuses the composer. */
   onStarterPick?: (text: string) => void;
@@ -190,7 +192,7 @@ export function AgentChatPane({
   pinnedContext,
   handlePinContext,
   handleUnpinContext,
-  composerTopSlot,
+  composerTopSlot: composerTopSlotOverride,
   onStarterPick,
   emptyPresentation,
   starterKeysOverride,
@@ -283,29 +285,25 @@ export function AgentChatPane({
   // selector is the ONE derivation of "is there a live ask" — the ask card's
   // interactive rule reads the same source, so the answerable card and the
   // answering send can never disagree.
-  const handleComposerSend = (content: string, attachments: Attachment[]) => {
-    const turnState = useAgentTurnStore.getState();
-    const key = threadId !== null ? agentThreadKey(kind, threadId) : null;
-    const liveAsk =
-      key !== null && atThreadHead
-        ? selectAgentLiveAsk({
-            feed: turnState.feedByThread[key] ?? [],
-            activities: turnState.turnsByThread[key] ?? [],
-            messages,
-            pendingAskAnswer: ctrl.pendingAskAnswer,
-            isSending: ctrl.isSending,
-          })
-        : null;
+  const handleComposerSend = (content: string, attachments: Attachment[], dispatch?: AgentComposerDispatch) => {
     sendWithOptions((options) => {
+      // Preparation and host option building may synchronously publish an ask.
+      // Reuse the pane's canonical selector immediately before dispatch.
+      const turnState = useAgentTurnStore.getState();
+      const key = threadId !== null ? agentThreadKey(kind, threadId) : null;
+      const liveAsk = key !== null && atThreadHead ? selectAgentLiveAsk({
+        feed: turnState.feedByThread[key] ?? [],
+        activities: turnState.turnsByThread[key] ?? [],
+        messages, pendingAskAnswer: ctrl.pendingAskAnswer, isSending: ctrl.isSending,
+      }) : null;
       if (liveAsk !== null) {
-        // CA-4a1: an answer carries text only — the composer already passed
-        // `[]` and kept its drafted attachments.
+        // A normal quoted send may be refused, NEVER retargeted into an answer.
+        if (dispatch !== undefined) { dispatch.refuse(); return; }
         void ctrl.handleAnswer(liveAsk.toolCallId, { text: content }, options);
       } else {
-        // CA-4e3: the composer's attachments ride the send options (the
-        // controller maps them onto the body); an answer never carries them,
-        // and an empty list adds nothing to the options.
-        void ctrl.handleSend(content, attachments.length > 0 ? { ...options, attachments } : options);
+        const sendOptions = attachments.length > 0 ? { ...options, attachments } : options;
+        if (dispatch !== undefined) void ctrl.handleSend(content, sendOptions, dispatch);
+        else void ctrl.handleSend(content, sendOptions);
       }
     });
   };
@@ -317,6 +315,9 @@ export function AgentChatPane({
   const attachmentActions = threadId !== null
     ? { threadId, providerProfileId, ...(model !== undefined ? { model } : {}), refreshMessages }
     : null;
+  const contentAdapter = useMemo(() => host.composerContent?.(hostCtx), [host.composerContent, hostCtx]);
+  const composerTopSlot = composerTopSlotOverride === undefined
+    ? host.composerTopSlot?.({ ...hostCtx, answeringAsk }) : composerTopSlotOverride;
   const bindDraft = useMemo(() => {
     const bind = host.bindComposerDraft;
     return bind === undefined ? undefined : (read: () => string) => bind(hostCtx, read);
@@ -468,6 +469,7 @@ export function AgentChatPane({
           <AgentPendingStrip kind={kind} threadId={threadId} />
           {isMobile ? (
             <AgentMobileInputArea
+              contentAdapter={contentAdapter}
               bindDraft={bindDraft}
               answeringAsk={answeringAsk}
               isSending={ctrl.isSending}
@@ -487,6 +489,7 @@ export function AgentChatPane({
             />
           ) : (
             <AgentInputArea
+              contentAdapter={contentAdapter}
               bindDraft={bindDraft}
               answeringAsk={answeringAsk}
               isSending={ctrl.isSending}
@@ -521,15 +524,21 @@ export function AgentChatPane({
           )}
         </>
       ) : (
-        <div className="flex flex-1 items-center justify-center">
-          <EmptyState
-            icon={<Icons.Sparkles className="h-6 w-6 text-t3" />}
-            title={t(host.i18n.title)}
-            sub={host.i18n.subtitle !== undefined ? t(host.i18n.subtitle) : undefined}
-            cta={host.sessionLifecycle ? <span>{t("agent_new_session")}</span> : undefined}
-            onCta={host.sessionLifecycle ? () => void handleNewSession() : undefined}
-          />
-        </div>
+        <>
+          <div className="flex flex-1 items-center justify-center">
+            <EmptyState
+              icon={<Icons.Sparkles className="h-6 w-6 text-t3" />}
+              title={t(host.i18n.title)}
+              sub={host.i18n.subtitle !== undefined ? t(host.i18n.subtitle) : undefined}
+              cta={host.sessionLifecycle ? <span>{t("agent_new_session")}</span> : undefined}
+              onCta={host.sessionLifecycle ? () => void handleNewSession() : undefined}
+            />
+          </div>
+          {contentAdapter !== undefined && <div className={`shrink-0 border-t border-border [&:has([data-agent-attached-content]:empty)]:hidden ${isMobile
+            ? "px-1.5 pt-2 pb-[env(safe-area-inset-bottom,0px)]" : "px-4 pt-2.5 pb-1.5"}`}>
+            <AgentComposerAttachedRow bounded>{composerTopSlot}</AgentComposerAttachedRow>
+          </div>}
+        </>
       )}
     </div>
     </AgentAttachmentActionsContext.Provider>
