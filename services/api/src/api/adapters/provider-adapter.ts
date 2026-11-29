@@ -14,6 +14,7 @@ import {
 	normalizeOpenAiCompatibleBaseUrl,
 } from "../../domain/providers/provider-gateway.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { enrichModelRecords } from "../../domain/providers/model-enrichment-service.js";
 import { validateProviderProxyPolicy } from "../../domain/providers/proxy-service.js";
 
 export class ProviderAdapter implements ProviderRuntimeApi {
@@ -95,13 +96,12 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 			...(fetch ? { fetch } : {}),
 		});
 
-		// Persist to DB cache so send path has capability data
-		const normalized = models.map((m) => ({
-			id: m.id,
-			label: m.label ?? m.id,
-			...(m.contextLength != null ? { contextLength: m.contextLength } : {}),
-			...(m.capabilities ? { capabilities: { reasoning: m.capabilities.reasoning, tools: m.capabilities.tools, vision: m.capabilities.vision } } : {}),
-		}));
+		// Persist to DB cache so send path has capability data.
+		// MCE-2e: the ONE shared enrichment merge (static map + vendor
+		// response + cached catalog facts) — the saved cache keeps the enriched
+		// facts; the returned list stays the raw vendor options (the wire
+		// contract carries pricing/description and the vendor's own flags).
+		const normalized = enrichModelRecords(models, profile.providerPreset);
 		await this.providerProfileService.setCachedProviderModels(providerProfileId, normalized);
 
 		return { models };
