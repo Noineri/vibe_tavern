@@ -13,6 +13,13 @@ const NetworkSettingsContext = createContext<ProxySettingsSectionProps | null>(n
 export function NetworkSettingsProvider({ value, children }: { value: ProxySettingsSectionProps; children: ReactNode }) {
   return <NetworkSettingsContext.Provider value={value}>{children}</NetworkSettingsContext.Provider>;
 }
+/** Read the AppShell's canonical default; never create a second proxy cache. */
+export function useNetworkDefaultProxy() {
+  const props = useContext(NetworkSettingsContext);
+  if (!props) throw new Error("Network settings require the AppShell proxy source");
+  return props.proxies.find((proxy) => proxy.id === props.defaultProxyId);
+}
+
 function NetworkProxySettings() {
   const props = useContext(NetworkSettingsContext);
   if (!props) throw new Error("Network settings require the AppShell proxy source");

@@ -8,6 +8,7 @@ import { initI18n } from "./i18n/i18n.js";
 import { useInterfaceSettingsStore } from "./stores/interface-settings-store.js";
 import { registerInterfaceSettingsSection } from "./components/settings/interface-settings-section.js";
 import { registerNetworkSettingsSection } from "./components/settings/network-settings-section.js";
+import { registerModelCatalogSettingsBlock } from "./components/settings/model-catalog-settings-block.js";
 import { registerAboutSettingsSection } from "./components/settings/about-settings-section.js";
 import { registerSoundAlertsSection } from "./components/settings/sound-alerts-section.js";
 import { ThemeTuner } from "./components/dev/ThemeTuner.js";
@@ -55,6 +56,7 @@ initI18n(initialLocale);
 registerInterfaceSettingsSection();
 registerSoundAlertsSection();
 registerNetworkSettingsSection();
+registerModelCatalogSettingsBlock();
 registerAboutSettingsSection();
 
 /**
