@@ -19,7 +19,8 @@ import { builtinFormatTemplateBySelection } from "@vibe-tavern/domain";
 import type { GenerationFormat } from "@vibe-tavern/domain";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
-import { wrapModelWithReasoningEffort, type ReasoningEffortModelProfile } from "./reasoning-effort-model.js";
+import type { ReasoningEffortModelProfile } from "./reasoning-effort-model.js";
+import { wrapModelWithReasoningEffort } from "./reasoning-effort-middleware.js";
 import type { VisionGateConfig } from "./vision-gate.js";
 import { resolveMultimodalContent, unseenImagePolicy } from "./vision-gate.js";
 

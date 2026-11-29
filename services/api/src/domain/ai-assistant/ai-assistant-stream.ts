@@ -114,11 +114,12 @@ async function prepareAiAssistantRequest(
   }
 
   // 1. Resolve provider + model
-  const profile = await deps.getProviderProfile(request.providerProfileId);
-  if (!profile) {
+  const storedProfile = await deps.getProviderProfile(request.providerProfileId);
+  if (!storedProfile) {
     throw new Error(`Provider profile not found: ${request.providerProfileId}`);
   }
-  const modelName = request.model ?? profile.defaultModel ?? "gpt-4o-mini";
+  const modelName = request.model ?? storedProfile.defaultModel ?? "gpt-4o-mini";
+  const profile = await deps.getEffectiveProviderProfile(storedProfile.id, modelName);
 
   // 2. Resolve system prompt via service-prompt profiles
   const promptField = request.mode === "chat_impersonate"
@@ -158,12 +159,11 @@ async function prepareAiAssistantRequest(
   // quiet-prompt scanned and activated lore reaches the persona writer.
   if (request.mode === "chat_impersonate") {
     if (!request.chatId) throw validation("A chat is required for impersonation.");
-    const effectiveProfile = await deps.getEffectiveProviderProfile(profile.id, modelName);
     const built = await deps.buildChatImpersonationPipelineContext({
       chatId: request.chatId,
       model: modelName,
-      contextBudget: effectiveProfile.contextBudget,
-      responseReserve: effectiveProfile.maxTokens,
+      contextBudget: profile.contextBudget,
+      responseReserve: profile.maxTokens,
       recentMessageLimit: request.recentMessageCount ?? 20,
       ...(request.draftText?.trim() ? { quietPrompt: request.draftText } : {}),
     });
@@ -185,7 +185,7 @@ async function prepareAiAssistantRequest(
       role: "system" | "user" | "assistant";
       content: string;
     }>;
-    return { config, profile: effectiveProfile, modelName, assembly, messages, doneMetadata: null };
+    return { config, profile, modelName, assembly, messages, doneMetadata: null };
   }
 
   // 4. Resolve context bindings for non-chat assistant modes.

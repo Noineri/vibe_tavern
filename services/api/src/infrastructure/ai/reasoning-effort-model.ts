@@ -10,9 +10,7 @@
  * `customSamplers`.
  */
 
-import { wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from "ai";
 import type {
-  JSONObject,
   LanguageModelV4CallOptions,
   SharedV4ProviderOptions,
 } from "@ai-sdk/provider";
@@ -43,6 +41,7 @@ import {
 import { enrichModelFacts } from "../../domain/providers/model-enrichment-service.js";
 import {
   getModelOracleRuntime,
+  type ModelPolicyInput,
   type ModelPolicySnapshot,
 } from "../../domain/providers/model-oracle-runtime.js";
 import { ProviderExecutionError } from "./provider-execution-types.js";
@@ -57,6 +56,8 @@ export interface ReasoningEffortModelProfile {
   apiKey: string | null;
   generationMode?: GenerationMode;
   reasoningEffort?: string | null;
+  proxyMode?: ModelPolicyInput["profile"]["proxyMode"];
+  proxyId?: string | null;
 }
 
 /** Input needed to resolve or wrap an SDK language model with reasoning policy. */
@@ -782,54 +783,5 @@ export function resolveReasoningWirePlan(context: ReasoningEffortModelContext): 
     requested,
     direction,
     capabilities,
-  });
-}
-
-function isJsonObject(value: unknown): value is JSONObject {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function mergeProviderOptions(
-  base: SharedV4ProviderOptions | undefined,
-  patch: SharedV4ProviderOptions,
-): SharedV4ProviderOptions {
-  const merged: SharedV4ProviderOptions = base ? { ...base } : {};
-  for (const [namespace, value] of Object.entries(patch)) {
-    const existing = merged[namespace];
-    merged[namespace] = isJsonObject(existing) ? { ...existing, ...value } : value;
-  }
-  return merged;
-}
-
-/** Build AI SDK middleware that injects the resolved reasoning policy right before each call. */
-export function createReasoningEffortMiddleware(
-  context: ReasoningEffortModelContext,
-): LanguageModelMiddleware {
-  return {
-    specificationVersion: "v4",
-    async transformParams({ params }) {
-      const plan = resolveReasoningWirePlan(context);
-      if (plan.action === "none") return params;
-      return {
-        ...params,
-        ...(plan.reasoning !== undefined ? { reasoning: plan.reasoning } : {}),
-        ...(plan.providerOptions !== undefined
-          ? { providerOptions: mergeProviderOptions(params.providerOptions, plan.providerOptions) }
-          : {}),
-      };
-    },
-  };
-}
-
-/** Wrap a resolved SDK model with the application's reasoning-effort policy middleware. */
-export function wrapModelWithReasoningEffort(
-  input: ReasoningEffortModelContext & { model: LanguageModel },
-): LanguageModel {
-  if (typeof input.model === "string") {
-    throw new Error("Cannot wrap a string model identifier with reasoning-effort middleware.");
-  }
-  return wrapLanguageModel({
-    model: input.model,
-    middleware: createReasoningEffortMiddleware(input),
   });
 }
