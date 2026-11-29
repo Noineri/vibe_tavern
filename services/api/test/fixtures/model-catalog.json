@@ -1,0 +1,20 @@
+{
+  "data": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "canonical_slug": "deepseek/deepseek-v4.1-flash-20261017",
+      "context_length": 1048576,
+      "architecture": { "input_modalities": ["text", "image"] },
+      "supported_parameters": ["reasoning", "reasoning_effort", "tools"],
+      "reasoning": { "mandatory": false, "default_enabled": true, "supported_efforts": ["max", "high", "low", "none"], "default_effort": "high" }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "architecture": { "input_modalities": ["audio", "file", "image", "text", "video"] },
+      "reasoning": { "mandatory": true, "supported_efforts": ["xhigh", "high", "medium", "low"], "default_effort": "medium" }
+    },
+    { "id": "synthetic/sparse", "reasoning": { "mandatory": false } },
+    { "id": "synthetic/opaque", "reasoning": { "supported_efforts": ["turbo-next"] } },
+    { "id": "synthetic/empty", "reasoning": { "supported_efforts": [] } }
+  ]
+}
