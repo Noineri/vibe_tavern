@@ -1,4 +1,4 @@
-import { bootstrapApp, updateUiSettings } from "../../api/settings-api.js";
+import { bootstrapApp, updateUiSettings, type UiSettingsPatch } from "../../api/settings-api.js";
 import { patchAgentKindSettings as defaultPatchAgentKindSettings } from "../../api/agent-kind-settings-api.js";
 import { fetchChat } from "../../api/chat-api.js";
 import { listPersonas } from "../../api/persona-api.js";
@@ -130,8 +130,8 @@ export async function patchAgentKindSettingsAction(
 }
 
 export async function patchUiSettingsAction(
-  patch: Partial<Pick<UiSettingsRecord, "theme" | "chatFontSize" | "uiFontSize" | "messageWidth" | "language" | "activePromptPresetId" | "aiAssistantProviderId" | "aiAssistantModelName" | "coauthorProviderId" | "coauthorLoreProviderId" | "coauthorLoreModelName" | "copilotProviderId" | "copilotModelName" | "githubStarred" | "nextStarPromptAt" | "starPromptDeferrals" | "activeDictationProfileId" | "chatImpersonateEnhanceDraft" | "messageEditorProviderId" | "messageEditorModelName" | "summaryProviderId" | "summaryModelName">>,
-  updateFn: (input: typeof patch) => Promise<UiSettingsRecord> = updateUiSettings,
+  patch: UiSettingsPatch,
+  updateFn: typeof updateUiSettings = updateUiSettings,
 ): Promise<UiSettingsRecord> {
   const updated = await updateFn(patch);
   const current = useBootstrapStore.getState().data;

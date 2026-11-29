@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { SettingsAdapter } from "../src/api/adapters/settings-adapter.js";
+import { createSettingsRoutes } from "../src/api/routes/settings.js";
 
 async function setup(): Promise<{ adapter: SettingsAdapter; stores: StoreContainer }> {
 	const dataRoot = await mkdtemp(join(tmpdir(), "vt-settings-adapter-"));
@@ -108,5 +109,38 @@ describe("SettingsAdapter — coauthor binding whitelist", () => {
 		await adapter.updateUiSettings({ coauthorProviderId: "prov_3" });
 		const got = await adapter.getUiSettings();
 		expect(got.coauthorProviderId).toBe("prov_3");
+	});
+});
+
+test("settings GET and PATCH round-trip the model oracle settings independently", async () => {
+	const { adapter } = await setup();
+	const routes = createSettingsRoutes(adapter);
+	const url = "/api/settings/ui";
+	const patch = (body: Record<string, unknown>) => routes.request(url, {
+		method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+	});
+	const defaults = await routes.request(url);
+	expect(defaults.status).toBe(200);
+	expect(await defaults.json()).toMatchObject({
+		modelCatalogAutoRefresh: false, modelCatalogUseProxy: false, reasoningEffortFallbackDirection: "higher",
+	});
+	const enabled = await patch({ modelCatalogAutoRefresh: true, reasoningEffortFallbackDirection: "lower", language: "en" });
+	expect(enabled.status).toBe(200);
+	expect(await enabled.json()).toMatchObject({
+		modelCatalogAutoRefresh: true, modelCatalogUseProxy: false, reasoningEffortFallbackDirection: "lower",
+	});
+	const partial = await patch({ modelCatalogUseProxy: true });
+	expect(partial.status).toBe(200);
+	expect(await partial.json()).toMatchObject({
+		modelCatalogAutoRefresh: true, modelCatalogUseProxy: true, reasoningEffortFallbackDirection: "lower", language: "en",
+	});
+	const invalid = await patch({ modelCatalogAutoRefresh: "false", modelCatalogUseProxy: 0, reasoningEffortFallbackDirection: "sideways" });
+	expect(invalid.status).toBe(200); // The existing settings allowlist ignores invalid fields.
+	expect(await invalid.json()).toMatchObject({
+		modelCatalogAutoRefresh: true, modelCatalogUseProxy: true, reasoningEffortFallbackDirection: "lower",
+	});
+	await patch({ modelCatalogAutoRefresh: false, reasoningEffortFallbackDirection: "higher" });
+	expect(await (await routes.request(url)).json()).toMatchObject({
+		modelCatalogAutoRefresh: false, modelCatalogUseProxy: true, reasoningEffortFallbackDirection: "higher", language: "en",
 	});
 });

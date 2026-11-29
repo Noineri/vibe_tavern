@@ -262,6 +262,30 @@ describe("patchUiSettingsAction", () => {
     expect(data.allCharacters).toHaveLength(1);
     expect(data.uiSettings.coauthorProviderId).toBe("prov_2");
   });
+
+  test("updates live oracle settings from the server response without replacing the snapshot", async () => {
+    const snap = snapshot("initial-chat");
+    const previous = useBootstrapStore.getState().data;
+    useBootstrapStore.setState({ data: {
+      initialChatId: chatId("initial-chat"), snapshot: snap, isFirstRun: false, allCharacters: [],
+      promptPresets: [], uiSettings: { ...baseSettings, language: "ru" }, agentKindSettings: {}, isArmServer: false,
+    } });
+    try {
+      const sent = { modelCatalogAutoRefresh: true, reasoningEffortFallbackDirection: "lower" } satisfies Parameters<typeof patchUiSettingsAction>[0];
+      const update = { ...baseSettings, ...sent, language: "ru", modelCatalogUseProxy: true };
+      const result = await patchUiSettingsAction(sent, async (input) => {
+        expect(input).toEqual(sent);
+        return update;
+      });
+      const data = useBootstrapStore.getState().data;
+      expect(result).toBe(update);
+      expect(data?.uiSettings).toBe(update);
+      expect(data?.snapshot).toBe(snap);
+      expect(data?.initialChatId).toBe(chatId("initial-chat"));
+    } finally {
+      useBootstrapStore.setState({ data: previous });
+    }
+  });
 });
 
 describe("patchAgentKindSettingsAction (SC-0e)", () => {

@@ -2,6 +2,7 @@ import type { SettingsRuntimeApi } from "../contract/runtime-api.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 import { ScriptSafetySettingsStore } from "@vibe-tavern/db";
 import type { UpdateScriptSafetySettings } from "@vibe-tavern/api-contracts";
+import { REASONING_EFFORT_FALLBACK_DIRECTION as DIRECTION, type ReasoningEffortFallbackDirection } from "@vibe-tavern/domain";
 
 export class SettingsAdapter implements SettingsRuntimeApi {
 	constructor(private readonly stores: StoreContainer) {}
@@ -35,6 +36,9 @@ export class SettingsAdapter implements SettingsRuntimeApi {
 		...(isNonNegativeInteger(body.starPromptDeferrals) ? { starPromptDeferrals: body.starPromptDeferrals } : {}),
 		...(typeof body.copilotProviderId === "string" || body.copilotProviderId === null ? { copilotProviderId: body.copilotProviderId } : {}),
 		...(typeof body.copilotModelName === "string" || body.copilotModelName === null ? { copilotModelName: body.copilotModelName } : {}),
+		...(typeof body.modelCatalogAutoRefresh === "boolean" ? { modelCatalogAutoRefresh: body.modelCatalogAutoRefresh } : {}),
+		...(typeof body.modelCatalogUseProxy === "boolean" ? { modelCatalogUseProxy: body.modelCatalogUseProxy } : {}),
+		...(isFallbackDirection(body.reasoningEffortFallbackDirection) ? { reasoningEffortFallbackDirection: body.reasoningEffortFallbackDirection } : {}),
 	});
 
 	// Script-safety singleton (SCRIPT_SAFETY_PLAN decision 3). The store is
@@ -49,5 +53,9 @@ export class SettingsAdapter implements SettingsRuntimeApi {
 
 function isNonNegativeInteger(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isFallbackDirection(value: unknown): value is ReasoningEffortFallbackDirection {
+	return value === DIRECTION.lower || value === DIRECTION.higher;
 }
 
