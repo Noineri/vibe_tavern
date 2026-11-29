@@ -1,4 +1,6 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import { useLayoutEffect } from "react";
+import type { MessageScrollerCoreApi } from "./message-scroller-core.js";
 import { useDomEnv } from "../../../test/dom-env.js";
 
 useDomEnv();
@@ -66,6 +68,52 @@ describe("MessageScrollerCore", () => {
       expect(view.container.contains(landed[0]!)).toBe(true);
       expect(view.container.querySelectorAll("[data-scroller-message-id]").length).toBeLessThan(300);
       expect(view.getByRole("button", { name: "return bottom" })).toBeDefined();
+    } finally { controller.abort(); }
+  });
+
+  it.each([false, true])("owns a reveal after real prepend compensation (abort before layout: %s)", async (abort) => {
+    const events: string[] = [];
+    const controller = new AbortController();
+    const base = ids(160);
+    const onLand = (row: HTMLElement) => {
+      expect(row.dataset.scrollerMessageId).toBe("p0");
+      expect(row.isConnected).toBe(true);
+      events.push("land");
+    };
+    function Seek({ api, active }: { api: MessageScrollerCoreApi; active: boolean }) {
+      useLayoutEffect(() => {
+        if (!active || !api.scrollerElement) return;
+        api.scrollToItem(0, onLand, { signal: controller.signal, keepDetached: true, waitForMount: true });
+        if (abort) controller.abort();
+      }, [api.scrollToItem, api.scrollerElement, active]);
+      return null;
+    }
+    const content = (prepend: boolean) => <VirtuosoMockContext.Provider value={{ viewportHeight: 400, itemHeight: 40 }}>
+      <MessageScrollerCore resetKey="prepend-reveal" firstItemIndex={prepend ? 960 : 1000}
+        displayIds={prepend ? [...Array.from({ length: 40 }, (_, i) => `p${i}`), ...base] : base}
+        renderItem={(_, id) => <div>{id}</div>}
+        wrap={(scroller, api) => <><Seek api={api} active={prepend} />{scroller}</>} />
+    </VirtuosoMockContext.Provider>;
+    const view = render(content(false));
+    try {
+      await waitFor(() => expect(view.container.querySelector('[data-scroller-message-id="m0"]')).not.toBeNull());
+      const scroller = fakeTallGeometry(view);
+      const nativeScrollBy = scroller.scrollBy.bind(scroller);
+      // Instance-local observation; the real virtualizer must fire its compensation.
+      Object.defineProperty(scroller, "scrollBy", { configurable: true, value: (options: ScrollToOptions) => {
+        events.push("prepend");
+        nativeScrollBy(options);
+      } });
+      view.rerender(content(true));
+      await waitFor(() => expect(events).toContain("prepend"));
+      if (abort) {
+        await waitFor(() => expect(view.container.querySelector('[data-scroller-message-id="p0"][data-item-index="960"]')).not.toBeNull());
+        expect(events).not.toContain("land");
+      } else {
+        await waitFor(() => expect(events).toContain("land"));
+        expect(events.indexOf("land")).toBeGreaterThan(events.lastIndexOf("prepend"));
+        expect(events.filter((event) => event === "land")).toHaveLength(1);
+      }
     } finally { controller.abort(); }
   });
 

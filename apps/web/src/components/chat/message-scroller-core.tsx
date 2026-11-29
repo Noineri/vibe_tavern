@@ -1,6 +1,6 @@
-import { useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Virtuoso } from "react-virtuoso";
-import type { Components, ContextProp, VirtuosoHandle } from "react-virtuoso";
+import type { Components, ContextProp, ListItem, VirtuosoHandle } from "react-virtuoso";
 import { cn } from "../../lib/cn.js";
 import type { ScrollMetrics } from "../../lib/stick-to-bottom.js";
 import { useStickToBottom, type StickToBottom } from "./use-stick-to-bottom.js";
@@ -221,7 +221,34 @@ export function MessageScrollerCore({
     beginExplicitNavigation,
     beginPrependAnchor,
   } = useStickToBottom(resetKey, suppressFollow, { isAtBottom, onViewportLayoutChange, onScrollIntent: notifyScrollIntent });
-  const virtuosoRef = useRef<VirtuosoHandle>(null);
+  const virtuosoRef = useRef<VirtuosoHandle | null>(null);
+  const layout = useMemo(() => ({ ids: virtualizedIds, indexBase: firstItemIndex ?? 0 }), [virtualizedIds, firstItemIndex]);
+  const readyLayout = useRef<typeof layout | null>(null);
+  const pendingSeek = useRef<{ ready: () => boolean; run: () => void; dispose: () => void } | null>(null);
+  const flushSeek = useCallback(() => {
+    const pending = pendingSeek.current;
+    if (!pending?.ready() || !virtuosoRef.current) return;
+    pendingSeek.current = null;
+    pending.dispose();
+    pending.run();
+  }, []);
+  const attachVirtualizer = useCallback((handle: VirtuosoHandle | null) => {
+    virtuosoRef.current = handle;
+    flushSeek();
+  }, [flushSeek]);
+  const onItemsRendered = useCallback((items: ListItem<string>[]) => {
+    // Virtuoso suppresses listState during prepend recalculation (4.18.23).
+    // Only its matching data AND inverse coordinates acknowledge this layout;
+    // a seek before that acknowledgement is overwritten by scrollBy compensation.
+    if (items.length === 0 || items.some((item) => typeof item.originalIndex !== "number"
+      || item.index !== layout.indexBase + item.originalIndex || item.data !== layout.ids[item.originalIndex])) return;
+    readyLayout.current = layout;
+    flushSeek();
+  }, [layout, flushSeek]);
+  useEffect(() => () => {
+    pendingSeek.current?.dispose();
+    pendingSeek.current = null;
+  }, []);
   const scrollId = useId();
   const [scrollerElement, setScrollerElement] = useState<HTMLElement | null>(null);
   const attachScroller = useCallback((node: HTMLElement | Window | null) => {
@@ -230,17 +257,36 @@ export function MessageScrollerCore({
   }, [scrollerRef]);
 
   const scrollToItem = useCallback((index: number, onLand?: (target: HTMLElement) => void, navigation?: MessageJumpNavigation) => {
-    jumpToMessage({
+    const run = (begin = beginExplicitNavigation) => jumpToMessage({
       index,
       displayIds,
       stableTailStartIndex,
       scroller: scrollerElement,
       virtualizer: virtuosoRef.current,
-      beginExplicitNavigation,
+      beginExplicitNavigation: begin,
       onLand,
       navigation,
     });
-  }, [displayIds, stableTailStartIndex, scrollerElement, beginExplicitNavigation]);
+    if (navigation?.waitForMount && navigation.signal && firstItemIndex !== undefined
+      && index < stableTailStartIndex && (readyLayout.current !== layout || !virtuosoRef.current)) {
+      if (navigation.signal.aborted || navigation.isCurrent?.() === false || !scrollerElement
+        || !Number.isInteger(index) || index < 0 || index >= displayIds.length) return;
+      pendingSeek.current?.dispose();
+      // Claim detachment now, not later: abort/reader intent can revoke this
+      // very lease while the native layout is pending. Never reacquire it.
+      const finish = beginExplicitNavigation(navigation);
+      const signal = navigation.signal;
+      const cancel = () => {
+        if (pendingSeek.current === pending) pendingSeek.current = null;
+        signal.removeEventListener("abort", cancel);
+      };
+      const pending = { ready: () => readyLayout.current === layout, run: () => run(() => finish), dispose: cancel };
+      pendingSeek.current = pending;
+      signal.addEventListener("abort", cancel, { once: true });
+      return;
+    }
+    run();
+  }, [displayIds, stableTailStartIndex, scrollerElement, beginExplicitNavigation, firstItemIndex, layout]);
 
   const api = useMemo<MessageScrollerCoreApi>(() => ({
     pinned,
@@ -276,7 +322,8 @@ export function MessageScrollerCore({
   const virtuoso = (
     <Virtuoso<string, MessageScrollerCoreContext>
       id={scrollId}
-      ref={virtuosoRef}
+      ref={attachVirtualizer}
+      itemsRendered={onItemsRendered}
       scrollerRef={attachScroller}
       data={virtualizedIds}
       context={context}
