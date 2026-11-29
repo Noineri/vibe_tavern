@@ -23,14 +23,22 @@ function changesVisibleText(record: MutationRecord): boolean {
   const element = record.target instanceof Element ? record.target : record.target.parentElement;
   return !element?.closest(EXCLUDED);
 }
-function selectedText(body: HTMLElement): string | null {
+function selectedRange(body: HTMLElement): { text: string; range: Range } | null {
   const selection = body.ownerDocument.getSelection();
   if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
   if (range.collapsed || !body.contains(range.startContainer) || !body.contains(range.endContainer)) return null;
   for (const element of body.querySelectorAll(EXCLUDED)) if (range.intersectsNode(element)) return null;
   const text = selection.toString();
-  return text.trim() === "" ? null : text;
+  return text.trim() === "" ? null : { text, range };
+}
+/** A long selection may end off-screen: prefer its last visible line, never
+ * the containing message/footer. Re-measure the native range on layout changes. */
+function selectionAnchorRect(range: Range): DOMRect {
+  const rects = Array.from(range.getClientRects());
+  const view = range.startContainer.ownerDocument?.defaultView;
+  const visible = rects.filter((rect) => !view || (rect.bottom >= 0 && rect.top <= view.innerHeight && rect.right >= 0 && rect.left <= view.innerWidth));
+  return visible.at(-1) ?? rects.at(-1) ?? range.getBoundingClientRect();
 }
 
 /** ONE explicit rendered body, never raw Markdown or an implicit full message.
@@ -46,7 +54,10 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
   const actionRef = useRef<HTMLButtonElement>(null);
   const armedRef = useRef(false);
   const consumedRef = useRef(false);
-  type Candidate = { authority: typeof authority; value: SidechatQuoteInput };
+  type Candidate = {
+    authority: typeof authority; value: SidechatQuoteInput; range: Range;
+    anchor: { contextElement: HTMLElement; getBoundingClientRect: () => DOMRect };
+  };
   const candidateRef = useRef<Candidate | null>(null);
   const [candidate, setCandidate] = useState<Candidate | null>(null);
   const clear = () => {
@@ -66,15 +77,21 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
       if (activeRef.current !== authority || currentRef.current !== authority || !authority.eligible || !visibleBody(body)) { clear(); return; }
       const focus = doc.activeElement;
       if (focus instanceof Element && focus.matches('input,textarea,select,[contenteditable="true"]') && !body.contains(focus)) { clear(); return; }
-      const text = selectedText(body);
-      if (text === null) {
+      const selected = selectedRange(body);
+      if (selected === null) {
         consumedRef.current = false;
         if (!armedRef.current && !actionRef.current?.contains(doc.activeElement)) clear();
         return;
       }
       if (consumedRef.current) return;
-      if (candidateRef.current?.authority === authority && candidateRef.current.value.text === text) return;
-      const next = { authority, value: Object.freeze({ text, label: authority.label, source: authority.source }) };
+      const { text, range } = selected;
+      const previous = candidateRef.current;
+      if (previous?.authority === authority && previous.value.text === text
+        && previous.range.startContainer === range.startContainer && previous.range.startOffset === range.startOffset
+        && previous.range.endContainer === range.endContainer && previous.range.endOffset === range.endOffset) return;
+      const capturedRange = range.cloneRange();
+      const next = { authority, value: Object.freeze({ text, label: authority.label, source: authority.source }), range: capturedRange,
+        anchor: { contextElement: body, getBoundingClientRect: () => selectionAnchorRect(capturedRange) } };
       candidateRef.current = next; setCandidate(next);
     };
     refreshRef.current = refresh;
@@ -88,6 +105,9 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
       }
     };
     const keyboard = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && candidateRef.current?.authority === authority) {
+        consumedRef.current = true; clear();
+      }
       if (event.shiftKey && /^(Arrow|Home|End|Page)/.test(event.key)) consumedRef.current = false;
     };
     doc.addEventListener("selectionchange", refresh);
@@ -119,8 +139,11 @@ export function useMessageQuoteSelection({ bodyRef, eligible, scopeKey, source, 
       doc.removeEventListener("focusin", focus); doc.removeEventListener("pointerdown", pointer); doc.removeEventListener("pointercancel", clear);
     };
   }, [authority, bodyRef]);
+  const visibleCandidate = candidate?.authority === authority && eligible ? candidate : null;
+  const anchorRef = useMemo(() => ({ current: visibleCandidate?.anchor ?? null }), [visibleCandidate]);
   return {
-    candidate: candidate?.authority === authority && eligible ? candidate.value : null,
+    candidate: visibleCandidate?.value ?? null,
+    anchorRef,
     actionRef,
     armAction: () => { refreshRef.current(); armedRef.current = candidateRef.current !== null; },
     take: (): SidechatQuoteInput | null => {

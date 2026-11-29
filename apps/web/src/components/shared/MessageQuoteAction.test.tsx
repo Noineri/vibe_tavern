@@ -11,7 +11,7 @@ import { useMessageQuoteSelection } from "./use-message-quote-selection.js";
 // 6 stable captured-value/action states; 7 no DB/provider/expensive setup.
 useDomEnv({ failOnNetwork: true });
 installI18nContextSeam();
-const { act, fireEvent, render } = await import("@testing-library/react");
+const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
 afterEach(() => { act(() => document.getSelection()?.removeAllRanges()); });
 afterAll(() => { act(() => document.getSelection()?.removeAllRanges()); });
 function fixture(eligible = true) {
@@ -54,6 +54,36 @@ it("consumption does not recreate an action on keyboard release/native copy; a n
   fireEvent.keyUp(document.body, { key: "Enter" }); fireEvent.keyUp(document.body, { key: "c", ctrlKey: true });
   expect(h.queryByRole("button", { name: "sidechat_quote_selection" })).toBeNull();
   expect(h.onQuote).toHaveBeenCalledTimes(1);
+  fireEvent.pointerDown(h.getByTestId("body")); h.select();
+  expect(h.getByRole("button", { name: "sidechat_quote_selection" })).toBeDefined();
+});
+it("floats outside message layout without stealing focus, collapsing selection or replacing the native menu", async () => {
+  const h = fixture(); const body = h.getByTestId("body");
+  body.tabIndex = 0; act(() => body.focus()); h.select();
+  const selected = document.getSelection()!.toString();
+  await waitFor(() => {
+    const action = h.getByRole("button", { name: "sidechat_quote_selection" });
+    expect(h.container.contains(action)).toBe(false);
+    expect(action.closest("[data-radix-popper-content-wrapper]")?.getAttribute("style")).toContain("position: fixed");
+    expect(document.activeElement).toBe(body);
+  });
+  expect(document.getSelection()!.toString()).toBe(selected);
+  const nativeMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  body.dispatchEvent(nativeMenu); expect(nativeMenu.defaultPrevented).toBe(false);
+  const action = h.getByRole("button", { name: "sidechat_quote_selection" });
+  expect(action.closest('[role="dialog"]')).toBeNull();
+  act(() => action.focus());
+  const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+  action.dispatchEvent(tab); expect(tab.defaultPrevented).toBe(false);
+  expect(h.onQuote).not.toHaveBeenCalled();
+});
+it("Escape dismisses the floating action without reviving it on release or native copy", async () => {
+  const h = fixture(); h.select(); const selected = document.getSelection()!.toString();
+  fireEvent.keyDown(h.getByRole("button", { name: "sidechat_quote_selection" }), { key: "Escape" });
+  await waitFor(() => expect(h.queryByRole("button", { name: "sidechat_quote_selection" })).toBeNull());
+  fireEvent.keyUp(document.body, { key: "Escape" }); fireEvent.keyUp(document.body, { key: "c", ctrlKey: true });
+  expect(h.queryByRole("button", { name: "sidechat_quote_selection" })).toBeNull();
+  expect(document.getSelection()!.toString()).toBe(selected); expect(h.onQuote).not.toHaveBeenCalled();
   fireEvent.pointerDown(h.getByTestId("body")); h.select();
   expect(h.getByRole("button", { name: "sidechat_quote_selection" })).toBeDefined();
 });

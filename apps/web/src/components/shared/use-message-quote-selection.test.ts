@@ -1,18 +1,28 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, spyOn } from "bun:test";
 import { createElement, useRef } from "react";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { useMessageQuoteSelection } from "./use-message-quote-selection.js";
 import type { SidechatQuoteSource } from "../../lib/sidechat-quote.js";
 
 // L1: 1 relative imports/no paths; 2 document Selection cleared afterEach and
-// listener/observer teardown exercised, no globals/env/registry/i18n patches;
+// listener/observer teardown exercised; range geometry spies restore after each
+// case and afterAll; no env/registry/i18n patches;
 // 3 real synchronous Selection + settled observer assertions, no sleeps; 4 no
 // OS/path/order assumptions; 5 real hook/browser DOM seam, no mock.module;
 // 6 snapshots/terminal cleanup, not transient frames; 7 no DB/provider/heavy IO.
 useDomEnv({ failOnNetwork: true });
 const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
-afterEach(() => { act(() => document.getSelection()?.removeAllRanges()); });
-afterAll(() => { act(() => document.getSelection()?.removeAllRanges()); });
+const geometryRestores: Array<() => void> = [];
+function restoreGeometry() { for (const restore of geometryRestores.splice(0)) restore(); }
+afterEach(() => { restoreGeometry(); act(() => document.getSelection()?.removeAllRanges()); });
+afterAll(() => { restoreGeometry(); act(() => document.getSelection()?.removeAllRanges()); });
+function mockRangeRects(getRects: (range: Range) => DOMRect[]) {
+  const spy = spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+    const rects = getRects(this);
+    return Object.assign(rects, { item: (index: number) => rects[index] ?? null });
+  });
+  geometryRestores.push(() => spy.mockRestore());
+}
 const source: SidechatQuoteSource = { kind: "rp", chatId: "chat", branchId: "branch", messageId: "message", variantId: "v2" };
 function fixture() {
   let selection!: ReturnType<typeof useMessageQuoteSelection>;
@@ -47,6 +57,27 @@ function textOf(node: HTMLElement): Text {
   const first = node.firstChild;
   if (!(first instanceof Text)) throw new Error("Fixture needs a text node"); return first;
 }
+it("anchors to the last visible selection fragment and rereads geometry without rewriting its frozen value", () => {
+  const rects = [new DOMRect(10, 20, 120, 18), new DOMRect(10, 40, 180, 18), new DOMRect(10, window.innerHeight + 40, 160, 18)];
+  mockRangeRects(() => rects);
+  const h = fixture(); select(textOf(h.getByTestId("first")), undefined, 6, 10);
+  const frozen = h.state().candidate; const anchor = h.state().anchorRef.current;
+  expect(anchor?.contextElement).toBe(h.getByTestId("body"));
+  expect(anchor?.getBoundingClientRect()).toBe(rects[1]);
+  rects[1] = new DOMRect(20, 60, 180, 18);
+  expect(anchor?.getBoundingClientRect()).toBe(rects[1]); expect(h.state().candidate).toBe(frozen);
+  act(() => { h.state().take(); }); expect(h.state().anchorRef.current).toBeNull();
+});
+it("a new selection of identical text replaces its virtual anchor rather than sticking to the old occurrence", () => {
+  mockRangeRects((range) => [new DOMRect(range.startOffset * 10, 40, 10, 18)]);
+  const h = fixture(); const text = textOf(h.getByTestId("first"));
+  const first = text.data.indexOf("i"); const next = text.data.lastIndexOf("i"); expect(next).toBeGreaterThan(first);
+  select(text, text, first, first + 1); const old = h.state().anchorRef.current;
+  expect(old?.getBoundingClientRect().x).toBe(first * 10);
+  select(text, text, next, next + 1);
+  expect(h.state().candidate?.text).toBe("i"); expect(h.state().anchorRef.current).not.toBe(old);
+  expect(h.state().anchorRef.current?.getBoundingClientRect().x).toBe(next * 10);
+});
 it("captures exactly Selection.toString across inline nodes/paragraphs, with frozen source and label", () => {
   const h = fixture(); const first = h.getByTestId("first"); const second = h.getByTestId("second");
   select(textOf(first), textOf(second), 6, 6);
