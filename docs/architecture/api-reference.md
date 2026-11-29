@@ -1372,9 +1372,15 @@ The thread wire's `todo` is REQUIRED (`CopilotTodoItem[]`, `[]` = no checklist y
 ### Stream
 
 `POST /api/experience-copilot/:threadId/stream` — **Response:** `text/event-stream` with numbered event IDs.
-Events include `text-delta`, `reasoning-delta`, `tool-call`, `tool-result`, `reasoning-done`, `finish`, `abort`, `error`; the shared transport keeps its heartbeat during long thinking.
+Events include `user-message-saved`, `text-delta`, `reasoning-delta`, `tool-call`, `tool-result`, `reasoning-done`, `finish`, `abort`, `error`; the shared transport keeps its heartbeat during long thinking.
 Client disconnect only unsubscribes; the server completes and persists the turn.
 A competing start returns 409 `{ error: string, code: "AGENT_RUN_ACTIVE" }` before SSE.
+
+`user-message-saved` carries `{ messageId: string }` for the actual committed new user row, after its accepted append and before model assembly/provider generation; answer and regenerate modes append no user row and emit no such receipt.
+The receipt remains valid if generation later fails, returns no text or is stopped; assistant completion and the Stop HTTP acknowledgement are not saved-input receipts.
+Replay may carry an existing producer's receipt, but following that run cannot acknowledge another caller's input; clients must bind confirmation to their own accepted request and frozen batch.
+Missing acknowledgement does not prove that persistence failed, including a durable append whose acknowledgement was lost; timeout/network/5xx ambiguity or retained-persistence markers without the actual row identity must not be treated as retry-safe.
+Selected-text quotes use ordinary `content`, not a new quote/source/ticket wire field, and the complete serialized labels, escaping, separators, quote bodies and typed draft share its existing 50,000-Unicode-code-point schema ceiling without truncation.
 
 | Endpoint | Body/query | Response |
 |---|---|---|
@@ -1388,7 +1394,7 @@ The log remains until the thread's next start or process restart; a new browser 
 Producers persist finalized buffer proposals and their review base/progress before terminal delivery, even without a subscriber; no-proposal turns leave an existing review intact.
 These review routes cover the mini-app and script buffers; record proposals retain their existing explicit apply/reject endpoints.
 
-**Body** (exactly one of `content` / `answer`):
+**Body** (exactly one turn mode: new `content` and/or `attachments`, `answer`, or `regenerate: true`; file-only input may omit `content`):
 
 ```json
 {
@@ -1543,6 +1549,33 @@ The additive paged reads the virtualized agent feed rides (AFP, release 1.5.1); 
 **Feed response** — `{ threadId, historyEpoch, head, range{oldest,newest}, messages[], events[], hasOlder, hasNewer, cursors{before,after}, boundary }`: legacy per-message wire rows, TEXT-FREE event summaries (kind, ordering/placement, counts, frozen labels, `detailAvailable`) in the same logical range as the messages (event-only intervals and trailing events included), coverage flags equivalent to the adjacent cursors, and a boundary block with partial-turn flags, turn opener, split tool pairs, thread-scoped last user and digest coverage facts (the loaded/unloaded/dangling anchor tri-state) so a cut page never corrupts turn state. A typed 409 `AGENT_FEED_STALE_WINDOW` (current `historyEpoch` in the body) answers a cursor whose epoch died under an invalidating write — the client revalidates instead of restarting silently; a malformed/foreign cursor is a 400; a missing thread is a 404.
 
 **Detail query** — the immutable frozen body of ONE event, scoped to its owning thread, paged: first request (no cursor) returns the first `50` items plus `nextCursor`; each continuation echoes that cursor for the next slice. Responses carry the event's epoch/version; a 409 `AGENT_EVENT_CURSOR_STALE` names the current epoch, 404/422 cover missing/wrong-thread and corrupt sources. Frozen snapshots are exact history — editing, swiping or deleting the RP source never rewrites them.
+
+### Selected-sidechat transcript search
+
+`GET /api/agent/threads/:threadId/search` searches persisted user/assistant content in exactly one owned `sidechat-ooc` session, including an archived session or inactive branch without activating it.
+Tool/reasoning/digest rows, frozen RP/context-event payloads and attachment bodies are excluded; this read is not the model-facing `search_context` tool and cannot create sessions, generate or search RP/global history.
+The route inherits the app's origin/mobile-auth boundary; a transport `token` is consumed separately and never forwarded as business scope.
+Contracts are `packages/api-contracts/src/schemas/sidechat-search-schema.ts`, with the sole grammar/canonical predicate in `packages/domain/src/sidechat-search-query.ts`.
+
+| Query | Contract |
+|---|---|
+| `q` | Required raw query, at most 256 Unicode code points including syntax; at least 3 code points in the whole decoded search text, not per word |
+| `before` | Optional opaque continuation from `nextCursor`, at most 8192 characters; never an offset or a client-authored owner/query/head |
+| `limit` | Optional digit-string page limit, 1..100, default 30; invalid values are rejected rather than clamped |
+
+Whitespace-separated words and ASCII-double-quoted phrases are literal AND infixes that must all occur in one stored message, independent of word boundaries; `moon` matches `moonlight`.
+`red moon` accepts the two terms anywhere in that message, while `"red moon"` requires their exact contiguous phrase; a doubled quote inside a phrase represents one literal quote, as in `"say ""hi"""`.
+Matching uses locale-independent Unicode lowercase only, with no stemming, accent/yo folding, Unicode normalization, stop-word removal or FTS/operator syntax; malformed/empty phrases are refused rather than broadened.
+Short words remain real terms, and a query containing only short terms can require explicit bounded continuation even when one page has zero hits.
+
+The response is `{ threadId, historyEpoch, head, results, hasMore, nextCursor, scanComplete }`, newest-first in canonical message order.
+Each result is `{ messageId, role, createdAt, position, snippet, matches }`, with `role: "user" | "assistant"`, a bounded plain-text snippet (protocol ceiling 512 code points), and half-open UTF-16 `{ start, end }` ranges into that exact snippet that never split a surrogate pair.
+No full body, reasoning, hidden source metadata or rendered HTML is returned; the client renders plain text and merges overlapping highlight ranges.
+The continuation binds thread, parsed query, epoch, frozen eligible head and last examined candidate; suffix appends remain outside that snapshot, and bounded work resumes explicitly rather than silently restarting or scanning the whole thread.
+`scanComplete: false` means that snapshot still has unchecked candidates, not "no matches": it retains `hasMore: true` plus `nextCursor`, even for an empty result page.
+Request/schema/malformed or foreign cursor errors are HTTP 400; missing/ineligible or invalidly owned threads are HTTP 404; an invalidated snapshot is exactly HTTP 409 `{ error: string, code: "SIDECHAT_SEARCH_STALE", historyEpoch: number }`, requiring explicit refresh.
+Search uses transactional FTS5 trigram candidate acceleration plus the canonical literal predicate, never raw user FTS syntax; `rebuildSearchIndex` is atomic store maintenance, not another HTTP route or a client fallback.
+Result reveal reuses the feed's bounded `aroundMessageId` operation and revalidates the actual loaded body before claiming a landing, without downloading full history or inferring a nearby message.
 
 ### Record proposals (apply / reject)
 

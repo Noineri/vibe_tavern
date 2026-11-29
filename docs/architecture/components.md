@@ -58,6 +58,9 @@
 | `<AnimatedDisclosure>` | abrupt conditional body mounts | `AnimatedDisclosure.tsx` | Shared height/opacity open and exit; optional clamped `expandedHeight` and `transition` for resizable bodies |
 | `<ScrollArea>` | Custom-chrome scroll regions | `scroll-area.tsx` | Base UI native viewport with themed overlay chrome: 3px-at-rest thumbs (thin) expanding to 5px over an invisible wider grab lane, static 8px (regular), vertical/horizontal/biaxial via `orientation` |
 | `<AgentFeedScroller>` | Agent virtual-feed scroll chrome | `agent-shell/agent-feed-scroller.tsx` | Store-free core adapter: Virtuoso and the shared thin lane use one viewport, without the RP story rail |
+| `<MessageQuoteAction>` + `useMessageQuoteSelection` | Per-message selected-text quote controls | `MessageQuoteAction.tsx` + `use-message-quote-selection.ts` | Native-copy-safe action over a caller-owned eligible body, never a whole-message fallback |
+| `<SidechatSearch>` | Selected-session transcript search | `agent-shell/SidechatSearch.tsx` | Bounded inline SearchInput/results/continuation surface, using the existing transcript navigation owner |
+| `<SidechatQuoteDrafts>` | Pending selection-quote preview | `agent-shell/SidechatQuoteDrafts.tsx` | Frozen literal inspector and independent removal, desktop popover / mobile BottomSheet |
 | `<ChatScrollRail>` / `<ScrollRail>` | Transcript native scrollbar | `chat/scroll-rail.tsx` | Shared RP/Co-Author story map: quiet thread, hover previews, desktop jumps/drag and mobile edge scrub |
 
 ---
@@ -129,7 +132,30 @@ Since AFP-14 the same list also renders the PAGED feed: hosts whose transport ca
 With loaded rows, the adapter mounts this feedback through `MessageScrollerCore.renderHeader(api)`, inside Virtuoso's measured normal-flow header, so the quiet centered text actions scroll with the transcript instead of reserving a toolbar beneath the chat header.
 The header component is hoisted and receives content through context, preserving its DOM and pending prepend navigation through loading, errors and spacer changes; it is not a render row and does not affect `firstItemIndex`.
 Frozen context events arrive as text-free summaries; `AgentEventDetail` (inside an OPEN disclosure only) pages immutable detail slices through the one shared bounded cache `agent-event-detail-cache.ts` (32 entries / 2 MiB, coalesced, unobserved eviction), retaining only continuation cursors plus their epoch in row UI state.
-Browser find still cannot search unmounted rows — whole-thread search and quoting stay in `SIDECHAT_SEARCH_QUOTES_PLAN`.
+Browser find still cannot search unmounted rows; selected-session transcript search and quote composition are the opt-in sidechat surfaces below, not an expansion of the feed scroller's responsibilities.
+
+## Message Selection Quotes
+
+**Files:** `use-message-quote-selection.ts`, `MessageQuoteAction.tsx`.
+The hook receives the caller's actual body ref, eligibility, scope identity, source and label; it accepts one noncollapsed native range wholly inside that visible body and snapshots its exact `Selection.toString()`.
+Controls, editors, inert/hidden neighbors, media and `data-quote-exclude` regions are not quote bodies, and a missing or stale range never falls back to the whole message.
+`MessageQuoteAction` takes `selection` and `onQuote`; its compact action uses the hook's `actionRef`, `armAction` and final `take()` revalidation before passing the selected `SidechatQuoteInput` to the caller.
+Consuming an intent does not clear native selection or copy behavior; an old consumed range cannot revive on key release/copy, while a deliberate new pointer or Shift-navigation selection may quote again.
+RP and persisted sidechat wrappers own saved-row/selected-variant/live/edit eligibility and destination authority rather than putting those rules into a second selection implementation.
+
+## Sidechat Search and Quote Drafts
+
+**Files:** `agent-shell/SidechatSearch.tsx`, `agent-shell/SidechatQuoteDrafts.tsx`.
+`SidechatSearch` composes the existing `SearchInput`, thin `ScrollArea` and Virtuoso result window inside one bounded inline panel on both desktop and phone.
+Help, validation, loading and reveal feedback share the bounded results viewport; the input, close action, count and explicit continuation/refresh actions remain outside it and reachable, with wrapping authored copy rather than truncation.
+Snippets are plain React text with merged UTF-16 highlight ranges, never Markdown/HTML, and result activation delegates to the existing owned around-message navigation bridge.
+`SidechatQuoteDrafts` reads immutable quote-store snapshots; source labels wrap, only the identification excerpt ellipsizes, and each quote has separate inspect/remove controls.
+The desktop Radix popover and mobile `BottomSheet` share one literal-text inspector with a bounded thin scroll area and reachable footer, using the captured parent portal across breakpoint changes.
+In these search/quote surfaces, only the actual quoted text has a semantic left rule; result/status/error/quote-chip chrome uses restrained frames, readable copy and appropriate icons, never isolated decorative strokes.
+Existing ask/error cards' outer accent frames are unaffected.
+The composers' shared `AgentComposerAttachedRow` bounds content-aware strips while keeping context pins, whole variants and files independent; hosts without a content adapter retain their existing strip.
+Waiting-session, next-normal-message, sending and unconfirmed feedback does not create sessions or send, and removing every chip cannot erase a retained unconfirmed-delivery lock.
+The content/save protocol is documented in [Agent Shell](./agent-shell.md#normal-message-tickets-and-saved-input), and the query contract in [API Reference](./api-reference.md#selected-sidechat-transcript-search).
 
 ## Chat Navigation Rail
 

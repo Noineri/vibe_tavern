@@ -36,6 +36,8 @@
 	"sidechat_search_incomplete": "Only part of the session has been searched. Continue explicitly to check older messages.",
 	"sidechat_search_empty": "No matches in this session.",
 	"sidechat_search_count": "Loaded: {count}",
+	"sidechat_search_count_one": "Loaded: {count}",
+	"sidechat_search_count_other": "Loaded: {count}",
 	"sidechat_search_continue": "Search further",
 	"sidechat_search_refresh": "Refresh search",
 	"sidechat_search_revealing": "Opening the message…",

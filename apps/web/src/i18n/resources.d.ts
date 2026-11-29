@@ -3522,6 +3522,8 @@ export default interface Resources {
     "sidechat_search_close": "Close search",
     "sidechat_search_continue": "Search further",
     "sidechat_search_count": "Loaded: {count}",
+    "sidechat_search_count_one": "Loaded: {count}",
+    "sidechat_search_count_other": "Loaded: {count}",
     "sidechat_search_empty": "No matches in this session.",
     "sidechat_search_empty_phrase": "An exact phrase cannot be empty.",
     "sidechat_search_help": "At least 3 characters in the whole query. Words match anywhere in one message; use double quotes for an exact phrase. RP snapshots are excluded.",
