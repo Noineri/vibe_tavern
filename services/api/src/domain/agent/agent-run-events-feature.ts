@@ -1,6 +1,7 @@
 /** BR-1c: global lifecycle SSE and the current run list, over one server registry.
  * Follows quota-feature's subscribe-before-ready contract; writes are serialized
- * and every connection owns its cleanup, never the underlying agent execution. */
+ * and every connection owns its cleanup, never the underlying agent execution.
+ * forks: 1 — api/routes/model-oracle.ts (createModelOracleFeature). */
 import { streamSSE } from "hono/streaming";
 import type { AgentRunOwner, AgentRunSummary } from "@vibe-tavern/domain";
 import type { FeatureModule } from "../../shared/feature-module.js";

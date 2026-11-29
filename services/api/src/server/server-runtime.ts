@@ -38,6 +38,8 @@ import { QuotaService } from "../domain/quota/quota-service.js";
 import { createQuotaFeature } from "../domain/quota/quota-feature.js";
 import { createAgentRunEventsFeature } from "../domain/agent/agent-run-events-feature.js";
 import { RuntimeApiAdapter } from "../api/adapters/runtime-api-adapter.js";
+import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
+import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
 import { createAiAssistantFeature } from "../domain/ai-assistant/ai-assistant-feature.js";
 import { createRuntimeStore } from "../runtime/session/session-runtime-store.js";
@@ -95,6 +97,8 @@ import { runStartupFileChecks } from "./startup-checks.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
 export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
+/** Same keepalive cadence as the source agent-run events transport. */
+export const MODEL_ORACLE_HEARTBEAT_MS = 15_000;
 
 /**
  * Everything needed to build the live Hono application: data dirs, startup
@@ -415,6 +419,11 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });
 	features.register(agentRunEventsFeature);
 	addRuntimeTeardown(() => agentRunEventsFeature.deactivate());
+	const modelOracleFeature = createModelOracleFeature({
+		api: new ModelOracleAdapter(modelOracle), heartbeatMs: MODEL_ORACLE_HEARTBEAT_MS,
+	});
+	features.register(modelOracleFeature);
+	addRuntimeTeardown(() => modelOracleFeature.deactivate());
 
 	// Provider quota poller — automatic, per-profile, no manual refresh surface.
 	// Started after the feature registry so its events have subscribers.
