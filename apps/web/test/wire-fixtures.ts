@@ -15,9 +15,9 @@
  * callers override with their own `brandId<…>` values when a pin needs a
  * specific id.
  */
-import { brandId, normalizeAutoSummaryConfig, normalizeInsightsConfig, normalizeObjectiveState, REGEX_PLACEMENT, REGEX_SUBSTITUTE } from "@vibe-tavern/domain";
+import { brandId, IMAGE_DESCRIPTION_MODE, normalizeAutoSummaryConfig, normalizeInsightsConfig, normalizeObjectiveState, REGEX_PLACEMENT, REGEX_SUBSTITUTE } from "@vibe-tavern/domain";
 import { MODEL_ORACLE_DEFAULTS } from "@vibe-tavern/domain";
-import type { AssemblePromptResponse, Attachment, ChatBranch, ChatBranchId, CharacterId, ChatId, MessageId, MessageVariantId, PromptPresetDto, RegexPresetId } from "@vibe-tavern/domain";
+import type { AssemblePromptResponse, Attachment, ChatBranch, ChatBranchId, CharacterId, ChatId, ImageDescriptionSelection, ImageDescriptionTarget, MessageId, MessageVariantId, PromptPresetDto, RegexPresetId } from "@vibe-tavern/domain";
 import type { AppCharacter, AppMessage, AppSnapshot, ChatListItem, LoreEntryRecord, LorebookRecord, PersonaRecord, ProviderProfileRecord, RegexPresetRecord, ScriptRecord, UiSettingsRecord } from "../src/api/types.js";
 import type { TtsProfileRecord } from "../src/api/tts-api.js";
 import type { SttProfileRecord } from "../src/api/stt-api.js";
@@ -104,6 +104,28 @@ export function wireUiSettings(): UiSettingsRecord {
 		imageDescriptionSetting: null,
 		...MODEL_ORACLE_DEFAULTS,
 		updatedAt: EPOCH,
+	};
+}
+
+/** The exact description target (NI-21/NI-23): one atomic provider-profile +
+ *  model pair. Defaults match `wireProviderProfile`'s id and a cached-model
+ *  slug — override what the pin exercises. */
+export function wireImageDescriptionTarget(overrides: Partial<ImageDescriptionTarget> = {}): ImageDescriptionTarget {
+	return {
+		providerProfileId: "profile-1",
+		model: "vision-model",
+		...overrides,
+	};
+}
+
+/** One adopted selection record (NI-21/NI-23): the policy mode plus the exact
+ *  target — override `target: null` for an explicit clear. The legacy-unset
+ *  state is the plain `null` sentinel `wireUiSettings()` already carries. */
+export function wireImageDescriptionSelection(overrides: Partial<ImageDescriptionSelection> = {}): ImageDescriptionSelection {
+	return {
+		mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+		target: wireImageDescriptionTarget(),
+		...overrides,
 	};
 }
 
