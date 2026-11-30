@@ -709,3 +709,12 @@ export { MAX_USER_THEME_BYTES, USER_THEME_SLUG_PATTERN, userThemeSlugSchema, upl
 export type { UploadUserTheme, UserThemeSummary, UserTheme } from "./user-theme-schema.js";
 export { diagnosticsSelectionSchema, diagnosticsPreviewRequestSchema, diagnosticsZipRequestSchema } from "./diagnostics-schema.js";
 export type { DiagnosticsSelectionInput, DiagnosticsPreviewRequest, DiagnosticsZipRequest } from "./diagnostics-schema.js";
+// The image-description setting's record types stay domain-owned
+// (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`
+// from @vibe-tavern/domain) — the schemas are annotated with them, so only the
+// schemas are exported here; no parallel wire type vocabulary.
+export {
+  imageDescriptionTargetSchema,
+  imageDescriptionSelectionSchema,
+  imageDescriptionSettingSchema,
+} from "./image-description-settings-schema.js";
