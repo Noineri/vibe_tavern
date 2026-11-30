@@ -8,6 +8,7 @@ import type {
   AppDb,
   ChatAgentSettingsStore,
   ChatStore,
+  UiSettingsStore,
 } from "@vibe-tavern/db";
 import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot-adapter.js";
 import { makeExperienceCopilotStore } from "./copilot-test-builders.js";
@@ -119,6 +120,10 @@ function makeAdapter(store: ExperienceCopilotStore): ExperienceCopilotAdapter {
       scripts,
       agentKindSettings,
       chatAgentSettings: strictTestDouble<ChatAgentSettingsStore>({}, "chatAgentSettings (construction ref)"),
+      // NI-33: the ctor eagerly reads `stores.uiSettings` for the explicit
+      // describe's image-description operation — same construction-ref
+      // class as the two above; the exercised paths never call it.
+      uiSettings: strictTestDouble<UiSettingsStore>({}, "uiSettings (construction ref)"),
       db: strictTestDouble<AppDb>({}, "db (construction ref)"),
       chats: strictTestDouble<ChatStore>({}, "chats (construction ref)"),
     },

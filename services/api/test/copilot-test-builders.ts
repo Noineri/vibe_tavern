@@ -25,6 +25,7 @@ import type {
 	Persona,
 	ScriptRow,
 	StoreContainer,
+	UiSettingsStore,
 } from "@vibe-tavern/db";
 import {
 	type StoredProviderProfileRecord,
@@ -75,6 +76,12 @@ export function makeCopilotStores(
 				strictTestDouble<ChatAgentSettingsStore>({}, "copilot stores.chatAgentSettings (construction ref)"),
 			chats:
 				provided.chats ?? strictTestDouble<ChatStore>({}, "copilot stores.chats (construction ref)"),
+			// NI-33: the ctor eagerly reads `stores.uiSettings` for the explicit
+			// describe's image-description operation — same construction-ref
+			// class as the two above; the exercised paths never call it.
+			uiSettings:
+				provided.uiSettings ??
+				strictTestDouble<UiSettingsStore>({}, "copilot stores.uiSettings (construction ref)"),
 			db: (provided.db ?? null) as AppDb,
 		},
 		"ExperienceCopilotAdapter stores",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { createDb, ExperienceCopilotStore, type StoreClock, type StoreIdGenerator, type StoreContainer, type CopilotContextMetrics, type AppDb, type ChatAgentSettingsStore, type ChatStore } from "@vibe-tavern/db";
+import { createDb, ExperienceCopilotStore, type StoreClock, type StoreIdGenerator, type StoreContainer, type CopilotContextMetrics, type AppDb, type ChatAgentSettingsStore, type ChatStore, type UiSettingsStore } from "@vibe-tavern/db";
 import { ExperienceCopilotAdapter } from "../src/api/adapters/experience-copilot-adapter.js";
 import { PRESET_LINK_NOT_CHAT_OWNED_CODE } from "../src/domain/sidechat/preset-link-guard.js";
 import { isDomainError, type DomainError } from "../src/shared/errors.js";
@@ -37,6 +37,10 @@ async function setup() {
     {
       experienceCopilot: store,
       chatAgentSettings: strictTestDouble<ChatAgentSettingsStore>({}, "chatAgentSettings (construction ref)"),
+      // NI-33: the ctor eagerly reads `stores.uiSettings` for the explicit
+      // describe's image-description operation — same construction-ref
+      // class as the two above; the exercised paths never call it.
+      uiSettings: strictTestDouble<UiSettingsStore>({}, "uiSettings (construction ref)"),
       db: strictTestDouble<AppDb>({}, "db (construction ref)"),
       chats: strictTestDouble<ChatStore>({}, "chats (construction ref)"),
     },

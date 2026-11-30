@@ -202,6 +202,10 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
       db: stores.db,
       store: stores.experienceCopilot,
       providers: providerProfileService,
+      // NI-33: the explicit describe resolves its frozen image-description
+      // operation from the persisted global setting (required dep — an
+      // adopted target is unreadable without it).
+      uiSettings: stores.uiSettings,
       assetLoader: attachmentAssetLoader,
       cleanup: attachmentAssetCleanup,
       execute: attachmentSummaryExecutor,

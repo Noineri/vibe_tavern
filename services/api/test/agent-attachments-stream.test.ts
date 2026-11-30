@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn, test } from 'bun:test';
 import type { LanguageModel, ModelMessage } from 'ai';
 import { createStoreContainer, deleteCopilotTurn } from '@vibe-tavern/db';
-import type { Attachment } from '@vibe-tavern/domain';
+import type { Attachment, ImageDescriptionSetting } from '@vibe-tavern/domain';
 import { isAgentContentTurn, storeMessagesToHistory, streamAgentTurn, type AgentStreamDeps, type AgentStreamSeams, type AgentStreamStore, type AgentTurnRequest } from '../src/domain/agent/agent-stream.js';
 import * as vision from '../src/infrastructure/ai/vision-gate.js';
 import { makeStreamTextDouble, type FakeStreamTextTurn, type StreamTextCall, type StreamTextPart } from './provider-boundary-test-builders.js';
@@ -27,10 +27,17 @@ afterAll(restore);
 const image: Attachment = { id: 'image', assetId: 'image-asset', type: 'image', name: 'a.png', mimeType: 'image/png', sizeBytes: 4 };
 const file: Attachment = { id: 'file', assetId: 'file-asset', type: 'file', name: 'notes.md', mimeType: 'text/markdown', sizeBytes: 12, tokenCount: 1200 };
 const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-async function fixture(hasVision = false, visionModel: string | null = null) {
+async function fixture(hasVision = false, visionModel: string | null = null, policy?: (targetProfileId: string) => ImageDescriptionSetting) {
   const dataRoot = await mkdtemp(join(tmpdir(), 'vt-agent-attachments-stream-'));
   const stores = await createStoreContainer(':memory:', dataRoot);
   const profile = await stores.providers.create({ name: 'Test', providerPreset: 'openai_compat', endpoint: 'https://provider.invalid/v1', defaultModel: 'model', proxyMode: 'direct' });
+  let targetId: string | null = null;
+  let setting: ImageDescriptionSetting | null = null;
+  if (policy) {
+    const target = await stores.providers.create({ name: 'Describe target', providerPreset: 'openai_compat', endpoint: 'https://target.invalid/v1', defaultModel: 'unused-target-model', proxyMode: 'direct' });
+    targetId = target.id;
+    setting = policy(target.id);
+  }
   const thread = await stores.experienceCopilot.startNewSession('script');
   const store = stores.experienceCopilot;
   let captured: ModelMessage[] = [];
@@ -39,7 +46,12 @@ async function fixture(hasVision = false, visionModel: string | null = null) {
     return { parts: [{ type: 'text-delta', id: 'aas-fake', text: 'Reply' } satisfies StreamTextPart] };
   });
   const loader = mock(async (id: string): Promise<Buffer | null> => id === 'file-asset' ? Buffer.from('Whole file\nLast line\n') : bytes);
-  const resolveVisionAssets = mock(async () => ({ cachedModels: [{ modelSlug: 'model', capabilities: { vision: hasVision } }], visionModel, assetLoader: loader }));
+  const resolveVisionAssets = mock(async () => ({
+    cachedModels: [{ modelSlug: 'model', capabilities: { vision: hasVision } }],
+    visionModel, assetLoader: loader,
+    imageDescriptionProfiles: stores.providers,
+    ...(setting !== null ? { imageDescriptionSetting: setting } : {}),
+  }));
   const deps: AgentStreamDeps = {
     store: {
       getById: (id) => store.getById(id), listMessages: (id) => store.listMessages(id),
@@ -67,7 +79,7 @@ async function fixture(hasVision = false, visionModel: string | null = null) {
     for await (const event of streamAgentTurn({ threadId: thread.id, providerProfileId: profile.id, content: 'Look', ...request }, { ...deps, ...overrides }, seams)) events.push(event);
     return events;
   }
-  return { stores, store, thread, deps, seams, run, stream, loader, resolveVisionAssets, messages: () => captured, dataRoot };
+  return { stores, store, thread, deps, seams, run, stream, loader, resolveVisionAssets, messages: () => captured, dataRoot, targetId };
 }
 
 describe('generic agent attachments (CA-4b1)', () => {
@@ -360,4 +372,78 @@ it("legacy no-ID and blank-ID append results never fabricate an acknowledgement 
     expect((await drain(h.turn())).map((event) => event.event)).toEqual(["text-delta", "finish"]);
     expect((await h.rows()).map((row) => row.role)).toEqual(["user", "assistant"]);
   }
+});
+
+// ---------------------------------------------------------------------------
+// NI-33 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rule 9): the generic agent
+// loop's media step honors the shared image-description policy carried by its
+// resolveVisionAssets seam — the same frozen operation the chat send and the
+// real provider-deps wiring use. The vision-description call stays this file's
+// established seam (spied, never fetched); persistence and the one-saved-turn
+// receipt boundaries are asserted at their settled states.
+// ---------------------------------------------------------------------------
+
+describe("image-description policy through the generic loop (NI-33)", () => {
+  const DESCRIBE_TEXT = "Fresh caption";
+  const whenNeededOn = (targetProfileId: string): ImageDescriptionSetting => ({
+    mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" },
+  });
+
+  test("an adopted when-needed target describes through the target pair and persists once per row", async () => {
+    const describe = spyOn(vision, "describeAttachments").mockResolvedValue(new Map([["old-image", DESCRIBE_TEXT], ["image", DESCRIBE_TEXT]]));
+    spies.push(describe);
+    const h = await fixture(false, null, whenNeededOn);
+    const prior = await h.store.appendMessage(h.thread.id, { role: "user", content: "Earlier", attachments: [{ ...image, id: "old-image" }] });
+    expect((await h.run({ attachments: [image] })).map((event) => event.event)).toEqual(["user-message-saved", "text-delta", "finish"]);
+    expect(describe).toHaveBeenCalledTimes(1);
+    expect(describe.mock.calls[0]![1]).toBe("target-model");
+    expect(describe.mock.calls[0]![2]).toMatchObject({ id: h.targetId });
+    expect(JSON.stringify(h.messages())).toContain(DESCRIBE_TEXT);
+    expect(await h.store.findMessageAttachment(prior.id, "old-image")).toEqual({ ...image, id: "old-image", description: DESCRIBE_TEXT });
+    const rows = await h.store.listMessages(h.thread.id);
+    expect(rows.find((row) => row.role === "user" && row.id !== prior.id)?.attachments).toEqual([{ ...image, description: DESCRIBE_TEXT }]);
+  });
+
+  test("a native primary under an adopted setting sends pixels with zero describe calls", async () => {
+    const describe = spyOn(vision, "describeAttachments").mockResolvedValue(new Map());
+    spies.push(describe);
+    const h = await fixture(true, null, whenNeededOn);
+    expect((await h.run({ attachments: [image] })).map((event) => event.event)).toEqual(["user-message-saved", "text-delta", "finish"]);
+    expect(describe).not.toHaveBeenCalled();
+    expect(h.messages()[1]).toEqual({ role: "user", content: [{ type: "text", text: "Look" }, { type: "image", image: bytes, mediaType: "image/png" }] });
+  });
+
+  test("manual only never describes and the loop error explains the mode", async () => {
+    const describe = spyOn(vision, "describeAttachments").mockResolvedValue(new Map());
+    spies.push(describe);
+    const h = await fixture(false, "fallback", (targetProfileId) => ({ mode: "manual_only", target: { providerProfileId: targetProfileId, model: "target-model" } }));
+    const events = await h.run({ attachments: [image] });
+    expect(describe).not.toHaveBeenCalled();
+    expect(events.map((event) => event.event)).toEqual(["user-message-saved", "error"]);
+    expect(JSON.parse(events[1]!.data).message).toContain("Manual only");
+  });
+
+  test("an explicitly cleared target never reactivates the legacy vision model", async () => {
+    const describe = spyOn(vision, "describeAttachments").mockResolvedValue(new Map());
+    spies.push(describe);
+    const h = await fixture(false, "fallback", () => ({ mode: "when_needed", target: null }));
+    const events = await h.run({ attachments: [image] });
+    expect(describe).not.toHaveBeenCalled();
+    expect(events.map((event) => event.event)).toEqual(["user-message-saved", "error"]);
+    expect(JSON.parse(events[1]!.data).message).toContain("No image-description model is available");
+  });
+
+  test("a stale adopted target fails closed instead of describing or redirecting", async () => {
+    const describe = spyOn(vision, "describeAttachments").mockResolvedValue(new Map());
+    spies.push(describe);
+    const h = await fixture(false, "fallback", () => ({ mode: "when_needed", target: { providerProfileId: "deleted-profile", model: "target-model" } }));
+    const events = await h.run({ attachments: [image] });
+    expect(describe).not.toHaveBeenCalled();
+    expect(events.map((event) => event.event)).toEqual(["user-message-saved", "error"]);
+    // The stale target shares the no_target reason kind with an explicit
+    // clear on the send path (the gate's honest copy); the operation's
+    // legacy/adopted/cleared/stale distinction itself is pinned by
+    // image-description-target.test.ts.
+    expect(JSON.parse(events[1]!.data).message).toContain("No image-description model is available");
+  });
 });

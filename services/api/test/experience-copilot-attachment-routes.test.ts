@@ -3,7 +3,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStoreContainer } from '@vibe-tavern/db';
-import type { Attachment } from '@vibe-tavern/domain';
+import type { Attachment, ImageDescriptionSetting } from '@vibe-tavern/domain';
 import { ExperienceCopilotAdapter } from '../src/api/adapters/experience-copilot-adapter.js';
 import type { RuntimeApi } from '../src/api/contract/runtime-api.js';
 import { AssetService } from '../src/domain/asset/asset-service.js';
@@ -11,6 +11,13 @@ import { createProviderProfileService } from '../src/domain/providers/provider-p
 import type { ProviderExecutionInput } from '../src/infrastructure/ai/provider-execution-types.js';
 import { countTokensDefault } from '../src/infrastructure/ai/tokenizer-service.js';
 import { createApp } from '../src/server/app-factory.js';
+import { guardModelDiscovery } from './model-discovery-guard.js';
+
+// TS-7: every fixture seeds capability-bearing cached models for the probed
+// effective model, so no route can fall back to a discovery request; the
+// guards pin that at zero attempts (hostile to <host>/models paths only).
+guardModelDiscovery('provider.invalid');
+guardModelDiscovery('target.invalid');
 
 // T2: real Hono/adapter/store/asset files/profile ladder/shared actions service;
 // only the external model executor is injected. Paths derive from tmpdir/join,
@@ -27,7 +34,7 @@ async function setup(cleanupEnabled = true) {
   const assets = new AssetService(join(root, 'assets'), stores.content);
   const cleanup = mock(async (id: string) => assets.cleanup(id));
   const execute = mock(async (_input: ProviderExecutionInput) => ({ text: '  Short summary.\n' }));
-  const describe = mock(async (attachments: Attachment[]) => new Map(attachments.map((att) => [att.id, '  Fresh description.  '])));
+  const describe = mock(async (attachments: Attachment[], _visionModel?: string, _profile?: { providerPreset: string; endpoint: string; apiKey: string | null }): Promise<Map<string, string>> => new Map(attachments.map((att) => [att.id, '  Fresh description.  '])));
   const adapter = new ExperienceCopilotAdapter(stores, providers, undefined, undefined, undefined,
     (id) => assets.loadBuffer(id), cleanupEnabled ? cleanup : undefined, execute, describe);
   const app = await createApp({ runtime: { experienceCopilot: adapter } as RuntimeApi });
@@ -359,6 +366,79 @@ describe('agent attachment description routes (CA-4g1)', () => {
     expect((await h.app.request(`${base}/regenerate-description`, h.json({ providerProfileId: h.profile.id }))).status).toBe(404);
     expect(h.describe).not.toHaveBeenCalled();
   });
+
+  // ---------------------------------------------------------------------------
+  // NI-33 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rule 9): the explicit agent
+  // describe resolves the SAME frozen operation as the agent send — the
+  // adopted exact pair once the global setting is set, Manual only still
+  // served (rule 5), a missing target the state's honest validation error and
+  // never a redirect. The describe seam is this file's established mock; its
+  // captured (model, profile) args are the address proof.
+  // ---------------------------------------------------------------------------
+  test('an adopted setting routes the explicit describe through the adopted target pair, not the legacy vision model', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
+    const shot = await image(h);
+    const message = await h.seed([shot]);
+    const response = await h.app.request(
+      `http://localhost/api/experience-copilot/${h.thread.id}/messages/${message.id}/attachments/${shot.id}/regenerate-description`,
+      h.json({ providerProfileId: h.profile.id }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ description: 'Fresh description.' });
+    expect(h.describe).toHaveBeenCalledTimes(1);
+    expect(h.describe.mock.calls[0]![1]).toBe('target-model');
+    expect(h.describe.mock.calls[0]![2]).toMatchObject({ id: target.id });
+    expect((await h.stores.experienceCopilot.findMessageAttachment(message.id, shot.id))?.description).toBe('Fresh description.');
+  });
+
+  test('manual only still serves the explicit describe through the adopted target', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'manual_only', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
+    const shot = await image(h);
+    const message = await h.seed([shot]);
+    const response = await h.app.request(
+      `http://localhost/api/experience-copilot/${h.thread.id}/messages/${message.id}/attachments/${shot.id}/regenerate-description`,
+      h.json({ providerProfileId: h.profile.id }),
+    );
+    expect(response.status).toBe(200);
+    expect(h.describe.mock.calls[0]![1]).toBe('target-model');
+    expect(h.describe.mock.calls[0]![2]).toMatchObject({ id: target.id });
+  });
+
+  test('an explicitly cleared target refuses the describe with the honest error instead of the legacy fallback', async () => {
+    const h = await setup();
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: null } satisfies ImageDescriptionSetting });
+    const shot = await image(h);
+    const message = await h.seed([shot]);
+    const response = await h.app.request(
+      `http://localhost/api/experience-copilot/${h.thread.id}/messages/${message.id}/attachments/${shot.id}/regenerate-description`,
+      h.json({ providerProfileId: h.profile.id }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { message: 'No image-description model is available. Set one in Settings → Images.' } });
+    expect(h.describe).not.toHaveBeenCalled();
+  });
+
+  test('a stale adopted target refuses the describe instead of redirecting to the legacy fallback', async () => {
+    const h = await setup();
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: { providerProfileId: 'deleted-profile', model: 'target-model' } } satisfies ImageDescriptionSetting });
+    const shot = await image(h);
+    const message = await h.seed([shot]);
+    const response = await h.app.request(
+      `http://localhost/api/experience-copilot/${h.thread.id}/messages/${message.id}/attachments/${shot.id}/regenerate-description`,
+      h.json({ providerProfileId: h.profile.id }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { message: 'The saved image-description model is no longer available. Set a new one in Settings → Images.' } });
+    expect(h.describe).not.toHaveBeenCalled();
+  });
 });
 
 describe('shell profile image route (CA-4e1)', () => {
@@ -389,5 +469,61 @@ describe('shell profile image route (CA-4e1)', () => {
     const bare = await h.providers.saveProviderProfile({ name: 'Bare', providerPreset: 'openai_compat', defaultModel: null });
     const response = await imageRoute(h, `?providerProfileId=${bare.id}`);
     expect(response.status).toBe(400);
+  });
+
+  // ---------------------------------------------------------------------------
+  // NI-33: the shell's profile-level advisory route is the SAME policy
+  // projection as the chat route and the agent send (acceptance: RP,
+  // Co-Author and the shared agents agree on native, describe or unavailable).
+  // With the global setting unset the two legacy tests above stay the
+  // byte-identical compatibility pin; adopted settings follow the mode x
+  // capability matrix instead of the legacy fallback derivation.
+  // ---------------------------------------------------------------------------
+  const whenNeededOn = (targetProfileId: string): ImageDescriptionSetting => ({
+    mode: 'when_needed', target: { providerProfileId: targetProfileId, model: 'target-model' },
+  });
+  test('manual only answers none even with a legacy fallback; the explicit action still serves it', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'manual_only', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'none' });
+  });
+  test('when-needed on an unknown-capability primary answers none without promising a describe', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null }]);
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'none' });
+  });
+  test('when-needed on a confirmed non-vision primary still answers describe through the adopted target', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
+    await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'describe' });
+  });
+  test('an explicitly cleared target answers none even with a legacy fallback assigned', async () => {
+    const h = await setup();
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: null } satisfies ImageDescriptionSetting });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'none' });
+  });
+  test('a stale adopted target answers none instead of promising the legacy fallback', async () => {
+    const h = await setup();
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
+    await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
+    await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: { providerProfileId: 'deleted-profile', model: 'target-model' } } satisfies ImageDescriptionSetting });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'none' });
+  });
+  test('an adopted setting keeps a native primary native', async () => {
+    const h = await setup();
+    const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: true } }]);
+    await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
+    expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'native' });
   });
 });

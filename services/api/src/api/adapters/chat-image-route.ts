@@ -1,5 +1,5 @@
 import type { StoreContainer } from '@vibe-tavern/db';
-import { IMAGE_ROUTE, modelSeesImages, resolveImageRoute, type ImageRoute, type StoredProviderProfileRecord } from '@vibe-tavern/domain';
+import { IMAGE_ROUTE, type ImageRoute, type StoredProviderProfileRecord } from '@vibe-tavern/domain';
 import {
   IMAGE_DESCRIPTION_TARGET_STATE,
   primaryTakesNativeImages,
@@ -13,17 +13,18 @@ import type { ProviderProfileService } from '../../domain/providers/provider-pro
 import { notFound, validation } from '../../shared/errors.js';
 
 /** The part of the image-route rule after the profile + model are known
- *  (CA-4e1): loads the cached model list and applies the ONE domain rule
- *  (`modelSeesImages` + `resolveImageRoute`). Both the chat path (which
- *  resolves its profile+model from the chat) and the shell's profile-level
- *  route read this — no second derivation of the rule. */
+ *  (CA-4e1): the ONE frozen image-description operation over this exact
+ *  profile+model, projected to the advisory route (NI-33 — the shell's
+ *  profile-level route, the chat route and the agent sends now read the same
+ *  policy projection, so RP, Co-Author and the shared agents agree on native,
+ *  describe or unavailable). For the unset setting the projection equals the
+ *  former `modelSeesImages` + `resolveImageRoute` derivation line for line. */
 export async function imageRouteForProfile(
   stores: StoreContainer,
   profile: StoredProviderProfileRecord,
   model: string,
 ): Promise<{ route: ImageRoute }> {
-  const cachedModels = await resolveCachedModels(stores, profile);
-  return { route: resolveImageRoute({ seesImages: modelSeesImages(cachedModels, model), visionModel: profile.visionModel }) };
+  return { route: chatImageRouteFromOperation(await chatImageDescriptionOperation(stores, profile, model)) };
 }
 
 /** The shell's profile-level twin of the chat image route (CA-4e1): the shell
@@ -51,7 +52,7 @@ export async function resolveChatImageRoute(
 ): Promise<{ route: ImageRoute }> {
   if (!await stores.chats.getById(chatId)) throw notFound('Chat', `Chat '${chatId}' was not found.`);
   const { profile } = await resolveProfile(chatId);
-  return { route: chatImageRouteFromOperation(await chatImageDescriptionOperation(stores, profile)) };
+  return { route: chatImageRouteFromOperation(await chatImageDescriptionOperation(stores, profile, profile.defaultModel)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -67,15 +68,18 @@ export async function resolveChatImageRoute(
  *  profile+model: the persisted global setting, the profile's cached catalog
  *  facts and the providers store seam resolve together. `profile` is the
  *  caller's EFFECTIVE generation profile (the send resolver's output), so a
- *  Co-Author turn never reads the RP default. */
+ *  Co-Author turn never reads the RP default; `model` is that call's effective
+ *  model — the chat paths pass the resolver's `profile.defaultModel`, the
+ *  shell's profile-level route its query-model-else-default (NI-33). */
 export async function chatImageDescriptionOperation(
   stores: StoreContainer,
-  profile: StoredProviderProfileRecord & { defaultModel: string },
+  profile: StoredProviderProfileRecord,
+  model: string,
 ): Promise<ImageDescriptionOperation> {
   return resolveImageDescriptionOperation({
     setting: (await stores.uiSettings.get()).imageDescriptionSetting,
     primaryProfile: profile,
-    primaryModel: profile.defaultModel,
+    primaryModel: model,
     legacyVisionModel: profile.visionModel ?? null,
     cachedModels: await resolveCachedModels(stores, profile),
     profiles: stores.providers,
@@ -91,6 +95,19 @@ export function chatImageRouteFromOperation(operation: ImageDescriptionOperation
   return IMAGE_ROUTE.none;
 }
 
+/** The honest configuration error for an explicit describe whose operation
+ *  resolved no target — the state's own reason, shared by the chat twin
+ *  (lightbox regenerate) and the agent twin (NI-33) so the copy can never
+ *  drift between the two surfaces. The legacy state keeps its exact
+ *  pre-policy message. */
+export function describeTargetUnavailableMessage(operation: ImageDescriptionOperation): string {
+  return operation.targetState === IMAGE_DESCRIPTION_TARGET_STATE.legacy
+    ? 'No vision model configured in the active provider profile. Set one in Provider settings.'
+    : operation.targetState === IMAGE_DESCRIPTION_TARGET_STATE.stale
+      ? 'The saved image-description model is no longer available. Set a new one in Settings → Images.'
+      : 'No image-description model is available. Set one in Settings → Images.';
+}
+
 /** The explicit describe action's address (the lightbox regenerate twin of the
  *  send's describe step): the same frozen operation — the legacy visionModel
  *  while the global setting is unset, the adopted exact pair once set. Manual
@@ -101,15 +118,9 @@ export async function resolveChatDescribeTarget(
   stores: StoreContainer,
   profile: StoredProviderProfileRecord & { defaultModel: string },
 ): Promise<ImageDescriptionTargetPair> {
-  const operation = await chatImageDescriptionOperation(stores, profile);
+  const operation = await chatImageDescriptionOperation(stores, profile, profile.defaultModel);
   if (!operation.describeTarget) {
-    throw validation(
-      operation.targetState === IMAGE_DESCRIPTION_TARGET_STATE.legacy
-        ? 'No vision model configured in the active provider profile. Set one in Provider settings.'
-        : operation.targetState === IMAGE_DESCRIPTION_TARGET_STATE.stale
-          ? 'The saved image-description model is no longer available. Set a new one in Settings → Images.'
-          : 'No image-description model is available. Set one in Settings → Images.',
-    );
+    throw validation(describeTargetUnavailableMessage(operation));
   }
   return operation.describeTarget;
 }
