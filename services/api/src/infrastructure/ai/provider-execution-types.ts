@@ -7,9 +7,10 @@
  * unchanged until FW-AI2 swaps it.
  */
 
-import type { AssemblePromptResponse, CoauthorTransport, ModelCapabilities, ProviderResponseTrace } from "@vibe-tavern/domain";
+import type { AssemblePromptResponse, CoauthorTransport, ImageDescriptionSetting, ModelCapabilities, ProviderResponseTrace } from "@vibe-tavern/domain";
 import type { ProviderType } from "@vibe-tavern/domain";
 import type { StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import type { ImageDescriptionProfileLookup } from "../../domain/providers/image-description-target.js";
 import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
 import type { ProviderMetadata, ToolSet } from "ai";
 import type { VoiceTranscriber } from "./stt-gate.js";
@@ -200,8 +201,23 @@ export interface ProviderExecutionInput {
   cachedModels?: CachedModelEntry[];
   /** Frozen reasoning-effort policy and capability authority captured for this call. */
   policySnapshot?: ModelPolicySnapshot;
-  /** Vision model slug from the provider profile, used for image description fallback. */
+  /** Vision model slug from the provider profile, used for image description fallback.
+  *  Legacy assignment: still in force while the global image-description
+  *  setting is unset (the SQL NULL sentinel); an adopted setting replaces it
+  *  for automatic describes with its exact frozen target (NI-31). */
   visionModel?: string | null;
+  /** Adopted global image-description setting (NI-31,
+  *  NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3). Absent or null = legacy unset:
+  *  the profile's own visionModel keeps today's exact behavior. A record
+  *  (mode + target) routes automatic describes through
+  *  image-description-target.ts — the exact pair, all three modes, no
+  *  overwrite, fail-closed on a stale target. */
+  imageDescriptionSetting?: ImageDescriptionSetting;
+  /** Narrow store seam resolving the adopted target's profile record (NI-31).
+  *  Callers pass their providers store directly (its `getById` is the whole
+  *  interface). Absent with an adopted target pair fails closed: no describe
+  *  request, no redirect. */
+  imageDescriptionProfiles?: ImageDescriptionProfileLookup;
   /** Asset loader for reading attachment files. */
   assetLoader?: (assetId: string) => Promise<Buffer | null>;
   /** Callback to persist attachment descriptions back to the user message. */

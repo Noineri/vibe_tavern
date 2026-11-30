@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import type { ImageUnavailableReason } from "../src/domain/providers/image-description-target.js";
 import {
   renderAttachmentsAsText,
   resolveMultimodalContent,
@@ -519,5 +520,73 @@ describe("vision-gate: text-only attachment rendering (CA-1c2)", () => {
     const load = mock(async () => { throw new Error("Excluded files must not load"); });
     expect(await renderAttachmentsAsText(filterPromptVisibleAttachments([{ ...file, includeInPrompt: false }]), load)).toEqual([]);
     expect(load).not.toHaveBeenCalled();
+  });
+});
+
+describe("vision-gate: policy unavailable reasons (NI-31)", () => {
+  const REASONS: readonly (readonly [ImageUnavailableReason, string])[] = [
+    [{ kind: "manual_only" }, "Manual only"],
+    [{ kind: "no_target" }, "No image-description model is available"],
+    [{ kind: "unknown_capability" }, "image support is unknown"],
+  ];
+
+  test("the current-turn error explains the policy reason instead of the legacy configuration claim", async () => {
+    for (const [reason, fragment] of REASONS) {
+      const error = await resolveMultimodalContent(
+        { role: "user", content: "Now", attachments: [rawImage()] },
+        { ...NO_VISION_GATE, unavailableReason: reason },
+        assetLoader,
+      ).then(
+        () => { throw new Error("Expected VisionNotSupportedError"); },
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(VisionNotSupportedError);
+      expect((error as VisionNotSupportedError).message).toContain(fragment);
+      expect((error as VisionNotSupportedError).message).toContain("Attached: img_1.png");
+      expect((error as VisionNotSupportedError).attachmentNames).toEqual(["img_1.png"]);
+    }
+  });
+
+  test("without a policy reason the legacy message stays byte-identical", async () => {
+    let message = "";
+    try {
+      await resolveMultimodalContent({ role: "user", content: "Now", attachments: [rawImage()] }, NO_VISION_GATE, assetLoader);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(
+      "Cannot process images: the active model does not support vision and no vision model is configured in this provider profile. Attached: img_1.png",
+    );
+  });
+
+  test("history notes keep their established text regardless of a policy reason", async () => {
+    warningSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const load = mock(async () => { throw new Error("Notes must not load media"); });
+    for (const [reason] of REASONS) {
+      const parts = await resolveMultimodalContent(
+        { role: "user", content: "Earlier", attachments: [rawImage()] },
+        { ...NO_VISION_GATE, unavailableReason: reason },
+        load,
+        { unseenImagePolicy: "note" },
+      );
+      expect(parts).toEqual([
+        { type: "text", text: "Earlier" },
+        { type: "text", text: "[Image attachment: img_1.png]\nThe current model cannot see this attachment and no description is available." },
+      ]);
+    }
+    expect(warningSpy).toHaveBeenCalledTimes(REASONS.length);
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  test("a reason never reroutes a native gate away from pixels", async () => {
+    const parts = await resolveMultimodalContent(
+      { role: "user", content: "look", attachments: [rawImage()] },
+      { ...VISION_GATE, unavailableReason: { kind: "manual_only" } },
+      assetLoader,
+    );
+    expect(parts).toEqual([
+      { type: "text", text: "look" },
+      { type: "image", image: IMAGE_BYTES, mediaType: "image/png" },
+    ]);
   });
 });
