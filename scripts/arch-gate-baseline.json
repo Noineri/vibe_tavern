@@ -33,7 +33,7 @@
     "apps/web/src/components/settings/prompt/ImagePromptTemplatesPane.tsx": 905,
     "apps/web/src/components/settings/provider/imagegen/ImageGenPane.tsx": 1890,
     "apps/web/src/components/settings/provider/ProviderSamplerPanel.tsx": 1125,
-    "apps/web/src/hooks/use-chat-controller.ts": 844,
+    "apps/web/src/hooks/use-chat-controller.ts": 816,
     "apps/web/src/lib/experience-kernel-frame.ts": 931,
     "apps/web/src/lib/tts/tts-orchestrator.ts": 1050,
     "apps/web/src/stores/experience-store.ts": 954,
