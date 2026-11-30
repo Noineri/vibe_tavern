@@ -656,9 +656,19 @@ function resolveOpenAiCompatChatPlan(input: {
   direction: ReasoningEffortFallbackDirection;
   capabilities: ModelCapabilities | undefined;
 }): ReasoningWirePlan {
+  // Aggregator catalog metadata describes the OpenRouter ROUTE, not the
+  // direct native Z.AI wire (MCE-6b: the real GLM records carry
+  // reasoning.mandatory=true, and the unfiltered resolver rejected Off
+  // before the native Z.AI disable branch; its ladder also rounded native
+  // choices). Direct native Z.AI resolves on static/vendor facts only —
+  // OpenRouter itself keeps the full facts, since its route IS the
+  // catalog's route.
+  const authoritative = isZaiPreset(input.providerPreset)
+    ? authoritativeCapabilitiesForDirectNativeProtocol(input.capabilities)
+    : input.capabilities;
   const resolution = resolveReasoningEffort({
     requested: input.requested,
-    capabilities: input.capabilities,
+    capabilities: authoritative,
     direction: input.direction,
   });
 

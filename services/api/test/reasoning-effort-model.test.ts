@@ -597,6 +597,78 @@ describe("reasoning-effort-model: shared SDK wire serializer", () => {
     });
   });
 
+  describe("native authority vs OpenRouter route constraints (MCE-6b)", () => {
+    // The real GLM catalog records (z-ai owner, 2026-11-30 snapshot) mark
+    // reasoning.mandatory=true with the router's own effort ladder. Those are
+    // OpenRouter ROUTE facts: on the direct native Z.AI presets they must not
+    // refuse Off before the native disable branch, and they must not round
+    // native choices.
+    const glmCatalogFacts: ModelCapabilities = {
+      reasoning: true,
+      sources: { reasoning: MODEL_CAPABILITY_SOURCE.catalog },
+      reasoningEffort: {
+        supportedEfforts: ["max", "high", "low"],
+        defaultEffort: "max",
+        defaultEnabled: true,
+        mandatory: true,
+        sources: {
+          supportedEfforts: MODEL_CAPABILITY_SOURCE.catalog,
+          defaultEffort: MODEL_CAPABILITY_SOURCE.catalog,
+          defaultEnabled: MODEL_CAPABILITY_SOURCE.catalog,
+          mandatory: MODEL_CAPABILITY_SOURCE.catalog,
+        },
+      },
+    };
+
+    it("sends Z.AI thinking.type=disabled for Off even when the catalog route mandates reasoning", async () => {
+      for (const preset of ["zai", "zai-coding"]) {
+        const p = makeProfile(preset, { reasoningEffort: "off" });
+        const { body } = await runChatCall({
+          profile: p,
+          modelId: "glm-5.3-flash",
+          policySnapshot: makeSnapshot({ profile: p, modelId: "glm-5.3-flash", capabilities: glmCatalogFacts }),
+        });
+        expect(body.thinking).toEqual({ type: "disabled" });
+        expect(body.reasoning_effort).toBeUndefined();
+      }
+    });
+
+    it("keeps native Z.AI choices on the manual baseline instead of the router ladder", async () => {
+      const medium = await runChatCall({
+        profile: makeProfile("zai-coding", { reasoningEffort: "medium" }),
+        modelId: "glm-5.3-flash",
+        policySnapshot: makeSnapshot({
+          profile: makeProfile("zai-coding", { reasoningEffort: "medium" }),
+          modelId: "glm-5.3-flash",
+          direction: "higher",
+          capabilities: glmCatalogFacts,
+        }),
+      });
+      expect(medium.body.reasoning_effort).toBe("medium");
+
+      const lowest = await runChatCall({
+        profile: makeProfile("zai-coding", { reasoningEffort: "lowest" }),
+        modelId: "glm-5.3-flash",
+        policySnapshot: makeSnapshot({
+          profile: makeProfile("zai-coding", { reasoningEffort: "lowest" }),
+          modelId: "glm-5.3-flash",
+          capabilities: glmCatalogFacts,
+        }),
+      });
+      expect(lowest.body.reasoning_effort).toBe("minimal");
+    });
+
+    it("still refuses OpenRouter Off where its own route requires reasoning", async () => {
+      const { bodies, fetch } = captureJsonFetch(OPENAI_CHAT_OK);
+      const p = makeProfile("openrouter", { reasoningEffort: "off" });
+      const model = resolveModel(p, "z-ai/glm-5.3-flash", COAUTHOR_TRANSPORT.chatCompletions, fetch, undefined, {
+        policySnapshot: makeSnapshot({ profile: p, modelId: "z-ai/glm-5.3-flash", capabilities: glmCatalogFacts }),
+      });
+      await expect(generateText({ model, prompt: "Hi" })).rejects.toBeInstanceOf(ReasoningEffortIncompatibleError);
+      expect(bodies).toHaveLength(0);
+    });
+  });
+
   describe("OpenAI Responses envelope across known, unknown, non-OpenAI, and incompatible cases", () => {
     it("preserves providerOptions.openai.store=false and omits reasoning on Auto", async () => {
       const p = makeProfile("openai", { reasoningEffort: "auto" });

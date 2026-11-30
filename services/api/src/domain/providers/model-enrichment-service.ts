@@ -31,6 +31,9 @@
  *   prefix (the table below, from the report's catalog evidence); owners are
  *   never guessed from model names. OpenRouter-style full ids match
  *   directly; presets without a verified owner simply stay unmatched.
+ *   After an exact/canonical miss, a doc-cited vendor alias (the alias
+ *   table below) may re-enter the same owner-scoped lookup — the vendor's
+ *   own slug always stays the wire/storage id.
  * - The merge is fill-only per field: it never overwrites a filled
  *   higher-priority field, never loses a known `false`, never resets a known
  *   context length — and a catalog refresh replaces only catalog-sourced
@@ -41,7 +44,7 @@
 
 import type { ModelCapabilities } from "@vibe-tavern/domain";
 
-import { mergeModelCapabilityFacts, type ModelCapabilityFacts } from "./model-catalog-parser.js";
+import { mergeModelCapabilityFacts, type ModelCapabilityFacts, type ModelCatalogEntry } from "./model-catalog-parser.js";
 import { findStaticModelCapabilities } from "./model-capability-static-map.js";
 import { getModelOracleRuntime, type ModelOracleRuntime } from "./model-oracle-runtime.js";
 
@@ -63,14 +66,23 @@ const LOCAL_CATALOG_EXCLUDED_PRESETS = new Set([
 ]);
 
 /**
- * Verified OpenRouter catalog owner prefixes, from the report's fresh
- * catalog evidence (openai/gpt-6.2-astra-pro, anthropic/claude-fable-5.2,
- * google/gemini-4-neon, deepseek/deepseek-v4.1-flash-1017,
- * z-ai/glm-5.3-flashx-legal). `google_interactions` shares the Google
- * preset's Gemini inventory. Presets absent here (including `zai-coding`
- * and every other cloud preset without verified evidence) never guess an
- * owner: their unqualified ids stay unmatched; OpenRouter profiles carry
- * full owner-qualified ids, so they need no entry.
+ * Verified OpenRouter catalog owner prefixes — one row per preset whose
+ * vendor-side slugs and catalog-side owner id are both verified. The
+ * `zai`/`zai-coding` rows cite the vendor's own documentation (the slugs on
+ * docs.z.ai/guides/overview/pricing — glm-5.3-flash, glm-5.3, glm-5.2, … —
+ * and the Coding Plan endpoint docs.z.ai/devpack/quick-start, the
+ * `zai-coding` preset's baseUrl) against the actual catalog rows under the
+ * `z-ai` owner (keyless GET 2026-11-30: z-ai/glm-5.3-flash,
+ * z-ai/glm-5.3, z-ai/glm-5.3-flashx, …); the deepseek row cites
+ * api-docs.deepseek.com/quick_start/pricing against
+ * `deepseek/deepseek-v4.1-flash-1017`; the remaining rows come from
+ * the report's fresh catalog evidence (openai/gpt-6.2-astra-pro,
+ * anthropic/claude-fable-5.2, google/gemini-4-neon). `google_interactions`
+ * shares the Google preset's Gemini inventory. Presets absent here (every
+ * cloud preset without BOTH sides verified — see the report's identity
+ * inventory) never guess an owner: their unqualified ids stay unmatched,
+ * and a miss never searches another owner. OpenRouter profiles carry full
+ * owner-qualified ids, so they need no entry.
  */
 const CATALOG_OWNER_BY_PRESET = new Map<string, string>([
 	["openai", "openai"],
@@ -79,6 +91,23 @@ const CATALOG_OWNER_BY_PRESET = new Map<string, string>([
 	["google_interactions", "google"],
 	["deepseek", "deepseek"],
 	["zai", "z-ai"],
+	["zai-coding", "z-ai"],
+]);
+
+/**
+ * Doc-cited vendor aliases — the vendor's own list slug mapped to the
+ * unqualified catalog slug the vendor documentation says it names.
+ * Consulted ONLY after the exact and canonical lookups missed, and always
+ * re-entering the same owner-scoped rule; the vendor's slug stays the
+ * wire/storage id. DeepSeek's pricing page states the alias target
+ * explicitly ("deepseek-flash" points to the version snapshot
+ * "DeepSeek-V4.1-Flash-1017", api-docs.deepseek.com/quick_start/pricing),
+ * and `deepseek/deepseek-v4.1-flash-1017` is an actual catalog row.
+ * `deepseek-v4-pro` needs no entry: its exact row already exists, and
+ * exact identity wins first.
+ */
+const CATALOG_VENDOR_ALIAS_BY_PRESET = new Map<string, ReadonlyMap<string, string>>([
+	["deepseek", new Map([["deepseek-flash", "deepseek-v4.1-flash-1017"]])],
 ]);
 
 // ─── Public surface ───────────────────────────────────────────────────────
@@ -173,14 +202,30 @@ export function isCatalogModelPreset(providerPreset: string): boolean {
 	return !LOCAL_CATALOG_EXCLUDED_PRESETS.has(providerPreset);
 }
 
-/** Read-only catalog facts through the runtime seam, or a captured owner's reader. */
+/**
+ * Read-only catalog facts through the runtime seam, or a captured owner's
+ * reader. The single identity rule, in order: the exact qualified id within
+ * the verified owner scope, the unambiguous canonical slug (both inside the
+ * parser's lookup), then a doc-cited vendor alias re-entering that same
+ * lookup — never a bare-slug guess, never another owner's rows.
+ */
 function catalogFactsFor(providerPreset: string, modelId: string, reader: ModelOracleRuntime): ModelCapabilityFacts | undefined {
 	if (!isCatalogModelPreset(providerPreset)) return undefined;
-	const entry = reader.findCatalogEntry(modelId, CATALOG_OWNER_BY_PRESET.get(providerPreset));
+	const owner = CATALOG_OWNER_BY_PRESET.get(providerPreset);
+	const entry = reader.findCatalogEntry(modelId, owner) ?? aliasedCatalogEntry(providerPreset, modelId, owner, reader);
 	if (!entry) return undefined;
 	const { contextLength, capabilities } = entry;
 	return {
 		...(contextLength !== undefined ? { contextLength } : {}),
 		...(capabilities ? { capabilities } : {}),
 	};
+}
+
+/** The alias leg: only after the direct lookup missed, a mapped vendor alias
+ * re-enters the same owner-scoped lookup. */
+function aliasedCatalogEntry(
+	providerPreset: string, modelId: string, owner: string | undefined, reader: ModelOracleRuntime,
+): ModelCatalogEntry | undefined {
+	const alias = CATALOG_VENDOR_ALIAS_BY_PRESET.get(providerPreset)?.get(modelId);
+	return alias ? reader.findCatalogEntry(alias, owner) : undefined;
 }

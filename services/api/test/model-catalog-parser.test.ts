@@ -43,6 +43,43 @@ test("exact raw id wins; documented routing variants are matched without droppin
   expect(findModelCatalogEntry([...rows, ...rows], "owner/model")).toBeUndefined();
 });
 
+test("owner scoping stays inside the verified owner and never searches another owner on miss", () => {
+  // Rows shaped on the 2026-11-30 catalog evidence: the same GLM slug exists
+  // under the z-ai owner and under an unrelated aggregator owner.
+  const rows = parseModelCatalog({ data: [
+    { id: "z-ai/glm-5.3-flash" },
+    { id: "other-owner/glm-5.3-flash" },
+    { id: "other-owner/glm-5.4" },
+  ] });
+  expect(findModelCatalogEntry(rows, "glm-5.3-flash", "z-ai")?.id).toBe("z-ai/glm-5.3-flash");
+  expect(findModelCatalogEntry(rows, "glm-5.3-flash", "other-owner")?.id).toBe("other-owner/glm-5.3-flash");
+  expect(findModelCatalogEntry(rows, "glm-5.3-flash", "third-owner")).toBeUndefined();
+  // A slug that exists only under another owner is a miss inside the
+  // verified scope — never a reason to search that other owner.
+  expect(findModelCatalogEntry(rows, "glm-5.4", "z-ai")).toBeUndefined();
+  expect(findModelCatalogEntry(rows, "glm-5.4", "other-owner")?.id).toBe("other-owner/glm-5.4");
+});
+
+test("a dated canonical slug resolves to the row id only when it is unambiguous", () => {
+  // The real z-ai rows carry dated canonical slugs (2026-11-30 catalog GET:
+  // z-ai/glm-5.3-flash -> z-ai/glm-5.3-flash-20260826); a profile id may name
+  // that dated form, and the matched row keeps its own id as the wire id.
+  const single = parseModelCatalog({ data: [
+    { id: "z-ai/glm-5.2", canonical_slug: "z-ai/glm-5.2-20260712" },
+  ] });
+  const matched = findModelCatalogEntry(single, "z-ai/glm-5.2-20260712");
+  expect(matched?.id).toBe("z-ai/glm-5.2");
+  expect(findModelCatalogEntry(single, "glm-5.2-20260712", "z-ai")?.id).toBe("z-ai/glm-5.2");
+
+  // A canonical slug shared by a row and its :batch variant is a collision:
+  // ambiguity stays unknown instead of picking the first row.
+  const colliding = parseModelCatalog({ data: [
+    { id: "z-ai/glm-5.3-flash", canonical_slug: "z-ai/glm-5.3-flash-20260826" },
+    { id: "z-ai/glm-5.3-flash:batch", canonical_slug: "z-ai/glm-5.3-flash-20260826" },
+  ] });
+  expect(findModelCatalogEntry(colliding, "z-ai/glm-5.3-flash-20260826")).toBeUndefined();
+});
+
 test("merges per field, replaces its own catalog values and keeps native routes separate", () => {
   const vendor = {
     contextLength: 1000, capabilities: { vision: false, reasoningEffort: { defaultEnabled: false, mandatory: false,

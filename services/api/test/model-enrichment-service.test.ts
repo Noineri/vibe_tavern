@@ -298,6 +298,131 @@ describe("model-enrichment-service merge", () => {
 	});
 });
 
+// ─── Cross-profile catalog identities (MCE-6b) ─────────────────────────────
+
+describe("cross-profile catalog identities", () => {
+	// Rows modeled on the owner acceptance failure (2026-11-30) and the
+	// keyless catalog GET of the same day: `z-ai/glm-5.3-flash` declares
+	// images, tools, reasoning and a context length of 1 048 576 with a
+	// mandatory reasoning object; `z-ai/glm-5.3` is text-input-only. No
+	// `glm-5.4` row exists under any owner in that snapshot.
+	const ZAI_FAILURE_ROWS = parseModelCatalog({ data: [
+		{
+			id: "z-ai/glm-5.3-flash",
+			canonical_slug: "z-ai/glm-5.3-flash-20260826",
+			context_length: 1048576,
+			architecture: { input_modalities: ["text", "image"] },
+			supported_parameters: ["reasoning", "reasoning_effort", "tools"],
+			reasoning: { mandatory: true, default_enabled: true, supported_efforts: ["max", "high", "low"], default_effort: "max" },
+		},
+		{
+			id: "z-ai/glm-5.3",
+			architecture: { input_modalities: ["text"] },
+			supported_parameters: ["tools"],
+		},
+	] });
+
+	test("the verified zai-coding owner scopes GLM slugs through the shared owner rule", () => {
+		const { runtime, lookups } = catalogRuntime(ZAI_FAILURE_ROWS);
+		bindModelOracleRuntime(runtime);
+		// Any transport resolution during pure enrichment is a defect: the
+		// merge reads the runtime seam only and never starts discovery.
+		setProviderFetchFactory({ resolveFetch: () => { throw new Error("identity matching must not resolve a transport"); } });
+
+		const records = enrichModelRecords([
+			{ id: "glm-5.3-flash", label: "GLM-5.3 Flash" },
+			{ id: "glm-5.3" },
+		], "zai-coding");
+
+		expect(records).toEqual([
+			{
+				id: "glm-5.3-flash",
+				label: "GLM-5.3 Flash",
+				contextLength: 1048576,
+				capabilities: {
+					vision: true,
+					reasoning: true,
+					tools: true,
+					reasoningEffort: {
+						supportedEfforts: ["max", "high", "low"],
+						defaultEffort: "max",
+						defaultEnabled: true,
+						mandatory: true,
+						sources: { supportedEfforts: "catalog", defaultEffort: "catalog", defaultEnabled: "catalog", mandatory: "catalog" },
+					},
+					sources: { vision: "catalog", reasoning: "catalog", tools: "catalog", contextLength: "catalog" },
+				},
+			},
+			{
+				id: "glm-5.3",
+				label: "glm-5.3",
+				capabilities: {
+					tools: true,
+					// The reported text-only modality is a known Boolean, not
+					// unknown: the parser writes an explicit vision=false.
+					vision: false,
+					sources: { tools: "catalog", vision: "catalog" },
+				},
+			},
+		]);
+		expect(lookups()).toBe(2);
+	});
+
+	test("a vendor-documented GLM absent from the catalog stays unknown", () => {
+		const { runtime, lookups } = catalogRuntime(ZAI_FAILURE_ROWS);
+		bindModelOracleRuntime(runtime);
+		setProviderFetchFactory({ resolveFetch: () => { throw new Error("identity matching must not resolve a transport"); } });
+
+		// Z.AI documents GLM-5.4 (devpack overview), but the catalog has no
+		// row for it — and a miss never searches another owner or infers
+		// facts from the display name.
+		const records = enrichModelRecords([{ id: "glm-5.4" }], "zai-coding");
+		expect(records).toEqual([{ id: "glm-5.4", label: "glm-5.4" }]);
+		expect(lookups()).toBe(1);
+	});
+
+	test("a preset without a verified owner never scopes the same slug into another owner", () => {
+		const { runtime, lookups } = catalogRuntime(ZAI_FAILURE_ROWS);
+		bindModelOracleRuntime(runtime);
+
+		const records = enrichModelRecords([{ id: "glm-5.3-flash" }], "togetherai");
+		expect(records).toEqual([{ id: "glm-5.3-flash", label: "glm-5.3-flash" }]);
+		expect(lookups()).toBe(1);
+	});
+
+	test("a doc-cited vendor alias re-enters the same owner-scoped rule", () => {
+		const { runtime, lookups } = catalogRuntime(FIXTURE_ROWS);
+		bindModelOracleRuntime(runtime);
+		setProviderFetchFactory({ resolveFetch: () => { throw new Error("identity matching must not resolve a transport"); } });
+
+		// DeepSeek's pricing docs: "deepseek-flash" — points to the version
+		// snapshot "DeepSeek-V4.1-Flash-1017", the fixture's first row. The
+		// vendor's own slug stays the wire/storage id; the aliased row fills
+		// only the fields the static map does not already document (static
+		// facts still outrank the catalog per field).
+		const records = enrichModelRecords([{ id: "deepseek-flash", label: "DeepSeek Flash" }], "deepseek");
+		expect(records).toEqual([{
+			id: "deepseek-flash",
+			label: "DeepSeek Flash",
+			contextLength: 1048576,
+			capabilities: {
+				vision: true,
+				reasoning: true,
+				tools: true,
+				reasoningEffort: {
+					supportedEfforts: ["low", "high", "max"],
+					defaultEffort: "high",
+					defaultEnabled: true,
+					mandatory: false,
+					sources: { supportedEfforts: "static", defaultEnabled: "static", defaultEffort: "catalog", mandatory: "catalog" },
+				},
+				sources: { vision: "static", reasoning: "static", tools: "static", contextLength: "catalog" },
+			},
+		}]);
+		expect(lookups()).toBe(2);
+	});
+});
+
 // ─── Discovery boundary: model-cache-service.resolveCachedModels ───────────
 
 describe("model-cache-service discovery boundary", () => {
