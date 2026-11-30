@@ -1,7 +1,9 @@
 /**
  * Runtime ownership for the model oracle (MCE-2f).
  *
- * create() hydrates local files only. start() binds the one owned reader and
+ * create() hydrates local files only and projects an already saved snapshot
+ * onto existing cache rows (offline, same merge as a refresh) before any
+ * consumer can read a profile. start() binds the one owned reader and
  * schedules due work only with saved opt-in consent; it never awaits HTTP.
  * A manual refresh uses saved proxy policy independently of automation.
  * Settings changes cancel/reschedule timers, not an already-authorized load.
@@ -101,6 +103,20 @@ export class ModelOracleService implements ModelOracleRuntime {
     } catch (error) {
       service.dispose();
       throw error;
+    }
+    // MCE-6d: a snapshot saved by an earlier session must repair pre-upgrade
+    // cache rows before the first authoritative profile read, through the
+    // SAME changed-only, concurrency-fenced merge a manual/opted-in refresh
+    // runs (a second merge would be a defect). Cold/invalid snapshots
+    // project nothing; a failure retains the rows and surfaces in status
+    // exactly like a refresh's cache-write failure. Pure DB work: no catalog
+    // refetch, no vendor sweep, no selection or preference change.
+    if (service.mirror.getStatus().snapshot !== null) {
+      try {
+        await service.reenrichCaches();
+      } catch {
+        service.operationError = "cache-write-failed";
+      }
     }
     return service;
   }

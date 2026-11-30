@@ -14,6 +14,7 @@ import { ModelOracleService, type ModelOracleServiceOptions } from "../src/domai
 import { getModelOracleRuntime, replaceModelOracleRuntime } from "../src/domain/providers/model-oracle-runtime.js";
 import { enrichModelRecords } from "../src/domain/providers/model-enrichment-service.js";
 import { MODEL_CATALOG_URL } from "../src/domain/providers/model-catalog-mirror.js";
+import { resetProviderFetchFactory, setProviderFetchFactory } from "../src/domain/providers/provider-fetch-factory.js";
 import type { ProviderFetch } from "../src/domain/providers/provider-fetch-factory.js";
 import { SettingsAdapter } from "../src/api/adapters/settings-adapter.js";
 import { makeProviderProfileRow } from "./copilot-test-builders.js";
@@ -31,10 +32,12 @@ const roots: string[] = [];
 afterEach(() => {
   for (const service of services.splice(0)) service.dispose();
   replaceModelOracleRuntime(originalBinding);
+  resetProviderFetchFactory(); // The boot-projection pin binds a vendor seam.
 });
 afterAll(async () => {
   for (const service of services) service.dispose();
   replaceModelOracleRuntime(originalBinding);
+  resetProviderFetchFactory();
   for (const stores of storesToClose) stores.db.$client.close();
   for (const root of roots) await rm(root, { recursive: true, force: true });
 });
@@ -91,10 +94,10 @@ async function harness() {
   };
 }
 
-async function profile(stores: StoreContainer, preset = "openrouter") {
+async function profile(stores: StoreContainer, preset = "openrouter", model: string = MODEL) {
   return stores.providers.create(makeProviderProfileRow({
     name: "Fixture", providerPreset: preset, endpoint: "https://provider.example/v1",
-    apiKey: "private-fixture-key", defaultModel: MODEL,
+    apiKey: "private-fixture-key", defaultModel: model,
   }));
 }
 
@@ -214,14 +217,85 @@ describe("owned oracle: cold/warm roots and cache composition", () => {
     expect(h.timers.delays()).toEqual([]);
   });
 
+  // MCE-6d: the failed owner acceptance (2026-11-30) left raw ZAI Coding
+  // cache rows — no context length, no capability flags — on disk under a
+  // previously saved matching snapshot. With auto-refresh off, only another
+  // catalog GET could repair them. A warm boot must project the saved
+  // mirror onto those rows with the SAME changed-only merge a refresh runs,
+  // before the first profile read, with zero catalog and zero vendor
+  // requests — and a second boot over repaired rows must change nothing.
+  test("a saved mirror repairs pre-upgrade cache rows at boot with zero requests; a second boot is idempotent", async () => {
+    const h = await harness();
+    const zai = await profile(h.stores, "zai-coding", "glm-5.3-flash");
+    const raw = { modelSlug: "glm-5.3-flash", modelName: "GLM-5.3 Flash", capabilities: {} };
+    await h.stores.providers.saveCachedModels(zai.id, [raw]);
+    // Any vendor transport resolution at boot is a defect; the mirror is
+    // already on disk and discovery is never part of a projection.
+    const vendorAttempts: string[] = [];
+    setProviderFetchFactory({
+      resolveFetch: async (policy) => {
+        vendorAttempts.push(policy.proxyMode);
+        throw new Error("Unexpected vendor transport resolution during boot projection");
+      },
+    });
+    h.respondWith(async () => Response.json({ data: [...fixture.data, {
+      id: "z-ai/glm-5.3-flash",
+      canonical_slug: "z-ai/glm-5.3-flash-20260826",
+      context_length: 1048576,
+      architecture: { input_modalities: ["text", "image"] },
+      supported_parameters: ["reasoning", "reasoning_effort", "tools"],
+      reasoning: { mandatory: true, default_enabled: true, supported_efforts: ["max", "high", "low"], default_effort: "max" },
+    }] }));
+    // The earlier session: one manual load persisted the mirror.
+    const first = await h.create();
+    first.start();
+    const savedSnapshot = (await first.refresh()).snapshot;
+    expect(h.calls).toEqual([MODEL_CATALOG_URL]);
+    // Rewind the rows to their pre-upgrade form; only the mirror stays saved.
+    await h.stores.providers.saveCachedModels(zai.id, [raw]);
+    first.dispose();
+
+    // Restart with auto-refresh off: repair happens at construction, offline.
+    const second = await h.create();
+    second.start();
+    const repaired = await h.stores.providers.getCachedModels(zai.id);
+    expect(repaired).toHaveLength(1);
+    expect(repaired[0]).toMatchObject({
+      modelSlug: "glm-5.3-flash", modelName: "GLM-5.3 Flash", contextLength: 1048576,
+      capabilities: { vision: true, reasoning: true, tools: true },
+    });
+    expect(repaired[0]!.capabilities.reasoningEffort?.supportedEfforts).toEqual(["max", "high", "low"]);
+    expect(h.calls).toEqual([MODEL_CATALOG_URL]); // No catalog refetch.
+    expect(vendorAttempts).toEqual([]); // No vendor sweep.
+    expect(second.getStatus()).toEqual({ loading: false, snapshot: savedSnapshot, error: null });
+    expect((await h.stores.providers.getById(zai.id))!.defaultModel).toBe("glm-5.3-flash");
+    expect((await h.stores.uiSettings.get()).modelCatalogAutoRefresh).toBe(false);
+    expect(h.timers.delays()).toEqual([]);
+
+    // A second boot over already-repaired rows is idempotent.
+    const repairedRows = await h.stores.providers.getCachedModels(zai.id);
+    second.dispose();
+    const third = await h.create();
+    third.start();
+    expect(await h.stores.providers.getCachedModels(zai.id)).toEqual(repairedRows);
+    expect(h.calls).toEqual([MODEL_CATALOG_URL]);
+    expect(vendorAttempts).toEqual([]);
+    expect(third.getStatus().snapshot).toEqual(savedSnapshot);
+  });
+
   test("corrupt catalog is cold and does not stop boot or opt into a fetch", async () => {
     const h = await harness();
+    const zai = await profile(h.stores, "zai-coding", "glm-5.3-flash");
+    await h.stores.providers.saveCachedModels(zai.id, [{ modelSlug: "glm-5.3-flash", modelName: "GLM-5.3 Flash", capabilities: {} }]);
+    const rawRows = await h.stores.providers.getCachedModels(zai.id);
     for (const content of ["{invalid", JSON.stringify({ schemaVersion: 1, lastSuccessAt: "not-a-date", payload: fixture })]) {
       await Bun.write(join(h.root, "model-catalog.json"), content);
       const service = await h.create();
       service.start();
       expect(service.getStatus().snapshot).toBeNull();
       expect(h.calls).toHaveLength(0);
+      // A cold/invalid snapshot projects nothing: raw rows stay raw.
+      expect(await h.stores.providers.getCachedModels(zai.id)).toEqual(rawRows);
       service.dispose();
     }
   });

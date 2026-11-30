@@ -258,3 +258,132 @@ test("the saved-profile model refresh returns the enriched facts it saves and ke
     stores.db.$client.close();
   }
 });
+
+// MCE-6d: the failed acceptance (2026-11-30) left raw ZAI Coding cache rows
+// in the DB while a valid catalog snapshot sat on disk from an earlier
+// manual load; with auto-refresh off, only another catalog GET could repair
+// them. A warm boot must project the saved mirror onto the pre-upgrade rows
+// through the same changed-only merge a refresh uses — before the first
+// authoritative profile read, with zero catalog and vendor requests, the
+// selection/settings untouched — and stay idempotent on the next boot.
+test("a warm boot repairs pre-upgrade cache rows from the saved mirror before the first profile read", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "vt-model-oracle-restart-"));
+  const stores = await createStoreContainer(":memory:", dataDir);
+  const profile = await stores.providers.create({
+    name: "ZAI Coding", endpoint: "https://fixture.invalid/v1", providerPreset: "zai-coding", defaultModel: "glm-5.3-flash",
+  });
+  const overlay = { temperature: 0.4, maxTokens: 256 };
+  await stores.providers.upsertModelSettings(profile.id, "glm-5.3-flash", overlay);
+  // Pre-upgrade cache rows: bare ids, no context length, no capability flags.
+  const rawRows = [
+    { modelSlug: "glm-5.3", modelName: "GLM-5.3", capabilities: {} },
+    { modelSlug: "glm-5.3-flash", modelName: "GLM-5.3 Flash", capabilities: {} },
+  ];
+  await stores.providers.saveCachedModels(profile.id, rawRows);
+
+  // Catalog rows modeled on the owner acceptance failure (2026-11-30), in
+  // the public catalog shape.
+  const zaiFailureRows = [
+    {
+      id: "z-ai/glm-5.3-flash",
+      canonical_slug: "z-ai/glm-5.3-flash-20260826",
+      context_length: 1048576,
+      architecture: { input_modalities: ["text", "image"] },
+      supported_parameters: ["reasoning", "reasoning_effort", "tools"],
+      reasoning: { mandatory: true, default_enabled: true, supported_efforts: ["max", "high", "low"], default_effort: "max" },
+    },
+    {
+      id: "z-ai/glm-5.3",
+      architecture: { input_modalities: ["text"] },
+      supported_parameters: ["tools"],
+    },
+  ];
+  const flashFacts: ModelCapabilities = {
+    vision: true,
+    reasoning: true,
+    tools: true,
+    reasoningEffort: {
+      supportedEfforts: ["max", "high", "low"],
+      defaultEffort: "max",
+      defaultEnabled: true,
+      mandatory: true,
+      sources: { supportedEfforts: "catalog", defaultEffort: "catalog", defaultEnabled: "catalog", mandatory: "catalog" },
+    },
+    sources: { vision: "catalog", reasoning: "catalog", tools: "catalog", contextLength: "catalog" },
+  };
+  const glm53Facts: ModelCapabilities = {
+    tools: true,
+    vision: false,
+    sources: { tools: "catalog", vision: "catalog" },
+  };
+  const catalogCalls: string[] = [];
+  const vendorCalls: string[] = [];
+  const now = Date.parse("2026-11-30T12:00:00.000Z");
+  const options = {
+    stores, dataDir, freshnessMs: 86_400_000, now: () => new Date(now),
+    transport: testFetch((input) => {
+      catalogCalls.push(String(input));
+      expect(String(input)).toBe(MODEL_CATALOG_URL);
+      return Response.json({ data: [...catalog.data, ...zaiFailureRows] });
+    }),
+  };
+  // Any vendor request during the boots or the profile read is a defect.
+  setProviderFetchFactory({
+    resolveFetch: async () => testFetch((input) => {
+      vendorCalls.push(String(input));
+      return Response.json({ data: [] });
+    }),
+  });
+  const providerProfileService = createProviderProfileService(stores.providers, stores.proxies);
+  const app = await createApp({ runtime: makeRuntimeApi({ provider: new ProviderAdapter(stores, providerProfileService) }) });
+  let service = await ModelOracleService.create(options);
+  try {
+    // The earlier session: one manual load persisted the mirror.
+    service.start();
+    const snapshot = (await service.refresh()).snapshot;
+    expect(catalogCalls).toEqual([MODEL_CATALOG_URL]);
+    service.dispose();
+    // Rewind the rows to the failed acceptance's on-disk state; only the
+    // mirror stays saved.
+    await stores.providers.saveCachedModels(profile.id, rawRows);
+
+    // Restart with auto-refresh off: repair happens at boot, offline.
+    service = await ModelOracleService.create(options);
+    service.start();
+    expect(catalogCalls).toEqual([MODEL_CATALOG_URL]);
+    expect(vendorCalls).toEqual([]);
+    expect(service.getStatus()).toEqual({ loading: false, error: null, snapshot });
+
+    // The first authoritative profile read is already enriched...
+    const view = await app.request(`/api/providers/${profile.id}`);
+    const record = await view.json() as { cachedModels?: CachedProviderModelsRecord };
+    const cached = record.cachedModels?.models;
+    if (!cached) throw new Error("Expected cached models on the profile record");
+    expect([...cached].sort((left, right) => left.id.localeCompare(right.id))).toEqual([
+      { id: "glm-5.3", label: "GLM-5.3", capabilities: glm53Facts },
+      { id: "glm-5.3-flash", label: "GLM-5.3 Flash", contextLength: 1048576, capabilities: flashFacts },
+    ]);
+    // ...the selection, the per-model settings and the preferences are
+    // untouched, and still no catalog or vendor request was made.
+    expect((await stores.providers.getById(profile.id))?.defaultModel).toBe("glm-5.3-flash");
+    const settings = await stores.providers.getModelSettings(profile.id, "glm-5.3-flash");
+    if (!settings) throw new Error("Expected the saved model overlay to survive");
+    expect(settings.settings).toEqual(overlay);
+    expect((await stores.uiSettings.get()).modelCatalogAutoRefresh).toBe(false);
+    expect(catalogCalls).toEqual([MODEL_CATALOG_URL]);
+    expect(vendorCalls).toEqual([]);
+
+    // A second boot over the repaired rows is idempotent.
+    const repaired = await stores.providers.getCachedModels(profile.id);
+    service.dispose();
+    service = await ModelOracleService.create(options);
+    service.start();
+    expect(await stores.providers.getCachedModels(profile.id)).toEqual(repaired);
+    expect(catalogCalls).toEqual([MODEL_CATALOG_URL]);
+    expect(vendorCalls).toEqual([]);
+  } finally {
+    service.dispose();
+    resetProviderFetchFactory();
+    stores.db.$client.close();
+  }
+});
