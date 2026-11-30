@@ -6,7 +6,6 @@ import type Resources from "../i18n/resources.js";
 import { fetchChat, generateReplyStream, continueChatMessageStream, regenerateChatMessageStream, sendChatMessageStream, subscribeChatGeneration, stopChatGeneration, type StreamOpts } from "../api/chat-api.js";
 import type { AppMessage, ChatGenerationStatus } from "../api/types.js";
 import { useChatStore } from "../stores/chat-store.js";
-import { useModalStore } from "../stores/modal-store.js";
 import { useProviderStore } from "../stores/provider-store.js";
 import { useProviderDataStore } from "../stores/provider-data-store.js";
 import { StreamingReveal } from "../lib/streaming-reveal.js";
@@ -50,6 +49,7 @@ import { readExperienceSendState } from "./experience-send-state.js";
 import { findCurrentInsightsCompletionTarget, startInsightsCompletionRefreshFromSnapshot } from "../stores/api-actions/insights-completion-actions.js";
 import { ProviderStreamError } from "../api/provider-stream-error.js";
 import { gateErrorCode } from "./chat-controller-error-codes.js";
+import { showGateFailureToast } from "./chat-gate-failure-toast.js";
 export { diceSendBlockReason, type DiceSendBlock } from "./dice-send-gate.js";
 import {
   readDiceSendState,
@@ -290,23 +290,9 @@ export function useChatController(): ChatControllerActions {
         useChatStore.getState().setGenerationStatus(chatId, "failed");
         return "failed";
       }
-      if (gateErrorCode(error) === "vision_not_supported") {
-        toast.error(getT()("vision_not_supported"), {
-          description: getT()("vision_not_supported_desc"),
-          action: {
-            label: getT()("open_provider_settings"),
-            onClick: () => useModalStore.getState().setIsProviderModalOpen(true),
-          },
-        });
-        await settleDraft();
-      } else if (gateErrorCode(error) === "voice_transcribe_unavailable") {
-        toast.error(getT()("voice_transcribe_unavailable"), {
-          description: getT()("voice_transcribe_unavailable_desc"),
-          action: {
-            label: getT()("open_provider_settings"),
-            onClick: () => useModalStore.getState().setIsProviderModalOpen(true),
-          },
-        });
+      const gateFailure = gateErrorCode(error);
+      if (gateFailure !== undefined) {
+        showGateFailureToast(gateFailure, getT());
         await settleDraft();
       } else {
         await settleDraft();
@@ -490,23 +476,9 @@ export function useChatController(): ChatControllerActions {
           onError: async (error) => {
             const settleDraft = () => settleFailedSendDraft(error, activeChatId, refreshChatSnapshotCache, draft, currentAttachments);
             if (tryHandleSendConflicts(error, activeChatId, draft, currentAttachments)) return;
-            if (gateErrorCode(error) === "vision_not_supported") {
-              toast.error(getT()("vision_not_supported"), {
-                description: getT()("vision_not_supported_desc"),
-                action: {
-                  label: getT()("open_provider_settings"),
-                  onClick: () => useModalStore.getState().setIsProviderModalOpen(true),
-                },
-              });
-              await settleDraft();
-            } else if (gateErrorCode(error) === "voice_transcribe_unavailable") {
-              toast.error(getT()("voice_transcribe_unavailable"), {
-                description: getT()("voice_transcribe_unavailable_desc"),
-                action: {
-                  label: getT()("open_provider_settings"),
-                  onClick: () => useModalStore.getState().setIsProviderModalOpen(true),
-                },
-              });
+            const gateFailure = gateErrorCode(error);
+            if (gateFailure !== undefined) {
+              showGateFailureToast(gateFailure, getT());
               await settleDraft();
             } else {
               await settleDraft();

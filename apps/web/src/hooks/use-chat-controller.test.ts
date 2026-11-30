@@ -25,6 +25,8 @@ import { wireBranch, wireChat, wirePersona, wireProviderProfile, wirePromptPrese
 useDomEnv();
 
 const { act, renderHook } = await import("@testing-library/react");
+// The real modal store: the vision toast's action must open Settings on the Images section.
+const { useModalStore } = await import("../stores/modal-store.js");
 
 // --- chat-api stubs (the functions the non-stream path crosses) ---
 const regenerateChatMessage = mock();
@@ -1087,19 +1089,33 @@ describe("useChatController — handleSend dice send (DICE-F3, stream path)", ()
     expect(toastError.mock.calls[0]![0]).toBe("Invalid API key");
   });
 
-  test("vision gate after the user message was stored ⇒ its own toast, chat refetched, draft NOT restored", async () => {
+  test("vision gate after the user message was stored ⇒ its own toast pointing at Settings → Images, chat refetched, draft NOT restored", async () => {
     // The vision gate runs in startStream — after prepareLiveTurn stored the
     // user message — so it is the same invisible-duplicate case.
+    // The per-profile vision editor left the provider modal (NI-42), so the
+    // toast's remedy is the Images section, not the provider settings.
+    useModalStore.setState({ isSettingsOpen: false, settingsSection: null });
     sendChatMessageStream.mockRejectedValueOnce(
       new ProviderStreamError("no vision", "unknown", "vision_not_supported", { userMessageSaved: true }),
     );
     const { result } = renderHook(() => useChatController());
 
-    await act(async () => { await result.current.handleSend(); });
+    try {
+      await act(async () => { await result.current.handleSend(); });
 
-    expect(fetchChat).toHaveBeenCalledWith(CHAT);
-    expect(useChatStore.getState().draft).toBe("");
-    expect(toastError.mock.calls[0]![0]).toBe("vision_not_supported");
+      expect(fetchChat).toHaveBeenCalledWith(CHAT);
+      expect(useChatStore.getState().draft).toBe("");
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError.mock.calls[0]![0]).toBe("vision_not_supported");
+      expect(toastError.mock.calls[0]![1].description).toBe("vision_not_supported_desc");
+      const action = toastError.mock.calls[0]![1].action;
+      expect(action.label).toBe("open_images_settings");
+      action.onClick();
+      expect(useModalStore.getState().isSettingsOpen).toBe(true);
+      expect(useModalStore.getState().settingsSection).toBe("images");
+    } finally {
+      useModalStore.setState({ isSettingsOpen: false, settingsSection: null });
+    }
   });
 
   test("provider error before the user message was stored ⇒ the draft is restored (unchanged behavior)", async () => {
