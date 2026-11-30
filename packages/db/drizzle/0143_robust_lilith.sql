@@ -1,0 +1,1 @@
+ALTER TABLE `ui_settings` ADD `image_description_setting` text;

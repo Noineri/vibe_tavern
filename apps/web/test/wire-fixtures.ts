@@ -100,6 +100,8 @@ export function wireUiSettings(): UiSettingsRecord {
 		stockImageGenSetWorkflowFamiliesBackfilled: false,
 		activeDictationProfileId: null,
 		activeVoiceMessageProfileId: null,
+		// Legacy-unset sentinel (NI-22): the pre-adoption state — no invented model.
+		imageDescriptionSetting: null,
 		...MODEL_ORACLE_DEFAULTS,
 		updatedAt: EPOCH,
 	};

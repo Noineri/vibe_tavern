@@ -63,4 +63,17 @@ export const uiSettingsFeatureColumns = {
   modelCatalogAutoRefresh: integer('model_catalog_auto_refresh', { mode: 'boolean' }).notNull().default(MODEL_ORACLE_DEFAULTS.modelCatalogAutoRefresh),
   modelCatalogUseProxy: integer('model_catalog_use_proxy', { mode: 'boolean' }).notNull().default(MODEL_ORACLE_DEFAULTS.modelCatalogUseProxy),
   reasoningEffortFallbackDirection: text('reasoning_effort_fallback_direction').$type<ReasoningEffortFallbackDirection>().notNull().default(MODEL_ORACLE_DEFAULTS.reasoningEffortFallbackDirection),
+  // Global image-description preference (NI-22, NETWORK_AND_IMAGE_SETTINGS_PLAN
+  // Wave 2): the WHOLE atomic setting as one JSON-encoded ImageDescriptionSelection
+  // ({ mode, target: {providerProfileId, model} | null }) — never two
+  // independently edited provider/model pointers. Three stored states stay
+  // distinct: SQL NULL is the old-settings compatibility sentinel (legacy
+  // unset — a new install invents no model; on upgrade the current profile's
+  // own legacy visionModel assignment stays in force until explicit
+  // adoption), a record with a complete target pair is adopted, and a record
+  // with target: null is an explicit clear that never re-enables legacy
+  // assignments. Plain text rather than drizzle's json mode so the store's
+  // typed codec owns encode/decode: a corrupt stored value degrades to the
+  // NULL sentinel on read instead of throwing at driver mapping.
+  imageDescriptionSetting: text('image_description_setting'),
 };

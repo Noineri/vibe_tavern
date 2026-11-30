@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { createDb } from "../src/db-connection.js";
 import { eq } from "drizzle-orm";
+import { IMAGE_DESCRIPTION_MODE } from "@vibe-tavern/domain";
 import { promptPresets } from "../src/db-schema.js";
 import { UiSettingsStore } from "../src/stores/ui-settings-store.js";
 import { ProviderStore, type CreateProviderData } from "../src/stores/provider-store.js";
@@ -279,7 +280,161 @@ describe("UiSettingsStore — model oracle preferences", () => {
 		} finally {
 			legacy.$client.close();
 		}
-		const upgraded = new UiSettingsStore(await createDb(path));
-		expect(await upgraded.get()).toMatchObject({ ...oracleDefaults, theme: "light", language: "ru", updatedAt: "legacy" });
+	const upgraded = new UiSettingsStore(await createDb(path));
+	expect(await upgraded.get()).toMatchObject({ ...oracleDefaults, theme: "light", language: "ru", updatedAt: "legacy" });
+});
+
+describe("UiSettingsStore — image description setting (NI-22)", () => {
+	test("a clean database and ensureDefaults invent no model — the field reads as the legacy null sentinel", async () => {
+		const { settings } = await mkSettingsStore();
+		expect((await settings.get()).imageDescriptionSetting).toBeNull();
+		expect((await settings.ensureDefaults()).imageDescriptionSetting).toBeNull();
 	});
+
+	test("adopted pair round-trips all three modes through a reopen", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-imgdesc-reopen-"));
+		const path = join(dir, "test.db");
+		const target = { providerProfileId: "prov_img", model: "glm-5.3-flash" };
+		const db = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(db, { clock: testClock });
+			for (const mode of Object.values(IMAGE_DESCRIPTION_MODE)) {
+				expect(await settings.update({ imageDescriptionSetting: { mode, target } })).toMatchObject({
+					imageDescriptionSetting: { mode, target },
+				});
+			}
+		} finally {
+			db.$client.close();
+		}
+		// The last written mode survives a real close/reopen — JSON actually persisted.
+		const reopened = new UiSettingsStore(await createDb(path));
+		expect((await reopened.get()).imageDescriptionSetting).toEqual({
+			mode: IMAGE_DESCRIPTION_MODE.manualOnly,
+			target,
+		});
+	});
+
+	test("an explicit cleared target is a distinct stored state from legacy null", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-imgdesc-clear-"));
+		const path = join(dir, "test.db");
+		const db = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(db, { clock: testClock });
+			const cleared = await settings.update({
+				imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.manualOnly, target: null },
+			});
+			expect(cleared.imageDescriptionSetting).toEqual({ mode: IMAGE_DESCRIPTION_MODE.manualOnly, target: null });
+		} finally {
+			db.$client.close();
+		}
+		// The adopted clear persists as a record — it never collapses to the NULL legacy sentinel.
+		const reopened = new UiSettingsStore(await createDb(path));
+		expect((await reopened.get()).imageDescriptionSetting).toEqual({
+			mode: IMAGE_DESCRIPTION_MODE.manualOnly,
+			target: null,
+		});
+
+		// Writing the legacy sentinel back is a distinct state again.
+		const backDb = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(backDb, { clock: testClock });
+			expect((await settings.update({ imageDescriptionSetting: null })).imageDescriptionSetting).toBeNull();
+		} finally {
+			backDb.$client.close();
+		}
+	});
+
+	test("an unrelated PATCH preserves the adopted setting and the setting PATCH preserves unrelated fields", async () => {
+		const { settings } = await mkSettingsStore();
+		const target = { providerProfileId: "prov_img", model: "glm-5.3-flash" };
+		await settings.update({
+			theme: "light",
+			language: "ru",
+			imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.whenNeeded, target },
+		});
+		const after = await settings.update({ theme: "dark" });
+		expect(after.theme).toBe("dark");
+		expect(after.language).toBe("ru");
+		expect(after.imageDescriptionSetting).toEqual({ mode: IMAGE_DESCRIPTION_MODE.whenNeeded, target });
+
+		const swapped = await settings.update({
+			imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.manualOnly, target: null },
+		});
+		expect(swapped.imageDescriptionSetting).toEqual({ mode: IMAGE_DESCRIPTION_MODE.manualOnly, target: null });
+		expect(swapped.theme).toBe("dark");
+		expect(swapped.language).toBe("ru");
+	});
+
+	test("adopting and clearing the setting never touches provider legacy assignments", async () => {
+		const { settings, providers } = await mkSettingsStore();
+		const profile = await providers.create({ ...baseProfile, name: "Vision", visionModel: "legacy-vision-model" });
+		await settings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: profile.id, model: "glm-5.3-flash" },
+			},
+		});
+		await settings.update({ imageDescriptionSetting: null });
+		expect((await providers.getById(profile.id))?.visionModel).toBe("legacy-vision-model");
+		expect((await settings.get()).imageDescriptionSetting).toBeNull();
+	});
+
+	test("malformed stored values degrade to the legacy null sentinel instead of throwing", async () => {
+		// NI-23 validates every write upstream, so non-NULL garbage can only be
+		// external corruption — the read path must never crash the settings load.
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-imgdesc-corrupt-"));
+		const path = join(dir, "test.db");
+		const db = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(db, { clock: testClock });
+			await settings.update({
+				imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.always, target: { providerProfileId: "prov_img", model: "m" } },
+			});
+			for (const junk of ["not json", "", "null", '"text"', '{"mode":"bogus","target":null}', '{"mode":"when_needed"}']) {
+				db.$client.run("UPDATE ui_settings SET image_description_setting = ?", [junk]);
+				expect((await settings.get()).imageDescriptionSetting).toBeNull();
+			}
+		} finally {
+			db.$client.close();
+		}
+	});
+
+	test("upgrade from the real committed journal keeps the setting unset and preserves existing legacy assignments", async () => {
+		const source = join(import.meta.dir, "..", "drizzle");
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-imgdesc-upgrade-"));
+		const old = join(dir, "pre-image-description");
+		await mkdir(join(old, "meta"), { recursive: true });
+		const journal = await Bun.file(join(source, "meta", "_journal.json")).json() as { entries: Array<{ tag: string }> };
+		const lastLegacyIndex = journal.entries.findIndex(({ tag }) => tag === "0142_famous_newton_destine");
+		expect(lastLegacyIndex).toBeGreaterThanOrEqual(0);
+		const entries = journal.entries.slice(0, lastLegacyIndex + 1);
+		await Promise.all(entries.map(({ tag }) => copyFile(join(source, `${tag}.sql`), join(old, `${tag}.sql`))));
+		await Bun.write(join(old, "meta", "_journal.json"), JSON.stringify({ ...journal, entries }));
+
+		// A real pre-image-description state: raw SQL for the settings row (the
+		// legacy schema lacks the column, so the current store code cannot write
+		// it) and the legacy per-profile vision assignment via the provider store
+		// (its schema is not touched by this migration).
+		const path = join(dir, "legacy.db");
+		const legacy = await createDb(path, old);
+		try {
+			legacy.$client.run("INSERT INTO ui_settings (id, theme, language, updated_at) VALUES (?, ?, ?, ?)", ["default", "light", "ru", "legacy"]);
+			const legacyProviders = new ProviderStore(legacy, { clock: testClock, idGenerator: testIdGen, content: null });
+			await legacyProviders.create({ ...baseProfile, name: "Vision", visionModel: "legacy-vision-model" });
+		} finally {
+			legacy.$client.close();
+		}
+
+		const upgradedDb = await createDb(path);
+		const settings = await new UiSettingsStore(upgradedDb, { clock: testClock }).get();
+		// The migration copies nothing: the added column reads as the NULL legacy sentinel.
+		expect(settings.imageDescriptionSetting).toBeNull();
+		expect(settings).toMatchObject({ theme: "light", language: "ru", updatedAt: "legacy" });
+		// The existing per-profile legacy assignment survives untouched.
+		const providers = new ProviderStore(upgradedDb, { clock: testClock, idGenerator: testIdGen, content: null });
+		const visionProfile = (await providers.listAll()).find(({ name }) => name === "Vision");
+		expect(visionProfile?.visionModel).toBe("legacy-vision-model");
+	});
+});
+
 });
