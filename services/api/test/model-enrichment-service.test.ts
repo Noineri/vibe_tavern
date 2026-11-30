@@ -538,39 +538,56 @@ describe("provider-adapter discovery boundary", () => {
 		return { adapter: new ProviderAdapter(stores, providerProfileService) };
 	}
 
-	test("fetchProviderModels enriches the saved cache through the merge and returns the vendor list unchanged", async () => {
+	test("fetchProviderModels returns the enriched projection the cache saves, with vendor display fields intact", async () => {
 		const { runtime } = catalogRuntime(FIXTURE_ROWS);
 		bindModelOracleRuntime(runtime);
-		const { fetch: vendorFetch } = modelsFetch({ data: [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" }] });
+		const { fetch: vendorFetch } = modelsFetch({
+			data: [{
+				id: "deepseek-v4.1-flash-1017",
+				name: "DeepSeek V4.1 Flash",
+				description: "Vendor display description",
+				pricing: { input: "0.01", output: "0.03" },
+				premium_model: true,
+				capabilities: { web_search: true },
+			}],
+		});
 		setProviderFetchFactory({ resolveFetch: async () => vendorFetch });
 		const recorder = { saved: [] as CachedProviderModelsRecord["models"] };
 		const { adapter } = makeAdapterFixture(recorder, "deepseek", "https://api.deepseek.com");
 
 		const response = await adapter.fetchProviderModels("p1");
 
-		const expected: CachedProviderModelsRecord["models"] = [{
+		const facts: ModelCapabilities = {
+			vision: true,
+			reasoning: true,
+			tools: true,
+			reasoningEffort: {
+				supportedEfforts: ["max", "high", "low", "none"],
+				defaultEffort: "high",
+				defaultEnabled: true,
+				mandatory: false,
+				sources: { supportedEfforts: "catalog", defaultEffort: "catalog", defaultEnabled: "catalog", mandatory: "catalog" },
+			},
+			sources: { vision: "catalog", reasoning: "catalog", tools: "catalog", contextLength: "catalog" },
+		};
+		// One shared projection: the wire options carry the same enriched facts
+		// the cache persists, PLUS the display-only vendor fields (pricing,
+		// description, webSearch/premium extension flags) that never enter the
+		// narrow cache rows.
+		expect(response.models).toEqual([{
 			id: "deepseek-v4.1-flash-1017",
 			label: "DeepSeek V4.1 Flash",
 			contextLength: 1048576,
-			capabilities: {
-				vision: true,
-				reasoning: true,
-				tools: true,
-				reasoningEffort: {
-					supportedEfforts: ["max", "high", "low", "none"],
-					defaultEffort: "high",
-					defaultEnabled: true,
-					mandatory: false,
-					sources: { supportedEfforts: "catalog", defaultEffort: "catalog", defaultEnabled: "catalog", mandatory: "catalog" },
-				},
-				sources: { vision: "catalog", reasoning: "catalog", tools: "catalog", contextLength: "catalog" },
-			},
-		}];
-		// The response stays the raw vendor options (pricing/description and
-		// the vendor's own flags ride the wire); the saved cache is the
-		// enriched projection.
-		expect(response.models).toEqual([{ id: "deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash" }]);
-		expect(recorder.saved).toEqual(expected);
+			capabilities: { ...facts, webSearch: true, premium: true },
+			pricing: { input: 0.01, output: 0.03 },
+			description: "Vendor display description",
+		}]);
+		expect(recorder.saved).toEqual([{
+			id: "deepseek-v4.1-flash-1017",
+			label: "DeepSeek V4.1 Flash",
+			contextLength: 1048576,
+			capabilities: facts,
+		}]);
 	});
 
 	test("a local preset's fetch is not catalog-enriched", async () => {
