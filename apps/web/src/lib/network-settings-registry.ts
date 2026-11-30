@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { TFunc } from "../i18n/context.js";
 
 /** Public extension slots: the catalog registers itself later, with no placeholder. */
 export const NETWORK_SETTINGS_ORDER = { proxies: 0, modelCatalog: 100, mobileAccess: 200 } as const;
@@ -6,6 +7,8 @@ export const NETWORK_SETTINGS_ORDER = { proxies: 0, modelCatalog: 100, mobileAcc
 export interface NetworkSettingsBlock {
   id: string;
   order: number;
+  /** The pane's own title key — the one source for the tab strip's label. */
+  labelKey: Parameters<TFunc>[0];
   render: () => ReactNode;
   platform?: "desktop" | "mobile";
 }

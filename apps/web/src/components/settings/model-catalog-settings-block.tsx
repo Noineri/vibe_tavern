@@ -103,5 +103,5 @@ export function ModelCatalogSettingsBlock({ store = useModelOracleStore }: Model
 }
 
 export function registerModelCatalogSettingsBlock(props: ModelCatalogSettingsBlockProps = {}) {
-  return registerNetworkSettingsBlock({ id: "model-catalog", order: NETWORK_SETTINGS_ORDER.modelCatalog, render: () => <ModelCatalogSettingsBlock {...props} /> });
+  return registerNetworkSettingsBlock({ id: "model-catalog", order: NETWORK_SETTINGS_ORDER.modelCatalog, labelKey: "model_catalog_title", render: () => <ModelCatalogSettingsBlock {...props} /> });
 }

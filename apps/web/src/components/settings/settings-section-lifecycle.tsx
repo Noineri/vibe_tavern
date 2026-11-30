@@ -7,6 +7,7 @@ interface SectionLifecycle {
   footerTarget: HTMLDivElement | null;
   setDirty: (dirty: boolean) => void;
   requestClose: () => void;
+  requestLeave: LeaveGuard;
 }
 const SectionLifecycleContext = createContext<SectionLifecycle | null>(null);
 
@@ -23,7 +24,7 @@ export function SettingsSectionHost({ onClose, children }: {
     else continueLeaving();
   }, []);
   const requestClose = useCallback(() => requestLeave(onClose), [requestLeave, onClose]);
-  const context = useMemo(() => ({ guard, footerTarget, setDirty, requestClose }), [footerTarget, requestClose]);
+  const context = useMemo(() => ({ guard, footerTarget, setDirty, requestClose, requestLeave }), [footerTarget, requestClose, requestLeave]);
   return <SectionLifecycleContext.Provider value={context}>
     {children({ footer: <div ref={setFooterTarget} />, dirty, requestClose, requestLeave })}
   </SectionLifecycleContext.Provider>;
@@ -57,4 +58,14 @@ export function useSettingsSectionClose(): () => void {
   const host = useContext(SectionLifecycleContext);
   if (!host) throw new Error("Settings section actions require SettingsSectionHost");
   return host.requestClose;
+}
+
+/** The guarded leave continuation for in-section navigation (the Network tab
+ *  strip): navigation requests route through the active pane's leave guard, so
+ *  a dirty draft is asked about instead of silently discarded. No consumer may
+ *  re-implement the confirmation. */
+export function useSettingsSectionLeave(): LeaveGuard {
+  const host = useContext(SectionLifecycleContext);
+  if (!host) throw new Error("Settings section actions require SettingsSectionHost");
+  return host.requestLeave;
 }

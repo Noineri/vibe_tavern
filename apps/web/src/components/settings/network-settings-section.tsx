@@ -1,12 +1,14 @@
-import { createContext, useContext, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useContext, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useT } from "../../i18n/context.js";
 import { getNetworkSettingsBlocks, NETWORK_SETTINGS_ORDER, registerNetworkSettingsBlock, subscribeNetworkSettingsBlocks } from "../../lib/network-settings-registry.js";
 import { registerSettingsSection, SETTINGS_SECTION } from "../../lib/settings-section-registry.js";
 import { useModalStore } from "../../stores/modal-store.js";
 import { Icons } from "../shared/icons.js";
+import { SegmentedControl } from "../shared/SegmentedControl.js";
 import { MobileAccessSection } from "./mobile-access-section.js";
 import { ProxySettingsSection, type ProxySettingsSectionProps } from "./proxy-settings-section.js";
+import { useSettingsSectionLeave } from "./settings-section-lifecycle.js";
 
 const NetworkSettingsContext = createContext<ProxySettingsSectionProps | null>(null);
 /** AppShell remains the sole owner of the proxy list/default and API callbacks. */
@@ -31,8 +33,23 @@ export function NetworkSettingsSection() {
   const isMobile = useIsMobile();
   const registered = useSyncExternalStore(subscribeNetworkSettingsBlocks, getNetworkSettingsBlocks, getNetworkSettingsBlocks);
   const visible = registered.filter((block) => !block.platform || block.platform === (isMobile ? "mobile" : "desktop"));
+  const [requestedId, setRequestedId] = useState<string | null>(null);
+  // One mounted pane beneath the strip: a requested id that left the visible
+  // set (platform flip, unregistration) falls back to the first admitted pane,
+  // and null starts on Proxies (order 0).
+  const active = visible.find((block) => block.id === requestedId) ?? visible[0];
+  // Tab clicks take the same guarded continuation as modal close and the
+  // section sidebar — the pane's own leave guard stays the single dirty gate.
+  const requestLeave = useSettingsSectionLeave();
   return <section aria-label={t("settings_section_network")} className="space-y-6">
-    {visible.map((block, index) => <div key={block.id} data-network-settings-block={block.id} className={index > 0 ? "border-t border-border2 pt-6" : undefined}>{block.render()}</div>)}
+    {active && <SegmentedControl
+      value={active.id}
+      ariaLabel={t("settings_section_network")}
+      mobileScroll
+      options={visible.map((block) => ({ value: block.id, label: t(block.labelKey) }))}
+      onChange={(id) => requestLeave(() => setRequestedId(id))}
+    />}
+    {active && <div key={active.id} data-network-settings-block={active.id}>{active.render()}</div>}
   </section>;
 }
 
@@ -42,8 +59,8 @@ export function openNetworkSettings(): void {
 
 export function registerNetworkSettingsSection(): () => void {
   const disposers = [
-    registerNetworkSettingsBlock({ id: "proxies", order: NETWORK_SETTINGS_ORDER.proxies, render: () => <NetworkProxySettings /> }),
-    registerNetworkSettingsBlock({ id: "mobile-access", order: NETWORK_SETTINGS_ORDER.mobileAccess, platform: "desktop", render: () => <MobileAccessSection /> }),
+    registerNetworkSettingsBlock({ id: "proxies", order: NETWORK_SETTINGS_ORDER.proxies, labelKey: "proxies", render: () => <NetworkProxySettings /> }),
+    registerNetworkSettingsBlock({ id: "mobile-access", order: NETWORK_SETTINGS_ORDER.mobileAccess, labelKey: "mobile_access", platform: "desktop", render: () => <MobileAccessSection /> }),
     registerSettingsSection({ id: SETTINGS_SECTION.network, icon: <Icons.Globe />, labelKey: "settings_section_network", render: () => <NetworkSettingsSection /> }),
   ];
   return () => { for (const dispose of disposers.reverse()) dispose(); };

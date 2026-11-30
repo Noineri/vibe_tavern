@@ -137,6 +137,9 @@ async function shown(h: ReturnType<typeof harness>) {
 
 const loadCalls = (h: ReturnType<typeof harness>) => h.requests.filter((request) => request.path.endsWith("/model-oracle/refresh"));
 const patches = (h: ReturnType<typeof harness>) => h.requests.filter((request) => request.method === "PATCH");
+/** Tab labels of the Network strip; the caller supplies the localized section name. */
+const tabNames = (view: ReturnType<typeof render>, networkLabel: string) =>
+  Array.from(view.getByRole("radiogroup", { name: networkLabel }).querySelectorAll("[role='radio']"), (radio) => radio.textContent);
 
 describe("operated model catalog settings", () => {
   test.each([
@@ -264,15 +267,46 @@ describe("operated model catalog settings", () => {
     disposers.push(registerNetworkSettingsSection(), registerModelCatalogSettingsBlock({ store: h.store }));
     openNetworkSettings();
     const view = render(<Host store={h.store} modal />);
+    await view.findByTestId("proxy-row-office");
+    expect(tabNames(view, en.settings_section_network)).toEqual([en.proxies, en.model_catalog_title, en.mobile_access]);
+    // The catalog lease lives only while its tab is mounted; the notice lands there.
+    fireEvent.click(view.getByRole("radio", { name: en.model_catalog_title }));
     await view.findByText(en.model_catalog_no_data);
-    expect(Array.from(view.baseElement.querySelectorAll("[data-network-settings-block]"), (element) => element.getAttribute("data-network-settings-block"))).toEqual(["proxies", "model-catalog", "mobile-access"]);
-    fireEvent.pointerDown(view.getByTestId("proxy-row-office"));
-    fireEvent.change(view.getByLabelText(en.proxy_name), { target: { value: "Unsaved proxy" } });
     act(() => { h.emit({ kind: "cache-changed", providerProfileIds: ["profile-1"] }); });
     await waitFor(() => expect(useProviderDataStore.getState().profiles[0]?.cachedModels?.models[0]?.capabilities?.reasoning).toBe(true));
     expect(useProviderDataStore.getState().profiles[0]).toMatchObject({ name: "Local profile", defaultModel: "selected-model" });
+    // The untouched proxies pane keeps its list and the editor still opens on the shared source.
+    fireEvent.click(view.getByRole("radio", { name: en.proxies }));
+    fireEvent.pointerDown(view.getByTestId("proxy-row-office"));
+    fireEvent.change(view.getByLabelText(en.proxy_name), { target: { value: "Unsaved proxy" } });
     expect(view.getByDisplayValue("Unsaved proxy")).toBeTruthy();
     expect(h.requests.some((request) => request.path.includes("bootstrap") || request.path.endsWith("/models"))).toBe(false);
+  });
+
+  test("a catalog refresh admitted on its tab survives leaving and returning without duplication", async () => {
+    const h = harness();
+    disposers.push(registerNetworkSettingsSection(), registerModelCatalogSettingsBlock({ store: h.store }));
+    openNetworkSettings();
+    const view = render(<Host store={h.store} modal />);
+    fireEvent.click(view.getByRole("radio", { name: en.model_catalog_title }));
+    await view.findByText(en.model_catalog_no_data);
+    const result = Promise.withResolvers<ModelCatalogStatus>();
+    h.refreshWith(() => result.promise);
+    fireEvent.click(view.getByRole("button", { name: en.model_catalog_load }));
+    await waitFor(() => expect(loadCalls(h)).toHaveLength(1));
+    // Leaving the tab mid-refresh closes the pane's event lease but keeps the admitted load running.
+    fireEvent.click(view.getByRole("radio", { name: en.proxies }));
+    await view.findByTestId("proxy-row-office");
+    expect(h.sources[0]!.close).toHaveBeenCalledTimes(1);
+    expect(loadCalls(h)[0]!.signal?.aborted ?? false).toBe(false);
+    // Returning remounts the pane on a fresh lease and shows the retained result once it lands.
+    fireEvent.click(view.getByRole("radio", { name: en.model_catalog_title }));
+    await view.findByText(en.model_catalog_loading);
+    expect(h.sources).toHaveLength(2);
+    await act(async () => { result.resolve(GOOD); await result.promise; });
+    await view.findByText(en.model_catalog_model_count.replace("{total}", "23"));
+    expect(h.store.getState().status).toEqual(GOOD);
+    expect(loadCalls(h)).toHaveLength(1);
   });
 
   test("a transport failure remains distinct from a valid catalog error and retains loaded facts", async () => {
@@ -352,14 +386,37 @@ describe("operated model catalog settings", () => {
     disposers.push(registerNetworkSettingsSection(), registerModelCatalogSettingsBlock({ store: h.store }));
     openNetworkSettings();
     const view = render(<Host store={h.store} modal />);
-    await view.findByText(en.model_catalog_no_data);
+    await view.findByTestId("proxy-row-office");
+    expect(tabNames(view, en.settings_section_network)).toEqual([en.proxies, en.model_catalog_title]);
     expect(view.queryByText(en.mobile_access)).toBeNull();
+    fireEvent.click(view.getByRole("radio", { name: en.model_catalog_title }));
+    await view.findByText(en.model_catalog_no_data);
     fireEvent.click(view.getByRole("button", { name: en.back }));
     await view.findByRole("button", { name: en.settings_section_network });
     expect(h.sources[0]!.close).toHaveBeenCalledTimes(1);
     fireEvent.click(view.getByRole("button", { name: en.settings_section_network }));
+    await view.findByTestId("proxy-row-office");
+    fireEvent.click(view.getByRole("radio", { name: en.model_catalog_title }));
     await view.findByRole("button", { name: en.model_catalog_load });
     expect(h.sources).toHaveLength(2);
+  });
+
+  test.each([{ locale: "en" }, { locale: "ru" }] as const)("at 320 px in $locale every Network tab label stays whole inside its own scroll lane", async ({ locale }) => {
+    browser.happyDOM.setWindowSize({ width: 320 });
+    const h = harness();
+    disposers.push(registerNetworkSettingsSection(), registerModelCatalogSettingsBlock({ store: h.store }));
+    openNetworkSettings();
+    const strings = locale === "ru" ? ru : en;
+    if (locale === "ru") await i18next.changeLanguage("ru");
+    const view = render(<Host store={h.store} modal locale={locale} />);
+    await view.findByTestId("proxy-row-office");
+    const strip = view.getByRole("radiogroup", { name: strings.settings_section_network });
+    expect(tabNames(view, strings.settings_section_network)).toEqual([strings.proxies, strings.model_catalog_title]);
+    for (const label of [strings.proxies, strings.model_catalog_title]) {
+      expect(view.getByRole("radio", { name: label }).textContent).toBe(label);
+    }
+    // The strip rides the shared thin horizontal lane (the provider-tabs pattern), not the page.
+    expect(strip.closest("[data-scroll-area]")).toBeTruthy();
   });
 
   test("Russian labels remain complete in the two-choice control on phones", async () => {
