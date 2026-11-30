@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { pickContextSourceModelId, shouldAutoFillContextBudget } from "../../lib/context-autofill.js";
-import type { FavoriteProviderModelRecord, ProviderProfileRecord, ProxyRecord } from "../../api/types.js";
+import type { FavoriteProviderModelRecord, ProviderModelOption, ProviderProfileRecord, ProxyRecord } from "../../api/types.js";
 import { PROVIDER_PRESET_GROUP, PROVIDER_TYPE, resolveAutoTemplateSource, resolveLogitBiasSupport, resolveSamplerCapabilities } from "@vibe-tavern/domain";
 import type { GenerationMode, ProviderGenerationFormat, ProviderProbeResponse, ProviderProxyMode, SamplerCapabilityFlags } from "@vibe-tavern/domain";
 import { saveProviderDraftSchema } from "@vibe-tavern/api-contracts";
@@ -45,6 +45,7 @@ import { ImageGenFooter } from "../settings/provider/imagegen/ImageGenFooter.js"
 import { useImageProfiles } from "../../hooks/use-image-profiles.js";
 import { profileToForm } from "./provider-profile-to-form.js";
 import { useProviderBindingFollow } from "./provider-modal-follow.js";
+import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
 
 export interface FormState extends ProviderSamplerValues {
   id: string;
@@ -120,14 +121,8 @@ export interface FormState extends ProviderSamplerValues {
   generationFormat: ProviderGenerationFormat | null;
 }
 
-interface ModelOption {
-  id: string;
-  label: string;
-  contextLength?: number;
-  capabilities?: { vision?: boolean; reasoning?: boolean; tools?: boolean; webSearch?: boolean; premium?: boolean };
-  pricing?: { input?: number; output?: number };
-  description?: string;
-}
+/** The picker's model row — the wire option shape (shared capability facts ride along). */
+type ModelOption = ProviderModelOption;
 
 type HeaderMode = "edit" | "view";
 
@@ -200,7 +195,16 @@ export function ProviderModal({
   // ── Selection state ──
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FormState | null>(null);
-  const [models, setModels] = useState<ModelOption[]>([]);
+  // MCE-6e: the picker/capability facts live in the fresh-facts controller —
+  // it consumes the refresh result and the canonical cache notices (with
+  // request-authority checks) instead of freezing a stale model-list copy.
+  const modelFacts = useProviderModelFacts({
+    editedProfileId: editingId,
+    profiles: providerProfiles,
+    fetchForProfile: onFetchModelsForProfile,
+  });
+  const models = modelFacts.models;
+  const { setModels, resetFor, loadCached, applyFetched } = modelFacts;
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [testOk, setTestOk] = useState<boolean | null>(null);
@@ -231,26 +235,6 @@ export function ProviderModal({
   const hasPendingLazyAutoSave = useRef(false);
   const latestFormRef = useRef<FormState | null>(null);
 
-  // ── Load cached models for a profile ──
-  const loadCached = async (profileId: string | null) => {
-    if (!profileId) return;
-
-    // 1. Try cached models from the profile object first (instant, no network)
-    const profile = providerProfiles.find((p) => p.id == profileId);
-    const cached = profile?.cachedModels?.models;
-    if (cached && cached.length > 0) {
-      setModels(cached);
-      autoFillContextBudget(cached);
-      return;
-    }
-
-    // 2. Fall back to live fetch only when cache is empty
-    try {
-      const c = await onFetchModelsForProfile(profileId);
-      if (c.length > 0) { setModels(c); autoFillContextBudget(c); }
-    } catch { /* ignore */ }
-  };
-
   // ── Context-budget auto-fill (LS-7) ──
   // When the model list populates, fill the context budget from the selected
   // model's real backend context — but ONLY while the field is untouched
@@ -273,7 +257,7 @@ export function ProviderModal({
     const target = activeProviderProfileId ?? providerProfiles[0]?.id ?? null;
     if (target) {
       const p = providerProfiles.find((pr) => pr.id === target);
-      if (p) { setEditingId(p.id); setForm(profileToForm(p)); void loadCached(p.id); }
+      if (p) { setEditingId(p.id); setForm(profileToForm(p)); void loadCached(p.id).then(autoFillContextBudget); }
     }
     setTestOk(null); setHeaderMode("view"); setIsNew(false); setDirty(false); setConfirmClose(false); setConfirmDelete(false);
     // Form was (re)built from the profile — editingModelId reset to null — so
@@ -410,20 +394,20 @@ export function ProviderModal({
   // ── Profile selection ──
   const handleSelect = (id: string) => {
     const p = providerProfiles.find((pr) => pr.id === id);
-    if (p) { setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); setModels([]); void loadCached(p.id); setHeaderMode("view"); setIsNew(false); setDirty(false); resetBindingFollow(); }
+    if (p) { setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); void loadCached(p.id).then(autoFillContextBudget); setHeaderMode("view"); setIsNew(false); setDirty(false); resetBindingFollow(); }
   };
 
   // ── Add new profile ──
   const handleAdd = async () => {
     const c = await onCreateProfile();
-    if (c) { setEditingId(c.id); setForm(profileToForm(c)); setModels([]); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(c.id); }
+    if (c) { setEditingId(c.id); setForm(profileToForm(c)); resetFor(c.id); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(c.id); }
   };
 
   // ── Duplicate ──
   const handleDuplicate = async () => {
     if (!editingId) return;
     const d = await onDuplicateProfile(editingId);
-    if (d) { setEditingId(d.id); setForm(profileToForm(d)); setModels([]); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(d.id); }
+    if (d) { setEditingId(d.id); setForm(profileToForm(d)); resetFor(d.id); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(d.id); }
   };
 
   // ── Delete ──
@@ -511,14 +495,19 @@ export function ProviderModal({
     try {
       let fetched: ModelOption[];
       if (editingId && !isNew) {
-        fetched = await onFetchModelsForProfile(editingId);
+        // MCE-6e: consume the refresh result behind the request-authority
+        // check — a late result must not repaint or auto-write another
+        // profile.
+        const applied = applyFetched(editingId, await onFetchModelsForProfile(editingId));
+        if (!applied) return;
+        fetched = applied;
       } else {
         const preset = PROVIDER_PRESETS.find((f) => f.id === form.providerPreset);
         fetched = await onFetchModels(ep, form.apiKey.trim() || undefined, false, preset?.type, form.proxyMode, form.proxyId);
+        setModels(fetched);
       }
       if (!fetched.length) setFetchError(t("no_models_returned"));
       setTestOk(fetched.length > 0);
-      setModels(fetched);
       if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
       autoFillContextBudget(fetched);
       // MCE-6a: no first-vision auto-write on refresh. The enriched list may

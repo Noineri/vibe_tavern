@@ -16,10 +16,10 @@ const { act, fireEvent, render, waitFor } = await import("@testing-library/react
  * "Editing" badge; non-favorite → base values, base badge, no fetch, and the
  * manual binding dropdown rendered nowhere).
  */
-import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 
 import React from "react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import type {
   CachedModelsRecord,
   FavoriteProviderModelRecord,
@@ -28,6 +28,8 @@ import type {
 } from "../../api/types.js";
 import { wireProviderProfile } from "../../../test/wire-fixtures.js";
 import type { ProviderProbeResponse } from "@vibe-tavern/domain";
+import { useProviderDataStore } from "../../stores/provider-data-store.js";
+import { testFetch } from "@vibe-tavern/test-fetch";
 
 // i18n is NOT mocked: renders mount a real LocaleProvider, so the badge and
 // label assertions pin the REAL en.json translations + interpolation (the
@@ -113,6 +115,62 @@ const MIXED_CACHED_MODELS: CachedModelsRecord = {
 // Non-default budget: keeps the LS-7 context-budget autofill out of these
 // pins, so the ONLY possible autosave is the vision write under test.
 const PINNED_OUT_BUDGET = 32000;
+
+// ─── MCE-6e harness: the canonical store → prop flow and the real fetch seam ──
+
+// The modal consumes `providerProfiles` — in the app that prop flows from the
+// canonical provider data store (the same store the oracle cache notices
+// patch). The wrapper makes that flow real instead of freezing a prop array.
+function StoreBackedModal(props: ComponentProps<typeof ProviderModal>) {
+  const profiles = useProviderDataStore((s) => s.profiles);
+  return <ProviderModal {...props} providerProfiles={profiles} />;
+}
+
+// Process-global restores for the MCE-6e describe block (testing rules R2/R3).
+const initialProviderDataStore = useProviderDataStore.getState();
+const originalWindowFetch = globalThis.fetch;
+
+/** Seeds the canonical store the way the app's boot/loading actions do. */
+function seedStore(profiles: ProviderProfileRecord[]) {
+  useProviderDataStore.getState().setProfiles(profiles);
+}
+
+/** The RP picker's "Free only" switch (the first filter row in the DOM). */
+function freeOnlySwitch(view: ReturnType<typeof render>): HTMLElement {
+  const labels = view.getAllByText("Free only");
+  for (const label of labels) {
+    const host = label.parentElement;
+    const sw = host?.querySelector('[role="switch"]');
+    if (sw) return sw as HTMLElement;
+  }
+  throw new Error("Free only switch not found");
+}
+
+/** An opened picker row (the Popover portals its cmdk list into document.body). */
+function cmdkRow(id: string): HTMLElement | null {
+  return Array.from(document.body.querySelectorAll<HTMLElement>("[cmdk-item]")).find((el) => el.getAttribute("data-value") === id) ?? null;
+}
+
+/** Opens the RP model picker's popover (the trigger carries the ctx chip). */
+function openModelPicker(view: ReturnType<typeof render>): void {
+  const ctxChip = view.getAllByText("131.1k ctx")[0];
+  if (!ctxChip) throw new Error("picker trigger (ctx chip) not found");
+  fireEvent.click(ctxChip.closest("button")!);
+}
+
+// A catalog-furnished ZAI Coding pair (the 2026-11-30 acceptance rows):
+// glm-5.3-flash declares images/tools/reasoning and 1 048 576 context;
+// glm-5.3 is text-input-only — a KNOWN vision negative, not an unknown fact.
+const FLASH_ID = "glm-5.3-flash";
+const TEXT_ID = "glm-5.3";
+const CATALOG_CACHE_ROWS: CachedModelsRecord["models"] = [
+  { id: FLASH_ID, label: "GLM-5.3-Flash", contextLength: 1_048_576, capabilities: { vision: true, tools: true, reasoning: true, sources: { vision: "catalog", tools: "catalog", reasoning: "catalog", contextLength: "catalog" } } },
+  { id: TEXT_ID, label: "GLM-5.3", contextLength: 131_072, capabilities: { vision: false, tools: true, sources: { vision: "catalog", contextLength: "catalog" } } },
+];
+/** A catalog cache stamp safely newer than any refresh the test performs. */
+function newerCacheStamp(): string {
+  return new Date(Date.now() + 3_600_000).toISOString();
+}
 
 function makeProps(profile: ProviderProfileRecord, favorites: FavoriteProviderModelRecord[]) {
   return {
@@ -339,5 +397,224 @@ describe("ProviderModal first-vision auto-write is gone (MCE-6a)", () => {
     await act(async () => {});
     expect(saved).toHaveLength(0);
     expect(view.getByText("Vision One")).toBeTruthy();
+  });
+});
+
+describe("ProviderModal consumes fresh facts (MCE-6e)", () => {
+  beforeEach(() => {
+    useModalStore.setState({ isProviderModalOpen: false });
+    globalThis.fetch = originalWindowFetch;
+  });
+
+  afterAll(() => {
+    useProviderDataStore.setState(initialProviderDataStore, true);
+    globalThis.fetch = originalWindowFetch;
+  });
+
+  /** Records every persist the modal attempts; several pins assert zero entries. */
+  function makeSaveRecorder() {
+    const saved: FormState[] = [];
+    const onSaveProfile = async (form: FormState): Promise<ProviderProfileRecord | null> => {
+      saved.push(form);
+      return null;
+    };
+    return { saved, onSaveProfile };
+  }
+
+  test("existing-profile open shows catalog facts in the UI — badges, a known non-vision negative, context", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    const profile = makeProfile({ defaultModel: TEXT_ID, contextBudget: PINNED_OUT_BUDGET, cachedModels: { models: CATALOG_CACHE_ROWS, cachedAt: "2026-11-30T00:00:00.000Z" } });
+    seedStore([profile]);
+    const view = render(<LocaleProvider><StoreBackedModal {...{ ...makeProps(profile, []), onSaveProfile }} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    await waitFor(() => expect(view.getByText("Tools")).toBeTruthy());
+    // The selected KNOWN NON-VISION model: `vision: false` is a known negative —
+    // the badge renders with the danger styling, never a fabricated positive.
+    const visionBadge = view.getByText("Vision");
+    expect(visionBadge.className).toContain("text-danger");
+    expect(visionBadge.className).not.toContain("text-success");
+    // The unknown reasoning fact fabricates NO badge at all.
+    expect(view.queryByText("Reasoning")).toBeNull();
+    // The catalog context length is visible on the picker's trigger.
+    expect(view.getByText("131.1k ctx")).toBeTruthy();
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+  });
+
+  test("a legacy thinking-only cache row still shows the Reasoning badge on open", async () => {
+    // Pre-oracle caches key reasoning under `thinking` — typed as the wire
+    // capabilities plus the legacy alias (the real cache rows' runtime shape).
+    const legacyCapabilities: NonNullable<CachedModelsRecord["models"][number]["capabilities"]> & { thinking: boolean } = { thinking: true };
+    const profile = makeProfile({
+      defaultModel: "legacy-think",
+      contextBudget: PINNED_OUT_BUDGET,
+      cachedModels: { models: [{ id: "legacy-think", label: "Legacy Think", capabilities: legacyCapabilities }], cachedAt: "2026-11-30T00:00:00.000Z" },
+    });
+    seedStore([profile]);
+    const view = render(<LocaleProvider><StoreBackedModal {...makeProps(profile, [])} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    await waitFor(() => expect(view.getByText("Reasoning")).toBeTruthy());
+  });
+
+  test("manual refresh consumes the enriched result; a cache notice refreshes facts and keeps vendor pricing", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    // Open-time cache: one sparse row — no reasoning fact, no context length.
+    const profile = makeProfile({
+      defaultModel: TEXT_ID,
+      contextBudget: PINNED_OUT_BUDGET,
+      cachedModels: { models: [{ id: TEXT_ID, label: "GLM-5.3", capabilities: { vision: false } }], cachedAt: "2026-11-30T00:00:00.000Z" },
+    });
+    seedStore([profile]);
+    const fetchedBody = {
+      models: [
+        { id: FLASH_ID, label: "GLM-5.3-Flash", contextLength: 1_048_576, pricing: { input: 0, output: 0 }, description: "flash tier", capabilities: { vision: true, tools: true, reasoning: true, webSearch: true } },
+        { id: TEXT_ID, label: "GLM-5.3", contextLength: 131_072, pricing: { input: 1, output: 2 }, capabilities: { vision: false, tools: true } },
+      ],
+    };
+    const requests: Array<{ path: string; method: string }> = [];
+    globalThis.fetch = testFetch(async (input, init) => {
+      // The hono client prefixes its configured gateway base ("null" under the
+      // test DOM), so the match is suffix-based, and it carries the method on
+      // the Request object — both mirror the settings-block harness.
+      const request = input instanceof Request ? input : undefined;
+      const path = new URL(request?.url ?? String(input), "http://localhost").pathname;
+      const method = init?.method ?? request?.method ?? "GET";
+      requests.push({ path, method });
+      if (path.endsWith("/api/providers/prof1/models") && method === "POST") return Response.json(fetchedBody);
+      throw new Error(`Unexpected modal HTTP: ${method} ${path}`);
+    });
+    const props = {
+      ...makeProps(profile, []),
+      onSaveProfile,
+      onFetchModelsForProfile: (profileId: string) => realProviderActions.fetchProviderModelsAction(profileId).then((r) => r.models),
+    };
+    const view = render(<LocaleProvider><StoreBackedModal {...props} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    await waitFor(() => expect(view.getByTestId("provider-models-refresh")).toBeTruthy());
+    expect(view.queryByText("Reasoning")).toBeNull(); // no reasoning fact yet
+    act(() => fireEvent.click(view.getByTestId("provider-models-refresh")));
+    // The enriched refresh result is visible immediately: the selected model's
+    // known non-vision negative plus its catalog context length.
+    await waitFor(() => expect(view.getByText("131.1k ctx")).toBeTruthy());
+    await waitFor(() => expect(requests.some((r) => r.path.endsWith("/api/providers/prof1/models") && r.method === "POST")).toBe(true));
+    expect(view.queryByText("Reasoning")).toBeNull(); // glm-5.3 carries no reasoning fact on the wire
+    expect(saved).toHaveLength(0); // the selection was already in the list — nothing auto-wrote
+    // The refresh result also becomes the canonical cache (same facts, minus
+    // the display-only vendor fields).
+    await waitFor(() => expect(useProviderDataStore.getState().profiles[0]?.cachedModels?.models.some((m) => m.id === FLASH_ID)).toBe(true));
+
+    // A cache-changed notice reaches the mounted views through the canonical
+    // action — the same pipeline the oracle SSE lease drives.
+    await act(async () => {
+      await realProviderActions.refreshProviderModelCachesAction(["prof1"], {
+        readProfile: async () => wireProviderProfile({
+          id: "prof1", providerPreset: "openai", endpoint: "https://api.test/v1",
+          cachedModels: {
+            models: [
+              { id: FLASH_ID, label: "GLM-5.3-Flash", contextLength: 1_048_576, capabilities: { vision: true, tools: true, reasoning: true, sources: { reasoning: "catalog" } } },
+              { id: TEXT_ID, label: "GLM-5.3", contextLength: 131_072, capabilities: { vision: false, tools: true, reasoning: true, sources: { reasoning: "catalog" } } },
+            ],
+            cachedAt: newerCacheStamp(),
+          },
+        }),
+      });
+    });
+    // Fresh facts painted with no save: glm-5.3's catalog reasoning arrived.
+    await waitFor(() => expect(view.getByText("Reasoning")).toBeTruthy());
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+    // The transient vendor pricing survived the merge: free-only keeps the
+    // free flash row and filters the paid text row out of the open picker.
+    act(() => fireEvent.click(freeOnlySwitch(view)));
+    act(() => openModelPicker(view));
+    await waitFor(() => expect(cmdkRow(FLASH_ID)).toBeTruthy());
+    expect(cmdkRow(TEXT_ID)).toBeNull();
+  });
+
+  test("a cache notice while mounted repaints facts without remounting the form or saving", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    // Binding ON and the selected model favorited: the follow shows its overlay
+    // state — a form remount would drop the "Editing" badge and re-fetch.
+    const profile = makeProfile({
+      defaultModel: FLASH_ID,
+      contextBudget: PINNED_OUT_BUDGET,
+      bindPerModel: true,
+      cachedModels: {
+        models: [{ id: FLASH_ID, label: "GLM-5.3-Flash", contextLength: 1_048_576, capabilities: { vision: true, sources: { vision: "catalog" } } }],
+        cachedAt: "2026-11-30T00:00:00.000Z",
+      },
+    });
+    seedStore([profile]);
+    const props = { ...makeProps(profile, makeFavorites([FLASH_ID])), onSaveProfile };
+    const view = render(<LocaleProvider><StoreBackedModal {...props} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    await waitFor(() => expect(view.getByText("Editing: glm-5.3-flash")).toBeTruthy());
+    expect(view.queryByText("Tools")).toBeNull(); // no tools fact yet
+    const overlayFetchesBefore = overlayFetchLog.length;
+    await act(async () => {
+      await realProviderActions.refreshProviderModelCachesAction(["prof1"], {
+        readProfile: async () => wireProviderProfile({
+          id: "prof1", providerPreset: "openai", endpoint: "https://api.test/v1",
+          cachedModels: {
+            models: [
+              { id: FLASH_ID, label: "GLM-5.3-Flash", contextLength: 1_048_576, capabilities: { vision: true, tools: true, reasoning: true, sources: { vision: "catalog", tools: "catalog", reasoning: "catalog" } } },
+              { id: TEXT_ID, label: "GLM-5.3", contextLength: 131_072, capabilities: { vision: false, tools: true, sources: { vision: "catalog" } } },
+            ],
+            cachedAt: newerCacheStamp(),
+          },
+        }),
+      });
+    });
+    await waitFor(() => expect(view.getByText("Tools")).toBeTruthy());
+    // The form survived the merge: the follow badge is unchanged and the
+    // overlay was NOT re-fetched — no remount, no re-hydration, no save.
+    expect(view.getByText("Editing: glm-5.3-flash")).toBeTruthy();
+    expect(overlayFetchLog.length).toBe(overlayFetchesBefore);
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+  });
+
+  test("a late refresh result cannot repaint another profile or auto-write its settings", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    const profileA = makeProfile({
+      id: "prof-a", name: "Profile A", defaultModel: "a-model", contextBudget: PINNED_OUT_BUDGET,
+      cachedModels: { models: [{ id: "a-model", label: "A Model", capabilities: { vision: false } }], cachedAt: "2026-11-30T00:00:00.000Z" },
+    });
+    const profileB = makeProfile({
+      id: "prof-b", name: "Profile B", defaultModel: "b-model", contextBudget: PINNED_OUT_BUDGET,
+      cachedModels: { models: [{ id: "b-model", label: "B Model", contextLength: 32_768, capabilities: { vision: true } }], cachedAt: "2026-11-30T00:00:00.000Z" },
+    });
+    seedStore([profileA, profileB]);
+    const lateA = Promise.withResolvers<Array<{ id: string; label: string; contextLength?: number; capabilities?: { reasoning?: boolean; tools?: boolean } }>>();
+    const props = {
+      ...makeProps(profileA, []),
+      onSaveProfile,
+      onFetchModelsForProfile: (profileId: string) => {
+        if (profileId === "prof-a") return lateA.promise;
+        return Promise.resolve([]);
+      },
+    };
+    const view = render(<LocaleProvider><StoreBackedModal {...props} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    // The name renders twice: master-list row title + detail title (ML-1 row rules).
+    await waitFor(() => expect(view.getAllByText("Profile A")).toHaveLength(2));
+    // Refresh A: the result is parked mid-flight.
+    act(() => fireEvent.click(view.getByTestId("provider-models-refresh")));
+    // Switch to profile B while A's refresh is still pending — the master list
+    // row selects on pointerDown, not click (master-list-row.tsx).
+    act(() => fireEvent.pointerDown(view.getAllByText("Profile B")[0]!));
+    await waitFor(() => expect(view.getByText("Vision")).toBeTruthy()); // B's own facts render
+    // A's late result arrives carrying reasoning/tools facts.
+    await act(async () => {
+      lateA.resolve([{ id: "a-model", label: "A Model", contextLength: 8_192, capabilities: { reasoning: true, tools: true } }]);
+    });
+    await act(async () => {});
+    // B keeps ITS facts: no Reasoning badge (A's fact), the green Vision badge
+    // is B's own known positive, the context chip is B's, the selection stayed
+    // b-model, and nothing auto-wrote B's settings.
+    expect(view.queryByText("Reasoning")).toBeNull();
+    expect(view.getByText("Vision").className).toContain("text-success");
+    expect(view.getByText("32.8k ctx")).toBeTruthy();
+    expect(saved).toHaveLength(0);
   });
 });
