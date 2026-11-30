@@ -27,6 +27,7 @@ import type {
   ProviderProfileRecord,
 } from "../../api/types.js";
 import { wireProviderProfile } from "../../../test/wire-fixtures.js";
+import { computeSavePatch } from "../../hooks/save-provider-patch.js";
 import type { ProviderProbeResponse } from "@vibe-tavern/domain";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { testFetch } from "@vibe-tavern/test-fetch";
@@ -348,8 +349,9 @@ describe("ProviderModal first-vision auto-write is gone (MCE-6a)", () => {
     // Enriched metadata IS visible: the selected text model's capability badges
     // render (the cache's wire capability shape carries reasoning/tools/vision).
     await waitFor(() => expect(view.getByText("Tools")).toBeTruthy());
-    // The vision editor stays available (the linked plan moves it later).
-    await waitFor(() => expect(view.getByText("Vision fallback model")).toBeTruthy());
+    // The displaced per-profile editor is GONE (NI-42): its label renders
+    // nowhere — the sole vision editor lives in Settings → Images.
+    expect(view.queryByText("Vision fallback model")).toBeNull();
     // Flush effects, then pin the absence: opening saved nothing — the vision
     // row in the cache must not assign a vision model by itself.
     await act(async () => {});
@@ -372,23 +374,26 @@ describe("ProviderModal first-vision auto-write is gone (MCE-6a)", () => {
     await waitFor(() => expect(view.getByTestId("provider-models-refresh")).toBeTruthy());
     await act(async () => {});
     expect(saved).toHaveLength(0);
-    // Refresh: the enriched MIXED list arrives (a vision row appears) — the
-    // vision fallback section shows and still nothing is persisted.
+    // Refresh: the enriched MIXED list arrives (a vision row appears) — badges
+    // update and still nothing is persisted; the per-profile vision editor
+    // stays gone (NI-42).
     act(() => fireEvent.click(view.getByTestId("provider-models-refresh")));
-    await waitFor(() => expect(view.getByText("Vision fallback model")).toBeTruthy());
     await waitFor(() => expect(view.getByText("Web search")).toBeTruthy());
+    expect(view.queryByText("Vision fallback model")).toBeNull();
     await act(async () => {});
     expect(saved).toHaveLength(0);
   });
 
-  test("an existing explicit assignment survives open and refresh unchanged", async () => {
+  test("the stored legacy assignment survives open, refresh and an unrelated autosave unchanged", async () => {
     const { saved, onSaveProfile } = makeSaveRecorder();
     const profile = makeProfile({ defaultModel: "m-text", visionModel: "m-vision-1", contextBudget: PINNED_OUT_BUDGET, cachedModels: MIXED_CACHED_MODELS });
     const props = { ...makeProps(profile, []), onSaveProfile, onFetchModelsForProfile: async (): Promise<typeof MIXED_MODEL_OPTIONS> => MIXED_MODEL_OPTIONS };
     const view = render(<LocaleProvider><ProviderModal {...props} /></LocaleProvider>);
     act(() => useModalStore.setState({ isProviderModalOpen: true }));
-    // The vision selector shows the stored assignment.
-    await waitFor(() => expect(view.getByText("Vision One")).toBeTruthy());
+    // The displaced editor is gone (NI-42); the stored assignment simply
+    // hydrates the form with no editor to change it.
+    await waitFor(() => expect(view.getByText("Tools")).toBeTruthy());
+    expect(view.queryByText("Vision fallback model")).toBeNull();
     await act(async () => {});
     expect(saved).toHaveLength(0);
     // A refresh over the same enriched mixed list keeps it, still without saving.
@@ -396,7 +401,14 @@ describe("ProviderModal first-vision auto-write is gone (MCE-6a)", () => {
     await waitFor(() => expect(view.getByText("Web search")).toBeTruthy());
     await act(async () => {});
     expect(saved).toHaveLength(0);
-    expect(view.getByText("Vision One")).toBeTruthy();
+    expect(view.queryByText("Vision fallback model")).toBeNull();
+    // An unrelated autosave (the binding toggle) must not reset the stored
+    // assignment: the form carries it, so the patch sends it back unchanged —
+    // never null just because the modal no longer shows the control.
+    act(() => fireEvent.click(view.getByRole("switch", { name: "Bind settings per model" })));
+    await waitFor(() => expect(saved.length).toBe(1));
+    expect(saved[0]?.visionModel).toBe("m-vision-1");
+    expect(computeSavePatch(saved[0]!).visionModel).toBe("m-vision-1");
   });
 });
 

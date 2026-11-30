@@ -14,7 +14,6 @@ import {
   ProviderProfileList,
   ProviderEditHeader,
   ProviderViewHeader,
-  ProviderVisionModelSelector,
   ProviderModalModelSelector,
   ProviderCapabilityPanel,
   ProviderGenerationModePanel,
@@ -278,9 +277,9 @@ export function ProviderModal({
   }, []);
 
   // MCE-6a: no first-vision auto-write on open/model-list load. Enriched
-  // capability facts show badges and the vision editor; they never assign a
-  // vision model by themselves. Stored assignments and explicit edits (the
-  // ProviderVisionModelSelector below) remain the only writers.
+  // capability facts show badges only — they never assign a vision model;
+  // the stored legacy assignment passes through the form untouched (NI-42
+  // retired the per-profile editor; the global one lives in Settings → Images).
 
   // ── Per-model binding: re-hydrate form for the ACTIVE model ──
   // Owner ruling 2026-09-27: the editor FOLLOWS the profile's active model
@@ -511,8 +510,8 @@ export function ProviderModal({
       if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
       autoFillContextBudget(fetched);
       // MCE-6a: no first-vision auto-write on refresh. The enriched list may
-      // add vision rows and badges; assigning the vision model stays an
-      // explicit edit (the ProviderVisionModelSelector) or a stored value.
+      // add vision rows and badges; the stored legacy assignment just passes
+      // through (NI-42 retired the per-profile editor).
     } catch (e) { setModels([]); setTestOk(false); setFetchError(e instanceof Error ? e.message : t("failed_to_fetch_models")); }
     finally { setFetching(false); }
   };
@@ -540,9 +539,6 @@ export function ProviderModal({
     : providerProfiles;
   // Main selector shows all models (RP surface). Co-Author has its own
   // dedicated modal with tool-capability filtering — no mode flag here.
-  const hasVisionModels = models.some(m => m.capabilities?.vision);
-  const allVisionModels = models.length > 0 && models.every(m => m.capabilities?.vision);
-  const showVisionFallback = hasVisionModels && !allVisionModels;
 
   return (
     <>
@@ -708,31 +704,6 @@ export function ProviderModal({
                   {/* Generation format (LS-2a) + the LS-10 format block (under the
                       switch; always for native-TC KoboldCPP). */}
                   <ProviderGenerationModePanel form={form} updateForm={autoSaveField} tcTemplateSource={resolveAutoTemplateSource(form.providerPreset)} />
-
-                  {showVisionFallback && (
-                    <div className="mt-4 border-t border-border2 pt-2">
-                      <ProviderVisionModelSelector
-                        value={form.visionModel}
-                        onChange={(value) => autoSaveField("visionModel", value)}
-                        options={models}
-                        fetching={fetching}
-                        fetchError={fetchError}
-                        onRefreshOptions={handleFetchModels}
-                        favoriteModels={favoriteModelsByProfile[form.id] ?? []}
-                        onToggleFavoriteModel={(model) => onToggleFavoriteModel(form.id, model)}
-                        freeOnly={{ checked: form.modelFreeOnly, onChange: (value) => autoSaveField("modelFreeOnly", value) }}
-                        groupByOwner={{ checked: form.modelGroupByOwner, onChange: (value) => autoSaveField("modelGroupByOwner", value) }}
-                        requiresAuthForModels={selectedPreset?.requiresAuthForModels ?? false}
-                      />
-                    </div>
-                  )}
-
-                  {/* Hint when no models are loaded yet but provider is selected */}
-                  {!fetching && models.length === 0 && selectedPreset && !showVisionFallback && (
-                    <div className="mt-2 text-[calc(var(--ui-fs)-2px)] text-t3 italic">
-                      {t("refresh_models_vision_hint")}
-                    </div>
-                  )}
 
                   <ProviderBindingPanel
                     form={form}

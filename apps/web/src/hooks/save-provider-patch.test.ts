@@ -201,6 +201,19 @@ describe("computeSavePatch", () => {
     expect(computeSavePatch(makeForm({ proxyMode: "direct", proxyId: "proxy_1" }))).toMatchObject({ proxyMode: "direct", proxyId: null });
     expect(computeSavePatch(makeForm({ proxyMode: "inherit", proxyId: "proxy_1" }))).toMatchObject({ proxyMode: "inherit", proxyId: null });
   });
+
+  test("carries the stored legacy vision assignment unchanged (an unrelated autosave never resets it — NI-42)", () => {
+    // The per-profile vision editor is retired (NI-42): the form's visionModel
+    // is the hydrated stored value with no control left to change it, so every
+    // unrelated autosave (model, favorites, chosen settings, connection) must
+    // send the stored assignment back exactly as it was — never null just
+    // because the modal no longer shows the control.
+    expect(computeSavePatch(makeForm()).visionModel).toBe("gpt-4o-mini");
+    // An unset stored assignment stays null — never fabricated into a model.
+    expect(computeSavePatch(makeForm({ visionModel: "" })).visionModel).toBeNull();
+    // The stored value is sent normalized (the historical round-trip shape).
+    expect(computeSavePatch(makeForm({ visionModel: " m-vision " })).visionModel).toBe("m-vision");
+  });
 });
 
 describe("connectionToSavePatch", () => {
