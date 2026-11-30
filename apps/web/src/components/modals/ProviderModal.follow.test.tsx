@@ -21,6 +21,7 @@ import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import React from "react";
 import type { ReactNode } from "react";
 import type {
+  CachedModelsRecord,
   FavoriteProviderModelRecord,
   ProviderModelSettingsRecord,
   ProviderProfileRecord,
@@ -93,6 +94,25 @@ function makeProfile(over: Partial<ProviderProfileRecord> = {}): ProviderProfile
 function makeFavorites(ids: string[]): FavoriteProviderModelRecord[] {
   return ids.map((modelId) => ({ modelId, label: null, contextLength: null, scope: "rp" })) as FavoriteProviderModelRecord[];
 }
+
+// A "newly enriched" MIXED list (MCE-6a): capability facts on a text model and
+// a vision model — the shape a successful enrichment exposes. Two spellings of
+// the same rows: the modal's ModelOption capabilities vs the profile cache's
+// wire ModelCapabilities (which carries provenance).
+const MIXED_MODEL_OPTIONS = [
+  { id: "m-text", label: "Text One", contextLength: 1048576, capabilities: { reasoning: true, tools: true, webSearch: true } },
+  { id: "m-vision-1", label: "Vision One", contextLength: 131072, capabilities: { vision: true } },
+];
+const MIXED_CACHED_MODELS: CachedModelsRecord = {
+  models: [
+    { id: "m-text", label: "Text One", contextLength: 1048576, capabilities: { reasoning: true, tools: true, sources: { reasoning: "catalog", tools: "catalog", contextLength: "catalog" } } },
+    { id: "m-vision-1", label: "Vision One", contextLength: 131072, capabilities: { vision: true, sources: { vision: "catalog" } } },
+  ],
+  cachedAt: "2026-11-30T00:00:00.000Z",
+};
+// Non-default budget: keeps the LS-7 context-budget autofill out of these
+// pins, so the ONLY possible autosave is the vision write under test.
+const PINNED_OUT_BUDGET = 32000;
 
 function makeProps(profile: ProviderProfileRecord, favorites: FavoriteProviderModelRecord[]) {
   return {
@@ -244,5 +264,80 @@ describe("ProviderModal follow-the-active-model", () => {
     // back — not the base-settings lie.
     await waitFor(() => expect(view.getByText("Editing: m-fav")).toBeTruthy());
     expect(view.queryByText("Base settings (model not in favorites)")).toBeNull();
+  });
+});
+
+describe("ProviderModal first-vision auto-write is gone (MCE-6a)", () => {
+  beforeEach(() => {
+    useModalStore.setState({ isProviderModalOpen: false });
+  });
+
+  /** Records every persist the modal attempts; the pins assert zero entries. */
+  function makeSaveRecorder() {
+    const saved: FormState[] = [];
+    const onSaveProfile = async (form: FormState): Promise<ProviderProfileRecord | null> => {
+      saved.push(form);
+      return null;
+    };
+    return { saved, onSaveProfile };
+  }
+
+  test("profile open with a newly enriched mixed cache: badges appear, no visionModel save", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    const profile = makeProfile({ defaultModel: "m-text", contextBudget: PINNED_OUT_BUDGET, cachedModels: MIXED_CACHED_MODELS });
+    const view = render(<LocaleProvider><ProviderModal {...{ ...makeProps(profile, []), onSaveProfile }} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    // Enriched metadata IS visible: the selected text model's capability badges
+    // render (the cache's wire capability shape carries reasoning/tools/vision).
+    await waitFor(() => expect(view.getByText("Tools")).toBeTruthy());
+    // The vision editor stays available (the linked plan moves it later).
+    await waitFor(() => expect(view.getByText("Vision fallback model")).toBeTruthy());
+    // Flush effects, then pin the absence: opening saved nothing — the vision
+    // row in the cache must not assign a vision model by itself.
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+  });
+
+  test("model refresh with a newly enriched mixed list: badges appear, no visionModel save", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    // Text-only cache at open: no vision row yet, so the open path is inert.
+    // defaultModel is IN the refreshed list: the active-model fallback write
+    // (which stays) must not fire — the pin isolates the vision write.
+    const profile = makeProfile({
+      defaultModel: "m-text",
+      contextBudget: PINNED_OUT_BUDGET,
+      cachedModels: { models: [{ id: "m-text", label: "Text One", contextLength: 1048576, capabilities: { reasoning: true } }], cachedAt: "2026-11-30T00:00:00.000Z" },
+    });
+    const props = { ...makeProps(profile, []), onSaveProfile, onFetchModelsForProfile: async (): Promise<typeof MIXED_MODEL_OPTIONS> => MIXED_MODEL_OPTIONS };
+    const view = render(<LocaleProvider><ProviderModal {...props} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    await waitFor(() => expect(view.getByTestId("provider-models-refresh")).toBeTruthy());
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+    // Refresh: the enriched MIXED list arrives (a vision row appears) — the
+    // vision fallback section shows and still nothing is persisted.
+    act(() => fireEvent.click(view.getByTestId("provider-models-refresh")));
+    await waitFor(() => expect(view.getByText("Vision fallback model")).toBeTruthy());
+    await waitFor(() => expect(view.getByText("Web search")).toBeTruthy());
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+  });
+
+  test("an existing explicit assignment survives open and refresh unchanged", async () => {
+    const { saved, onSaveProfile } = makeSaveRecorder();
+    const profile = makeProfile({ defaultModel: "m-text", visionModel: "m-vision-1", contextBudget: PINNED_OUT_BUDGET, cachedModels: MIXED_CACHED_MODELS });
+    const props = { ...makeProps(profile, []), onSaveProfile, onFetchModelsForProfile: async (): Promise<typeof MIXED_MODEL_OPTIONS> => MIXED_MODEL_OPTIONS };
+    const view = render(<LocaleProvider><ProviderModal {...props} /></LocaleProvider>);
+    act(() => useModalStore.setState({ isProviderModalOpen: true }));
+    // The vision selector shows the stored assignment.
+    await waitFor(() => expect(view.getByText("Vision One")).toBeTruthy());
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+    // A refresh over the same enriched mixed list keeps it, still without saving.
+    act(() => fireEvent.click(view.getByTestId("provider-models-refresh")));
+    await waitFor(() => expect(view.getByText("Web search")).toBeTruthy());
+    await act(async () => {});
+    expect(saved).toHaveLength(0);
+    expect(view.getByText("Vision One")).toBeTruthy();
   });
 });

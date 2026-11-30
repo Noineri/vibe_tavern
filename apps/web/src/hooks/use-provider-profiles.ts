@@ -113,14 +113,8 @@ export function useProviderProfiles() {
       patchConnection({ models: plan.cachedModels });
     }
 
-    // 3. Auto-write detected vision model
-    if (plan.autoWriteVision) {
-      patchConnection({ visionModel: plan.autoWriteVision.modelId });
-      tag("hydrate").debug('AUTO-WRITING visionModel to DB:', plan.autoWriteVision.modelId, '(profile.visionModel was empty)');
-      void updateProviderProfileAction(plan.autoWriteVision.profileId, { visionModel: plan.autoWriteVision.modelId }).catch(() => {});
-    }
-
-    // 4. Network probe (first hydration only)
+    // 3. Network probe (first hydration only). MCE-6a: no vision auto-write —
+    // cached capability facts never order a visionModel PATCH.
     if (plan.shouldProbe) {
       startupProbeProfileIdsRef.current.add(plan.profileId);
       void probeHydratedProviderProfile(plan.profileId);

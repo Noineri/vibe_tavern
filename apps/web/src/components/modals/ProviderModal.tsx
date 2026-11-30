@@ -293,15 +293,10 @@ export function ProviderModal({
     if (lazyAutoSaveTimer.current) clearTimeout(lazyAutoSaveTimer.current);
   }, []);
 
-  useEffect(() => {
-    if (!isOpen || !form || form.visionModel || models.length === 0) return;
-    const fetchedVisionModels = models.filter((m) => m.capabilities?.vision);
-    if (fetchedVisionModels.length > 0 && fetchedVisionModels.length < models.length) {
-      autoSaveField("visionModel", fetchedVisionModels[0].id);
-    }
-    // Intentionally depend on scalar form fields only: autoSaveField updates form.visionModel,
-    // which makes this effect stop after the first selection.
-  }, [isOpen, form?.id, form?.visionModel, models]);
+  // MCE-6a: no first-vision auto-write on open/model-list load. Enriched
+  // capability facts show badges and the vision editor; they never assign a
+  // vision model by themselves. Stored assignments and explicit edits (the
+  // ProviderVisionModelSelector below) remain the only writers.
 
   // ── Per-model binding: re-hydrate form for the ACTIVE model ──
   // Owner ruling 2026-09-27: the editor FOLLOWS the profile's active model
@@ -526,10 +521,9 @@ export function ProviderModal({
       setModels(fetched);
       if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
       autoFillContextBudget(fetched);
-      const fetchedVisionModels = fetched.filter((m) => m.capabilities?.vision);
-      if (fetchedVisionModels.length > 0 && fetchedVisionModels.length < fetched.length && !form.visionModel) {
-        autoSaveField("visionModel", fetchedVisionModels[0].id);
-      }
+      // MCE-6a: no first-vision auto-write on refresh. The enriched list may
+      // add vision rows and badges; assigning the vision model stays an
+      // explicit edit (the ProviderVisionModelSelector) or a stored value.
     } catch (e) { setModels([]); setTestOk(false); setFetchError(e instanceof Error ? e.message : t("failed_to_fetch_models")); }
     finally { setFetching(false); }
   };
