@@ -9,6 +9,7 @@ import { useInterfaceSettingsStore } from "./stores/interface-settings-store.js"
 import { registerInterfaceSettingsSection } from "./components/settings/interface-settings-section.js";
 import { registerNetworkSettingsSection } from "./components/settings/network-settings-section.js";
 import { registerModelCatalogSettingsBlock } from "./components/settings/model-catalog-settings-block.js";
+import { registerImageDescriptionSettingsSection } from "./components/settings/image-description-settings-section.js";
 import { registerAboutSettingsSection } from "./components/settings/about-settings-section.js";
 import { registerSoundAlertsSection } from "./components/settings/sound-alerts-section.js";
 import { ThemeTuner } from "./components/dev/ThemeTuner.js";
@@ -57,6 +58,7 @@ registerInterfaceSettingsSection();
 registerSoundAlertsSection();
 registerNetworkSettingsSection();
 registerModelCatalogSettingsBlock();
+registerImageDescriptionSettingsSection();
 registerAboutSettingsSection();
 
 /**

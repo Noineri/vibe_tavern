@@ -7,6 +7,7 @@ export const SETTINGS_SECTION = {
   sound: "sound",
   data: "data",
   network: "network",
+  images: "images",
   about: "about",
 } as const;
 
