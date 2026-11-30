@@ -4,7 +4,9 @@ import { mkdtemp } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createStoreContainer, type Message } from "@vibe-tavern/db";
-import { brandId, EventBus, type Attachment, type ChatId } from "@vibe-tavern/domain";
+import { brandId, EventBus, parseStoredAttachments, type Attachment, type ChatId, type ImageDescriptionSetting } from "@vibe-tavern/domain";
+import * as transport from "../src/domain/providers/provider-fetch-factory.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
 import * as pipeline from "@vibe-tavern/prompt-pipeline";
 import { assembleCoauthorPrompt } from "../src/domain/chat/coauthor-prompt.js";
 import type { ChatModeAssembleInput } from "../src/domain/chat/chat-mode-strategy.js";
@@ -26,10 +28,18 @@ import { strictTestDouble } from "./strict-test-double.js";
 // TS-5; a one-argument container scanned the shared workspace data tree)
 // supply complete typed rows, without disk fixtures.
 let counter: ReturnType<typeof spyOn> | undefined;
-function restore() { counter?.mockRestore(); counter = undefined; }
+let fetchSpy: ReturnType<typeof spyOn> | undefined;
+function restore() {
+  counter?.mockRestore(); counter = undefined;
+  fetchSpy?.mockRestore(); fetchSpy = undefined;
+}
 beforeEach(() => { restore(); counter = spyOn(pipeline, "estimateTokens").mockImplementation((text: string) => text.length); });
 afterEach(restore);
 afterAll(restore);
+// TS-7: the fixtures seed capability-bearing cached models for their effective
+// model; the guard pins that no fixture ever falls back to a discovery request.
+guardModelDiscovery("provider.invalid");
+guardModelDiscovery("target.invalid");
 
 async function fixture() {
   const dataRoot = await mkdtemp(join(tmpdir(), "vt-coauthor-attachments-"));
@@ -210,5 +220,183 @@ describe("Co-Author attachments (CA-3a)", () => {
     const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
     expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
     expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// NI-32 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rule 8): real RP/Co-Author
+// sends route image descriptions through the shared image-description policy.
+// The full production stack runs — real ChatAdapter, LiveChatOrchestrator and
+// executors (media step, vision gate, SDK call) — with only the provider
+// transport doubled at its existing DI seam; every fixture seeds the effective
+// model's cached capability fact so no discovery request can fire (guard above).
+// ---------------------------------------------------------------------------
+
+const DESCRIBE_TEXT = "Fresh caption";
+const PRIMARY_ENDPOINT = "https://provider.invalid/v1";
+const TARGET_ENDPOINT = "https://target.invalid/v1";
+
+describe("image-description routing (NI-32)", () => {
+  async function policyFixture(options: {
+    mode: "rp" | "coauthor";
+    stream: boolean;
+    vision: boolean;
+    setting?: (targetProfileId: string) => ImageDescriptionSetting;
+    attachment: Attachment;
+  }) {
+    const root = await mkdtemp(join(tmpdir(), "vt-coauthor-policy-"));
+    const stores = await createStoreContainer(":memory:", root);
+    await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
+    const profiles = createProviderProfileService(stores.providers, stores.proxies);
+    const profile = await stores.providers.create({ name: "Media primary", providerPreset: "openai_compat", endpoint: PRIMARY_ENDPOINT, defaultModel: "media-model" });
+    const target = await stores.providers.create({ name: "Describe target", providerPreset: "openai_compat", endpoint: TARGET_ENDPOINT, defaultModel: "unused-target-model" });
+    await stores.providers.saveCachedModels(profile.id, [{ modelSlug: "media-model", modelName: "Media", contextLength: null, capabilities: { vision: options.vision } }]);
+    if (options.mode === "coauthor") {
+      await stores.coauthorSettings.upsert(profile.id, { modelName: "media-model", settings: { maxTokens: 128 } });
+      await stores.uiSettings.update({ coauthorProviderId: profile.id });
+    } else {
+      await profiles.activateProviderProfile(profile.id);
+    }
+    await stores.uiSettings.update({ imageDescriptionSetting: options.setting?.(target.id) ?? null });
+    const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
+    const created = await runtime.character.createFromScratch({ name: "Media", description: "Probe", firstMessage: "Hello" });
+    const chat = await runtime.chatLifecycle.createChatForCharacter(created.snapshot.character!.id, options.mode === "coauthor" ? "coauthor" : undefined);
+    const chatId = chat.activeChat.id;
+    const assets = new AssetService(join(root, "assets"));
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    const uploaded = await assets.upload(new File([bytes], image.name, { type: image.mimeType }));
+    const requests: Array<{ url: string; model: string; stream?: boolean }> = [];
+    const bodies: Array<{ model: string; messages: unknown }> = [];
+    fetchSpy = spyOn(transport, "resolveProviderFetchForProfile").mockImplementation(async () => (async (url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { model: string; stream?: boolean; messages: unknown };
+      requests.push({ url: String(url), model: body.model, stream: body.stream });
+      bodies.push(body);
+      const text = body.model === "media-model" ? "Reply" : DESCRIBE_TEXT;
+      if (body.stream) {
+        const chunks = [
+          { id: "chunk", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+          { id: "chunk", object: "chat.completion.chunk", created: 1, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
+        ];
+        return new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({
+        id: "response", object: "chat.completion", created: 1, model: body.model,
+        choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }), { headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch);
+    // No executor injection: the REAL nonstreaming/stream executors run, so the
+    // shared media step and the vision gate are the production path.
+    const orchestrator = new LiveChatOrchestrator(runtime.chatRuntime, runtime.chatApp, new ProviderOrchestrator(profiles), new EventBus(), (id) => runtime.resolveChatModeStrategy(id));
+    const adapter = new ChatAdapter(stores, runtime, orchestrator, new ChatSummaryService(stores, runtime, profiles), profiles, assets, async () => null);
+    const body = { content: "Next", attachments: [{ ...options.attachment, assetId: uploaded.assetId }] };
+    const events: string[] = [];
+    const errorMessages: string[] = [];
+    let sendError: unknown;
+    if (options.stream) {
+      for await (const event of adapter.sendMessageStream(chatId, body)) {
+        events.push(event.event);
+        if (event.event === "error") errorMessages.push((JSON.parse(event.data) as { message: string }).message);
+      }
+    } else {
+      try {
+        await adapter.sendMessage(chatId, body);
+      } catch (err) {
+        sendError = err;
+      }
+    }
+    // The current turn's user row (the greeting and reply are not user rows).
+    const rows = await stores.messages.getMessages(chat.activeChat.activeBranchId);
+    const userRow = rows.filter((message) => message.role === "user" && message.content === "Next").at(-1);
+    const persistedDescription = userRow ? (parseStoredAttachments(userRow.attachmentsJson) ?? [])[0]?.description ?? null : null;
+    return {
+      stores, target, requests, bodies, events, errorMessages, sendError, persistedDescription,
+      describeRequests: () => requests.filter((request) => request.model !== "media-model"),
+      mainRequests: () => requests.filter((request) => request.model === "media-model"),
+      mainBodyJson: () => JSON.stringify(bodies.find((entry) => entry.model === "media-model")?.messages),
+    };
+  }
+
+  for (const stream of [false, true] as const) {
+    test(`when-needed adopted target describes a current upload on a confirmed non-vision Co-Author primary, stream=${stream}`, async () => {
+      const h = await policyFixture({
+        mode: "coauthor", stream, vision: false,
+        setting: (targetProfileId) => ({ mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+        attachment: { ...image, description: null },
+      });
+      expect(h.sendError).toBeUndefined();
+      expect(h.events).not.toContain("error");
+      if (stream) expect(h.events).toContain("finish");
+      // The describe went to the adopted target's exact endpoint and model —
+      // never the primary's endpoint, never the RP default's legacy fallback.
+      expect(h.describeRequests().map((request) => request.model)).toEqual(["target-model"]);
+      expect(h.describeRequests()[0]?.url.startsWith(TARGET_ENDPOINT)).toBe(true);
+      // The primary still received its own model call, as text: the described
+      // caption, no pixels.
+      expect(h.mainRequests().map((request) => request.model)).toEqual(["media-model"]);
+      expect(h.mainRequests()[0]?.url.startsWith(PRIMARY_ENDPOINT)).toBe(true);
+      expect(h.mainBodyJson()).toContain(DESCRIBE_TEXT);
+      expect(h.mainBodyJson()).not.toContain("image_url");
+      // The saved caption landed on the current turn's user row.
+      expect(h.persistedDescription).toBe(DESCRIBE_TEXT);
+    });
+  }
+
+  test("when-needed adopted target describes on a non-vision RP primary too (same route, own profile)", async () => {
+    const h = await policyFixture({
+      mode: "rp", stream: false, vision: false,
+      setting: (targetProfileId) => ({ mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+      attachment: { ...image, description: null },
+    });
+    expect(h.sendError).toBeUndefined();
+    expect(h.describeRequests().map((request) => request.model)).toEqual(["target-model"]);
+    expect(h.describeRequests()[0]?.url.startsWith(TARGET_ENDPOINT)).toBe(true);
+    expect(h.mainBodyJson()).toContain(DESCRIBE_TEXT);
+    expect(h.persistedDescription).toBe(DESCRIBE_TEXT);
+  });
+
+  test("when-needed on a native-vision Co-Author primary sends pixels with zero describe under an adopted setting", async () => {
+    const h = await policyFixture({
+      mode: "coauthor", stream: false, vision: true,
+      setting: (targetProfileId) => ({ mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+      attachment: { ...image, description: null },
+    });
+    expect(h.sendError).toBeUndefined();
+    expect(h.requests.map((request) => request.model)).toEqual(["media-model"]);
+    expect(h.mainBodyJson()).toContain("image_url");
+    expect(h.persistedDescription).toBeNull();
+  });
+
+  test("manual only never describes and the stream error explains the mode instead of the legacy claim", async () => {
+    const h = await policyFixture({
+      mode: "coauthor", stream: true, vision: false,
+      setting: (targetProfileId) => ({ mode: "manual_only", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+      attachment: { ...image, description: null },
+    });
+    expect(h.describeRequests()).toEqual([]);
+    expect(h.events).toContain("error");
+    expect(h.errorMessages.join(" ")).toContain("Manual only");
+  });
+
+  test("an explicitly cleared target explains the missing route instead of describing", async () => {
+    const h = await policyFixture({
+      mode: "coauthor", stream: false, vision: false,
+      setting: () => ({ mode: "when_needed", target: null }),
+      attachment: { ...image, description: null },
+    });
+    expect(h.describeRequests()).toEqual([]);
+    expect((h.sendError as Error).message).toContain("No image-description model is available");
+  });
+
+  test("a saved caption rides the send untouched with zero describe, even under when-needed", async () => {
+    const h = await policyFixture({
+      mode: "coauthor", stream: false, vision: false,
+      setting: (targetProfileId) => ({ mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+      attachment: { ...image, description: "Saved caption" },
+    });
+    expect(h.sendError).toBeUndefined();
+    expect(h.requests.map((request) => request.model)).toEqual(["media-model"]);
+    expect(h.mainBodyJson()).toContain("Saved caption");
+    expect(h.persistedDescription).toBe("Saved caption");
   });
 });

@@ -4,6 +4,7 @@ import type { LiveChatSendInput } from "./live-chat-send-input.js";
 /** Reply paths reuse the send contract, without new-user-message state. */
 export type LiveChatReplyInput = Pick<LiveChatSendInput,
   "chatId" | "profile" | "model" | "transport" | "prefill" | "signal" | "visionAssets" | "voiceTranscriber"
+  | "imageDescriptionSetting" | "imageDescriptionProfiles"
 >;
 
 export interface LiveChatRegenerateInput extends LiveChatReplyInput {

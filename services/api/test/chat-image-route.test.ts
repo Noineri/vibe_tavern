@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { createStoreContainer } from '@vibe-tavern/db';
+import { type ImageDescriptionSetting } from '@vibe-tavern/domain';
 import { ChatAdapter } from '../src/api/adapters/chat-adapter.js';
 import type { RuntimeApi } from '../src/api/contract/runtime-api.js';
 import { createProviderProfileService } from '../src/domain/providers/provider-profile-service.js';
@@ -86,5 +87,55 @@ describe('chat image route (CA-1h1)', () => {
     const secondMarker = second.stores.content.fileStore.resolvePath('personas', markerName);
     expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
     expect(await Bun.file(join(process.cwd(), 'data', 'personas', markerName)).exists()).toBe(false);
+  });
+
+  // NI-32: the advisory preflight route is the policy-aware projection of the
+  // SAME frozen operation the send resolves — native pixels, a description the
+  // policy will generate, or none. The four legacy tests above pin the unset
+  // setting; these pin the adopted modes against the exact target pair.
+  describe('adopted image-description setting (NI-32)', () => {
+    async function adopt(h: Awaited<ReturnType<typeof setup>>, setting: (targetProfileId: string) => ImageDescriptionSetting) {
+      const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', endpoint: 'https://target.invalid/v1', defaultModel: 'unused-target-model' });
+      await h.stores.uiSettings.update({ imageDescriptionSetting: setting(target.id) });
+    }
+
+    test('when-needed routes describe for a confirmed-unsupported primary via the adopted target', async () => {
+      const h = await setup();
+      await h.cache(h.rp.id, 'rp-model', false);
+      await adopt(h, (targetProfileId) => ({ mode: 'when_needed', target: { providerProfileId: targetProfileId, model: 'target-model' } }));
+      expect(await (await h.request()).json()).toEqual({ route: 'describe' });
+    });
+
+    test('manual-only routes none even with a legacy fallback and a valid target', async () => {
+      const h = await setup();
+      await h.cache(h.rp.id, 'rp-model', false);
+      await h.providers.saveProviderProfile({ ...h.rp, visionModel: 'fallback' });
+      await adopt(h, (targetProfileId) => ({ mode: 'manual_only', target: { providerProfileId: targetProfileId, model: 'target-model' } }));
+      expect(await (await h.request()).json()).toEqual({ route: 'none' });
+    });
+
+    test('an explicit clear routes none even with a legacy fallback', async () => {
+      const h = await setup();
+      await h.cache(h.rp.id, 'rp-model', false);
+      await h.providers.saveProviderProfile({ ...h.rp, visionModel: 'fallback' });
+      await adopt(h, () => ({ mode: 'when_needed', target: null }));
+      expect(await (await h.request()).json()).toEqual({ route: 'none' });
+    });
+
+    test('when-needed keeps native pixels on a native primary', async () => {
+      const h = await setup();
+      await h.cache(h.rp.id, 'rp-model', true);
+      await adopt(h, (targetProfileId) => ({ mode: 'when_needed', target: { providerProfileId: targetProfileId, model: 'target-model' } }));
+      expect(await (await h.request()).json()).toEqual({ route: 'native' });
+    });
+
+    test('Co-Author routes from its own effective model under an adopted setting, not the RP fallback', async () => {
+      const h = await setup('coauthor');
+      await h.cache(h.rp.id, 'rp-model', false);
+      await h.providers.saveProviderProfile({ ...h.rp, visionModel: 'rp-fallback' });
+      await h.cache(h.coauthor.id, 'coauthor-model', false);
+      await adopt(h, (targetProfileId) => ({ mode: 'when_needed', target: { providerProfileId: targetProfileId, model: 'target-model' } }));
+      expect(await (await h.request()).json()).toEqual({ route: 'describe' });
+    });
   });
 });

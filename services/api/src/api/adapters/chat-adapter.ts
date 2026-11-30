@@ -18,7 +18,7 @@ import { resolveVisionDescribePrompt } from "../../infrastructure/ai/vision-gate
 import type { RegenerateOverride, CoauthorModuleCreate, CoauthorModuleUpdate, CoauthorModule } from "@vibe-tavern/api-contracts";
 import { isTextMime } from "@vibe-tavern/domain";
 import { createChatAttachmentActions, type AttachmentSummaryExecutor } from "./chat-attachment-actions.js";
-import { resolveChatImageRoute } from "./chat-image-route.js";
+import { resolveChatDescribeTarget, resolveChatImageRoute } from "./chat-image-route.js";
 import { ChatGenerationQueueAdapter } from "./chat-generation-queue-adapter.js";
 import { resolveDiceCommit, resolveExperienceCommit, resolveStoryCardCommit } from "./chat-send-commit.js";
 import type { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
@@ -209,6 +209,10 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				visionDescribePrompt: await this.resolveVisionDescribePromptFromPreset(),
 			},
 			voiceTranscriber: await this.resolveVoiceTranscriber(),
+			// NI-32: the adopted image-description policy rides EVERY RP/Co-Author
+			// send path from its OWN effective profile — never the RP default.
+			imageDescriptionSetting: (await this.stores.uiSettings.get()).imageDescriptionSetting,
+			imageDescriptionProfiles: this.stores.providers,
 		};
 	}
 
@@ -483,11 +487,12 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	};
 
 	/**
-	 * Force re-describe a single attachment via the configured vision model,
-	 * ignoring any existing (possibly hand-edited) description. Uses the SAME
-	 * vision resolution path as send: active profile's visionModel + the
-	 * `vision_describe` system prompt. Exposed for the lightbox "regenerate"
-	 * button so the auto-describe cache (skip-if-described) stays non-destructive.
+	 * Force re-describe a single attachment via the configured description
+	 * target, ignoring any existing (possibly hand-edited) description. Uses
+	 * the SAME frozen operation as send (NI-32): the legacy visionModel while
+	 * unset, the adopted exact pair once set + the `vision_describe` prompt.
+	 * Exposed for the lightbox "regenerate" button so the auto-describe cache
+	 * (skip-if-described) stays non-destructive.
 	 */
 	regenerateAttachmentDescription = async (chatId: string, messageId: string, attachmentId: string): Promise<{ description: string }> => {
 		// MR-4: the same merged-set lookup — variant-row attachments describe
@@ -499,19 +504,19 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		}
 
 		const { profile } = await this.resolveEffectiveProfileOrThrow({ chatId });
-		if (!profile.visionModel) {
-			throw validation("No vision model configured in the active provider profile. Set one in Provider settings.");
-		}
+		// NI-32: the lightbox describe resolves the SAME frozen operation as the
+		// send — legacy visionModel while unset, adopted pair once set.
+		const target = await resolveChatDescribeTarget(this.stores, profile);
 
 		const { describeAttachments } = await import("../../infrastructure/ai/vision-gate.js");
 		const prompt = await this.resolveVisionDescribePromptFromPreset();
 		const assetLoader = (assetId: string) => this.assetService.loadBuffer(assetId);
-		const providerFetch = await resolveProviderFetchForProfile(profile);
+		const providerFetch = await resolveProviderFetchForProfile(target.profile);
 
 		const descriptions = await describeAttachments(
 			[att],
-			profile.visionModel,
-			profile,
+			target.model,
+			target.profile,
 			assetLoader,
 			prompt,
 			undefined,
