@@ -8,7 +8,6 @@
  * On mobile — a context menu (⋮) instead of a button row.
  */
 import { useState, useEffect, useMemo } from "react";
-import type { ReactNode } from "react";
 import { ActionSheet } from "../../shared/ActionSheet.js";
 
 import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
@@ -32,20 +31,7 @@ import { LorebookOwnerPicker } from "./LorebookOwnerPicker.js";
 import { LorebookActivationSettings } from "./lorebook-activation-settings.js";
 import { formatTokenCount, sumLoreEntryTokens } from "./lorebook-token-total.js";
 import type { TFunc } from "../../../i18n/locale-helpers.js";
-import type Resources from "../../../i18n/resources.js";
-
-// ── Helpers ────────────────────────────────────────────────────────────
-
-/**
- * Derive a binding icon from the book's scope, not from a legacy owner field.
- * Exported for its colocated test (the pure scope→icon mapping is pinned
- * directly; the rendered tooltip is hover-gated in happy-dom).
- */
-export function lorebookBindingIcon(lb: LorebookRecord): { icon: ReactNode; tooltipKey: keyof Resources["en"] } | null {
-  if (lb.scopeType === "chat") return { icon: <Ic.chat />, tooltipKey: "scope_chat" };
-  if (lb.scopeType === "entity") return { icon: <Ic.book />, tooltipKey: "scope_entity" };
-  return null;
-}
+import { LorebookBindingIndicator } from "./lorebook-binding-indicator.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -309,6 +295,9 @@ export function LorebookAccordion({
     }
   };
 
+  const showUnboundWarning = !editing && lorebook.scopeType === "entity" && linksLoaded && links.length === 0;
+  const unboundWarningClass = "font-ui text-[calc(var(--ui-fs)-3px)] text-warning";
+
   return (
     <div className="mb-3 rounded-xl border border-border bg-surface">
       {/* ── Accordion header ── */}
@@ -396,23 +385,15 @@ export function LorebookAccordion({
         ) : (
           /* ── Normal mode: name + toggle + counter + actions ── */
           <>
-            {(() => {
-              const binding = lorebookBindingIcon(lorebook);
-              if (!binding) return null;
-              return (
-                <CustomTooltip content={t(binding.tooltipKey)} key="binding">
-                  <span className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center text-t4">{binding.icon}</span>
-                </CustomTooltip>
-              );
-            })()}
+            <LorebookBindingIndicator lorebook={lorebook} t={t} />
             <span
-              className="flex-1 cursor-pointer truncate text-[calc(var(--ui-fs)-1px)] font-medium text-t1"
+              className="min-w-0 flex-1 cursor-pointer truncate text-[calc(var(--ui-fs)-1px)] font-medium text-t1"
               onClick={onToggle}
             >
               {lorebook.name}
             </span>
-            {lorebook.scopeType === "entity" && linksLoaded && links.length === 0 && (
-              <span className="shrink-0 font-ui text-[calc(var(--ui-fs)-3px)] text-warning">
+            {!isMobile && showUnboundWarning && (
+              <span className={cn("shrink-0", unboundWarningClass)}>
                 {t("lore_unbound_warning")}
               </span>
             )}
@@ -547,6 +528,10 @@ export function LorebookAccordion({
           </>
         )}
       </div>
+
+      {isMobile && showUnboundWarning && (
+        <div className={cn("px-3 pb-3", unboundWarningClass)}>{t("lore_unbound_warning")}</div>
+      )}
 
       {/* ── Expanded content: settings + entry list ── */}
       <AnimatedDisclosure

@@ -179,6 +179,7 @@ type AccordionOverrides = Partial<{
   onUpdateMeta: (body: Parameters<NonNullable<Parameters<typeof LorebookAccordion>[0]["onUpdateMeta"]>>[0]) => void;
   links: LorebookLinkRecord[];
   linksLoaded: boolean;
+  expanded: boolean;
   editing: boolean;
   editLbName: string;
   editLbScope: string;
@@ -196,7 +197,7 @@ function accordionElement(
       lorebook={overrides.lorebook ?? LOREBOOK}
       links={overrides.links ?? []}
       linksLoaded={overrides.linksLoaded ?? true}
-      expanded={true}
+      expanded={overrides.expanded ?? true}
       editing={overrides.editing ?? false}
       editLbName={overrides.editLbName ?? ""}
       editLbScope={overrides.editLbScope ?? "global"}
@@ -502,13 +503,13 @@ describe("LorebookAccordion scope collapse (entity)", () => {
   });
 
 	it("entity books map to the entity icon without a legacy owner field", async () => {
-		const { lorebookBindingIcon } = await import("./LorebookAccordion.js");
+		const { lorebookBindingIcon } = await import("./lorebook-binding-indicator.js");
 		const entityBound = lorebookBindingIcon({ ...LOREBOOK, scopeType: "entity" });
 		expect(entityBound?.tooltipKey).toBe("scope_entity");
 	});
 
 	it("global books map to no binding icon; chat books keep the chat icon", async () => {
-		const { lorebookBindingIcon } = await import("./LorebookAccordion.js");
+		const { lorebookBindingIcon } = await import("./lorebook-binding-indicator.js");
 		expect(lorebookBindingIcon(LOREBOOK)).toBeNull();
 		const chatBound = lorebookBindingIcon({ ...LOREBOOK, scopeType: "chat", chatId: "chat-1" });
 		expect(chatBound?.tooltipKey).toBe("scope_chat");
@@ -538,6 +539,19 @@ describe("LorebookAccordion scope collapse (entity)", () => {
       links: [{ targetType: "character", targetId: "character-1", lorebookId: "lb-1" }],
     });
     expect(linked.queryByText("lore_unbound_warning")).toBeNull();
+  });
+
+  it("keeps the mobile unbound warning below the title row, even when collapsed", () => {
+    const { getByText } = renderAccordion({
+      lorebook: { ...LOREBOOK, scopeType: "entity" },
+      isMobile: true,
+      expanded: false,
+      links: [],
+      linksLoaded: true,
+    });
+    const titleRow = getByText(LOREBOOK.name).parentElement;
+    const warning = getByText("lore_unbound_warning");
+    expect(titleRow?.nextElementSibling).toBe(warning);
   });
 });
 
