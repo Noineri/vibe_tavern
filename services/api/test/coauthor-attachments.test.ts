@@ -250,6 +250,7 @@ describe("image-description routing (NI-32)", () => {
     const profiles = createProviderProfileService(stores.providers, stores.proxies);
     const profile = await stores.providers.create({ name: "Media primary", providerPreset: "openai_compat", endpoint: PRIMARY_ENDPOINT, defaultModel: "media-model" });
     const target = await stores.providers.create({ name: "Describe target", providerPreset: "openai_compat", endpoint: TARGET_ENDPOINT, defaultModel: "unused-target-model" });
+    await stores.providers.saveCachedModels(target.id, [{ modelSlug: "target-model", modelName: "Target", capabilities: { vision: true } }]);
     await stores.providers.saveCachedModels(profile.id, [{ modelSlug: "media-model", modelName: "Media", contextLength: null, capabilities: { vision: options.vision } }]);
     if (options.mode === "coauthor") {
       await stores.coauthorSettings.upsert(profile.id, { modelName: "media-model", settings: { maxTokens: 128 } });

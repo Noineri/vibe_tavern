@@ -258,6 +258,7 @@ describe("lightbox regenerate-description routing (NI-32)", () => {
       await providers.saveProviderProfile({ ...h.rp, visionModel: "rp-fallback", endpoint: "https://rp.invalid/v1" });
     }
     const target = await h.stores.providers.create({ name: "Describe target", providerPreset: "openai_compat", endpoint: "https://target.invalid/v1", defaultModel: "unused-target-model" });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: "target-model", modelName: "Target", capabilities: { vision: true } }]);
     if (options.setting) {
       await h.stores.uiSettings.update({ imageDescriptionSetting: options.setting(target.id) });
     }

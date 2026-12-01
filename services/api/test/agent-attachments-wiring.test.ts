@@ -153,6 +153,7 @@ describe('agent image-description policy (NI-33)', () => {
   test('resolveVisionAssets carries the persisted setting and the providers seam', async () => {
     const h = await fixture();
     const target = await h.stores.providers.create({ name: 'Describe target', endpoint: POLICY_TARGET_ENDPOINT, providerPreset: 'openai_compat', defaultModel: 'unused-target-model', proxyMode: 'direct' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     const adopted = whenNeededOn(target.id);
     await h.stores.uiSettings.update({ imageDescriptionSetting: adopted });
     const assets = await h.provider.resolveVisionAssets(h.profile);
@@ -173,6 +174,7 @@ describe('agent image-description policy (NI-33)', () => {
     const profile = await stores.providers.create({ name: 'Policy primary', endpoint: POLICY_PRIMARY_ENDPOINT, providerPreset: 'openai_compat', defaultModel: 'model', visionModel: 'fallback', proxyMode: 'direct' });
     await stores.providers.saveCachedModels(profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: options.vision } }]);
     const target = await stores.providers.create({ name: 'Describe target', endpoint: POLICY_TARGET_ENDPOINT, providerPreset: 'openai_compat', defaultModel: 'unused-target-model', proxyMode: 'direct' });
+    await stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await stores.uiSettings.update({ imageDescriptionSetting: options.setting?.(target.id) ?? null });
     const loader = mock(async () => bytes);
     // The REAL builder output — the policy must flow through production

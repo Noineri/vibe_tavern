@@ -96,6 +96,7 @@ describe('chat image route (CA-1h1)', () => {
   describe('adopted image-description setting (NI-32)', () => {
     async function adopt(h: Awaited<ReturnType<typeof setup>>, setting: (targetProfileId: string) => ImageDescriptionSetting) {
       const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', endpoint: 'https://target.invalid/v1', defaultModel: 'unused-target-model' });
+      await h.cache(target.id, 'target-model', true);
       await h.stores.uiSettings.update({ imageDescriptionSetting: setting(target.id) });
     }
 

@@ -146,12 +146,14 @@ async function setup(
  *  explicit describe resolves the adopted pair via `stores.providers.getById`,
  *  so the target must be a real row — the service double's `prof_1` is only
  *  the ACTIVE profile. The `.invalid` host can never reach a real vendor. */
-function seedTargetProfile(stores: StoreContainer): Promise<StoredProviderProfileRecord> {
-	return stores.providers.create({
+async function seedTargetProfile(stores: StoreContainer): Promise<StoredProviderProfileRecord> {
+	const target = await stores.providers.create({
 		name: "Vision Target",
 		providerPreset: "openaiCompat",
 		endpoint: "https://target.invalid/v1",
 	});
+	await stores.providers.saveCachedModels(target.id, [{ modelSlug: "target-model", modelName: "Target", capabilities: { vision: true } }]);
+	return target;
 }
 
 describe("Vision describe (A6)", () => {

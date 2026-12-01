@@ -35,6 +35,7 @@ async function fixture(hasVision = false, visionModel: string | null = null, pol
   let setting: ImageDescriptionSetting | null = null;
   if (policy) {
     const target = await stores.providers.create({ name: 'Describe target', providerPreset: 'openai_compat', endpoint: 'https://target.invalid/v1', defaultModel: 'unused-target-model', proxyMode: 'direct' });
+    await stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     targetId = target.id;
     setting = policy(target.id);
   }

@@ -378,6 +378,7 @@ describe('agent attachment description routes (CA-4g1)', () => {
   test('an adopted setting routes the explicit describe through the adopted target pair, not the legacy vision model', async () => {
     const h = await setup();
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
     await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'when_needed', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
     const shot = await image(h);
@@ -397,6 +398,7 @@ describe('agent attachment description routes (CA-4g1)', () => {
   test('manual only still serves the explicit describe through the adopted target', async () => {
     const h = await setup();
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'vision-model' });
     await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'manual_only', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
     const shot = await image(h);
@@ -485,6 +487,7 @@ describe('shell profile image route (CA-4e1)', () => {
   test('manual only answers none even with a legacy fallback; the explicit action still serves it', async () => {
     const h = await setup();
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
     await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
     await h.stores.uiSettings.update({ imageDescriptionSetting: { mode: 'manual_only', target: { providerProfileId: target.id, model: 'target-model' } } satisfies ImageDescriptionSetting });
@@ -495,6 +498,7 @@ describe('shell profile image route (CA-4e1)', () => {
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
     await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null }]);
     await h.providers.saveProviderProfile({ ...h.profile, visionModel: 'fallback' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
     expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'none' });
   });
@@ -522,6 +526,7 @@ describe('shell profile image route (CA-4e1)', () => {
   test('an adopted setting keeps a native primary native', async () => {
     const h = await setup();
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: true } }]);
     await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
     expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'native' });
