@@ -1,10 +1,11 @@
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_PROFILE_GENERATION_DEFAULTS, type CoauthorTransport, type GenerationMode, type StoredProviderProfileRecord, type ProviderProxyMode, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderGenerationFormat, type PhraseRepPen, type ThinkingMode } from '@vibe-tavern/domain';
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS, resolveProviderAuthorization, type CoauthorTransport, type GenerationMode, type ProviderAuthorization, type StoredProviderProfileWithAuthorization, type ProviderProxyMode, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderGenerationFormat, type PhraseRepPen, type ThinkingMode } from '@vibe-tavern/domain';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { ModelCapabilities } from '@vibe-tavern/domain';
 import { providerProfiles, cachedModels, providerModelFavorites, providerModelSettings } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { mapCachedModelRow, type CachedModel } from './provider-cache-row.js';
+import { authorizationColumns, readAuthorization } from './provider-oauth-store.js';
 
 export type { CachedModel } from './provider-cache-row.js';
 
@@ -17,11 +18,8 @@ function safeParseJson<T>(value: string | null | undefined): T {
 
 // ─── Return types ─────────────────────────────────────────────────────────────
 
-/**
- * Store-level provider profile — mirrors StoredProviderProfileRecord from domain.
- * Uses plain `string` IDs (brands are applied at the API boundary).
- */
-export type ProviderProfile = StoredProviderProfileRecord;
+/** Store-level profile with non-secret authorization and the persisted RP list order. */
+export type ProviderProfile = StoredProviderProfileWithAuthorization & { sortOrder?: number };
 
 export interface FavoriteModel {
   id: string;
@@ -54,6 +52,7 @@ export interface CreateProviderData {
   generationMode?: GenerationMode;
   endpoint: string;
   apiKey?: string | null;
+  authorization?: ProviderAuthorization;
   defaultModel?: string | null;
   contextBudget?: number | null;
   maxTokens?: number;
@@ -186,7 +185,8 @@ export class ProviderStore {
         coauthorTransport: data.coauthorTransport ?? COAUTHOR_TRANSPORT.chatCompletions,
         generationMode: data.generationMode ?? GENERATION_MODE.chat,
         endpoint: data.endpoint,
-        apiKey: data.apiKey ?? null,
+        apiKey: data.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? null : (data.apiKey ?? null),
+        ...authorizationColumns(resolveProviderAuthorization(data.authorization)),
         defaultModel: data.defaultModel ?? null,
         contextBudget: data.contextBudget ?? PROVIDER_PROFILE_GENERATION_DEFAULTS.contextBudget,
         maxTokens: data.maxTokens ?? PROVIDER_PROFILE_GENERATION_DEFAULTS.maxTokens,
@@ -260,7 +260,7 @@ export class ProviderStore {
     if (data.coauthorTransport !== undefined) values.coauthorTransport = data.coauthorTransport;
     if (data.generationMode !== undefined) values.generationMode = data.generationMode;
     if (data.endpoint !== undefined) values.endpoint = data.endpoint;
-    if (data.apiKey !== undefined) values.apiKey = data.apiKey;
+    if (data.authorization !== undefined) Object.assign(values, authorizationColumns(data.authorization));
     if (data.defaultModel !== undefined) values.defaultModel = data.defaultModel;
     if (data.contextBudget !== undefined) values.contextBudget = data.contextBudget;
     if (data.maxTokens !== undefined) values.maxTokens = data.maxTokens;
@@ -316,9 +316,13 @@ export class ProviderStore {
     if (data.samplerSetId !== undefined) values.samplerSetId = data.samplerSetId ?? null;
     if (data.generationFormat !== undefined) values.generationFormatJson = data.generationFormat ? JSON.stringify(data.generationFormat) : '';
 
+    // A previously saved API key remains dormant during plan use, including across unrelated edits.
+    const apiKeyWrite = data.apiKey === undefined || data.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+      ? {}
+      : { apiKey: data.authorization ? data.apiKey : sql`CASE WHEN ${providerProfiles.authKind} = ${PROVIDER_AUTH_KIND.apiKey} THEN ${data.apiKey} ELSE ${providerProfiles.apiKey} END` };
     const [row] = await this.db
       .update(providerProfiles)
-      .set(values)
+      .set({ ...values, ...apiKeyWrite })
       .where(eq(providerProfiles.id, id))
       .returning();
 
@@ -392,7 +396,8 @@ export class ProviderStore {
         coauthorTransport: original.coauthorTransport,
         generationMode: original.generationMode,
         endpoint: original.endpoint,
-        apiKey: original.apiKey,
+        apiKey: original.authKind === PROVIDER_AUTH_KIND.apiKey ? original.apiKey : null,
+        ...authorizationColumns(readAuthorization(original)),
         defaultModel: original.defaultModel,
         contextBudget: original.contextBudget,
         maxTokens: original.maxTokens,
@@ -678,14 +683,17 @@ export class ProviderStore {
   // ─── Row mappers ───────────────────────────────────────────────────────────
 
   private mapRow(row: typeof providerProfiles.$inferSelect): ProviderProfile {
+    const authorization = readAuthorization(row);
     return {
       id: row.id,
       name: row.name,
+      sortOrder: row.sortOrder,
       providerPreset: row.providerPreset,
       coauthorTransport: row.coauthorTransport,
       generationMode: row.generationMode,
       endpoint: row.endpoint,
-      apiKey: row.apiKey,
+      apiKey: authorization.authKind === PROVIDER_AUTH_KIND.apiKey ? row.apiKey : null,
+      authorization,
       defaultModel: row.defaultModel,
       contextBudget: row.contextBudget,
       pinContextBudget: row.pinContextBudget,

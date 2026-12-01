@@ -1009,6 +1009,13 @@
       "when": 1796044871882,
       "tag": "0143_robust_lilith",
       "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "6",
+      "when": 1796165331509,
+      "tag": "0144_perpetual_hercules",
+      "breakpoints": true
     }
   ]
 }

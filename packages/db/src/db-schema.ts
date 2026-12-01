@@ -2,6 +2,7 @@ import type {
   CoauthorTransport,
   GenerationMode,
   PhraseRepPen,
+  ProviderAuthKind,
   ProviderProxyMode,
   ProviderQuotaErrorKind,
   ProviderQuotaEvent,
@@ -15,7 +16,7 @@ import type {
   ThinkingMode,
 } from '@vibe-tavern/domain';
 import { sql } from 'drizzle-orm';
-import { CHAT_GENERATION_JOB_STATUSES } from '@vibe-tavern/domain';
+import { CHAT_GENERATION_JOB_STATUSES, PROVIDER_AUTH_KIND } from '@vibe-tavern/domain';
 import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey, check } from 'drizzle-orm/sqlite-core';
 import { uiSettingsFeatureColumns, uiSettingsStarPromptColumns } from './schema/ui-settings-columns.js';
 
@@ -1119,6 +1120,10 @@ export const providerProfiles = sqliteTable('provider_profiles', {
   generationFormatJson: text('generation_format_json').notNull().default(''),
   endpoint: text('endpoint').notNull(),
   apiKey: text('api_key'),
+  authKind: text('auth_kind').$type<ProviderAuthKind>().notNull().default(PROVIDER_AUTH_KIND.apiKey),
+  // Not foreign keys: signed-out, revoked, or foreign/restored bindings must keep their exact target.
+  oauthAccountId: text('oauth_account_id'),
+  oauthLinkId: text('oauth_link_id'),
   defaultModel: text('default_model'),
   contextBudget: integer('context_budget'),
   pinContextBudget: integer('pin_context_budget', { mode: 'boolean' }).notNull().default(false),
@@ -1213,6 +1218,35 @@ export const providerProfiles = sqliteTable('provider_profiles', {
     sql`(${table.proxyMode} = 'proxy' AND ${table.proxyId} IS NOT NULL) OR (${table.proxyMode} IN ('inherit', 'direct') AND ${table.proxyId} IS NULL)`,
   ),
 }));
+
+// Only verified registration metadata belongs here. Tokens and current credential state live outside SQLite.
+export const providerOAuthRegistrations = sqliteTable('provider_oauth_registrations', {
+  id: text('id').primaryKey(),
+  issuer: text('issuer').notNull(),
+  subject: text('subject').notNull(),
+  clientId: text('client_id').notNull(),
+  email: text('email'),
+  displayLabel: text('display_label').notNull(),
+  signedOutAt: text('signed_out_at'),
+  backgroundConsentAt: text('background_consent_at'),
+  welcomeAcknowledgedAt: text('welcome_acknowledged_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  identityKey: uniqueIndex('idx_provider_oauth_registration_identity').on(table.issuer, table.subject, table.clientId),
+}));
+
+// Socket admission and pairing secrets are runtime-only. Only the helper device owns a local registration ID.
+export const providerOAuthLinks = sqliteTable('provider_oauth_links', {
+  id: text('id').primaryKey(),
+  alias: text('alias').notNull(),
+  remoteInstanceId: text('remote_instance_id').notNull(),
+  localAccountId: text('local_account_id'),
+  revokedAt: text('revoked_at'),
+  backgroundConsentAt: text('background_consent_at'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
 
 // ─── cachedModels ──────────────────────────────────────────────────────────────
 

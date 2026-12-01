@@ -411,16 +411,15 @@ describe("UiSettingsStore — image description setting (NI-22)", () => {
 		await Promise.all(entries.map(({ tag }) => copyFile(join(source, `${tag}.sql`), join(old, `${tag}.sql`))));
 		await Bun.write(join(old, "meta", "_journal.json"), JSON.stringify({ ...journal, entries }));
 
-		// A real pre-image-description state: raw SQL for the settings row (the
-		// legacy schema lacks the column, so the current store code cannot write
-		// it) and the legacy per-profile vision assignment via the provider store
-		// (its schema is not touched by this migration).
+		// Seed both rows with columns from the historical journal, not current store projections.
 		const path = join(dir, "legacy.db");
 		const legacy = await createDb(path, old);
 		try {
 			legacy.$client.run("INSERT INTO ui_settings (id, theme, language, updated_at) VALUES (?, ?, ?, ?)", ["default", "light", "ru", "legacy"]);
-			const legacyProviders = new ProviderStore(legacy, { clock: testClock, idGenerator: testIdGen, content: null });
-			await legacyProviders.create({ ...baseProfile, name: "Vision", visionModel: "legacy-vision-model" });
+			legacy.$client.run(
+				"INSERT INTO provider_profiles (id, name, provider_preset, endpoint, vision_model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				["prov_legacy_vision", "Vision", baseProfile.providerPreset, baseProfile.endpoint, "legacy-vision-model", testClock.now(), testClock.now()],
+			);
 		} finally {
 			legacy.$client.close();
 		}
