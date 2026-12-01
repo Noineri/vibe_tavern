@@ -2956,7 +2956,7 @@ export default interface Resources {
     "sampler_dynatemp_range_hint": "Dynamic temperature range (llama-server only). Randomizes temperature ±range each step. 0 disables. Recommended: 0.5–2 when enabled.",
     "sampler_freq_penalty": "Frequency Penalty",
     "sampler_freq_penalty_hint": "Penalizes tokens that already appeared often. Helps reduce repeated words. Recommended: 0–0.3; use negative values rarely.",
-    "sampler_max_context": "Response Tokens",
+    "sampler_max_context": "Response Budget",
     "sampler_max_context_hint": "Set to -1 to let the model decide how much to write.",
     "sampler_min_p": "Min P",
     "sampler_min_p_hint": "Filters tokens below a fraction of the top token probability. Good for local models. Recommended: 0.02–0.10.",
