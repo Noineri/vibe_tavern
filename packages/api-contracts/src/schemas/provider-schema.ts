@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, PHRASE_REP_PEN, THINKING_MODE, type SamplerFieldId } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type SamplerFieldId } from "@vibe-tavern/domain";
+import { providerAuthorizationSchema } from "./provider-oauth-schema.js";
 import { providerProxyModeSchema } from "./proxy-schema.js";
 import { generationFormatSchema as generationFormatSchemaRef } from "./prompt-preset-schema.js";
 
@@ -132,11 +133,34 @@ const providerCoreSchema = z.object({
     .optional(),
 });
 
+// Routes without plan authority must not silently strip a proposed authorization change.
+const unsupportedAuthorization = { authorization: z.never().optional() };
+
 export const saveProviderDraftSchema = providerCoreSchema.extend({
   id: z.string().optional(),
+  ...unsupportedAuthorization,
 });
 
-export const updateProviderProfileSchema = providerCoreSchema.partial();
+export const updateProviderProfileSchema = providerCoreSchema.partial().extend(unsupportedAuthorization);
+
+const explicitAuthorization = { authorization: providerAuthorizationSchema };
+
+function hasOneCredentialRoute(input: { authorization: z.output<typeof providerAuthorizationSchema>; apiKey?: string | null }) {
+  return input.authorization.authKind !== PROVIDER_AUTH_KIND.chatgptPlan || input.apiKey == null;
+}
+
+const mixedCredentialIssue = { path: ["apiKey"], message: "A plan authorization cannot include an API key" };
+
+/** Use only at an authority that validates the effective profile and exact binding. */
+export const saveProviderWithAuthorizationSchema = z.union([
+  saveProviderDraftSchema.extend(explicitAuthorization).strict().refine(hasOneCredentialRoute, mixedCredentialIssue),
+  saveProviderDraftSchema,
+]);
+
+export const updateProviderWithAuthorizationSchema = z.union([
+  updateProviderProfileSchema.extend(explicitAuthorization).strict().refine(hasOneCredentialRoute, mixedCredentialIssue),
+  updateProviderProfileSchema,
+]);
 
 export const modelFavoriteScopeSchema = z.enum([MODEL_FAVORITE_SCOPE.rp, MODEL_FAVORITE_SCOPE.coauthor, MODEL_FAVORITE_SCOPE.copilot]);
 

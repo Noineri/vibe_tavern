@@ -19,15 +19,15 @@
  * - `PersonaRecord`, `ChatListItem` — previously each side re-declared its
  *   own copy; the duplication had already drifted once (bindPerModel).
  *
- * Dependency policy: this module imports ONLY from `@vibe-tavern/domain`
- * (zero-dep, browser-safe). It must never import `@vibe-tavern/db` — that
- * would pull `bun:sqlite` into the web graph. Mapper functions that need db
- * row types stay backend-side and import these types back.
+ * Dependency policy: use browser-safe domain types or types inferred from local
+ * schemas. Never import `@vibe-tavern/db` — that would pull `bun:sqlite` into
+ * the web graph. Mapper functions that need DB row types stay backend-side.
  */
 
 import type { AutoSummaryConfig, Chat, InsightsConfig, ObjectiveState, SceneBackfillErrorEntry, SceneBackfillMode, SceneBackfillRunStatus, SceneBackfillSummary, SceneTrackerConfig } from "@vibe-tavern/domain";
 import type { ModelCapabilities } from "@vibe-tavern/domain";
 import type { CharacterId, ChatId, ChatMode, CoauthorTransport, ExperienceController, GenerationMode, ModelFavoriteScope, ModelSettingsOverlay, PhraseRepPen, PronounForms, ProviderGenerationFormat, ProviderProxyMode, ProviderQuotaConfig, ProviderQuotaErrorKind, ProviderQuotaKind, ProviderQuotaNoneReason, ProviderQuotaSnapshot, ThinkingMode } from "@vibe-tavern/domain";
+import type { ClientProviderAuthorization } from "./schemas/provider-oauth-schema.js";
 
 // ─── Provider ──────────────────────────────────────────────────────────
 
@@ -128,6 +128,8 @@ export interface ClientProviderProfileRecord {
 	createdAt: string;
 	updatedAt: string;
 	hasStoredApiKey: boolean;
+	/** Absent on older API-key responses. Plan metadata carries no registration internals. */
+	authorization?: ClientProviderAuthorization;
 	cachedModels?: CachedProviderModelsRecord;
 }
 
