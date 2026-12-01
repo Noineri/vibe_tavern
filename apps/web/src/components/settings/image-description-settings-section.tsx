@@ -61,7 +61,8 @@ export function ImageDescriptionSettingsSection() {
   // status line and the draft's starting pair.
   const savedTarget = savedSetting?.target ?? null;
   const savedProfile = savedTarget ? profiles.find((profile) => profile.id === savedTarget.providerProfileId) ?? null : null;
-  const savedTargetValid = Boolean(savedProfile && savedTarget && savedProfile.cachedModels?.models.some((model) => model.id === savedTarget.model));
+  const savedModel = savedProfile?.cachedModels?.models.find((model) => model.id === savedTarget?.model);
+  const savedTargetValid = savedModel?.capabilities?.vision === true;
   const [draft, setDraft] = useState<ImageDescriptionDraft>(() => draftFrom(savedSetting, savedTargetValid));
   const [dirty, setDirty] = useState(false);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
@@ -140,9 +141,7 @@ export function ImageDescriptionSettingsSection() {
   useSettingsSectionDirty(dirty);
 
   // ── Saved-state status: the four states render distinctly. ──
-  const savedModelLabel = savedProfile && savedTarget
-    ? savedProfile.cachedModels?.models.find((model) => model.id === savedTarget.model)?.label ?? savedTarget.model
-    : null;
+  const savedModelLabel = savedModel?.label ?? savedTarget?.model;
   let statusLine: { text: string; danger: boolean };
   if (savedSetting === null) {
     statusLine = { text: t("settings_images_status_legacy"), danger: false };

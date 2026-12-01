@@ -245,6 +245,14 @@ function adoptPair(view: ReturnType<typeof render>, strings: typeof en): void {
 }
 
 describe("Images settings section", () => {
+  test("a stored model that lost vision is shown as unavailable, not as an active target", async () => {
+    seed(wireImageDescriptionSelection({ target: { providerProfileId: "profile-1", model: "text-model" } }), [visionProfile()]);
+    const view = await openSection("en");
+    expect(await view.findByText(/The saved model is no longer available \(Vision provider · text-model\)/)).toBeTruthy();
+    expect(view.getByRole("button", { name: en.settings_images_provider_placeholder })).toBeTruthy();
+    expect(patchBodies).toEqual([]);
+  });
+
   test("registers right after Network and opens on the legacy state without any request", async () => {
     const order = Object.keys(SETTINGS_SECTION);
     expect(order.indexOf("images")).toBe(order.indexOf("network") + 1);

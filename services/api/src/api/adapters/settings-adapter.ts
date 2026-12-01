@@ -1,9 +1,10 @@
 import type { SettingsRuntimeApi } from "../contract/runtime-api.js";
-import type { ProviderStore, StoreContainer } from "@vibe-tavern/db";
+import type { StoreContainer } from "@vibe-tavern/db";
 import { ScriptSafetySettingsStore } from "@vibe-tavern/db";
 import { imageDescriptionSettingSchema, type UpdateScriptSafetySettings } from "@vibe-tavern/api-contracts";
 import type { ImageDescriptionSetting } from "@vibe-tavern/domain";
 import { REASONING_EFFORT_FALLBACK_DIRECTION as DIRECTION, type ReasoningEffortFallbackDirection } from "@vibe-tavern/domain";
+import { resolveStoredImageDescriptionTarget, type ImageDescriptionProfileLookup } from "../../domain/providers/image-description-target.js";
 import { unprocessable, validation } from "../../shared/errors.js";
 
 export class SettingsAdapter implements SettingsRuntimeApi {
@@ -79,7 +80,7 @@ function isFallbackDirection(value: unknown): value is ReasoningEffortFallbackDi
  * strict wire contract (NI-21) rejects malformed values, partial stale pairs
  * and unknown keys — a Validation error, nothing written. Then eligibility,
  * from known LOCAL data only: the target's provider profile must exist among
- * the saved rows and its model must be in that profile's cached model catalog
+ * the saved rows and its model must accept images in that profile's cached model catalog
  * (the same local data the Images editor offers). No vendor request, no
  * catalog fetch, no discovery — a model the local catalog does not know is
  * simply not eligible (an Unprocessable error names the gap; the catalog is
@@ -88,7 +89,7 @@ function isFallbackDirection(value: unknown): value is ReasoningEffortFallbackDi
  * read — a dangling/deleted/ineligible adopted target stays visible and
  * inert, never silently redirected (Wave 2 rule 6).
  */
-async function validateImageDescriptionSetting(value: unknown, providers: ProviderStore): Promise<ImageDescriptionSetting> {
+async function validateImageDescriptionSetting(value: unknown, providers: ImageDescriptionProfileLookup): Promise<ImageDescriptionSetting> {
 	const parsed = imageDescriptionSettingSchema.safeParse(value);
 	if (!parsed.success) {
 		throw validation("imageDescriptionSetting must be null or a complete { mode, target } record", {
@@ -97,16 +98,8 @@ async function validateImageDescriptionSetting(value: unknown, providers: Provid
 	}
 	const setting = parsed.data;
 	const target = setting === null ? null : setting.target;
-	if (target !== null) {
-		const profile = await providers.getById(target.providerProfileId);
-		if (!profile) {
-			throw unprocessable(`imageDescriptionSetting target profile "${target.providerProfileId}" does not exist`);
-		}
-		const cached = await providers.getCachedModels(profile.id);
-		const known = cached.some((model) => model.modelSlug === target.model);
-		if (!known) {
-			throw unprocessable(`imageDescriptionSetting target model "${target.model}" is not among profile "${profile.id}"'s known models`);
-		}
+	if (target && !await resolveStoredImageDescriptionTarget(target, providers)) {
+		throw unprocessable(`imageDescriptionSetting target model "${target.model}" is not a known vision model on profile "${target.providerProfileId}"`);
 	}
 	return setting;
 }

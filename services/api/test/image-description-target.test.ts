@@ -42,6 +42,9 @@ function adopted(mode: ImageDescriptionMode, clear = false): ImageDescriptionSet
 }
 
 const MODES = [IMAGE_DESCRIPTION_MODE.whenNeeded, IMAGE_DESCRIPTION_MODE.always, IMAGE_DESCRIPTION_MODE.manualOnly] as const;
+const targetCache = async () => [{ modelSlug: 'target-model', capabilities: { vision: true } }];
+const targetProfiles = { getById: async () => target, getCachedModels: targetCache };
+const missingProfiles = { getById: async () => null, getCachedModels: async () => [] };
 
 describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
   test('legacy unset keeps the effective legacy assignment and never consults the lookup', async () => {
@@ -52,7 +55,7 @@ describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
       primaryModel: 'model',
       legacyVisionModel: 'legacy-fallback',
       cachedModels: [{ modelSlug: 'model', capabilities: { vision: false } }],
-      profiles: { getById: async () => { lookups += 1; return target; } },
+      profiles: { ...targetProfiles, getById: async () => { lookups += 1; return target; } },
     });
     expect(operation.targetState).toBe(IMAGE_DESCRIPTION_TARGET_STATE.legacy);
     expect(operation.mode).toBeNull();
@@ -81,7 +84,7 @@ describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: { vision: true } }],
-      profiles: { getById: async (id) => (id === 'target' ? target : null) },
+      profiles: { ...targetProfiles, getById: async (id) => (id === 'target' ? target : null) },
     });
     expect(operation.targetState).toBe(IMAGE_DESCRIPTION_TARGET_STATE.adopted);
     expect(operation.mode).toBe(IMAGE_DESCRIPTION_MODE.whenNeeded);
@@ -96,7 +99,10 @@ describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
       setting: { mode: IMAGE_DESCRIPTION_MODE.always, target: { providerProfileId: 'primary', model: 'model' } },
       primaryProfile: primary,
       primaryModel: 'model',
-      profiles: { getById: async (id) => (id === 'primary' ? primary : null) },
+      profiles: {
+        getById: async (id) => (id === 'primary' ? primary : null),
+        getCachedModels: async () => [{ modelSlug: 'model', capabilities: { vision: true } }],
+      },
     });
     expect(operation.targetState).toBe(IMAGE_DESCRIPTION_TARGET_STATE.adopted);
     expect(operation.describeTarget).toEqual({ profile: primary, model: 'model' });
@@ -121,7 +127,7 @@ describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
       setting: adopted(IMAGE_DESCRIPTION_MODE.whenNeeded),
       primaryProfile: primary,
       primaryModel: 'model',
-      profiles: { getById: async () => null },
+      profiles: missingProfiles,
     });
     expect(deleted.targetState).toBe(IMAGE_DESCRIPTION_TARGET_STATE.stale);
     expect(deleted.describeTarget).toBeNull();
@@ -152,6 +158,19 @@ describe('resolveImageDescriptionOperation: setting states (NI-31)', () => {
         cachedModels,
       });
       expect(operation.primaryCapability).toBe(expected);
+    }
+  });
+
+  test('an existing target profile is inert if its exact model disappeared or lost vision', async () => {
+    for (const cached of [[], [{ modelSlug: 'target-model', capabilities: { vision: false } }]]) {
+      const profiles = { getById: async () => target, getCachedModels: async () => cached };
+      const operation = await resolveImageDescriptionOperation({
+        setting: adopted(IMAGE_DESCRIPTION_MODE.always), primaryProfile: primary,
+        primaryModel: 'model', legacyVisionModel: 'legacy-fallback', profiles,
+      });
+      expect(operation.targetState).toBe(IMAGE_DESCRIPTION_TARGET_STATE.stale);
+      expect(operation.describeTarget).toBeNull();
+      expect(shouldAutoDescribe(operation)).toBe(false);
     }
   });
 });
@@ -187,7 +206,7 @@ describe('shouldAutoDescribe: mode x capability matrix (NI-31)', () => {
         primaryProfile: primary,
         primaryModel: 'model',
         cachedModels: [{ modelSlug: 'model', ...(vision === undefined ? { capabilities: {} } : { capabilities: { vision } }) }],
-        profiles: { getById: async () => target },
+        profiles: targetProfiles,
       });
       expect(shouldAutoDescribe(operation)).toBe(expected);
     }
@@ -200,7 +219,7 @@ describe('shouldAutoDescribe: mode x capability matrix (NI-31)', () => {
         primaryProfile: primary,
         primaryModel: 'model',
         cachedModels: [{ modelSlug: 'model', ...(vision === undefined ? { capabilities: {} } : { capabilities: { vision } }) }],
-        profiles: { getById: async () => target },
+        profiles: targetProfiles,
       });
       expect(shouldAutoDescribe(operation)).toBe(true);
     }
@@ -213,7 +232,7 @@ describe('shouldAutoDescribe: mode x capability matrix (NI-31)', () => {
         primaryProfile: primary,
         primaryModel: 'model',
         cachedModels: [{ modelSlug: 'model', ...(vision === undefined ? { capabilities: {} } : { capabilities: { vision } }) }],
-        profiles: { getById: async () => target },
+        profiles: targetProfiles,
       });
       expect(shouldAutoDescribe(operation)).toBe(false);
     }
@@ -232,7 +251,7 @@ describe('shouldAutoDescribe: mode x capability matrix (NI-31)', () => {
         setting: { mode, target: { providerProfileId: 'target', model: 'target-model' } },
         primaryProfile: primary,
         primaryModel: 'model',
-        profiles: { getById: async () => null },
+        profiles: missingProfiles,
       });
       expect(shouldAutoDescribe(stale)).toBe(false);
     }
@@ -278,7 +297,7 @@ describe('imageUnavailableReason (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: {} }],
-      profiles: { getById: async () => target },
+      profiles: targetProfiles,
     });
     expect(imageUnavailableReason(operation)).toEqual({ kind: 'manual_only' });
   });
@@ -297,7 +316,7 @@ describe('imageUnavailableReason (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: { vision: false } }],
-      profiles: { getById: async () => null },
+      profiles: missingProfiles,
     });
     expect(imageUnavailableReason(stale)).toEqual({ kind: 'no_target' });
   });
@@ -308,7 +327,7 @@ describe('imageUnavailableReason (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: {} }],
-      profiles: { getById: async () => target },
+      profiles: targetProfiles,
     });
     expect(imageUnavailableReason(operation)).toEqual({ kind: 'unknown_capability' });
   });
@@ -327,7 +346,7 @@ describe('imageUnavailableReason (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: { vision: false } }],
-      profiles: { getById: async () => target },
+      profiles: targetProfiles,
     });
     expect(imageUnavailableReason(describing)).toBeUndefined();
 
@@ -336,7 +355,7 @@ describe('imageUnavailableReason (NI-31)', () => {
       primaryProfile: primary,
       primaryModel: 'model',
       cachedModels: [{ modelSlug: 'model', capabilities: { vision: true } }],
-      profiles: { getById: async () => target },
+      profiles: targetProfiles,
     });
     expect(imageUnavailableReason(native)).toBeUndefined();
   });

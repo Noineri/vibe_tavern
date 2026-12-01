@@ -505,6 +505,7 @@ describe('shell profile image route (CA-4e1)', () => {
   test('when-needed on a confirmed non-vision primary still answers describe through the adopted target', async () => {
     const h = await setup();
     const target = await h.providers.saveProviderProfile({ name: 'Describe target', providerPreset: 'openai_compat', defaultModel: 'target-default' });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: 'target-model', modelName: 'Target', capabilities: { vision: true } }]);
     await h.stores.providers.saveCachedModels(h.profile.id, [{ modelSlug: 'model', modelName: 'Model', contextLength: null, capabilities: { vision: false } }]);
     await h.stores.uiSettings.update({ imageDescriptionSetting: whenNeededOn(target.id) });
     expect(await (await imageRoute(h, `?providerProfileId=${h.profile.id}`)).json()).toEqual({ route: 'describe' });

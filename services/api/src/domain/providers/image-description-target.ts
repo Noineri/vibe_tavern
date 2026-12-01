@@ -9,7 +9,7 @@
  *    the legacy-unset setting keeps the active profile's own `visionModel`
  *    assignment in force (Wave 2 rule 3), an adopted setting uses its exact
  *    target pair, an explicitly cleared target uses none, and a stale target
- *    (the profile is gone, or no lookup was provided) fails closed.
+ *    (the profile is gone or the cached model no longer supports images) fails closed.
  *  - The mode x capability matrix (`shouldAutoDescribe`) and the tri-state
  *    native-input decision (`primaryTakesNativeImages`) chosen from the
  *    effective PRIMARY model's catalog facts.
@@ -37,8 +37,10 @@ import {
 	IMAGE_DESCRIPTION_MODE,
 	IMAGE_INPUT_CAPABILITY,
 	modelImageCapability,
+	modelSeesImages,
 	type ImageDescriptionMode,
 	type ImageDescriptionSetting,
+	type ImageDescriptionTarget,
 	type ImageInputCapability,
 	type StoredProviderProfileRecord,
 } from "@vibe-tavern/domain";
@@ -54,9 +56,8 @@ import {
  *  - `adopted` — the setting's exact target pair resolved successfully.
  *  - `cleared` — the setting was adopted with an explicitly cleared target;
  *    legacy assignments never re-enable (Wave 2 rule 4).
- *  - `stale`   — the adopted target's profile no longer resolves (deleted
- *    profile, or no lookup seam was provided): fail closed, never redirect
- *    to another profile.
+ *  - `stale`   — the adopted target no longer resolves to a saved profile
+ *    with an eligible cached model: fail closed, never redirect.
  */
 export const IMAGE_DESCRIPTION_TARGET_STATE = {
 	legacy: "legacy",
@@ -72,11 +73,11 @@ export type ImageDescriptionTargetState =
 // ---------------------------------------------------------------------------
 
 /**
- * Narrow profile lookup for the adopted target's profile. Callers pass their
- * store's `getById` (or a test double); this module never imports a store.
+ * Local-only lookup for an adopted target. Discovery isn't part of this port.
  */
 export interface ImageDescriptionProfileLookup {
 	getById(profileId: string): Promise<StoredProviderProfileRecord | null>;
+	getCachedModels(profileId: string): Promise<readonly { modelSlug: string; capabilities?: { vision?: boolean } }[]>;
 }
 
 export interface ImageDescriptionResolutionInput {
@@ -108,6 +109,17 @@ export interface ImageDescriptionTargetPair {
 	readonly model: string;
 }
 
+/** The same eligibility check serves settings writes and adopted operations. */
+export async function resolveStoredImageDescriptionTarget(
+	target: ImageDescriptionTarget,
+	profiles: ImageDescriptionProfileLookup,
+): Promise<ImageDescriptionTargetPair | null> {
+	const profile = await profiles.getById(target.providerProfileId);
+	if (!profile) return null;
+	const cached = await profiles.getCachedModels(profile.id);
+	return modelSeesImages(cached, target.model) ? { profile, model: target.model } : null;
+}
+
 /**
  * The frozen per-operation decision. `mode` is the adopted policy mode;
  * `null` for the legacy state, whose "describe whenever the profile has a
@@ -124,7 +136,7 @@ export interface ImageDescriptionOperation {
 
 /**
  * Freeze the chosen provider, model and policy once per operation. The only
- * async is the target profile lookup; a rejected lookup is a real store
+ * async is the local target lookup; a rejected lookup is a real store
  * failure and propagates — it is never swallowed into a redirect.
  */
 export async function resolveImageDescriptionOperation(
@@ -157,24 +169,14 @@ export async function resolveImageDescriptionOperation(
 		});
 	}
 
-	// Adopted with an exact pair: resolve that profile, never a substitute.
-	// A missing record (or a missing lookup seam) is a stale target — inert.
-	const profile = input.profiles
-		? await input.profiles.getById(input.setting.target.providerProfileId)
+	const describeTarget = input.profiles
+		? await resolveStoredImageDescriptionTarget(input.setting.target, input.profiles)
 		: null;
-	if (!profile) {
-		return freezeOperation({
-			targetState: IMAGE_DESCRIPTION_TARGET_STATE.stale,
-			mode,
-			primaryCapability,
-			describeTarget: null,
-		});
-	}
 	return freezeOperation({
-		targetState: IMAGE_DESCRIPTION_TARGET_STATE.adopted,
+		targetState: describeTarget ? IMAGE_DESCRIPTION_TARGET_STATE.adopted : IMAGE_DESCRIPTION_TARGET_STATE.stale,
 		mode,
 		primaryCapability,
-		describeTarget: { profile, model: input.setting.target.model },
+		describeTarget,
 	});
 }
 

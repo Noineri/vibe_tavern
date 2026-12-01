@@ -201,7 +201,10 @@ function policyFixture(attachments: Attachment[], options: { setting: ImageDescr
     cachedModels: [{ modelSlug: 'model', ...(options.vision === undefined ? { capabilities: {} } : { capabilities: { vision: options.vision } }) }],
     visionModel: 'legacy-fallback',
     imageDescriptionSetting: options.setting,
-    imageDescriptionProfiles: { getById: async (id) => (options.resolvesTarget === false ? null : id === targetProfile.id ? targetProfile : null) },
+    imageDescriptionProfiles: {
+      getById: async (id) => (options.resolvesTarget === false ? null : id === targetProfile.id ? targetProfile : null),
+      getCachedModels: async () => [{ modelSlug: TARGET_MODEL, capabilities: { vision: true } }],
+    },
     prompt: { ...buildOneShotPrompt('System', 'Look'), finalPayload: { messages: [{ role: 'user', content: 'Look', attachments }] } },
     assetLoader: async () => Buffer.from([0x89, 0x50, 0x4e, 0x47]),
     voiceTranscriber: async () => { events.push('transcribe'); return { transcript: 'Spoken words' }; },

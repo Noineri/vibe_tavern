@@ -379,4 +379,13 @@ describe("SettingsAdapter — target eligibility from known local data only (NI-
 		const written = await adapter.updateUiSettings({ imageDescriptionSetting: adopted });
 		expect(written.imageDescriptionSetting).toEqual(adopted);
 	});
+
+	test("a cached text-only model is rejected without applying another PATCH field", async () => {
+		const { adapter, profileId } = await setupWithVisionProfile();
+		await adapter.updateUiSettings({ theme: "dark" });
+		await expectPatchRejected(adapter.updateUiSettings({
+			theme: "light", imageDescriptionSetting: selection({ target: { providerProfileId: profileId, model: "text-model" } }),
+		}), "Unprocessable");
+		expect(await adapter.getUiSettings()).toMatchObject({ theme: "dark", imageDescriptionSetting: null });
+	});
 });

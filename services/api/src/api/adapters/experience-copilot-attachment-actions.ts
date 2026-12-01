@@ -65,7 +65,7 @@ export function createAgentAttachmentActions(deps: {
    *  pair → the profile default, resolved onto the effective profile) shared
    *  by summarize and regenerate-description. Behavior and messages are
    *  summarize's, unchanged. Also returns the non-null provider service so
-   *  the describe target can resolve the adopted profile through it. */
+   *  the describe target can resolve the adopted profile and cached model through it. */
   async function resolveProfileLadder(
     thread: { lastProviderProfileId: string | null; lastModel: string | null },
     options: AgentAttachmentSummaryOptions,
@@ -122,7 +122,12 @@ export function createAgentAttachmentActions(deps: {
         primaryProfile: effectiveProfile,
         primaryModel: model,
         legacyVisionModel: effectiveProfile.visionModel ?? null,
-        profiles: { getById: (id) => providers.getProviderProfile(id) },
+        profiles: {
+          getById: (id) => providers.getProviderProfile(id),
+          getCachedModels: async (id) => (await providers.getCachedProviderModels(id))?.models.map(
+            ({ id: modelSlug, capabilities }) => ({ modelSlug, capabilities }),
+          ) ?? [],
+        },
       });
       if (!operation.describeTarget) {
         throw validation(describeTargetUnavailableMessage(operation));
