@@ -1,5 +1,6 @@
 import type { CoauthorTransport } from "./coauthor-transport-capabilities.js";
 import type { ProviderGenerationFormat } from "./generation-format.js";
+import type { ProviderAuthorization } from "./provider-auth.js";
 import type { PhraseRepPen, ThinkingMode } from "./sampler-params.js";
 
 /** Generation mode (LOCAL_SUPPORT_PLAN LS-2a): how the server talks to the
@@ -155,6 +156,11 @@ export interface StoredProviderProfileRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+/** A persisted profile carries a non-secret binding when it opts into plan authorization. */
+export type StoredProviderProfileWithAuthorization = StoredProviderProfileRecord & {
+  authorization?: ProviderAuthorization;
+};
 
 /**
  * Effective context budget for generation: the profile's `contextBudget` minus
