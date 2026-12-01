@@ -19,7 +19,9 @@ import { toSendAttachment } from "../../../lib/send-attachments.js";
 import { createAgentStreamCallbacks } from "./agent-stream-callbacks.js";
 import { guardAgentStreamCallbacks } from "./agent-stream-guard.js";
 import { useAgentRunAttachment } from "./use-agent-run-attachment.js";
+import { isAgentComposerRequestRefused, type AgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
 import type { Attachment } from "@vibe-tavern/domain";
+import type { AgentFeedLocalMutation } from "./agent-feed-reconcile.js";
 import {
   experienceCopilotContextMetricsSchema,
   type ExperienceCopilotContextMetrics,
@@ -74,6 +76,7 @@ export interface UseAgentControllerArgs {
    *  cancelled (`false`) — the shell's host hook clears per-turn
    *  attachments on success and keeps them for a retry on failure. */
   onTurnSettled?: (ok: boolean) => void;
+  onPromptAttachmentsSent?: (presetIds: readonly string[]) => void;
   /** CM-7: feed the segmented context metrics from the `finish` SSE event to
    *  the shell's meter immediately (before any context refetch round-trips).
    *  Null when the finish event carried no/ill-formed metrics. */
@@ -95,8 +98,20 @@ export interface UseAgentControllerArgs {
    *  message list, fresh every render). `handleEditLast` resolves the last
    *  user row's id from THIS list — controller state (the `threadTodo`
    *  pattern above), never a fetch. Omitted (undefined) leaves edit-last
-   *  without a resolvable target — the shell wires this to `messages`. */
-  threadMessages?: ExperienceCopilotMessageWire[];
+   *  without a resolvable target — the shell wires this to `messages`.
+   *  AFP-14: readonly — a paged host feeds the feed hook's covered-window
+   *  rows (the last user row lives in the newest window); forwarded into
+   *  the turn actions unchanged. */
+  threadMessages?: readonly ExperienceCopilotMessageWire[];
+  /** AFP-14: the paged feed's local-outcome seam (`useAgentFeed`'s
+   *  `applyLocalOutcome` + `loadAround`), wired by the shell when the host
+   *  transport carries `feed` and forwarded into the turn actions — a
+   *  turn-originated delete/edit carries its row ids into the invalidation
+   *  path (see use-agent-turn-actions.ts). Absent = a legacy host. */
+  feedOutcome?: {
+    applyLocalOutcome: (mutation: AgentFeedLocalMutation) => void;
+    loadAround: (messageId: string) => void;
+  };
   /** DR-11 (DIRECTOR_MODE_PLAN): when set, the controller publishes its
    *  `isSending` into `useAgentStreamingStore` under this key (the shell's
    *  `agentOwnerKey`) — a ONE-WAY mirror so readers OUTSIDE the shell (the
@@ -149,12 +164,15 @@ export interface AgentController extends AgentTurnActions {
    *  that thread's failure or none); a successful turn clears it; a retry's
    *  failure replaces it. Cancel records nothing. */
   turnFailure: AgentTurnFailure | null;
-  handleSend: (content: string, opts?: AgentSendOptions) => Promise<void>;
+  handleSend: (content: string, opts?: AgentSendOptions, dispatch?: AgentComposerDispatch) => Promise<void>;
   /** TAG-9: answer a pending `ask_user` question (style B split-turn) —
    *  streams the continuation with the `answer` body (no new user row).
    *  SC-23f: also carries the permission decision (`{ decision }` — just
    *  another answer-union member on the SAME path, no transport fork); ask
-   *  bodies behave byte-identically to before. */
+   *  bodies behave byte-identically to before. DMT-31: an allow decision may
+   *  carry the optional `instruction` — the user-edited swipe text forwarded
+   *  VERBATIM in the same answer body (never converted into a sidechat user
+   *  message or the ask `text` slot); the wire refuses it on deny. */
   handleAnswer: (toolCallId: string, answer: CopilotAnswerInput, opts?: AgentSendOptions) => Promise<void>;
   // AP-10 turn actions (handleRegenerate / handleDeleteTurn / handleEditLast)
   // and the AP-31 assistant edit (handleEditAssistant) arrive through
@@ -170,7 +188,7 @@ export interface AgentController extends AgentTurnActions {
 export function useAgentController(
   args: UseAgentControllerArgs,
 ): AgentController {
-  const { kind, transport, threadId, providerProfileId, model, onTurnSettled, onMetrics, applyPlanToolResult, threadTodo, threadMessages, streamingMirrorKey, scheduler } = args;
+  const { kind, transport, threadId, providerProfileId, model, onTurnSettled, onPromptAttachmentsSent, onMetrics, applyPlanToolResult, threadTodo, threadMessages, feedOutcome, streamingMirrorKey, scheduler } = args;
 
   const [isSending, setIsSending] = useState(false);
   // Optimistic user message: shown immediately on send so the user sees their
@@ -326,10 +344,14 @@ export function useAgentController(
   });
 
   const handleSend = useCallback(
-    async (content: string, opts?: AgentSendOptions): Promise<void> => {
+    async (content: string, opts?: AgentSendOptions, dispatch?: AgentComposerDispatch): Promise<void> => {
+      // Claim before discovery/preparation awaits; a duplicate invocation cannot
+      // refuse or settle the first invocation's still-active ticket.
+      if (dispatch && !dispatch.claim()) return;
       const discovery = threadId ? attachment.waitForDiscovery(threadId) : undefined;
-      if (discovery && !await discovery) return;
-      const trimmed = content.trim();
+      if (discovery && !await discovery) { dispatch?.refuse(); return; }
+      const sendContent = dispatch?.content ?? content.trim();
+      const hasText = sendContent.trim().length > 0;
       // CA-4e3: an attachment-only send is legal (the schema allows content
       // OR non-empty attachments; an empty string is refused — content is
       // then omitted from the body below).
@@ -338,9 +360,10 @@ export function useAgentController(
 
       // Silent guards (no toast): no text AND no attachments, missing thread,
       // already sending.
-      if ((!trimmed && !hasAttachments) || !threadId || isSendingRef.current) return;
+      if ((!hasText && !hasAttachments) || !threadId || isSendingRef.current) { dispatch?.refuse(); return; }
       // Missing provider is the one guard that deserves feedback.
       if (!providerProfileId) {
+        dispatch?.refuse();
         toast.error(getT()("message_unavailable_no_provider"));
         return;
       }
@@ -349,9 +372,14 @@ export function useAgentController(
       abortRef.current = controller;
       isSendingRef.current = true;
       const failureKey = agentThreadKey(kind, threadId);
+      let requestStarted = false;
+      const ownSaved: CopilotStreamOpts["onUserMessageSaved"] = dispatch
+        ? ({ messageId }) => dispatch.saved(messageId)
+        : undefined;
       const start = async () => {
         const prepared = prepareTurn(threadId, controller.signal);
         if (prepared) await prepared;
+        if (dispatch && !dispatch.submit()) { isSendingRef.current = false; return null; }
         // Preparation is durable before the old activities disappear or the
         // rising-edge effect takes the next turn's snapshot.
         useAgentTurnStore.getState().clearTurn(kind, threadId);
@@ -364,45 +392,59 @@ export function useAgentController(
         // (a settled turn already drained; this is the no-drop belt-and-braces).
         flushDeltaBuffer();
         useAgentLiveStreamStore.getState().clearLiveStreamText(kind, threadId);
-        setPendingUserContent(trimmed);
+        setPendingUserContent(sendContent);
         setPendingUserAttachments(attachments);
 
-        return transport.sendStream(
-          threadId,
-          {
-            // CA-4e3: an attachment-only send omits `content` (the schema
-            // refuses an empty string); the attachments ride the body through
-            // the ONE send mapper.
-            ...(trimmed ? { content: trimmed } : {}),
-            providerProfileId,
-            ...(model ? { model } : {}),
-            ...(hasAttachments ? { attachments: attachments.map(toSendAttachment) } : {}),
-            ...(opts?.rules !== undefined ? { rules: opts.rules } : {}),
-            ...(opts?.visual !== undefined ? { visual: opts.visual } : {}),
-            ...(opts?.code !== undefined ? { code: opts.code } : {}),
-            ...(opts?.scriptKind !== undefined ? { scriptKind: opts.scriptKind } : {}),
-            ...(opts?.codeSaved !== undefined ? { codeSaved: opts.codeSaved } : {}),
-            ...(opts?.contextCharacterId !== undefined ? { contextCharacterId: opts.contextCharacterId } : {}),
-            ...(opts?.contextPersonaId !== undefined ? { contextPersonaId: opts.contextPersonaId } : {}),
-            ...(opts?.step ? { step: opts.step } : {}),
-            ...(opts?.testFeedback !== undefined ? { testFeedback: opts.testFeedback } : {}),
-            ...(opts?.launchContext !== undefined ? { launchContext: opts.launchContext } : {}),
-            ...(opts?.reviewSnapshot !== undefined ? { reviewSnapshot: opts.reviewSnapshot } : {}),
-            ...(opts?.rulesSaved !== undefined ? { rulesSaved: opts.rulesSaved } : {}),
-            ...(opts?.visualSaved !== undefined ? { visualSaved: opts.visualSaved } : {}),
-            // SC-18: the sidechat host maps its pending variant chips here;
-            // absent = not sent (the schema caps the list at 64 pairs).
-            ...(opts?.attachedVariants !== undefined ? { attachedVariants: opts.attachedVariants } : {}),
+        const request: Parameters<AgentHostTransport["sendStream"]>[1] = {
+          // CA-4e3: an attachment-only send omits `content` (the schema
+          // refuses an empty string); the attachments ride the body through
+          // the ONE send mapper.
+          ...(hasText ? { content: sendContent } : {}),
+          providerProfileId,
+          ...(model ? { model } : {}),
+          ...(hasAttachments ? { attachments: attachments.map(toSendAttachment) } : {}),
+          ...(opts?.rules !== undefined ? { rules: opts.rules } : {}),
+          ...(opts?.visual !== undefined ? { visual: opts.visual } : {}),
+          ...(opts?.code !== undefined ? { code: opts.code } : {}),
+          ...(opts?.scriptKind !== undefined ? { scriptKind: opts.scriptKind } : {}),
+          ...(opts?.codeSaved !== undefined ? { codeSaved: opts.codeSaved } : {}),
+          ...(opts?.contextCharacterId !== undefined ? { contextCharacterId: opts.contextCharacterId } : {}),
+          ...(opts?.contextPersonaId !== undefined ? { contextPersonaId: opts.contextPersonaId } : {}),
+          ...(opts?.step ? { step: opts.step } : {}),
+          ...(opts?.testFeedback !== undefined ? { testFeedback: opts.testFeedback } : {}),
+          ...(opts?.launchContext !== undefined ? { launchContext: opts.launchContext } : {}),
+          ...(opts?.reviewSnapshot !== undefined ? { reviewSnapshot: opts.reviewSnapshot } : {}),
+          ...(opts?.rulesSaved !== undefined ? { rulesSaved: opts.rulesSaved } : {}),
+          ...(opts?.visualSaved !== undefined ? { visualSaved: opts.visualSaved } : {}),
+          // SC-18: the sidechat host maps its pending variant chips here;
+          // absent = not sent (the schema caps the list at 64 pairs).
+          ...(opts?.attachedVariants !== undefined ? { attachedVariants: opts.attachedVariants } : {}),
+          ...(opts?.promptAttachments !== undefined ? { promptAttachments: opts.promptAttachments } : {}),
+        };
+        const callbacks: CopilotStreamOpts = {
+          signal: controller.signal,
+          ...buildStreamCallbacks(threadId, { current: false }),
+          // Only this POST owns the ticket. Winner/replay callbacks below
+          // are rebuilt without it; Stop cannot revoke an actual saved row.
+          ...(ownSaved ? { onUserMessageSaved: ownSaved } : {}),
+          onFinish: () => {
+            // Owner contract: success clears; failure keeps for retry. An SSE error's
+            // phase is indistinguishable, so pending honestly means it will attach
+            // to the next message. Regenerations and compactions never submit chips.
+            if (attachment.isCurrent(controller, threadId) && opts?.promptAttachments?.length) {
+              onPromptAttachmentsSent?.(opts.promptAttachments.map((item) => item.presetId));
+            }
           },
-          {
-            signal: controller.signal,
-            ...buildStreamCallbacks(threadId, { current: false }),
-          },
-        );
+        };
+        requestStarted = true;
+        return transport.sendStream(threadId, request, callbacks);
       };
       try {
-        const streamResult = await start().catch((error: unknown) => attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, { current: false })));
-        if (!attachment.isCurrent(controller, threadId)) return;
+        const streamResult = await start().catch((error: unknown) => {
+          if (!requestStarted || isAgentComposerRequestRefused(error)) dispatch?.refuse();
+          return attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, { current: false }));
+        });
+        if (streamResult === null || !attachment.isCurrent(controller, threadId)) return;
 
         // CM-7: surface the finish event's segmented metrics to the meter.
         // The stream return value carries `metrics` (unknown from the parser);
@@ -421,7 +463,9 @@ export function useAgentController(
         isSendingRef.current = false;
         // AP-13: the turn answered — the card clears with the failure.
         writeTurnFailure(failureKey, null);
-        onTurnSettled?.(streamResult.finishReason !== "cancelled");
+        // reader.cancel() can resolve as EOF before its abort rejection wins;
+        // that default "stop" must not turn explicit Stop into success.
+        onTurnSettled?.(streamResult.finishReason !== "cancelled" && !controller.signal.aborted);
       } catch (error) {
         if (!attachment.isCurrent(controller, threadId)) return;
         if (controller.signal.aborted) {
@@ -442,6 +486,7 @@ export function useAgentController(
         // for a retry — same as a failure.
         onTurnSettled?.(false);
       } finally {
+        dispatch?.settle(requestStarted);
         if (attachment.isCurrent(controller, threadId)) {
           abortRef.current = null;
           setPendingUserContent("");
@@ -449,7 +494,7 @@ export function useAgentController(
         }
       }
     },
-    [kind, threadId, providerProfileId, model, transport, onTurnSettled, onMetrics, applyPlanToolResult, pushStreamDelta, flushDeltaBuffer, prepareTurn],
+    [kind, threadId, providerProfileId, model, transport, onTurnSettled, onPromptAttachmentsSent, onMetrics, applyPlanToolResult, pushStreamDelta, flushDeltaBuffer, prepareTurn],
   );
 
   const handleAnswer = useCallback(
@@ -460,12 +505,17 @@ export function useAgentController(
       // SAME path — `decision` present = the permission family, absent =
       // the ask family. The wire union members are both `.strict()`, so a
       // mixed body (decision + text/skipped) matches NEITHER and is refused
-      // here, before any stream call.
+      // here, before any stream call. DMT-31: `instruction` is ALLOW-only
+      // (the wire's refinement refuses it on deny; a prompt-read allow never
+      // sends one) — refused here with the same silent guard, before any
+      // stream call.
       const decision = "decision" in answer ? answer.decision : undefined;
       const text = "text" in answer ? answer.text?.trim() : undefined;
       const skipped = "skipped" in answer && answer.skipped === true;
+      const instruction = "instruction" in answer ? answer.instruction : undefined;
       if (decision !== undefined && (text !== undefined || skipped)) return;
       if (decision !== undefined && decision !== "allow" && decision !== "deny") return;
+      if (decision === "deny" && instruction !== undefined) return;
 
       // Silent guards: the wire schema's exactly-one-of (a chip click sends
       // `text`, the skip button sends `skipped`, free text sends `text` —
@@ -516,6 +566,13 @@ export function useAgentController(
               ...(text ? { text } : {}),
               ...(skipped ? { skipped: true } : {}),
               ...(decision !== undefined ? { decision } : {}),
+              // DMT-31: the user-edited swipe instruction rides the allow
+              // decision VERBATIM — the exact UI-approved text reaches the
+              // server through the original permission answer transport.
+              // Never the ask `text` slot, never a sidechat user row; the
+              // server runs it instead of the recorded draft and its
+              // validation (min length / deny refusal) is the wire contract.
+              ...(decision !== undefined && instruction !== undefined ? { instruction } : {}),
             },
             providerProfileId,
             ...(model ? { model } : {}),
@@ -539,6 +596,29 @@ export function useAgentController(
           {
             signal: controller.signal,
             ...buildStreamCallbacks(threadId, sawStreamEvent),
+            // DMT-24b (owner ruling 2026-11-06): an allowed swipe's absorbed
+            // run failure arrives as the ESTABLISHED generation-failure toast
+            // — the answer request itself succeeded (the receipt stored, the
+            // card keeps its granted state, no optimistic rollback), so the
+            // failure owns no card; the toast is its only surface. Wired on
+            // the LIVE answer path only — the shared callback builder stays
+            // toast-free so a BR-3a run replay never re-fires it. Mapping:
+            // failed → the swipe-failed key with the provider reason as the
+            // description; no_output → the no-output key; cancelled → NO
+            // toast here (pinned: every reachable cancelled frame already
+            // has the established cancel toast — the RP chat's attached-run
+            // Stop toasts `generation_cancelled` at use-chat-controller, and
+            // cancelling the answer turn itself aborts the stream before the
+            // tail frame can parse); completed is never emitted.
+            onSwipeRunOutcome: ({ outcome }) => {
+              if (outcome.status === "failed") {
+                toast.error(getT()("copilot_permission_swipe_run_failed"), { description: outcome.reason });
+                return;
+              }
+              if (outcome.status === "no_output") {
+                toast.error(getT()("copilot_permission_swipe_run_no_output"));
+              }
+            },
           },
         );
       };
@@ -611,6 +691,7 @@ export function useAgentController(
     onMetrics,
     applyPlanToolResult,
     threadMessages,
+    feedOutcome,
     sendTurn: handleSend,
     buildStreamCallbacks,
     turnState: {

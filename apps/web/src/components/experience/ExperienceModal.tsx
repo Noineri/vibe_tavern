@@ -1,3 +1,4 @@
+import { CustomTooltip } from "../shared/Tooltip.js";
 /**
  * ExperienceModal — the trusted host chrome around the sandboxed visual frame
  * (IR-62). This is the DEFAULT host surface for an interactive experience: a
@@ -38,6 +39,7 @@
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Modal } from "../shared/Modal.js";
+import { ScrollArea } from "../shared/scroll-area.js";
 import { Icons } from "../shared/icons.js";
 import { useT } from "../../i18n/context.js";
 import {
@@ -473,15 +475,15 @@ export function ExperienceModal(props: ExperienceModalProps) {
             </span>
           )}
           {onDetach && (
-            <button
+            <CustomTooltip content={t("experience_detach_title")}><button
               type="button"
               className="rounded px-2 py-1 text-[calc(var(--ui-fs)-2px)] leading-4 text-neutral-300 hover:bg-neutral-800 max-md:min-h-9 max-md:min-w-9"
               onClick={onDetach}
               data-testid="experience-detach"
-              title={t("experience_detach_title")}
+              aria-label={t("experience_detach_title")}
             >
               <Icons.Expand className="h-4 w-4" />
-            </button>
+            </button></CustomTooltip>
           )}
           {onFinishExperience && !confirmingFinish && (
             <button
@@ -514,8 +516,14 @@ export function ExperienceModal(props: ExperienceModalProps) {
           </button>
         </header>
 
-        {/* The sandboxed visual surface. The chrome confirmation overlays this. */}
-        <div className="relative flex-1 overflow-auto">
+        {/* The sandboxed visual surface. The chrome confirmation overlays this.
+            CNR-8r: the host viewport rides the shared thin lane (3px/5px
+            contract) instead of a native overflow-auto scroller. The
+            ScrollArea VIEWPORT is the positioned native scroller, so the
+            absolutely positioned confirm/finished overlays below resolve
+            against it and scroll with the content exactly as they did against
+            the old relative overflow-auto div — only the scrollbar changed. */}
+        <ScrollArea scrollbarSize="thin" className="flex-1" viewportProps={{ className: "relative" }}>
           <ExperienceFrame
             ref={frameRef}
             visualSource={visualSource}
@@ -611,7 +619,7 @@ export function ExperienceModal(props: ExperienceModalProps) {
               </div>
             </div>
           )}
-        </div>
+        </ScrollArea>
         {effectDiagnostics && (
           <div
             className="border-t border-neutral-800 px-4 py-2"

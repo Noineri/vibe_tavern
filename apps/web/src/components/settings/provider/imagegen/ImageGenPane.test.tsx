@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach, mock } from "bun:test";
+import { describe, expect, it, afterEach, mock, spyOn } from "bun:test";
 import React from "react";
 import { useDomEnv } from "../../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../../test/i18n-context-seam.js";
@@ -77,7 +77,7 @@ const listSamplersApi = mock(async (): Promise<import("@vibe-tavern/api-contract
   { name: "Euler a", aliases: [] },
   { name: "DPM++ 2M", aliases: [] },
 ]);
-const listSamplerSetsApi = mock(async (): Promise<ImageGenSamplerSet[]> => [
+const defaultSamplerSets: ImageGenSamplerSet[] = [
   {
     id: "set-a",
     name: "Cinematic 30",
@@ -86,7 +86,8 @@ const listSamplerSetsApi = mock(async (): Promise<ImageGenSamplerSet[]> => [
     createdAt: "2026-09-17T00:00:00.000Z",
     updatedAt: "2026-09-17T00:00:00.000Z",
   },
-]);
+];
+const listSamplerSetsApi = mock(async (): Promise<ImageGenSamplerSet[]> => defaultSamplerSets.map((set) => ({ ...set })));
 // IF-7b: the pane's hires section fetches the upscaler vocabulary through
 // the same api seam the chip uses — overridden here so no test ever issues
 // a real network call.
@@ -205,6 +206,7 @@ const { ImageGenPane, IMAGE_GEN_PROBE_RETRY_MS } = await import("./ImageGenPane.
 const { useImageProfiles } = await import("../../../../hooks/use-image-profiles.js");
 const { IMAGE_GEN_BACKENDS, IMAGE_GENERATION_MODES, IMAGE_GEN_PARAM_RANGES } = await import("@vibe-tavern/domain");
 const { TooltipProvider } = await import("../../../shared/Tooltip.js");
+const { toast } = await import("sonner");
 
 /** App-realistic tree: app.tsx mounts TooltipProvider at the root, so the
  *  picker's CustomTooltip-wrapped in-row stars (CF3) render inside it in
@@ -409,6 +411,17 @@ afterEach(async () => {
   ]) {
     m.mockClear();
   }
+  // Order determinism (--randomize shuffles tests within the file): bun's
+  // mockImplementation() return value does NOT restore the previous
+  // implementation (verified by probe 2026-11-06) and mockClear() drops only
+  // recorded calls — so a test's mockImplementation/mockResolvedValue override
+  // used to survive into every test shuffled after it (the former
+  // `restoreSets()` disposers were silent no-ops). Re-pin the defaults after
+  // EVERY test; per-test overrides apply on top of a clean base
+  // (WEB_TEST_RANDOMIZE_ORDER_REPORT step 1).
+  listSamplerSetsApi.mockImplementation(async () => defaultSamplerSets.map((set) => ({ ...set })));
+  listLlmProfilesApi.mockImplementation(async () => []);
+  fetchLlmModelsApi.mockImplementation(async () => ({ models: [] }));
   extensionsValue = [];
   faceDetectorsValue = null;
   faceDetectorCalls.length = 0;
@@ -680,6 +693,9 @@ describe("ImageGenPane — local connection status (IG-CF12a)", () => {
     const chip = view.getByTestId("image-gen-local-status");
     expect(chip.textContent).toContain("local_connection_offline");
     expect(chip.textContent).toContain("http://127.0.0.1:7860");
+    expect(chip.compareDocumentPosition(view.getByTestId("image-gen-field-model"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
     // The pane never writes the shared error for connectivity (that was the
     // CF12 origin defect — the synthetic hook pins the pane side: the pane
     // reads the status, not the error, to grey the panel).
@@ -695,6 +711,8 @@ describe("ImageGenPane — local connection status (IG-CF12a)", () => {
     // Settle the always-mounted family registry effect before this fast test
     // completes so its asynchronous state update stays inside React's act.
     await act(async () => {});
+    expect(imageGen.error).toBeNull();
+    expect(view.queryByTestId("image-gen-family-error")).toBeNull();
   });
 
   it("online: no disabled attribute, no grey, panel fully interactive", async () => {
@@ -775,7 +793,7 @@ describe("ImageGenPane — per-mode sizes (IG-CF14: accordion + stepper ladder +
   }
 
   it("unset rows display the anchor defaults (1024×1024) and store NOTHING until edited", async () => {
-    const { view } = await renderFree();
+    const { view, setForm } = await renderFree();
     const width = sizeCell(view, "width");
     const height = sizeCell(view, "height");
     expect((width.querySelector("input") as HTMLInputElement).value).toBe("1024");
@@ -783,6 +801,7 @@ describe("ImageGenPane — per-mode sizes (IG-CF14: accordion + stepper ladder +
     expect(view.getByTestId("image-gen-mode-preset-portrait").textContent).toContain("image_gen_size_auto");
     // The vendor-set dropdown must not render for a free backend.
     expect(view.queryByTestId("image-gen-mode-size-portrait")).toBeNull();
+    expect(setForm).not.toHaveBeenCalled();
   });
 
   it("steppers walk the ±128 ladder (owner example: 720 → 848↑ / 592↓) and pin the untouched side", async () => {
@@ -1987,13 +2006,12 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [grown]);
+    listSamplerSetsApi.mockImplementation(async () => [grown]);
     const view = render(<ImageGenPane imageGen={makeImageGen({ applyBaseSamplerSet })} />);
     await waitFor(() => expect(view.getByTestId("image-gen-model-set-row")).toBeTruthy());
     await pickOption(view, "image-gen-model-set-trigger", "Anima");
     await waitFor(() => expect(applyBaseSamplerSet).toHaveBeenCalledTimes(1));
     expect(applyBaseSamplerSet.mock.calls[0]![1]).toEqual(grown.payload);
-    restoreSets();
   });
 
   it("IF-12a: applying a workflow set restores its sidecars with the workflow selection", async () => {
@@ -2014,7 +2032,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [qwen]);
+    listSamplerSetsApi.mockImplementation(async () => [qwen]);
     const view = render(
       <ImageGenPane
         imageGen={makeImageGen({
@@ -2043,7 +2061,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       vaeName: "qwen_image_2.1_vae.safetensors",
       workflowFamily: "qwen-image-2.1",
     });
-    restoreSets();
   });
 
   it("IF-7c: an A1111-vocabulary set on a COMFY target translates through the alias bridge before applying", async () => {
@@ -2056,7 +2073,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [diffusion]);
+    listSamplerSetsApi.mockImplementation(async () => [diffusion]);
     const view = render(
       <ImageGenPane
         imageGen={makeImageGen({
@@ -2079,7 +2096,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       cfgScale: 5,
       clipSkip: 2,
     });
-    restoreSets();
   });
 
   it("IF-7c: a sampler missing from the target's live list is SKIPPED with a note — the rest applies, never silent garbage", async () => {
@@ -2092,23 +2108,29 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [bogus]);
-    const view = render(
-      <ImageGenPane
-        imageGen={makeImageGen({
-          applyBaseSamplerSet,
-          form: makeForm({ backend: IMAGE_GEN_BACKENDS.ComfyUI }),
-          samplersByProfile: { ig1: [{ name: "euler" }] },
-          schedulersByProfile: { ig1: [{ name: "simple" }] },
-        })}
-      />,
-    );
-    await waitFor(() => expect(view.getByTestId("image-gen-model-set-row")).toBeTruthy());
-    await pickOption(view, "image-gen-model-set-trigger", "Bogus");
-    await waitFor(() => expect(applyBaseSamplerSet).toHaveBeenCalledTimes(1));
-    // The arm keeps its current sampler (field skipped), steps still apply.
-    expect(applyBaseSamplerSet.mock.calls[0]![1]).toEqual({ steps: 30 });
-    restoreSets();
+    listSamplerSetsApi.mockImplementation(async () => [bogus]);
+    const warnSpy = spyOn(toast, "warning").mockImplementation(() => "");
+    try {
+      const view = render(
+        <ImageGenPane
+          imageGen={makeImageGen({
+            applyBaseSamplerSet,
+            form: makeForm({ backend: IMAGE_GEN_BACKENDS.ComfyUI }),
+            samplersByProfile: { ig1: [{ name: "euler" }] },
+            schedulersByProfile: { ig1: [{ name: "simple" }] },
+          })}
+        />,
+      );
+      await waitFor(() => expect(view.getByTestId("image-gen-model-set-row")).toBeTruthy());
+      await pickOption(view, "image-gen-model-set-trigger", "Bogus");
+      await waitFor(() => expect(applyBaseSamplerSet).toHaveBeenCalledTimes(1));
+      // The arm keeps its current sampler (field skipped), steps still apply.
+      expect(applyBaseSamplerSet.mock.calls[0]![1]).toEqual({ steps: 30 });
+      await waitFor(() => expect(warnSpy).toHaveBeenCalledTimes(1));
+      expect(warnSpy.mock.calls[0]![0]).toBe("sampler_set_note_sampler_missing:TotallyMissing");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("IF-7c: a set vae on a DiT target (family-fixed sidecar) is stripped — the encoder never applies, the sampler still does", async () => {
@@ -2121,7 +2143,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [anima]);
+    listSamplerSetsApi.mockImplementation(async () => [anima]);
     const view = render(
       <ImageGenPane
         imageGen={makeImageGen({
@@ -2144,7 +2166,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       steps: 30,
       cfgScale: 5,
     });
-    restoreSets();
   });
 
   // ── Set-switch leak (IMAGEGEN_SET_SWITCH_AND_CHIP_FIXES_REPORT, A) ──
@@ -2164,7 +2185,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-10-01T00:00:00.000Z",
       updatedAt: "2026-10-01T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [minimal]);
+    listSamplerSetsApi.mockImplementation(async () => [minimal]);
     const view = render(
       <ImageGenPane
         imageGen={makeImageGen({
@@ -2210,7 +2231,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
     // Kept keys are never mentioned at all.
     expect(Object.hasOwn(values, "seed")).toBe(false);
     expect(Object.hasOwn(values, "adetailerModel")).toBe(false);
-    restoreSets();
   });
 
   it("set-switch (b): the bound arm twin — setModelSamplerSetBinding receives the same replace-semantics values", async () => {
@@ -2223,7 +2243,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-10-01T00:00:00.000Z",
       updatedAt: "2026-10-01T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [minimal]);
+    listSamplerSetsApi.mockImplementation(async () => [minimal]);
     const view = render(
       <ImageGenPane
         imageGen={makeImageGen({
@@ -2266,7 +2286,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
     }
     expect(Object.hasOwn(values, "seed")).toBe(false);
     expect(Object.hasOwn(values, "adetailerModel")).toBe(false);
-    restoreSets();
   });
 
   it("set-switch (c): after a pick the dirty dot is OFF while the arm mirrors what was written; an owned-field nudge lights it; seed/detector-model changes never do", async () => {
@@ -2286,7 +2305,7 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
       createdAt: "2026-10-01T00:00:00.000Z",
       updatedAt: "2026-10-01T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [dotSet]);
+    listSamplerSetsApi.mockImplementation(async () => [dotSet]);
     const applyBaseSamplerSet = mock((_setId: string | null, _payload?: Record<string, unknown>) => {});
     const imageGen = makeImageGen({ applyBaseSamplerSet });
     // The pane's mocked hook never updates the form itself — the harness
@@ -2324,7 +2343,6 @@ describe("ImageGenPane — named set row in the advanced header (CF15c, LLM acco
     view.rerender(pane(syncedForm({ adetailerModel: "bbox/face_yolov8m.pt" })));
     await act(async () => {});
     expect(view.queryByTestId("image-gen-set-dirty-dot")).toBeNull();
-    restoreSets();
   });
 });
 
@@ -2873,7 +2891,7 @@ describe("ImageGenPane — overlay round-trip via the API seam (plan self-check)
       createdAt: "2026-09-25T00:00:00.000Z",
       updatedAt: "2026-09-25T00:00:00.000Z",
     } as ImageGenSamplerSet;
-    const restoreSets = listSamplerSetsApi.mockImplementation(async () => [qwenSet]);
+    listSamplerSetsApi.mockImplementation(async () => [qwenSet]);
     apiStore = [
       makeRecord({
         id: "p-qwen",
@@ -2916,7 +2934,6 @@ describe("ImageGenPane — overlay round-trip via the API seam (plan self-check)
     expect(hookRef.current!.modelOverlay?.workflowFamily).toBe("qwen-image-2.1");
     expect(hookRef.current!.modelOverlay?.encoderName).toBe("qwen3vl_8b.safetensors");
     expect(hookRef.current!.modelOverlay?.vaeName).toBe("qwen_image_2.1_vae.safetensors");
-    restoreSets();
   });
 
   it("unbind immediately DELETEs the stored overlay (the revert is the destructive action)", async () => {

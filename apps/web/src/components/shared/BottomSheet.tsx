@@ -1,16 +1,34 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Drawer } from "@base-ui/react/drawer";
-import { getModalPortal, registerOverlayPortal } from "./modal-helpers.js";
+import { getModalPortal, getTopmostOverlayPortal, registerOverlayPortal } from "./modal-helpers.js";
 
-interface BottomSheetProps {
+export interface BottomSheetProps {
   open: boolean;
   onClose: () => void;
   /** Optional title row rendered above the content. Omit for a header-less
-   *  sheet (e.g. one that renders its own custom header as the first child). */
+   *  sheet (e.g. one that renders its own custom header as the first child).
+   *  In `appearance="card"` mode any provided title stays screen-reader-only
+   *  so the card remains free of an outer sheet header. */
   title?: ReactNode;
+  /** Visual presentation:
+   *  - `"sheet"` (default): rounded `.glass-blur` bottom sheet with drag grabber and optional title header.
+   *  - `"card"`: opt-in card-only mode removing the outer sheet frame, border, shadow, grabber, and
+   *    visible header while preserving Base UI portal, focus, and swipe physics within safe-area /
+   *    dynamic-viewport bounds. */
+  appearance?: "sheet" | "card";
+  /** Dirty-draft guard: when true, user dismissal requests (backdrop tap, swipe, Escape)
+   *  synchronously cancel Base UI's close transition before invoking `onClose`, keeping the sheet
+   *  mounted and snapping any drag back cleanly so the caller can open `ConfirmCloseModal`. */
+  dirty?: boolean;
   /** Content below the title (rows, list, footer, cancel button, ...). */
   children: ReactNode;
 }
+
+const POPUP_SHEET_CLS =
+  "bs-popup glass-blur fixed inset-x-0 bottom-0 flex flex-col rounded-t-2xl border-t border-border2 bg-glass-bg pb-[env(safe-area-inset-bottom,0px)] shadow-[0_-4px_24px_rgba(0,0,0,0.5)]";
+
+const POPUP_CARD_CLS =
+  "bs-popup pointer-events-none fixed inset-x-2 bottom-0 mx-auto flex max-h-[calc(100dvh-16px)] w-auto max-w-[440px] flex-col pt-[max(8px,env(safe-area-inset-top,0px))] pb-[max(12px,env(safe-area-inset-bottom,0px))] outline-none";
 
 /**
  * Mobile bottom sheet — the shared chrome (scrim + slide-up container + grabber
@@ -45,7 +63,15 @@ interface PortalSession {
   container: HTMLElement;
 }
 
-export function BottomSheet({ open, onClose, title, children }: BottomSheetProps) {
+export function BottomSheet({
+  open,
+  onClose,
+  title,
+  appearance = "sheet",
+  dirty = false,
+  children,
+}: BottomSheetProps) {
+  const isCard = appearance === "card";
   // D2 (v1.2.1): register the sheet's own portal node so nested floating UI
   // (DropdownSelect popups) opened inside the sheet portals HERE — inside the
   // drawer's focus scope and stacking context — instead of document.body
@@ -104,10 +130,46 @@ export function BottomSheet({ open, onClose, title, children }: BottomSheetProps
     },
     [],
   );
+
+  const handleOpenChange = (isOpen: boolean, eventDetails: Drawer.Root.ChangeEventDetails) => {
+    if (isOpen) return;
+
+    // Overlay stack isolation (DK-17a / R02): when a higher overlay such as
+    // Radix ConfirmCloseModal or DestructiveConfirmModal is active above this
+    // sheet, `getTopmostOverlayPortal()` resolves that overlay's anchor rather
+    // than ours. Cancel synchronously without invoking `onClose` so Escape or
+    // outside dismissal only targets the topmost overlay.
+    const topmost = getTopmostOverlayPortal();
+    if (topmost !== null && portalAnchor.current !== null && topmost !== portalAnchor.current) {
+      eventDetails.cancel();
+      return;
+    }
+
+    // Radix DismissableLayer handles Escape in capture phase and marks the
+    // DOM event `defaultPrevented`. Base UI's bubble listener still fires on
+    // the same tick — ignore Escape when an upper layer already claimed it.
+    if (
+      eventDetails.reason === "escape-key" &&
+      (eventDetails.event as { defaultPrevented?: boolean } | undefined)?.defaultPrevented
+    ) {
+      eventDetails.cancel();
+      return;
+    }
+
+    // Dirty-draft interception: cancel Base UI's optimistic close / swipe
+    // dismiss transition synchronously so the sheet stays mounted and snaps
+    // back cleanly while `onClose` presents `ConfirmCloseModal`.
+    if (dirty) {
+      eventDetails.cancel();
+    }
+
+    onClose();
+  };
+
   return (
     <Drawer.Root
       open={open && sessionActive}
-      onOpenChange={(isOpen) => { if (!isOpen) onClose(); }}
+      onOpenChange={handleOpenChange}
       modal
       swipeDirection="down"
     >
@@ -122,25 +184,30 @@ export function BottomSheet({ open, onClose, title, children }: BottomSheetProps
           <Drawer.Backdrop className="bs-backdrop fixed inset-0 z-[500] bg-black backdrop-blur-sm" />
           <Drawer.Viewport className="fixed inset-0 z-[501]">
             {/* Sheet body — `.glass-blur` + safe-area + shadow are the chrome
-           *  selectors BottomSheet.test.tsx resolves; carried verbatim across
-           *  the vaul → Base UI swap. */}
-            <Drawer.Popup className="bs-popup glass-blur fixed inset-x-0 bottom-0 flex flex-col rounded-t-2xl border-t border-border2 bg-glass-bg pb-[env(safe-area-inset-bottom,0px)] shadow-[0_-4px_24px_rgba(0,0,0,0.5)]">
-              {/* Drag handle — purely visual; Base UI owns the drag gesture on the
-           *  popup, so this is just the grabber bar (h-1 w-10 rounded-full
-           *  bg-border) with margin substituting for the old padding wrapper. */}
-              <div aria-hidden className="mx-auto mb-1 mt-2 block h-1 w-10 shrink-0 rounded-full bg-border" />
-              {/* Title — the dialog requires an accessible name. When the caller
-           *  passes a title it is rendered visibly AND serves as the name;
-           *  when omitted, a visually-hidden fallback satisfies the
-           *  requirement so the dialog validates without a stray label. */}
-              {title != null ? (
+           *  selectors BottomSheet.test.tsx resolves in default `"sheet"` mode.
+           *  In `"card"` mode the outer sheet chrome is omitted so an inner
+           *  card supplies the single visible frame. */}
+            <Drawer.Popup
+              data-sheet-appearance={appearance}
+              className={isCard ? POPUP_CARD_CLS : POPUP_SHEET_CLS}
+            >
+              {/* Drag handle — purely visual; omitted in card-only mode. */}
+              {!isCard && (
+                <div aria-hidden className="mx-auto mb-1 mt-2 block h-1 w-10 shrink-0 rounded-full bg-border" />
+              )}
+              {/* Title — the dialog requires an accessible name. Default sheet
+               *  renders a passed title visibly; card-only mode keeps it
+               *  screen-reader-only so no outer sheet header renders. */}
+              {!isCard && title != null ? (
                 <Drawer.Title className="px-5 pb-2 pt-1 font-ui text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
                   {title}
                 </Drawer.Title>
               ) : (
-                <Drawer.Title className="sr-only">Sheet</Drawer.Title>
+                <Drawer.Title className="sr-only">{title ?? "Sheet"}</Drawer.Title>
               )}
-              <Drawer.Content className="flex flex-col">{children}</Drawer.Content>
+              <Drawer.Content className={isCard ? "pointer-events-auto flex min-h-0 flex-col" : "flex flex-col"}>
+                {children}
+              </Drawer.Content>
             </Drawer.Popup>
             {/* Portal anchor for nested floating UI (DropdownSelect popups).
            *  Mirrors Modal's #modal-portal (same 0×0 fixed node shape): it must
@@ -153,7 +220,7 @@ export function BottomSheet({ open, onClose, title, children }: BottomSheetProps
               <div
                 ref={portalAnchorRef}
                 data-overlay-portal="bottom-sheet"
-                style={{ position: "fixed", top: 0, left: 0, width: 0, height: 0, overflow: "visible", pointerEvents: "auto" }}
+                style={{ position: "fixed", top: 0, left: 0, width: 0, height: 0, overflow: "visible", pointerEvents: "auto", zIndex: 1 }}
               />
             )}
           </Drawer.Viewport>

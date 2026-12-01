@@ -38,7 +38,7 @@ export interface FileStore {
 	readBinary(absolutePath: string): Promise<Buffer>;
 	/** Recursively remove a directory (or a file). No-op if the path is missing. */
 	removeDir(absolutePath: string): Promise<void>;
-	/** Atomically rename/move a file or directory (same filesystem). Throws if the source is missing or the destination exists. */
+	/** Atomically rename/move a file or directory (same filesystem). Throws if the source is missing or the destination exists; the transient Windows sharing-violation class (EPERM/EBUSY/EACCES from a scanner holding the path) gets a bounded two-retry backoff. */
 	rename(oldPath: string, newPath: string): Promise<void>;
 	/** True if a file or directory exists at the path. */
 	pathExists(absolutePath: string): Promise<boolean>;
@@ -94,6 +94,39 @@ function safeResolve(
 	return target;
 }
 
+/**
+ * node:fs/promises rename with a bounded retry for the Windows transient
+ * sharing-violation class: an antivirus scanner or the search indexer can hold
+ * a just-written file/directory open without FILE_SHARE_DELETE, failing the
+ * rename with EPERM/EBUSY/EACCES milliseconds before it would succeed — the
+ * same class rmWithRetry (db-connection) and vacuumWithRetry
+ * (update-db-snapshot) already absorb. Contract failures stay immediate:
+ * ENOENT (source missing) and EEXIST/ENOTEMPTY (destination occupied) are not
+ * retried, so rename's documented throw behavior is unchanged.
+ */
+export async function renameWithRetry(
+	oldPath: string,
+	newPath: string,
+	impl: (oldPath: string, newPath: string) => Promise<void> = rename,
+	delayMs = 30,
+): Promise<void> {
+	// Two quick retries only (rmWithRetry's budget): a permanently held path
+	// must still fail fast instead of adding a long backoff to every caller.
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await impl(oldPath, newPath);
+			return;
+		} catch (err: unknown) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (attempt < 2 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+				await new Promise((done) => setTimeout(done, delayMs * (attempt + 1)));
+				continue;
+			}
+			throw err;
+		}
+	}
+}
+
 async function writeLocked(
 	writeLocks: Map<string, Promise<void>>,
 	absolutePath: string,
@@ -107,8 +140,8 @@ async function writeLocked(
 				dir,
 				`.tmp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
 			);
-			await Bun.write(tmpPath, data);
-			await rename(tmpPath, absolutePath);
+				await Bun.write(tmpPath, data);
+				await renameWithRetry(tmpPath, absolutePath);
 		})
 		.finally(() => {
 			writeLocks.delete(absolutePath);
@@ -156,8 +189,9 @@ export function createFileStore(dataRoot?: string): FileStore {
 		},
 		async rename(oldPath: string, newPath: string): Promise<void> {
 			// node:fs/promises rename — atomic on the same filesystem (data/ is one
-			// tree). Throws if the source is missing or the destination exists.
-			await rename(oldPath, newPath);
+			// tree). Throws if the source is missing or the destination exists;
+			// renameWithRetry absorbs only the transient sharing-violation class.
+			await renameWithRetry(oldPath, newPath);
 		},
 		pathExists(absolutePath: string): Promise<boolean> {
 			// access() resolves both files and directories; its "missing" failure

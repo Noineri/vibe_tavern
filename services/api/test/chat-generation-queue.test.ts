@@ -1,3 +1,6 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { createStoreContainer } from "@vibe-tavern/db";
 import { EventBus, type AgentRunOwner } from "@vibe-tavern/domain";
@@ -10,7 +13,10 @@ function deferred() {
   return { resolve, promise };
 }
 async function setup() {
-  const stores = await createStoreContainer(":memory:");
+  // TS-5: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-chat-generation-queue-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   const now = new Date().toISOString();
   await stores.db.insert((await import("@vibe-tavern/db")).characters).values({ id: "character", name: "Queue", createdAt: now, updatedAt: now }).run();
   const chat = await stores.chats.createChat({ characterId: "character", title: "Queue", promptPresetId: null });
@@ -33,7 +39,7 @@ async function setup() {
     }, regenerate: (job, signal) => produce(job.model, signal),
   });
   const input = { chatId: chat.id, messageId: target.id, model: "one", promptPresetId: null };
-  return { stores, chat, target, registry, events, runner, input, order, notices,
+  return { stores, chat, target, registry, events, runner, input, order, notices, dataRoot,
     setProducer: (fn: typeof produce) => { produce = fn; } };
 }
 
@@ -125,4 +131,18 @@ test("queue operations reject foreign targets and missing chats/jobs", async () 
   await expect(h.runner.list("missing")).rejects.toThrow("Chat");
   await expect(h.runner.cancel(other.id, "missing")).rejects.toThrow("Queue job");
   expect(await h.runner.list(h.chat.id)).toEqual([]);
+});
+
+test("each fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+  const first = await setup();
+  const second = await setup();
+  expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+  expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+  const markerName = `ts5-${basename(first.dataRoot)}.txt`;
+  const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+  await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+  expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+  const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+  expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+  expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
 });

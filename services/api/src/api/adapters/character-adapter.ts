@@ -10,6 +10,8 @@ import type { ProviderProfileService } from "../../domain/providers/provider-pro
 import { notFound, validation } from "../../shared/errors.js";
 import { describeAttachments, resolveVisionDescribePrompt } from "../../infrastructure/ai/vision-gate.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { resolveImageDescriptionOperation, type ImageDescriptionTargetPair } from "../../domain/providers/image-description-target.js";
+import { describeTargetUnavailableMessage } from "./chat-image-route.js";
 
 export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRuntimeApi {
 	constructor(
@@ -442,10 +444,11 @@ export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRunt
 	};
 
 	// ─── Vision describe (A6) ───────────────────────────────────────
-	// Reuses the SAME vision resolution path as chat attachment describe:
-	// active profile's visionModel + the `vision_describe` system prompt (preset
-	// override → default). Mirrors ChatAdapter's resolveActiveProfileOrThrow /
-	// resolveVisionDescribePromptFromPreset verbatim (same deps, same fallbacks).
+	// Uses the SAME `vision_describe` system prompt chain as chat attachment
+	// describe (preset override → default); the describe ADDRESS follows the
+	// ONE frozen image-description operation (NI-34, resolveDescribeTarget):
+	// the active profile's own visionModel while the global setting is unset,
+	// the adopted exact pair once set.
 
 	/** Describe gallery images in a batch. If `assetRowIds` is omitted/empty,
 	 *  describes all currently-undescribed rows for this character. Rows whose
@@ -471,12 +474,9 @@ export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRunt
 		}
 		if (loadable.length === 0) return { updated: [], failed };
 
-		const profile = await this.resolveActiveProfileOrThrow();
-		if (!profile.visionModel) {
-			throw validation("No vision model configured in the active provider profile. Set one in Provider settings.");
-		}
+		const describeTarget = await this.resolveDescribeTarget();
 		const prompt = await this.resolveVisionDescribePromptFromPreset();
-		const providerFetch = await resolveProviderFetchForProfile(profile);
+		const providerFetch = await resolveProviderFetchForProfile(describeTarget.profile);
 
 		const byId = new Map(loadable.map((x) => [x.row.id, x.buffer] as const));
 		const attachments = loadable.map((x) => ({
@@ -494,8 +494,8 @@ export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRunt
 
 		const descriptions = await this.describeAttachmentsImpl(
 			attachments,
-			profile.visionModel,
-			profile,
+			describeTarget.model,
+			describeTarget.profile,
 			assetLoader,
 			prompt,
 			signal,
@@ -524,18 +524,15 @@ export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRunt
 		console.log(`[DESCRIBE] adapter.avatar.load characterId=${characterId} avatarExt=${character.avatarExt} mimeType=${mimeType} bufferNull=${buffer === null} bufferLen=${buffer?.length ?? -1}`);
 		if (!buffer || !mimeType) throw validation("Character has no avatar.");
 
-		const profile = await this.resolveActiveProfileOrThrow();
-		if (!profile.visionModel) {
-			throw validation("No vision model configured in the active provider profile. Set one in Provider settings.");
-		}
+		const describeTarget = await this.resolveDescribeTarget();
 		const prompt = await this.resolveVisionDescribePromptFromPreset();
-		const providerFetch = await resolveProviderFetchForProfile(profile);
-		console.log(`[DESCRIBE] adapter.avatar.send visionModel=${profile.visionModel} providerPreset=${profile.providerPreset} endpoint=${profile.endpoint} promptLen=${prompt.length}`);
+		const providerFetch = await resolveProviderFetchForProfile(describeTarget.profile);
+		console.log(`[DESCRIBE] adapter.avatar.send model=${describeTarget.model} providerPreset=${describeTarget.profile.providerPreset} endpoint=${describeTarget.profile.endpoint} promptLen=${prompt.length}`);
 
 		const descriptions = await this.describeAttachmentsImpl(
 			[{ id: "avatar", assetId: "avatar", type: "image", name: `${character.name} avatar`, mimeType, sizeBytes: 0 }],
-			profile.visionModel,
-			profile,
+			describeTarget.model,
+			describeTarget.profile,
 			async () => buffer,
 			prompt,
 			signal,
@@ -559,6 +556,30 @@ export class CharacterAdapter implements CharacterRuntimeApi, CharacterAssetRunt
 
 	private async resolveVisionDescribePromptFromPreset(): Promise<string> {
 		return (this.visionDescribeDeps?.resolveVisionDescribePrompt ?? resolveVisionDescribePrompt)(this.stores.db);
+	}
+
+	/** NI-34: the explicit describe action's address — resolveChatDescribeTarget's
+	 *  shape over this adapter's own seams, resolved WITHOUT the primary's cached
+	 *  catalog: the describe target never depends on the primary's capability, so
+	 *  no discovery request can fire inside a user-triggered action (the NI-33
+	 *  agent-twin precedent). The legacy `visionModel` while the global setting
+	 *  is unset, the adopted exact pair once set; Manual only governs AUTOMATIC
+	 *  describes, so a valid target still serves this action (Wave 3 rule 5). A
+	 *  missing target fails with the state's honest configuration error, never a
+	 *  redirect to another profile (rules 6–7). */
+	private async resolveDescribeTarget(): Promise<ImageDescriptionTargetPair> {
+		const profile = await this.resolveActiveProfileOrThrow();
+		const operation = await resolveImageDescriptionOperation({
+			setting: (await this.stores.uiSettings.get()).imageDescriptionSetting,
+			primaryProfile: profile,
+			primaryModel: profile.defaultModel,
+			legacyVisionModel: profile.visionModel ?? null,
+			profiles: this.stores.providers,
+		});
+		if (!operation.describeTarget) {
+			throw validation(describeTargetUnavailableMessage(operation));
+		}
+		return operation.describeTarget;
 	}
 
 	// ─── Bound resources (character-editor binding field) ────────────────

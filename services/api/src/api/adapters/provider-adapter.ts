@@ -12,9 +12,49 @@ import {
 	testProviderChat,
 	listProviderModels,
 	normalizeOpenAiCompatibleBaseUrl,
+	type ProviderModelOption,
 } from "../../domain/providers/provider-gateway.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { enrichModelRecords, type EnrichedModelRecord } from "../../domain/providers/model-enrichment-service.js";
 import { validateProviderProxyPolicy } from "../../domain/providers/proxy-service.js";
+
+/**
+ * Re-attach the display-only vendor fields onto the enriched projection
+ * (MODEL_CAPABILITY_ORACLE_REPORT MCE-6c). The shared enrichment merge
+ * persists capability/context facts only — the vendor's pricing, description
+ * and webSearch/premium extension flags never enter the narrow cache rows —
+ * but the picker's wire contract still carries them (ProviderModal renders
+ * the webSearch/premium badges off this response), so replacing the vendor
+ * options with the narrow cache shape would be a wire regression. The id is
+ * the enrichment's identity: display fields re-attach per vendor option,
+ * flags ride beside the merged shared facts, and a vendor option missing
+ * from the merge's input simply contributes nothing.
+ */
+function withDisplayOnlyVendorFacts(
+	normalized: readonly EnrichedModelRecord[],
+	vendorOptions: readonly ProviderModelOption[],
+): ProviderModelOption[] {
+	const vendorById = new Map(vendorOptions.map((option) => [option.id, option]));
+	return normalized.map((record) => {
+		const vendor = vendorById.get(record.id);
+		const webSearch = vendor?.capabilities?.webSearch;
+		const premium = vendor?.capabilities?.premium;
+		const hasExtensionFlags = webSearch !== undefined || premium !== undefined;
+		const capabilities = record.capabilities ?? (hasExtensionFlags ? {} : undefined);
+		return {
+			...record,
+			...(vendor?.pricing !== undefined ? { pricing: vendor.pricing } : {}),
+			...(vendor?.description !== undefined ? { description: vendor.description } : {}),
+			...(capabilities !== undefined ? {
+				capabilities: {
+					...capabilities,
+					...(webSearch !== undefined ? { webSearch } : {}),
+					...(premium !== undefined ? { premium } : {}),
+				},
+			} : {}),
+		};
+	});
+}
 
 export class ProviderAdapter implements ProviderRuntimeApi {
 	constructor(
@@ -95,16 +135,18 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 			...(fetch ? { fetch } : {}),
 		});
 
-		// Persist to DB cache so send path has capability data
-		const normalized = models.map((m) => ({
-			id: m.id,
-			label: m.label ?? m.id,
-			...(m.contextLength != null ? { contextLength: m.contextLength } : {}),
-			...(m.capabilities ? { capabilities: { reasoning: m.capabilities.reasoning, tools: m.capabilities.tools, vision: m.capabilities.vision } } : {}),
-		}));
+		// Persist to DB cache so send path has capability data.
+		// MCE-2e: the ONE shared enrichment merge (static map + vendor
+		// response + cached catalog facts). MCE-6c: the returned wire list is
+		// the same enriched projection the cache persists — the picker's
+		// refresh result must show the enriched facts the acceptance failure
+		// (2026-11-30) could not — with the display-only vendor fields
+		// (pricing, description, extension flags) re-attached, never the
+		// narrow cache-row shape.
+		const normalized = enrichModelRecords(models, profile.providerPreset);
 		await this.providerProfileService.setCachedProviderModels(providerProfileId, normalized);
 
-		return { models };
+		return { models: withDisplayOnlyVendorFacts(normalized, models) };
 	};
 
 	listFavoriteProviderModels = (providerProfileId: string, scope: ModelFavoriteScope) =>

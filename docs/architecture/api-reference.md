@@ -368,12 +368,12 @@ Delete a message.
 
 ### `POST /api/chats/:chatId/messages/:messageId/attachments/:attachmentId/regenerate-description`
 
-Force-re-describe a single image/video attachment with the active profile's vision model, ignoring any existing description (even a hand-edited one). Uses the same vision resolution path as message send (profile `visionModel` + the `vision_describe` system prompt).
+Force-re-describe a single image/video attachment, ignoring any existing description (even a hand-edited one). Uses the exact shared description provider and model from Settings → Images, or the effective profile's legacy `visionModel` if the global setting is unset, with the `vision_describe` prompt. Manual only still allows this explicit action.
 
-**Preconditions:** the attachment must be `image` or `video`, and a `visionModel` must be configured in the active provider profile.
+**Preconditions:** the attachment must be `image` or `video`, and the configured description target must resolve.
 
 **Errors:**
-- `400` — attachment is not an image/video, or no vision model is configured.
+- `400` — attachment is not an image/video, or no description target is available.
 - `404` — attachment not found.
 
 **Response:** `{ description: string }` — the new description, also persisted to the message's attachments JSON. Reasoning (`<think>…`) is stripped before persistence.
@@ -1372,9 +1372,15 @@ The thread wire's `todo` is REQUIRED (`CopilotTodoItem[]`, `[]` = no checklist y
 ### Stream
 
 `POST /api/experience-copilot/:threadId/stream` — **Response:** `text/event-stream` with numbered event IDs.
-Events include `text-delta`, `reasoning-delta`, `tool-call`, `tool-result`, `reasoning-done`, `finish`, `abort`, `error`; the shared transport keeps its heartbeat during long thinking.
+Events include `user-message-saved`, `text-delta`, `reasoning-delta`, `tool-call`, `tool-result`, `reasoning-done`, `finish`, `abort`, `error`; the shared transport keeps its heartbeat during long thinking.
 Client disconnect only unsubscribes; the server completes and persists the turn.
 A competing start returns 409 `{ error: string, code: "AGENT_RUN_ACTIVE" }` before SSE.
+
+`user-message-saved` carries `{ messageId: string }` for the actual committed new user row, after its accepted append and before model assembly/provider generation; answer and regenerate modes append no user row and emit no such receipt.
+The receipt remains valid if generation later fails, returns no text or is stopped; assistant completion and the Stop HTTP acknowledgement are not saved-input receipts.
+Replay may carry an existing producer's receipt, but following that run cannot acknowledge another caller's input; clients must bind confirmation to their own accepted request and frozen batch.
+Missing acknowledgement does not prove that persistence failed, including a durable append whose acknowledgement was lost; timeout/network/5xx ambiguity or retained-persistence markers without the actual row identity must not be treated as retry-safe.
+Selected-text quotes use ordinary `content`, not a new quote/source/ticket wire field, and the complete serialized labels, escaping, separators, quote bodies and typed draft share its existing 50,000-Unicode-code-point schema ceiling without truncation.
 
 | Endpoint | Body/query | Response |
 |---|---|---|
@@ -1388,7 +1394,7 @@ The log remains until the thread's next start or process restart; a new browser 
 Producers persist finalized buffer proposals and their review base/progress before terminal delivery, even without a subscriber; no-proposal turns leave an existing review intact.
 These review routes cover the mini-app and script buffers; record proposals retain their existing explicit apply/reject endpoints.
 
-**Body** (exactly one of `content` / `answer`):
+**Body** (exactly one turn mode: new `content` and/or `attachments`, `answer`, or `regenerate: true`; file-only input may omit `content`):
 
 ```json
 {
@@ -1407,7 +1413,7 @@ or the **answer mode** (split-turn resume — the answer continues the logical t
 { "answer": { "toolCallId": "...", "text": "yes, use the keyboard" }, "providerProfileId": "..." }
 ```
 
-`answer` carries exactly one of `text` / `skipped` (a skip carries no text) — the `ask_user` family — or `decision: "allow" | "deny"` — the permission family (SC-23e): a sidechat `read_message_prompt` call that stopped the turn on its `awaiting_permission` marker is resumed by the decision, `allow` rewriting the row with the rendered `<rp_prompt>` result, `deny` with `{ status: "denied" }`. The `rules`/`visual`/`code` drafts are the editors' current unsaved sources — the backend prefers them over last-persisted buffers so the agent is never blind to in-progress edits. The experience kind reads `rules`/`visual` (plus `rulesSaved`/`visualSaved`, `step`, `testFeedback`, `launchContext`, `reviewSnapshot`); the script kind reads `code` (plus `codeSaved`) and treats `scriptKind` as advisory telemetry — the STORED script kind selects the API-knowledge section. Both share `content`/`answer` and the provider/model pair. A chat-owned `sidechat-ooc` thread additionally reads `attachedVariants` (see [the sidechat stream field](#stream-field-sidechat-threads)).
+`answer` carries exactly one of `text` / `skipped` (a skip carries no text) — the `ask_user` family — or `decision: "allow" | "deny"` — the permission family (SC-23e): a sidechat `read_message_prompt` call that stopped the turn on its `awaiting_permission` marker is resumed by the decision, `allow` rewriting the row with the rendered `<rp_prompt>` result, `deny` with `{ status: "denied" }`. **DMT-11 extends the permission answer with an optional `instruction` (1–50 000 chars)** — the user-edited one-shot text for the Director's `request_message_swipe` family: on `allow` the edited text replaces the recorded draft and EXACTLY ONE ordinary branch-pinned RP regeneration runs with it as a request-local prompt layer (the stored receipt carries the final approved text; a deny carrying an `instruction` is rejected by the schema, and a prompt-read allow with one is refused by the stream — the family is thread state, so the field cannot turn a prompt read into a swipe). The `rules`/`visual`/`code` drafts are the editors' current unsaved sources — the backend prefers them over last-persisted buffers so the agent is never blind to in-progress edits. The experience kind reads `rules`/`visual` (plus `rulesSaved`/`visualSaved`, `step`, `testFeedback`, `launchContext`, `reviewSnapshot`); the script kind reads `code` (plus `codeSaved`) and treats `scriptKind` as advisory telemetry — the STORED script kind selects the API-knowledge section. Both share `content`/`answer` and the provider/model pair. A chat-owned `sidechat-ooc` thread additionally reads `attachedVariants` (see [the sidechat stream field](#stream-field-sidechat-threads)).
 
 ### Kind errors (stream assert + compact)
 
@@ -1426,7 +1432,7 @@ The stream route resolves the thread's kind BEFORE sending SSE headers, and the 
 | `GET /api/experience-copilot/:threadId/context` | Context-meter metrics + auto-compact flag |
 | `PATCH /api/experience-copilot/:threadId/context` | `{ autoCompact?: boolean }` |
 | `GET /api/experience-copilot/:threadId/context-links` | Pinned context entities |
-| `PATCH /api/experience-copilot/:threadId/context-links` | Set links (`setCopilotContextLinksSchema`) — resolved by id at assembly time, never stored copies. `prompt_preset` links (SC-23c, the sidechat's `<rp_prompt>` view) are chat-owned-thread-only: a script/draft thread gets the typed 400 `preset_link_not_chat_owned` |
+| `PATCH /api/experience-copilot/:threadId/context-links` | Set links (`setCopilotContextLinksSchema`) — ordinary pins resolve by id at assembly time. `prompt_preset` links are pending sidechat selections, not delivered until carried by a send; they are chat-owned-thread-only: a script/draft thread gets the typed 400 `preset_link_not_chat_owned` |
 | `POST /api/experience-copilot/:threadId/compact` | Manual compaction; optional `{ providerProfileId?, model? }` (defaults to the thread's last pair) |
 
 ### Message attachments
@@ -1508,12 +1514,68 @@ The stream's model chain with M1, one line: the resolved profile's own model (th
 | `GET /api/agent/chats/:chatId/branches/:branchId/plan` | `{ plan }` — the stored branch plan, or the empty plan when none is stored yet |
 | `PUT /api/agent/chats/:chatId/branches/:branchId/plan` | Full-replace write (`{ plan }`), same validation as the script plan; on the ACTIVE branch it also drives the goal tracker (see below) |
 
-The chat-branch twin of [`GET`/`PUT /api/scripts/:scriptId/agent-plan`](#get-apiscriptsscriptidagent-plan): two `active` tasks are a 422 `agent_plan_multiple_active`, an unusable shape a 422 `agent_plan_invalid`; a missing chat/branch (or a branch of another chat) is a 404. The sidechat kind reads this plan read-only through its `read_plan` tool — no sidechat tool writes the plan directly (the director proposes; Accept applies through the proposals route below). Since DR-3 the PUT routes through the story-plan sync's `applyPlan`: on the chat's ACTIVE branch the save projects the events onto the goal tracker (goals mode, tracker on when events exist); a non-active branch saves without touching the tracker.
+The chat-branch twin of [`GET`/`PUT /api/scripts/:scriptId/agent-plan`](#get-apiscriptsscriptidagent-plan): two `active` tasks are a 422 `agent_plan_multiple_active`, an unusable shape a 422 `agent_plan_invalid`; a missing chat/branch (or a branch of another chat) is a 404. Each `AgentPlanTask` carries optional `at` (story clock `{ day, part }`) and optional `cardSuit` (`threat` / `encounter` / `discovery` / `mystery` / `change`, preserved by `normalizeAgentPlan` and populated when an event originates from a played twist card). The sidechat kind reads this plan read-only through its `read_plan` tool — no sidechat tool writes the plan directly (the director proposes; Accept applies through the proposals route below). Since DR-3 the PUT routes through the story-plan sync's `applyPlan`: on the chat's ACTIVE branch the save projects the events onto the goal tracker (goals mode, tracker on when events exist); a non-active branch saves without touching the tracker. Per-chat Story Plan visibility is controlled by `insightsConfig.storyPlanEnabled` via `PATCH /api/chats/:chatId/insights-config` (`updateInsightsConfigSchema`, default `false` on new chats, default-free PATCH, boot backfill enables legacy chats with non-empty plans/decks without overwriting explicit `false`).
+
+### Story deck
+
+The per-branch twist-deck twin of the branch plan (DIRECTOR_DECK_CALENDAR_PLAN, extended in Wave 5): the `story_branch_decks` table (`packages/db/src/db-schema.ts`) holds one row per (chat, branch) — both columns hard FKs with cascade, the deck JSON in `content_json` — and a missing row reads as the empty deck. The domain shapes live in `packages/domain/src/story-deck.ts` (`StoryDeck`, `StoryCard`, `StoryTarotCard`, `StoryStagedCard`, `MessageStoryCardSnapshot`) and `packages/domain/src/story-tarot-catalog.ts` (78-card canonical catalog); the wire contract is `storyDeckSchema` (`packages/api-contracts/src/schemas/story-deck-schema.ts`). Routes in `services/api/src/api/routes/agent-branch-deck.ts`, the plan routes' shared ownership check (`chat-branch-ownership.ts`) on all three; a missing chat/branch (or a branch of another chat) is a 404.
+
+Send endpoints (`POST /api/chats/:chatId/messages` and `/messages/stream`) accept optional `storyCardCommit: { stagedRevision: number }`: when present, `StoryDeckStore.bindStagedAndConsumeInTx` binds the branch's staged Event & Tarot cards to the new user message in `message_story_cards`, removes bound Event cards from `deck.cards` while keeping Tarot cards in `deck.tarot.cards`, and clears `staged` atomically; a revision mismatch returns HTTP 409 (or SSE error `code: "stale_revision"` / `"cards_not_found"`). User `MessageDto` rows include optional frozen `storyCards?: MessageStoryCardSnapshot[]`.
+
+| Endpoint | Body | Response / behavior |
+|---|---|---|
+| `GET /api/agent/chats/:chatId/branches/:branchId/deck` | — | `{ deck }` — the stored deck, or `{ cards: [] }` when none is stored yet |
+| `PUT /api/agent/chats/:chatId/branches/:branchId/deck` | `{ deck: storyDeckSchema }` (STRICT — a bad shape is a 400, not the plan route's normalize-or-422: no model feeds the deck) | `{ deck }` as saved; the empty deck is a valid write |
+| `POST /api/agent/chats/:chatId/branches/:branchId/deck/:cardId/play` | `{ replaceForeignGoals?: boolean }` (`storyDeckPlaySchema`, STRICT) | `{ deck, event }` — the deck after the card's removal plus the played (promoted) plan event (`cardSuit: card.suit`) |
+
+The play route (DK-4a) routes through `StoryPlanSync.playCard` (`services/api/src/domain/director/story-plan-sync.ts`): the card leaves the deck exactly once and enters the branch plan as a NEW event carrying `cardSuit: card.suit` that is promoted to the CURRENT event — the interrupted active event turns pending directly after it, so the RP model reads the played card with its next reply; a branch with no plan gets a one-event plan. An unknown `cardId` is a 404 before any write. The typed 409 `story_deck_foreign_goals` (body `details` also carries `foreignGoalCount`) answers a play on a branch with no plan whose goal tracker holds goals not from a plan — the projection would silently replace them; the caller retries the same request with `{ replaceForeignGoals: true }` to accept the replacement. The deck write and the plan write are one transaction (see [backend](./backend.md#plan-driven-goals-story-plan--tracker-sync)).
 
 ### Thread events
 
 `GET /api/agent/threads/:threadId/events` — for a chat-owned thread, its frozen context events in merged-timeline order, each `{ id, kind, payload, beforeMessageId }`.
 `kind` is one of `rp_sync` / `variants_attached` / `selection_changed` / `branch_forked` / `profile_changed`; `payload` is the event mapped through the same parser the sidechat context loader uses (a corrupt stored payload surfaces as an error, never a silent skip); since SC-23a the `rp_sync` / `variants_attached` / `selection_changed` payloads additionally carry the frozen generation provenance — nullable `model` / `preset` (and `number` on variants) — where `null` means unknown, because the provenance is what was frozen at the time and is never inferred (events frozen before SC-23a parse and render exactly as before); `beforeMessageId` anchors each event to the first message row after it on the merged timeline, `null` when the event is the newest row — the web interleaves separators without a `seq` on the message wire (the shared messages route above is unchanged). `profile_changed` (DR-12) carries `{ from: { id, name }, to: { id, name } }` — the profile ids plus display names frozen at write time — and is user-feed provenance only: the context loader and the compaction service skip it, and only this route serves it (it survives reloads here). A script-owned or draft thread answers `[]`; a missing thread is a 404.
+
+### Feed paging (windowed history)
+
+The additive paged reads the virtualized agent feed rides (AFP, release 1.5.1); the legacy full-list routes above are unchanged and remain what prompt assembly, compaction and replay consume.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/agent/threads/:threadId/feed` | ONE coherent windowed page of the merged message+event timeline |
+| `GET /api/agent/threads/:threadId/events/:eventId` | One bounded slice of an immutable frozen event detail |
+
+**Feed query** — mutually exclusive modes, one per request: none (newest window, default limit 100 primary records), `before` (older page below an opaque cursor, default 40), `after` (bridge page above a cursor, default 40), `aroundMessageId` (a bounded neighborhood of one message — the search plan's seam, never a walk from the beginning). `limit` is an explicit 1..200 override (rejected, never clamped). Positions and cursors follow the canonical merged-timeline order (chat-owned `seq` with the legacy NULL-seq prefix first, then `createdAt`, then `id`, message-before-event as the final tie); cursors are versioned opaque keysets carrying thread/epoch ownership.
+
+**Feed response** — `{ threadId, historyEpoch, head, range{oldest,newest}, messages[], events[], hasOlder, hasNewer, cursors{before,after}, boundary }`: legacy per-message wire rows, TEXT-FREE event summaries (kind, ordering/placement, counts, frozen labels, `detailAvailable`) in the same logical range as the messages (event-only intervals and trailing events included), coverage flags equivalent to the adjacent cursors, and a boundary block with partial-turn flags, turn opener, split tool pairs, thread-scoped last user and digest coverage facts (the loaded/unloaded/dangling anchor tri-state) so a cut page never corrupts turn state. A typed 409 `AGENT_FEED_STALE_WINDOW` (current `historyEpoch` in the body) answers a cursor whose epoch died under an invalidating write — the client revalidates instead of restarting silently; a malformed/foreign cursor is a 400; a missing thread is a 404.
+
+**Detail query** — the immutable frozen body of ONE event, scoped to its owning thread, paged: first request (no cursor) returns the first `50` items plus `nextCursor`; each continuation echoes that cursor for the next slice. Responses carry the event's epoch/version; a 409 `AGENT_EVENT_CURSOR_STALE` names the current epoch, 404/422 cover missing/wrong-thread and corrupt sources. Frozen snapshots are exact history — editing, swiping or deleting the RP source never rewrites them.
+
+### Selected-sidechat transcript search
+
+`GET /api/agent/threads/:threadId/search` searches persisted user/assistant content in exactly one owned `sidechat-ooc` session, including an archived session or inactive branch without activating it.
+Tool/reasoning/digest rows, frozen RP/context-event payloads and attachment bodies are excluded; this read is not the model-facing `search_context` tool and cannot create sessions, generate or search RP/global history.
+The route inherits the app's origin/mobile-auth boundary; a transport `token` is consumed separately and never forwarded as business scope.
+Contracts are `packages/api-contracts/src/schemas/sidechat-search-schema.ts`, with the sole grammar/canonical predicate in `packages/domain/src/sidechat-search-query.ts`.
+
+| Query | Contract |
+|---|---|
+| `q` | Required raw query, at most 256 Unicode code points including syntax; at least 3 code points in the whole decoded search text, not per word |
+| `before` | Optional opaque continuation from `nextCursor`, at most 8192 characters; never an offset or a client-authored owner/query/head |
+| `limit` | Optional digit-string page limit, 1..100, default 30; invalid values are rejected rather than clamped |
+
+Whitespace-separated words and ASCII-double-quoted phrases are literal AND infixes that must all occur in one stored message, independent of word boundaries; `moon` matches `moonlight`.
+`red moon` accepts the two terms anywhere in that message, while `"red moon"` requires their exact contiguous phrase; a doubled quote inside a phrase represents one literal quote, as in `"say ""hi"""`.
+Matching uses locale-independent Unicode lowercase only, with no stemming, accent/yo folding, Unicode normalization, stop-word removal or FTS/operator syntax; malformed/empty phrases are refused rather than broadened.
+Short words remain real terms, and a query containing only short terms can require explicit bounded continuation even when one page has zero hits.
+
+The response is `{ threadId, historyEpoch, head, results, hasMore, nextCursor, scanComplete }`, newest-first in canonical message order.
+Each result is `{ messageId, role, createdAt, position, snippet, matches }`, with `role: "user" | "assistant"`, a bounded plain-text snippet (protocol ceiling 512 code points), and half-open UTF-16 `{ start, end }` ranges into that exact snippet that never split a surrogate pair.
+No full body, reasoning, hidden source metadata or rendered HTML is returned; the client renders plain text and merges overlapping highlight ranges.
+The continuation binds thread, parsed query, epoch, frozen eligible head and last examined candidate; suffix appends remain outside that snapshot, and bounded work resumes explicitly rather than silently restarting or scanning the whole thread.
+`scanComplete: false` means that snapshot still has unchecked candidates, not "no matches": it retains `hasMore: true` plus `nextCursor`, even for an empty result page.
+Request/schema/malformed or foreign cursor errors are HTTP 400; missing/ineligible or invalidly owned threads are HTTP 404; an invalidated snapshot is exactly HTTP 409 `{ error: string, code: "SIDECHAT_SEARCH_STALE", historyEpoch: number }`, requiring explicit refresh.
+Search uses transactional FTS5 trigram candidate acceleration plus the canonical literal predicate, never raw user FTS syntax; `rebuildSearchIndex` is atomic store maintenance, not another HTTP route or a client fallback.
+Result reveal reuses the feed's bounded `aroundMessageId` operation and revalidates the actual loaded body before claiming a landing, without downloading full history or inferring a nearby message.
 
 ### Record proposals (apply / reject)
 
@@ -1522,26 +1584,36 @@ The chat-branch twin of [`GET`/`PUT /api/scripts/:scriptId/agent-plan`](#get-api
 | `POST /api/agent/threads/:threadId/proposals/:toolCallId/apply` | Accept a pending sidechat record proposal |
 | `POST /api/agent/threads/:threadId/proposals/:toolCallId/reject` | Reject it (its domain data untouched) |
 
-Three record types resolve today, dispatched through ONE registry by `recordType` (`SIDECHAT_RECORD_PROPOSAL_REGISTRY`, `domain/sidechat/sidechat-objective-proposal.ts`; an unknown `recordType` is the typed 422 `unknown_proposal_record_type`, refused before any write):
+Six record types resolve today, dispatched through ONE registry by `recordType` (`SIDECHAT_RECORD_PROPOSAL_REGISTRY`, `domain/sidechat/sidechat-objective-proposal.ts`; an unknown `recordType` is the typed 422 `unknown_proposal_record_type`, refused before any write):
 
 - `objective` (`propose_objective`) — as before while the active branch has no plan with events: apply reads the tracker at Accept time (tracker off → the 409 `objective_tracker_disabled`; mode `route` adds a task, mode `goals` a short-term goal). Under a plan with events, apply inserts the goal as the NEXT PLAN EVENT instead (right after the current one; never a tracker item) and the response carries the refreshed plan beside the proposal.
-- `story-plan` (`propose_plan`) — apply runs the story-plan sync's `applyPlan` on the proposal's target branch (normalize-or-422, save, ACTIVE-branch projection; response `{ plan }`); an apply body `{ enableAutoCheck: true }` also sets the tracker's auto-check frequency to 1.
-- `tracker-scene` (`propose_tracker_template`) — apply writes the generated scene half with the objective half nulled (response carries the insights patch); goals come from the plan.
+- `story-plan` (`propose_plan`) — apply runs the story-plan sync's `applyPlan` on the proposal's target branch (normalize-or-422, save, ACTIVE-branch projection; response `{ plan }`) and auto-enables `insightsConfig.storyPlanEnabled: true` after a successful write; an apply body `{ enableAutoCheck: true }` also sets the tracker's auto-check frequency to 1.
+- `tracker-scene` (`propose_tracker_template`) — apply writes the generated scene half with the objective half nulled (response carries the insights patch); goals come from the plan. A payload carrying `withClock: true` (DK-5a) first extends the scene schema with the canonical story-clock fields through the domain's `withStoryClockFields` — never duplicating a marked field the schema already has.
+- `story-deck` (`propose_deck`, DK-5a + Wave 5 DK-21c) — apply validates the payload with the registry's `matches` parse gate and supports both Event mode (`cards[]`, preserving existing `tarot`/`activeMode`/`staged`) and Tarot mode (`mode: "tarot"`, `tarotCards[]` appended into `tarot.cards` with fresh ids), auto-enabling `insightsConfig.storyPlanEnabled: true` after a successful write. No wire companion (the bare `{ proposal }` response); reject/422/404 leave `storyPlanEnabled` untouched.
+- `message-edit` (`propose_message_edit`, DMT-22) — apply runs the ordinary guarded chat edit over the proposal's frozen source identity on the thread's own branch: the transactional selected-variant + reviewed-base guards refuse a moved selection, a newer edit to the same swipe, a deleted target or a foreign-chat message (the typed 409s / 404), and nothing is written on such a refusal (the row stays pending).
+- `message-variant` (`propose_message_variant`, DMT-22) — apply appends and selects a separate swipe through the ordinary add-variant path with DIRECTOR authorship (no model/preset provenance, no prompt trace attached), with the same source/ownership refusals; reject writes only the row's status for both message types.
 
-Body-less except `story-plan`'s optional `{ enableAutoCheck }`; the proposal payload lives in the addressed tool row. The thread must be a chat-owned `sidechat-ooc` thread and the `toolCallId` a proposal row of it — anything else (missing, foreign, non-proposal) is a 404. Only a `pending` proposal resolves: a second apply/reject (double click, second tab) is the 409 `objective_proposal_already_resolved`. **Response:** `{ proposal }` — the record proposal with its final `status` (`applied` / `rejected`), also written back into the tool row so a reload shows the resolution (plus the type's companion data: the refreshed `plan` for `objective`-under-a-plan and `story-plan`, the insights `patch` for `tracker-scene`).
+Body-less except `story-plan`'s optional `{ enableAutoCheck }`; the proposal payload lives in the addressed tool row. The thread must be a chat-owned `sidechat-ooc` thread and the `toolCallId` a proposal row of it — anything else (missing, foreign, non-proposal) is a 404. Only a `pending` proposal resolves: a second apply/reject (double click, second tab) is the 409 `objective_proposal_already_resolved`. **Response:** `{ proposal }` — the record proposal with its final `status` (`applied` / `rejected`), also written back into the tool row so a reload shows the resolution (plus the type's companion data: the refreshed `plan` for `objective`-under-a-plan and `story-plan`, the insights `patch` for `tracker-scene`, and — DMT-22, on an ACCEPTED `message-edit` / `message-variant` resolution only — the optional `message` companion `{ chatId, branchId, message, variants }`: the affected message row + its FULL post-write variant list scoped by chat/branch, so a client merges it into exactly its named message (the canonical ingest refuses a different open conversation or an unloaded message) instead of refetching the whole chat; a rejected message proposal carries no `message`).
 
 ### Branch sidechat fork + summary
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/agent/chats/:chatId/branches/:branchId/fork-sidechat` | Copy the branch's ACTIVE sidechat threads + branch plan onto the target branch |
+| `POST /api/agent/chats/:chatId/branches/:branchId/fork-sidechat` | Copy the branch's ACTIVE sidechat threads + branch plan + story deck onto the target branch |
 | `GET /api/agent/chats/:chatId/branches/:branchId/sidechat-summary` | `{ hasSessions, count }` — ACTIVE chat-owned sessions on the branch, for the fork/delete confirms |
 
-**Fork body:** `{ targetBranchId }`. **Response:** `{ copiedThreads: [{ threadId, agentKind }] }` — the kinds the store actually had ACTIVE source threads for. The fork point comes from the target branch row (`parent_branch_id` must name the source): a target that is not a child is the 400 `target_branch_not_child_of_source`, a target that already has an active same-kind thread the 400 `target_branch_thread_active` (nothing is copied, the existing conversation stays). The copy re-keys id references onto the fork's new message ids, so the copy's first RP sync appends nothing for the copied history; frozen text is untouched. A missing chat/branch on either side is a 404.
+**Fork body:** `{ targetBranchId }`. **Response:** `{ copiedThreads: [{ threadId, agentKind }] }` — the kinds the store actually had ACTIVE source threads for. The fork point comes from the target branch row (`parent_branch_id` must name the source): a target that is not a child is the 400 `target_branch_not_child_of_source`, a target that already has an active same-kind thread the 400 `target_branch_thread_active` (nothing is copied, the existing conversation stays). The copy re-keys id references onto the fork's new message ids, so the copy's first RP sync appends nothing for the copied history; frozen text is untouched. The story deck copies under the same rules as the plan (DK-3): a source with no deck row copies nothing, a stored deck — an empty one included — copies verbatim. A missing chat/branch on either side is a 404.
 
-### Stream field (sidechat threads)
+### Stream fields (sidechat threads)
 
 `POST /api/experience-copilot/:threadId/stream` gains `attachedVariants?: Array<{ messageId, variantId }>` — RP variants attached to this sidechat turn as plain pairs; only the `sidechat-ooc` kind reads the field (the other kinds ignore it entirely). The request never carries a `selected` marker — the server reads the RP's own selection at freeze time. A message or variant outside the thread's own chat + branch is the typed 400 `attached_variant_not_in_branch` and nothing is frozen (the user message is not persisted). The pinned-context `PATCH /api/experience-copilot/:threadId/context-links` is reused as-is for the sidechat's `@` pins (characters, personas, lorebooks, scripts, skills), resolved by id at assembly time like every kind's.
+
+The send body may also carry `promptAttachments?: Array<{ presetId: string }>` (identity only); only `sidechat-ooc` reads it, including the Director profile.
+Before dispatch, each existing selected preset is dry-assembled into an `<rp_prompt>` reference view and persisted on the originating user message as `{ presetId, displayName, promptText }`.
+The frozen text rides that message in the discussion history, subject to normal history-window and compaction rules; editing or deleting the preset or removing a pending chip cannot rewrite it.
+Dangling preset IDs are skipped without failing the turn.
+On successful completion, the sent preset identities are removed from the currently stored pending links, without affecting other link types; legacy links are not backfilled onto old messages.
+A later stale full-replace PATCH can reintroduce a pending link, but a pending link alone never delivers preset material.
 
 ---
 
@@ -1619,6 +1691,8 @@ Update UI settings (partial patch).
 
 **Body:** partial UI settings object.
 
+`imageDescriptionSetting` is one atomic field, also returned by GET and bootstrap. Omit it to preserve the current value. An adopted setting is `{ "mode": "when_needed" | "always" | "manual_only", "target": { "providerProfileId": string, "model": string } | null }`; `target: null` explicitly clears the target without restoring legacy assignments, while a top-level `null` is the legacy compatibility state. A malformed value returns `400`; an ineligible target returns `422` using only the saved profile and local cached model facts. Neither error applies the rest of the patch.
+
 ### Mobile access
 
 ### `GET /api/settings/mobile-access`
@@ -1634,6 +1708,20 @@ Generate or regenerate the mobile access token. Invalidates the previous token i
 ### `DELETE /api/settings/mobile-access`
 
 Disable mobile access by revoking the token immediately. Remote `/api/*` access then returns 401 until a new token is generated.
+
+### Model oracle
+
+### `GET /api/settings/model-oracle/status`
+
+Catalog status snapshot — `{ loading, snapshot: { lastSuccessAt, modelCount } | null, error }`. `error` is one of the four displayable contract reasons (`missing-default-proxy` / `fetch-failed` / `invalid-catalog` / `cache-write-failed`) or `null`; a retained snapshot is served together with an error after a failed refresh. Performs no network I/O.
+
+### `POST /api/settings/model-oracle/refresh`
+
+Explicit manual authorization for the keyless OpenRouter catalog download. The body is an empty object — it carries no routing overrides; proxy routing follows the saved `modelCatalogUseProxy` setting and the global default proxy. Concurrent POSTs coalesce into the admitted operation. **Response:** the same status shape as GET.
+
+### `GET /api/settings/model-oracle/events`
+
+SSE (heartbeat every 15 s): `ready` on connect, then `model.oracle` notices — `status` (each time an admitted operation settles), `cache-changed` (`providerProfileIds`; the client refreshes only already-present profiles' cached models), and `effort-fallback` (`{ eventId, providerProfileId, modelId, requested, accepted }`, emitted once for the first learned mapping in its scope). Auth accepts Bearer or the `?token=` query like the other SSE channels. Connections never own or cancel the underlying catalog operation.
 
 ---
 

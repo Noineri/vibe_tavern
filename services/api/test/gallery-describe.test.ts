@@ -3,16 +3,26 @@ import { mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createStoreContainer, STORAGE_FOLDERS } from "@vibe-tavern/db";
+import { createStoreContainer, STORAGE_FOLDERS, type StoreContainer } from "@vibe-tavern/db";
 import { AssetService } from "../src/domain/asset/asset-service.js";
 import type { ProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
-import { PROXY_MODE, type StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import { DomainError } from "../src/shared/errors.js";
+import {
+	IMAGE_DESCRIPTION_MODE,
+	PROXY_MODE,
+	type ProviderProxyMode,
+	type StoredProviderProfileRecord,
+} from "@vibe-tavern/domain";
 import {
 	resetProviderFetchFactory,
 	setProviderFetchFactory,
 	type ProviderFetch,
 } from "../src/domain/providers/provider-fetch-factory.js";
 import type { describeAttachments, resolveVisionDescribePrompt } from "../src/infrastructure/ai/vision-gate.js";
+import type { SessionRuntime } from "../src/runtime/session/session-runtime.js";
+import { makeProviderProfileRow } from "./copilot-test-builders.js";
+import { strictTestDouble } from "./strict-test-double.js";
+import { testFetch } from "./test-fetch-seam.js";
 
 const CHARS = STORAGE_FOLDERS.characters;
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -21,10 +31,20 @@ const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 // Injected through the adapters' `visionDescribeDeps` constructor seam (same
 // tier-policy pattern as the orchestrator `executors` seam) — no mock.module,
 // so vision-gate.test.ts and every other file keep the real module.
-let lastDescribeArgs: { count: number; ids: string[]; visionModel: string | null; prompt: string | null; providerFetch: ProviderFetch | undefined } = {
+let lastDescribeArgs: {
+	count: number;
+	ids: string[];
+	model: string | null;
+	profileEndpoint: string | null;
+	profilePreset: string | null;
+	prompt: string | null;
+	providerFetch: ProviderFetch | undefined;
+} = {
 	count: 0,
 	ids: [],
-	visionModel: null,
+	model: null,
+	profileEndpoint: null,
+	profilePreset: null,
 	prompt: null,
 	providerFetch: undefined,
 };
@@ -32,15 +52,26 @@ let describeOverride: ((ids: string[]) => Map<string, string>) | null = null;
 
 const describeStub: typeof describeAttachments = async (
 	attachments,
-	_visionModel,
-	_profile,
+	visionModel,
+	profile,
 	_assetLoader,
-	_prompt,
+	prompt,
 	_signal,
 	providerFetch,
 ) => {
 	const ids = attachments.map((a) => a.id);
-	lastDescribeArgs = { count: ids.length, ids, visionModel: lastDescribeArgs.visionModel, prompt: lastDescribeArgs.prompt, providerFetch };
+	// The seam's declared profile shape is { providerPreset, endpoint, apiKey };
+	// the endpoint identifies which profile the describe rode to (the fixtures
+	// give active and target distinct endpoints).
+	lastDescribeArgs = {
+		count: ids.length,
+		ids,
+		model: visionModel,
+		profileEndpoint: profile.endpoint,
+		profilePreset: profile.providerPreset,
+		prompt: prompt ?? null,
+		providerFetch,
+	};
 	// load buffers via the loader to exercise the preloaded-loader path
 	return describeOverride ? describeOverride(ids) : new Map(ids.map((id) => [id, `DESC(${id})`] as const));
 };
@@ -50,11 +81,10 @@ const VISION_DEPS = {
 	resolveVisionDescribePrompt: (async () => "MOCK_VISION_PROMPT") as typeof resolveVisionDescribePrompt,
 };
 
-const sentinelProviderFetch = (async () => new Response("unused")) as ProviderFetch;
-sentinelProviderFetch.preconnect = () => {};
+const sentinelProviderFetch = testFetch(async () => new Response("unused"));
 
 beforeEach(() => {
-	lastDescribeArgs = { count: 0, ids: [], visionModel: null, prompt: null, providerFetch: undefined };
+	lastDescribeArgs = { count: 0, ids: [], model: null, profileEndpoint: null, profilePreset: null, prompt: null, providerFetch: undefined };
 	describeOverride = null;
 	setProviderFetchFactory({ resolveFetch: async () => sentinelProviderFetch });
 });
@@ -64,8 +94,10 @@ afterEach(() => {
 });
 
 // ─── Stub provider profile service ──────────────────────────────────────────
-function makeProfileService(opts: { visionModel?: string | null; active?: boolean } = {}): ProviderProfileService {
-	const profile = {
+function makeProfileService(
+	opts: { visionModel?: string | null; active?: boolean; proxyMode?: ProviderProxyMode; proxyId?: string | null } = {},
+): ProviderProfileService {
+	const profile = makeProviderProfileRow({
 		id: "prof_1",
 		name: "test",
 		providerPreset: "openai",
@@ -73,17 +105,27 @@ function makeProfileService(opts: { visionModel?: string | null; active?: boolea
 		apiKey: null,
 		defaultModel: "gpt-test",
 		visionModel: opts.visionModel !== undefined ? opts.visionModel : "vision-test",
-		proxyMode: PROXY_MODE.inherit,
-		proxyId: null,
-	} as unknown as StoredProviderProfileRecord;
-	return {
-		resolveActiveProviderProfile: async () => (opts.active === false ? null : profile),
-	} as unknown as ProviderProfileService;
+		proxyMode: opts.proxyMode ?? PROXY_MODE.inherit,
+		proxyId: opts.proxyId ?? null,
+	});
+	return strictTestDouble<ProviderProfileService>(
+		{
+			resolveActiveProviderProfile: async () => (opts.active === false ? null : profile),
+		},
+		"ProviderProfileService (gallery-describe)",
+	);
 }
 
-const noopSession = {} as never;
+// Minimal sessionRuntime double — the describe paths don't call into it; any
+// unprovided member throws a labeled miss.
+const noopSession = strictTestDouble<SessionRuntime>(
+	{},
+	"CharacterAdapter/PersonaAdapter sessionRuntime (gallery describe)",
+);
 
-async function setup(opts: { visionModel?: string | null; active?: boolean } = {}) {
+async function setup(
+	opts: { visionModel?: string | null; active?: boolean; proxyMode?: ProviderProxyMode; proxyId?: string | null } = {},
+) {
 	const { CharacterAdapter } = await import("../src/api/adapters/character-adapter.js");
 	const { PersonaAdapter } = await import("../src/api/adapters/persona-adapter.js");
 	const dataRoot = await mkdtemp(join(tmpdir(), "vt-gallery-desc-"));
@@ -98,6 +140,20 @@ async function setup(opts: { visionModel?: string | null; active?: boolean } = {
 	const characters = new CharacterAdapter(noopSession, stores, assetService, providerProfileService, VISION_DEPS);
 	const personas = new PersonaAdapter(noopSession, stores, assetService, providerProfileService, VISION_DEPS);
 	return { dataRoot, stores, assetService, characters, personas };
+}
+
+/** Seed the adopted TARGET profile through the REAL provider store: the
+ *  explicit describe resolves the adopted pair via `stores.providers.getById`,
+ *  so the target must be a real row — the service double's `prof_1` is only
+ *  the ACTIVE profile. The `.invalid` host can never reach a real vendor. */
+async function seedTargetProfile(stores: StoreContainer): Promise<StoredProviderProfileRecord> {
+	const target = await stores.providers.create({
+		name: "Vision Target",
+		providerPreset: "openaiCompat",
+		endpoint: "https://target.invalid/v1",
+	});
+	await stores.providers.saveCachedModels(target.id, [{ modelSlug: "target-model", modelName: "Target", capabilities: { vision: true } }]);
+	return target;
 }
 
 describe("Vision describe (A6)", () => {
@@ -225,5 +281,246 @@ describe("Vision describe (A6)", () => {
 		const row = await stores.characters.getById(char.id);
 		expect(row?.avatarDescription).toBe("x");
 		expect(row?.includeAvatarInPrompt).toBe(true);
+	});
+});
+
+// ─── NI-34 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rule 10) ─────────────────
+// The explicit gallery/avatar describes route through the ONE frozen
+// image-description operation (image-description-target.ts): the legacy
+// `visionModel` while the global setting is unset (byte-identical address),
+// the adopted exact pair once set, Manual only still served — the mode
+// governs AUTOMATIC describes and never disables an explicit action. A
+// missing target (explicit clear or stale saved pair) fails with the state's
+// honest Validation error and ZERO requests — no describe, no discovery, no
+// redirect to another profile or to the first model.
+describe("NI-34: explicit describes honor the image-description policy", () => {
+	// Distinct transports per proxy policy prove WHICH profile's transport the
+	// describe rode: the active profile carries proxyId "px-active", the seeded
+	// target carries no proxy. The recorder also pins ZERO transport
+	// resolutions when no target exists — no describe fetch, no discovery.
+	const ACTIVE_POLICY_FETCH = testFetch(async () => new Response("active"));
+	const TARGET_POLICY_FETCH = testFetch(async () => new Response("target"));
+	let resolvedPolicies: (string | null)[] = [];
+
+	beforeEach(() => {
+		resolvedPolicies = [];
+		setProviderFetchFactory({
+			resolveFetch: async (policy) => {
+				resolvedPolicies.push(policy.proxyId);
+				return policy.proxyId === "px-active" ? ACTIVE_POLICY_FETCH : TARGET_POLICY_FETCH;
+			},
+		});
+	});
+
+	/** The no-target rejection is the Validation kind with the state's own
+	 *  honest message — never a silent redirect to the legacy assignment. */
+	async function expectValidation(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+		let caught: unknown;
+		try {
+			await promise;
+		} catch (error) {
+			caught = error;
+		}
+		if (!(caught instanceof DomainError)) {
+			throw new Error(`Expected a DomainError(Validation), got: ${String(caught)}`);
+		}
+		expect(caught.kind).toBe("Validation");
+		expect(caught.message).toMatch(pattern);
+	}
+
+	test("legacy unset: gallery describe still addresses the active profile's own visionModel", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await characters.describeCharacterAssets(char.id);
+		expect(result.updated.length).toBe(1);
+		expect(lastDescribeArgs.model).toBe("vision-test");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://x.test");
+		expect(lastDescribeArgs.providerFetch).toBe(ACTIVE_POLICY_FETCH);
+	});
+
+	test("legacy unset: character avatar describe still addresses the active profile's own visionModel", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAvatar(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await characters.describeCharacterAvatar(char.id);
+		expect(result.description).toBe("DESC(avatar)");
+		expect(lastDescribeArgs.model).toBe("vision-test");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://x.test");
+		expect(lastDescribeArgs.providerFetch).toBe(ACTIVE_POLICY_FETCH);
+	});
+
+	test("legacy unset: persona avatar describe still addresses the active profile's own visionModel", async () => {
+		const { stores, personas } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const persona = await stores.personas.create({ name: "User" });
+		await personas.uploadPersonaAvatar(persona.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await personas.describePersonaAvatar(persona.id);
+		expect(result.description).toBe("DESC(avatar)");
+		expect(lastDescribeArgs.model).toBe("vision-test");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://x.test");
+		expect(lastDescribeArgs.providerFetch).toBe(ACTIVE_POLICY_FETCH);
+	});
+
+	test("adopted target: gallery describe routes to the saved pair over the target's own transport", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const target = await seedTargetProfile(stores);
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: target.id, model: "target-model" },
+			},
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "a.png", { type: "image/png" }));
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "b.png", { type: "image/png" }));
+
+		const result = await characters.describeCharacterAssets(char.id);
+		// Same user-triggered response shape; only the address follows the policy.
+		expect(result.updated.length).toBe(2);
+		expect(result.failed).toEqual([]);
+		expect(lastDescribeArgs.model).toBe("target-model");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://target.invalid/v1");
+		expect(lastDescribeArgs.providerFetch).toBe(TARGET_POLICY_FETCH);
+		// Exactly ONE transport resolution — the target's own (proxy-free)
+		// policy; no discovery fetch for the active profile's catalog.
+		expect(resolvedPolicies).toEqual([null]);
+		const rows = await stores.characterAssets.listByCharacter(char.id);
+		expect(rows.every((r) => r.description?.startsWith("DESC("))).toBe(true);
+	});
+
+	test("adopted target: character avatar describe routes to the saved pair", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const target = await seedTargetProfile(stores);
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: target.id, model: "target-model" },
+			},
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAvatar(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await characters.describeCharacterAvatar(char.id);
+		expect(result.description).toBe("DESC(avatar)");
+		expect(lastDescribeArgs.model).toBe("target-model");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://target.invalid/v1");
+		expect(lastDescribeArgs.providerFetch).toBe(TARGET_POLICY_FETCH);
+		const row = await stores.characters.getById(char.id);
+		expect(row?.avatarDescription).toBe("DESC(avatar)");
+	});
+
+	test("adopted target: persona avatar describe routes to the saved pair", async () => {
+		const { stores, personas } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const target = await seedTargetProfile(stores);
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: target.id, model: "target-model" },
+			},
+		});
+		const persona = await stores.personas.create({ name: "User" });
+		await personas.uploadPersonaAvatar(persona.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await personas.describePersonaAvatar(persona.id);
+		expect(result.description).toBe("DESC(avatar)");
+		expect(lastDescribeArgs.model).toBe("target-model");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://target.invalid/v1");
+		expect(lastDescribeArgs.providerFetch).toBe(TARGET_POLICY_FETCH);
+		const row = await stores.personas.getById(persona.id);
+		expect(row?.avatarDescription).toBe("DESC(avatar)");
+	});
+
+	test("manual only still serves the explicit gallery action through the saved target", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		const target = await seedTargetProfile(stores);
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.manualOnly,
+				target: { providerProfileId: target.id, model: "target-model" },
+			},
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		const result = await characters.describeCharacterAssets(char.id);
+		expect(result.updated.length).toBe(1);
+		expect(lastDescribeArgs.model).toBe("target-model");
+		expect(lastDescribeArgs.profileEndpoint).toBe("https://target.invalid/v1");
+	});
+
+	test("explicit clear: gallery describe fails with the honest no-target error and zero requests", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		await stores.uiSettings.update({
+			imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.whenNeeded, target: null },
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		await expectValidation(characters.describeCharacterAssets(char.id), /No image-description model is available/);
+		expect(lastDescribeArgs.count).toBe(0);
+		expect(resolvedPolicies).toEqual([]); // zero requests: no describe transport, no discovery
+	});
+
+	test("explicit clear: character avatar describe fails with the honest no-target error and zero requests", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		await stores.uiSettings.update({
+			imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.whenNeeded, target: null },
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAvatar(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		await expectValidation(characters.describeCharacterAvatar(char.id), /No image-description model is available/);
+		expect(lastDescribeArgs.count).toBe(0);
+		expect(resolvedPolicies).toEqual([]);
+	});
+
+	test("explicit clear: persona avatar describe fails with the honest no-target error and zero requests", async () => {
+		const { stores, personas } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		await stores.uiSettings.update({
+			imageDescriptionSetting: { mode: IMAGE_DESCRIPTION_MODE.whenNeeded, target: null },
+		});
+		const persona = await stores.personas.create({ name: "User" });
+		await personas.uploadPersonaAvatar(persona.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		await expectValidation(personas.describePersonaAvatar(persona.id), /No image-description model is available/);
+		expect(lastDescribeArgs.count).toBe(0);
+		expect(resolvedPolicies).toEqual([]);
+	});
+
+	test("stale target: gallery describe fails with the honest error, zero requests, no legacy fallback", async () => {
+		const { stores, characters } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		// The saved pair points at a profile that no longer resolves; the ACTIVE
+		// profile still has its own visionModel — it must NOT be used.
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: "prov_deleted", model: "gone-model" },
+			},
+		});
+		const char = await stores.characters.create({ name: "Aria" });
+		await characters.uploadCharacterAsset(char.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		await expectValidation(characters.describeCharacterAssets(char.id), /no longer available/);
+		expect(lastDescribeArgs.count).toBe(0);
+		expect(resolvedPolicies).toEqual([]);
+	});
+
+	test("stale target: persona avatar describe fails with the honest error, zero requests, no legacy fallback", async () => {
+		const { stores, personas } = await setup({ proxyMode: PROXY_MODE.proxy, proxyId: "px-active" });
+		await stores.uiSettings.update({
+			imageDescriptionSetting: {
+				mode: IMAGE_DESCRIPTION_MODE.whenNeeded,
+				target: { providerProfileId: "prov_deleted", model: "gone-model" },
+			},
+		});
+		const persona = await stores.personas.create({ name: "User" });
+		await personas.uploadPersonaAvatar(persona.id, new File([PNG], "a.png", { type: "image/png" }));
+
+		await expectValidation(personas.describePersonaAvatar(persona.id), /no longer available/);
+		expect(lastDescribeArgs.count).toBe(0);
+		expect(resolvedPolicies).toEqual([]);
 	});
 });

@@ -1,3 +1,4 @@
+// forks: 1 — GalleryViewer (../../build/editors/GalleryViewer.tsx)
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useKeyDown } from '../../../hooks/use-key-down.js';
 import { Icons } from '../../shared/icons.js';
@@ -173,6 +174,7 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
   };
 
   return (
+    <CustomTooltip content={t('drag_scroll_zoom')}>
     <div
       ref={(el) => { frameRef.current = el; wheelRef.current = el; }}
       className={[
@@ -189,7 +191,6 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
       }}
       onMouseDown={onMouseDown}
       onDoubleClick={toggleFit}
-      title={t('drag_scroll_zoom')}
     >
       <img
         src={src}
@@ -205,6 +206,7 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
       />
       <CustomTooltip content={t('close')}>
       <button type="button"
+        aria-label={t('close')}
         className="absolute right-2 top-2 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white opacity-0 shadow transition-opacity duration-150 hover:bg-black/75 group-hover:opacity-100 [&_svg]:h-4 [&_svg]:w-4"
         style={{ transform: `scale(${1 / zoom})`, transformOrigin: 'top right' }}
         onMouseDown={(event) => event.stopPropagation()}
@@ -214,6 +216,7 @@ function DesktopAvatarPanel({ src, onClose }: AvatarPanelProps) {
       </button>
       </CustomTooltip>
     </div>
+    </CustomTooltip>
   );
 }
 
@@ -243,6 +246,7 @@ function MobileLightbox({ src, onClose }: AvatarPanelProps) {
     >
       {/* Close button */}
       <button type="button"
+        aria-label={t('close')}
         className="absolute right-3 top-3 z-10 flex h-11 w-11 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white active:bg-black/75"
         onClick={(e) => { e.stopPropagation(); onClose(); }}
       >

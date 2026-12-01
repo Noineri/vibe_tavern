@@ -15,11 +15,14 @@ import { estimateTokens, planHistoryCompaction, setModelHint } from "@vibe-taver
 import {
   estimateHistoryTokens,
   renderDigestSection,
+  renderAgentSkillCatalog,
   type AgentFlowMessage,
   type AgentHistoryMessage,
 } from "../agent/agent-prompt.js";
 import type { AgentAssembledPrompt, AgentPromptMessage } from "../agent/agent-stream.js";
+import type { SkillCatalogEntry } from "../coauthor/skills/skill-scanner.js";
 import type { SidechatAutoCompactPressure } from "./sidechat-compaction.js";
+import { renderSidechatPromptAttachments } from "./sidechat-prompt-attachments.js";
 import {
   SIDECHAT_OOC_METER_SEGMENT_KEYS,
   type SidechatContextPackage,
@@ -48,7 +51,9 @@ type SidechatMeteredFlowMessage = AgentFlowMessage & {
 /** Tag every real history row (the OOC conversation — user, assistant, tool
  *  rows alike) as discussion (SC-9): none of them is RP-layer material. */
 function toDiscussionEntry(message: AgentFlowMessage): SidechatMeteredFlowMessage {
-  return { ...message, meterSegment: "discussion" };
+  const rendered = renderSidechatPromptAttachments(message);
+  if (rendered.role === "digest") throw new Error("Unexpected digest in sidechat flow");
+  return { ...rendered, meterSegment: "discussion" };
 }
 
 /**
@@ -156,16 +161,18 @@ function buildSidechatMessageFlow(
  *  tokens riding the digest segment (the shell's accounting). The result
  *  also carries the kind's auto-compaction pressure (SC-8c): the discussion
  *  (digest + OOC rows) against the room left after the static context and
- *  the RP layer, and since SC-9 the kind's FIVE meter segments in
- *  `tokenAccounting.segments` (`context` / `rp_summaries` / `rp_messages` /
- *  `digest` / `discussion`), measured on this same accounting pass — the
- *  single place all five numbers exist (no second tokenizer pass anywhere
- *  else). The pinned-context block +
+ *  the RP layer, and since SC-9/DR-4b the kind's SIX meter segments in
+ *  `tokenAccounting.segments` (`context` / `story_plan` / `rp_summaries` /
+ *  `rp_messages` / `digest` / `discussion`), measured on this same accounting
+ *  pass — the single place all six numbers exist (no second tokenizer pass
+ *  anywhere else). The pinned-context block +
  *  the kind's recency anchor inject as trailing user messages (the CX-3
  *  pattern the other kinds' assemblers use). Pure — every input is a
  *  parameter; exported so the trim's flow semantics are testable directly. */
 export function assembleSidechatPrompt(input: {
   basePrompt: string;
+  /** Metadata only; skill bodies are read through the shared skill tool. */
+  skillCatalog?: readonly SkillCatalogEntry[];
   context: SidechatContextPackage;
   history: readonly AgentHistoryMessage[];
   /** Content mode: the loop appended the turn's own user message LAST. */
@@ -197,7 +204,9 @@ export function assembleSidechatPrompt(input: {
   // System message (SC-4d, unchanged by SC-8c): STABLE base prompt + the
   // SC-3b STATIC package — no timeline section, and no digest section either
   // (the digest rides the message flow after the pre-boundary RP layer).
-  const systemMessage = [input.basePrompt, "", input.context.staticPackage].join("\n");
+  const skillCatalogBlock = renderAgentSkillCatalog(input.skillCatalog ?? []);
+  const stablePrefix = skillCatalogBlock ? `${input.basePrompt}\n\n${skillCatalogBlock}` : input.basePrompt;
+  const systemMessage = [stablePrefix, "", input.context.staticPackage].join("\n");
 
   // Message flow (SC-4d, digest-aware since SC-8c): the real OOC history with
   // the frozen RP events interleaved as user-role messages placed by the
@@ -221,8 +230,14 @@ export function assembleSidechatPrompt(input: {
   // `context` segment takes the REMAINDER (the same reconstruction discipline
   // as the discussion remainder below: the segments always sum to the metered
   // total exactly, and tokenizer join-boundary tokens land in the remainder).
+  // DK-5b: the twist-deck section's tokens meter into the SAME `story_plan`
+  // segment (the owner-sanctioned fold — the deck is story-direction
+  // material); the one-line `<story_time>` section stays in the remainder.
   const storyPlanTokens = input.context.storyPlanSection !== null
     ? estimateTokens(input.context.storyPlanSection)
+    : 0;
+  const storyDeckTokens = input.context.storyDeckSection !== null
+    ? estimateTokens(input.context.storyDeckSection)
     : 0;
 
   // ── SC-6 overflow: the shell's existing budget trim over the MERGED flow.
@@ -294,7 +309,7 @@ export function assembleSidechatPrompt(input: {
     input.context.eventMessages.map((event) => ({ role: "user" as const, content: event.content })),
   );
   const autoCompactPressure: SidechatAutoCompactPressure = {
-    discussionTokens: digestTokens + estimateHistoryTokens(historyFlow),
+    discussionTokens: digestTokens + estimateHistoryTokens(historyFlow.map(toDiscussionEntry)),
     roomTokens: input.contextBudgetTokens - (systemTokens + attachedTokens) - rpLayerTokens,
   };
 
@@ -313,17 +328,18 @@ export function assembleSidechatPrompt(input: {
   }
 
   // SC-9 + DR-4b: the kind's six meter segments, keyed by the ONE key list —
-  // `context` folds the system message minus the story-plan section (base
-  // prompt + the rest of the static package) and the attached block (`@`
-  // links + anchor) into the single "everything constant" bucket;
-  // `story_plan` carries the plan section the loader rendered; the three
+  // `context` folds the system message minus the story-plan AND twist-deck
+  // sections (base prompt + the rest of the static package, the one-line
+  // `<story_time>` included, DK-5b) and the attached block (`@` links +
+  // anchor) into the single "everything constant" bucket; `story_plan`
+  // carries the plan + deck sections the loader rendered; the three
   // history-segment values and the digest come from the measurements above.
   // Sum == the assembler's total by construction (the two remainder closes —
   // story_plan out of context, discussion out of history — keep the
   // arithmetic exact).
   const meterSegmentTokens: Record<SidechatOocMeterSegmentKey, number> = {
-    context: systemTokens + attachedTokens - storyPlanTokens,
-    story_plan: storyPlanTokens,
+    context: systemTokens + attachedTokens - storyPlanTokens - storyDeckTokens,
+    story_plan: storyPlanTokens + storyDeckTokens,
     rp_summaries: rpSummariesTokens,
     rp_messages: rpMessagesTokens,
     digest: digestTokens,

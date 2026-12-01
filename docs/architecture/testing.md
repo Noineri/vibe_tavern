@@ -21,6 +21,19 @@ The web suite is orchestrated by [`scripts/test-web.ts`](../../scripts/test-web.
 
 `--randomize` (optionally `--seed <n>`) shuffles test order for the run, replacing the old `--reverse` flag: per-file isolation makes in-process file-order dependence structurally impossible, and a seed makes a shuffled failure replayable.
 
+### Opt-in gentle profile
+
+`bun run test:gentle` runs the same suite selection, assertions, timeouts, quarantine verdicts and JUnit/zero-test checks with one suite at a time and one isolated web worker (`--parallel=1`, not a shared module registry).
+`bun run test:gentle web` selects only web; the web orchestrator also accepts `--gentle` directly.
+The ordinary `bun run test` command and CI defaults remain unchanged: the root pool is still CPU-derived and web still uses eight workers unless the profile is explicitly selected.
+`VIBE_TAVERN_TEST_PROFILE=gentle` is the equivalent explicit environment opt-in for gate integrations; unset/empty/`normal` retains normal behavior and an invalid value fails before dispatch.
+Resource policy and the priority launcher live only in `scripts/test-profile.ts`; pure command-building APIs default to normal rather than reading ambient environment.
+When using the optional Pi `vt_gates_quick` / `vt_gates_full` integration, explicitly pass `gentle: true` to run every gate workload through that launcher; reload Pi after updating its extension so the new parameter is actually available.
+The launcher lowers its own CPU priority before starting the workload, whose children inherit the lower nice level / Windows priority class; it never raises an already lower priority or changes the caller's priority.
+A priority-setting failure aborts before the workload rather than silently running it at normal priority, and `--no-orphans` remains in the launch chain.
+This is a concurrency/CPU-priority trade-off, not a hard RAM, I/O or total-process sandbox: individual tests may intentionally spawn children, and unrelated applications and language servers remain outside its control.
+The profile does not prove that a previous browser hang was an out-of-memory event or guarantee host responsiveness under arbitrary background load.
+
 `bun run test` invokes the runner as `bun --no-orphans scripts/test.ts`. The runner fans out to four suite subprocesses, and `web`'s orchestrator forks eight more, none of which see a signal aimed at the runner: killing it with SIGTERM/SIGKILL (IDE stop button, `kill`, a crashed shell) left **16** live processes behind — the parallel workers, `scripts/test-web.ts`, and whatever a test had spawned, including a `bun add -g` pointed at a hanging registry. With the flag the same kill leaves none. Real Ctrl+C in a terminal was never the problem: the tty sends SIGINT to the whole foreground process group, which already takes the tree down. The flag is not a substitute for signal handlers — it makes bun exit when its *parent* dies and kill its live descendants on the way out, so re-parented grandchildren (a browser launched through `xdg-open`, whose opener already exited) are deliberately out of scope.
 
 CI runs three blocking root jobs — `typecheck`, `test-linux` and `test-windows` (`.github/workflows/ci.yml`; no job carries `continue-on-error`). The local `bun run check` is still the wider gate, because it adds `i18n:types`/`i18n:check` on top. See [CONTRIBUTING.md → Running the gates](../../CONTRIBUTING.md#running-the-gates) for the typecheck caveat (always `bun run typecheck` from the repo root; bare `tsc` from `apps/web/` emits ~80 false errors).
@@ -33,9 +46,11 @@ CI runs three blocking root jobs — `typecheck`, `test-linux` and `test-windows
 |----------|-----------|--------------|
 | `<package>/test/<module>.test.ts` | Backend & package tests (`packages/*/test/`, `services/api/test/`) | ✅ |
 | `apps/web/src/**/<module>.test.ts(x)` | **Colocated** next to the source under test | ✅ |
-| `apps/web/test/**` | Non-colocated web tests | ❌ not typechecked |
+| `apps/web/test/**` | Non-colocated web tests (suites + seam infrastructure) | ✅ |
 
-**Rule:** web tests must be colocated under `apps/web/src/` if they need to be part of the typecheck gate. `apps/web/tsconfig.json` has `rootDir:"src"` + `include:["src/**"]`, so anything under `apps/web/test/` is invisible to `tsc`. (The one helper there, [`apps/web/test/dom-env.ts`](../../apps/web/test/dom-env.ts), is fine — it's imported by colocated tests, which pulls it into the type graph.)
+Every test file is compiled by `tsc` as part of `bun run typecheck` — since 2026-11-09 via the test-typecheck ratchet gate, [`scripts/test-type-gate.ts`](../../scripts/test-type-gate.ts). Before that gate, only the workspaces whose main tsconfig happened to include their test tree (`packages/api-contracts`, the colocated `apps/web/src` tests, top-level `scripts/*.ts`) were checked; `packages/*/test/`, `services/api/test/` and `apps/web/test/` ran forever unchecked, because `bun test` transpiles without typechecking. The gate runs one `tsc --noEmit` program per workspace over a `<workspace>/tsconfig.test.json` (each extends the workspace's own config, so apps/web keeps DOM and the server keeps its no-DOM lib pin), and diffs the errors against `scripts/test-type-baseline.json` — a ratchet: a NEW error fails the build naming every offender; existing debt shrinks through `bun scripts/test-type-gate.ts --update-baseline`, whose diff must only ever shrink. Keys are `file:code:message` — deliberately not line-addressed, so moving code never churns the baseline (the cast-gate's line-addressed keys cost a manual shift-pairing audit on every refactor). A test file no known tsconfig include covers is a hard failure — the hole cannot silently reopen.
+
+Dead keys prune too: when an upstream fix removes a diagnostic, its baseline entry lingers and the gate's clean run carries a standing advisory (`N baseline error(s) no longer present`) until the same `--update-baseline` prunes them (2026-11-12: 852 → 805). The prune diff is the proof: keys are shift-immune, so it must be exactly N deletions and zero insertions — an insertion means churn or a live type change, stop and read it before committing.
 
 The suite spans every workspace; the bulk lives in `services/api/test/`, `packages/db/test/`, and colocated under `apps/web/src/`. File counts drift constantly — count them (`rg --files -g '*.test.ts*' | wc -l`) rather than trusting any number written here.
 
@@ -262,9 +277,54 @@ Everything else runs the real migration path unchanged:
 If you write a test that checks what migrations do, make sure it is on one of those three paths; otherwise it is testing the template, not the migrations.
 The canary [`packages/db/test/db-template.test.ts`](../../packages/db/test/db-template.test.ts) pins that a template copy is identical to a fresh migration (schema, `__drizzle_migrations`, pragmas, foreign-key enforcement) and that the three real paths stay real.
 
+**A `:memory:` database still owns a filesystem root.**
+`createStoreContainer(":memory:", dataRoot)` keeps SQLite in memory, but the container also owns a *content* filesystem root — personas, assets, attachments.
+`createRuntimeStore(dataRoot)` instead takes a data directory, not a DB path: it opens a file-backed `vibe-tavern.db` there unless `VIBE_TAVERN_DB_PATH` selects another file path.
+Both fixture forms still require an explicit unique content root.
+Without an explicit `dataDir`, `createStoreContainer` resolves its content root from the CWD (`join(process.cwd(), "data")`), so a fixture running from an ordinary workspace CWD scans and materializes into the shared `data/` tree there: it silently pays for every file ever accumulated under that root and adds its own writes to it (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-4–TS-6: one such fixture cost 18.1 s against a 67 000-file tree, and 22 fixture sites across the api suite were growing it on every run).
+Omitting `createRuntimeStore`'s `dataDir` instead uses the runtime root/environment configuration, including `VIBE_TAVERN_DATA_DIR`.
+The `bun run test:file` wrapper redirects TEMP into a private swept root; it does **not** override either content-root default — pass each fixture's unique `dataDir` explicitly.
+The adopted pattern is one unique root per fixture, named for the file and left to the preload lifecycle for cleanup:
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dataRoot = await mkdtemp(join(tmpdir(), "vt-<file-or-suite-prefix>-"));
+const stores = await createStoreContainer(":memory:", dataRoot);
+```
+
+Both preloads' `closeAllDbs({ sweepSince })` sweeps `vt-`-prefixed tmpdir roots after closing the databases, so the prefix and the DB-closed-before-removal ordering are part of the contract — keep the `vt-` prefix and let the preload own cleanup instead of adding a second competing per-file teardown.
+When a fixture built this way is slow, repair it by giving it its own root — never by deleting its filesystem-owning construction: the real stores, real SQLite and real adapter/route paths the container carries are the coverage (the TS-4–TS-6 repairs each kept a root-isolation test pinning that two fixtures resolve distinct roots and that a marker written through one is invisible to the other and to the workspace tree — see [`services/api/test/experience-copilot-wire-attachments.test.ts`](../../services/api/test/experience-copilot-wire-attachments.test.ts) for the factory shape).
+The isolation test is the assertion that survives in CI; the timing improvement is diagnostic evidence and is never something a test asserts.
+
 **Keep per-test setup cheap in general.**
 The `api` and `db` suites run their files one after another in a single process, and the full suite is the gate for every change, so a slow `beforeEach` is paid by every contributor on every run.
 Heavy per-test work — builds, image encoding, large filesystem trees, a real migration replay — belongs in `beforeAll` or behind a cheaper seam, as long as no mutable state leaks between tests.
+
+---
+
+## Fake generation providers: seed the model cache, guard discovery
+
+A test can fake a provider endpoint (`https://rp-provider.invalid/v1`, say) and still exercise the real send/regenerate paths — but every such generation resolves *reply media*, and that resolution reads the provider's cached models (`resolveCachedModels` behind `chat-adapter`'s `resolveReplyMediaAssets`).
+With an empty cache it attempts a real `GET <endpoint>/models` per generation, and the resolver **catches the failure** — the test stays green while the suite pays a network attempt every time (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-7: two director fixtures carried ~77 s of swallowed DNS waits; after the fix 48.5 s → 2.6 s and 33.2 s → 2.2 s).
+
+Two rules close it:
+
+1. **Seed the cache with the fixture's *effective* model, capabilities included.**
+
+   ```ts
+   await stores.providers.saveCachedModels(providerRow.id, [
+     { modelSlug: "test-model", modelName: "Test model", contextLength: null, capabilities: { vision: false } },
+   ]);
+   ```
+
+   A slug-only entry is not enough: the fast path checks the *effective default model's* capabilities, so seed every slug a scenario will actually resolve — the profile default **and** any model override the fixture sets (an override can beat the base default). `capabilities: { vision: false }` states the text-only fixture contract explicitly. Seed between `providers.create` and `activateProviderProfile` (the TS-3 convention; see [`chat-generation-background-routes.test.ts`](../../services/api/test/chat-generation-background-routes.test.ts)).
+
+2. **Register [`guardModelDiscovery(hostname)`](../../services/api/test/model-discovery-guard.ts) so the zero is asserted, not assumed.**
+   Call it once at file scope with the fake endpoint's hostname; it records and rejects `/models` attempts, asserts zero attempts after every case, and restores `fetch` between cases and after the file.
+   The assertion is the point: a failing or throwing `fetch` alone proves nothing, because the application catches the refresh error — a caught fetch error is not a no-network assertion. The guard's recorded-attempt pin is what turns accidental discovery into a red test instead of a slow one, and it is the form that holds in CI; the timing drop is diagnostic evidence only.
 
 ---
 

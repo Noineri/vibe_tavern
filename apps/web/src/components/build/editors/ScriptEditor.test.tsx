@@ -17,6 +17,7 @@
  * Runner: bun:test with scoped happy-dom.
  */
 import { afterAll, afterEach, describe, it, expect, beforeAll, beforeEach, mock } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import { wireScript } from "../../../../test/wire-fixtures.js";
 import { useEffect, type ReactNode } from "react";
 import type { AppCharacterEntry, ScriptLinkRecord, ScriptRecord } from "../../../api/types.js";
@@ -37,10 +38,10 @@ useDomEnv();
 const listScripts = mock((_characterId?: string) => Promise.resolve<ScriptRecord[]>([]));
 const listAllScripts = mock(() => Promise.resolve<ScriptRecord[]>([]));
 const listParticipatingScripts = mock((_chatId: string) => Promise.resolve<ScriptRecord[]>([]));
-const createScript = mock((_body: unknown) => Promise.resolve<ScriptRecord>(undefined as never));
-const updateScript = mock((_id: string, _patch: Partial<ScriptRecord>) => Promise.resolve<ScriptRecord>(undefined as never));
+const createScript = mock((_body: unknown) => Promise.resolve<ScriptRecord>(wireScript()));
+const updateScript = mock((_id: string, _patch: Partial<ScriptRecord>) => Promise.resolve<ScriptRecord>(wireScript()));
 const deleteScript = mock(() => Promise.resolve());
-const importScript = mock((_body: unknown) => Promise.resolve<ScriptRecord>(undefined as never));
+const importScript = mock((_body: unknown) => Promise.resolve<ScriptRecord>(wireScript()));
 const getScriptLinks = mock((_scriptId: string) => Promise.resolve<ScriptLinkRecord[]>([]));
 const setScriptLinks = mock((_scriptId: string, _links: Array<{ targetType: "character" | "persona"; targetId: string }>) => Promise.resolve<ScriptLinkRecord[]>([]));
 const testScript = mock(() => Promise.resolve({
@@ -278,7 +279,7 @@ const agentModeFetch = mock(async (input: RequestInfo | URL, init?: RequestInit)
 const realFetch = globalThis.fetch;
 
 beforeEach(() => {
-	globalThis.fetch = agentModeFetch as unknown as typeof globalThis.fetch;
+	globalThis.fetch = testFetch(agentModeFetch);
 });
 
 afterEach(() => {
@@ -682,6 +683,14 @@ describe("useScriptPanel link-binding scope filter", () => {
       { targetType: "character", targetId: "c1" },
       { targetType: "persona", targetId: "persona-2" },
     ]));
+    // Flake protocol / R10: the mock call above is recorded SYNCHRONOUSLY at
+    // click time, so this waitFor resolves before React commits the echoed
+    // links into the chip row — under full-suite load the second click then
+    // fired the stale pre-add chip closure (props.links=[c1]) and submitted
+    // [] instead of [persona-2] (2 red full runs 2026-11-04). Wait for the
+    // COMMITTED state: the persona-2 chip exists only after the map update
+    // has rendered, which is the moment the c1 chip's closure is current.
+    expect(await findByText("persona-2")).toBeTruthy();
     fireEvent.click(getByText("c1"));
     await waitFor(() => expect(setScriptLinks).toHaveBeenLastCalledWith("s1", [
       { targetType: "persona", targetId: "persona-2" },
@@ -958,4 +967,51 @@ describe("useScriptPanel always-on assistant (AS-8c3b)", () => {
 			mobileState.isMobile = false;
 		}
 	});
+});
+
+// ── CNR-8j: the script list + import-modal body ride the thin lane ─────────
+// The list view's own scroller and the import modal's body are thin
+// ScrollAreas now: the flex-1 rides the ROOT, the list/modal padding rides the
+// content element (so it scrolls with the rows), and the modal header/footer
+// stay docked OUTSIDE the scroller. List padding is pinned in its desktop
+// shape — py-5 px-6, the old inline "20px 24px" (mobile p-3 = old "12px");
+// the dead pb-[calc(safe-area)] utility is not carried (it never overrode the
+// inline padding shorthand on the native div).
+describe("useScriptPanel scroll wiring (CNR-8j)", () => {
+  it("the script list scrolls on a thin ScrollArea; desktop padding rides the content element", async () => {
+    listScripts.mockResolvedValue([{ ...baseScript }]);
+    const { container, findByText } = render(<Harness />);
+    await findByText("Test Script");
+
+    const lane = container.querySelector<HTMLElement>("[data-scroll-area='thin']");
+    if (!(lane instanceof HTMLElement)) throw new Error("thin ScrollArea missing on the script list");
+    expect(lane.className).toContain("flex-1");
+    expect(lane.textContent).toContain("Test Script");
+    const content = lane.querySelector<HTMLElement>("[data-scroll-content]");
+    if (!content) throw new Error("list content element missing");
+    expect(content.className).toContain("py-5");
+    expect(content.className).toContain("px-6");
+  });
+
+  it("the import modal body rides a thin ScrollArea; header and footer stay docked outside it", () => {
+    const { container, getByText } = render(<ImportHarness />);
+    fireEvent.click(getByText("open-import"));
+
+    const lane = container.querySelector<HTMLElement>("[data-scroll-area='thin']");
+    if (!(lane instanceof HTMLElement)) throw new Error("thin ScrollArea missing in the import modal");
+    expect(lane.className).toContain("flex-1");
+    const content = lane.querySelector<HTMLElement>("[data-scroll-content]");
+    if (!content) throw new Error("import body content element missing");
+    expect(content.className).toContain("p-5");
+    // The template groups scroll INSIDE the lane…
+    expect(content.textContent).toContain("script_template_group_prompt:");
+    expect(content.textContent).toContain("script_template_group_dice:");
+    // …while the header row and the footer (border-t) stay outside it.
+    const panel = lane.parentElement;
+    if (!panel) throw new Error("import modal panel missing");
+    const footer = panel.lastElementChild;
+    if (!footer) throw new Error("import modal footer missing");
+    expect(lane.contains(footer)).toBe(false);
+    expect(footer.className).toContain("border-t");
+  });
 });

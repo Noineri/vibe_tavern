@@ -9,9 +9,11 @@
  * is the REAL boundary.
  */
 import { afterEach, beforeAll, describe, expect, it, mock } from "bun:test";
+import type { BuildCharacterDraft } from "@vibe-tavern/api-contracts";
 import { defaultObjectiveState, normalizeTrackerTemplate, type TrackerTemplate } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
+import { EMPTY_BUILD_DRAFT } from "../../../lib/character-draft.js";
 
 useDomEnv();
 const { fireEvent, render, waitFor } = await import("@testing-library/react");
@@ -56,6 +58,14 @@ const realScriptApi = await import("../../../api/script-api.js");
 const realCharacterApi = await import("../../../api/character-api.js");
 const realRegexApi = await import("../../../api/regex-api.js");
 const realVersionSwitcher = await import("../VersionSwitcher.js");
+// CNR-8j pin support: the sticky-bar contract is pinned in its DESKTOP shape
+// (top −32 / −mx-10 — the geometry BuildMode's desktop scroll container
+// carries its 32px/40px padding for). Deterministic desktop, never UA-derived.
+const realMobileHook = await import("../../../hooks/use-mobile.js");
+mock.module("../../../hooks/use-mobile.js", () => ({
+  ...realMobileHook,
+  useIsMobile: () => false,
+}));
 
 let trackerTemplate: TrackerTemplate | null = null;
 const getTrackerTemplate = mock(() => Promise.resolve(trackerTemplate));
@@ -148,9 +158,9 @@ function makeTrackerTemplate({ sceneFieldCount = 0, objectiveMode, objectiveCoun
 }
 
 function Harness({ greetings, onReset = mock() }: { greetings: string[]; onReset?: () => void }) {
-  const form = useForm({ defaultValues: { description: "", firstMessage: "", mesExample: "", scenario: "", personalitySummary: "", alternateGreetings: greetings } });
+  const form = useForm<BuildCharacterDraft>({ defaultValues: { ...EMPTY_BUILD_DRAFT, alternateGreetings: greetings } });
   return createElement(CharacterForm, {
-    form: form as never,
+    form,
     avatarPreview: null,
     setAvatarPreview: () => {},
     isDirty: false,
@@ -246,14 +256,47 @@ describe("CharacterForm — alt-greeting chips delete safely (E2)", () => {
   });
 
   it("confirm removes exactly the chosen greeting and clamps the selection", () => {
-    render(createElement(Harness, { greetings: ["one", "two", "three"] }));
-    fireEvent.click(chipRemoveButtons()[2]); // the LAST one — selection must clamp
+    const { getByPlaceholderText, queryByText } = render(createElement(Harness, { greetings: ["one", "two", "three"] }));
+    const chipAt = (index: number) => chipRemoveButtons()[index]?.parentElement;
+    // Select the last chip ("Alt 3" / "three") before deleting it so removal
+    // actually triggers altGreetIdx clamping back to index 1 ("Alt 2" / "two").
+    fireEvent.click(chipAt(2)!);
+    expect(chipAt(2)?.className).toContain("border-accent");
+    expect((getByPlaceholderText("alternate_greeting_placeholder") as HTMLTextAreaElement).value).toBe("three");
+
+    fireEvent.click(chipRemoveButtons()[2]);
     const confirm = dangerConfirm();
     expect(confirm).not.toBeNull();
     fireEvent.click(confirm!);
+
     expect(chipRemoveButtons()).toHaveLength(2);
-    expect(document.body.textContent).toContain("Alt 1");
-    expect(document.body.textContent).toContain("Alt 2");
+    expect(chipAt(0)?.textContent).toContain("Alt 1");
+    expect(chipAt(1)?.textContent).toContain("Alt 2");
+    expect(queryByText(/Alt 3/)).toBeNull();
+    expect(chipAt(1)?.className).toContain("border-accent");
+    expect(chipAt(0)?.className).not.toContain("border-accent");
+    expect((getByPlaceholderText("alternate_greeting_placeholder") as HTMLTextAreaElement).value).toBe("two");
     expect(dangerConfirm()).toBeNull();
+  });
+});
+
+// ── CNR-8j: the sticky action bar contract the desktop scroll surface must keep ──
+// BuildMode's desktop panel surface scrolls on a thin ScrollArea whose
+// VIEWPORT carries the 32px/40px padding (the sticky-bar carrier — see the
+// glass-bar doc comment in CharacterForm.tsx). The bar's own geometry is
+// pinned HERE so a future padding move (onto the content element, an outer
+// wrapper, …) breaks loudly instead of silently clipping the Save row.
+describe("CharacterForm — sticky action bar geometry (CNR-8j contract)", () => {
+  it("the glass bar stays sticky with the negative top and full-bleed side margins", () => {
+    const { container } = render(createElement(Harness, { greetings: [] }));
+    const bar = container.querySelector<HTMLElement>(".glass-bar");
+    if (!(bar instanceof HTMLElement)) throw new Error("glass-bar missing");
+    expect(bar.className).toContain("sticky");
+    // Desktop: top −32 pins flush with the scroll container's padding-box
+    // top (its own 32px top padding), and the −mx-10/px-10 pair bleeds the
+    // fill out to the container's full width (the 40px side padding).
+    expect(bar.style.top).toBe("-32px");
+    expect(bar.className).toContain("-mx-10");
+    expect(bar.className).toContain("px-10");
   });
 });

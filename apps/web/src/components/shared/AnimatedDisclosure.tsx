@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, type Transition } from "framer-motion";
 
 export interface AnimatedDisclosureProps {
   /** Whether the disclosure body is expanded. */
@@ -7,6 +7,10 @@ export interface AnimatedDisclosureProps {
   children: ReactNode;
   className?: string;
   style?: CSSProperties;
+  /** Explicit clamped height for resizable disclosures; omitted = natural height. */
+  expandedHeight?: number;
+  /** Optional timing override, including duration 0 for direct manipulation. */
+  transition?: Transition;
   /**
    * Retain the body in the DOM while collapsed so local control state survives.
    * Collapsed retained content is inert and hidden from the accessibility tree.
@@ -23,16 +27,21 @@ const TRANSITION = { duration: 0.25, ease: "easeOut" } as const;
 /**
  * Shared accordion-body transition: height 0 ↔ auto plus opacity, matching the
  * original LorebookAccordion motion exactly.
+ * Resizable consumers can supply a clamped numeric height and their transition;
+ * presence still owns mounting and waits for the closing animation to finish.
  */
 export function AnimatedDisclosure({
   open,
   children,
   className,
   style,
+  expandedHeight,
+  transition = TRANSITION,
   keepMounted = false,
   "data-testid": testId,
 }: AnimatedDisclosureProps) {
   const mergedStyle: CSSProperties = { ...style, overflow: "hidden" };
+  const expanded = expandedHeight === undefined ? OPEN : { ...OPEN, height: expandedHeight };
 
   if (keepMounted) {
     return (
@@ -40,8 +49,8 @@ export function AnimatedDisclosure({
         className={className}
         style={mergedStyle}
         initial={false}
-        animate={open ? OPEN : CLOSED}
-        transition={TRANSITION}
+        animate={open ? expanded : CLOSED}
+        transition={transition}
         inert={open ? undefined : true}
         aria-hidden={open ? undefined : true}
         data-testid={testId}
@@ -58,9 +67,9 @@ export function AnimatedDisclosure({
           className={className}
           style={mergedStyle}
           initial={CLOSED}
-          animate={OPEN}
+          animate={expanded}
           exit={CLOSED}
-          transition={TRANSITION}
+          transition={transition}
           data-testid={testId}
         >
           {children}

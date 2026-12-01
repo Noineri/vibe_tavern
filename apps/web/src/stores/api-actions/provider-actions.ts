@@ -18,12 +18,77 @@ export async function loadFavoriteModelsAction(profileId: string, scope: ModelFa
   useProviderDataStore.getState().setFavorites(profileId, scope, favorites);
 }
 
-export async function fetchProviderProfileAction(profileId: string): Promise<ProviderProfileRecord> {
-  return await fetchProviderProfile(profileId);
+export async function fetchProviderProfileAction(profileId: string, signal?: AbortSignal): Promise<ProviderProfileRecord> {
+  return await fetchProviderProfile(profileId, signal);
+}
+
+const modelCacheReads = new Map<string, symbol>();
+
+/** Read cached profiles only; never discover models or replace profile selections and settings. */
+export async function refreshProviderModelCachesAction(
+  profileIds: readonly string[],
+  { signal, readProfile = fetchProviderProfileAction }: { signal?: AbortSignal; readProfile?: typeof fetchProviderProfileAction } = {},
+): Promise<void> {
+  if (signal?.aborted) return;
+  const before = useProviderDataStore.getState().profiles;
+  const reads = before.filter((profile) => profileIds.includes(profile.id)).map(async (profile) => {
+    const ticket = Symbol();
+    modelCacheReads.set(profile.id, ticket);
+    try {
+      const updated = await readProfile(profile.id, signal);
+      if (signal?.aborted || modelCacheReads.get(profile.id) !== ticket || updated.id !== profile.id) return;
+      useProviderDataStore.setState((state) => {
+        const current = state.profiles.find((candidate) => candidate.id === profile.id);
+        if (!current || current.endpoint !== updated.endpoint || current.providerPreset !== updated.providerPreset) return state;
+        const cache = updated.cachedModels;
+        if (current.cachedModels && cache && current.cachedModels.cachedAt > cache.cachedAt) return state;
+        if (!cache && current.cachedModels !== profile.cachedModels) return state;
+        return { profiles: state.profiles.map((candidate) => candidate === current ? { ...current, cachedModels: cache } : candidate) };
+      });
+    } finally {
+      if (modelCacheReads.get(profile.id) === ticket) modelCacheReads.delete(profile.id);
+    }
+  });
+  await Promise.all(reads);
 }
 
 export async function fetchProviderModelsAction(profileId: string) {
-  return await fetchProviderProfileModels(profileId);
+  const response = await fetchProviderProfileModels(profileId);
+  // MCE-6e: the manual refresh IS the canonical cache update — the server
+  // already persisted the same enriched rows, so project the returned
+  // canonical fields (id/label/context/capabilities) into the profile's
+  // cachedModels. The picker's next read (and any mounted consumer) then sees
+  // the fresh facts instead of a frozen pre-refresh copy. The vendor's
+  // display-only fields (pricing, description, webSearch/premium extension
+  // flags) stay out of the canonical record — the same boundary the server
+  // draws when it persists enriched rows (model-enrichment-service
+  // sharedCapabilities) — and a cache the profile no longer has cannot be
+  // resurrected (the row must still exist).
+  const cacheModels: NonNullable<ProviderProfileRecord["cachedModels"]>["models"] = response.models.map((model) => {
+    const row: NonNullable<ProviderProfileRecord["cachedModels"]>["models"][number] = { id: model.id, label: model.label };
+    if (model.contextLength !== undefined) row.contextLength = model.contextLength;
+    const capabilities = model.capabilities;
+    if (capabilities) {
+      row.capabilities = {
+        ...(capabilities.reasoning !== undefined ? { reasoning: capabilities.reasoning } : {}),
+        ...(capabilities.tools !== undefined ? { tools: capabilities.tools } : {}),
+        ...(capabilities.vision !== undefined ? { vision: capabilities.vision } : {}),
+        ...(capabilities.reasoningEffort !== undefined ? { reasoningEffort: capabilities.reasoningEffort } : {}),
+        ...(capabilities.sources !== undefined ? { sources: capabilities.sources } : {}),
+      };
+    }
+    return row;
+  });
+  useProviderDataStore.setState((state) => {
+    const current = state.profiles.find((profile) => profile.id === profileId);
+    if (!current) return state;
+    const cache: NonNullable<ProviderProfileRecord["cachedModels"]> = { cachedAt: new Date().toISOString(), models: cacheModels };
+    // Same monotonic guard as refreshProviderModelCachesAction: never replace
+    // a canonical record stamped newer than this refresh (clock-skew safety).
+    if (current.cachedModels && current.cachedModels.cachedAt >= cache.cachedAt) return state;
+    return { profiles: state.profiles.map((profile) => profile === current ? { ...current, cachedModels: cache } : profile) };
+  });
+  return response;
 }
 
 export async function saveProviderProfileAction(

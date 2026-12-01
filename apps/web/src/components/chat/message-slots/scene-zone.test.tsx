@@ -18,7 +18,10 @@
  * Modal/BottomSheet chrome are mocked.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { brandId, normalizeInsightsConfig, type ChatBranchId, type MessageVariantId } from "@vibe-tavern/domain";
+import { wireBranch, wireChat, wireMessage, wireVariant } from "../../../../test/wire-fixtures.js";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { flush } from "../../../../test/flush.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 import { createElement, type ReactNode } from "react";
 
@@ -30,6 +33,7 @@ import { useHeaderZoneExpansionStore } from "../../../stores/header-zone-expansi
 import { useSceneRenderStore } from "../../../stores/scene-render-store.js";
 import { resolveMessageSlots, type MessageSlotContext } from "../../../lib/message-slot-registry.js";
 import type { AppMessage, AppSnapshot } from "../../../api/types.js";
+import type { SceneTrackerDsl } from "@vibe-tavern/domain";
 
 const mocks = {
   generateSceneAction: mock(),
@@ -39,6 +43,7 @@ const mocks = {
   getSceneStatusAction: mock(async () => ({ generating: false, record: null })),
   startInsightsCompletionRefresh: mock(),
 };
+let isMobile = false;
 const realMobileHook = await import("../../../hooks/use-mobile.js");
 const realChatActions = await import("../../../stores/api-actions/chat-actions.js");
 const realCompletionActions = await import("../../../stores/api-actions/insights-completion-actions.js");
@@ -48,7 +53,7 @@ const realTooltip = await import("../../shared/Tooltip.js");
 
 installI18nContextSeam();
 
-mock.module("../../../hooks/use-mobile.js", () => ({ ...realMobileHook, useIsMobile: () => false }));
+mock.module("../../../hooks/use-mobile.js", () => ({ ...realMobileHook, useIsMobile: () => isMobile }));
 
 mock.module("../../../stores/api-actions/chat-actions.js", () => ({
   ...realChatActions,
@@ -93,52 +98,82 @@ beforeAll(async () => {
 // ── Fixtures ──────────────────────────────────────────────────────────────
 
 const SCHEMA = { mood: { $type: "string" as const }, tension: { $type: "number" as const, min: 0, max: 10 } };
-const SCHEMA_HASH = "h1";
 const REVISION = 1;
+// SCN-12 (the 7a derivation): the tracker config derives through the domain's
+// persisted-column seam — normalizeInsightsConfig recomputes `schemaHash` from
+// the schema and never accepts it as input, so the erased literal's
+// self-consistent "h1" hash was fake on BOTH sides; the sceneTracker records
+// below read the derived hash so the zone's freshness match (scene-zone.tsx:92)
+// is real.
+const TRACKER_CONFIG = normalizeInsightsConfig({
+  objectiveEnabled: false,
+  trackerEnabled: true,
+  tracker: { schema: SCHEMA, revision: REVISION },
+});
+const SCHEMA_HASH = TRACKER_CONFIG.tracker?.schemaHash ?? "";
+
+const ROSTER_SCHEMA: SceneTrackerDsl = {
+  applicantRoster: {
+    $type: "array",
+    items: {
+      $type: "object",
+      properties: {
+        condition: { $type: "string" },
+        sector: { $type: "string" },
+        applicant: { $type: "string" },
+        badgeShield: { $type: "string" },
+      },
+    },
+  },
+};
+
+function rosterRecord(): SceneTrackerRecord {
+  return {
+    ...record("v1", {
+      applicantRoster: Array.from({ length: 12 }, (_, i) => ({
+        condition: `condition ${i + 1}`, sector: `sector ${i + 1}`,
+        applicant: `applicant ${i + 1}`, badgeShield: `shield ${i + 1}`,
+      })),
+    }),
+    schema: ROSTER_SCHEMA,
+  };
+}
 
 type SceneTrackerRecord = NonNullable<AppMessage["sceneTracker"]>;
 
 function record(variantId: string, sceneState: SceneTrackerRecord["sceneState"], opts?: { stale?: boolean }): SceneTrackerRecord {
   return {
-    variantId: variantId as never,
+    variantId: brandId<MessageVariantId>(variantId),
     schemaHash: opts?.stale ? "old" : SCHEMA_HASH,
     configRevision: opts?.stale ? 0 : REVISION,
     sourceHash: "s1",
     sceneState,
     modelId: null,
-    generatedAt: "2026-01-01T00:00:00.000Z" as never,
+    generatedAt: "2026-01-01T00:00:00.000Z",
   };
 }
 
 function msg(id: string, opts: { role?: "assistant" | "user"; variantId?: string; rec?: SceneTrackerRecord | null; branchId?: string } = {}): AppMessage {
   const variantId = opts.variantId ?? `${id}-v0`;
-  return {
-    id,
+  return wireMessage(id, {
     role: opts.role ?? "assistant",
-    chatId: "chat-1",
-    branchId: opts.branchId ?? "b1",
+    branchId: brandId<ChatBranchId>(opts.branchId ?? "b1"),
     content: `content ${id}`,
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    variants: [{ id: variantId, messageId: id, variantIndex: 0, content: `content ${id}`, isSelected: true } as unknown as AppMessage["variants"][number]],
+    variants: [wireVariant(id, 0, { id: brandId<MessageVariantId>(variantId), content: `content ${id}`, isSelected: true })],
     selectedVariantIndex: 0,
-    modelId: null,
     sceneTracker: opts.rec === undefined ? null : opts.rec,
-  } as unknown as AppMessage;
+  });
 }
 
 function seed(messages: AppMessage[], trackerEnabled = true): void {
   const snap: AppSnapshot = {
     chats: [],
     allCharacters: [],
-    activeChat: {
-      id: "chat-1", title: "Chat 1", characterId: "c1",
-      insightsConfig: { objectiveEnabled: false, trackerEnabled, tracker: { schema: SCHEMA, schemaHash: SCHEMA_HASH, revision: REVISION } as never },
-    } as unknown as AppSnapshot["activeChat"],
-    activeBranch: { id: "b1", chatId: "chat-1", label: "main" } as unknown as AppSnapshot["activeBranch"],
+    activeChat: wireChat({ insightsConfig: { ...TRACKER_CONFIG, trackerEnabled } }),
+    activeBranch: wireBranch(),
     branches: [], messages, summaries: [], promptTrace: null,
-    character: null, persona: null,
-  } as unknown as AppSnapshot;
+    character: undefined, persona: null,
+  };
   useSnapshotStore.getState().ingestSnapshot(snap);
 }
 
@@ -154,6 +189,7 @@ function visible(messageId: string): boolean {
 }
 
 beforeEach(() => {
+  isMobile = false;
   useSceneGenerationStore.getState().clearAll();
   // The expansion store persists across tests (separate zustand store); reset it
   // so each test starts collapsed.
@@ -163,6 +199,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  isMobile = false;
   useSnapshotStore.getState().clear();
   mocks.generateSceneAction.mockReset();
   mocks.editSceneAction.mockReset();
@@ -326,6 +363,123 @@ describe("Scene zone component (SCN-12)", () => {
     await waitFor(() => expect(mocks.startInsightsCompletionRefresh).toHaveBeenCalledWith("chat-1", expect.objectContaining({ variantId: "v2" })));
   });
 
+  it("desktop roster keeps Save and Cancel outside the fields scroll region", () => {
+    seed([msg("m1", { variantId: "v1", rec: rosterRecord() })]);
+    const view = render(createElement(SceneZone, { chatId: "chat-1", messageId: "m1" }));
+    fireEvent.click(view.getByLabelText("scn_zone_expand"));
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    const panel = view.getByTestId("modal").firstElementChild!;
+    expect(panel.classList.contains("flex-col")).toBe(true);
+    expect(panel.classList.contains("overflow-hidden")).toBe(true);
+    expect(panel.classList.contains("overflow-y-auto")).toBe(false);
+    // CNR-8p: the fields scroller is the shared thin ScrollArea lane (3px
+    // rest / 5px hover) instead of the native overflow-y-auto fallback.
+    const fields = panel.querySelector('[data-scroll-area="thin"]:not([data-scroll-editor])')!;
+    expect(fields).not.toBeNull();
+    expect(fields.classList.contains("min-h-0")).toBe(true);
+    expect(fields.querySelectorAll("textarea").length).toBe(48);
+    const save = view.getByRole("button", { name: "scn_edit_save" });
+    const cancel = view.getByRole("button", { name: "scn_edit_cancel" });
+    expect(fields.contains(save)).toBe(false);
+    expect(fields.contains(cancel)).toBe(false);
+    expect(save.parentElement?.classList.contains("shrink-0")).toBe(true);
+    expect(fields.parentElement).toBe(save.parentElement!.parentElement);
+    fireEvent.change(view.getByDisplayValue("applicant 1"), { target: { value: "edited applicant" } });
+    fireEvent.click(cancel);
+    expect(view.queryByTestId("modal")).toBeNull();
+    expect(mocks.editSceneAction).not.toHaveBeenCalled();
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    expect(view.getByDisplayValue("applicant 1")).toBeTruthy();
+    fireEvent.change(view.getByDisplayValue("applicant 1"), { target: { value: "edited applicant" } });
+    fireEvent.click(view.getByRole("button", { name: "scn_edit_save" }));
+    const expected = rosterRecord().sceneState;
+    (expected.applicantRoster as Record<string, unknown>[])[0].applicant = "edited applicant";
+    expect(mocks.editSceneAction).toHaveBeenCalledWith("chat-1", { branchId: "b1", messageId: "m1", variantId: "v1" }, expected);
+    expect(useSnapshotStore.getState().messagesById.m1.sceneTracker?.sceneState).toEqual(rosterRecord().sceneState);
+  });
+
+  it("mobile roster bounds the sheet content and keeps the footer outside scrolling fields", () => {
+    isMobile = true;
+    seed([msg("m1", { variantId: "v1", rec: rosterRecord() })]);
+    const view = render(createElement(SceneZone, { chatId: "chat-1", messageId: "m1" }));
+    fireEvent.click(view.getByLabelText("scn_zone_expand"));
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    expect(view.queryByTestId("modal")).toBeNull();
+    const cap = view.getByTestId("sheet").firstElementChild!;
+    expect(cap.classList.contains("max-h-[80dvh]")).toBe(true);
+    expect(cap.classList.contains("flex-col")).toBe(true);
+    expect(cap.classList.contains("overflow-hidden")).toBe(true);
+    // CNR-8p: same thin lane under the sheet (the lane chrome hides on
+    // phones per the CNR-7g policy; the native viewport keeps scrolling).
+    const fields = cap.querySelector('[data-scroll-area="thin"]:not([data-scroll-editor])')!;
+    expect(fields).not.toBeNull();
+    expect(fields.querySelectorAll("textarea").length).toBe(48);
+    const save = view.getByRole("button", { name: "scn_edit_save" });
+    const cancel = view.getByRole("button", { name: "scn_edit_cancel" });
+    expect(fields.contains(save)).toBe(false);
+    expect(fields.contains(cancel)).toBe(false);
+    expect(fields.parentElement).toBe(save.parentElement!.parentElement);
+    expect(save.parentElement?.classList.contains("shrink-0")).toBe(true);
+    fireEvent.click(cancel);
+    expect(view.queryByTestId("sheet")).toBeNull();
+    expect(mocks.editSceneAction).not.toHaveBeenCalled();
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    fireEvent.click(view.getByRole("button", { name: "scn_edit_save" }));
+    expect(mocks.editSceneAction).toHaveBeenCalledWith("chat-1", { branchId: "b1", messageId: "m1", variantId: "v1" }, rosterRecord().sceneState);
+  });
+
+  it("object array items are numbered groups with header-local removal and preserve neighboring values", () => {
+    seed([msg("m1", { variantId: "v1", rec: rosterRecord() })]);
+    const view = render(createElement(SceneZone, { chatId: "chat-1", messageId: "m1" }));
+    fireEvent.click(view.getByLabelText("scn_zone_expand"));
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    const panel = view.getByTestId("modal");
+    const groups = panel.querySelectorAll("fieldset");
+    expect(groups.length).toBe(12);
+    for (const [i, group] of Array.from(groups).entries()) {
+      expect(group.classList.contains("border-border")).toBe(true);
+      expect(group.querySelector("legend")?.textContent).toBe(`applicantRoster ${i + 1}`);
+      expect(group.querySelectorAll("textarea").length).toBe(4);
+      const remove = group.querySelector('legend button[aria-label="scn_edit_remove_item"]')!;
+      expect(remove).not.toBeNull();
+      expect(remove.querySelector("svg")).not.toBeNull();
+      expect(remove.textContent).not.toContain("✕");
+    }
+    fireEvent.change(view.getByDisplayValue("applicant 2"), { target: { value: "kept edit" } });
+    fireEvent.click(view.getAllByRole("button", { name: "scn_edit_remove_item" })[0]);
+    expect(view.queryByDisplayValue("applicant 1")).toBeNull();
+    expect(view.getByDisplayValue("kept edit")).toBeTruthy();
+    expect(panel.querySelectorAll("fieldset").length).toBe(11);
+    expect(panel.querySelector("legend")?.textContent).toBe("applicantRoster 1");
+    fireEvent.click(view.getByRole("button", { name: "+ scn_edit_add_item" }));
+    expect(panel.querySelectorAll("fieldset").length).toBe(12);
+    const expected = rosterRecord().sceneState.applicantRoster as Record<string, unknown>[];
+    expected.shift();
+    expected[0].applicant = "kept edit";
+    expected.push({});
+    fireEvent.click(view.getByRole("button", { name: "scn_edit_save" }));
+    expect(mocks.editSceneAction).toHaveBeenCalledWith("chat-1", { branchId: "b1", messageId: "m1", variantId: "v1" }, { applicantRoster: expected });
+  });
+
+  it("leaf arrays keep compact rows and add, edit, remove, and save without object cards", () => {
+    const rec = { ...record("v1", { tags: ["first", "second"] }), schema: { tags: { $type: "array", items: { $type: "string" } } } satisfies SceneTrackerDsl };
+    seed([msg("m1", { variantId: "v1", rec })]);
+    const view = render(createElement(SceneZone, { chatId: "chat-1", messageId: "m1" }));
+    fireEvent.click(view.getByLabelText("scn_zone_expand"));
+    fireEvent.click(view.getByLabelText("scn_zone_edit"));
+    const panel = view.getByTestId("modal");
+    expect(panel.querySelector("fieldset")).toBeNull();
+    const remove = view.getAllByRole("button", { name: "scn_edit_remove_item" })[0];
+    expect(remove.parentElement?.classList.contains("items-center")).toBe(true);
+    fireEvent.click(remove);
+    fireEvent.change(view.getByDisplayValue("second"), { target: { value: "edited" } });
+    fireEvent.click(view.getByRole("button", { name: "+ scn_edit_add_item" }));
+    expect(panel.querySelectorAll("textarea").length).toBe(2);
+    expect(panel.querySelector("fieldset")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "scn_edit_save" }));
+    expect(mocks.editSceneAction).toHaveBeenCalledWith("chat-1", { branchId: "b1", messageId: "m1", variantId: "v1" }, { tags: ["edited", ""] });
+  });
+
   it("does NOT hydrate status for an older message", () => {
     seed([msg("m1", { variantId: "v1", rec: record("v1", { mood: "calm" }) }), msg("m2", { variantId: "v2" })]);
     render(createElement(SceneZone, { chatId: "chat-1", messageId: "m1" }));
@@ -358,12 +512,12 @@ describe("Scene zone component (SCN-12)", () => {
     ]);
     render(createElement(CountingZone));
     // Let the mount effect (status hydration) settle first.
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
     const before = log.length;
     // Mutate message B's record (an unrelated variant/message). A's primitive
     // selectors are scoped to m1, so A must NOT re-render.
     useSnapshotStore.getState().updateMessage("m2", { sceneTracker: record("v2", { mood: "changed" }) });
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
     expect(log.length).toBe(before); // no re-render for A when B mutated
   });
 });

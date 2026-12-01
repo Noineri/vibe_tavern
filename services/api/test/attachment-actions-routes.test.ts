@@ -1,9 +1,10 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer } from "@vibe-tavern/db";
-import { parseStoredAttachments, type Attachment } from "@vibe-tavern/domain";
+import { parseStoredAttachments, type Attachment, type ImageDescriptionSetting } from "@vibe-tavern/domain";
+import * as transport from "../src/domain/providers/provider-fetch-factory.js";
 import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import type { RuntimeApi } from "../src/api/contract/runtime-api.js";
 import { AssetService } from "../src/domain/asset/asset-service.js";
@@ -16,10 +17,31 @@ import { countTokensDefault } from "../src/infrastructure/ai/tokenizer-service.j
 import { mapMessageDto } from "../src/runtime/session/session-runtime-dto.js";
 import type { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createApp } from "../src/server/app-factory.js";
+import { strictTestDouble } from "./strict-test-double.js";
 
 // T2: only the external model executor is injected. Hono, error mapping,
 // profile resolution, asset loading, merged storage and DTO projection are real.
 // Template-compatible createStoreContainer; the workspace preload closes/sweeps.
+let fetchSpy: ReturnType<typeof spyOn> | undefined;
+function restoreFetchSpy() { fetchSpy?.mockRestore(); fetchSpy = undefined; }
+beforeEach(restoreFetchSpy);
+afterEach(restoreFetchSpy);
+afterAll(restoreFetchSpy);
+
+/** The describe transport seam: the canned openai-compat completion records
+ *  every request's endpoint and model so the address assertions read the real
+ *  outbound call. The summarize executor double above is never on this path. */
+function spyDescribeFetch(captured: Array<{ url: string; model: string }>) {
+  fetchSpy = spyOn(transport, "resolveProviderFetchForProfile").mockImplementation(async () => (async (url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model: string };
+    captured.push({ url: String(url), model: body.model });
+    return new Response(JSON.stringify({
+      id: "response", object: "chat.completion", created: 1, model: body.model,
+      choices: [{ index: 0, message: { role: "assistant", content: "Fresh caption" }, finish_reason: "stop" }],
+    }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch);
+}
+
 async function setup(mode: "rp" | "coauthor" = "rp") {
   const root = await mkdtemp(join(tmpdir(), "vt-attachment-actions-"));
   const stores = await createStoreContainer(join(root, "test.db"), root);
@@ -36,8 +58,15 @@ async function setup(mode: "rp" | "coauthor" = "rp") {
   const chatApp = new ChatApplicationService(stores.chats, stores.messages, stores.diceRolls, stores.experiences, stores);
   const execute = mock(async (_input: ProviderExecutionInput) => ({ text: "  The gate opens at 7.\n" }));
   const adapter = new ChatAdapter(
-    stores, { chatApp } as unknown as SessionRuntime,
-    null as unknown as LiveChatOrchestrator, null as unknown as ChatSummaryService,
+    // The attachment-action paths read only `sessionRuntime.chatApp` — the
+    // REAL ChatApplicationService this harness already builds; every other
+    // SessionRuntime member throws a labeled miss if a path ever starts
+    // reading it. The orchestrator/summary seams are never called here —
+    // strict doubles instead of the old `null`s (a labeled miss instead of
+    // an NPE far from the cause).
+    stores, strictTestDouble<SessionRuntime>({ chatApp }, "ChatAdapter sessionRuntime (attachment actions)"),
+    strictTestDouble<LiveChatOrchestrator>({}, "ChatAdapter liveChatOrchestrator (uncalled seam)"),
+    strictTestDouble<ChatSummaryService>({}, "ChatAdapter chatSummaryService (uncalled seam)"),
     providers, assets, async () => null, execute,
   );
   const app = await createApp({ runtime: { chat: adapter } as RuntimeApi });
@@ -205,5 +234,87 @@ describe("chat attachment action routes (CA-2b)", () => {
     });
     expect((await h.request(message.id, attachment.id, "summarize")).status).toBe(200);
     expect((await h.dto(message.id)).attachments?.[1]).toEqual({ ...sibling, includeInPrompt: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// NI-32 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rules 5+8): the explicit
+// lightbox describe resolves the SAME frozen image-description operation as
+// the send — the legacy visionModel while the global setting is unset, the
+// adopted exact pair once set; Manual only still serves the explicit action,
+// and a missing target fails with its honest configuration error.
+// ---------------------------------------------------------------------------
+
+describe("lightbox regenerate-description routing (NI-32)", () => {
+  const captured: Array<{ url: string; model: string }> = [];
+
+  async function imageScenario(options: { setting?: (targetProfileId: string) => ImageDescriptionSetting; legacyVisionModel?: boolean }) {
+    const h = await setup();
+    const providers = createProviderProfileService(h.stores.providers, h.stores.proxies);
+    // The effective RP profile needs cached capability facts so the operation
+    // resolves from the cache (no discovery attempt).
+    await h.stores.providers.saveCachedModels(h.rp.id, [{ modelSlug: "rp-model", modelName: "RP", contextLength: null, capabilities: { vision: false } }]);
+    if (options.legacyVisionModel) {
+      await providers.saveProviderProfile({ ...h.rp, visionModel: "rp-fallback", endpoint: "https://rp.invalid/v1" });
+    }
+    const target = await h.stores.providers.create({ name: "Describe target", providerPreset: "openai_compat", endpoint: "https://target.invalid/v1", defaultModel: "unused-target-model" });
+    await h.stores.providers.saveCachedModels(target.id, [{ modelSlug: "target-model", modelName: "Target", capabilities: { vision: true } }]);
+    if (options.setting) {
+      await h.stores.uiSettings.update({ imageDescriptionSetting: options.setting(target.id) });
+    }
+    const attachment = { ...await h.file(), type: "image" as const, mimeType: "image/png" };
+    const message = await h.seed([attachment]);
+    captured.length = 0;
+    spyDescribeFetch(captured);
+    return { h, attachment, message, target };
+  }
+
+  test("legacy unset setting keeps describing through the profile's own visionModel and endpoint", async () => {
+    const { h, attachment, message } = await imageScenario({ legacyVisionModel: true });
+    const response = await h.request(message.id, attachment.id, "regenerate-description", h.chat.id);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ description: "Fresh caption" });
+    expect(captured.map((request) => request.model)).toEqual(["rp-fallback"]);
+    expect(captured[0]?.url.startsWith("https://rp.invalid/v1")).toBe(true);
+    expect(h.execute).not.toHaveBeenCalled();
+    expect((await h.dto(message.id)).attachments?.[0]).toMatchObject({ id: attachment.id, description: "Fresh caption" });
+  });
+
+  test("an adopted global target receives the explicit lightbox describe", async () => {
+    const { h, attachment, message, target } = await imageScenario({
+      setting: (targetProfileId) => ({ mode: "when_needed", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+    });
+    const response = await h.request(message.id, attachment.id, "regenerate-description", h.chat.id);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ description: "Fresh caption" });
+    expect(captured.map((request) => request.model)).toEqual(["target-model"]);
+    expect(captured[0]?.url.startsWith("https://target.invalid/v1")).toBe(true);
+    expect(h.execute).not.toHaveBeenCalled();
+    expect((await h.dto(message.id)).attachments?.[0]).toMatchObject({ id: attachment.id, description: "Fresh caption" });
+  });
+
+  test("manual only still serves the explicit lightbox describe through the chosen target", async () => {
+    const { h, attachment, message, target } = await imageScenario({
+      setting: (targetProfileId) => ({ mode: "manual_only", target: { providerProfileId: targetProfileId, model: "target-model" } }),
+    });
+    const response = await h.request(message.id, attachment.id, "regenerate-description", h.chat.id);
+    expect(response.status).toBe(200);
+    expect(captured.map((request) => request.model)).toEqual(["target-model"]);
+    expect(captured[0]?.url.startsWith("https://target.invalid/v1")).toBe(true);
+  });
+
+  test("an explicitly cleared target fails the lightbox describe honestly, without touching the caption", async () => {
+    const { h, attachment, message } = await imageScenario({
+      legacyVisionModel: true,
+      setting: () => ({ mode: "when_needed", target: null }),
+    });
+    const response = await h.request(message.id, attachment.id, "regenerate-description", h.chat.id);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { message: expect.stringContaining("No image-description model is available") } });
+    expect(captured).toEqual([]);
+    expect(h.execute).not.toHaveBeenCalled();
+    // The stored row is untouched (the DTO omits a null description).
+    const row = await h.stores.messages.getMessageById(message.id);
+    expect(parseStoredAttachments(row?.attachmentsJson)).toEqual([attachment]);
   });
 });

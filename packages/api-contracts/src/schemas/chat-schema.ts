@@ -2,6 +2,7 @@ import { brandId, type MessageVariantId } from "@vibe-tavern/domain";
 import { z } from "zod";
 import { agentReviewSnapshotSchema } from "./agent-review-snapshot.js";
 import { updateLoreEntrySchema, updateLorebookMetaSchema } from "./lorebook-schema.js";
+import { storyCardCommitSchema } from "./story-deck-schema.js";
 import { trackerTemplateSchema } from "./tracker-template-schema.js";
 
 /** The settings the lore review renders for a lorebook. */
@@ -87,6 +88,14 @@ export const sendMessageSchema = z.object({
   experienceAttachmentId: z.string().min(1).optional(),
   experienceQueueRevision: z.number().int().nonnegative().optional(),
   experienceSessionRevision: z.number().int().nonnegative().optional(),
+  /**
+   * Wave 5 (DK-20a): optional Story Deck staged-cards commit intent. Omitted
+   * leaves send behavior byte-for-byte unchanged. When present, `stagedRevision`
+   * binds the branch's server-stored staged cards atomically to the new user
+   * message (consuming staged event cards from the branch event deck while
+   * retaining Tarot cards); a stale revision fails before the message persists.
+   */
+  storyCardCommit: storyCardCommitSchema.optional(),
   /**
    * LS-4b (per-send prefill strip): a ONE-SHOT prefill override for THIS send.
    * When present it replaces the preset's `prefill` for this turn only — the

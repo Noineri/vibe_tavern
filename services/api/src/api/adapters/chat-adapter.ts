@@ -18,13 +18,16 @@ import { resolveVisionDescribePrompt } from "../../infrastructure/ai/vision-gate
 import type { RegenerateOverride, CoauthorModuleCreate, CoauthorModuleUpdate, CoauthorModule } from "@vibe-tavern/api-contracts";
 import { isTextMime } from "@vibe-tavern/domain";
 import { createChatAttachmentActions, type AttachmentSummaryExecutor } from "./chat-attachment-actions.js";
-import { resolveChatImageRoute } from "./chat-image-route.js";
+import { resolveChatDescribeTarget, resolveChatImageRoute } from "./chat-image-route.js";
 import { ChatGenerationQueueAdapter } from "./chat-generation-queue-adapter.js";
-import { resolveDiceCommit, resolveExperienceCommit } from "./chat-send-commit.js";
+import { resolveDiceCommit, resolveExperienceCommit, resolveStoryCardCommit } from "./chat-send-commit.js";
 import type { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
 import type { AgentRunOwner } from "@vibe-tavern/domain";
 import type { ChatGenerationTurn } from "../contract/chat-runtime-contracts.js";
 import { CoauthorReviewService } from "../../domain/chat/coauthor-review-service.js";
+import { createBranchPinnedSwipeRun } from "./chat-director-swipe-run.js";
+import { coauthorModelRequired, toCoauthorModule } from "./chat-coauthor-wire.js";
+import type { DirectorSwipeGenerationService } from "../../domain/director/director-swipe-delegate.js";
 
 export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRuntimeApi {
 	constructor(
@@ -41,7 +44,38 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		private readonly transcribeSttAudio: SttRuntimeApi["transcribeSttAudio"],
 		private readonly executeAttachmentSummary?: AttachmentSummaryExecutor,
 		agentRuns?: AgentRunRegistry<AgentRunOwner>,
-	) { super(stores, agentRuns); }
+	) {
+		super(stores, agentRuns);
+		// DMT-24: the Director swipe delegate's generation service (the narrow
+		// `DirectorSwipeGenerationService` domain seam) — the internal
+		// branch-pinned RP regeneration (chat-director-swipe-run.ts, extracted
+		// at the size cap): the normal `chat:<chatId>` reservation, the target
+		// thread's branch, the ordinary streaming regenerate with the DMT-13
+		// `requestInstruction`. Assigned in the constructor body (parameter
+		// properties only exist there — the deleteTurnForRegenerate precedent).
+		const swipeRun = createBranchPinnedSwipeRun({
+			stores: this.stores,
+			resolveProfile: async (chatId) => this.resolveEffectiveProfileOrThrow({ chatId }),
+			resolveMedia: (profile) => this.resolveReplyMediaAssets(profile),
+			regenerateStream: (input) => this.liveChatOrchestrator.regenerateMessageStream(input),
+			startGeneration: (request, turn) =>
+				this.startOwnedChatGeneration(
+					request.chatId,
+					{ operation: "regenerate", messageId: request.messageId },
+					turn,
+					undefined,
+					request.branchId,
+					true,
+				),
+		});
+		this.runBranchPinnedRegeneration = (request) => swipeRun.runBranchPinnedRegeneration(request);
+	}
+
+	/** DMT-24: the swipe delegate's narrow generation-service member — the ONE
+	 *  branch-pinned RP regeneration an allowed `request_message_swipe` runs
+	 *  through (the runtime composition passes this adapter as the domain
+	 *  delegate's `generation` service). */
+	readonly runBranchPinnedRegeneration: DirectorSwipeGenerationService["runBranchPinnedRegeneration"];
 
 	protected override runGenerationTurn(chatId: string, branchId: string, turn: ChatGenerationTurn, signal: AbortSignal, native = false) {
 		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), turn(signal), !native);
@@ -175,6 +209,10 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				visionDescribePrompt: await this.resolveVisionDescribePromptFromPreset(),
 			},
 			voiceTranscriber: await this.resolveVoiceTranscriber(),
+			// NI-32: the adopted image-description policy rides EVERY RP/Co-Author
+			// send path from its OWN effective profile — never the RP default.
+			imageDescriptionSetting: (await this.stores.uiSettings.get()).imageDescriptionSetting,
+			imageDescriptionProfiles: this.stores.providers,
 		};
 	}
 
@@ -202,6 +240,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 			prefill: body.prefill,
 			diceCommit: resolveDiceCommit(body),
 			experienceCommit: resolveExperienceCommit(body),
+			storyCardCommit: resolveStoryCardCommit(body),
 			coauthorEditorState: body.coauthorEditorState,
 			...await this.resolveReplyMediaAssets(profile),
 		});
@@ -229,6 +268,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				prefill: body.prefill,
 				diceCommit: resolveDiceCommit(body),
 				experienceCommit: resolveExperienceCommit(body),
+				storyCardCommit: resolveStoryCardCommit(body),
 				coauthorEditorState: body.coauthorEditorState,
 				...await this.resolveReplyMediaAssets(profile),
 			});
@@ -447,11 +487,12 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	};
 
 	/**
-	 * Force re-describe a single attachment via the configured vision model,
-	 * ignoring any existing (possibly hand-edited) description. Uses the SAME
-	 * vision resolution path as send: active profile's visionModel + the
-	 * `vision_describe` system prompt. Exposed for the lightbox "regenerate"
-	 * button so the auto-describe cache (skip-if-described) stays non-destructive.
+	 * Force re-describe a single attachment via the configured description
+	 * target, ignoring any existing (possibly hand-edited) description. Uses
+	 * the SAME frozen operation as send (NI-32): the legacy visionModel while
+	 * unset, the adopted exact pair once set + the `vision_describe` prompt.
+	 * Exposed for the lightbox "regenerate" button so the auto-describe cache
+	 * (skip-if-described) stays non-destructive.
 	 */
 	regenerateAttachmentDescription = async (chatId: string, messageId: string, attachmentId: string): Promise<{ description: string }> => {
 		// MR-4: the same merged-set lookup — variant-row attachments describe
@@ -463,19 +504,19 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		}
 
 		const { profile } = await this.resolveEffectiveProfileOrThrow({ chatId });
-		if (!profile.visionModel) {
-			throw validation("No vision model configured in the active provider profile. Set one in Provider settings.");
-		}
+		// NI-32: the lightbox describe resolves the SAME frozen operation as the
+		// send — legacy visionModel while unset, adopted pair once set.
+		const target = await resolveChatDescribeTarget(this.stores, profile);
 
 		const { describeAttachments } = await import("../../infrastructure/ai/vision-gate.js");
 		const prompt = await this.resolveVisionDescribePromptFromPreset();
 		const assetLoader = (assetId: string) => this.assetService.loadBuffer(assetId);
-		const providerFetch = await resolveProviderFetchForProfile(profile);
+		const providerFetch = await resolveProviderFetchForProfile(target.profile);
 
 		const descriptions = await describeAttachments(
 			[att],
-			profile.visionModel,
-			profile,
+			target.model,
+			target.profile,
 			assetLoader,
 			prompt,
 			undefined,
@@ -595,11 +636,12 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 
 		// Toggle PATCH: shallow-merge onto the current config, preserving the
 		// tracker sub-object and every other key (the store replaces wholesale).
-		if (patch && (patch.objectiveEnabled !== undefined || patch.trackerEnabled !== undefined || patch.diceEnabled !== undefined || patch.diceMode !== undefined || patch.diceScriptIds !== undefined || patch.diceActorBindings !== undefined)) {
+		if (patch && (patch.objectiveEnabled !== undefined || patch.trackerEnabled !== undefined || patch.storyPlanEnabled !== undefined || patch.diceEnabled !== undefined || patch.diceMode !== undefined || patch.diceScriptIds !== undefined || patch.diceActorBindings !== undefined)) {
 			const merged = {
 				...existing.insightsConfig,
 				...(patch.objectiveEnabled !== undefined ? { objectiveEnabled: patch.objectiveEnabled } : {}),
 				...(patch.trackerEnabled !== undefined ? { trackerEnabled: patch.trackerEnabled } : {}),
+				...(patch.storyPlanEnabled !== undefined ? { storyPlanEnabled: patch.storyPlanEnabled } : {}),
 				...(patch.diceEnabled !== undefined ? { diceEnabled: patch.diceEnabled } : {}),
 				...(patch.diceMode !== undefined ? { diceMode: patch.diceMode } : {}),
 				// diceScriptIds: null returns to inherit, an array sets the override,
@@ -753,39 +795,4 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 			: { ...resolveEffectiveSettings(resolved.profile, (await this.providerProfileService.getProviderModelSettings(resolved.profile.id, finalModel))?.settings ?? null), defaultModel: finalModel };
 		return { profile: effective, transport: resolved.transport };
 	}
-}
-
-const COAUTHOR_MODEL_REQUIRED_CODE = "coauthor_model_required";
-
-/** Stable fail-closed error for missing or dangling Co-Author connections.
- * CG-4 maps this code to the Co-Author model-selection state. */
-function coauthorModelRequired() {
-	return validation("Choose a model for the Co-Author.", { code: COAUTHOR_MODEL_REQUIRED_CODE });
-}
-
-/** Map a stored user-module row to the API `CoauthorModule` shape: drop the
- *  DB-only timestamps, stamp `isBuiltIn: false` (user modules are editable). */
-function toCoauthorModule(row: {
-	id: string;
-	name: string;
-	description: string;
-	basePrompt: string;
-	openingMessage: string;
-	skillIds: string[];
-	toolSet: CoauthorModule["toolSet"];
-	maxSteps: number;
-	createdAt: string;
-	updatedAt: string;
-}): CoauthorModule {
-	return {
-		id: row.id,
-		name: row.name,
-		description: row.description,
-		basePrompt: row.basePrompt,
-		openingMessage: row.openingMessage,
-		skillIds: row.skillIds,
-		toolSet: row.toolSet,
-		maxSteps: row.maxSteps,
-		isBuiltIn: false,
-	};
 }

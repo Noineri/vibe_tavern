@@ -178,6 +178,80 @@ describe("Markdown — agent-rp variant (AP-1)", () => {
   });
 });
 
+describe("Markdown — code-block scroll chrome (CNR-8c)", () => {
+  // Owner ruling 2026-11-02 restored the intended ad2b1f930 split: labeled
+  // language blocks scroll horizontally, text/plain/unlabeled blocks wrap.
+  // The original detection never matched (see CodeBlock's note), so every
+  // block wrapped — these pins hold the restored split in place.
+  it("language blocks scroll horizontally on the thin ScrollArea lane and do not wrap", () => {
+    const source = ["```python", "print('hi')", "```"].join("\n");
+    const { container } = render(<Markdown text={source} />);
+    const pre = container.querySelector("pre");
+    if (!pre) throw new Error("code block not rendered");
+    const preCls = pre.getAttribute("class") ?? "";
+    expect(preCls).toContain("md-pre");
+    expect(preCls).not.toContain("md-pre--wrap");
+    // Copy wrapper stays the outermost element; the button precedes the code.
+    const wrap = pre.closest(".md-pre-wrap") as HTMLElement | null;
+    if (!wrap) throw new Error(".md-pre-wrap not rendered");
+    expect(wrap.querySelector(".md-copy-btn")).not.toBeNull();
+    // The horizontal scroller is the shared thin ScrollArea: Y clipped by the
+    // primitive, the X scroll axis stays native underneath.
+    const area = pre.closest("[data-scroll-area]") as HTMLElement | null;
+    if (!area) throw new Error("ScrollArea root not rendered");
+    expect(area.getAttribute("data-scroll-area")).toBe("thin");
+    const viewport = area.querySelector("[data-scroll-viewport]") as HTMLElement | null;
+    if (!viewport) throw new Error("viewport not rendered");
+    expect(viewport.style.overflowY).toBe("hidden");
+    expect(viewport.style.overflowX).toBe("");
+    expect(wrap.contains(area)).toBe(true);
+  });
+
+  it("text blocks keep wrapping — no ScrollArea, the wrap class carries long lines", () => {
+    const source = ["```text", "one very long line that would otherwise overflow horizontally", "```"].join("\n");
+    const { container } = render(<Markdown text={source} />);
+    const pre = container.querySelector("pre");
+    if (!pre) throw new Error("wrap block not rendered");
+    expect(pre.getAttribute("class")).toContain("md-pre--wrap");
+    expect(pre.closest("[data-scroll-area]")).toBeNull();
+  });
+
+  it("unlabeled fenced blocks wrap too", () => {
+    const source = ["```", "no language, no label", "```"].join("\n");
+    const { container } = render(<Markdown text={source} />);
+    const pre = container.querySelector("pre");
+    if (!pre) throw new Error("unlabeled block not rendered");
+    expect(pre.getAttribute("class")).toContain("md-pre--wrap");
+    expect(pre.closest("[data-scroll-area]")).toBeNull();
+  });
+
+  it("wide tables scroll horizontally on the thin lane (CNR-8r residual sweep)", () => {
+    // The 8a inventory's diff/code row covered code blocks (8c) but missed
+    // the markdown TABLE wrapper: .md-table-wrap renders in every markdown
+    // consumer (chat messages included) and, with the host's global native
+    // fallback gone, a bare overflow-x:auto wrapper would surface raw native
+    // scrollbars at desktop widths. It rides the same thin horizontal lane
+    // as language code blocks (the 8c idiom).
+    const source = [
+      "| alpha | beta | gamma |",
+      "| --- | --- | --- |",
+      "| 1 | 2 | 3 |",
+    ].join("\n");
+    const { container } = render(<Markdown text={source} />);
+    const table = container.querySelector("table");
+    if (!table) throw new Error("table not rendered");
+    const wrap = table.closest(".md-table-wrap") as HTMLElement | null;
+    if (!wrap) throw new Error(".md-table-wrap not rendered");
+    const area = table.closest("[data-scroll-area]") as HTMLElement | null;
+    if (!area) throw new Error("ScrollArea root not rendered");
+    expect(area.getAttribute("data-scroll-area")).toBe("thin");
+    expect(area.contains(wrap)).toBe(true);
+    const viewport = area.querySelector("[data-scroll-viewport]") as HTMLElement | null;
+    if (!viewport) throw new Error("viewport not rendered");
+    expect(viewport.style.overflowY).toBe("hidden");
+  });
+});
+
 describe("Markdown — agent-plain variant (AP-1)", () => {
   it("leaves quoted speech untouched", () => {
     const { container } = render(<Markdown text={QUOTE_SOURCE} variant="agent-plain" />);
@@ -540,5 +614,28 @@ describe("Markdown — chat/plain variants never do math (byte-identical pipelin
     const { container } = render(<Markdown text="It costs $5 and $x$" variant="plain" />);
     expect(container.querySelector(".katex")).toBeNull();
     expect(container.textContent).toContain("$x$");
+  });
+});
+
+// Long link URLs wrap inside their paragraph (owner report, phone: links did
+// not wrap and created horizontal scroll). happy-dom applies no stylesheet, so
+// the wrapping contract is pinned where it lives — the `.md-link` rule in
+// styles.css, the same CSS-contract pin pattern as scroll-area.test.tsx.
+describe("Markdown — long link URLs wrap inside their paragraph", () => {
+  it("renders anchors with the md-link class (the rule the contract pins)", () => {
+    const { container } = render(<Markdown text="[docs](https://example.com/a/very/long/url)" />);
+    const anchor = container.querySelector("a");
+    expect(anchor?.classList.contains("md-link")).toBe(true);
+  });
+
+  it("pins overflow-wrap:anywhere on the .md-link rule in styles.css", async () => {
+    const css = await Bun.file(`${import.meta.dir}/../styles.css`).text();
+    // `anywhere` (not break-word): only `anywhere` counts break opportunities
+    // toward min-content sizing, so a long unbroken URL stops pushing the
+    // paragraph (and its host) wider than the viewport.
+    const start = css.indexOf(".md-link{");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rule = css.slice(start, css.indexOf("}", start));
+    expect(rule).toContain("overflow-wrap:anywhere");
   });
 });

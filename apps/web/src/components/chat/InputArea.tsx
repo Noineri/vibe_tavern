@@ -103,6 +103,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
 
           <AutoTextarea
             bare
+            scrollbarSize="thin"
             className={cn(composerCls, "w-full !px-4 !pt-[13px] !pb-2 !text-[calc(var(--ui-fs)+1px)] !leading-tight")}
             maxRows={12}
             minRows={3}
@@ -135,7 +136,8 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
                 <div className="flex items-start gap-1.5 rounded-lg border border-border bg-s2 px-2.5 py-1.5">
                   <AutoTextarea
                     bare
-                    className="min-w-0 flex-1 resize-none border-0 bg-transparent font-ui text-[calc(var(--ui-fs)-2px)] text-t1 outline-none placeholder:text-t4"
+                    containerClassName="min-w-0 flex-1"
+                    className="resize-none border-0 bg-transparent font-ui text-[calc(var(--ui-fs)-2px)] text-t1 outline-none placeholder:text-t4"
                     minRows={1}
                     maxRows={6}
                     value={prefillValue ?? ""}
@@ -193,6 +195,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
             <CustomTooltip content={t("attach_image")}>
               <button
                 type="button"
+                aria-label={t("attach_image")}
                 className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-t3 transition-colors hover:bg-s2 hover:text-t1 disabled:opacity-45"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={draftAttachments.length >= 5}
@@ -241,6 +244,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
                   onSelect={handleSelectFavoriteModel}
                   trigger={
                     <button type="button"
+                      aria-label={t("starred_models")}
                       className="flex h-8 items-center justify-center rounded-[5px] bg-s2 px-2.5 text-warning-text transition-colors hover:bg-s3 hover:brightness-110 data-[state=open]:brightness-110"
                     >
                       <Icons.StarFilled />

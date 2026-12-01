@@ -19,6 +19,9 @@ export class ProviderStreamError extends Error {
 	 *  the error payload (e.g. a dice commit conflict `stale_revision` /
 	 *  `unresolved_choose` — DICE-F3). Absent for ordinary provider failures. */
 	readonly code?: string;
+	/** Actual non-success HTTP response status, absent for network/SSE failures.
+	 *  Absence of a saved-row receipt is not proof that persistence failed. */
+	readonly httpStatus?: number;
 	/** The provider cut the stream mid-reply and the server KEPT the text
 	 *  streamed before the cut (`partialSaved` on the SSE error event) — the
 	 *  chat holds the user message and the partial reply, so the client
@@ -32,12 +35,13 @@ export class ProviderStreamError extends Error {
 		message: string,
 		category: ProviderErrorCategory,
 		code?: string,
-		kept: { partialSaved?: boolean; userMessageSaved?: boolean } = {},
+		kept: { partialSaved?: boolean; userMessageSaved?: boolean; httpStatus?: number } = {},
 	) {
 		super(message);
 		this.name = "ProviderStreamError";
 		this.category = category;
 		this.code = code;
+		this.httpStatus = kept.httpStatus;
 		this.partialSaved = kept.partialSaved ?? false;
 		this.userMessageSaved = kept.userMessageSaved ?? false;
 	}

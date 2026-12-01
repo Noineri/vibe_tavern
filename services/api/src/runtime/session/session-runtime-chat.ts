@@ -1,6 +1,6 @@
 import type { AssemblePromptResponse, Message, PromptTrace, ProviderResponseTrace } from "@vibe-tavern/domain";
 import { brandId, type ChatBranchId, type ChatId, type MessageId, type PromptPresetId } from "@vibe-tavern/domain";
-import type { ChatStore, MessageStore, PromptTraceStore, DiceRollStore, UiSettingsStore, ExperienceStore, StoreContainer } from "@vibe-tavern/db";
+import type { ChatStore, MessageStore, PromptTraceStore, DiceRollStore, UiSettingsStore, ExperienceStore, StoryDeckStore, StoreContainer } from "@vibe-tavern/db";
 import type { ToolSet } from "ai";
 import type { ChatApplicationService } from "../../domain/chat/chat-application-service.js";
 import type { SendMessageRequest } from "../../domain/chat/chat-application-types.js";
@@ -74,6 +74,8 @@ export interface ChatRuntimeDeps {
    * assembly-failure cleanup to release an attachment bound to a just-inserted
    * user message (a compensating write — NOT a transaction rollback). */
   experiences: ExperienceStore;
+  /** Wave 5 (DK-21b): story deck store for compensating rollback on assembly failure. */
+  storyDecks?: StoryDeckStore;
   assemblePrompt: (
     chatId: ChatId,
     branchId?: ChatBranchId,
@@ -145,7 +147,7 @@ export class ChatRuntime {
    * but with attachments) DOES insert — the message carries its attachments and,
    * when `diceCommit` is present, binds Dice exactly like a prose send (DICE-B11).
    */
-  async prepareLiveTurn(chatId: ChatId, content: string, model: string, responseReserve?: number, attachments?: import("@vibe-tavern/domain").Attachment[], diceCommit?: SendMessageRequest["diceCommit"], experienceCommit?: SendMessageRequest["experienceCommit"], coauthorEditorState?: import("@vibe-tavern/api-contracts").CoauthorEditorState): Promise<PreparedLiveTurn> {
+  async prepareLiveTurn(chatId: ChatId, content: string, model: string, responseReserve?: number, attachments?: import("@vibe-tavern/domain").Attachment[], diceCommit?: SendMessageRequest["diceCommit"], experienceCommit?: SendMessageRequest["experienceCommit"], coauthorEditorState?: import("@vibe-tavern/api-contracts").CoauthorEditorState, storyCardCommit?: SendMessageRequest["storyCardCommit"]): Promise<PreparedLiveTurn> {
     const { chatApp, assemblePrompt, getSnapshot } = this.deps;
     const trimmed = content.trim();
     const hasAttachments = !!(attachments && attachments.length > 0);
@@ -165,6 +167,7 @@ export class ChatRuntime {
       attachments,
       diceCommit,
       experienceCommit,
+      storyCardCommit,
     }, this.generationBranch(chatId));
 
     let assembled;
@@ -172,17 +175,13 @@ export class ChatRuntime {
       assembled = await assemblePrompt(chatId, this.generationBranch(chatId), { model, responseReserve, coauthorEditorState });
     } catch (err) {
       try {
-        // DICE-B11 / IR-51: release any Dice rolls AND any experience
-        // attachment the atomic bind just attached to this user message, THEN
-        // delete the message. This is a COMPENSATING WRITE (not a tx rollback —
-        // the synchronous bind already committed inside addMessageWithBind).
-        // Release FIRST so rolls/attachments return to pending regardless of the
-        // subsequent delete; all ops are idempotent (no-op when nothing is bound
-        // / message already gone). Runs ONLY on assembly (preparation) failure,
-        // BEFORE the provider call — provider failure after the user-message
-        // commit keeps the bound rolls/attachment.
+        // DICE-B11 / IR-51 / Wave 5 (DK-21b): release any Dice rolls, experience
+        // attachment, and story cards the atomic bind just attached to this user
+        // message, THEN delete the message. Runs ONLY on assembly failure,
+        // BEFORE the provider call.
         await this.deps.diceRolls.rollbackRelease(userMessage.id);
         await this.deps.experiences.rollbackReleaseAttachment(userMessage.id);
+        await this.deps.storyDecks?.rollbackRelease(userMessage.id);
         await this.deps.chatApp.deleteMessage(userMessage.id);
       } catch { /* best-effort rollback of the just-inserted user message; the original assemble error is rethrown below */ }
       throw err;
@@ -614,6 +613,15 @@ export class ChatRuntime {
   async assemblePromptPreview(
     chatId: ChatId,
     options: { excludeMessageId?: MessageId; model: string; contextBudget?: number | null; responseReserve?: number; presetId?: PromptPresetId;
+      /** DMT-13: the one-shot request instruction for a SINGLE directed
+       *  regeneration (director message tools). Forwarded into the assembly
+       *  options → pure pipeline, which builds its budgeted `user` in_chat
+       *  depth-1 layer; the assembled draft (this pending trace) therefore
+       *  records the exact layer the provider payload rode. Absent/null/blank
+       *  = unchanged behavior; request-local — never persisted as chat state,
+       *  and the pending trace is consumed at append (or discarded on
+       *  failure), so no later generation inherits it. */
+      requestInstruction?: string | null;
       /** CPF-2b: create the pending prompt trace even without
        *  `excludeMessageId`. The continue-fallback assembly keeps the target
        *  message IN the history, so it passes no exclusion — yet that request
@@ -630,6 +638,7 @@ export class ChatRuntime {
       contextBudget: options.contextBudget,
       responseReserve: options.responseReserve,
       presetId: options.presetId,
+      requestInstruction: options.requestInstruction,
     });
     if (options.excludeMessageId || options.setPendingTrace) {
       this.pendingPromptTraceByChat.set(chatId, {
@@ -671,11 +680,11 @@ export class ChatRuntime {
 
 /** Core composition extracted so SessionRuntime does not grow beyond its ratchet. */
 export function createChatRuntime(stores: StoreContainer, deps: Omit<ChatRuntimeDeps,
-  "chats" | "messages" | "traces" | "diceRolls" | "uiSettings" | "experiences" | "persistCoauthorReview">): ChatRuntime {
+  "chats" | "messages" | "traces" | "diceRolls" | "uiSettings" | "experiences" | "storyDecks" | "persistCoauthorReview">): ChatRuntime {
   const reviews = new CoauthorReviewService(stores);
   return new ChatRuntime({ ...deps,
     chats: stores.chats, messages: stores.messages, traces: stores.traces,
-    diceRolls: stores.diceRolls, uiSettings: stores.uiSettings, experiences: stores.experiences,
+    diceRolls: stores.diceRolls, uiSettings: stores.uiSettings, experiences: stores.experiences, storyDecks: stores.storyDecks,
     persistCoauthorReview: (chatId, results) => reviews.persistResults(chatId, results),
   });
 }

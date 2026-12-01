@@ -11,6 +11,7 @@
  * Runner: bun:test + happy-dom.
  */
 import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { act } from "react";
 import { useDomEnv } from "../../../../test/dom-env.js";
@@ -24,7 +25,11 @@ import ru from "../../../i18n/locales/ru.json";
 type ProviderDataStore = ProviderDataState & ProviderDataActions;
 
 useDomEnv();
-const { render, fireEvent, waitFor } = await import("@testing-library/react");
+const { render: rtlRender, fireEvent, waitFor } = await import("@testing-library/react");
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(ui: React.ReactNode) {
+  return rtlRender(ui, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 
 const mocks = {
   activeChat: null as null | { id: string; activeBranchId?: string; insightsObjectiveState: ObjectiveState },
@@ -164,7 +169,7 @@ describe("ObjectiveConfig (INS-5)", () => {
   it("renders the empty state and still allows creating the first task manually", () => {
     withState(EMPTY);
     mocks.addObjectiveTaskAction.mockResolvedValue(undefined);
-    const { getByText, getByPlaceholderText } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText, getByPlaceholderText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     expect(getByText("obj_empty_title")).toBeTruthy();
     const input = getByPlaceholderText("obj_add_task_placeholder");
     fireEvent.change(input, { target: { value: "Start manually" } });
@@ -199,7 +204,7 @@ describe("ObjectiveConfig (INS-5)", () => {
         { id: "t3", description: "Find the cave", status: "pending" },
       ],
     });
-    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     // Task descriptions render (the active/pending ones as buttons, completed as a strikethrough button).
     expect(getByText("Ask the innkeeper")).toBeTruthy();
     expect(getByText("Enter the forest")).toBeTruthy();
@@ -211,7 +216,7 @@ describe("ObjectiveConfig (INS-5)", () => {
   it("switches to goals mode through the shared segmented control", () => {
     withState(EMPTY);
     mocks.setObjectiveModeAction.mockResolvedValue(undefined);
-    const { getByRole } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByRole } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     fireEvent.click(getByRole("radio", { name: "obj_mode_goals" }));
     expect(mocks.setObjectiveModeAction).toHaveBeenCalledWith("chat_1", "goals");
   });
@@ -231,7 +236,7 @@ describe("ObjectiveConfig (INS-5)", () => {
     mocks.updateObjectiveShortTermGoalAction.mockResolvedValue(undefined);
     mocks.deleteObjectiveShortTermGoalAction.mockResolvedValue(undefined);
     mocks.selectObjectiveShortTermGoalAction.mockResolvedValue(undefined);
-    const view = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const view = render(<ObjectiveConfig chatId={CHAT_ID} />);
 
     expect(view.getByText("obj_long_term_label")).toBeTruthy();
     expect(view.getByText("Reach the gate")).toBeTruthy();
@@ -246,7 +251,7 @@ describe("ObjectiveConfig (INS-5)", () => {
     expect(mocks.addObjectiveShortTermGoalAction).toHaveBeenCalledWith("chat_1", "Secure supplies");
 
     // Status controls: long-term, active short-term, pending short-term. Pending click selects it.
-    fireEvent.click(view.getAllByTitle("obj_cycle_status")[2]!);
+    fireEvent.click(view.getAllByLabelText("obj_cycle_status")[2]!);
     expect(mocks.selectObjectiveShortTermGoalAction).toHaveBeenCalledWith("chat_1", "s2");
 
     fireEvent.click(view.getByText("Reach the gate"));
@@ -255,14 +260,14 @@ describe("ObjectiveConfig (INS-5)", () => {
     fireEvent.blur(shortInput);
     expect(mocks.updateObjectiveShortTermGoalAction).toHaveBeenCalledWith("chat_1", "s1", { description: "Reach the eastern gate" });
 
-    fireEvent.click(view.getAllByTitle("obj_delete_short")[0]!);
+    fireEvent.click(view.getAllByLabelText("obj_delete_short")[0]!);
     expect(mocks.deleteObjectiveShortTermGoalAction).toHaveBeenCalledWith("chat_1", "s1");
   });
 
   it("clicking Generate dispatches generateObjectiveTasksAction", () => {
     withState(EMPTY);
     mocks.generateObjectiveTasksAction.mockResolvedValue(undefined);
-    const { getByText } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     fireEvent.click(getByText("obj_generate_button"));
     expect(mocks.generateObjectiveTasksAction).toHaveBeenCalledWith("chat_1", expect.any(AbortSignal));
   });
@@ -276,7 +281,7 @@ describe("ObjectiveConfig (INS-5)", () => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     });
-    const { getByText } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
 
     fireEvent.click(getByText("obj_generate_button"));
     fireEvent.click(getByText("obj_stop_button"));
@@ -294,7 +299,7 @@ describe("ObjectiveConfig (INS-5)", () => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     });
-    const view = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const view = render(<ObjectiveConfig chatId={CHAT_ID} />);
     fireEvent.click(view.getByText("obj_generate_button"));
 
     view.unmount();
@@ -310,17 +315,17 @@ describe("ObjectiveConfig (INS-5)", () => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     });
-    const view = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const view = render(<ObjectiveConfig chatId={CHAT_ID} />);
     fireEvent.click(view.getByText("obj_generate_button"));
 
-    view.rerender(<ObjectiveConfig chatId={"chat_2" as never} />);
+    view.rerender(<ObjectiveConfig chatId={brandId<ChatId>("chat_2")} />);
     expect(receivedSignal?.aborted).toBe(true);
   });
 
   it("typing + Enter in the add-task field dispatches addObjectiveTaskAction", () => {
     withState({ ...EMPTY, tasks: [{ id: "t1", description: "First", status: "pending" }] });
     mocks.addObjectiveTaskAction.mockResolvedValue(undefined);
-    const { getByPlaceholderText } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByPlaceholderText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     const input = getByPlaceholderText("obj_add_task_placeholder");
     fireEvent.change(input, { target: { value: "Climb the tower" } });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -330,7 +335,7 @@ describe("ObjectiveConfig (INS-5)", () => {
   it("clicking a task description to edit + blur dispatches updateObjectiveTaskAction", () => {
     withState({ ...EMPTY, tasks: [{ id: "t1", description: "Open the gate", status: "active" }] });
     mocks.updateObjectiveTaskAction.mockResolvedValue(undefined);
-    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     // Click the task text (a <button>) to enter edit mode → reveals an <input>.
     fireEvent.click(getByText("Open the gate"));
     const input = getByDisplayValue("Open the gate") as HTMLInputElement;
@@ -339,11 +344,24 @@ describe("ObjectiveConfig (INS-5)", () => {
     expect(mocks.updateObjectiveTaskAction).toHaveBeenCalledWith("chat_1", "t1", { description: "Open the heavy gate" });
   });
 
+  it("shows the status and edit hints while preserving named actions", async () => {
+    withState({ ...EMPTY, tasks: [{ id: "t1", description: "A task", status: "active" }] });
+    const view = render(<ObjectiveConfig chatId={CHAT_ID} />);
+    const dot = view.getByLabelText("obj_cycle_status");
+    expect(dot.hasAttribute("title")).toBe(false);
+    fireEvent.pointerMove(dot, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("obj_cycle_status");
+    view.unmount();
+    const editView = render(<ObjectiveConfig chatId={CHAT_ID} />);
+    fireEvent.pointerMove(editView.getByText("A task"), { pointerType: "mouse" });
+    expect((await editView.findByRole("tooltip")).textContent).toBe("obj_edit_task");
+  });
+
   it("clicking the status dot cycles the status (active → completed)", () => {
     withState({ ...EMPTY, tasks: [{ id: "t1", description: "A task", status: "active" }] });
     mocks.updateObjectiveTaskAction.mockResolvedValue(undefined);
-    const { getByTitle } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
-    fireEvent.click(getByTitle("obj_cycle_status"));
+    const { getByLabelText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
+    fireEvent.click(getByLabelText("obj_cycle_status"));
     expect(mocks.updateObjectiveTaskAction).toHaveBeenCalledWith("chat_1", "t1", { status: "completed" });
   });
 
@@ -356,8 +374,8 @@ describe("ObjectiveConfig (INS-5)", () => {
       ],
     });
     mocks.reorderObjectiveTasksAction.mockResolvedValue(undefined);
-    const { getAllByTitle } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
-    const moveUpButtons = getAllByTitle("obj_move_task_up");
+    const { getAllByLabelText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
+    const moveUpButtons = getAllByLabelText("obj_move_task_up");
     expect((moveUpButtons[0] as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(moveUpButtons[1]);
     expect(mocks.reorderObjectiveTasksAction).toHaveBeenCalledWith("chat_1", ["t2", "t1"]);
@@ -366,7 +384,7 @@ describe("ObjectiveConfig (INS-5)", () => {
   it("saves contextWindow and exposes the injection prompt in Advanced config", () => {
     withState({ ...EMPTY, injectPrompt: "CUSTOM-INJECT" });
     mocks.updateObjectiveConfigAction.mockResolvedValue(undefined);
-    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByText, getByDisplayValue } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     fireEvent.click(getByText("obj_advanced_label"));
 
     const contextInput = getByDisplayValue("10") as HTMLInputElement;
@@ -383,8 +401,8 @@ describe("ObjectiveConfig (INS-5)", () => {
   it("hovering + clicking delete dispatches deleteObjectiveTaskAction", () => {
     withState({ ...EMPTY, tasks: [{ id: "t1", description: "A task", status: "pending" }] });
     mocks.deleteObjectiveTaskAction.mockResolvedValue(undefined);
-    const { getByTitle } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
-    const deleteButton = getByTitle("obj_delete_task");
+    const { getByLabelText } = render(<ObjectiveConfig chatId={CHAT_ID} />);
+    const deleteButton = getByLabelText("obj_delete_task");
     const classes = deleteButton.className.split(/\s+/);
     expect(classes).not.toContain("opacity-0");
     expect(classes).toContain("md:opacity-0");
@@ -397,7 +415,7 @@ describe("ObjectiveConfig (INS-5)", () => {
     // useChatModel defaults to true (EMPTY); turning it off pins a separate model.
     withState(EMPTY);
     mocks.updateObjectiveConfigAction.mockResolvedValue(undefined);
-    const { getByRole } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByRole } = render(<ObjectiveConfig chatId={CHAT_ID} />);
     // The single switch in ObjectiveConfig is the ModelSelector's useChatModel toggle.
     fireEvent.click(getByRole("switch"));
     expect(mocks.updateObjectiveConfigAction).toHaveBeenCalledWith("chat_1", { useChatModel: false });
@@ -405,7 +423,7 @@ describe("ObjectiveConfig (INS-5)", () => {
 
   it("locks both dropdowns and the pin while using the chat model", async () => {
     withState({ ...EMPTY, model: "gpt-mini" });
-    const { getByRole, getByTitle } = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const { getByRole } = render(<ObjectiveConfig chatId={CHAT_ID} />);
 
     const providerDropdown = getByRole("button", { name: /Active/ });
     await waitFor(() => expect(getByRole("button", { name: /GPT Active/ })).toBeTruthy());
@@ -413,7 +431,7 @@ describe("ObjectiveConfig (INS-5)", () => {
 
     expect(providerDropdown.className).toContain("opacity-40");
     expect(modelDropdown.className).toContain("opacity-40");
-    expect((getByTitle("obj_model_unpin") as HTMLButtonElement).disabled).toBe(true);
+    expect((getByRole("button", { name: "obj_model_unpin" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   // MUI-W3 (MOBILE_UI_DEFECTS_REPORT step 10): the Objective model picker row
@@ -422,7 +440,7 @@ describe("ObjectiveConfig (INS-5)", () => {
   // unchanged (max-md only ADDS a rule).
   it("max-md: the provider/model picker row is a single full-width column", () => {
     withState(EMPTY);
-    const view = render(<ObjectiveConfig chatId={"chat_1" as never} />);
+    const view = render(<ObjectiveConfig chatId={CHAT_ID} />);
     const pickerRow = view.getByRole("button", { name: /^Active$/ }).parentElement!;
     expect(pickerRow.className).toContain("grid-cols-2");
     expect(pickerRow.className).toContain("max-md:grid-cols-1");
@@ -462,7 +480,7 @@ beforeEach(() => {
   planGetUrls.length = 0;
   holdPlanGets = false;
   heldPlanGets.length = 0;
-  globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+  globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
     const url = String(input);
     if (!url.includes("/plan")) {
       return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
@@ -479,7 +497,7 @@ beforeEach(() => {
       JSON.stringify({ plan: plansByBranch.get(branchId) ?? planOf([]) }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
-  }) as unknown as typeof fetch;
+  });
 });
 
 afterAll(() => {
@@ -517,7 +535,7 @@ describe("ObjectiveConfig — under a story plan (DR-13 §8)", () => {
     // The check control and the status dots stay — statuses flow back into
     // the plan (R2), so cycling stays a tracker action under the plan.
     expect(view.getByText("obj_check_button")).toBeTruthy();
-    fireEvent.click(view.getAllByTitle("obj_cycle_status")[1]!);
+    fireEvent.click(view.getAllByLabelText("obj_cycle_status")[1]!);
     expect(mocks.updateObjectiveShortTermGoalAction).toHaveBeenCalledWith("chat_1", "ev2", { status: "completed" });
   });
 

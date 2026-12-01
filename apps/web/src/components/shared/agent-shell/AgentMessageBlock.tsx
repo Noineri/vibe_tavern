@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { cn } from "../../../lib/cn.js";
 import { Markdown } from "../../../lib/markdown.js";
 import { AgentStreamingMarkdown } from "./agent-streaming-markdown.js";
@@ -13,8 +13,12 @@ import type { AgentMessageAction, AgentMessageMarkup } from "../../../lib/agent-
 import { AttachmentGrid } from "../../chat/AttachmentGrid.js";
 import { PENDING_USER_MESSAGE_ID } from "./agent-synthetic-message.js";
 import { AgentFileAttachment } from "./agent-file-attachment.js";
+import { AgentPromptAttachment } from "./agent-prompt-attachment.js";
 import { agentLightboxActions } from "./agent-lightbox-actions.js";
 import { useAgentAttachmentActions } from "./agent-attachment-actions-context.js";
+import { useOptionalAgentFeedRowUiState } from "./agent-feed-ui-state.js";
+import { agentFeedMessageUnitId } from "./agent-feed-window.js";
+import { SidechatQuoteSource } from "../../chat/sidechat/sidechat-quote-source.js";
 
 /**
  * One experience-copilot message bubble (ER-11c). Props-driven presentation:
@@ -85,6 +89,9 @@ export interface AgentMessageBlockProps {
    *  message, so the settle handover renders byte-identically to before
    *  this unit (AP-29). */
   isStreaming?: boolean;
+  /** Explicit persisted/current sidechat authority from the history producer;
+   * never supplied to optimistic/live rows, even a closed streaming chunk. */
+  quoteSource?: { label: string; isCurrent: () => boolean };
 }
 
 export const AgentMessageBlock = memo(function AgentMessageBlock({
@@ -99,13 +106,45 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   onEditAssistant,
   isBusy = false,
   isStreaming = false,
+  quoteSource,
 }: AgentMessageBlockProps) {
   // AP-12: block-local editing state — the draft itself lives in
   // `AgentEditMessage` (local useState; the agent shell has no chat store
   // seam). Unconditional hooks: the digest/empty early returns below must
   // stay AFTER them.
-  const [editing, setEditing] = useState(false);
-  useEffect(() => { if (isBusy) setEditing(false); }, [isBusy]);
+  // AFP-4: when a feed session provider wraps the tree, "editor open" is the
+  // retained entry's `draft` field (keyed `msg:<id>`) and its VALUE is the
+  // retained text — a dirty inline draft survives virtual unmount and a
+  // settle refetch never replaces it with server text. Without a provider
+  // the local fallback below is byte-identical to the pre-AFP-4 path.
+  const row = useOptionalAgentFeedRowUiState(agentFeedMessageUnitId(message.id));
+  const retainedDraft = row?.entry.draft;
+  const setRetainedDraft = row?.setDraft;
+  const [editingLocal, setEditingLocal] = useState(false);
+  const editing = row !== null ? retainedDraft !== undefined : editingLocal;
+  const editingRef = useRef(editing); editingRef.current = editing;
+  const openEditor = () => {
+    editingRef.current = true;
+    if (setRetainedDraft !== undefined) setRetainedDraft(message.content);
+    else setEditingLocal(true);
+  };
+  const closeEditor = () => {
+    editingRef.current = false;
+    if (setRetainedDraft !== undefined) setRetainedDraft(undefined);
+    else setEditingLocal(false);
+  };
+  useEffect(() => {
+    if (!isBusy) return;
+    setEditingLocal(false);
+    // AP-12 busy rule: a stream started elsewhere closes an open editor —
+    // the retained draft drops with it (a later remount never resurrects it).
+    setRetainedDraft?.(undefined);
+  }, [isBusy, setRetainedDraft]);
+  // The retained editor's draft binding (present exactly while the retained
+  // editor is open under a provider).
+  const retainedDraftBinding = row !== null && retainedDraft !== undefined
+    ? { value: retainedDraft, onChange: (value: string) => { setRetainedDraft?.(value); } }
+    : undefined;
   // CA-4g2: the lightbox's actions for PERSISTED user rows — the agent
   // builder over the CA-4f context. The pending row renders view-only (the
   // menu-less rule of every pending surface), so no actions there.
@@ -123,13 +162,19 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   const isUser = message.role === "user";
   const attachments = message.attachments;
   const hasAttachments = attachments !== undefined && attachments.length > 0;
+  const promptAttachments = isUser ? message.promptAttachments ?? [] : [];
 
   // Tool-call carrier assistant turns have empty `content`; their activity is
   // surfaced inline by the message list (`CopilotActivityCard`), so render
   // nothing here (a zero-height bubble would be visually orphaned). CA-4f: a
   // message WITH attachments is never hidden — an attachment-only user row
   // still renders its chips.
-  if (message.content.trim().length === 0 && !hasAttachments) return null;
+  if (message.content.trim().length === 0 && !hasAttachments && promptAttachments.length === 0) return null;
+  const promptAttachmentGrid = promptAttachments.length > 0 ? (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {promptAttachments.map((attachment, index) => <AgentPromptAttachment key={`${attachment.presetId}-${index}`} attachment={attachment} />)}
+    </div>
+  ) : null;
 
   // CA-4f: the sent-attachment grid under the text. The grid gets NO
   // `messageId` — that prop turns on the RP lightbox's chat-route controls;
@@ -141,7 +186,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
       attachments={attachments}
       renderFile={message.id === PENDING_USER_MESSAGE_ID
         ? undefined
-        : (att) => <AgentFileAttachment attachment={att} messageId={message.id} />}
+        : (att) => <AgentFileAttachment key={att.id || att.assetId} attachment={att} messageId={message.id} />}
       imageActions={attachmentCtx !== null && message.id !== PENDING_USER_MESSAGE_ID
         ? agentLightboxActions(attachmentCtx, message.id)
         : undefined}
@@ -162,7 +207,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
       ? {
         labelKey: "edit",
         icon: Icons.Edit,
-        onSelect: () => setEditing(true),
+        onSelect: openEditor,
         testId: "copilot-assistant-edit",
       }
       : undefined;
@@ -183,21 +228,25 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
   // AP-2: the host markup resolves to the Markdown variant ONCE here — the
   // streaming arm below consumes it pre-resolved (one derivation).
   const markdownVariant = messageMarkup === "rp-colors" ? "agent-rp" : "agent-plain";
+  const renderedText = isStreaming ? <AgentStreamingMarkdown text={message.content} variant={markdownVariant} />
+    : <Markdown text={message.content} variant={markdownVariant} />;
   const body = (
     <div translate="yes" className="font-ui text-[calc(var(--ui-fs)-1px)] leading-[1.5] text-msg-t1 [overflow-wrap:anywhere] [&_.md-pre]:[overflow-wrap:normal]">
       {/* overflow-wrap:anywhere — long unbreakable inline tokens (inline
        * code, paths, ids) wrap instead of spilling past the bubble edge.
-       * Reset inside .md-pre: fenced code keeps its own overflow-x:auto
-       * internal scroll with preserved indentation (lib/markdown contract).
-       * AP-2: no em override here — the agent-rp / agent-plain Markdown
-       * variants own `em` (RP colors vs plain typography). LAG-4: a live
-       * streaming bubble swaps in the block-split renderer; every other
-       * body renders the single-`Markdown` path exactly as before. */}
-      {isStreaming ? (
-        <AgentStreamingMarkdown text={message.content} variant={markdownVariant} />
-      ) : (
-        <Markdown text={message.content} variant={markdownVariant} />
-      )}
+       * Reset inside .md-pre: fenced LANGUAGE code keeps its own
+       * horizontal-only scroll with preserved indentation on the shared
+       * thin ScrollArea lane (lib/markdown contract, CNR-8c; text/plain
+       * and unlabeled blocks wrap). AP-2: no em override here — the
+       * agent-rp / agent-plain Markdown variants own `em` (RP colors vs
+       * plain typography). LAG-4: a live streaming bubble swaps in the
+       * block-split renderer; every other body renders the single-`Markdown`
+       * path exactly as before. */}
+      {quoteSource !== undefined && !editing && !isStreaming && (isUser || message.role === "assistant") && message.content.trim() ? (
+        <SidechatQuoteSource version={message} label={quoteSource.label}
+          source={{ kind: "sidechat", threadId: message.threadId, messageId: message.id }}
+          isCurrent={() => !editingRef.current && quoteSource.isCurrent()}>{renderedText}</SidechatQuoteSource>
+      ) : renderedText}
     </div>
   );
 
@@ -221,6 +270,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
         >
           {body}
           {attachmentGrid}
+          {promptAttachmentGrid}
         </div>
       </div>
     );
@@ -236,7 +286,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
       ? {
         labelKey: "edit",
         icon: Icons.Edit,
-        onSelect: () => setEditing(true),
+        onSelect: openEditor,
         testId: "copilot-turn-edit",
       }
       : undefined;
@@ -249,11 +299,13 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
       <div className="flex min-w-0 flex-col items-end group" data-role={message.role}>
         <AgentEditMessage
           initialText={message.content}
+          retainedDraft={retainedDraftBinding}
           isBusy={isBusy}
-          onSubmit={(content) => { setEditing(false); onEditLast(content); }}
-          onCancel={() => setEditing(false)}
+          onSubmit={(content) => { closeEditor(); onEditLast(content); }}
+          onCancel={closeEditor}
         />
         {attachmentGrid}
+        {promptAttachmentGrid}
       </div>
     );
   }
@@ -275,11 +327,12 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
           layout="assistant"
           submitLabelKey="save"
           initialText={message.content}
+          retainedDraft={retainedDraftBinding}
           isBusy={isBusy}
           onSubmit={(content) => {
-            void onEditAssistant(message.id, content).then((ok) => { if (ok) setEditing(false); });
+            void onEditAssistant(message.id, content).then((ok) => { if (ok) closeEditor(); });
           }}
-          onCancel={() => setEditing(false)}
+          onCancel={closeEditor}
         />
       </div>
     );
@@ -299,6 +352,7 @@ export const AgentMessageBlock = memo(function AgentMessageBlock({
         >
           {body}
           {attachmentGrid}
+          {promptAttachmentGrid}
         </div>
         <MessageActionRow actions={userRowActions} text={message.content} />
       </div>
@@ -365,7 +419,6 @@ function MessageActionRow({ actions, text }: { actions: AgentMessageAction[]; te
                 <button
                   type="button"
                   aria-label={label}
-                  title={label}
                   data-testid={action.testId}
                   className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-lg text-t3 active:bg-s2 [&_svg]:h-5 [&_svg]:w-5"
                   onClick={() => action.onSelect(text)}

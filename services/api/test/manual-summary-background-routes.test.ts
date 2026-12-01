@@ -1,4 +1,7 @@
 /** BR-1d: real routes/adapter/service/SQLite; only the provider executor is injected. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { manualSummaryRunStateSchema, manualSummaryStopResponseSchema } from "@vibe-tavern/api-contracts";
@@ -13,6 +16,7 @@ import type { ProviderProfileService } from "../src/domain/providers/provider-pr
 import type { AssetService } from "../src/domain/asset/asset-service.js";
 import type { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError, providerError } from "../src/shared/errors.js";
+import { makeProviderProfilesFixture, makeProviderProfileRow } from "./copilot-test-builders.js";
 
 type Execute = typeof nonstreamingProviderExecute;
 function deferred<T>() {
@@ -35,7 +39,10 @@ function gate() {
 }
 
 async function setup(execute: Execute = async () => result()) {
-  const stores = await createStoreContainer(":memory:");
+  // TS-6: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-manual-summary-routes-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
   async function createChat(name: string) {
@@ -50,10 +57,16 @@ async function setup(execute: Execute = async () => result()) {
   const events = new EventBus();
   const notifications: ChatNotification[] = [];
   events.on("chat.notification", (notification) => { notifications.push(notification); });
-  const profiles = {
-    getProviderProfile: async (id: string) => id === "profile" ? { id, providerPreset: "openai", defaultModel: "summary-model", bindPerModel: false } : null,
-    getProviderModelSettings: async () => null,
-  } as unknown as ProviderProfileService;
+  const profiles = makeProviderProfilesFixture(
+    {
+      getProviderProfile: async (id: string) =>
+        id === "profile"
+          ? makeProviderProfileRow({ id, providerPreset: "openai", defaultModel: "summary-model", bindPerModel: false })
+          : null,
+      getProviderModelSettings: async () => null,
+    },
+    "ProviderProfileService (manual-summary-background-routes)",
+  );
   const service = new ChatSummaryService(stores, runtime, profiles, events, execute);
   const adapter = new ChatAdapter(stores, runtime, {} as LiveChatOrchestrator, service, profiles, {} as AssetService, async () => null);
   const app = createChatRoutes(adapter);
@@ -67,7 +80,7 @@ async function setup(execute: Execute = async () => result()) {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal,
     });
   }
-  return { stores, runtime, chat, events, notifications, service, adapter, app, input, path, start, createChat };
+  return { stores, runtime, chat, events, notifications, service, adapter, app, input, path, start, createChat, dataRoot };
 }
 
 describe("manual summary routes", () => {
@@ -262,5 +275,19 @@ describe("manual summary routes", () => {
     manual.release.resolve(result());
     expect((await pending).status).toBe(200);
     expect(await h.stores.chatSummaries.listByChatBranch(h.chat.id, h.chat.activeBranchId)).toHaveLength(2);
+  });
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-6)", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts6-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

@@ -5,15 +5,22 @@
  * a description exists (the description is only consulted on the non-vision
  * path). This asymmetry is what makes vision/non-vision model switching safe:
  *
- *  • Vision primary  → images are sent as ImageParts (pixels). The
- *    fallback-vision model describes them IN PARALLEL via the executor so a
- *    future non-vision reroll can ingest them as text. On the vision path the
+ *  • Vision primary  → images are sent as ImageParts (pixels). Under the
+ *    Always mode (or the legacy unset setting) a description is ALSO generated
+ *    in parallel for a future non-vision reroll, but on the vision path the
  *    description is intentionally ignored — the vision model wants pixels.
- *  • Non-vision primary → the executor describes the image FIRST (via the
- *    configured fallback-vision model), then this gate sends only the textual
- *    description. A raw undescribed image reaching the non-vision path means
- *    no fallback was configured → VisionNotSupportedError on the current turn,
- *    or a text note for an earlier message (CA-1g).
+ *  • Non-vision primary → the image must have been described first (by the
+ *    configured description target — the profile's own visionModel while the
+ *    global setting is unset, or the adopted global target since NI-31); this
+ *    gate sends only the textual description. A raw undescribed image reaching
+ *    the non-vision path means no route could deliver it →
+ *    VisionNotSupportedError on the current turn (with the policy's honest
+ *    reason when the gate config carries one), or a text note for an earlier
+ *    message (CA-1g).
+ *
+ * The catalog's image capability badge stays an IMAGE fact: videos follow the
+ * established image route unchanged, and nothing here infers video support
+ * from that badge (NI-31).
  *
  * `describeAttachments` (the parallel/first describe step) lives here too; the
  * executor calls it and persists descriptions before/assembling each turn.
@@ -25,6 +32,7 @@ import { isTextMime, log } from "@vibe-tavern/domain";
 import type { ImagePart, TextPart } from "ai";
 import type { SdkMessage } from "./provider-executor-utils.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
+import type { ImageUnavailableReason } from "../../domain/providers/image-description-target.js";
 import { prepareImageForVision } from "../../shared/image-compress.js";
 import { VoiceTranscribeUnavailableError } from "./stt-gate.js";
 import type { AppDb } from "@vibe-tavern/db";
@@ -80,7 +88,21 @@ export interface VisionGateConfig {
   hasVision: boolean;
   /** Vision model slug from the same provider profile (or null if not configured). */
   visionModel: string | null;
+  /** NI-31 policy context, set only for adopted image-description settings:
+   *  why a raw image cannot be delivered by an allowed route. The current-turn
+   *  raw-image error then explains the real reason instead of the legacy
+   *  configuration claim; the established history-note text is unaffected.
+   *  Absent (the legacy unset setting) keeps the exact legacy message. */
+  unavailableReason?: ImageUnavailableReason;
 }
+
+/** The policy reasons' honest copy (NI-31) — rendered next to the error class
+ *  that has always owned this message. Each explains before anything drops. */
+const UNAVAILABLE_REASON_TEXT: Record<ImageUnavailableReason["kind"], string> = {
+  manual_only: "Image descriptions are set to Manual only, so the attachment was not described automatically.",
+  no_target: "No image-description model is available, so the attachment was not described automatically.",
+  unknown_capability: "The active model's image support is unknown, so the attachment was not described automatically.",
+};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -88,18 +110,25 @@ export interface VisionGateConfig {
 
 /**
  * Thrown when image/video attachments are present but the model cannot process
- * them and no vision fallback model is configured.
+ * them and no description could be generated for them.
  *
- * Caught by the route handler and returned as HTTP 422.
+ * Caught by the route handler and returned as HTTP 422. The `reason` variant
+ * (NI-31) carries the image-description policy's honest explanation; without
+ * one the legacy message stays byte-identical.
  */
 export class VisionNotSupportedError extends Error {
   constructor(
     public readonly attachmentNames: string[],
+    reason?: ImageUnavailableReason,
   ) {
     super(
-      `Cannot process images: the active model does not support vision ` +
-      `and no vision model is configured in this provider profile. ` +
-      `Attached: ${attachmentNames.join(", ")}`,
+      reason
+        ? `Cannot process images: ${UNAVAILABLE_REASON_TEXT[reason.kind]} ` +
+          `Describe it manually or exclude it from the prompt. ` +
+          `Attached: ${attachmentNames.join(", ")}`
+        : `Cannot process images: the active model does not support vision ` +
+          `and no vision model is configured in this provider profile. ` +
+          `Attached: ${attachmentNames.join(", ")}`,
     );
     this.name = "VisionNotSupportedError";
   }
@@ -288,8 +317,9 @@ export async function resolveMultimodalContent(
 
   if (rawImages.length > 0) {
     if (options.unseenImagePolicy !== "note") {
-      // The current turn still gets the honest configuration error.
-      throw new VisionNotSupportedError(rawImages.map((a) => a.name));
+      // The current turn gets the honest error: the policy's real reason when
+      // one is configured, the legacy configuration claim otherwise.
+      throw new VisionNotSupportedError(rawImages.map((a) => a.name), gate.unavailableReason);
     }
     log.tag("vision-gate").warn("Undescribed history media replaced with notes: %s", rawImages.map((a) => a.name).join(", "));
     for (const att of rawImages) {
@@ -305,11 +335,16 @@ export async function resolveMultimodalContent(
 // ---------------------------------------------------------------------------
 
 /**
- * Describe image/video attachments using a vision fallback model.
+ * Describe image/video attachments using the resolved description model.
  * Returns a map of attachmentId → description text.
  *
- * Called by the executor when attachments are present and a visionModel
- * is configured — regardless of whether the primary model has vision.
+ * Called by the executor when the image-description policy allows a describe
+ * and uncaptioned attachments are present. `profile` is the RESOLVED target
+ * profile — the sending profile's own visionModel while the global setting is
+ * unset, or the adopted global target's profile since NI-31 — so the model
+ * resolves through the target's own protocol and credentials, and `fetch`
+ * (already resolved for that same profile by the caller) carries the target's
+ * own proxy.
  */
 export async function describeAttachments(
   attachments: Attachment[],

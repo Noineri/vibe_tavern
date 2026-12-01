@@ -46,7 +46,7 @@
  */
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { SCRIPT_KIND, type DiceActorSnapshot, type RandomSource } from "@vibe-tavern/domain";
 // Deep import: `script-safety.ts` is deliberately not re-exported from the
@@ -180,6 +180,10 @@ let SURFACE_MEMBER_NAMES: ReadonlySet<string> = new Set();
 let SCRIPT_SERVED_TOOLS: ReadonlySet<string> = new Set();
 let SCRIPT_BASE_VOCAB: ReadonlySet<string> = new Set();
 let SIDECHAT_BASE_VOCAB: ReadonlySet<string> = new Set();
+// TS-5: the beforeAll tool-derivation container and its unique data root —
+// even an inert one-argument container scanned the shared workspace data tree.
+let ACHIEVABILITY_STORES: Awaited<ReturnType<typeof createStoreContainer>> | undefined;
+let ACHIEVABILITY_DATA_ROOT: string | undefined;
 /** The sidechat's served tools — the plan names this export as the source. */
 const SIDECHAT_SERVED_TOOLS: ReadonlySet<string> = new Set(SIDECHAT_OOC_TOOL_KEYS);
 
@@ -490,7 +494,9 @@ beforeAll(async () => {
 
   // The script kind's FULL served set, from the real tool builder (a store
   // container is required by the builder's signature; nothing is executed).
-  const stores = await createStoreContainer(":memory:");
+  ACHIEVABILITY_DATA_ROOT = await mkdtemp(join(tmpdir(), "vt-builtin-skill-achievability-"));
+  const stores = await createStoreContainer(":memory:", ACHIEVABILITY_DATA_ROOT);
+  ACHIEVABILITY_STORES = stores;
   SCRIPT_SERVED_TOOLS = new Set(Object.keys(buildScriptAgentTools({ scriptId: "achievability-probe", codeTrusted: false, stores })));
 
   SCRIPT_BASE_VOCAB = snakeTokensOf(await Bun.file(join(API_ASSETS_DIR, getServicePromptAssetFile("script_agent_base"))).text());
@@ -532,6 +538,21 @@ describe("built-in skill achievability guard (BS-1)", () => {
 
     expect(await checkSkillsRoot(scriptRoot, "script")).toEqual([]);
     expect(await checkSkillsRoot(sidechatRoot, "sidechat")).toEqual([]);
+  });
+
+  test("the beforeAll stores fixture owns a unique data root, isolated from the workspace tree (TS-5)", async () => {
+    const first = ACHIEVABILITY_STORES!;
+    expect(first.content.fileStore.dataRoot).toBe(resolve(ACHIEVABILITY_DATA_ROOT!));
+    const otherRoot = await mkdtemp(join(tmpdir(), "vt-builtin-skill-achievability-"));
+    const other = await createStoreContainer(":memory:", otherRoot);
+    expect(other.content.fileStore.dataRoot).not.toBe(first.content.fileStore.dataRoot);
+    const markerName = `ts5-${basename(otherRoot)}.txt`;
+    const marker = first.content.fileStore.resolvePath("personas", markerName);
+    await first.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const otherMarker = other.content.fileStore.resolvePath("personas", markerName);
+    expect(await other.content.fileStore.pathExists(otherMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 
   // ── Rule self-tests: one failing fixture per rule ──

@@ -11,6 +11,7 @@
 import { beforeAll, describe, it, expect, mock } from "bun:test";
 import React from "react";
 import { brandId, type DiceRollId, type DiceRollSnapshot } from "@vibe-tavern/domain";
+import type { MessageMetaContext } from "../../../lib/message-meta-registry.js";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 
@@ -51,9 +52,14 @@ mock.module("../../../hooks/use-mobile.js", () => ({ ...realMobileHook, useIsMob
 let DiceRollsBadge: typeof import("./dice-rolls.js").DiceRollsBadge;
 let DiceRollDetailContent: typeof import("./dice-rolls.js").DiceRollDetailContent;
 let diceRollsMetaDescriptor: typeof import("./dice-rolls.js").diceRollsMetaDescriptor;
-let render: typeof import("@testing-library/react").render;
+let rtlRender: typeof import("@testing-library/react").render;
+let fireEvent: typeof import("@testing-library/react").fireEvent;
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(node: React.ReactNode) {
+  return rtlRender(node, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 beforeAll(async () => {
-	({ render } = await import("@testing-library/react"));
+	({ render: rtlRender, fireEvent } = await import("@testing-library/react"));
 	({ DiceRollsBadge, DiceRollDetailContent, diceRollsMetaDescriptor } = await import("./dice-rolls.js"));
 });
 
@@ -82,6 +88,26 @@ function makeRoll(overrides: Partial<DiceRollSnapshot> = {}): DiceRollSnapshot {
   };
 }
 
+/** Complete descriptor context around a roll set. The badge reads ONLY
+ *  ctx.diceRolls (the file header's structural invariant), so the identity
+ *  members are inert here — they mirror the committed user-message context
+ *  the registry hands this user-gated descriptor. */
+function metaCtx(diceRolls: DiceRollSnapshot[]): MessageMetaContext {
+  return {
+    chatId: "c1",
+    messageId: "m1",
+    messageRole: "user",
+    variant: null,
+    variantIndex: 0,
+    isStreaming: false,
+    isCoauthorTurn: false,
+    presetName: null,
+    tokenCount: 0,
+    createdAt: "2026-07-22T10:00:00Z",
+    diceRolls,
+  };
+}
+
 describe("DICE-F10 dice-rolls meta descriptor", () => {
   it("is role-gated to user messages", () => {
     expect(diceRollsMetaDescriptor.roles).toEqual(["user"]);
@@ -89,13 +115,13 @@ describe("DICE-F10 dice-rolls meta descriptor", () => {
 
   it("is visible only when the message carries rolls (assistant/system never)", () => {
     const vis = diceRollsMetaDescriptor.visible!;
-    expect(vis({ diceRolls: [] } as never)).toBe(false);
-    expect(vis({ diceRolls: [makeRoll()] } as never)).toBe(true);
+    expect(vis(metaCtx([]))).toBe(false);
+    expect(vis(metaCtx([makeRoll()]))).toBe(true);
   });
 
   it("render returns a badge bound to the message's rolls (check label surfaces)", () => {
     const roll = makeRoll({ checkLabel: "Perception" });
-    const node = diceRollsMetaDescriptor.render!({ diceRolls: [roll] } as never) as React.ReactElement;
+    const node = diceRollsMetaDescriptor.render!(metaCtx([roll])) as React.ReactElement;
     const { container } = render(node);
     expect(container.textContent).toContain("Perception");
   });
@@ -160,12 +186,13 @@ describe("DICE-F10 DiceRollDetailContent — read-only historical truth", () => 
     expect(text).toContain("9"); // attempt total
   });
 
-  it("renders the captured-revision tooltip on the actor/script line", () => {
+  it("renders the captured-revision tooltip on the actor/script line", async () => {
     const roll = makeRoll({ scriptRevision: 7 });
-    const { container } = render(<DiceRollDetailContent rolls={[roll]} />);
-    const line = container.querySelector('[title]')!;
-    expect(line.getAttribute("title")).toContain("captured r7");
-    expect(line.getAttribute("title")).toContain("7");
+    const view = render(<DiceRollDetailContent rolls={[roll]} />);
+    fireEvent.pointerMove(view.getByText("Hero · Fate Die"), { pointerType: "mouse" });
+    const hint = await view.findByRole("tooltip");
+    expect(hint.textContent).toContain("captured r7");
+    expect(hint.textContent).toContain("7");
   });
 
   it("renders multiple rolls as independent cards", () => {
@@ -179,6 +206,18 @@ describe("DICE-F10 DiceRollDetailContent — read-only historical truth", () => 
     expect(text).toContain("Aim");
     expect(text).toContain("5");
     expect(text).toContain("18");
+  });
+
+  it("rides the shared thin scroll lane with the 70vh cap on the root (CNR-8p)", () => {
+    const { container } = render(<DiceRollDetailContent rolls={[makeRoll()]} />);
+    const lane = container.querySelector('[data-scroll-area="thin"]');
+    expect(lane).toBeTruthy();
+    expect((lane as HTMLElement).classList.contains("max-h-[70vh]")).toBe(true);
+    // The roll cards ride inside the lane's viewport; this one body serves the
+    // desktop popover and the mobile sheet alike (the lane chrome hides on
+    // phones per the CNR-7g policy; native scrolling continues).
+    const viewport = lane!.querySelector("[data-scroll-viewport]");
+    expect(viewport?.textContent).toContain("Luck");
   });
 });
 
@@ -195,4 +234,12 @@ describe("DICE-F10 message isolation (registry renders per-message)", () => {
     expect(b.textContent).toContain("Aim");
     expect(b.textContent).not.toContain("Luck");
   });
+});
+
+it("shows the captured revision in a themed hint", async () => {
+  const view = render(<DiceRollDetailContent rolls={[makeRoll()]} />);
+  const trigger = view.getByText("Hero · Fate Die");
+  expect(trigger.hasAttribute("title")).toBe(false);
+  fireEvent.pointerMove(trigger, { pointerType: "mouse" });
+  expect((await view.findByRole("tooltip")).textContent).toBe("captured r3");
 });

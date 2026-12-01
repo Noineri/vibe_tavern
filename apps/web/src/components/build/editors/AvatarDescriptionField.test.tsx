@@ -32,12 +32,16 @@ mock.module("sonner", () => ({
 }));
 
 let AvatarDescriptionField: typeof import("./AvatarDescriptionField.js").AvatarDescriptionField;
-let render: typeof import("@testing-library/react").render;
+let rtlRender: typeof import("@testing-library/react").render;
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(ui: React.ReactNode) {
+  return rtlRender(ui, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
 let userEvent: typeof import("@testing-library/user-event").default;
 beforeAll(async () => {
-	({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+	({ render: rtlRender, fireEvent, waitFor } = await import("@testing-library/react"));
 	({ default: userEvent } = await import("@testing-library/user-event"));
 	({ AvatarDescriptionField } = await import("./AvatarDescriptionField.js"));
 });
@@ -129,6 +133,16 @@ describe("AvatarDescriptionField (characterization)", () => {
 		await userEvent.setup().type(textarea, "  hello  ");
 		fireEvent.blur(textarea);
 		expect(onPatch).toHaveBeenCalledWith({ avatarDescription: "hello" });
+	});
+
+	it("(f2) blur after clearing existing value → onPatch({ avatarDescription: null })", async () => {
+		const onPatch = mock();
+		const { container } = renderField({ avatarDescription: "existing", onPatch });
+		const textarea = container.querySelector("textarea")!;
+
+		await userEvent.setup().clear(textarea);
+		fireEvent.blur(textarea);
+		expect(onPatch).toHaveBeenCalledWith({ avatarDescription: null });
 	});
 
 	it("(g) blur with unchanged draft → no onPatch", () => {

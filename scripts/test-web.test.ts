@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createWebTestCommand, discoverWebTestFiles, failingFiles, filesWithTests, junitCrossAttribution, runWebTestCli } from "./test-web.js";
+import { createWebTestCommand, createWebTestCommands, discoverWebTestFiles, failingFiles, filesWithTests, junitCrossAttribution, mergeWebTestReports, runWebTestCli } from "./test-web.js";
 
 interface CliResult {
 	readonly exitCode: number;
@@ -47,6 +47,55 @@ function command(files: readonly string[], randomize = false, seed: string | und
 	return createWebTestCommand(files, "report.xml", { randomize, seed });
 }
 
+// Gentle additions: all fixtures use makeRoot/afterEach; no outer global/env
+// patches or mocks; terminal child/JUnit observations, no sleeps or timeouts;
+// derived paths and one native isolated worker; no DB/build/provider setup.
+test("gentle commands retain every file, isolation, seed, timeout and unique batch reports", () => {
+	const files = Array.from({ length: 800 }, (_, index) => `apps/web/src/${"nested/".repeat(8)}gentle-${index}.test.tsx`);
+	const commands = createWebTestCommands(files, "report.xml", { randomize: true, seed: "4321", profile: "gentle" });
+	expect(commands.length).toBeGreaterThan(1);
+	expect(commands.flatMap((args) => args.slice(args.indexOf("--reporter-outfile") + 2))).toEqual(files);
+	for (const args of commands) {
+		expect(args).toContain("--parallel=1");
+		expect(args).toContain("45000");
+		expect(args).toContain("--randomize");
+		expect(args[args.indexOf("--seed") + 1]).toBe("4321");
+		expect(args.reduce((length, arg) => length + JSON.stringify(arg).length + 1, 0)).toBeLessThanOrEqual(24_000);
+	}
+	expect(new Set(commands.map((args) => args[args.indexOf("--reporter-outfile") + 1])).size).toBe(commands.length);
+});
+
+test("gentle CLI runs all discovered files with fresh globals and modules on its one worker", async () => {
+	const root = await makeRoot();
+	const module = join(root, "apps/web/test/shared-state.ts");
+	await mkdir(dirname(module), { recursive: true });
+	await Bun.write(module, "export const state = { seen: false };\n");
+	const body = `const { state } = await import("./shared-state.js");
+		expect(state.seen).toBe(false); state.seen = true;
+		expect(Reflect.has(globalThis, "gentleIsolationProbe")).toBe(false);
+		Reflect.set(globalThis, "gentleIsolationProbe", true);`;
+	await writeFixture(root, "apps/web/test/first.test.ts", body);
+	await writeFixture(root, "apps/web/test/second.test.ts", body);
+	await writeFixture(root, "apps/web/test/harness.smoke.test.tsx");
+	const result = await runCli(root, ["--gentle"]);
+	expect(result.exitCode).toBe(0);
+	expect(result.output).toContain("max 1 workers");
+	expect(result.output).toContain("Web tests: PASS (3 files)");
+	expect(result.errors).toBe("");
+});
+
+test("gentle CLI keeps failure and zero-test guards armed", async () => {
+	const root = await makeRoot();
+	await writeFixture(root, "apps/web/test/fail.test.ts", "expect(1).toBe(2);");
+	const failed = await runCli(root, ["--gentle", "apps/web/test/fail.test.ts"]);
+	expect(failed.exitCode).toBe(1);
+	expect(failed.errors).toContain("Web test files with failures");
+	await Bun.write(join(root, "apps/web/test/empty.test.ts"), "export {};\n");
+	const empty = await runCli(root, ["--gentle", "apps/web/test/empty.test.ts"]);
+	expect(empty.exitCode).toBe(1);
+	expect(empty.errors).toContain("Web test files declaring zero tests (1)");
+});
+
 test("gives the suite the same timeout headroom on every platform", () => {
 	// Same hazard as the packages/services suites: a loaded runner blows through
 	// bun's default 5s per-test timeout. Windows is the worst case, but suites now
@@ -84,6 +133,32 @@ test("passes randomized ordering and its seed through to bun", () => {
 	const seeded = command(["a.test.tsx"], true, "1234");
 	expect(seeded).toContain("--seed");
 	expect(seeded[seeded.indexOf("--seed") + 1]).toBe("1234");
+});
+
+test("bounds command length without losing files, isolation, seed or per-batch reports", () => {
+	const files = Array.from({ length: 800 }, (_, index) => `apps/web/src/components/${"nested/".repeat(5)}fixture-${index}.test.tsx`);
+	const commands = createWebTestCommands(files, "report.xml", { randomize: true, seed: "1234" });
+	expect(commands.length).toBeGreaterThan(1);
+	expect(commands.flatMap((args) => args.slice(args.indexOf("--reporter-outfile") + 2))).toEqual(files);
+	for (const args of commands) {
+		expect(args.reduce((length, arg) => length + JSON.stringify(arg).length + 1, 0)).toBeLessThanOrEqual(24_000);
+		expect(args).toContain("--parallel=8");
+		expect(args).toContain("--randomize");
+		expect(args[args.indexOf("--seed") + 1]).toBe("1234");
+	}
+	expect(new Set(commands.map((args) => args[args.indexOf("--reporter-outfile") + 1])).size).toBe(commands.length);
+});
+
+test("merges batch coverage and later-batch failures into one JUnit document", () => {
+	const merged = mergeWebTestReports([
+		'<?xml version="1.0"?><testsuites><testsuite><testcase file="apps/web/a.test.ts" name="a" /></testsuite></testsuites>',
+		'<?xml version="1.0"?><testsuites><testsuite><testcase file="apps/web/b.test.ts" name="b"><failure>later batch failure</failure></testcase></testsuite></testsuites>',
+	]);
+	expect([...filesWithTests(merged)]).toEqual(["apps/web/a.test.ts", "apps/web/b.test.ts"]);
+	expect(failingFiles(merged).get("apps/web/b.test.ts")?.entries[0]?.message).toBe("later batch failure");
+	expect(merged.match(/<testsuites>/g)).toHaveLength(1);
+	expect(merged.match(/<\/testsuites>/g)).toHaveLength(1);
+	expect(merged).not.toContain("<?xml");
 });
 
 test("reads covered files out of a JUnit report", () => {

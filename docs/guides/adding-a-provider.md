@@ -20,6 +20,8 @@ The provider system is **registry-driven**. There are two distinct kinds of "new
 packages/domain/src/
 ├── platform-constants.ts     PROVIDER_TYPE — the canonical protocol union
 ├── provider-support.ts       PRESET_TO_PROVIDER_TYPE — preset id → ProviderType
+├── reasoning-effort.ts       reasoning-effort policy (the VT scale resolution)
+├── model-capabilities.ts     the shared ModelCapabilities shape + effort scales
 └── sampler-params.ts         SAMPLER_SETS, PRESET_SAMPLER_SET_MAP, resolveSamplerSet
 
 services/api/src/
@@ -30,9 +32,16 @@ services/api/src/
 │   ├── vendor-registry.ts    aggregator-specific /models quirks (VendorAdapter)
 │   ├── provider-orchestrator.ts  AUTH_REQUIRED_FOR_MODEL_LIST, model caching
 │   ├── provider-gateway.ts   thin dispatch surface (probe/test/list)
-│   └── provider-transport.ts shared HTTP helpers + types
+│   ├── provider-transport.ts shared HTTP helpers + types
+│   ├── model-capability-static-map.ts  documented static capability facts (tiny, docs-verified)
+│   ├── model-enrichment-service.ts    the ONE static > vendor > catalog merge
+│   └── model-oracle-*.ts     catalog mirror, learned effort cache, service, runtime seam
 └── infrastructure/ai/
-    └── sampler-mapper.ts     buildSamplerConfig — per-protocol wire serialization
+    ├── sampler-mapper.ts             buildSamplerConfig — per-protocol SAMPLER wire serialization (no reasoning fields)
+    ├── provider-executor-utils.ts    resolveModel — the ONE model acquisition point
+    ├── reasoning-effort-model.ts     per-protocol reasoning wire plans
+    ├── reasoning-effort-middleware.ts wrapModelWithReasoningEffort — the one serializer mount
+    └── reasoning-effort-fallback.ts  proven-refusal retry + learning
 
 apps/web/src/
 └── provider-presets.ts       UI preset metadata (label, baseUrl, group, auth flags)
@@ -229,6 +238,22 @@ Verify: `bun run typecheck` (the exhaustive `protocols` record makes TypeScript 
 
 ---
 
+## Reasoning effort
+
+Reasoning effort is **not** per-provider wiring — it is centralized policy. The seven-choice scale (`auto | off | lowest | low | medium | high | max`) is resolved per request by the domain policy (`packages/domain/src/reasoning-effort.ts`), and one middleware (`infrastructure/ai/reasoning-effort-middleware.ts`, mounted inside `resolveModel` in `provider-executor-utils.ts`) wraps every acquired SDK model with the resulting wire fields. Capability metadata comes from the model oracle's single merge (static map > vendor `/models` response > OpenRouter catalog — see [Backend — Model Capability Oracle](../architecture/backend.md#model-capability-oracle)).
+
+**Never add reasoning fields to `buildSamplerConfig`** — the old sampler-mapper reasoning branches were relocated into that middleware; a second serializer is a defect. Keep `services/api/test/reasoning-effort-sdk-interplay.test.ts` green and UNCHANGED — it pins the installed native SDK independently of the application mapper.
+
+What a new provider needs (usually nothing):
+
+- **Case A (existing protocol): nothing.** The wire shapes are already handled per protocol; capability facts for the vendor's models come from its own `/models` response (`extractCapabilities` in a `VendorAdapter`) and, when identity is verified, from cached catalog enrichment.
+- **Catalog identity:** a bare model id requires a documented preset-to-owner match in `model-enrichment-service.ts` (for example, Z.AI and Z.AI Coding both map to `z-ai`). Prefer exact ids and unambiguous canonical slugs; add a preset-local alias only when the vendor documents the equivalence. Never change the vendor's wire id or treat router-only effort limits as direct protocol rules. See [Model Capability Oracle](../architecture/backend.md#model-capability-oracle) for cache application at boot and on refresh.
+- **Case B (new protocol): usually one branch.** `resolveReasoningWirePlan` (`reasoning-effort-model.ts`) dispatches per `ProviderType`; a protocol whose reasoning wire differs from the neutral AI SDK `reasoning` setting (or that needs a disable representation) gets its own plan branch there — see the Anthropic, Google classic/Interactions and Responses arms. Unsupported protocols (no reasoning surface, like KoboldCPP/Ollama/NovelAI) are declared there so a typed pre-dispatch error is raised instead of a silent no-op.
+- **Direct native protocols** keep only static/vendor-authoritative reasoning facts — the aggregator catalog's ladders describe routes, not the direct API (`authoritativeCapabilitiesForDirectNativeProtocol`).
+- **Unknown models still work** with no metadata: baseline wire values are sent, one proven-refusal retry steps along the ladder in the configured direction (Settings → Network → Model catalog, default `higher`), and the accepted value is learned per profile/model scope.
+
+---
+
 ## Novel Mode & `textCompletion`
 
 The `textCompletion` flag is present on every adapter (default `false` everywhere) and is the **only** switch needed to opt a protocol into Novel Mode's flat-prompt `/completions` assembler once that wiring lands (refactor plan §5.3.3). Do not flip it speculatively — it has no effect until Novel Mode's text-completion path is wired. When that lands, flipping the flag here is the entire change per protocol.
@@ -254,4 +279,5 @@ The `textCompletion` flag is present on every adapter (default `false` everywher
 - **Putting vendor HTTP logic in `provider-gateway.ts`** — the gateway is a thin delegator. Per-protocol HTTP belongs in that protocol's `*-adapter.ts` module; vendor `/models` quirks belong in `vendor-registry.ts`.
 - **Reinventing URL normalisation / headers / timeouts** — reuse `provider-transport.ts` helpers and the `PROBE_TIMEOUT_MS` / `MODEL_LIST_TIMEOUT_MS` / `TEST_CHAT_TIMEOUT_MS` constants.
 - **Hardcoding a sampler surface in the UI** — sampler visibility is driven by `resolveSamplerCapabilities` → `SAMPLER_SETS`. Add the set, don't special-case the component.
+- **Adding reasoning-effort branches to `sampler-mapper.ts`** — reasoning wire serialization is centralized in the `wrapModelWithReasoningEffort` middleware (`reasoning-effort-model.ts` plans); `buildSamplerConfig` carries no reasoning fields. See [Reasoning effort](#reasoning-effort).
 - **Flipping `textCompletion` expecting Novel Mode to work** — it is a forward-looking flag; the text-completion request path is not wired yet (§5.3.3).

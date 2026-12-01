@@ -39,6 +39,7 @@ import { useDomEnv } from "../../../test/dom-env.js";
 
 useDomEnv();
 
+let useState: typeof import("react").useState;
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let act: typeof import("@testing-library/react").act;
@@ -52,14 +53,19 @@ afterEach(restoreHitTest);
 afterAll(restoreHitTest);
 
 let BottomSheet: typeof import("./BottomSheet.js").BottomSheet;
+let ConfirmCloseModal: typeof import("./confirm-close-modal.js").ConfirmCloseModal;
+let DestructiveConfirmModal: typeof import("./destructive-confirm-modal.js").DestructiveConfirmModal;
 let getModalPortal: typeof import("./modal-helpers.js").getModalPortal;
 let getTopmostOverlayPortal: typeof import("./modal-helpers.js").getTopmostOverlayPortal;
 let getApplicationModalPortal: typeof import("./modal-helpers.js").getApplicationModalPortal;
 let registerOverlayPortal: typeof import("./modal-helpers.js").registerOverlayPortal;
 
 beforeAll(async () => {
+	({ useState } = await import("react"));
 	({ render, fireEvent, act } = await import("@testing-library/react"));
 	({ BottomSheet } = await import("./BottomSheet.js"));
+	({ ConfirmCloseModal } = await import("./confirm-close-modal.js"));
+	({ DestructiveConfirmModal } = await import("./destructive-confirm-modal.js"));
 	({ getModalPortal, getTopmostOverlayPortal, getApplicationModalPortal, registerOverlayPortal } = await import("./modal-helpers.js"));
 });
 
@@ -102,7 +108,7 @@ describe("BottomSheet", () => {
 			fireEvent(button, event);
 			return event;
 		}
-		return { onClose, onClick, button, touch };
+		return { onClose, onClick, button, popup, touch };
 	}
 
 	it("a 2px jitter move is not claimed and leaves the button's native click eligible", async () => {
@@ -168,24 +174,33 @@ describe("BottomSheet", () => {
 		expect(onClose).not.toHaveBeenCalled();
 	});
 
-	it("a short downward swipe does NOT fire onClose", () => {
-		const onClose = mock(() => {});
-		render(<BottomSheet open={true} onClose={onClose}><span>x</span></BottomSheet>);
-		const sheet = sheetEl(document);
-		fireEvent.touchStart(sheet, { touches: [{ clientY: 500 }] });
-		fireEvent.touchMove(sheet, { touches: [{ clientY: 540 }] }); // delta +40 < 80
-		fireEvent.touchEnd(sheet);
-		expect(onClose).not.toHaveBeenCalled();
+	it("a short downward swipe does NOT fire onClose", async () => {
+		const s = gestureSheet();
+		s.touch("touchstart", 450, 100);
+		const activation = s.touch("touchmove", 458, 200);
+		expect(activation.defaultPrevented).toBe(true);
+		expect(s.popup.hasAttribute("data-swiping")).toBe(true);
+		s.touch("touchmove", 490, 450); // delta +40 < 80 and slow release
+		expect(s.popup.hasAttribute("data-swiping")).toBe(true);
+		s.touch("touchend", 490, 600);
+		await act(async () => { await Promise.resolve(); });
+		expect(s.popup.hasAttribute("data-swiping")).toBe(false);
+		expect(s.onClose).not.toHaveBeenCalled();
 	});
 
-	it("an upward swipe does NOT fire onClose", () => {
-		const onClose = mock(() => {});
-		render(<BottomSheet open={true} onClose={onClose}><span>x</span></BottomSheet>);
-		const sheet = sheetEl(document);
-		fireEvent.touchStart(sheet, { touches: [{ clientY: 500 }] });
-		fireEvent.touchMove(sheet, { touches: [{ clientY: 400 }] }); // delta -100 (upward)
-		fireEvent.touchEnd(sheet);
-		expect(onClose).not.toHaveBeenCalled();
+	it("an upward swipe does NOT fire onClose", async () => {
+		const s = gestureSheet();
+		s.touch("touchstart", 450, 100);
+		const firstUp = s.touch("touchmove", 440, 200);
+		expect(firstUp.defaultPrevented).toBe(true);
+		expect(s.popup.hasAttribute("data-swiping")).toBe(true);
+		s.touch("touchmove", 350, 300); // delta -100 (upward)
+		expect(s.popup.hasAttribute("data-swiping")).toBe(true);
+		s.touch("touchend", 350, 350);
+		await act(async () => { await Promise.resolve(); });
+		expect(s.popup.hasAttribute("data-swiping")).toBe(false);
+		expect(s.popup.isConnected).toBe(true);
+		expect(s.onClose).not.toHaveBeenCalled();
 	});
 });
 
@@ -405,6 +420,266 @@ describe("modal-helpers resolver hardening (SHEET_PORTAL_SELF_TARGETING)", () =>
 			host.remove();
 			overlayNode.remove();
 		}
+	});
+});
+
+describe("BottomSheet card-only chrome (DK-17a)", () => {
+	function cardPopupEl(doc: Document): HTMLElement {
+		const el = doc.querySelector<HTMLElement>('[data-sheet-appearance="card"]');
+		if (!el) throw new Error("card popup ([data-sheet-appearance='card']) not rendered");
+		return el;
+	}
+
+	function sheetPortalNode(doc: Document): HTMLElement {
+		const el = doc.querySelector<HTMLElement>('[data-overlay-portal="bottom-sheet"]');
+		if (!el) throw new Error("bottom-sheet portal node not rendered");
+		return el;
+	}
+
+	it("removes outer sheet frame, grabber, and visible header while keeping portal, scrim, role=dialog, and viewport budget", () => {
+		const view = render(
+			<BottomSheet open onClose={() => {}} appearance="card" title="Accessible Card Title">
+				<div data-testid="card-only-surface">CARD SURFACE</div>
+			</BottomSheet>,
+		);
+		expect(scrimEl(document)).toBeTruthy();
+		// Default sheet-only frame chrome must not paint around the card.
+		expect(document.querySelector(".glass-blur")).toBeNull();
+		const popup = cardPopupEl(document);
+		expect(popup.className).toContain("bs-popup");
+		expect(popup.className).toContain("max-h-[calc(100dvh-16px)]");
+		expect(popup.className).not.toContain("bg-glass-bg");
+		expect(popup.className).not.toContain("rounded-t-2xl");
+		expect(popup.className).not.toContain("border-t");
+		// Grabber bar and visible title header are omitted; accessible title remains sr-only.
+		expect(popup.querySelector(".bg-border")).toBeNull();
+		expect(popup.querySelector(".text-t1")).toBeNull();
+		expect(popup.getAttribute("role")).toBe("dialog");
+		const heading = view.getByText("Accessible Card Title");
+		expect(heading.className).toContain("sr-only");
+		// Portal anchor still mounts outside popup and registers on top.
+		const portal = sheetPortalNode(document);
+		expect(popup.contains(portal)).toBe(false);
+		expect(getTopmostOverlayPortal()).toBe(portal);
+		expect(view.getByTestId("card-only-surface")).toBeTruthy();
+	});
+
+	it("tapping card body does NOT close, while backdrop tap and downward swipe dismiss when clean", async () => {
+		const onClose = mock(() => {});
+		const view = render(
+			<BottomSheet open onClose={onClose} appearance="card">
+				<button type="button" data-testid="card-action">Play</button>
+			</BottomSheet>,
+		);
+		const btn = view.getByTestId("card-action");
+		fireEvent.click(btn);
+		expect(onClose).not.toHaveBeenCalled();
+
+		// Full downward swipe still dismisses the card-only sheet.
+		const popup = cardPopupEl(document);
+		Object.defineProperties(popup, { offsetHeight: { value: 360 }, offsetWidth: { value: 360 } });
+		popup.getBoundingClientRect = () => new DOMRect(0, 300, 360, 360);
+		document.elementFromPoint = () => btn;
+		const touch = (type: string, y: number, time: number) => {
+			const point = { identifier: 0, clientX: 50, clientY: y, target: btn };
+			const event = new Event(type, { bubbles: true, cancelable: true });
+			Object.defineProperties(event, {
+				touches: { value: type === "touchend" ? [] : [point] },
+				changedTouches: { value: [point] },
+				timeStamp: { value: time },
+			});
+			fireEvent(btn, event);
+			return event;
+		};
+		touch("touchstart", 450, 100);
+		const activation = touch("touchmove", 458, 120);
+		touch("touchmove", 650, 200);
+		touch("touchend", 650, 250);
+		await act(async () => { await Promise.resolve(); });
+		expect(activation.defaultPrevented).toBe(true);
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		// Backdrop tap also dismisses when clean.
+		const scrim = scrimEl(document);
+		fireEvent.pointerDown(scrim);
+		fireEvent.click(scrim);
+		expect(onClose).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe("BottomSheet dirty-draft interception & overlay Escape ordering (DK-17a)", () => {
+	function CardSheetWithConfirms({ initialDirty = true }: { initialDirty?: boolean }) {
+		const [open, setOpen] = useState(true);
+		const [draft, setDraft] = useState(initialDirty ? "Edited draft" : "Initial");
+		const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+		const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+		const [dismissRequests, setDismissRequests] = useState(0);
+		const dirty = draft !== "Initial";
+
+		const requestClose = () => {
+			setDismissRequests((n) => n + 1);
+			if (dirty) {
+				setConfirmCloseOpen(true);
+				return;
+			}
+			setOpen(false);
+		};
+
+		return (
+			<div>
+				<span data-testid="sheet-state">{open ? "open" : "closed"}</span>
+				<span data-testid="dismiss-requests">{String(dismissRequests)}</span>
+				<BottomSheet open={open} onClose={requestClose} appearance="card" dirty={dirty} title="Card">
+					<div>
+						<input
+							aria-label="Draft title"
+							value={draft}
+							onChange={(e) => setDraft(e.target.value)}
+						/>
+						<button type="button" onClick={() => setDraft("Initial")}>
+							Reset clean
+						</button>
+						<button type="button" onClick={() => setConfirmDeleteOpen(true)}>
+							Delete card
+						</button>
+					</div>
+				</BottomSheet>
+				{confirmCloseOpen && (
+					<ConfirmCloseModal
+						onConfirm={() => {
+							setConfirmCloseOpen(false);
+							setOpen(false);
+						}}
+						onCancel={() => setConfirmCloseOpen(false)}
+					/>
+				)}
+				{confirmDeleteOpen && (
+					<DestructiveConfirmModal
+						title="Delete item?"
+						body="Cannot undo"
+						confirmLabel="Delete"
+						onConfirm={() => {
+							setConfirmDeleteOpen(false);
+							setOpen(false);
+						}}
+						onCancel={() => setConfirmDeleteOpen(false)}
+					/>
+				)}
+			</div>
+		);
+	}
+
+	it("backdrop tap on dirty sheet opens ConfirmCloseModal, preserves draft on keep-editing, and closes on discard", () => {
+		const view = render(<CardSheetWithConfirms />);
+		const scrim = scrimEl(document);
+		fireEvent.pointerDown(scrim);
+		fireEvent.click(scrim);
+
+		// ConfirmCloseModal mounted above the still-open BottomSheet.
+		expect(view.getByText("unsaved_changes_title")).toBeTruthy();
+		expect(view.getByTestId("sheet-state").textContent).toBe("open");
+		const input = view.getByLabelText("Draft title") as HTMLInputElement;
+		expect(input.value).toBe("Edited draft");
+		const modalPortal = document.querySelector<HTMLElement>('[data-overlay-portal="modal"]');
+		expect(modalPortal).toBeTruthy();
+		expect(getTopmostOverlayPortal()).toBe(modalPortal);
+
+		// Keeping edits dismisses only ConfirmCloseModal and preserves the draft.
+		fireEvent.click(view.getByRole("button", { name: "keep_editing" }));
+		expect(view.queryByText("unsaved_changes_title")).toBeNull();
+		expect(view.getByTestId("sheet-state").textContent).toBe("open");
+		expect((view.getByLabelText("Draft title") as HTMLInputElement).value).toBe("Edited draft");
+		const sheetPortal = document.querySelector<HTMLElement>('[data-overlay-portal="bottom-sheet"]');
+		expect(getTopmostOverlayPortal()).toBe(sheetPortal);
+
+		// Second backdrop tap + discard closes both.
+		fireEvent.pointerDown(scrim);
+		fireEvent.click(scrim);
+		fireEvent.click(view.getByRole("button", { name: "close_without_saving" }));
+		expect(view.queryByText("unsaved_changes_title")).toBeNull();
+		expect(view.getByTestId("sheet-state").textContent).toBe("closed");
+	});
+
+	it("downward swipe on dirty card-only sheet triggers ConfirmCloseModal without dismissing or losing draft", async () => {
+		const view = render(<CardSheetWithConfirms />);
+		const popup = document.querySelector<HTMLElement>('[data-sheet-appearance="card"]')!;
+		const input = view.getByLabelText("Draft title") as HTMLInputElement;
+		Object.defineProperties(popup, { offsetHeight: { value: 360 }, offsetWidth: { value: 360 } });
+		popup.getBoundingClientRect = () => new DOMRect(0, 300, 360, 360);
+		document.elementFromPoint = () => input;
+
+		const touch = (type: string, y: number, time: number) => {
+			const point = { identifier: 0, clientX: 50, clientY: y, target: input };
+			const event = new Event(type, { bubbles: true, cancelable: true });
+			Object.defineProperties(event, {
+				touches: { value: type === "touchend" ? [] : [point] },
+				changedTouches: { value: [point] },
+				timeStamp: { value: time },
+			});
+			fireEvent(input, event);
+			return event;
+		};
+
+		touch("touchstart", 450, 100);
+		touch("touchmove", 458, 120);
+		touch("touchmove", 650, 200);
+		touch("touchend", 650, 250);
+		await act(async () => { await Promise.resolve(); });
+
+		// Base UI swipe was cancelled synchronously: no ending-style, confirm open, draft intact.
+		expect(popup.hasAttribute("data-ending-style")).toBe(false);
+		expect(popup.isConnected).toBe(true);
+		expect(view.getByText("unsaved_changes_title")).toBeTruthy();
+		expect((view.getByLabelText("Draft title") as HTMLInputElement).value).toBe("Edited draft");
+
+		fireEvent.click(view.getByRole("button", { name: "keep_editing" }));
+		expect(view.queryByText("unsaved_changes_title")).toBeNull();
+		expect(view.getByTestId("sheet-state").textContent).toBe("open");
+		expect((view.getByLabelText("Draft title") as HTMLInputElement).value).toBe("Edited draft");
+	});
+
+	it("Escape closes Radix ConfirmCloseModal first via getTopmostOverlayPortal(), then reaches BottomSheet on second Escape", () => {
+		const view = render(<CardSheetWithConfirms />);
+		const scrim = scrimEl(document);
+		fireEvent.pointerDown(scrim);
+		fireEvent.click(scrim);
+
+		expect(view.getByText("unsaved_changes_title")).toBeTruthy();
+		expect(view.getByTestId("dismiss-requests").textContent).toBe("1");
+
+		// First Escape must close ONLY ConfirmCloseModal without re-triggering BottomSheet.onClose.
+		fireEvent.keyDown(document.body, { key: "Escape" });
+		expect(view.queryByText("unsaved_changes_title")).toBeNull();
+		expect(view.getByTestId("sheet-state").textContent).toBe("open");
+		expect(view.getByTestId("dismiss-requests").textContent).toBe("1");
+		const sheetPortal = document.querySelector<HTMLElement>('[data-overlay-portal="bottom-sheet"]');
+		expect(getTopmostOverlayPortal()).toBe(sheetPortal);
+
+		// Once draft is clean, the next Escape reaches BottomSheet and closes it.
+		fireEvent.click(view.getByRole("button", { name: "Reset clean" }));
+		fireEvent.keyDown(document.body, { key: "Escape" });
+		expect(view.getByTestId("sheet-state").textContent).toBe("closed");
+		expect(view.getByTestId("dismiss-requests").textContent).toBe("2");
+	});
+
+	it("Escape closes Radix DestructiveConfirmModal before underlying BottomSheet", () => {
+		const view = render(<CardSheetWithConfirms initialDirty={false} />);
+		fireEvent.click(view.getByRole("button", { name: "Delete card" }));
+
+		expect(view.getByText("Delete item?")).toBeTruthy();
+		const modalPortal = document.querySelector<HTMLElement>('[data-overlay-portal="modal"]');
+		expect(getTopmostOverlayPortal()).toBe(modalPortal);
+
+		// First Escape closes only DestructiveConfirmModal; BottomSheet stays open.
+		fireEvent.keyDown(document.body, { key: "Escape" });
+		expect(view.queryByText("Delete item?")).toBeNull();
+		expect(view.getByTestId("sheet-state").textContent).toBe("open");
+		expect(view.getByTestId("dismiss-requests").textContent).toBe("0");
+
+		// Second Escape closes the clean BottomSheet.
+		fireEvent.keyDown(document.body, { key: "Escape" });
+		expect(view.getByTestId("sheet-state").textContent).toBe("closed");
+		expect(view.getByTestId("dismiss-requests").textContent).toBe("1");
 	});
 });
 

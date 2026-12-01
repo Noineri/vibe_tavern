@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ComponentProps } from "react";
+import type { DragEndEvent } from "@dnd-kit/core";
 import type { ChatId } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../test/dom-env.js";
 
@@ -17,6 +18,10 @@ afterAll(() => { globalThis.fetch = originalFetch; });
 const realChatActions = await import("../../stores/api-actions/chat-actions.js");
 const realMasterDetailModal = await import("../shared/MasterDetailModal.js");
 const realDndKit = await import("@dnd-kit/core");
+const realMobile = await import("../../hooks/use-mobile.js");
+const { TooltipProvider } = await import("../shared/Tooltip.js");
+let mobile = false;
+mock.module("../../hooks/use-mobile.js", () => ({ ...realMobile, useIsMobile: () => mobile }));
 type RealDndContextProps = ComponentProps<typeof realDndKit.DndContext>;
 type RealDragOverlayProps = ComponentProps<typeof realDndKit.DragOverlay>;
 const RealDndContext = realDndKit.DndContext;
@@ -53,6 +58,7 @@ const reorderMock = mock(async (_chatId: ChatId, orderedIds: string[]): Promise<
   server = [...server].sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
   return [...server];
 });
+const deleteMock = mock(async (_chatId: ChatId, _summaryId: string): Promise<void> => {});
 const updateMock = mock(async (_chatId: ChatId, summaryId: string, patch: Partial<ChatSummaryRecord>): Promise<ChatSummaryRecord> => {
   const current = server.find((s) => s.id === summaryId);
   if (!current) throw new Error("not found");
@@ -68,6 +74,7 @@ mock.module("../shared/MasterDetailModal.js", () => ({
 mock.module("../../stores/api-actions/chat-actions.js", () => ({
   ...realChatActions,
   listChatSummariesAction: listMock,
+  deleteChatSummaryAction: deleteMock,
   reorderChatSummariesAction: reorderMock,
   updateChatSummaryAction: updateMock,
 }));
@@ -106,9 +113,9 @@ const harnessProps = {
   onFetchModelsForProfile: async () => [],
 };
 
-function Harness() {
+function Harness({ detail = false }: { detail?: boolean }) {
   const tab = useSummaryTab(harnessProps);
-  return <>{tab.masterContent}</>;
+  return <TooltipProvider>{tab.masterContent}{detail && tab.detailEditor}</TooltipProvider>;
 }
 
 function rowOrder(view: ReturnType<typeof render>): string[] {
@@ -119,9 +126,16 @@ function rowOrder(view: ReturnType<typeof render>): string[] {
 
 function dragEnd(activeId: string, overId: string): void {
   expect(dndHandlers).toBeTruthy();
-  const endEvent = { active: { id: activeId }, over: { id: overId } } as unknown as Parameters<
-    NonNullable<RealDndContextProps["onDragEnd"]>
-  >[0];
+  // Member-for-member dnd-kit event literal (the 7d master-list shape): the
+  // reorder handler reads only active.id / over.id; the remaining members
+  // ride inert defaults.
+  const endEvent: DragEndEvent = {
+    activatorEvent: new Event("pointerdown"),
+    active: { id: activeId, data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    collisions: null,
+    delta: { x: 0, y: 0 },
+    over: { id: overId, rect: { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, disabled: false, data: { current: undefined } },
+  };
   act(() => {
     dndHandlers!.onDragEnd!(endEvent);
   });
@@ -129,6 +143,7 @@ function dragEnd(activeId: string, overId: string): void {
 
 describe("SummaryTab master list (ML-4 primitive)", () => {
   beforeEach(() => {
+    mobile = false;
     globalThis.fetch = originalFetch;
     globalThis.fetch = Object.assign(runStateFetch, { preconnect: originalFetch.preconnect });
     mock.clearAllMocks();
@@ -150,6 +165,19 @@ describe("SummaryTab master list (ML-4 primitive)", () => {
       server = server.map((s) => (s.id === summaryId ? updated : s));
       return updated;
     });
+  });
+
+  test("mobile delete keeps its themed hint, accessible name and action", async () => {
+    mobile = true;
+    const view = render(<Harness detail />);
+    await waitFor(() => expect(view.getByTestId("summary-row-s1")).toBeTruthy());
+    fireEvent.click(view.getByTestId("summary-row-s1"));
+    const button = view.getAllByRole("button", { name: "delete" }).find((element) => element.className.includes("md:hidden"));
+    if (!button) throw new Error("Missing mobile delete");
+    fireEvent.focus(button);
+    expect((await view.findByRole("tooltip")).textContent).toBe("delete");
+    fireEvent.click(button);
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledWith("chat", "s1"));
   });
 
   test("archive rows render on the primitive with handles, wrapping titles, and source second lines", async () => {

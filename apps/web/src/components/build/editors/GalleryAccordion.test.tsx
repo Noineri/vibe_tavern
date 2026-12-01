@@ -1,3 +1,5 @@
+import type { ReactElement } from "react";
+import type { Window as HappyWindow } from "happy-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
@@ -29,12 +31,19 @@ mock.module("./GalleryViewer.js", () => ({
 let GalleryAccordion: typeof import("./GalleryAccordion.js").GalleryAccordion;
 let FloatingGalleryViewers: typeof import("./FloatingGalleryViewers.js").FloatingGalleryViewers;
 let useFloatingGalleryStore: typeof import("../../../stores/floating-gallery-store.js").useFloatingGalleryStore;
-let render: typeof import("@testing-library/react").render;
+let TooltipProvider: typeof import("../../shared/Tooltip.js").TooltipProvider;
+let rtlRender: typeof import("@testing-library/react").render;
+function render(ui: ReactElement) {
+  return rtlRender(ui, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ TooltipProvider } = await import("../../shared/Tooltip.js"));
+  const testing = await import("@testing-library/react");
+  ({ fireEvent, waitFor } = testing);
+  rtlRender = testing.render;
   ({ GalleryAccordion } = await import("./GalleryAccordion.js"));
   ({ FloatingGalleryViewers } = await import("./FloatingGalleryViewers.js"));
   ({ useFloatingGalleryStore } = await import("../../../stores/floating-gallery-store.js"));
@@ -43,6 +52,21 @@ beforeAll(async () => {
 afterEach(() => {
   localStorage.clear();
 });
+
+function makeAsset(characterId: string, id: string, caption: string): CharacterAsset {
+  return {
+    id,
+    characterId,
+    ext: "png",
+    mimeType: "image/png",
+    caption,
+    description: null,
+    includeInPrompt: false,
+    avatarCropJson: null,
+    order: 0,
+    createdAt: "2026-01-01T00:00:00Z",
+  } as CharacterAsset;
+}
 
 describe("GalleryAccordion disclosure", () => {
   it("opens the real gallery body from its collapsed header", () => {
@@ -78,21 +102,6 @@ describe("GalleryAccordion disclosure", () => {
 });
 
 describe("GalleryAccordion floating viewer across a character switch", () => {
-  function makeAsset(characterId: string, id: string, caption: string): CharacterAsset {
-    return {
-      id,
-      characterId,
-      ext: "png",
-      mimeType: "image/png",
-      caption,
-      description: null,
-      includeInPrompt: false,
-      avatarCropJson: null,
-      order: 0,
-      createdAt: "2026-01-01T00:00:00Z",
-    } as CharacterAsset;
-  }
-
   beforeEach(() => {
     useGalleryStore.setState({
       byCharacter: {
@@ -122,6 +131,46 @@ describe("GalleryAccordion floating viewer across a character switch", () => {
     useFloatingGalleryStore.setState({ viewers: [] });
   });
 
+  it("opens the desktop actions popover from its named tooltip trigger", async () => {
+    const view = render(<GalleryAccordion characterId="char-A" />);
+    fireEvent.click(view.getByText("gallery_title"));
+    const trigger = view.getByLabelText("gallery_more_actions");
+    fireEvent.focus(trigger);
+    await waitFor(() => expect(view.getByRole("tooltip").textContent).toContain("gallery_more_actions"));
+    fireEvent.click(trigger);
+    expect(view.getByText("gallery_set_avatar")).toBeTruthy();
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.classList.contains("opacity-100")).toBe(true);
+  });
+
+  it("shows the included badge hint without stealing the image open action", async () => {
+    const asset = { ...makeAsset("char-A", "row-a1", "A one"), description: "Description", includeInPrompt: true };
+    useGalleryStore.setState({ byCharacter: { "char-A": [asset] } });
+    const view = render(<GalleryAccordion characterId="char-A" />);
+    fireEvent.click(view.getByText("gallery_title"));
+    const badge = view.container.querySelector<HTMLElement>(".pointer-events-auto")!;
+    fireEvent.pointerMove(badge, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("gallery_in_prompt");
+    fireEvent.click(badge);
+    expect(view.getByLabelText("gallery_edit_description")).toBeTruthy();
+  });
+
+  it("opens the mobile sheet and runs its describe action", () => {
+    const browser = window as unknown as HappyWindow;
+    const width = window.innerWidth;
+    browser.happyDOM.setWindowSize({ width: 390 });
+    try {
+      const view = render(<GalleryAccordion characterId="char-A" />);
+      fireEvent.click(view.getByText("gallery_title"));
+      fireEvent.click(view.getByLabelText("gallery_more_actions"));
+      fireEvent.click(view.getByText("gallery_describe"));
+      expect(useGalleryStore.getState().describe).toHaveBeenCalledWith("char-A", ["row-a1"]);
+      view.unmount();
+    } finally {
+      browser.happyDOM.setWindowSize({ width });
+    }
+  });
+
   it("keeps A's image with B's accordion collapsed AND open", async () => {
     const view = render(
       <>
@@ -132,7 +181,7 @@ describe("GalleryAccordion floating viewer across a character switch", () => {
 
     // Open A's accordion and expand its tile → floating viewer appears.
     fireEvent.click(view.getByText("gallery_title"));
-    fireEvent.click(view.getByTitle("gallery_expand"));
+    fireEvent.click(view.getByLabelText("gallery_expand"));
     expect(view.getByTestId("floating-viewer").getAttribute("data-src"))
       .toContain("characters/char-A/assets/row-a1");
 
@@ -159,5 +208,59 @@ describe("GalleryAccordion floating viewer across a character switch", () => {
     expect(view.getByAltText("B one")).toBeTruthy();
     expect(view.getByTestId("floating-viewer").getAttribute("data-src"))
       .toContain("characters/char-A/assets/row-a1");
+  });
+});
+
+describe("GalleryGrid scroll chrome (CNR-8k)", () => {
+  beforeEach(() => {
+    useGalleryStore.setState({
+      byCharacter: {
+        "char-g": [
+          makeAsset("char-g", "g-1", "G one"),
+          makeAsset("char-g", "g-2", "G two"),
+          makeAsset("char-g", "g-3", "G three"),
+        ],
+      },
+      loading: {},
+      uploading: {},
+      describing: {},
+      error: {},
+      load: mock(async () => {}),
+      reload: mock(async () => {}),
+      upload: mock(async () => {}),
+      updateCaption: mock(async () => {}),
+      updateDescription: mock(async () => {}),
+      setIncludeInPrompt: mock(async () => {}),
+      reorder: mock(async () => {}),
+      remove: mock(async () => {}),
+      describe: mock(async () => {}),
+      cancelDescribe: mock(() => {}),
+      reset: mock(() => {}),
+    });
+  });
+
+  it("rides the thin vertical lane with the two-row cap on the root and the measured grid inside", () => {
+    const view = render(<GalleryAccordion characterId="char-g" />);
+    fireEvent.click(view.getByText("gallery_title"));
+
+    const lane = view.container.querySelector<HTMLElement>('[data-scroll-area="thin"]')!;
+    expect(lane).toBeTruthy();
+    // Characterized before migration: the grid wraps (flex-wrap) with X
+    // overflow hidden — it never scrolls horizontally, so the lane is
+    // vertical-only (the viewport clips X; no horizontal track is created).
+    const viewport = lane.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+    expect(viewport.style.overflowX).toBe("hidden");
+    // Caps-outside idiom (8e): the two-row maxHeight cap sits on the root —
+    // the layout effect measured the first tile and wrote the cap inline.
+    expect(viewport.style.maxHeight).toBe("");
+    expect(lane.style.maxHeight).not.toBe("");
+    // The wrapping grid keeps its own div INSIDE the lane so the two-row
+    // measurement ref still reads the first TILE directly (grid.firstChild
+    // is a tile, not the viewport's content wrapper).
+    const content = lane.querySelector<HTMLElement>("[data-scroll-content]")!;
+    const grid = content.firstElementChild as HTMLElement;
+    expect(grid.classList.contains("flex-wrap")).toBe(true);
+    expect((grid.firstElementChild as HTMLElement).querySelector("img[alt='G one']")).toBeTruthy();
+    expect(lane.querySelectorAll("img").length).toBe(3);
   });
 });

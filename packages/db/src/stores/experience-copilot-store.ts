@@ -2,12 +2,15 @@ import { and, eq, isNull, desc, asc } from 'drizzle-orm';
 import { experienceCopilotThreads, experienceCopilotMessages, agentThreadContextEvents } from '../db-schema.js';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
-import { brandId, type Attachment, type AttachmentPatch, type ExperienceCopilotThreadId, type ExperienceCopilotMessageId, type AgentThreadContextEventId } from '@vibe-tavern/domain';
+import { brandId, type Attachment, type AttachmentPatch, type PromptAttachment, type ExperienceCopilotThreadId, type ExperienceCopilotMessageId, type AgentThreadContextEventId } from '@vibe-tavern/domain';
 import { parseContextLinks, type CopilotContextMetrics, type CopilotContextLink, type CopilotTodoItem } from './experience-copilot-row-parse.js';
-import { mapThread, mapMessage, mapEvent } from './experience-copilot-row-mappers.js';
+import { mapThread, mapMessage, mapEvent, type ExperienceCopilotThread, type ExperienceCopilotMessage } from './experience-copilot-row-mappers.js';
 import { compareTimelineEntries, parseFrontier, type AgentThreadContextEvent, type AgentThreadContextEventKind, type AgentThreadRpFrontier, type AgentThreadTimelineEntry, type RpSyncWritePlan } from './agent-thread-context-events.js';
 import { forkChatThreadToBranch, type ForkThreadRemap } from './experience-copilot-fork-copy.js';
 import { updateAssistantMessageContent, type CopilotMessageEditResult } from './experience-copilot-message-edit.js';
+import { readAgentFeedPage, readAgentEventDetail, type AgentEventDetailRequest } from './agent-feed-store.js';
+import type { AgentFeedPageRequest } from './agent-feed-order.js';
+import { readSidechatMessageSearch, rebuildSidechatSearchIndex, type SidechatSearchRequest } from './sidechat-message-search.js';
 import { applyFirstMessageAutoTitle } from './experience-copilot-auto-title.js';
 import { startNewSession, startNewChatSession } from './experience-copilot-session-start.js';
 import {
@@ -23,6 +26,8 @@ export interface AppendMessageInput {
   role: string;
   /** CA-4a2: absent or empty stores NULL, like RP message attachments. */
   attachments?: Attachment[];
+  /** Server-resolved snapshots; absent or empty stores NULL. */
+  promptAttachments?: PromptAttachment[];
   /** Defaults to '' when omitted, mirroring the column default. */
   content?: string;
   /** Serialized tool-call payload (nullable). */
@@ -44,69 +49,7 @@ export interface AppendMessageInput {
 // when this file hit the arch-gate size cap; re-exported from the stores
 // barrel, so consumers see no difference.
 
-/**
- * Store-level copilot thread — domain projection of an
- * `experience_copilot_threads` row. `scriptId` is a plain string (a cross-domain
- * soft link, kept unbranded to stay local/minimal per ER-3); the thread's own
- * id and the message's threadId reference ARE branded at the DB edge.
- */
-export interface ExperienceCopilotThread {
-  id: ExperienceCopilotThreadId;
-  scriptId: string | null;
-  draftSessionId: string | null;
-  /** Chat-owner triple (SC-0a): set together on chat-owned threads, null on
-   *  script-owned and draft rows. Plain strings, same as scriptId — the store
-   *  projection keeps cross-domain links unbranded (ER-3). */
-  chatId: string | null;
-  branchId: string | null;
-  /** Agent-shell kind slug on chat-owned threads; null on script/draft rows
-   *  (their kind is derived from the script). */
-  agentKind: string | null;
-  title: string;
-  /** NULL = the active session for this script_id; non-null ISO = archived. */
-  archivedAt: string | null;
-  /** Parsed context metrics from the last turn, or null before the first turn
-   *  (or when the stored JSON is malformed — logged, never fatal). */
-  contextMetrics: CopilotContextMetrics | null;
-  /** Pinned-context links (CX-1); `[]` when none pinned or the stored JSON is
-   *  malformed (logged, never fatal). */
-  contextLinks: CopilotContextLink[];
-  /** The model's session-scoped checklist (TAG-2, restored PM-7); `[]` until
-   *  the first todo call or when the stored JSON is malformed (logged, never
-   *  fatal). */
-  todo: CopilotTodoItem[];
-  /** The provider/model the thread last used (persisted from the stream finish
-   *  path); null before the first turn. */
-  lastProviderProfileId: string | null;
-  lastModel: string | null;
-  /** Auto-compact toggle (default on). */
-  autoCompact: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ExperienceCopilotMessage {
-  id: ExperienceCopilotMessageId;
-  threadId: ExperienceCopilotThreadId;
-  role: string;
-  content: string;
-  /** Full stored set, including excluded items; absent when empty. */
-  attachments?: Attachment[];
-  toolCallsJson: string | null;
-  toolCallId: string | null;
-  /** AP-28: the turn's reasoning (first assistant row of the turn only);
-   *  null on every other row, on turns without reasoning, and on rows
-   *  written before the column existed (additive migration, no backfill). */
-  reasoning: string | null;
-  /** AP-28: summed per-burst reasoning elapsed ms; null whenever `reasoning`
-   *  is null. */
-  reasoningDurationMs: number | null;
-  /** Frozen-context seq (SC-1): allocated from the thread's next_seq on
-   *  chat-owned threads (interleaving with context events); NULL on
-   *  script/draft threads and on rows written before SC-1. */
-  seq: number | null;
-  createdAt: string;
-}
+export type { ExperienceCopilotThread, ExperienceCopilotMessage } from './experience-copilot-row-mappers.js';
 
 // ─── Frozen context (SIDECHAT_PLAN SC-1) ─────────────────────────────
 // The SC-1 read-model vocabulary (event kinds, event/frontier/timeline
@@ -136,6 +79,23 @@ export class ExperienceCopilotStore {
     const runtime = resolveStoreRuntime(options);
     this.clock = runtime.clock;
     this.idGen = runtime.idGenerator;
+  }
+
+  /** Additive UI-only reads; full-history prompt/compaction paths stay below. */
+  async readFeedPage(threadId: string, request: AgentFeedPageRequest) {
+    return readAgentFeedPage(this.db, threadId, request);
+  }
+
+  async readEventDetail(threadId: string, eventId: string, request: AgentEventDetailRequest) {
+    return readAgentEventDetail(this.db, threadId, eventId, request);
+  }
+
+  async searchMessages(threadId: string, request: SidechatSearchRequest) {
+    return readSidechatMessageSearch(this.db, threadId, request);
+  }
+
+  rebuildSearchIndex(): void {
+    rebuildSidechatSearchIndex(this.db);
   }
 
   /** The single active thread (archived_at IS NULL) for a script, or null. */
@@ -390,6 +350,7 @@ export class ExperienceCopilotStore {
           reasoning: input.reasoning ?? null,
           reasoningDurationMs: input.reasoningDurationMs ?? null,
           attachmentsJson: input.attachments?.length ? JSON.stringify(input.attachments) : null,
+          promptAttachmentsJson: input.promptAttachments?.length ? JSON.stringify(input.promptAttachments) : null,
           seq,
           createdAt: now,
         })
@@ -699,27 +660,30 @@ export class ExperienceCopilotStore {
    *  (TAG-5 split-turn): the user answered a pending `ask_user` question, and
    *  the answer REPLACES the awaiting marker in that row — there is no
    *  separate user message row for an answer turn. Scoped to role "tool" rows
-   * of THIS thread (the toolCallId is unique per tool row; the role guard
-   *  keeps an assistant toolCallId-carrying row from ever matching). Bumps
-   *  updated_at so the thread surfaces as touched. Returns null when no row
-   *  matches (stale/foreign toolCallId — the caller decides whether that is an
-   *  error). */
+   *  of THIS thread. Provider IDs may repeat: review callers supply the
+   *  exact messageId; legacy callers must match exactly ONE result. The role
+   *  guard excludes assistant carriers. Bumps updated_at only after a write;
+   *  stale, foreign or ambiguous references return null without any writes. */
   async setToolResultOutput(
     threadId: string,
     toolCallId: string,
     payload: { toolName: string; output: unknown },
+    messageId?: string,
   ): Promise<ExperienceCopilotMessage | null> {
+    const scope = and(
+      eq(experienceCopilotMessages.threadId, threadId),
+      eq(experienceCopilotMessages.toolCallId, toolCallId),
+      eq(experienceCopilotMessages.role, "tool"),
+      messageId === undefined ? undefined : eq(experienceCopilotMessages.id, messageId),
+    );
+    const matches = this.db.select({ id: experienceCopilotMessages.id })
+      .from(experienceCopilotMessages).where(scope).limit(2).all();
+    if (matches.length !== 1) return null;
     const now = this.clock.now();
     const [row] = await this.db
       .update(experienceCopilotMessages)
       .set({ content: JSON.stringify(payload) })
-      .where(
-        and(
-          eq(experienceCopilotMessages.threadId, threadId),
-          eq(experienceCopilotMessages.toolCallId, toolCallId),
-          eq(experienceCopilotMessages.role, "tool"),
-        ),
-      )
+      .where(and(scope, eq(experienceCopilotMessages.id, matches[0]!.id)))
       .returning();
     if (!row) return null;
     await this.db

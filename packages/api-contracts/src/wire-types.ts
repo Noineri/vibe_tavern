@@ -26,6 +26,7 @@
  */
 
 import type { AutoSummaryConfig, Chat, InsightsConfig, ObjectiveState, SceneBackfillErrorEntry, SceneBackfillMode, SceneBackfillRunStatus, SceneBackfillSummary, SceneTrackerConfig } from "@vibe-tavern/domain";
+import type { ModelCapabilities } from "@vibe-tavern/domain";
 import type { CharacterId, ChatId, ChatMode, CoauthorTransport, ExperienceController, GenerationMode, ModelFavoriteScope, ModelSettingsOverlay, PhraseRepPen, PronounForms, ProviderGenerationFormat, ProviderProxyMode, ProviderQuotaConfig, ProviderQuotaErrorKind, ProviderQuotaKind, ProviderQuotaNoneReason, ProviderQuotaSnapshot, ThinkingMode } from "@vibe-tavern/domain";
 
 // ─── Provider ──────────────────────────────────────────────────────────
@@ -135,7 +136,7 @@ export interface CachedProviderModelsRecord {
 		id: string;
 		label: string;
 		contextLength?: number;
-		capabilities?: { reasoning?: boolean; tools?: boolean; vision?: boolean };
+		capabilities?: ModelCapabilities;
 	}>;
 	cachedAt: string;
 }

@@ -46,9 +46,10 @@ mock.module("./parse-import-file.js", () => ({
 }));
 
 let CharacterImportPreview: typeof import("./ImportPreview.js").CharacterImportPreview;
+let ChatImportPreview: typeof import("./ImportPreview.js").ChatImportPreview;
 let CharacterImportModal: typeof import("../ImportModals.js").CharacterImportModal;
 beforeAll(async () => {
-  ({ CharacterImportPreview } = await import("./ImportPreview.js"));
+  ({ CharacterImportPreview, ChatImportPreview } = await import("./ImportPreview.js"));
   ({ CharacterImportModal } = await import("../ImportModals.js"));
 });
 
@@ -106,7 +107,17 @@ async function openDesktopPreview(rules?: RegexScriptImportDraft[]) {
   if (!input) throw new Error("Character import input did not render");
   setFiles(input, [CARD_FILE]);
   fireEvent.change(input);
-  await waitFor(() => expect(view.baseElement.textContent).toContain("add_to_library"));
+  // RXU-25 (CI_WEB_TIMING_FLAKES_REPORT): park on the PREVIEW-committed frame,
+  // not the footer. `add_to_library` is ImportModalFooter's confirm label and
+  // renders unconditionally from the FIRST commit (ImportModals.tsx:420,
+  // disabled until parsed), so this await could resolve before
+  // parseCharacterFile's async continuation committed — and the callers'
+  // queries raced the CharacterImportPreview mount (the switch query found no
+  // element; the ScrollAreaRoot act(...) warning was that same late commit).
+  // `ready_to_import` renders only from the preview body, in the SAME commit
+  // that mounts the Regex card's switch — parking here narrows the race to
+  // zero for every caller.
+  await waitFor(() => expect(view.baseElement.textContent).toContain("ready_to_import"));
   return view;
 }
 
@@ -179,5 +190,50 @@ describe("CharacterImportPreview — Regex Profile card (RXU-25)", () => {
       importEmbeddedBook: false,
       enableImportedRegexProfile: true,
     });
+  });
+});
+
+// ─── CNR-8r: thin-lane chrome pins ─────────────────────────────────────────
+// The host's global native fallback is gone; every desktop-visible scroller in
+// this family rides the shared thin lane. Same boundary as the CNR-8g/8p
+// per-surface structural pins: lane root + cap/content split + docked footer.
+describe("import previews — thin scroll lanes (CNR-8r)", () => {
+  it("ChatImportPreview's capped message list rides the thin lane with the cap on the root", () => {
+    const chatFile = new File(["{}"], "chat.jsonl", { type: "application/json" });
+    const view = render(
+      <ChatImportPreview
+        preview={{
+          file: chatFile,
+          fileName: "chat.jsonl",
+          title: "Chat",
+          messageCount: 2,
+          characterName: "Zack",
+          messages: [
+            { role: "user", name: "User", text: "hi" },
+            { role: "assistant", name: "Zack", text: "hello" },
+          ],
+        }}
+      />,
+    );
+    const area = view.container.querySelector('[data-scroll-area="thin"]');
+    if (!area) throw new Error("thin lane root not rendered");
+    expect(area.classList.contains("max-h-[250px]")).toBe(true);
+    expect(area.querySelector("[data-scroll-viewport]")).not.toBeNull();
+    expect(area.querySelector("[data-scroll-content]")?.textContent).toContain("hello");
+  });
+
+  it("CharacterImportModal's body rides the thin lane; the docked footer stays outside it", async () => {
+    const view = await openDesktopPreview();
+    const body = view.baseElement.querySelectorAll('[data-scroll-area="thin"]');
+    expect(body.length).toBeGreaterThan(0);
+    const modalBody = [...body].find((el) => el.querySelector("[data-scroll-content]")?.textContent?.includes("ready_to_import"));
+    if (!modalBody) throw new Error("modal body lane not rendered");
+    expect(modalBody.classList.contains("flex-1")).toBe(true);
+    // The confirm footer (add_to_library) is a SIBLING after the lane, never
+    // inside the scroller — it stays docked while the body scrolls.
+    const footerBtn = [...view.baseElement.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("add_to_library"));
+    if (!footerBtn) throw new Error("footer confirm button not rendered");
+    expect(footerBtn.closest("[data-scroll-area]")).toBeNull();
   });
 });

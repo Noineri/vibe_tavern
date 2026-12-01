@@ -9,10 +9,15 @@
  * storage, or network (the injected CSP `connect-src 'none'` closes the network
  * hole even if a future browser relaxed the sandbox default).
  *
- * The host injects exactly two things into the frame document:
+ * The host injects the following into the frame document:
  *   1. a restrictive CSP `<meta>` (no network, inline scripts/styles only,
  *      images via data:/blob: only);
- *   2. the immutable `VibeExperience` SDK (`experience-sdk.ts`).
+ *   2. the immutable `VibeExperience` SDK (`experience-sdk.ts`);
+ *   3. the vanilla micro-scrollbar chrome (CNR-8q) — a self-contained
+ *      CSS+JS system shipping the app-wide 3px/5px lane contract inside the
+ *      opaque-origin document — plus a layout-only host visibility listener
+ *      (CNR-7h); realtime documents additionally carry their fixed
+ *      runtime/config.
  * The rest is the caller-supplied `visualSource` (the editable HTML/CSS/JS). The
  * SDK is host-provided and version-pinned; the visual source is user-owned and
  * never silently rewritten by Vibe Tavern (design: "Only the versioned SDK
@@ -51,6 +56,10 @@ import {
   type LoopDiagSample,
 } from "../../lib/experience-bridge.js";
 import { VIBE_EXPERIENCE_SDK_SOURCE } from "../../lib/experience-sdk.js";
+import {
+  FRAME_MICRO_SCROLLBAR_SCRIPT,
+  FRAME_SCROLLBAR_NEUTRAL_THUMB,
+} from "./experience-frame-micro-scrollbar.js";
 import type { BridgeErrorCode } from "../../lib/experience-bridge-schema.js";
 import type { ExperienceLoopConfig } from "../../lib/experience-loop-host.js";
 
@@ -136,6 +145,43 @@ function embedSafeScriptSource(source: string): string {
   return source.replace(/<\/script/gi, "<\\/script");
 }
 
+// Both opaque-origin documents share this layout channel, NOT the gameplay
+// SDK/MessagePort protocol. Only the parent may supply the boolean policy.
+const FRAME_SCROLLBAR_POLICY_SCRIPT = String.raw`
+(function () {
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        data.type !== "vt:scrollbar-visibility" || typeof data.hidden !== "boolean") return;
+    document.documentElement.toggleAttribute("data-vt-hide-content-scrollbars", data.hidden);
+  });
+})();`;
+
+// scrollbar-width is INHERITED: the :not(textarea) exemption keeps the rule
+// from matching the textarea itself, but without an explicit reset the
+// textarea still inherits `none` from its parent and Firefox phones lose
+// the native scrollbar the exemption promises (found in the CNR-8q/8r
+// browser batch). A declared value always beats inheritance.
+const FRAME_MOBILE_SCROLLBAR_STYLE = [
+  "html[data-vt-hide-content-scrollbars],html[data-vt-hide-content-scrollbars] :not(textarea){scrollbar-width:none!important}",
+  "html[data-vt-hide-content-scrollbars]::-webkit-scrollbar,html[data-vt-hide-content-scrollbars] :not(textarea)::-webkit-scrollbar{display:none!important}",
+  "html[data-vt-hide-content-scrollbars] textarea{scrollbar-width:auto}",
+].join("\n");
+
+function hostHidesContentScrollbars(): boolean {
+  // Read the stylesheet-owned policy state, not a computed scrollbar value:
+  // styles.css sets --vt-hide-content-scrollbars ONLY inside the phone-policy
+  // media block (max-width: 768px OR touch-first), the same block that hides
+  // native chrome, so signal and policy stay in lockstep by construction.
+  // Computed `scrollbar-width` was the CNR-7h verdict but stopped being one
+  // once the host went custom-chrome-only (CNR-8r removed the global native
+  // fallback — a custom-only future would read `none` on desktop too). This
+  // also works detached: the detached window loads the same stylesheet.
+  return getComputedStyle(document.documentElement)
+    .getPropertyValue("--vt-hide-content-scrollbars").trim() !== "";
+}
+
 /**
  * Assemble the frame document: CSP meta → SDK → visual source. Pure (no React,
  * no DOM) so it is unit-testable for CSP/SDK/source presence without rendering.
@@ -146,29 +192,38 @@ function embedSafeScriptSource(source: string): string {
 export function buildExperienceFrameDocument(
   visualSource: string,
   scrollbarColor?: string,
+  hideContentScrollbars = false,
 ): string {
   // The frame is a separate opaque-origin document (sandbox="allow-scripts",
-  // no allow-same-origin): it inherits neither the host's ::-webkit-scrollbar
-  // rule nor its theme CSS variables. Bake the scrollbar chrome into the base
-  // style so any inner scrollbar (frame body, or a visual's own scroll region)
-  // matches the host instead of falling back to the browser default. The thumb
-  // is the host's --border2 theme token (read from :root at build time); a
-  // neutral fallback covers the rare case it is absent.
+  // no allow-same-origin): it inherits neither the host's scrollbar CSS nor
+  // its theme variables, so the vanilla micro-scrollbar script (see
+  // experience-frame-micro-scrollbar.ts) ships the app-wide 3px-rest/5px-hover
+  // lane contract as DOM overlay chrome for every scroller in the document —
+  // body, authored-visual regions and textareas alike. Its thumb color comes
+  // from the --vt-sb-thumb token baked here from the host's --border2 theme
+  // token (read from :root at build time); a neutral fallback covers the rare
+  // case it is absent.
   const thumb =
     scrollbarColor && scrollbarColor.trim() !== ""
       ? scrollbarColor.trim()
-      : "rgba(140,140,140,0.5)";
+      : FRAME_SCROLLBAR_NEUTRAL_THUMB;
   return [
     "<!DOCTYPE html>",
-    "<html>",
+    hideContentScrollbars ? "<html data-vt-hide-content-scrollbars>" : "<html>",
     "<head>",
     '<meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${EXPERIENCE_FRAME_CSP}">`,
     "<style>",
     "html,body{margin:0;padding:0;background:transparent;color:inherit;font:inherit;}",
-    `::-webkit-scrollbar{width:3px;height:3px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:${thumb};border-radius:2px}`,
-    `html{scrollbar-width:thin;scrollbar-color:${thumb} transparent}`,
+    `:root{--vt-sb-thumb:${thumb}}`,
+    FRAME_MOBILE_SCROLLBAR_STYLE,
     "</style>",
+    '<script id="__vt_scrollbar_policy">',
+    FRAME_SCROLLBAR_POLICY_SCRIPT,
+    "</script>",
+    '<script id="__vt_micro_scrollbar">',
+    FRAME_MICRO_SCROLLBAR_SCRIPT,
+    "</script>",
     "</head>",
     "<body>",
     "<script>",
@@ -195,23 +250,33 @@ export function buildRealtimeExperienceFrameDocument(
   runtimeSource: string,
   config: ExperienceLoopConfig,
   scrollbarColor?: string,
+  hideContentScrollbars = false,
 ): string {
+  // Scrollbar chrome head block — a byte-mirrored FORK PAIR with
+  // buildExperienceFrameDocument (token bake + mobile style + policy and
+  // micro-scrollbar scripts): change both together.
   const thumb =
     scrollbarColor && scrollbarColor.trim() !== ""
       ? scrollbarColor.trim()
-      : "rgba(140,140,140,0.5)";
+      : FRAME_SCROLLBAR_NEUTRAL_THUMB;
   const configJson = JSON.stringify(config).replace(/</g, "\\u003c");
   return [
     "<!DOCTYPE html>",
-    "<html>",
+    hideContentScrollbars ? "<html data-vt-hide-content-scrollbars>" : "<html>",
     "<head>",
     '<meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${EXPERIENCE_FRAME_REALTIME_CSP}">`,
     "<style>",
     "html,body{margin:0;padding:0;background:transparent;color:inherit;font:inherit;}",
-    `::-webkit-scrollbar{width:3px;height:3px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:${thumb};border-radius:2px}`,
-    `html{scrollbar-width:thin;scrollbar-color:${thumb} transparent}`,
+    `:root{--vt-sb-thumb:${thumb}}`,
+    FRAME_MOBILE_SCROLLBAR_STYLE,
     "</style>",
+    '<script id="__vt_scrollbar_policy">',
+    FRAME_SCROLLBAR_POLICY_SCRIPT,
+    "</script>",
+    '<script id="__vt_micro_scrollbar">',
+    FRAME_MICRO_SCROLLBAR_SCRIPT,
+    "</script>",
     "</head>",
     "<body>",
     "<script>",
@@ -238,7 +303,7 @@ export interface ExperienceFrameProps {
   /**
    * REALTIME round configuration (RM-4). Present ⇒ the frame document embeds
    * the kernel port + loop host + this config and boots the fixed-timestep
-   * loop; absent ⇒ the turn-based document, byte-identical to pre-RM-4.
+   * loop; absent ⇒ the turn-based document, without the realtime runtime.
    */
   readonly realtime?: { readonly config: ExperienceLoopConfig };
   /** The active experience session id (frame shows it for telemetry only). */
@@ -340,13 +405,13 @@ export const ExperienceFrame = forwardRef<ExperienceFrameHandle, ExperienceFrame
         loadFrameRuntimeSource()
           .then((runtimeSource) => {
             if (cancelled) return;
-            publish(buildRealtimeExperienceFrameDocument(visualSource, runtimeSource, realtimeConfig, scrollbarColor));
+            publish(buildRealtimeExperienceFrameDocument(visualSource, runtimeSource, realtimeConfig, scrollbarColor, hostHidesContentScrollbars()));
           })
           .catch((err: unknown) => {
             onError?.(`frame runtime failed to load: ${String(err)}`);
           });
       } else {
-        publish(buildExperienceFrameDocument(visualSource, scrollbarColor));
+        publish(buildExperienceFrameDocument(visualSource, scrollbarColor, hostHidesContentScrollbars()));
       }
       return () => {
         cancelled = true;
@@ -407,14 +472,38 @@ export const ExperienceFrame = forwardRef<ExperienceFrameHandle, ExperienceFrame
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [sessionId]);
 
+    const sendScrollbarVisibility = useCallback(() => {
+      // Opaque origins require '*'; the recipient validates window.parent and
+      // the message type/boolean payload. Nothing is accepted back by this channel.
+      iframeRef.current?.contentWindow?.postMessage({
+        type: "vt:scrollbar-visibility",
+        hidden: hostHidesContentScrollbars(),
+      }, "*");
+    }, []);
+
+    useEffect(() => {
+      // Resize covers viewport/orientation changes; this media listener covers
+      // input-capability changes without a resize. CSS still owns the verdict.
+      const touchFirst = window.matchMedia("(hover: none) and (pointer: coarse)");
+      window.addEventListener("resize", sendScrollbarVisibility);
+      touchFirst.addEventListener("change", sendScrollbarVisibility);
+      return () => {
+        window.removeEventListener("resize", sendScrollbarVisibility);
+        touchFirst.removeEventListener("change", sendScrollbarVisibility);
+      };
+    }, [sendScrollbarVisibility]);
+
     const handleLoad = useCallback(() => {
+      // Re-read on every load: host state may change during an async runtime
+      // import/navigation. Visibility never enters blob or session dependencies.
+      sendScrollbarVisibility();
       const win = iframeRef.current?.contentWindow as BridgeContentWindow | null;
       const bridge = bridgeRef.current;
       if (!win || !bridge) return;
       // attach creates the MessageChannel, transfers port2 to the frame, and
       // sends `hello`. The SDK binds its nonce from hello and replies `ready`.
       bridge.attach(win);
-    }, []);
+    }, [sendScrollbarVisibility]);
 
     useImperativeHandle(
       ref,

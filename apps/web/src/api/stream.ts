@@ -14,6 +14,11 @@ import type { GenerationMetadata } from "../lib/generation-metadata.js";
 export interface StreamOpts {
   onGenerationContext?: ParseSSEStreamOptions["onGenerationContext"];
   onUserMessageSaved?: ParseSSEStreamOptions["onUserMessageSaved"];
+  /** DMT-24b: the sidechat answer stream's swipe-run outcome tail frame
+   *  (see sse-parser). The live answer path wires it; the send/regenerate/
+   *  replay paths leave it unset (no toast on replay). */
+  onSwipeRunOutcome?: ParseSSEStreamOptions["onSwipeRunOutcome"];
+  onFinish?: ParseSSEStreamOptions["onFinish"];
   waitForStreamEnd?: boolean;
   signal?: AbortSignal;
   onEventId?: (id: string) => boolean | void;
@@ -78,7 +83,11 @@ export async function streamChatEndpoint(
       ? (errorObj.details.category as ProviderErrorCategory)
       : "unknown";
     const code = errorObj?.code ?? (errBody as { code?: string } | null)?.code;
-    throw new ProviderStreamError(message, category, code);
+    throw new ProviderStreamError(message, category, code, {
+      httpStatus: response.status,
+      partialSaved: !!errorObj && "partialSaved" in errorObj && errorObj.partialSaved === true,
+      userMessageSaved: !!errorObj && "userMessageSaved" in errorObj && errorObj.userMessageSaved === true,
+    });
   }
 
   if (response.status === 204) { opts.onStatus("idle"); return { finishReason: "not-running" }; }
@@ -100,6 +109,8 @@ export async function streamChatEndpoint(
     onGenerationMetadata: opts.onGenerationMetadata,
     onGenerationContext: opts.onGenerationContext,
     onUserMessageSaved: opts.onUserMessageSaved,
+    onSwipeRunOutcome: opts.onSwipeRunOutcome,
+    onFinish: opts.onFinish,
     waitForStreamEnd: opts.waitForStreamEnd,
   });
 }
@@ -122,7 +133,7 @@ export function streamReplayEndpoint(url: string, after: number, opts: StreamOpt
 /** Convenience: send message stream */
 export const sendStream = (
   chatId: string,
-  input: { content: string; attachments?: z.infer<typeof attachmentSchema>[]; diceMode?: DiceMode; pendingRevision?: number; experienceAttachmentId?: string; experienceQueueRevision?: number; experienceSessionRevision?: number; prefill?: string },
+  input: { content: string; attachments?: z.infer<typeof attachmentSchema>[]; diceMode?: DiceMode; pendingRevision?: number; experienceAttachmentId?: string; experienceQueueRevision?: number; experienceSessionRevision?: number; storyCardCommit?: { stagedRevision: number }; prefill?: string },
   opts: StreamOpts,
 ) => {
   const state = useSnapshotStore.getState();

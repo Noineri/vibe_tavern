@@ -6,10 +6,12 @@ import {
   type AgentPermissionState,
   type AgentToolActivity,
 } from "../../../stores/agent-turn-store.js";
+import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import type { AgentPendingAskAnswer, AgentPendingPermissionAnswer } from "./use-agent-controller.js";
 import {
   type AgentKind,
   type RecordProposalCardProps,
+  agentThreadKey,
   getAgentHost,
 } from "../../../lib/agent-host-registry.js";
 import { parseAgentToolOutput } from "../../../lib/agent-tool-output.js";
@@ -34,7 +36,7 @@ import { RecordProposalFallbackCard } from "./RecordProposalFallbackCard.js";
  * their chronological slot order.
  */
 export type CopilotTurnAnchorItem =
-  | { kind: "accordion"; activities: AgentToolActivity[] }
+  | { kind: "accordion"; activities: AgentToolActivity[]; stateKey?: string }
   | { kind: "ask"; activity: AgentToolActivity }
   | { kind: "permission"; activity: AgentToolActivity }
   | { kind: "proposal"; activity: AgentToolActivity; proposal: RecordProposal };
@@ -68,6 +70,10 @@ export interface AgentAnchorContext {
   onAnswer?: (toolCallId: string, answer: CopilotAnswerInput) => void;
   pendingAskAnswer: AgentPendingAskAnswer | null;
   pendingPermissionAnswer: AgentPendingPermissionAnswer | null;
+  /** Keep live activities and covered history in sync with a server-resolved
+   *  record proposal (see RecordProposalCardProps.onResolved).
+   *  Wired by AgentMessageList (kind + threadId in scope there). */
+  onProposalResolved?: (toolCallId: string, proposal: RecordProposal) => void;
 }
 
 // SC-23f: `read_message_prompt` remains its own interactive card,
@@ -76,6 +82,15 @@ export interface AgentAnchorContext {
 // non-permission activities). The optimistic override resolves the card
 // immediately; the RESOLVED states read the rewritten row (granted →
 // allowed, denied → denied), never local state alone.
+//
+// DMT-32: the swipe family rides the SAME slot and eligibility rules —
+// the card additionally gets the request's draft identity (thread key +
+// tool call id, for `stores/director-swipe-draft-store.ts`), the
+// in-flight override echo (the send-failure rollback detection) and the
+// PERSISTED row's status (the draft lifecycle keys off the persisted
+// resolve, never off the optimistic flip). The allow decision forwards
+// the exact field text as `instruction` (the wire refuses it on deny;
+// a prompt-read allow never produces one).
 export function renderPermissionActivity(activity: AgentToolActivity, ctx: AgentAnchorContext): ReactNode {
   const permission = activity.permission!;
   const resolved: AgentPermissionState =
@@ -85,6 +100,11 @@ export function renderPermissionActivity(activity: AgentToolActivity, ctx: Agent
           status: ctx.pendingPermissionAnswer.decision === "allow" ? "granted" : "denied",
         }
       : permission;
+  const isSwipe = permission.kind === "swipe";
+  const pendingDecision =
+    ctx.pendingPermissionAnswer?.toolCallId === activity.toolCallId
+      ? ctx.pendingPermissionAnswer.decision
+      : null;
   return (
     <AgentPermissionCard
       key={activity.toolCallId}
@@ -95,7 +115,23 @@ export function renderPermissionActivity(activity: AgentToolActivity, ctx: Agent
         !ctx.isSending &&
         ctx.onAnswer !== undefined
       }
-      onDecision={ctx.onAnswer ? (decision) => ctx.onAnswer!(activity.toolCallId, { decision }) : undefined}
+      onDecision={
+        ctx.onAnswer
+          ? (decision, instruction) =>
+              ctx.onAnswer!(
+                activity.toolCallId,
+                decision === "allow" && instruction !== undefined ? { decision, instruction } : { decision },
+              )
+          : undefined
+      }
+      {...(isSwipe
+        ? {
+            draftThreadKey: agentThreadKey(ctx.kind, ctx.threadId),
+            draftToolCallId: activity.toolCallId,
+            pendingDecision,
+            persistedStatus: permission.status,
+          }
+        : {})}
     />
   );
 }
@@ -146,13 +182,44 @@ export function renderProposalActivity(
   } catch {
     Renderer = RecordProposalFallbackCard;
   }
-  return <Renderer key={activity.toolCallId} proposal={proposal} threadId={ctx.threadId} />;
+  const onProposalResolved = ctx.onProposalResolved;
+  return (
+    <Renderer
+      key={activity.toolCallId}
+      proposal={proposal}
+      threadId={ctx.threadId}
+      {...(onProposalResolved !== undefined
+        ? { onResolved: (resolved: RecordProposal) => onProposalResolved(activity.toolCallId, resolved) }
+        : {})}
+    />
+  );
 }
 
 /** TA-1: history renders each turn as ONE accordion (at the first tool
  *  activity's slot) plus in-place ask, permission and proposal cards, in
  *  the items' slot order. Only the live feed receives `isSending`:
  *  historical groups stay collapsed even while a newer turn is in flight. */
+/** Assemble the anchor context the history / trailing / live call sites
+ *  share (extracted from AgentMessageList under the file-size ratchet).
+ *  Includes the 2026-11 remount-resurrection guard: when a record proposal
+ *  resolves SERVER-side (accept/reject/409), the live feed's cached copy of
+ *  that proposal is stale until the next turn — the ctx patches it in place
+ *  (surgical, never clearTurn: the turn may still be streaming its tail
+ *  text), then forwards the outcome to the history owner for revalidation.
+ *  See RecordProposalCardProps.onResolved for the full chain. */
+export function buildAgentAnchorContext(
+  input: AgentAnchorContext,
+): AgentAnchorContext {
+  const { kind, threadId } = input;
+  return {
+    ...input,
+    onProposalResolved: (toolCallId, resolvedProposal) => {
+      useAgentTurnStore.getState().resolveProposalActivity(kind, threadId, toolCallId, resolvedProposal);
+      input.onProposalResolved?.(toolCallId, resolvedProposal);
+    },
+  };
+}
+
 export function AgentAnchorItems({
   items,
   ctx,
@@ -163,7 +230,8 @@ export function AgentAnchorItems({
   return items.map((item) =>
     item.kind === "accordion" ? (
       <AgentToolAccordion
-        key={item.activities[0]!.toolCallId}
+        key={item.stateKey ?? item.activities[0]!.toolCallId}
+        stateKey={item.stateKey}
         activities={item.activities}
         kind={ctx.kind}
         isSending={false}

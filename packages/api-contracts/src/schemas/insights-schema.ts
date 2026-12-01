@@ -23,6 +23,13 @@ export const insightsConfigSchema = z.object({
   objectiveEnabled: z.boolean().default(false),
   trackerEnabled: z.boolean().default(false),
   /**
+   * Story Plan / Twist Deck / Calendar UI toggle (DIRECTOR_DECK_CALENDAR_PLAN
+   * DK-12a). OFF by default; disabling only hides the entry surface without
+   * deleting branch plan/deck data or changing Objective/Tracker execution. Old
+   * JSON without this field normalizes to `false`.
+   */
+  storyPlanEnabled: z.boolean().default(false),
+  /**
    * Dice feature toggle (DICE_SYSTEM_BACKEND_PLAN B9). OFF by default;
    * when off, no dice UI or dice prompt projection is injected. Old JSON
    * without this field normalizes to `false` (no migration needed).
@@ -82,6 +89,12 @@ export const updateInsightsConfigSchema = z.object({
   insightsConfig: z.object({
     objectiveEnabled: z.boolean().optional(),
     trackerEnabled: z.boolean().optional(),
+    /**
+     * Story Plan toggle (DIRECTOR_DECK_CALENDAR_PLAN DK-12a). Optional
+     * (default-free) — absent on PATCH preserves the stored value
+     * (partial-merge semantics).
+     */
+    storyPlanEnabled: z.boolean().optional(),
     /**
      * Dice feature toggle (DICE_SYSTEM_BACKEND_PLAN B9). Optional — absent
      * on PATCH preserves the stored value (partial-merge semantics).

@@ -3,6 +3,7 @@ import type { ReactElement, ReactNode } from "react";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
 import type { ToolbarSelectItem } from "../ToolbarSelect.js";
 import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import type { ProviderProfileRecord } from "../../../api/types.js";
@@ -12,6 +13,7 @@ useDomEnv();
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
+let act: typeof import("@testing-library/react").act;
 let AgentInputArea: typeof import("./AgentInputArea.js").AgentInputArea;
 
 // CA-4e2: the composer's attachment layer uploads through the shared asset
@@ -128,24 +130,26 @@ mock.module("../../../stores/api-actions/provider-actions.js", () => ({
 }));
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ render, fireEvent, waitFor, act } = await import("@testing-library/react"));
   ({ AgentInputArea } = await import("./AgentInputArea.js"));
 });
 
 // Two profiles; p1 carries one tool-capable cached model so the REAL
 // useProviderModels hook serves the model list from cache (no fetch).
-const PROFILES = [
-  {
+// The rows ride the wire factory — the erased literals also hid the required
+// `cachedAt` on `cachedModels`.
+const PROFILES: ProviderProfileRecord[] = [
+  wireProviderProfile({
     id: "p1",
     name: "OpenAI Pro",
-    cachedModels: { models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }] },
-  },
-  {
+    cachedModels: { models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }], cachedAt: "2026-01-01T00:00:00.000Z" },
+  }),
+  wireProviderProfile({
     id: "p2",
     name: "Anthropic",
-    cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }] },
-  },
-] as unknown as ProviderProfileRecord[];
+    cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }], cachedAt: "2026-01-01T00:00:00.000Z" },
+  }),
+];
 
 function seedStores() {
   useProviderDataStore.setState({ profiles: PROFILES, copilotFavoritesByProfile: {} });
@@ -210,6 +214,52 @@ async function renderWithTextFile(over: Partial<Parameters<typeof AgentInputArea
 }
 
 describe("ExperienceCopilotInputArea", () => {
+  it("keeps the native editor through long prefills, thin overflow chrome and Enter-to-send clearing", async () => {
+    const view = renderInput();
+    await act(async () => {});
+    const textarea = view.getByTestId("copilot-chat-input") as HTMLTextAreaElement;
+    expect(textarea.hasAttribute("data-scroll-viewport")).toBe(true);
+    const area = textarea.closest('[data-scroll-area="thin"]')!;
+    expect(area).not.toBeNull();
+    expect(area.querySelector("[data-scroll-content]")).toBeNull();
+    expect(area.querySelector("textarea")).toBe(textarea);
+    expect(textarea.tabIndex).toBe(0);
+    let contentHeight = 100;
+    Object.defineProperties(textarea, {
+      clientHeight: { value: 100 }, scrollHeight: { get: () => contentHeight },
+      clientWidth: { value: 200 }, scrollWidth: { value: 200 },
+    });
+    const draft = "Review this scene\n".repeat(80).trim();
+    contentHeight = 1600;
+    await act(async () => view.rerender(withIsolatedI18n(<AgentInputArea {...view.props} prefill={{ text: draft }} />)));
+    await waitFor(() => expect(area.querySelector("[data-scroll-thumb]")).not.toBeNull());
+    // CNR-8b: thin chrome is keyed by the root variant + track wiring; the 3px
+    // geometry contract lives in styles.css (pinned in scroll-area.test.tsx).
+    const track = area.querySelector("[data-scroll-track]")!;
+    expect(track.getAttribute("data-orientation")).toBe("vertical");
+    expect(track.closest("[data-scroll-area]")!.getAttribute("data-scroll-area")).toBe("thin");
+    expect(view.getByTestId("copilot-chat-input")).toBe(textarea);
+    expect(textarea.value).toBe(draft);
+    await act(async () => {
+      textarea.focus();
+      textarea.setSelectionRange(3, 12);
+      textarea.scrollTop = 200;
+      fireEvent.scroll(textarea);
+    });
+    expect(document.activeElement).toBe(textarea);
+    expect([textarea.selectionStart, textarea.selectionEnd, textarea.scrollTop]).toEqual([3, 12, 200]);
+    await act(async () => { fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true }); });
+    expect(view.props.onSend).not.toHaveBeenCalled();
+    contentHeight = 100;
+    await act(async () => { fireEvent.keyDown(textarea, { key: "Enter" }); });
+    expect(view.props.onSend).toHaveBeenCalledWith(draft, []);
+    await waitFor(() => expect(area.querySelector("[data-scroll-track]")).toBeNull());
+    expect(textarea.value).toBe("");
+    expect(view.getByTestId("copilot-chat-input")).toBe(textarea);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.tabIndex).toBe(0);
+  });
+
   it("disables send while empty and enables it once text is typed", () => {
     const { getByTestId, getByPlaceholderText } = renderInput();
 
@@ -274,6 +324,7 @@ describe("ExperienceCopilotInputArea", () => {
     // Favorites section renders above the all-models section, with the stored
     // label and an UNSTAR (filled) star trailing on the row.
     expect(getByTestId("dropdown-group-copilot-model-favorites")).toBeDefined();
+    expect(getByTestId("dropdown-group-label-copilot-model-favorites").textContent).toBe("copilot_model_favorites_section");
     expect(getByTestId("dropdown-option-m9").textContent).toContain("Favored Nine");
     expect(getByTestId("copilot-model-star-m9")).toBeDefined();
     // All-models section still carries every live model with an UNFILLED star.
@@ -286,6 +337,7 @@ describe("ExperienceCopilotInputArea", () => {
 
     expect(queryByTestId("dropdown-group-copilot-model-favorites")).toBeNull();
     expect(getByTestId("dropdown-group-copilot-model-all")).toBeDefined();
+    expect(queryByTestId("dropdown-group-label-copilot-model-all")).toBeNull();
   });
 
   it("model picker: narrow fixed trigger width, popup decoupled via contentWidth", () => {
@@ -448,7 +500,7 @@ describe("ExperienceCopilotInputArea — pinned context (CX-6)", () => {
 describe("ExperienceCopilotInputArea — attachments (CA-4e2)", () => {
   it("attaching through the file input renders a removable chip", async () => {
     const view = await renderWithTextFile();
-    expect(view.getByTitle("notes.md")).toBeDefined();
+    expect(view.getByText("notes.md")).toBeDefined();
     fireEvent.click(view.getByTestId("file-attachment-chip").querySelector("button")!);
     await waitFor(() => expect(view.queryByTestId("file-attachment-chip")).toBeNull());
   });

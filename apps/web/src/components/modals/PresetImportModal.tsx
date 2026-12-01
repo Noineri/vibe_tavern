@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { Modal } from "../shared/Modal.js";
+import { ScrollArea } from "../shared/scroll-area.js";
 import { modalPanelCls } from "../shared/modal-helpers.js";
 import { Icons } from "../shared/icons.js";
 import { SegmentedControl } from "../shared/SegmentedControl.js";
@@ -253,7 +254,7 @@ export function PresetImportModal({ onClose, onImport, initialFile }: PresetImpo
               <div className="mb-0.5 font-body text-[calc(var(--ui-fs)+4px)] font-medium text-t1">{t("preset_import_title")}</div>
               <div className="font-ui text-[calc(var(--ui-fs)-2px)] text-t3 mb-6">{t("preset_import_sub")}</div>
             </div>
-            <button type="button" className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-t3 transition-all hover:bg-s2 hover:text-t1" onClick={onClose}><Icons.Close /></button>
+            <button type="button" aria-label={t("close")} className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-t3 transition-all hover:bg-s2 hover:text-t1" onClick={onClose}><Icons.Close /></button>
           </div>
         </div>
 
@@ -313,8 +314,10 @@ export function PresetImportModal({ onClose, onImport, initialFile }: PresetImpo
               </div>
             )}
 
-            {/* Block list */}
-            <div className={cn(!isMobile && "flex-1 overflow-y-auto")}>
+            {/* Block list — CNR-8r: DESKTOP half on the thin lane; the phone
+                half stays unsized so the phone preview wrapper (:277) keeps
+                owning the scroll, exactly as before. */}
+            <ScrollArea scrollbarSize="thin" className={cn(!isMobile && "flex-1")}>
               {blockInfos.length === 0 ? (
                 <div className="px-5 py-8 text-center font-ui text-[calc(var(--ui-fs)-2px)] text-t4">{t("preset_import_no_match")}</div>
               ) : (
@@ -324,7 +327,7 @@ export function PresetImportModal({ onClose, onImport, initialFile }: PresetImpo
                   ))}
                 </div>
               )}
-            </div>
+            </ScrollArea>
 
             {/* RXU-21: the Regex Profile preview card — renders ONLY when the
                 file embeds Regex rules; importing creates exactly ONE Profile

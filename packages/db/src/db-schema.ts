@@ -17,6 +17,7 @@ import type {
 import { sql } from 'drizzle-orm';
 import { CHAT_GENERATION_JOB_STATUSES } from '@vibe-tavern/domain';
 import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey, check } from 'drizzle-orm/sqlite-core';
+import { uiSettingsFeatureColumns, uiSettingsStarPromptColumns } from './schema/ui-settings-columns.js';
 
 // ─── characters ────────────────────────────────────────────────────────────────
 
@@ -1439,60 +1440,8 @@ export const uiSettings = sqliteTable('ui_settings', {
   // inherits the current Co-Author delegate at the runtime boundary.
   coauthorLoreProviderId: text('coauthor_lore_provider_id'),
   coauthorLoreModelName: text('coauthor_lore_model_name'),
-  // ─── GitHub star prompt ───
-  // One flag silences both the first-run welcome strip and the periodic modal.
-  // userMessageCount is server-owned and monotonic; nextStarPromptAt is the
-  // count at which the modal is due; starPromptDeferrals selects the backoff
-  // interval and is stored rather than derived, because a suppression guard can
-  // let the count run past the due point before the modal ever opens.
-  githubStarred: integer('github_starred', { mode: 'boolean' }).notNull().default(false),
-  userMessageCount: integer('user_message_count').notNull().default(0),
-  nextStarPromptAt: integer('next_star_prompt_at').notNull().default(10),
-  starPromptDeferrals: integer('star_prompt_deferrals').notNull().default(0),
-  // Experience-copilot generation binding — app-wide, same semantics as the
-  // Co-Author binding above (null/dangling → the shell falls back to the first
-  // available profile; no DB-level FK).
-  copilotProviderId: text('copilot_provider_id'),
-  copilotModelName: text('copilot_model_name'),
-  // Service prompt profiles — globally active profile id (SP-2). Null/dangling
-  // → Default profile (id "default") is used. No DB-level FK — mirrors
-  // coauthor/copilot bindings.
-  activeServicePromptProfileId: text('active_service_prompt_profile_id'),
-  // Image prompt profiles (IF-1a) — same pointer semantics as the service
-  // prompt profile pointer above, for the separately-living image prompt
-  // profile collection. Null/dangling → Default (id "default").
-  activeImagePromptProfileId: text('active_image_prompt_profile_id'),
-  // One-time marker (IF-1a): the global-variant → image-profile migration
-  // has completed (existing image_prompt_variants rows were snapshotted into
-  // an "Imported" profile and it was made active — nothing is lost). False on
-  // fresh and pre-IF-1a installs; written once by the startup hook, never reset.
-  imagePromptVariantsMigrated: integer('image_prompt_variants_migrated', { mode: 'boolean' }).notNull().default(false),
-  // One-time marker (SP-7): the preset→profile service-prompt migration has
-  // completed. False on fresh installs (migration runs, finds nothing, flips
-  // to true) and on pre-SP-7 upgrades (migration snapshots preset overrides
-  // into named profiles). Written once by the startup hook, never reset.
-  servicePromptPresetMigrated: integer('service_prompt_preset_migrated', { mode: 'boolean' }).notNull().default(false),
-  /** One-time stock sampler-set seed marker (IF-7b): flips when the four
-   *  built-in preset rows were created — deletes AFTER that stick (the
-   *  seed never resurrects rows; the preset-to-profile marker
-   *  convention). */
-  stockImageGenSamplerSetsSeeded: integer('stock_image_gen_sampler_sets_seeded', { mode: 'boolean' }).notNull().default(false),
-  /** One-time fleet workflow sampler-set seed marker (IF-12a): separate
-   * from IF-7b so upgrades receive these six rows once while later deletes
-   * still stick. */
-  stockImageGenFleetSamplerSetsSeeded: integer('stock_image_gen_fleet_sampler_sets_seeded', { mode: 'boolean' }).notNull().default(false),
-  /** One-time backfill marker (IF-19b): the Krea 2 / Anima stock rows
-   * seeded before they carried a base workflow receive their
-   * `workflowFamily` once; a later user edit of that field sticks. */
-  stockImageGenSetWorkflowFamiliesBackfilled: integer('stock_image_gen_set_workflow_families_backfilled', { mode: 'boolean' }).notNull().default(false),
-  // STT scenario pointers (STT_PLAN ST-1): the profile used by dictation
-  // (mic → transcript) and by voice-message transcription respectively; may
-  // point at the same profile. Null → the isDefault fallback profile / no
-  // transcription. No DB-level FK — mirrors coauthor/copilot/service-prompt
-  // bindings (a dangling id resolves back to the fallback rather than
-  // blocking the profile delete).
-  activeDictationProfileId: text('active_dictation_profile_id'),
-  activeVoiceMessageProfileId: text('active_voice_message_profile_id'),
+  ...uiSettingsStarPromptColumns,
+  ...uiSettingsFeatureColumns,
 
   updatedAt: text('updated_at').notNull(),
 });
@@ -2009,6 +1958,10 @@ export const experienceCopilotThreads = sqliteTable('experience_copilot_threads'
   // the first rp sync; written wholesale by setFrontier. Malformed JSON on read
   // → null (logged, never fatal) — the store's defensive-parse contract.
   nextSeq: integer('next_seq'),
+  // AFP-8: invalidating history writes bump this transactionally via SQLite
+  // triggers (messages AND events); proven suffix appends leave it unchanged.
+  // Independent of updated_at, seq allocation and the model-context window.
+  historyEpoch: integer('history_epoch').notNull().default(0),
   rpFrontierJson: text('rp_frontier_json'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
@@ -2063,6 +2016,8 @@ export const experienceCopilotMessages = sqliteTable('experience_copilot_message
   // CA-4a2: stored Attachment[] JSON (images/files), shared across agent kinds.
   // NULL = no attachments; read through parseStoredAttachments, like RP rows.
   attachmentsJson: text('attachments_json'),
+  // Frozen prompt snapshots belong to this message; legacy rows remain NULL.
+  promptAttachmentsJson: text('prompt_attachments_json'),
   // Frozen-context seq (SIDECHAT_PLAN SC-1): allocated from the owning
   // thread's next_seq inside the append transaction on CHAT-OWNED threads, so
   // messages interleave with agent_thread_context_events rows on the merged
@@ -2073,7 +2028,21 @@ export const experienceCopilotMessages = sqliteTable('experience_copilot_message
   createdAt: text('created_at').notNull(),
 }, (table) => ({
   threadIdx: index('idx_experience_copilot_messages_thread').on(table.threadId),
+  // Canonical merged order: NULL seq first, then seq/created_at/id. Also
+  // serves both directions of keyset seeks and the insert trigger's head probe.
+  feedSeekIdx: index('idx_experience_copilot_messages_feed_seek').on(table.threadId, table.seq, table.createdAt, table.id),
 }));
+
+// SQC-2a: stable integer FTS document identity, independent of the messages'
+// implicit rowids (VACUUM may change those). All content remains canonical in
+// experience_copilot_messages; the custom migration owns the derived source
+// view, FTS virtual table and maintenance triggers, never sqliteTable shadows.
+export const sidechatSearchDocuments = sqliteTable('sidechat_search_documents', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  messageId: text('message_id').notNull().unique().references(() => experienceCopilotMessages.id, {
+    onDelete: 'cascade', onUpdate: 'cascade',
+  }),
+});
 
 // ─── agentThreadContextEvents (SIDECHAT_PLAN SC-1) ──────────────────────────
 // Frozen context events on agent threads: chat-state milestones (rp sync,
@@ -2098,6 +2067,7 @@ export const agentThreadContextEvents = sqliteTable('agent_thread_context_events
   createdAt: text('created_at').notNull(),
 }, (table) => ({
   threadIdx: index('idx_agent_thread_context_events_thread').on(table.threadId),
+  feedSeekIdx: index('idx_agent_thread_context_events_feed_seek').on(table.threadId, table.seq, table.createdAt, table.id),
 }));
 
 // ─── agentReviewRounds (AGENT_BACKGROUND_RUNS_PLAN BR-2a) ────────────────────
@@ -2141,6 +2111,41 @@ export const agentBranchPlans = sqliteTable('agent_branch_plans', {
   updatedAt: text('updated_at').notNull(),
 }, (table) => ({
   chatBranchUnique: uniqueIndex('idx_agent_branch_plans_chat_branch').on(table.chatId, table.branchId),
+}));
+
+// ─── storyBranchDecks (DIRECTOR_DECK_CALENDAR_PLAN DK-3) ─────────────────────
+// One persisted story deck belongs to each (chat, branch) pair — the
+// deck-storage twin of agent_branch_plans above. Both columns are HARD FKs
+// with CASCADE (a branch's deck must not outlive the branch, the same
+// convention as every chat-owned table here); the unique index makes it one
+// row per pair; the deck JSON lives in content_json.
+export const storyBranchDecks = sqliteTable('story_branch_decks', {
+  id: text('id').primaryKey(),
+  chatId: text('chat_id').notNull().references(() => chats.id, { onDelete: 'cascade' }),
+  branchId: text('branch_id').notNull().references(() => chatBranches.id, { onDelete: 'cascade' }),
+  contentJson: text('content_json').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  chatBranchUnique: uniqueIndex('idx_story_branch_decks_chat_branch').on(table.chatId, table.branchId),
+}));
+
+// ─── messageStoryCards (DIRECTOR_DECK_CALENDAR_PLAN Wave 5 / DK-20b) ─────────
+// Immutable card snapshot(s) bound atomically to a sent user message at send
+// time (`cards_json` holds an ordered array of MessageStoryCardSnapshot). All
+// three owner columns carry hard FKs with CASCADE so message/branch/chat
+// deletes leave zero orphan rows; explicit deleteMessage restores any bound
+// "event" cards back into the branch deck before deleting the message.
+export const messageStoryCards = sqliteTable('message_story_cards', {
+  id: text('id').primaryKey(),
+  chatId: text('chat_id').notNull().references(() => chats.id, { onDelete: 'cascade' }),
+  branchId: text('branch_id').notNull().references(() => chatBranches.id, { onDelete: 'cascade' }),
+  messageId: text('message_id').notNull().references(() => messages.id, { onDelete: 'cascade' }),
+  cardsJson: text('cards_json').notNull(),
+  createdAt: text('created_at').notNull(),
+}, (table) => ({
+  messageUnique: uniqueIndex('idx_message_story_cards_message').on(table.messageId),
+  chatBranchIdx: index('idx_message_story_cards_chat_branch').on(table.chatId, table.branchId),
 }));
 
 // ─── agentKindSettings (SIDECHAT_PLAN SC-0d) ────────────────────────────────

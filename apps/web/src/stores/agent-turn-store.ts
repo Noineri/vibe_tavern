@@ -1,6 +1,9 @@
 import { create } from "zustand";
 import { agentThreadKey, type AgentKind } from "../lib/agent-host-registry.js";
 import {
+  decodeAgentPermissionState,
+  isRecordProposal,
+  isAgentPermissionToolName,
   experienceCopilotToolOutputSchema,
   coauthorSkillReadOutputSchema,
   copilotTodoListSchema,
@@ -10,7 +13,7 @@ import {
   type AgentToolActivity,
   type AgentTodoActivityResult,
   type AgentAskState,
-  type AgentPermissionState,
+  type RecordProposal,
 } from "@vibe-tavern/api-contracts";
 export type { AgentToolStatus, AgentToolActivity, AgentTodoActivityResult, AgentAskState, AgentPermissionState } from "@vibe-tavern/api-contracts";
 
@@ -142,14 +145,13 @@ export function extractPersistedAgentActivities(
   // result without a matching call (a malformed/historical row) still renders —
   // it just carries no name/args preview.
   const toolCallInfoById = new Map<string, { name: string; args: unknown }>();
+  const activities: AgentToolActivity[] = [];
   for (const message of turnMessages) {
+    // Native IDs can repeat in later steps: a result belongs to the most
+    // recent PRECEDING carrier, never a later call that reused its ID.
     for (const toolCall of messageToolCalls(message)) {
       toolCallInfoById.set(toolCall.id, { name: toolCall.name, args: toolCall.args });
     }
-  }
-
-  const activities: AgentToolActivity[] = [];
-  for (const message of turnMessages) {
     if (message.role !== "tool") continue;
     const toolCallId = messageToolCallId(message) ?? message.id ?? "";
     const info = toolCallInfoById.get(toolCallId);
@@ -163,7 +165,19 @@ export function extractPersistedAgentActivities(
     // (persistTurn). Unwrap it; a raw (unwrapped) output — the legacy fixture
     // shape — passes through unchanged.
     const { output: rawOutput, toolName: wrappedToolName } = unwrapPersistedToolContent(rawContent);
-    const toolName = info?.name ?? wrappedToolName ?? "";
+    const toolName = wrappedToolName ?? info?.name ?? "";
+    const record = recordProposalWithId(rawOutput);
+    if (record) {
+      const id = persistedAgentActivityId(message, rawOutput);
+      const projected = { ...record, id };
+      activities.push({
+        toolCallId: id, toolName, args: info?.args, status: "done",
+        summary: id === record.id ? message.content : JSON.stringify(
+          isPersistedToolResultWrapper(rawContent) ? { ...rawContent, output: projected } : projected,
+        ),
+      });
+      continue;
+    }
     // A read_skill_file result is {path, content} — NOT a proposal, so it must
     // not be flagged as an error (the proposal-schema parse below would).
     // Recognize it first so the card renders as a normal done read.
@@ -249,13 +263,18 @@ export function extractPersistedAgentActivities(
       });
       continue;
     }
-    // A read_message_prompt row is the awaiting marker or the post-decision
-    // rewrite (SC-23e): awaiting carries everything the card renders (first
-    // line, variant number, token estimate); granted carries the real
-    // rendered prompt; denied carries only the status. Anything else is a
+    // A permission-family row (`read_message_prompt` or the Director's
+    // `request_message_swipe`, DMT-31) is the awaiting marker or the
+    // post-decision rewrite (SC-23e): decoded by THE ONE shared decoder
+    // (packages/api-contracts agent-permission-state.ts) that the live SSE
+    // path uses, so history and live project field-for-field identically and
+    // the `kind` comes from the TOOL NAME alone — never from payload fields.
+    // Awaiting carries everything the card renders (for a swipe, the proposed
+    // instruction in full); granted carries the receipt (the FINAL approved
+    // instruction); denied carries only the status. Anything else is a
     // malformed row (error card with the raw content).
-    if (toolName === "read_message_prompt") {
-      const permission = parseAgentPermissionState(rawOutput);
+    if (isAgentPermissionToolName(toolName)) {
+      const permission = decodeAgentPermissionState(toolName, rawOutput);
       activities.push({
         toolCallId,
         toolName,
@@ -302,6 +321,29 @@ function unwrapPersistedToolContent(rawContent: unknown): { output: unknown; too
     };
   }
   return { output: rawContent };
+}
+
+/** Record review references are logical activity IDs, NOT provider IDs. */
+function recordProposalWithId(output: unknown): RecordProposal | null {
+  return isRecordProposal(output) && typeof output.id === "string" && output.id.length > 0 ? output : null;
+}
+
+function recordProposalContent(content: string): RecordProposal | null {
+  try {
+    return recordProposalWithId(unwrapPersistedToolContent(JSON.parse(content)).output);
+  } catch {
+    return null;
+  }
+}
+
+/** ONE identity rule for extraction and the AFP anchor lookup. Legacy
+ * proposals copied a provider ID; their persisted primary key disambiguates
+ * them without rewriting saved JSON. New review IDs survive live/history. */
+export function persistedAgentActivityId(message: AgentToolSourceMessage, output?: unknown): string {
+  const nativeId = messageToolCallId(message) ?? message.id ?? "";
+  const proposal = output === undefined ? recordProposalContent(message.content) : recordProposalWithId(output);
+  if (!proposal) return nativeId;
+  return proposal.id === nativeId && message.id ? message.id : proposal.id;
 }
 
 /** Structural read of a record field as a string (undefined when absent or
@@ -416,61 +458,6 @@ export function parseAgentAskState(args: unknown, output: unknown): AgentAskStat
   return null;
 }
 
-/** Structural read of a record field as a non-negative integer (undefined
- *  when absent, non-integer, or negative) — the permission marker's numeric
- *  fields (`position`, `variantNumber`, `promptTokens`). */
-function readNonNegativeInt(source: Record<string, unknown>, key: string): number | undefined {
-  const value = source[key];
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return undefined;
-  return value;
-}
-
-/** Parse a `read_message_prompt` tool-call's state (SC-23f) from the
- *  tool-result output. The output carries the STATUS: the awaiting marker
- *  (`{status:"awaiting_permission", position, variantNumber,
- *  replyFirstLine, promptTokens, presetName?}` — everything the card
- *  renders) or the post-decision rewrites (`{status:"granted", ...}` — the
- *  real rendered prompt — / `{status:"denied"}` — status only). The
- *  awaiting marker requires the card's rendered fields (first line, variant
- *  number, token estimate); the rewrites need only their status (the card
- *  shows the resolved label, never the prompt text). Anything else → null
- *  (error card). BOTH extraction paths (live SSE + persisted rows) call
- *  this one function, which is what makes their payloads field-for-field
- *  identical. Pure. */
-export function parseAgentPermissionState(output: unknown): AgentPermissionState | null {
-  if (typeof output !== "object" || output === null) return null;
-  const out = output as Record<string, unknown>;
-  const position = readNonNegativeInt(out, "position");
-  const variantNumber = readNonNegativeInt(out, "variantNumber");
-  const replyFirstLine = readString(out, "replyFirstLine");
-  const promptTokens = readNonNegativeInt(out, "promptTokens");
-  const presetName = readString(out, "presetName");
-  if (out.status === "awaiting_permission") {
-    // The card names the reply by its first line and numbers it — a marker
-    // missing those (or the token estimate) cannot render, so it is malformed.
-    if (replyFirstLine === undefined || replyFirstLine === "" || variantNumber === undefined || promptTokens === undefined) return null;
-    return {
-      status: "awaiting_permission",
-      ...(position !== undefined ? { position } : {}),
-      variantNumber,
-      replyFirstLine,
-      promptTokens,
-      ...(presetName !== undefined ? { presetName } : {}),
-    };
-  }
-  if (out.status === "granted" || out.status === "denied") {
-    return {
-      status: out.status,
-      ...(position !== undefined ? { position } : {}),
-      ...(variantNumber !== undefined ? { variantNumber } : {}),
-      ...(replyFirstLine !== undefined ? { replyFirstLine } : {}),
-      ...(promptTokens !== undefined ? { promptTokens } : {}),
-      ...(presetName !== undefined ? { presetName } : {}),
-    };
-  }
-  return null;
-}
-
 /** One historical turn's audit cards for the chat-history renderer (CD-1).
  *  `placement` is relative to the anchor FLOW message (user/assistant — tool
  *  rows are not rendered): `"before"` renders the cards above the turn's final
@@ -574,8 +561,18 @@ interface AgentTurnState {
    *  thread (mirrors the backend thread row's `todo_json`; see the header
    *  lifecycle note). */
   todoByThread: Record<string, CopilotTodoItem[]>;
-  /** Insert or merge (by toolCallId) an activity for a thread. */
+  /** Merge native placeholders; finalized record reviews use their own IDs. */
   upsertActivity: (kind: AgentKind, threadId: string, activity: AgentToolActivity) => void;
+  /** 2026-11 remount-resurrection guard: patch ONE live activity's cached
+   *  record-proposal payload to the server's final row (Accept/Reject/409).
+   * Surgical on purpose — clearTurn would also drop a still-streaming
+   * turn's feed. A foreign toolCallId is a no-op. */
+  resolveProposalActivity: (
+    kind: AgentKind,
+    threadId: string,
+    toolCallId: string,
+    proposal: RecordProposal,
+  ) => void;
   /** Drop the active turn's activities for a thread (turn start / switch / Apply / Reject). */
   clearTurn: (kind: AgentKind, threadId: string) => void;
   /** Read the activities for a thread (empty array if none). */
@@ -608,14 +605,30 @@ export const useAgentTurnStore = create<AgentTurnState>((set, get) => ({
     const key = agentThreadKey(kind, threadId);
     set((s) => {
       const list = s.turnsByThread[key] ?? [];
-      const idx = list.findIndex((a) => a.toolCallId === activity.toolCallId);
-      // Merge by index so a streaming placeholder is finalized in place by the
-      // later tool-result event (preserves order; later fields win on conflict).
-      const next =
-        idx === -1
-          ? [...list, activity]
-          : list.map((a, i) => (i === idx ? { ...a, ...activity } : a));
-      return { turnsByThread: { ...s.turnsByThread, [key]: next } };
+      const proposal = activity.status === "done" && activity.summary ? recordProposalContent(activity.summary) : null;
+      const id = proposal?.id ?? activity.toolCallId;
+      let idx = list.findIndex((a) => a.toolCallId === id);
+      if (idx === -1) idx = list.findIndex((a) => a.toolCallId === activity.toolCallId);
+      const previous = idx < 0 ? null : recordProposalContent(list[idx]!.summary ?? "");
+      const settled = previous?.id === id && (previous.status === "applied" || previous.status === "rejected");
+      const merged = { ...(idx < 0 ? {} : list[idx]), ...activity, toolCallId: id,
+        ...(settled ? { summary: list[idx]!.summary } : {}),
+      };
+      const next = idx === -1 ? [...list, merged] : list.flatMap((a, i) =>
+        i === idx ? [merged] : id !== activity.toolCallId && a.toolCallId === activity.toolCallId ? [] : [a]);
+      const feed = s.feedByThread[key];
+      if (id === activity.toolCallId || feed === undefined) return { turnsByThread: { ...s.turnsByThread, [key]: next } };
+      // Callbacks append the native ref BEFORE upsert. Move it in place,
+      // removing replay duplicates without moving text or sibling reviews.
+      const seen = new Set<string>();
+      const nextFeed = feed.map((entry) => entry.kind === "activity" && entry.id === activity.toolCallId
+        ? { ...entry, id } : entry).filter((entry) => {
+          if (entry.kind !== "activity") return true;
+          if (seen.has(entry.id)) return false;
+          seen.add(entry.id);
+          return true;
+        });
+      return { turnsByThread: { ...s.turnsByThread, [key]: next }, feedByThread: { ...s.feedByThread, [key]: nextFeed } };
     });
     // ER-10 wires draft persistence (experience-copilot-draft.ts) — not yet available.
   },
@@ -632,6 +645,24 @@ export const useAgentTurnStore = create<AgentTurnState>((set, get) => ({
       return { turnsByThread: nextActivities, feedByThread: nextFeed };
     });
     // ER-10 wires draft persistence (experience-copilot-draft.ts) — not yet available.
+  },
+  resolveProposalActivity: (kind, threadId, toolCallId, proposal) => {
+    const key = agentThreadKey(kind, threadId);
+    set((s) => {
+      const list = s.turnsByThread[key];
+      if (list === undefined) return s;
+      const idx = list.findIndex((a) => a.toolCallId === toolCallId);
+      if (idx === -1) return s;
+      // The summary becomes the RAW resolved-proposal JSON — the same shape
+      // the live fallback branch stores (summarizeToolOutput of the output)
+      // and the shape parseAgentToolOutput passes through unwrapped, so the
+      // remounted card reads the final status exactly like the refetched
+      // history row would.
+      const patched = list.map((a, i) =>
+        i === idx ? { ...a, summary: JSON.stringify(proposal) } : a,
+      );
+      return { turnsByThread: { ...s.turnsByThread, [key]: patched } };
+    });
   },
   getActivities: (kind, threadId) => get().turnsByThread[agentThreadKey(kind, threadId)] ?? [],
   setTodo: (kind, threadId, items) => {

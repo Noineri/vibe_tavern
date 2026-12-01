@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { cn } from "../../../lib/cn.js";
 import { composerCls } from "../../../lib/field-tokens.js";
 import { Icons } from "../icons.js";
@@ -11,7 +11,7 @@ import { AttachmentPreview } from "../../chat/AttachmentPreview.js";
 import { AttachmentOverflowWarning } from "../../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../../chat/attachment-vision-warning.js";
 import { useAgentComposerAttachments } from "./use-agent-composer-attachments.js";
-import type { AgentInputAreaProps } from "./AgentInputArea.js";
+import { AgentComposerAttachedRow, AgentComposerContentNotice, isAgentComposerComposing, useAgentComposerContent, type AgentInputAreaProps } from "./AgentInputArea.js";
 
 /**
  * Experience-copilot input area (ER-11c, mobile). Same props + controlled
@@ -28,7 +28,6 @@ import type { AgentInputAreaProps } from "./AgentInputArea.js";
 export function AgentMobileInputArea(props: AgentInputAreaProps) {
   const {
     isSending,
-    onSend,
     onCancel,
     providerProfileId,
     model,
@@ -44,13 +43,13 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
     contextMetrics = null,
   } = props;
 
-  const [draft, setDraft] = useState("");
   // CX-6: the @-popover anchors to the input CARD (not the textarea —
   // AutoTextarea forwards no ref).
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   const attachment = useAgentComposerAttachments({ providerProfileId, model, contextMetrics, locked: answeringAsk });
   const { attachments } = attachment;
+  const { draft, setDraft, canSend, handleSend, notice } = useAgentComposerContent(props, attachment);
 
   const mention = useAgentMention({
     draft,
@@ -64,27 +63,9 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
   // contract as the desktop input area: fresh object → replace the draft.
   useEffect(() => {
     if (prefill) setDraft(prefill.text);
-  }, [prefill]);
+  }, [prefill, setDraft]);
 
   const { t } = useT();
-
-  const canSend =
-    (answeringAsk ? draft.trim().length > 0 : draft.trim().length > 0 || attachments.length > 0) && !isSending;
-
-  const handleSend = () => {
-    const content = draft.trim();
-    if (answeringAsk) {
-      // CA-4a1: an answer carries text only — the drafted attachments stay.
-      if (!content || isSending) return;
-      setDraft("");
-      onSend(content, []);
-      return;
-    }
-    if ((!content && attachments.length === 0) || isSending) return;
-    setDraft("");
-    attachment.clear();
-    onSend(content, attachments);
-  };
 
   // E4 (MOBILE_DEFECTS_ROUND_2): NO Enter-to-send on mobile — the on-screen
   // enter key is the newline key; sending happens via the send button only.
@@ -113,7 +94,8 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
           `empty:hidden` keeps the strip gap-free when nothing is attached
           (the host slot's emptiness is only knowable after render, so the
           row is not conditionally mounted). */}
-      <div data-testid="agent-attached-row" className="mb-2 flex flex-wrap items-center gap-1.5 empty:hidden">
+      <AgentComposerAttachedRow bounded={props.contentAdapter !== undefined}>
+        <AgentComposerContentNotice message={notice} />
         <AgentContextPills items={pinnedContext ?? []} onUnpin={(tt, id) => onUnpinContext?.(tt, id)} />
         {topSlot}
         {/* CF13: the composed string is base + these appends — `w-full` and
@@ -122,7 +104,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
         {attachments.length > 0 && (
           <AttachmentPreview attachments={attachments} onRemove={attachment.remove} className="!w-auto !p-0 !gap-1.5 flex-wrap" />
         )}
-      </div>
+      </AgentComposerAttachedRow>
       <div ref={cardRef} className={cn("flex flex-col gap-1.5 rounded-xl border bg-s2 p-1.5 transition-colors duration-150", answeringAsk ? "border-accent" : "border-transparent")}>
         {/* DR-8 (mockup §11): the own-model caption line — above the pills
             row (the card's flex-col gap carries the spacing; responsive
@@ -140,6 +122,8 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
           <input type="file" ref={attachment.fileInputRef} className="hidden" accept={attachment.accept} multiple onChange={attachment.onFileInputChange} />
           <AutoTextarea
             bare
+            scrollbarSize="thin"
+            containerClassName="flex-1"
             className={composerCls}
             minRows={1}
             maxRows={6}
@@ -151,7 +135,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
             onClick={mention.handleClick}
             onBlur={mention.handleBlur}
             onPaste={attachment.handlePaste}
-            onKeyDown={(e) => mention.handleKeyDown(e, handleCancelKeyDown)}
+            onKeyDown={(e) => { if (!isAgentComposerComposing(e)) mention.handleKeyDown(e, handleCancelKeyDown); }}
           />
           <div className="flex shrink-0 items-center gap-[9px]">
             <button
@@ -175,6 +159,7 @@ export function AgentMobileInputArea(props: AgentInputAreaProps) {
             ) : (
               <button
                 type="button"
+                aria-label={t("send")}
                 data-testid="copilot-send-btn"
                 className={cn(
                   "flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-on-accent active:scale-95",

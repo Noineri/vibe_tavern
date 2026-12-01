@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { formatTestReport, type TestSuiteResult } from "./test-report.js";
 import { classifySuiteRun, readQuarantineList, type QuarantineEntry } from "./test-quarantine.js";
+import { getSuiteTestConcurrency, getTestProfileCommand, readTestProfile, TEST_PROFILE_ENV, type TestProfile } from "./test-profile.js";
 
 export { formatTestReport, type TestSuiteResult } from "./test-report.js";
 
@@ -150,7 +151,13 @@ const TEST_SUITES = createTestSuites();
  *  pin VT's proxy semantics, not inherit the desktop setup — same rationale
  *  as the FORCE_COLOR/NO_COLOR overrides below. (In-file env mutation cannot
  *  fix this: the values are captured before any test file's code runs;
- *  verified 2026-09-14.) */
+ *  verified 2026-09-14.)
+ *  ALL_PROXY joined the family 2026-11-06: the desktop began exporting
+ *  all_proxy=http://127.0.0.1:… alongside the others, and the local proxy
+ *  answers loopback fetches with 503 — every socket-based test (web
+ *  dev-server readiness, api mirror/npm suites) failed fast or timed out
+ *  while CI stayed green. Bun honors all_proxy exactly like HTTP(S)_PROXY
+ *  (probed: an all_proxy-only env routes 127.0.0.1 fetches through it). */
 const HOST_PROXY_ENV_KEYS = [
 	"HTTP_PROXY",
 	"HTTPS_PROXY",
@@ -158,12 +165,14 @@ const HOST_PROXY_ENV_KEYS = [
 	"http_proxy",
 	"https_proxy",
 	"no_proxy",
+	"ALL_PROXY",
+	"all_proxy",
 ] as const;
 
 /** Suite spawn environment: the host env minus the desktop proxy variables
  *  (see HOST_PROXY_ENV_KEYS), plus the per-suite temp, color and — for suites
  *  whose own runner writes the JUnit report — quarantine-handoff overrides. */
-function suiteSpawnEnv(suiteTempRoot: string, junitOut?: string): Record<string, string> {
+function suiteSpawnEnv(suiteTempRoot: string, profile: TestProfile, junitOut?: string): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(Bun.env)) {
 		if (value === undefined) continue;
@@ -175,6 +184,7 @@ function suiteSpawnEnv(suiteTempRoot: string, junitOut?: string): Record<string,
 	env.TMPDIR = suiteTempRoot;
 	env.FORCE_COLOR = "0";
 	env.NO_COLOR = "1";
+	env[TEST_PROFILE_ENV] = profile;
 	if (junitOut !== undefined) env.VIBE_TAVERN_TEST_JUNIT_OUT = junitOut;
 	return env;
 }
@@ -183,6 +193,7 @@ async function runTestSuite(
 	suite: TestSuite,
 	tempRoot: string,
 	quarantine: readonly QuarantineEntry[],
+	profile: TestProfile,
 ): Promise<TestSuiteResult> {
 	const startedAt = performance.now();
 	// PER-SUITE temp dir, deliberately not shared: suites run several at a time,
@@ -200,7 +211,7 @@ async function runTestSuite(
 	const junitReportPath = suite.junit === undefined ? null : join(suiteTempRoot, "junit.xml");
 	try {
 		const process = Bun.spawn(
-			[
+			[...getTestProfileCommand([
 				...suite.command,
 				// Reporter flags are appended at spawn time, never baked into
 				// `command` — see TestSuite.junit. Bun accepts flags after the
@@ -209,13 +220,14 @@ async function runTestSuite(
 				...(suite.junit === "appended" && junitReportPath !== null
 					? ["--reporter=junit", "--reporter-outfile", junitReportPath]
 					: []),
-			],
+			], profile)],
 			{
 				cwd: suite.cwd,
 				stdout: "pipe",
 				stderr: "pipe",
 				env: suiteSpawnEnv(
 					suiteTempRoot,
+					profile,
 					suite.junit === "child" && junitReportPath !== null ? junitReportPath : undefined,
 				),
 			},
@@ -264,6 +276,8 @@ export interface TestRunOptions {
 	readonly tempBase?: string;
 	/** How many suites may run at once. Defaults to `suiteConcurrency()`. */
 	readonly concurrency?: number;
+	/** Explicit resource profile; gentle caps even an injected larger pool. */
+	readonly profile?: TestProfile;
 	/** Overrides the committed quarantine list (scripts/test-quarantine.json) —
 	 *  tests inject entries without touching the repo. */
 	readonly quarantine?: readonly QuarantineEntry[];
@@ -291,7 +305,8 @@ export async function runTestSuites(
 	const quarantine = options.quarantine ?? await readQuarantineList();
 	// Indexed rather than pushed: suites finish out of order, the report must not.
 	const results: Array<TestSuiteResult | undefined> = Array.from({ length: suites.length });
-	const poolSize = Math.max(1, Math.min(options.concurrency ?? suiteConcurrency(), suites.length));
+	const profile = options.profile ?? "normal";
+	const poolSize = Math.max(1, Math.min(getSuiteTestConcurrency(profile, options.concurrency ?? suiteConcurrency()), suites.length));
 	let next = 0;
 	try {
 		await Promise.all(
@@ -300,7 +315,7 @@ export async function runTestSuites(
 					const suite = suites[index];
 					if (suite === undefined) continue;
 					onStart?.(suite, index, suites.length);
-					results[index] = await runTestSuite(suite, testTempRoot, quarantine);
+					results[index] = await runTestSuite(suite, testTempRoot, quarantine, profile);
 				}
 			}),
 		);
@@ -363,7 +378,14 @@ export async function runTestCli(
 	environment: NodeJS.ProcessEnv = process.env,
 	quarantine?: readonly QuarantineEntry[],
 ): Promise<number> {
-	const selection = selectTestSuites(suites, args, platform, environment);
+	let profile: TestProfile;
+	try {
+		profile = readTestProfile(environment, args.includes("--gentle"));
+	} catch (error) {
+		write(error instanceof Error ? error.message : String(error));
+		return 1;
+	}
+	const selection = selectTestSuites(suites, args.filter((arg) => arg !== "--gentle"), platform, environment);
 	switch (selection.kind) {
 		case "error":
 			write(selection.message);
@@ -373,11 +395,11 @@ export async function runTestCli(
 			if (skipped.length > 0) {
 				write(`Skipping on ${platform}: ${skipped.map((suite) => suite.name).join(", ")}`);
 			}
-			write(`Running ${selection.suites.length} isolated test suites (max ${suiteConcurrency()} at a time)...`);
+			write(`Running ${selection.suites.length} isolated test suites (max ${getSuiteTestConcurrency(profile, suiteConcurrency())} at a time${profile === "gentle" ? ", gentle profile" : ""})...`);
 			const startedAt = performance.now();
 			const results = await runTestSuites(selection.suites, (suite, index, total) => {
 				write(`[${index + 1}/${total}] ${suite.name}`);
-			}, { quarantine });
+			}, { quarantine, profile });
 			write(`\n${formatTestReport(results, Math.round(performance.now() - startedAt))}`);
 			return results.some((result) => result.exitCode !== 0) ? 1 : 0;
 		}

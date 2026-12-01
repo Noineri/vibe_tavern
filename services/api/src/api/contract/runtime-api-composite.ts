@@ -1,0 +1,69 @@
+import type {
+  BootstrapRuntimeApi, ServicePromptRuntimeApi, ImagePromptProfileRuntimeApi,
+  ChatRuntimeApi, CharacterRuntimeApi, CharacterAssetRuntimeApi, PersonaRuntimeApi,
+  LorebookRuntimeApi, ScriptRuntimeApi, RegexRuntimeApi, TtsRuntimeApi, SttRuntimeApi,
+  ImageGenRuntimeApi, ProviderRuntimeApi, ProxyRuntimeApi, PresetRuntimeApi,
+  ImportExportRuntimeApi, AssetRuntimeApi, CoauthorSkillsRuntimeApi,
+  CopilotSkillsByKindRuntimeApi, AiAssistantRuntimeApi, SettingsRuntimeApi,
+  MobileAccessRuntimeApi, InsightsRuntimeApi, DiceRuntimeApi, ExperienceRuntimeApi,
+  ExperienceCopilotRuntimeApi, AgentThreadProposalsRuntimeApi, CopilotProfileRuntimeApi,
+  AgentPlanRuntimeApi, SamplerSetRuntimeApi, FormatTemplateRuntimeApi, AiInstructionTemplateRuntimeApi,
+  StoryDeckRuntimeApi,
+} from "./runtime-api.js";
+import type { TrackerTemplateApi } from "./tracker-template-api.js";
+import type { AgentFeedRuntimeApi } from "./agent-feed-api.js";
+import type { SidechatSearchRuntimeApi } from "./sidechat-search-api.js";
+import type { UserThemeRuntimeApi } from "./user-theme-api.js";
+import type { SystemRuntimeApi } from "./system-api.js";
+import type { DiagnosticsRuntimeApi } from "./diagnostics-api.js";
+
+/** Composition only; feature contracts remain independently importable. */
+export interface RuntimeApi extends TrackerTemplateApi {
+  userThemes: UserThemeRuntimeApi;
+  system: SystemRuntimeApi;
+  diagnostics: DiagnosticsRuntimeApi;
+  bootstrap: BootstrapRuntimeApi["bootstrap"];
+  servicePrompts: ServicePromptRuntimeApi;
+  imagePromptProfiles: ImagePromptProfileRuntimeApi;
+  chat: ChatRuntimeApi;
+  character: CharacterRuntimeApi & CharacterAssetRuntimeApi;
+  persona: PersonaRuntimeApi;
+  lorebook: LorebookRuntimeApi;
+  script: ScriptRuntimeApi;
+  regex: RegexRuntimeApi;
+  tts: TtsRuntimeApi;
+  stt: SttRuntimeApi;
+  imageGen: ImageGenRuntimeApi;
+  provider: ProviderRuntimeApi;
+  proxy: ProxyRuntimeApi;
+  preset: PresetRuntimeApi;
+  importExport: ImportExportRuntimeApi;
+  asset: AssetRuntimeApi;
+  coauthorSkills: CoauthorSkillsRuntimeApi;
+  /** Copilot skills (CP-5, AS-8d1) — same wire contract as coauthorSkills,
+   * keyed by agent kind: each kind with a skill library answers `?kind=`. */
+  copilotSkills: CopilotSkillsByKindRuntimeApi;
+  aiAssistant: AiAssistantRuntimeApi;
+  settings: SettingsRuntimeApi;
+  mobileAccess: MobileAccessRuntimeApi;
+  insights: InsightsRuntimeApi;
+  dice: DiceRuntimeApi;
+  experience: ExperienceRuntimeApi;
+  experienceCopilot: ExperienceCopilotRuntimeApi;
+  /** Thread proposal resolution (SC-11) — the sidechat objective proposals'
+   * apply/reject slice (its own adapter, like every sub-interface). */
+  agentThreadProposals: AgentThreadProposalsRuntimeApi;
+  /** Agent-feed paged reads (AFP-11) — the additive feed/detail pair over the
+   * AFP-10 domain projection; the legacy full-list reads stay untouched. */
+  agentFeed: AgentFeedRuntimeApi;
+  /** Existing-session, bounded sidechat-only message search (SQC-3b). */
+  sidechatSearch: SidechatSearchRuntimeApi;
+  copilotProfiles: CopilotProfileRuntimeApi;
+  agentPlan: AgentPlanRuntimeApi;
+  /** The per-branch story deck pair (DK-3) — its own adapter, like every
+   *  sub-interface. */
+  storyDeck: StoryDeckRuntimeApi;
+  samplerSets: SamplerSetRuntimeApi;
+  formatTemplates: FormatTemplateRuntimeApi;
+  aiInstructionTemplates: AiInstructionTemplateRuntimeApi;
+}

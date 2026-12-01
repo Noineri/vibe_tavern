@@ -68,7 +68,7 @@ import type {
 	MessageVariant,
 	StoreContainer,
 } from "@vibe-tavern/db";
-import { isRecord } from "@vibe-tavern/domain";
+import { isRecord, type StoryDeck } from "@vibe-tavern/domain";
 import { notFound, validation } from "../../shared/errors.js";
 import { parseFrontier } from "@vibe-tavern/db";
 import {
@@ -120,6 +120,9 @@ export interface BranchSidechatForkDeps {
 	experienceCopilot: Pick<ExperienceCopilotStore, "listActiveChatThreadsForBranch" | "listTimeline" | "forkChatThreadToBranch">;
 	/** The SC-0h branch-plan store: the source branch's plan copies to the target. */
 	plans: Pick<StoreContainer["agentPlans"], "get" | "save">;
+	/** The DK-3 per-branch story-deck store: the source branch's deck copies
+	 *  to the target right after the plan, under the same rules. */
+	decks: Pick<StoreContainer["storyDecks"], "get" | "save">;
 }
 
 // ─── The pure id remap (old → new by position + variantIndex) ────────────────
@@ -436,7 +439,24 @@ export async function forkBranchSidechat(
 		await deps.plans.save({ kind: "chatBranch", chatId, branchId: targetBranch.id }, plan);
 	}
 
+	// The story deck (DK-3 + Wave 5 DK-20b): the source's deck copies onto the
+	// target branch preserving both Event (`cards`) and Tarot (`tarot`)
+	// collections and `activeMode`, while clearing any unsent `staged` drafts
+	// and `stagedRevision` so the forked branch starts with a clean composer.
+	// Legacy `{ cards }` rows stay byte-identical on copy.
+	const deck = await deps.decks.get(chatId, sourceBranch.id);
+	if (deck !== null) {
+		await deps.decks.save(chatId, targetBranch.id, stripStagedCardsForFork(deck));
+	}
+
 	return copied;
+}
+
+function stripStagedCardsForFork(deck: StoryDeck): StoryDeck {
+	const copy: StoryDeck = { cards: deck.cards };
+	if (deck.activeMode !== undefined) copy.activeMode = deck.activeMode;
+	if (deck.tarot !== undefined) copy.tarot = deck.tarot;
+	return copy;
 }
 
 /**

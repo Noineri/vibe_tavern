@@ -29,6 +29,64 @@ async function runTestScript(args: readonly string[]) {
 }
 
 describe("test suite orchestration", () => {
+	// Gentle-profile additions: derived paths/private swept roots; no global
+	// patches or mocks; parked dispatch promise and terminal child exits;
+	// runtime OS paths/priority; isolated child state and stable result pins;
+	// tiny native fixtures only, no DB, build, provider or timeout changes.
+	test("gentle mode serializes every suite even when a larger pool is requested", async () => {
+		const tempBase = await mkdtemp(join(tmpdir(), "vibe-tavern-gentle-pool-"));
+		const firstDispatch = Promise.withResolvers<void>();
+		const started: string[] = [];
+		const suites = [0, 4, 0].map((exitCode, index) => ({
+			name: `probe-${index}`, cwd,
+			command: [process.execPath, "-e", `console.log(process.env.VIBE_TAVERN_TEST_PROFILE); process.exit(${exitCode})`],
+		}));
+		const running = runTestSuites(suites, (suite) => {
+			started.push(suite.name);
+			firstDispatch.resolve();
+		}, { tempBase, concurrency: 8, profile: "gentle" });
+		try {
+			await firstDispatch.promise;
+			// The dispatch callback precedes that suite's awaited mkdtemp, so no
+			// first child can finish before this observation of the worker pool.
+			expect(started).toEqual(["probe-0"]);
+			const results = await running;
+			expect(started).toEqual(["probe-0", "probe-1", "probe-2"]);
+			expect(results.map((result) => result.exitCode)).toEqual([0, 4, 0]);
+			for (const result of results) expect(result.stdout.trim()).toBe("gentle");
+		} finally {
+			await running;
+			await rm(tempBase, { recursive: true, force: true });
+		}
+	});
+
+	test("gentle CLI selection preserves scope, continuation and failure reporting", async () => {
+		const suites = [
+			{ name: "excluded", cwd, command: [process.execPath, "-e", "process.exit(9)"] },
+			{ name: "fail", cwd, command: [process.execPath, "-e", "process.exit(4)"] },
+			{ name: "pass", cwd, command: [process.execPath, "-e", "process.exit(0)"] },
+		];
+		const output: string[] = [];
+		const code = await runTestCli(suites, ["--gentle", "fail", "pass"], (line) => output.push(line), process.platform, {});
+		expect(code).toBe(1);
+		expect(output.join("\n")).toContain("max 1 at a time");
+		expect(output.join("\n")).toContain("gentle");
+		expect(output.join("\n")).toContain("[2/2] pass");
+		expect(output.join("\n")).toContain("Suites: 1 passed, 1 failed");
+		expect(output.join("\n")).not.toContain("excluded");
+	});
+
+	test("an explicitly selected environment profile is honored and invalid profiles fail before dispatch", async () => {
+		const suite = { name: "probe", cwd, command: [process.execPath, "-e", "process.exit(0)"] };
+		const output: string[] = [];
+		expect(await runTestCli([suite], [], (line) => output.push(line), process.platform, { VIBE_TAVERN_TEST_PROFILE: "gentle" })).toBe(0);
+		expect(output.join("\n")).toContain("max 1 at a time");
+		output.length = 0;
+		expect(await runTestCli([suite], [], (line) => output.push(line), process.platform, { VIBE_TAVERN_TEST_PROFILE: "typo" })).toBe(1);
+		expect(output.join("\n")).toContain("Invalid VIBE_TAVERN_TEST_PROFILE");
+		expect(output.join("\n")).not.toContain("[1/1]");
+	});
+
 	test("gives child suites one disposable temp root and removes it after the run", async () => {
 		const tempBase = await mkdtemp(join(tmpdir(), "vibe-tavern-orchestrator-test-"));
 		try {

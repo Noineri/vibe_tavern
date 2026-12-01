@@ -7,6 +7,7 @@ import { modalPanelCls } from "./modal-helpers.js";
 import { Icons } from "./icons.js";
 import { CustomTooltip } from "./Tooltip.js";
 import { SegmentedControl } from "./SegmentedControl.js";
+import { ScrollArea } from "./scroll-area.js";
 
 interface MasterDetailContextValue {
   isMobile: boolean;
@@ -200,6 +201,8 @@ export interface MasterDetailModalProps<T extends string = string> {
 
   /** Hook for when user clicks back on mobile */
   onBack?: () => void;
+  /** Optional leave guard: invoke the continuation only after navigation is approved. */
+  beforeBack?: (continueBack: () => void) => void;
 
   /** Optional parent-level back (AP-3): a quiet «‹ {label}» link above the
    *  desktop title and a back chevron before the phone MAIN-header title.
@@ -234,6 +237,7 @@ export function MasterDetailModal<T extends string = string>({
   detailContent,
   footer,
   onBack,
+  beforeBack,
   parentBack,
   // Sizes only — the panel chrome rides modalPanelCls at the composition
   // below, so a custom containerClassName can never drop the canon shape.
@@ -257,8 +261,12 @@ export function MasterDetailModal<T extends string = string>({
   if (!isOpen) return null;
 
   const handleBack = () => {
-    setIsDetailOpen(false);
-    if (onBack) onBack();
+    const continueBack = () => {
+      setIsDetailOpen(false);
+      if (onBack) onBack();
+    };
+    if (beforeBack) beforeBack(continueBack);
+    else continueBack();
   };
 
   const desktopHeader = (
@@ -329,6 +337,7 @@ export function MasterDetailModal<T extends string = string>({
       <div className="flex items-center gap-2">
         <button
           type="button"
+          aria-label={t("back")}
           className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-lg text-t3 active:bg-s2 transition-colors hover:bg-s2 hover:text-t1"
           onClick={handleBack}
         >
@@ -392,9 +401,21 @@ export function MasterDetailModal<T extends string = string>({
               </div>
             )}
             {(!isMobile || isDetailOpen) && (
-              <div className={cn("min-w-0 flex-1 overflow-y-auto", isMobile ? mobileDetailClassName : detailClassName)}>
+              // CNR-8f: the detail pane scrolls on the shared thin ScrollArea
+              // lane (3px rest / 5px hover) instead of the native fallback; the
+              // pane keeps a scroller SEPARATE from the master list (independent
+              // scroll identities). The pane padding classes move onto the
+              // content element so padding scrolls with the content, exactly as
+              // it did on the native overflow-y-auto pane (the 8c–8e rule).
+              // Callers pass padding (+ scrollbar-hide, now inert under the
+              // primitive's own chrome hiding) only — no layout-critical extras.
+              <ScrollArea
+                scrollbarSize="thin"
+                className="flex-1"
+                contentClassName={isMobile ? mobileDetailClassName : detailClassName}
+              >
                 {typeof detailContent === "function" ? detailContent({ closeDetail: () => setIsDetailOpen(false) }) : detailContent}
-              </div>
+              </ScrollArea>
             )}
           </div>
 

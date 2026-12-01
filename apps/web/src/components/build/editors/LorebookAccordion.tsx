@@ -8,7 +8,6 @@
  * On mobile — a context menu (⋮) instead of a button row.
  */
 import { useState, useEffect, useMemo } from "react";
-import type { ReactNode } from "react";
 import { ActionSheet } from "../../shared/ActionSheet.js";
 
 import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
@@ -30,29 +29,9 @@ import { ListSearchPanel } from "../../shared/ListSearchPanel.js";
 import type { LinkTarget } from "../../shared/LinkBindingPopover.js";
 import { LorebookOwnerPicker } from "./LorebookOwnerPicker.js";
 import { LorebookActivationSettings } from "./lorebook-activation-settings.js";
-import { sumLoreEntryTokens } from "./lorebook-token-total.js";
+import { formatTokenCount, sumLoreEntryTokens } from "./lorebook-token-total.js";
 import type { TFunc } from "../../../i18n/locale-helpers.js";
-import type Resources from "../../../i18n/resources.js";
-
-// ── Helpers ────────────────────────────────────────────────────────────
-
-/** Compact token count: 999 → "999", 1200 → "1.2k", 1500000 → "1.5M". */
-function formatTokenCount(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
-}
-
-/**
- * Derive a binding icon from the book's scope, not from a legacy owner field.
- * Exported for its colocated test (the pure scope→icon mapping is pinned
- * directly; the rendered tooltip is hover-gated in happy-dom).
- */
-export function lorebookBindingIcon(lb: LorebookRecord): { icon: ReactNode; tooltipKey: keyof Resources["en"] } | null {
-  if (lb.scopeType === "chat") return { icon: <Ic.chat />, tooltipKey: "scope_chat" };
-  if (lb.scopeType === "entity") return { icon: <Ic.book />, tooltipKey: "scope_entity" };
-  return null;
-}
+import { LorebookBindingIndicator } from "./lorebook-binding-indicator.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -316,6 +295,9 @@ export function LorebookAccordion({
     }
   };
 
+  const showUnboundWarning = !editing && lorebook.scopeType === "entity" && linksLoaded && links.length === 0;
+  const unboundWarningClass = "font-ui text-[calc(var(--ui-fs)-3px)] text-warning";
+
   return (
     <div className="mb-3 rounded-xl border border-border bg-surface">
       {/* ── Accordion header ── */}
@@ -403,23 +385,15 @@ export function LorebookAccordion({
         ) : (
           /* ── Normal mode: name + toggle + counter + actions ── */
           <>
-            {(() => {
-              const binding = lorebookBindingIcon(lorebook);
-              if (!binding) return null;
-              return (
-                <CustomTooltip content={t(binding.tooltipKey)} key="binding">
-                  <span className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center text-t4">{binding.icon}</span>
-                </CustomTooltip>
-              );
-            })()}
+            <LorebookBindingIndicator lorebook={lorebook} t={t} />
             <span
-              className="flex-1 cursor-pointer truncate text-[calc(var(--ui-fs)-1px)] font-medium text-t1"
+              className="min-w-0 flex-1 cursor-pointer truncate text-[calc(var(--ui-fs)-1px)] font-medium text-t1"
               onClick={onToggle}
             >
               {lorebook.name}
             </span>
-            {lorebook.scopeType === "entity" && linksLoaded && links.length === 0 && (
-              <span className="shrink-0 font-ui text-[calc(var(--ui-fs)-3px)] text-warning">
+            {!isMobile && showUnboundWarning && (
+              <span className={cn("shrink-0", unboundWarningClass)}>
                 {t("lore_unbound_warning")}
               </span>
             )}
@@ -447,17 +421,18 @@ export function LorebookAccordion({
             </div>
 
             {/* Entry counter + token estimate */}
-            <span
-              className="shrink-0 rounded-full bg-s3 px-2 py-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 tabular-nums"
-              title={`${entries.length} · ${totalTokens.toLocaleString()} ${t("tokens_label")}`}
-            >
-              {entries.length}
-              {totalTokens > 0 && (
-                <span className="ml-1 text-t3/70">
-                  · {formatTokenCount(totalTokens)}
-                </span>
-              )}
-            </span>
+            <CustomTooltip content={`${entries.length} · ${totalTokens.toLocaleString()} ${t("tokens_label")}`}>
+              <span
+                className="shrink-0 rounded-full bg-s3 px-2 py-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t3 tabular-nums"
+              >
+                {entries.length}
+                {totalTokens > 0 && (
+                  <span className="ml-1 text-t3/70">
+                    · {formatTokenCount(totalTokens)}
+                  </span>
+                )}
+              </span>
+            </CustomTooltip>
 
             {/* ── Mobile context menu (⋮) → ActionSheet (bottom sheet) ──
                 Mobile rule: every popover surfaces as a bottom sheet, no
@@ -554,6 +529,10 @@ export function LorebookAccordion({
         )}
       </div>
 
+      {isMobile && showUnboundWarning && (
+        <div className={cn("px-3 pb-3", unboundWarningClass)}>{t("lore_unbound_warning")}</div>
+      )}
+
       {/* ── Expanded content: settings + entry list ── */}
       <AnimatedDisclosure
         open={expanded && !editing}
@@ -599,16 +578,19 @@ export function LorebookAccordion({
                         onChange={(v) => onUpdateMeta({ tokenBudgetPercent: Math.max(0, Math.min(100, v)) })}
                       />
                     )}
-                    <button
-                      type="button"
-                      onClick={() => onUpdateMeta({
-                        tokenBudgetPercent: lorebook.tokenBudgetPercent == null ? 25 : null,
-                      })}
-                      className="flex h-8 !min-h-8 shrink-0 cursor-pointer items-center rounded-md border border-border bg-s3 px-3 font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t2 transition-colors hover:border-t3 hover:text-t1"
-                      title={lorebook.tokenBudgetPercent == null ? t("lore_token_budget_switch_to_percent") : t("lore_token_budget_switch_to_fixed")}
-                    >
-                      {lorebook.tokenBudgetPercent == null ? t("lore_token_budget_mode_fixed") : t("lore_token_budget_mode_percent")}
-                    </button>
+                    <CustomTooltip content={lorebook.tokenBudgetPercent == null ? t("lore_token_budget_switch_to_percent") : t("lore_token_budget_switch_to_fixed")}>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateMeta({
+                          tokenBudgetPercent: lorebook.tokenBudgetPercent == null ? 25 : null,
+                        })}
+                        // The enclosing budget hint must not open alongside this switch hint.
+                        onPointerMove={(event) => event.stopPropagation()}
+                        className="flex h-8 !min-h-8 shrink-0 cursor-pointer items-center rounded-md border border-border bg-s3 px-3 font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t2 transition-colors hover:border-t3 hover:text-t1"
+                      >
+                        {lorebook.tokenBudgetPercent == null ? t("lore_token_budget_mode_fixed") : t("lore_token_budget_mode_percent")}
+                      </button>
+                    </CustomTooltip>
                   </div>
                 </div>
               </CustomTooltip>

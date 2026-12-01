@@ -42,6 +42,7 @@ import "../src/domain/agent/kinds/sidechat-ooc-kind.js";
 // ─── The provider stand-in (the one true external boundary) ──────────────────
 
 const requestBodies: string[] = [];
+let nextSkillPath: string | null = null;
 const providerServer = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -55,8 +56,12 @@ const providerServer = Bun.serve({
         model: "test-model",
         choices: [{ index: 0, delta, finish_reason: finishReason }],
       })}\n\n`;
-    const body =
-      chunk({ role: "assistant", content: "ok" }, null) + chunk({}, "stop") + "data: [DONE]\n\n";
+    const skillPath = nextSkillPath;
+    nextSkillPath = null;
+    const body = skillPath === null
+      ? chunk({ role: "assistant", content: "ok" }, null) + chunk({}, "stop") + "data: [DONE]\n\n"
+      : chunk({ role: "assistant", tool_calls: [{ index: 0, id: "skill-read", type: "function", function: { name: "read_skill_file", arguments: JSON.stringify({ path: skillPath }) } }] }, null)
+        + chunk({}, "tool_calls") + "data: [DONE]\n\n";
     return new Response(body, { headers: { "content-type": "text/event-stream" } });
   },
 });
@@ -75,6 +80,8 @@ let providerProfileId: string;
 const PINNED_SKILL_ID = "plot-talk";
 const SIDECHAT_BODY_MARKER = "SIDECHAT-LIBRARY-SKILL-BODY-MARKER";
 const EXPERIENCE_BODY_MARKER = "EXPERIENCE-LIBRARY-SKILL-BODY-MARKER";
+const BUILTIN_SKILL_ID = "continuity-check";
+const BUILTIN_BODY_MARKER = "SIDECHAT-BUILTIN-SKILL-BODY-MARKER";
 
 const manifest = (name: string, body: string) =>
   `---\nname: ${name}\ndescription: A pinned-skill fixture.\n---\n\n# ${name}\n\n${body}\n`;
@@ -115,7 +122,15 @@ beforeAll(async () => {
   const expUser = join(dataRoot, "exp-user-skills");
   await mkdir(join(sidechatUser, PINNED_SKILL_ID), { recursive: true });
   await mkdir(join(expUser, PINNED_SKILL_ID), { recursive: true });
-  await mkdir(sidechatBuiltin, { recursive: true });
+  await mkdir(join(sidechatBuiltin, BUILTIN_SKILL_ID), { recursive: true });
+  await Bun.write(
+    join(sidechatBuiltin, BUILTIN_SKILL_ID, "SKILL.md"),
+    manifest(BUILTIN_SKILL_ID, BUILTIN_BODY_MARKER),
+  );
+  // A same-id built-in proves that catalog and on-demand reads both prefer
+  // the user override, not merely whichever root is scanned first.
+  await mkdir(join(sidechatBuiltin, PINNED_SKILL_ID), { recursive: true });
+  await Bun.write(join(sidechatBuiltin, PINNED_SKILL_ID, "SKILL.md"), manifest(PINNED_SKILL_ID, "SHADOWED-BUILTIN-BODY"));
   await Bun.write(
     join(sidechatUser, PINNED_SKILL_ID, "SKILL.md"),
     manifest(PINNED_SKILL_ID, SIDECHAT_BODY_MARKER),
@@ -166,6 +181,34 @@ async function drainAdapterTurn(threadId: string): Promise<string[]> {
 // ─── 1. The pinned skill resolves from the sidechat library only ─────────────
 
 describe("ExperienceCopilotAdapter sidechat stream — pinned skills (SC-5)", () => {
+  for (const profileId of ["builtin", "builtin-director"]) {
+    test(`${profileId} discovers its own built-in and user skills without pins and reads them on demand`, async () => {
+      for (const [id, marker] of [[BUILTIN_SKILL_ID, BUILTIN_BODY_MARKER], [PINNED_SKILL_ID, SIDECHAT_BODY_MARKER]]) {
+        const threadId = await makeThreadWithPinnedSkill();
+        await stores.experienceCopilot.setContextLinks(threadId, []);
+        const thread = await stores.experienceCopilot.getById(threadId);
+        if (!thread?.chatId) throw new Error("Expected a chat-owned sidechat thread");
+        await stores.chatAgentSettings.patch(thread.chatId, "sidechat-ooc", { profileId });
+        nextSkillPath = `${id}/SKILL.md`;
+        const events = await drainAdapterTurn(threadId);
+        expect(events).not.toContain("error");
+        expect(events).toContain("finish");
+        expect(requestBodies).toHaveLength(2);
+        const first = requestBodies[0]!;
+        expect(first).toContain("# Available skills (read on demand)");
+        expect(first).toContain(`${BUILTIN_SKILL_ID}/SKILL.md`);
+        expect(first).toContain(`${PINNED_SKILL_ID}/SKILL.md`);
+        expect(first).toContain('"name":"read_skill_file"');
+        expect(first).not.toContain("# Pinned context");
+        expect(first).not.toContain(BUILTIN_BODY_MARKER);
+        expect(first).not.toContain(SIDECHAT_BODY_MARKER);
+        expect(requestBodies[1]).toContain(marker);
+        expect(requestBodies.join("\n")).not.toContain(EXPERIENCE_BODY_MARKER);
+        expect(requestBodies.join("\n")).not.toContain("SHADOWED-BUILTIN-BODY");
+      }
+    });
+  }
+
   test("a pinned skill resolves from the SIDECHAT library, never the experience one", async () => {
     const threadId = await makeThreadWithPinnedSkill();
     const events = await drainAdapterTurn(threadId);

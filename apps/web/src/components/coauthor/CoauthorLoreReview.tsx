@@ -15,6 +15,7 @@
  * worldbuilding prose in a capped scroll block, key chips as pills, activation
  * as badges.
  */
+import { OverflowTooltip } from "../shared/OverflowTooltip.js";
 import { Fragment, useMemo } from "react";
 import type {
   CoauthorDraftLoreEntry,
@@ -24,6 +25,7 @@ import type {
   LorebookReviewSettingField,
 } from "@vibe-tavern/api-contracts";
 import { Checkbox } from "../shared/Checkbox.js";
+import { ScrollArea } from "../shared/scroll-area.js";
 import { cn } from "../../lib/cn.js";
 
 export interface CoauthorLoreReviewLabels {
@@ -235,7 +237,11 @@ export function CoauthorLoreReview({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2">
+      {/* CNR-8p: the lore review body rides the thin vertical lane; the flex
+          share stays on the root, the gap-2 rhythm + px-3 py-2 padding scroll
+          with the cards. Dense worldbuilding prose across multiple proposed
+          books/entries is the normal case, so the body truly overflows. */}
+      <ScrollArea scrollbarSize="thin" className="min-h-0 flex-1" contentClassName="flex flex-col gap-2 px-3 py-2">
         <div className="font-ui text-[calc(var(--ui-fs)-3px)] font-semibold uppercase tracking-[0.06em] text-t3">
           {labels.title}
         </div>
@@ -316,12 +322,7 @@ export function CoauthorLoreReview({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <span className="font-body text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{labels.existingLorebook}</span>
-                  <span
-                    className="max-w-[16rem] truncate rounded-full border border-border/70 bg-surface px-1.5 py-px font-mono text-[calc(var(--ui-fs)-5px)] text-t4"
-                    title={lorebookId}
-                  >
-                    {lorebookId}
-                  </span>
+                  <OverflowTooltip asSpan className="max-w-[16rem] rounded-full border border-border/70 bg-surface px-1.5 py-px font-mono text-[calc(var(--ui-fs)-5px)] text-t4" text={lorebookId} />
                 </div>
               </div>
               <span className="shrink-0 font-ui text-[calc(var(--ui-fs)-4px)] text-t4">
@@ -343,7 +344,7 @@ export function CoauthorLoreReview({
             </div>
           </div>
         ))}
-      </div>
+      </ScrollArea>
     </div>
   );
 }

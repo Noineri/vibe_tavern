@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ComponentProps } from "react";
+import type { DragEndEvent } from "@dnd-kit/core";
 import { useDomEnv } from "../../../test/dom-env.js";
 
 useDomEnv();
 
 const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
-const realProxyApi = await import("../../api/proxy-api.js");
-const realDndKit = await import("@dnd-kit/core");
+const realProxyApi = { ...(await import("../../api/proxy-api.js")) };
+const realDndKit = { ...(await import("@dnd-kit/core")) };
 type RealDndContextProps = ComponentProps<typeof realDndKit.DndContext>;
 type RealDragOverlayProps = ComponentProps<typeof realDndKit.DragOverlay>;
 const RealDndContext = realDndKit.DndContext;
@@ -60,12 +61,12 @@ mock.module("@dnd-kit/core", () => ({
   DragOverlay: (props: RealDragOverlayProps) => <>{props.children}</>,
 }));
 
-let ProxyManagerModal: typeof import("./ProxyManagerModal.js").ProxyManagerModal;
+let ProxyManagerModal: typeof import("../../../test/proxy-settings-host.js").ProxySettingsTestHost;
 let TooltipProvider: typeof import("../shared/Tooltip.js").TooltipProvider;
 let useModalStore: typeof import("../../stores/modal-store.js").useModalStore;
 
 beforeAll(async () => {
-  ({ ProxyManagerModal } = await import("./ProxyManagerModal.js"));
+  ({ ProxySettingsTestHost: ProxyManagerModal } = await import("../../../test/proxy-settings-host.js"));
   ({ TooltipProvider } = await import("../shared/Tooltip.js"));
   ({ useModalStore } = await import("../../stores/modal-store.js"));
 });
@@ -79,10 +80,13 @@ beforeEach(() => {
     makeProxy({ id: "p3", name: "Mobile", url: "https://mobile.example:8443", sortOrder: 2 }),
   ];
   reorderMock.mockImplementation(async (updates: Array<{ id: string; sortOrder: number }>) => applyReorder(updates));
-  useModalStore.setState({ isProxyManagerOpen: true });
+  useModalStore.setState(originalModal, true);
+  useModalStore.getState().openSettings("network");
 });
 
-afterAll(() => useModalStore.setState({ isProxyManagerOpen: false }));
+let originalModal: ReturnType<typeof import("../../stores/modal-store.js").useModalStore.getState>;
+beforeAll(() => { originalModal = useModalStore.getState(); });
+afterAll(() => useModalStore.setState(originalModal, true));
 
 function renderModal(proxies: ProxyRecord[], onRefresh: () => Promise<void>) {
   return render(
@@ -108,9 +112,16 @@ function rowOrder(view: ReturnType<typeof render>): string[] {
 
 function dragEnd(activeId: string, overId: string): void {
   expect(dndHandlers).toBeTruthy();
-  const endEvent = { active: { id: activeId }, over: { id: overId } } as unknown as Parameters<
-    NonNullable<RealDndContextProps["onDragEnd"]>
-  >[0];
+  // Member-for-member dnd-kit event literal (the 7d master-list shape): the
+  // reorder handler reads only active.id / over.id; the remaining members
+  // ride inert defaults.
+  const endEvent: DragEndEvent = {
+    activatorEvent: new Event("pointerdown"),
+    active: { id: activeId, data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    collisions: null,
+    delta: { x: 0, y: 0 },
+    over: { id: overId, rect: { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, disabled: false, data: { current: undefined } },
+  };
   act(() => {
     dndHandlers!.onDragEnd!(endEvent);
   });

@@ -21,12 +21,14 @@ import type {
   AgentReviewSnapshot,
   AgentThreadEventWire,
   ExperienceCopilotLaunchContext,
+  ExperienceCopilotContextLink,
   ExperienceCopilotStep,
   ExperienceCopilotThreadWire,
   RecordProposal,
 } from "@vibe-tavern/api-contracts";
 import type { AgentPlanOwner, AgentThreadOwner, Attachment } from "@vibe-tavern/domain";
 import type Resources from "../i18n/resources.js";
+import type { AgentComposerDispatch } from "./agent-composer-dispatch.js";
 import type { AgentToolActivity } from "../stores/agent-turn-store.js";
 import type { ProviderProfileRecord } from "../api/types.js";
 // AS-6c-i: type-only — the thread-scoped transport members mirror today's
@@ -44,6 +46,8 @@ import type {
   setExperienceCopilotContextLinks,
   streamExperienceCopilot,
 } from "../api/experience-copilot-api.js";
+import type { getAgentEventDetail, getAgentFeedPage } from "../api/agent-feed-api.js";
+import type { getSidechatSearchPage } from "../api/sidechat-search-api.js";
 
 /** A host tried to register under a kind that is already taken. */
 export class AgentHostAlreadyRegisteredError extends Error {
@@ -171,11 +175,44 @@ export interface AgentSendOptions {
    *  selection at freeze time, the schema rejects anything else). Only the
    *  `sidechat-ooc` kind reads the field; the other kinds ignore it. */
   attachedVariants?: { messageId: string; variantId: string }[];
+  /** Pending sidechat prompt preset identities, resolved at send time. */
+  promptAttachments?: { presetId: string }[];
   /** CA-4e3 — the composer's draft attachments for this turn (full domain
    *  `Attachment` objects; the controller maps them onto the send body via
    *  the ONE send mapper `toSendAttachment`). An attachment-only send omits
    *  `content`. Answers (ask/permission) never carry the field. */
   attachments?: readonly Attachment[];
+}
+
+export interface AgentComposerContentRefusal {
+  readonly ok: false;
+  readonly reason: string;
+  readonly message: string | null;
+}
+export type AgentComposerContentInspection = Readonly<{ ok: true; content: string }> | AgentComposerContentRefusal;
+export type AgentComposerContentPrepared = Readonly<{
+  ok: true;
+  content: string;
+  /** Null keeps the ordinary sender's clearing/default behavior. */
+  dispatch: AgentComposerDispatch | null;
+}> | AgentComposerContentRefusal;
+
+export interface AgentComposerContentCallbacks {
+  readonly onSubmitted?: () => void;
+  /** Composer clearing may follow this actual own receipt, never completion
+   * or a refusal/ambiguous POST. The original row identity stays lossless. */
+  readonly onSaved?: (messageId: string) => void;
+}
+/** Optional host-owned content source, not a second editor/draft cache. */
+export interface AgentComposerContentAdapter {
+  /** Stable opaque identity for useSyncExternalStore; callers never read it. */
+  readonly getSnapshot: () => unknown;
+  readonly subscribe: (notify: () => void) => () => void;
+  /** Read-only derived display/validation; cannot lock or prepare a send. */
+  readonly inspect: (typedText: string, hasAttachments: boolean) => AgentComposerContentInspection;
+  /** Synchronously freezes one send before any draft or attachment clearing.
+   * Callbacks belong only to a non-null ticket's own attempt/actual save. */
+  readonly prepare: (typedText: string, hasAttachments: boolean, callbacks?: AgentComposerContentCallbacks) => AgentComposerContentPrepared;
 }
 
 /**
@@ -193,9 +230,13 @@ export interface AgentHostContext {
   /** AS-6b2: the live thread the shell renders (null while the session
    *  loads) — buffer hosts key review rounds and draft persistence by it. */
   threadId: string | null;
+  /** Current optimistic context selections. */
+  contextLinks?: readonly ExperienceCopilotContextLink[];
   /** AS-6b2: true while the host's turn is streaming — freeze/lock
    *  affordances and the review-enable gate read it. */
   isSending: boolean;
+  /** The pane supplies its canonical ask mode when rendering composer slots. */
+  answeringAsk?: boolean;
   /** AS-6b2: the wrapper's host-specific props, opaque to the shell — the
    *  host narrows the type at its own boundary (wrapper and host are a
    *  pair; the shell only forwards). */
@@ -240,10 +281,16 @@ export interface AgentHostBridge {
 
 /** Props a per-recordType record-proposal renderer receives. SC-13a: the card
  *  resolves against its thread (accept/reject land in SC-13c), so the thread
- *  id rides the props — the fallback ignores it until then. */
+ *  id rides the props — the fallback ignores it until then.
+ *  2026-11 remount-resurrection guard: onResolved fires after the row's
+ *  status changed SERVER-side (successful apply/reject, or the typed 409
+ *  another tab's resolution produced) — the host patches its live-feed
+ *  cache, whose stale pending copy otherwise shadows the refetched history
+ *  on remount (AgentMessageList dedupes by toolCallId, live wins). */
 export interface RecordProposalCardProps {
   proposal: RecordProposal;
   threadId: string;
+  onResolved?: (proposal: RecordProposal) => void;
 }
 
 /**
@@ -292,6 +339,22 @@ export interface AgentHostTransport {
    *  separator around the feed. OPTIONAL: only the sidechat host wires it;
    *  hosts without the member render exactly as today (no separators). */
   listEvents?: (threadId: string) => Promise<AgentThreadEventWire[]>;
+  /** AFP-12: the ADDITIVE paged feed/detail read family
+   *  (`api/agent-feed-api.ts` — thread-scoped, one client for every kind).
+   *  OPTIONAL and ATOMIC (both members or neither): a transport without it
+   *  keeps the legacy full-list fallback (`listMessages` + `listEvents`)
+   *  until explicitly migrated, and a host can never serve summaries whose
+   *  details it cannot open. The built-in hosts wire the client fns by
+   *  IDENTITY — no wrapper — so the paged path never falls back to a
+   *  full-thread fetch (AFP-13/14 build the windowed consumer on top). */
+  feed?: {
+    page: typeof getAgentFeedPage;
+    detail: typeof getAgentEventDetail;
+  };
+  /** SQC-4: bounded selected-session search, independently opt-in (sidechat
+   * only today). Omission preserves existing hosts and legacy reads; it is
+   * never emulated by downloading or filtering listMessages/feed results. */
+  search?: typeof getSidechatSearchPage;
   /** Archive the current active thread (if any) and start a fresh one. */
   startSession: (owner: AgentThreadOwner, title?: string) => Promise<ExperienceCopilotThreadWire>;
   /** All sessions (active + archived) for an owner, newest first. */
@@ -440,6 +503,23 @@ export interface AgentHostDescriptor {
    *  refetch) and the controller (stream + ask-answer) make goes through
    *  here, so the generic modules never import a kind-specific client. */
   transport: AgentHostTransport;
+  /** Optional destination state follows real session authority, never a pane
+   * remount or an inferred session. Hosts without it retain auto-creation. */
+  sessionLifecycle?: {
+    /** Revision changes on actual canonical ownership transitions, including
+     * A-B-A transitions batched before React can mount the intermediate host. */
+    ownership: { subscribe: (notify: () => void) => () => void; getSnapshot: () => number };
+    onOwner: (owner: AgentThreadOwner) => void;
+    onResolved: (owner: AgentThreadOwner, threadId: string | null) => void;
+    allowAutoCreate: (owner: AgentThreadOwner) => boolean;
+  };
+  /** Read-only access to the mounted composer's actual local text. The
+   * returned cleanup releases only that reader, never the draft itself. */
+  bindComposerDraft?: (ctx: AgentHostContext, read: () => string) => () => void;
+  /** Optional normal-message content preflight/ticket. Ask answers and other
+   * action paths bypass it; absent hosts preserve their current defaults.
+   * The adapter reads actual local text only when its consumer calls it. */
+  composerContent?: (ctx: AgentHostContext) => AgentComposerContentAdapter;
   /** Absent = chat-only host (no editor pane). */
   renderEditorPane?: (ctx: AgentHostContext) => ReactNode;
   /** The per-turn send options. AS-6b2: the live options come from the host
@@ -457,9 +537,9 @@ export interface AgentHostDescriptor {
   /** SC-18: an optional row rendered inside the composer's input card above
    *  the textarea (beside the pinned-context pills) — the host's per-turn
    *  attachments (the sidechat's variant chips). Absent = no row (both
-   *  built-in script hosts omit it). Pure: runs during the shell's render,
-   *  so no hooks inside the function body itself (the returned component
-   *  owns its hooks). */
+   *  built-in script hosts omit it). Pure: runs during the pane's render
+   *  with its canonical ask mode; no hooks inside the function body itself
+   *  (the returned component owns its hooks). */
   composerTopSlot?: (ctx: AgentHostContext) => ReactNode;
   /** AS-8e5: optional per-tool caption — the host translates a machine-shaped
    *  activity (the script `run_script_test` JSON envelope) into an i18n title

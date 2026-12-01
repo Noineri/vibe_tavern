@@ -9,6 +9,8 @@ import type { ProviderProfileService } from "../../domain/providers/provider-pro
 import { validation, notFound } from "../../shared/errors.js";
 import { describeAttachments, resolveVisionDescribePrompt } from "../../infrastructure/ai/vision-gate.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { resolveImageDescriptionOperation, type ImageDescriptionTargetPair } from "../../domain/providers/image-description-target.js";
+import { describeTargetUnavailableMessage } from "./chat-image-route.js";
 import { serializePersona, buildStPersonaSlice, buildVtPersonaPayload, mergeStSlices } from "../../domain/persona/persona-export.js";
 import { personaExportVtSchema, stPersonaBackupSchema } from "@vibe-tavern/api-contracts";
 import { z } from "zod";
@@ -156,8 +158,9 @@ export class PersonaAdapter implements PersonaRuntimeApi {
 	};
 
 	// ─── Vision describe (A6) ───────────────────────────────────────────
-	// Mirrors CharacterAdapter.describeCharacterAvatar (same profile/prompt
-	// resolution as chat attachment describe). Persists to `avatarDescription`.
+	// Mirrors CharacterAdapter.describeCharacterAvatar (same `vision_describe`
+	// prompt chain; the address follows the ONE frozen image-description
+	// operation via resolveDescribeTarget). Persists to `avatarDescription`.
 
 	describePersonaAvatar = async (personaId: string): Promise<{ description: string }> => {
 		const persona = await this.stores.personas.getById(personaId);
@@ -169,17 +172,14 @@ export class PersonaAdapter implements PersonaRuntimeApi {
 		const mimeType = this.assetService.mimeForExt(persona.avatarExt);
 		if (!buffer || !mimeType) throw validation("Persona has no avatar.");
 
-		const profile = await this.resolveActiveProfileOrThrow();
-		if (!profile.visionModel) {
-			throw validation("No vision model configured in the active provider profile. Set one in Provider settings.");
-		}
+		const describeTarget = await this.resolveDescribeTarget();
 		const prompt = await this.resolveVisionDescribePromptFromPreset();
-		const providerFetch = await resolveProviderFetchForProfile(profile);
+		const providerFetch = await resolveProviderFetchForProfile(describeTarget.profile);
 
 		const descriptions = await this.describeAttachmentsImpl(
 			[{ id: "avatar", assetId: "avatar", type: "image", name: `${persona.name} avatar`, mimeType, sizeBytes: 0 }],
-			profile.visionModel,
-			profile,
+			describeTarget.model,
+			describeTarget.profile,
 			async () => buffer,
 			prompt,
 			undefined,
@@ -202,6 +202,28 @@ export class PersonaAdapter implements PersonaRuntimeApi {
 
 	private async resolveVisionDescribePromptFromPreset(): Promise<string> {
 		return (this.visionDescribeDeps?.resolveVisionDescribePrompt ?? resolveVisionDescribePrompt)(this.stores.db);
+	}
+
+	/** Mirrors CharacterAdapter.resolveDescribeTarget (NI-34): the explicit
+	 *  describe action's address — the ONE frozen image-description operation,
+	 *  resolved WITHOUT the primary's cached catalog so no discovery request
+	 *  can fire inside a user-triggered action; the legacy `visionModel` while
+	 *  the global setting is unset, the adopted exact pair once set, Manual
+	 *  only still served; a missing target fails with the state's honest
+	 *  configuration error, never a redirect. */
+	private async resolveDescribeTarget(): Promise<ImageDescriptionTargetPair> {
+		const profile = await this.resolveActiveProfileOrThrow();
+		const operation = await resolveImageDescriptionOperation({
+			setting: (await this.stores.uiSettings.get()).imageDescriptionSetting,
+			primaryProfile: profile,
+			primaryModel: profile.defaultModel,
+			legacyVisionModel: profile.visionModel ?? null,
+			profiles: this.stores.providers,
+		});
+		if (!operation.describeTarget) {
+			throw validation(describeTargetUnavailableMessage(operation));
+		}
+		return operation.describeTarget;
 	}
 
 	// ─── Export / Import (PR-5) ─────────────────────────────────────────
@@ -229,10 +251,10 @@ export class PersonaAdapter implements PersonaRuntimeApi {
 			const key = this.avatarKeyFor(payload.persona);
 			const slice = buildStPersonaSlice(payload, key);
 			const body = mergeStSlices([{ slice, isDefault: payload.persona.defaultForNewChats }]);
-			return { body: body as unknown as Record<string, unknown>, filename: this.personaExportFilename("persona"), contentType: "application/json; charset=utf-8" };
+			return { body, filename: this.personaExportFilename("persona"), contentType: "application/json; charset=utf-8" };
 		}
 		const body = buildVtPersonaPayload(payload);
-		return { body: body as unknown as Record<string, unknown>, filename: this.personaExportFilename("persona"), contentType: "application/json; charset=utf-8" };
+		return { body, filename: this.personaExportFilename("persona"), contentType: "application/json; charset=utf-8" };
 	};
 
 	exportAllPersonas = async (format: "st" | "vt") => {

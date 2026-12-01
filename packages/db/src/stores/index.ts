@@ -62,7 +62,7 @@ export type {
 export type { ChatListSummary } from './chat-list-queries.js';
 
 export { MessageStore } from './message-store.js';
-export type { Message, MessageVariant, AddMessageInput, SceneBackfillRun } from './message-store.js';
+export type { Message, MessageVariant, MessageVariantSceneRecord, AddMessageInput, SceneBackfillRun } from './message-store.js';
 
 export { PromptTraceStore } from './prompt-trace-store.js';
 export type { PromptTrace, SaveTraceData } from './prompt-trace-store.js';
@@ -198,6 +198,11 @@ export type {
 } from './experience-resource-store.js';
 
 export { ExperienceCopilotStore } from './experience-copilot-store.js';
+export { readAgentFeedPage, readAgentEventDetail } from './agent-feed-store.js';
+export type { AgentFeedPageResult, AgentFeedRecord, AgentFeedBoundaryFacts, AgentFeedMessageFact, AgentEventDetailRequest, AgentEventDetailResult } from './agent-feed-store.js';
+export { compareAgentFeedPositions } from './agent-feed-order.js';
+export type { AgentFeedPosition, AgentFeedCursor, AgentFeedPageRequest } from './agent-feed-order.js';
+export type { AgentFeedEventRecord, AgentFeedEventFacts, AgentEventDetailSlice } from './agent-feed-event-reads.js';
 export type {
   ExperienceCopilotThread,
   ExperienceCopilotMessage,
@@ -258,3 +263,6 @@ export type {
 
 export { TokenCountStore, tokenCountKey } from './token-count-store.js';
 export type { TokenCountKey, TokenCountRow, TokenCountPut } from './token-count-store.js';
+
+export { StoryDeckStore, StoryCardBindError } from './story-deck-store.js';
+export type { StoryCardBindErrorCode } from './story-deck-store.js';

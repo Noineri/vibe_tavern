@@ -224,6 +224,12 @@ describe("ExperienceReportControls — frozen preview (ERX-10)", () => {
       fireEvent.click(toggle);
       const preview = view.getByTestId("experience-report-preview");
       expect(preview.id).toBe(toggle.getAttribute("aria-controls")!);
+      // CNR-8p: the preview rides the shared thin scroll lane — the max-h-48
+      // cap + card chrome sit on the lane root, the event lines scroll with
+      // the content element inside the viewport.
+      expect(preview.getAttribute("data-scroll-area")).toBe("thin");
+      expect(preview.className).toContain("max-h-48");
+      expect(preview.querySelector("[data-scroll-viewport]")?.textContent).toContain("The match ended.");
       expect(preview.textContent).toContain("Frozen Hearts");
       expect(preview.textContent).toContain("The opening deal");
       expect(preview.textContent).toContain("Player: played a red six");
@@ -412,25 +418,33 @@ describe("ExperienceReportControls — action contract", () => {
 
   it("clears the error after a successful action", async () => {
     const att = makeAttachment();
-    let first = true;
-    const succeed = mock(() => {
-      // First call succeeds; reject the second to leave an error, then we
-      // re-render and succeed again to prove the error clears.
-      return Promise.resolve();
-    });
-    const { getByTestId, rerender } = renderControls({
+    const failOnce = mock(() => Promise.reject(new Error("transient outage")));
+    const succeed = mock(() => Promise.resolve());
+    const { getByTestId, queryByTestId, rerender } = renderControls({
       queuedAttachment: att,
       reportStatus: makeReportStatus({ pendingPublicEventCount: 1 }),
-      onQueue: succeed,
+      onQueue: failOnce,
     });
-    // No error initially.
-    expect(getByTestId("experience-report-controls").querySelector("[data-testid='experience-report-error']")).toBeNull();
+    // First attempt rejects -> error banner is rendered.
     await act(async () => {
       fireEvent.click(getByTestId("experience-report-action"));
     });
-    // After success, still no error.
-    expect(getByTestId("experience-report-controls").querySelector("[data-testid='experience-report-error']")).toBeNull();
-    void first;
-    void rerender;
+    expect(getByTestId("experience-report-error").textContent).toContain("experience_report_action_error");
+
+    // Re-render with a resolving handler and click again -> error clears.
+    rerender(
+      <ExperienceReportControls
+        queuedAttachment={att}
+        reportStatus={makeReportStatus({ pendingPublicEventCount: 1 })}
+        onQueue={succeed}
+        onClear={async () => {}}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(getByTestId("experience-report-action"));
+    });
+    expect(queryByTestId("experience-report-error")).toBeNull();
+    expect(failOnce).toHaveBeenCalledTimes(1);
+    expect(succeed).toHaveBeenCalledTimes(1);
   });
 });

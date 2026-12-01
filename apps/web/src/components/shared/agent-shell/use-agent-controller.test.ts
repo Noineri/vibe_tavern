@@ -53,13 +53,14 @@ let requestCount = 0;
 // AP-10: every `POST .../turns/delete` the router answers, in order (the
 // controller's delete path is observed at the HTTP boundary like the stream).
 let deleteCalls: Array<{ threadId: string; body: Record<string, unknown> }> = [];
+let requestLog: Array<"delete" | "stream"> = [];
 // AP-10: holding the delete response open keeps the delete in-flight so the
 // mid-run flags are observable, not raced (the stream side's holdStreamOpen).
 let holdDeleteOpen = false;
 let releaseDelete: (() => void) | null = null;
 let holdStreamOpen = false;
 let releaseStream: (() => void) | null = null;
-let nextHttpError: { message: string; category?: string } | null = null;
+let nextHttpError: { message: string; category?: string; status?: number; userMessageSaved?: boolean } | null = null;
 
 function sseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -72,6 +73,7 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
   const deleteMatch = url.pathname.match(/\/api\/experience-copilot\/([^/]+)\/turns\/delete$/);
   if ((init?.method ?? "GET").toUpperCase() === "POST" && deleteMatch) {
     requestCount++;
+    requestLog.push("delete");
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     deleteCalls.push({ threadId: deleteMatch[1] ?? "", body });
     if (nextHttpError) {
@@ -101,12 +103,13 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
     return new Response(JSON.stringify({ error: { message: `Unhandled fetch: ${url.pathname}` } }), { status: 404 });
   }
   requestCount++;
+  requestLog.push("stream");
   const threadId = url.pathname.match(/\/api\/experience-copilot\/([^/]+)\/stream$/)?.[1] ?? "";
   const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
   if (nextHttpError) {
     const error = nextHttpError;
     nextHttpError = null;
-    return new Response(JSON.stringify({ error: { message: error.message, details: { category: error.category ?? "unknown" } } }), { status: 400 });
+    return new Response(JSON.stringify({ error: { message: error.message, details: { category: error.category ?? "unknown" }, userMessageSaved: error.userMessageSaved } }), { status: error.status ?? 400 });
   }
   if (holdStreamOpen) {
     return new Promise<Response>((_resolve, reject) => {
@@ -121,6 +124,7 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
     onStatus: () => {},
     onChunk: (delta) => send("text-delta", { delta }),
     onReasoningChunk: (delta) => send("reasoning-delta", { delta }),
+    onUserMessageSaved: (info) => send("user-message-saved", info),
     onToolCall: (info) => send("tool-call", info),
     onToolInputStart: (info) => send("tool-input-start", info),
     onToolInputDelta: (info) => send("tool-input-delta", info),
@@ -160,7 +164,11 @@ const { useAgentController } = await import("./use-agent-controller.js");
 const { useAgentTurnStore } = await import("../../../stores/agent-turn-store.js");
 const { useAgentLiveStreamStore, agentLiveTextOf, agentLiveReasoningOf } = await import("../../../stores/agent-live-stream-store.js");
 const { useAgentStreamingStore } = await import("../../../stores/agent-streaming-store.js");
+const storesBeforeController = {
+  turns: useAgentTurnStore.getState(), live: useAgentLiveStreamStore.getState(), streaming: useAgentStreamingStore.getState(),
+};
 const { ProviderStreamError } = await import("../../../api/provider-stream-error.js");
+const { createAgentComposerDispatch } = await import("../../../lib/agent-composer-dispatch.js");
 // AS-6c-i: the controller receives its transport through args — this wires
 // the REAL experience client fns exactly as the experience host's descriptor
 // does, so the stream lifecycle stays observed at the HTTP boundary (the
@@ -262,10 +270,14 @@ function createFeedWriteCounter(): { count: () => number; done: () => void } {
 }
 
 beforeEach(() => {
+  useAgentTurnStore.setState(storesBeforeController.turns, true);
+  useAgentLiveStreamStore.setState(storesBeforeController.live, true);
+  useAgentStreamingStore.setState(storesBeforeController.streaming, true);
   if (fetchBeforeController === null) fetchBeforeController = globalThis.fetch;
   globalThis.fetch = routerFetch;
   requestCount = 0;
   deleteCalls = [];
+  requestLog = [];
   holdDeleteOpen = false;
   releaseDelete = null;
   holdStreamOpen = false;
@@ -287,9 +299,190 @@ afterAll(() => {
   translate.mockRestore();
   toastError.mockRestore();
   toastInfo.mockRestore();
+  useAgentTurnStore.setState(storesBeforeController.turns, true);
+  useAgentLiveStreamStore.setState(storesBeforeController.live, true);
+  useAgentStreamingStore.setState(storesBeforeController.streaming, true);
+});
+
+describe("normal-send local dispatch receipts (SQC-10c1)", () => {
+  function packetLog(content = "  Frozen quote\n\nTyped question  ", isCurrent = () => true) {
+    const events: string[] = [];
+    return {
+      events,
+      packet: createAgentComposerDispatch({
+        content, isCurrent,
+        onSubmitted: () => events.push("submitted"), onSaved: (id) => events.push(`saved:${id}`),
+        onRefused: () => events.push("refused"), onUnknown: () => events.push("unknown"),
+      }),
+    };
+  }
+
+  test("silent/provider guards refuse before clearing the composer or attempting a request", async () => {
+    for (const args of [
+      { threadId: null, providerProfileId: PROVIDER, content: "quoted" },
+      { threadId: THREAD, providerProfileId: null, content: "quoted" },
+      { threadId: THREAD, providerProfileId: PROVIDER, content: "" },
+      { threadId: THREAD, providerProfileId: PROVIDER, content: " \n " },
+    ]) {
+      const { packet, events } = packetLog(args.content);
+      const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", ...args }));
+      try {
+        await act(async () => { await h.result.current.handleSend(args.content, undefined, packet); });
+        expect(events).toEqual(["refused"]);
+        expect(h.result.current.isSending).toBe(false);
+      } finally { h.unmount(); }
+    }
+    expect(requestCount).toBe(0);
+    expect(streamExperienceCopilot).toHaveBeenCalledTimes(0);
+  });
+
+  test("failed durable preparation refuses without submitting or losing the packet", async () => {
+    const { packet, events } = packetLog();
+    const h = renderHook(() => useAgentController({
+      transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER,
+      prepareTurn: async () => { throw new Error("Preparation refused"); },
+    }));
+    try {
+      await act(async () => { await h.result.current.handleSend(packet.content, undefined, packet); });
+      expect(events).toEqual(["refused"]);
+      expect(requestCount).toBe(0);
+      expect(h.result.current.isSending).toBe(false);
+    } finally { h.unmount(); }
+  });
+
+  for (const terminal of ["failure", "Stop"] as const) {
+    test(`the actual own receipt precedes assistant completion and survives ${terminal}`, async () => {
+      const provider = deferred<{ finishReason: string }>();
+      streamExperienceCopilot.mockImplementation(() => provider.promise);
+      const { packet, events } = packetLog();
+      const settled: boolean[] = [];
+      const h = renderHook(() => useAgentController({
+        transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER,
+        onTurnSettled: (ok) => settled.push(ok),
+      }));
+      let pending: Promise<void> | undefined;
+      try {
+        await act(async () => { pending = h.result.current.handleSend("Do not replace the frozen payload", undefined, packet); await Promise.resolve(); });
+        expect(streamExperienceCopilot).toHaveBeenCalledTimes(1);
+        expect(streamExperienceCopilot.mock.calls[0][1].content).toBe(packet.content);
+        expect(h.result.current.pendingUserContent).toBe(packet.content);
+        expect(events).toEqual(["submitted"]);
+        const callbacks = streamExperienceCopilot.mock.calls[0][2];
+        await act(async () => { callbacks.onUserMessageSaved?.({ messageId: "saved-input" }); });
+        expect(events).toEqual(["submitted", "saved:saved-input"]);
+        expect(settled).toEqual([]);
+        expect(h.result.current.isSending).toBe(true);
+        await act(async () => { callbacks.onUserMessageSaved?.({ messageId: "duplicate-or-foreign-row" }); });
+        expect(events).toEqual(["submitted", "saved:saved-input"]);
+        await act(async () => {
+          if (terminal === "failure") provider.reject(new ProviderStreamError("Model failed", "network"));
+          else h.result.current.handleCancel();
+          await pending;
+        });
+        expect(events).toEqual(["submitted", "saved:saved-input"]);
+        expect(settled).toEqual([false]);
+      } finally {
+        provider.resolve({ finishReason: "stop" });
+        await act(async () => { await pending; });
+        h.unmount();
+      }
+    });
+  }
+
+  test("a successful assistant finish and resolved void still cannot invent a user save", async () => {
+    streamExperienceCopilot.mockResolvedValue({ finishReason: "stop" });
+    const { packet, events } = packetLog();
+    const settled: boolean[] = [];
+    const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER, onTurnSettled: (ok) => settled.push(ok) }));
+    try {
+      await act(async () => { await h.result.current.handleSend(packet.content, undefined, packet); });
+      expect(settled).toEqual([true]);
+      expect(events).toEqual(["submitted", "unknown"]);
+    } finally { h.unmount(); }
+  });
+
+  for (const response of [
+    { status: 400, expected: "refused" }, { status: 503, expected: "unknown" },
+    { status: 408, expected: "unknown" }, { status: 400, userMessageSaved: true, expected: "unknown" },
+  ]) {
+    test(`HTTP ${response.status}, saved=${response.userMessageSaved === true}: only proven refusal unlocks`, async () => {
+      nextHttpError = { message: "Request failed", ...response };
+      const { packet, events } = packetLog();
+      const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER }));
+      try {
+        await act(async () => { await h.result.current.handleSend(packet.content, undefined, packet); });
+        expect(requestCount).toBe(1);
+        expect(events).toEqual(["submitted", response.expected]);
+        expect(streamExperienceCopilot).toHaveBeenCalledTimes(0);
+      } finally { h.unmount(); }
+    });
+  }
+
+  test("Stop while the POST response is unknown cannot pretend that no row was written", async () => {
+    holdStreamOpen = true;
+    const { packet, events } = packetLog();
+    const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER }));
+    let pending: Promise<void> | undefined;
+    try {
+      await act(async () => { pending = h.result.current.handleSend(packet.content, undefined, packet); await Promise.resolve(); });
+      expect(requestCount).toBe(1);
+      expect(events).toEqual(["submitted"]);
+      await act(async () => { h.result.current.handleCancel(); await pending; });
+      expect(events).toEqual(["submitted", "unknown"]);
+    } finally { h.result.current.handleCancel(); await pending; h.unmount(); }
+  });
+
+  test("a duplicate ticket invocation cannot release the first in-flight batch", async () => {
+    const provider = deferred<{ finishReason: string }>();
+    streamExperienceCopilot.mockImplementation(() => provider.promise);
+    const { packet, events } = packetLog();
+    const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER }));
+    let pending: Promise<void> | undefined;
+    try {
+      await act(async () => { pending = h.result.current.handleSend(packet.content, undefined, packet); await Promise.resolve(); });
+      await act(async () => { await h.result.current.handleSend(packet.content, undefined, packet); });
+      expect(requestCount).toBe(1);
+      expect(events).toEqual(["submitted"]);
+      await act(async () => { streamExperienceCopilot.mock.calls[0][2].onUserMessageSaved?.({ messageId: "first-row" }); });
+      expect(events).toEqual(["submitted", "saved:first-row"]);
+    } finally { provider.resolve({ finishReason: "stop" }); await act(async () => { await pending; }); h.unmount(); }
+  });
+
+  test("an A-B-A during parked preparation refuses the obsolete payload without a POST or stuck guard", async () => {
+    const preparation = deferred<void>();
+    let generation = 0;
+    const { packet, events } = packetLog("old content", () => generation === 0);
+    const h = renderHook(() => useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER, prepareTurn: () => preparation.promise }));
+    let pending: Promise<void> | undefined;
+    try {
+      await act(() => { pending = h.result.current.handleSend(packet.content, undefined, packet); });
+      expect(events).toEqual([]);
+      expect(requestCount).toBe(0);
+      generation += 2;
+      await act(async () => { preparation.resolve(); await pending; });
+      expect(requestCount).toBe(0);
+      expect(events).toEqual([]);
+      expect(h.result.current.turnFailure).toBeNull();
+      streamExperienceCopilot.mockResolvedValue({ finishReason: "stop" });
+      await act(async () => { await h.result.current.handleSend("Fresh normal send"); });
+      expect(requestCount).toBe(1);
+    } finally { preparation.resolve(); await pending; h.unmount(); }
+  });
 });
 
 describe("useExperienceCopilotController — attachments (CA-4e3)", () => {
+  test("carries prompt preset identities on the send body", async () => {
+    streamExperienceCopilot.mockResolvedValue({ finishReason: "stop" });
+    const { result } = renderHook(() =>
+      useAgentController({ transport: testTransport, kind: "experience", threadId: THREAD, providerProfileId: PROVIDER }),
+    );
+    await act(async () => {
+      await result.current.handleSend("discuss", { promptAttachments: [{ presetId: "preset_1" }] });
+    });
+    const body = streamExperienceCopilot.mock.calls[0][1] as Record<string, unknown>;
+    expect(body.promptAttachments).toEqual([{ presetId: "preset_1" }]);
+  });
+
   test("the send body carries the composer's attachments through the ONE send mapper", async () => {
     streamExperienceCopilot.mockResolvedValue({ finishReason: "stop" });
     const { result } = renderHook(() =>
@@ -1956,7 +2149,8 @@ describe("useExperienceCopilotController — handleEditLast (AP-10)", () => {
     });
 
     // Edit-last resolves the last USER row (u2 — not the trailing assistant
-    // row) and deletes it WITH its user row.
+    // row) and deletes it WITH its user row, BEFORE posting the new stream.
+    expect(requestLog).toEqual(["delete", "stream"]);
     expect(deleteCalls).toEqual([{ threadId: THREAD, body: { messageId: "u2", includeUserMessage: true, keepAttachmentFiles: true } }]);
     // ...then sends the trimmed content as a fresh turn.
     expect(streamExperienceCopilot).toHaveBeenCalledTimes(1);

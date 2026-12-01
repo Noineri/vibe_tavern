@@ -1,15 +1,17 @@
 // fork #1 of chat-attachment-actions.ts — same service/port/executor shape.
 // Agent differences: strict thread membership, compaction's profile ladder,
 // and reference-aware asset cleanup (SC-20 forks share physical assets).
-import type { ExperienceCopilotStore, AppDb } from '@vibe-tavern/db';
+import type { ExperienceCopilotStore, AppDb, UiSettingsStore } from '@vibe-tavern/db';
 import { clearSummary, setIncluded, summarize, type AttachmentMessagePort } from '../../domain/attachment/attachment-actions-service.js';
 import { resolveEffectiveSummaryProfile } from '../../domain/chat/summary-generation-seam.js';
+import { resolveImageDescriptionOperation } from '../../domain/providers/image-description-target.js';
 import type { ProviderProfileService } from '../../domain/providers/provider-profile-service.js';
 import { resolveProviderFetchForProfile } from '../../domain/providers/provider-fetch-factory.js';
 import { nonstreamingProviderExecute } from '../../infrastructure/ai/nonstreaming-provider-executor.js';
 import { buildOneShotPrompt } from '../../infrastructure/ai/one-shot-prompt.js';
 import { describeAttachments, resolveVisionDescribePrompt, type AttachmentAssetLoader } from '../../infrastructure/ai/vision-gate.js';
 import { notFound, validation } from '../../shared/errors.js';
+import { describeTargetUnavailableMessage } from './chat-image-route.js';
 import type { AttachmentSummaryExecutor } from './chat-attachment-actions.js';
 
 export type AgentAttachmentSummaryOptions = { providerProfileId?: string; model?: string };
@@ -33,6 +35,10 @@ export function createAgentAttachmentActions(deps: {
   db: AppDb;
   store: ExperienceCopilotStore;
   providers?: ProviderProfileService;
+  /** NI-33: the persisted global image-description setting the explicit
+   *  describe resolves its frozen operation from — required, because an
+   *  adopted target is unreadable without it (no silent legacy fallback). */
+  uiSettings: UiSettingsStore;
   assetLoader?: AttachmentAssetLoader;
   cleanup?: AttachmentAssetCleanup;
   execute?: AttachmentSummaryExecutor;
@@ -58,7 +64,8 @@ export function createAgentAttachmentActions(deps: {
   /** CA-4g1: the ONE profile + model ladder (body → the thread's last-used
    *  pair → the profile default, resolved onto the effective profile) shared
    *  by summarize and regenerate-description. Behavior and messages are
-   *  summarize's, unchanged. */
+   *  summarize's, unchanged. Also returns the non-null provider service so
+   *  the describe target can resolve the adopted profile and cached model through it. */
   async function resolveProfileLadder(
     thread: { lastProviderProfileId: string | null; lastModel: string | null },
     options: AgentAttachmentSummaryOptions,
@@ -72,7 +79,7 @@ export function createAgentAttachmentActions(deps: {
     const model = (options.model ?? thread.lastModel ?? profile.defaultModel ?? '').trim();
     if (!model) throw validation('Select a model to summarize the attachment.');
     const effectiveProfile = await resolveEffectiveSummaryProfile(profile, model, providers);
-    return { effectiveProfile, model };
+    return { effectiveProfile, model, providers };
   }
   return {
     async summarizeAttachment(threadId: string, messageId: string, attachmentId: string, options: AgentAttachmentSummaryOptions, signal?: AbortSignal) {
@@ -101,17 +108,38 @@ export function createAgentAttachmentActions(deps: {
       if (attachment.type !== 'image' && attachment.type !== 'video') {
         throw validation('Only image or video attachments can be described.');
       }
-      const { effectiveProfile } = await resolveProfileLadder(thread, options);
-      if (!effectiveProfile.visionModel) {
-        throw validation('No vision model configured in the active provider profile. Set one in Provider settings.');
+      const { effectiveProfile, model, providers } = await resolveProfileLadder(thread, options);
+      // NI-33: the explicit describe resolves the SAME frozen operation as the
+      // agent send (chat-adapter's resolveChatDescribeTarget twin over the
+      // agent's own seams) — the legacy visionModel while the global setting
+      // is unset, the adopted exact pair once set; Manual only still serves
+      // the explicit action (Wave 3 rule 5). The target does not depend on
+      // the primary's capability, so no catalog read happens here; a missing
+      // target fails with the state's honest configuration error, never a
+      // redirect (rules 6–7).
+      const operation = await resolveImageDescriptionOperation({
+        setting: (await deps.uiSettings.get()).imageDescriptionSetting,
+        primaryProfile: effectiveProfile,
+        primaryModel: model,
+        legacyVisionModel: effectiveProfile.visionModel ?? null,
+        profiles: {
+          getById: (id) => providers.getProviderProfile(id),
+          getCachedModels: async (id) => (await providers.getCachedProviderModels(id))?.models.map(
+            ({ id: modelSlug, capabilities }) => ({ modelSlug, capabilities }),
+          ) ?? [],
+        },
+      });
+      if (!operation.describeTarget) {
+        throw validation(describeTargetUnavailableMessage(operation));
       }
+      const target = operation.describeTarget;
       const describe = deps.describe ?? describeAttachments;
       const prompt = await resolveVisionDescribePrompt(deps.db);
-      const providerFetch = await resolveProviderFetchForProfile(effectiveProfile);
+      const providerFetch = await resolveProviderFetchForProfile(target.profile);
       const descriptions = await describe(
         [attachment],
-        effectiveProfile.visionModel,
-        effectiveProfile,
+        target.model,
+        target.profile,
         deps.assetLoader ?? (async () => null),
         prompt,
         signal,

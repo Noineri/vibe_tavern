@@ -1,4 +1,4 @@
-import type { DiceRollSnapshot, ExperienceReportSnapshot, GenerationFormat, PromptLayerPosition, PronounForms, RegexPreset } from "@vibe-tavern/domain";
+import type { DiceRollSnapshot, ExperienceReportSnapshot, GenerationFormat, MessageStoryCardSnapshot, PromptLayerPosition, PronounForms, RegexPreset } from "@vibe-tavern/domain";
 import type { MacroVariableScope } from "./macro-variable-scope.js";
 
 export type { PromptLayerPosition };
@@ -69,6 +69,12 @@ export interface RecentMessage {
    *  never executes experience scripts, never projects state, and never reads
    *  hidden checkpoints. Already-bound snapshots: assembly is read-only. */
   experienceReports?: ExperienceReportSnapshot[];
+  /** Bound immutable Story Deck card snapshots for this message (Wave 5, DK-21a).
+   *  Present on user messages carrying staged event and/or Tarot cards at send
+   *  time. Only the TRAILING user message in the prompt window emits the
+   *  dedicated `story_cards` layer (skipped on `summary: true`, never leaks to
+   *  subsequent turns). */
+  storyCards?: MessageStoryCardSnapshot[];
 }
 
 export interface PromptAssemblyContext {
@@ -220,6 +226,26 @@ export interface PromptAssemblyContext {
   };
   instructions?: {
     toolInstructions?: string | null;
+  };
+  /** Director message tools (DMT-12): the one-shot instruction for a SINGLE
+   *  RP regeneration (request_message_swipe Allow) — the user-approved literal
+   *  text. Assembled as a budgeted `user` `in_chat` layer at depth 1 so it is
+   *  accounted by the compaction planner, visible in the stored layer trace,
+   *  and placed by the ordinary depth rule; no wrapper label is added around
+   *  the text. REQUEST-LOCAL by construction: this is an assembly INPUT, not
+   *  chat state — it is never persisted, never inherited by a later assembly,
+   *  and every other generation (later turns, manual swipes, summaries) simply
+   *  omits it. Distinct from `chat.scriptInjections` (script-owned), preset
+   *  injections (canvas slots) and history (persisted messages).
+   *  Null/undefined/blank = no layer; the output is unchanged. */
+  requestInstruction?: string | null;
+  /** Resolved editable instructions for message-bound Story Deck cards (from
+   *  the active service prompt profile or default assets). Absent/blank falls
+   *  back to canonical defaults from `@vibe-tavern/domain`; fixed headers and
+   *  card data lines stay non-editable in `story-cards-format.ts`. */
+  storyCardsPrompts?: {
+    eventInstruction?: string;
+    tarotInstruction?: string;
   };
   /** Insights — Objective Tracker: the active task injected as an `in_chat` layer (priority 180). `null`/undefined = objective off or no active task. */
   objectiveTask?: { description: string; injectPrompt: string; injectionDepth: number } | null;

@@ -3,6 +3,7 @@ import type { ReactElement, ReactNode } from "react";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
 import type { ToolbarSelectItem } from "../ToolbarSelect.js";
 import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import type { FavoriteProviderModelRecord, ProviderProfileRecord } from "../../../api/types.js";
@@ -12,6 +13,7 @@ useDomEnv();
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
+let act: typeof import("@testing-library/react").act;
 let AgentMobileInputArea: typeof import("./AgentMobileInputArea.js").AgentMobileInputArea;
 
 // CA-4e2: attachment uploads + image-route reads stubbed at the module
@@ -125,24 +127,26 @@ mock.module("../../../stores/api-actions/provider-actions.js", () => ({
 }));
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ render, fireEvent, waitFor, act } = await import("@testing-library/react"));
   ({ AgentMobileInputArea } = await import("./AgentMobileInputArea.js"));
 });
 
 // Two profiles; p1 carries one tool-capable cached model so the REAL
 // useProviderModels hook serves the model list from cache (no fetch).
-const PROFILES = [
-  {
+// The rows ride the wire factory — the erased literals also hid the required
+// `cachedAt` on `cachedModels`.
+const PROFILES: ProviderProfileRecord[] = [
+  wireProviderProfile({
     id: "p1",
     name: "OpenAI Pro",
-    cachedModels: { models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }] },
-  },
-  {
+    cachedModels: { models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }], cachedAt: "2026-01-01T00:00:00.000Z" },
+  }),
+  wireProviderProfile({
     id: "p2",
     name: "Anthropic",
-    cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }] },
-  },
-] as unknown as ProviderProfileRecord[];
+    cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }], cachedAt: "2026-01-01T00:00:00.000Z" },
+  }),
+];
 
 function seedStores() {
   useProviderDataStore.setState({ profiles: PROFILES, copilotFavoritesByProfile: {} });
@@ -206,6 +210,57 @@ async function renderWithTextFile(over: Partial<Parameters<typeof AgentMobileInp
 }
 
 describe("ExperienceCopilotMobileInputArea — pinned context (CX-6)", () => {
+  it("keeps the native editor through long prefills, thin overflow chrome and button-only send clearing", async () => {
+    const view = renderMobileInput();
+    await act(async () => {});
+    const textarea = view.getByTestId("copilot-chat-input") as HTMLTextAreaElement;
+    expect(textarea.hasAttribute("data-scroll-viewport")).toBe(true);
+    const area = textarea.closest('[data-scroll-area="thin"]')!;
+    expect(area).not.toBeNull();
+    // The ScrollArea root is now the input row's flex item, not the textarea.
+    expect(area.classList.contains("flex-1")).toBe(true);
+    expect(area.parentElement?.classList.contains("items-end")).toBe(true);
+    expect(area.querySelector("[data-scroll-content]")).toBeNull();
+    expect(area.querySelector("textarea")).toBe(textarea);
+    expect(textarea.tabIndex).toBe(0);
+    let contentHeight = 100;
+    Object.defineProperties(textarea, {
+      clientHeight: { value: 100 }, scrollHeight: { get: () => contentHeight },
+      clientWidth: { value: 200 }, scrollWidth: { value: 200 },
+    });
+    const draft = "Review this scene\n".repeat(80).trim();
+    contentHeight = 1600;
+    await act(async () => view.rerender(withIsolatedI18n(<AgentMobileInputArea {...view.props} prefill={{ text: draft }} />)));
+    await waitFor(() => expect(area.querySelector("[data-scroll-thumb]")).not.toBeNull());
+    // CNR-8b: thin chrome is keyed by the root variant + track wiring; the 3px
+    // geometry contract lives in styles.css (pinned in scroll-area.test.tsx).
+    const track = area.querySelector("[data-scroll-track]")!;
+    expect(track.getAttribute("data-orientation")).toBe("vertical");
+    expect(track.closest("[data-scroll-area]")!.getAttribute("data-scroll-area")).toBe("thin");
+    expect(view.getByTestId("copilot-chat-input")).toBe(textarea);
+    expect(textarea.value).toBe(draft);
+    await act(async () => {
+      textarea.focus();
+      textarea.setSelectionRange(3, 12);
+      textarea.scrollTop = 200;
+      fireEvent.scroll(textarea);
+    });
+    expect(document.activeElement).toBe(textarea);
+    expect([textarea.selectionStart, textarea.selectionEnd, textarea.scrollTop]).toEqual([3, 12, 200]);
+    let enterAccepted = false;
+    await act(async () => { enterAccepted = fireEvent.keyDown(textarea, { key: "Enter" }); });
+    expect(enterAccepted).toBe(true);
+    expect(view.props.onSend).not.toHaveBeenCalled();
+    contentHeight = 100;
+    await act(async () => { fireEvent.click(view.getByTestId("copilot-send-btn")); });
+    expect(view.props.onSend).toHaveBeenCalledWith(draft, []);
+    await waitFor(() => expect(area.querySelector("[data-scroll-track]")).toBeNull());
+    expect(textarea.value).toBe("");
+    expect(view.getByTestId("copilot-chat-input")).toBe(textarea);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.tabIndex).toBe(0);
+  });
+
   const CATALOG = [
     { targetType: "character", id: "c1", label: "Alice", hint: "wanderer" },
     { targetType: "skill", id: "sk1", label: "Skill A" },
@@ -350,21 +405,21 @@ describe("ExperienceCopilotMobileInputArea — Escape cancels the turn (AP-19)",
 // move (same test ids through the same ToolbarSelect stub).
 
 describe("ExperienceCopilotMobileInputArea — phone pills (AP-26b)", () => {
-  const TWO_MODEL_PROFILES = [
-    {
+  const TWO_MODEL_PROFILES: ProviderProfileRecord[] = [
+    wireProviderProfile({
       id: "p1",
       name: "OpenAI Pro",
       cachedModels: { models: [
         { id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } },
         { id: "m2", label: "Model Two", contextLength: 64000, capabilities: { tools: true } },
-      ] },
-    },
-    {
+      ], cachedAt: "2026-01-01T00:00:00.000Z" },
+    }),
+    wireProviderProfile({
       id: "p2",
       name: "Anthropic",
-      cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }] },
-    },
-  ] as unknown as ProviderProfileRecord[];
+      cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }], cachedAt: "2026-01-01T00:00:00.000Z" },
+    }),
+  ];
 
   function seedTwoModelsWithFavorite() {
     useProviderDataStore.setState({
@@ -453,7 +508,7 @@ describe("ExperienceCopilotMobileInputArea — attachments (CA-4e2)", () => {
     // 2026-10-29 (DR-15, mockup §9) — same boundary (attach → chip renders),
     // new position truth.
     const view = await renderWithTextFile();
-    expect(view.getByTitle("notes.md")).toBeDefined();
+    expect(view.getByText("notes.md")).toBeDefined();
     const row = view.getByTestId("agent-attached-row");
     const chip = view.getByTestId("file-attachment-chip");
     const card = (view.getByTestId("copilot-chat-input") as HTMLTextAreaElement).closest("div.rounded-xl")!;

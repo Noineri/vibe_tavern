@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { pickContextSourceModelId, shouldAutoFillContextBudget } from "../../lib/context-autofill.js";
-import type { FavoriteProviderModelRecord, ProviderProfileRecord, ProxyRecord } from "../../api/types.js";
+import type { FavoriteProviderModelRecord, ProviderModelOption, ProviderProfileRecord, ProxyRecord } from "../../api/types.js";
 import { PROVIDER_PRESET_GROUP, PROVIDER_TYPE, resolveAutoTemplateSource, resolveLogitBiasSupport, resolveSamplerCapabilities } from "@vibe-tavern/domain";
 import type { GenerationMode, ProviderGenerationFormat, ProviderProbeResponse, ProviderProxyMode, SamplerCapabilityFlags } from "@vibe-tavern/domain";
 import { saveProviderDraftSchema } from "@vibe-tavern/api-contracts";
@@ -14,7 +14,6 @@ import {
   ProviderProfileList,
   ProviderEditHeader,
   ProviderViewHeader,
-  ProviderModelSelector,
   ProviderModalModelSelector,
   ProviderCapabilityPanel,
   ProviderGenerationModePanel,
@@ -27,7 +26,7 @@ import { ConfirmCloseModal } from "../shared/confirm-close-modal.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useModalStore } from "../../stores/modal-store.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
-import { getProviderModelSettingsAction, reorderProviderProfilesAction } from "../../stores/api-actions/provider-actions.js";
+import { reorderProviderProfilesAction } from "../../stores/api-actions/provider-actions.js";
 import { MasterDetailModal } from "../shared/MasterDetailModal.js";
 import { DropdownSelect } from "../shared/DropdownSelect.js";
 import { shouldUsePersistedProviderForTest } from "../../lib/provider-proxy-policy.js";
@@ -44,7 +43,8 @@ import { ImageGenProfileEditor } from "../settings/provider/imagegen/ImageGenPro
 import { ImageGenFooter } from "../settings/provider/imagegen/ImageGenFooter.js";
 import { useImageProfiles } from "../../hooks/use-image-profiles.js";
 import { profileToForm } from "./provider-profile-to-form.js";
-import { NEW_PROFILE_CONTEXT_BUDGET } from "../../lib/new-profile-defaults.js";
+import { useProviderBindingFollow } from "./provider-modal-follow.js";
+import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
 
 export interface FormState extends ProviderSamplerValues {
   id: string;
@@ -120,14 +120,8 @@ export interface FormState extends ProviderSamplerValues {
   generationFormat: ProviderGenerationFormat | null;
 }
 
-interface ModelOption {
-  id: string;
-  label: string;
-  contextLength?: number;
-  capabilities?: { vision?: boolean; reasoning?: boolean; tools?: boolean; webSearch?: boolean; premium?: boolean };
-  pricing?: { input?: number; output?: number };
-  description?: string;
-}
+/** The picker's model row — the wire option shape (shared capability facts ride along). */
+type ModelOption = ProviderModelOption;
 
 type HeaderMode = "edit" | "view";
 
@@ -200,7 +194,16 @@ export function ProviderModal({
   // ── Selection state ──
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FormState | null>(null);
-  const [models, setModels] = useState<ModelOption[]>([]);
+  // MCE-6e: the picker/capability facts live in the fresh-facts controller —
+  // it consumes the refresh result and the canonical cache notices (with
+  // request-authority checks) instead of freezing a stale model-list copy.
+  const modelFacts = useProviderModelFacts({
+    editedProfileId: editingId,
+    profiles: providerProfiles,
+    fetchForProfile: onFetchModelsForProfile,
+  });
+  const models = modelFacts.models;
+  const { setModels, resetFor, loadCached, applyFetched } = modelFacts;
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [testOk, setTestOk] = useState<boolean | null>(null);
@@ -231,26 +234,6 @@ export function ProviderModal({
   const hasPendingLazyAutoSave = useRef(false);
   const latestFormRef = useRef<FormState | null>(null);
 
-  // ── Load cached models for a profile ──
-  const loadCached = async (profileId: string | null) => {
-    if (!profileId) return;
-
-    // 1. Try cached models from the profile object first (instant, no network)
-    const profile = providerProfiles.find((p) => p.id == profileId);
-    const cached = profile?.cachedModels?.models;
-    if (cached && cached.length > 0) {
-      setModels(cached);
-      autoFillContextBudget(cached);
-      return;
-    }
-
-    // 2. Fall back to live fetch only when cache is empty
-    try {
-      const c = await onFetchModelsForProfile(profileId);
-      if (c.length > 0) { setModels(c); autoFillContextBudget(c); }
-    } catch { /* ignore */ }
-  };
-
   // ── Context-budget auto-fill (LS-7) ──
   // When the model list populates, fill the context budget from the selected
   // model's real backend context — but ONLY while the field is untouched
@@ -273,9 +256,14 @@ export function ProviderModal({
     const target = activeProviderProfileId ?? providerProfiles[0]?.id ?? null;
     if (target) {
       const p = providerProfiles.find((pr) => pr.id === target);
-      if (p) { setEditingId(p.id); setForm(profileToForm(p)); void loadCached(p.id); }
+      if (p) { setEditingId(p.id); setForm(profileToForm(p)); void loadCached(p.id).then(autoFillContextBudget); }
     }
     setTestOk(null); setHeaderMode("view"); setIsNew(false); setDirty(false); setConfirmClose(false); setConfirmDelete(false);
+    // Form was (re)built from the profile — editingModelId reset to null — so
+    // the follow MUST re-hydrate even if this followKey was already visited
+    // this mount (owner bug 2026-11-01: a stale ref suppressed the hydrate
+    // after close/reopen and the badge lied "model not in favorites").
+    resetBindingFollow();
     setActiveCategory("llm");
   }, [isOpen]);
 
@@ -288,15 +276,10 @@ export function ProviderModal({
     if (lazyAutoSaveTimer.current) clearTimeout(lazyAutoSaveTimer.current);
   }, []);
 
-  useEffect(() => {
-    if (!isOpen || !form || form.visionModel || models.length === 0) return;
-    const fetchedVisionModels = models.filter((m) => m.capabilities?.vision);
-    if (fetchedVisionModels.length > 0 && fetchedVisionModels.length < models.length) {
-      autoSaveField("visionModel", fetchedVisionModels[0].id);
-    }
-    // Intentionally depend on scalar form fields only: autoSaveField updates form.visionModel,
-    // which makes this effect stop after the first selection.
-  }, [isOpen, form?.id, form?.visionModel, models]);
+  // MCE-6a: no first-vision auto-write on open/model-list load. Enriched
+  // capability facts show badges only — they never assign a vision model;
+  // the stored legacy assignment passes through the form untouched (NI-42
+  // retired the per-profile editor; the global one lives in Settings → Images).
 
   // ── Per-model binding: re-hydrate form for the ACTIVE model ──
   // Owner ruling 2026-09-27: the editor FOLLOWS the profile's active model
@@ -309,147 +292,18 @@ export function ProviderModal({
   // switching models reads the clean persisted base, not a stale form
   // snapshot. `followKey` guards the async gap: a faster model switch re-keys
   // the follow and a stale hydrate aborts instead of overwriting the fresh one.
-  const bindingFollowKeyRef = useRef<string>("");
-  const hydrateForActiveModel = async (modelId: string | null, followKey: string) => {
-    if (!form) return;
-    const baseProfile = providerProfiles.find((p) => p.id === form.id);
-    if (!baseProfile) return;
-    let overlay = null;
-    if (modelId != null) {
-      try {
-        overlay = await getProviderModelSettingsAction(form.id, modelId);
-      } catch {
-        // Network/API error — fall through with null overlay (base passthrough).
-        overlay = null;
-      }
-    }
-    // Manual field-wise merge: overlay value if present, else base profile value.
-    // (Cannot use domain's resolveEffectiveSettings directly — web
-    // ProviderProfileRecord omits apiKey for security, so it isn't structurally
-    // assignable to StoredProviderProfileRecord.)
-    const ov = overlay?.settings ?? null;
-    // A faster model switch may have re-keyed the follow while the overlay
-    // fetch was in flight — a stale hydrate must never overwrite the fresh one.
-    if (bindingFollowKeyRef.current !== followKey) return;
-    const pick = <K extends keyof typeof effectiveFields>(k: K): (typeof effectiveFields)[K] =>
-      (ov && ov[k] != null ? ov[k] : effectiveFields[k]) as (typeof effectiveFields)[K];
-    const effectiveFields = {
-      temperature: baseProfile.temperature,
-      topP: baseProfile.topP,
-      minP: baseProfile.minP,
-      topK: baseProfile.topK,
-      topA: baseProfile.topA,
-      typicalP: baseProfile.typicalP,
-      tfsZ: baseProfile.tfsZ,
-      adaptiveTarget: baseProfile.adaptiveTarget,
-      adaptiveDecay: baseProfile.adaptiveDecay,
-      dynatempRange: baseProfile.dynatempRange,
-      dynatempExponent: baseProfile.dynatempExponent,
-      topNSigma: baseProfile.topNSigma,
-      smoothingFactor: baseProfile.smoothingFactor,
-      repeatLastN: baseProfile.repeatLastN,
-      dryPenaltyLastN: baseProfile.dryPenaltyLastN,
-      mirostat: baseProfile.mirostat,
-      mirostatTau: baseProfile.mirostatTau,
-      mirostatEta: baseProfile.mirostatEta,
-      dryMultiplier: baseProfile.dryMultiplier,
-      dryBase: baseProfile.dryBase,
-      dryAllowedLength: baseProfile.dryAllowedLength,
-      drySequenceBreakers: baseProfile.drySequenceBreakers,
-      xtcThreshold: baseProfile.xtcThreshold,
-      xtcProbability: baseProfile.xtcProbability,
-      frequencyPenalty: baseProfile.frequencyPenalty,
-      presencePenalty: baseProfile.presencePenalty,
-      repetitionPenalty: baseProfile.repetitionPenalty,
-      maxTokens: baseProfile.maxTokens,
-      contextBudget: baseProfile.contextBudget,
-      pinContextBudget: baseProfile.pinContextBudget,
-      stopSequences: baseProfile.stopSequences,
-      bannedStrings: baseProfile.bannedStrings,
-      logitBias: baseProfile.logitBias,
-      seed: baseProfile.seed,
-      reasoningEffort: baseProfile.reasoningEffort,
-      showReasoning: baseProfile.showReasoning,
-      streamResponse: baseProfile.streamResponse,
-      customSamplers: baseProfile.customSamplers,
-    };
-    setForm((f) => {
-      if (!f) return f;
-      const next: FormState = {
-        ...f,
-        editingModelId: modelId,
-        temperature: pick("temperature"),
-        topP: pick("topP"),
-        minP: pick("minP"),
-        topK: pick("topK"),
-        topA: pick("topA"),
-        typicalP: pick("typicalP") ?? 1,
-        tfsZ: pick("tfsZ") ?? 1,
-        adaptiveTarget: pick("adaptiveTarget") ?? -1,
-        adaptiveDecay: pick("adaptiveDecay") ?? 0.9,
-        dynatempRange: pick("dynatempRange") ?? 0,
-        dynatempExponent: pick("dynatempExponent") ?? 1,
-        topNSigma: pick("topNSigma") ?? 0,
-        smoothingFactor: pick("smoothingFactor") ?? 0,
-        repeatLastN: pick("repeatLastN") ?? 0,
-        dryPenaltyLastN: pick("dryPenaltyLastN") ?? -1,
-        mirostat: pick("mirostat") ?? 0,
-        mirostatTau: pick("mirostatTau") ?? 5,
-        mirostatEta: pick("mirostatEta") ?? 0.1,
-        dryMultiplier: pick("dryMultiplier") ?? 0,
-        dryBase: pick("dryBase") ?? 1.75,
-        dryAllowedLength: pick("dryAllowedLength") ?? 2,
-        drySequenceBreakers: pick("drySequenceBreakers") ?? [],
-        xtcThreshold: pick("xtcThreshold") ?? 0.1,
-        xtcProbability: pick("xtcProbability") ?? 0,
-        frequencyPenalty: pick("frequencyPenalty"),
-        presencePenalty: pick("presencePenalty"),
-        repetitionPenalty: pick("repetitionPenalty"),
-        maxTokens: pick("maxTokens"),
-        contextBudget: pick("contextBudget") ?? NEW_PROFILE_CONTEXT_BUDGET,
-        pinContextBudget: pick("pinContextBudget") ?? false,
-        // Token padding (LS-1d) is profile-level — never overridden by the
-        // per-model overlay — so it reads straight from the base profile.
-        tokenPadding: baseProfile.tokenPadding,
-        stopSequences: pick("stopSequences"),
-        bannedStrings: pick("bannedStrings") ?? [],
-        logitBias: pick("logitBias") ?? [],
-        seed: pick("seed") ?? null,
-        reasoningEffort: pick("reasoningEffort"),
-        showReasoning: pick("showReasoning"),
-        streamResponse: pick("streamResponse"),
-        customSamplers: pick("customSamplers"),
-        // Per-model set pointer (IG-CF15 twin): the overlay's pointer when the
-        // model carries one, else the base pointer (binding-off fallback).
-        samplerSetId: (ov?.samplerSetId ?? baseProfile.samplerSetId) ?? null,
-      };
-      latestFormRef.current = next;
-      return next;
-    });
-    setDirty(true);
-  };
-
-  // ── Follow-the-active-model (owner ruling 2026-09-27) ──
-  // With binding ON the settings below the toggle always mirror the ACTIVE
-  // model: favorited → its overlay, non-favorite → base. The follow runs on
-  // open, on model switch, and on toggle flips — there is no manual binding
-  // dropdown anymore. The followKey ref keeps one hydrate per (profile,
-  // model, binding) state; unrelated re-renders and the hydrate's own setForm
-  // never re-trigger it.
-  useEffect(() => {
-    if (!form || !form.id) return;
-    const favorites = favoriteModelsByProfile[form.id] ?? [];
-    const activeModel = form.model.trim();
-    const target = form.bindPerModel && activeModel !== "" && favorites.some((f) => f.modelId === activeModel)
-      ? activeModel
-      : null;
-    const followKey = `${form.id}::${form.bindPerModel ? target : "off"}`;
-    if (bindingFollowKeyRef.current === followKey) return;
-    bindingFollowKeyRef.current = followKey;
-    if (target !== form.editingModelId) {
-      void hydrateForActiveModel(target, followKey);
-    }
-  }, [form, favoriteModelsByProfile, hydrateForActiveModel]);
+  // ── Per-model binding: re-hydrate form for the ACTIVE model ──
+  // The follow block lives in its own module (file-size ratchet); the hook
+  // call MUST stay ABOVE `if (!isOpen) return null;` — a hook after a
+  // conditional return broke the closed→open transition (React #310,
+  // pinned by ProviderModal.follow.test.tsx).
+  const resetBindingFollow = useProviderBindingFollow({
+    form,
+    providerProfiles,
+    favoriteModelsByProfile,
+    setForm,
+    latestFormRef,
+  });
 
   if (!isOpen) return null;
 
@@ -539,20 +393,20 @@ export function ProviderModal({
   // ── Profile selection ──
   const handleSelect = (id: string) => {
     const p = providerProfiles.find((pr) => pr.id === id);
-    if (p) { setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); setModels([]); void loadCached(p.id); setHeaderMode("view"); setIsNew(false); setDirty(false); }
+    if (p) { setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); void loadCached(p.id).then(autoFillContextBudget); setHeaderMode("view"); setIsNew(false); setDirty(false); resetBindingFollow(); }
   };
 
   // ── Add new profile ──
   const handleAdd = async () => {
     const c = await onCreateProfile();
-    if (c) { setEditingId(c.id); setForm(profileToForm(c)); setModels([]); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(c.id); }
+    if (c) { setEditingId(c.id); setForm(profileToForm(c)); resetFor(c.id); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(c.id); }
   };
 
   // ── Duplicate ──
   const handleDuplicate = async () => {
     if (!editingId) return;
     const d = await onDuplicateProfile(editingId);
-    if (d) { setEditingId(d.id); setForm(profileToForm(d)); setModels([]); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(d.id); }
+    if (d) { setEditingId(d.id); setForm(profileToForm(d)); resetFor(d.id); setTestOk(null); setIsNew(true); setHeaderMode("edit"); setDirty(false); resetBindingFollow(); if (providerModalOrigin === "coauthor") setCoauthorCreatedProfileId(d.id); }
   };
 
   // ── Delete ──
@@ -640,20 +494,24 @@ export function ProviderModal({
     try {
       let fetched: ModelOption[];
       if (editingId && !isNew) {
-        fetched = await onFetchModelsForProfile(editingId);
+        // MCE-6e: consume the refresh result behind the request-authority
+        // check — a late result must not repaint or auto-write another
+        // profile.
+        const applied = applyFetched(editingId, await onFetchModelsForProfile(editingId));
+        if (!applied) return;
+        fetched = applied;
       } else {
         const preset = PROVIDER_PRESETS.find((f) => f.id === form.providerPreset);
         fetched = await onFetchModels(ep, form.apiKey.trim() || undefined, false, preset?.type, form.proxyMode, form.proxyId);
+        setModels(fetched);
       }
       if (!fetched.length) setFetchError(t("no_models_returned"));
       setTestOk(fetched.length > 0);
-      setModels(fetched);
       if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
       autoFillContextBudget(fetched);
-      const fetchedVisionModels = fetched.filter((m) => m.capabilities?.vision);
-      if (fetchedVisionModels.length > 0 && fetchedVisionModels.length < fetched.length && !form.visionModel) {
-        autoSaveField("visionModel", fetchedVisionModels[0].id);
-      }
+      // MCE-6a: no first-vision auto-write on refresh. The enriched list may
+      // add vision rows and badges; the stored legacy assignment just passes
+      // through (NI-42 retired the per-profile editor).
     } catch (e) { setModels([]); setTestOk(false); setFetchError(e instanceof Error ? e.message : t("failed_to_fetch_models")); }
     finally { setFetching(false); }
   };
@@ -681,9 +539,6 @@ export function ProviderModal({
     : providerProfiles;
   // Main selector shows all models (RP surface). Co-Author has its own
   // dedicated modal with tool-capability filtering — no mode flag here.
-  const hasVisionModels = models.some(m => m.capabilities?.vision);
-  const allVisionModels = models.length > 0 && models.every(m => m.capabilities?.vision);
-  const showVisionFallback = hasVisionModels && !allVisionModels;
 
   return (
     <>
@@ -850,39 +705,10 @@ export function ProviderModal({
                       switch; always for native-TC KoboldCPP). */}
                   <ProviderGenerationModePanel form={form} updateForm={autoSaveField} tcTemplateSource={resolveAutoTemplateSource(form.providerPreset)} />
 
-                  {showVisionFallback && (
-                    <div className="mt-4 border-t border-border2 pt-2">
-                      <ProviderModelSelector
-                        value={form.visionModel}
-                        onChange={(value) => autoSaveField("visionModel", value)}
-                        options={models.filter((model) => model.capabilities?.vision)}
-                        label={t("vision_fallback_model")}
-                        placeholder={t("select_vision_model")}
-                        fetching={fetching}
-                        fetchError={fetchError}
-                        onRefreshOptions={handleFetchModels}
-                        favoriteModels={favoriteModelsByProfile[form.id] ?? []}
-                        onToggleFavoriteModel={(model) => onToggleFavoriteModel(form.id, model)}
-                        freeOnly={{ checked: form.modelFreeOnly, onChange: (value) => autoSaveField("modelFreeOnly", value) }}
-                        groupByOwner={{ checked: form.modelGroupByOwner, onChange: (value) => autoSaveField("modelGroupByOwner", value) }}
-                        requiresAuthForModels={selectedPreset?.requiresAuthForModels ?? false}
-                        showRefreshButton={false}
-                        showContextLength={false}
-                      />
-                    </div>
-                  )}
-
-                  {/* Hint when no models are loaded yet but provider is selected */}
-                  {!fetching && models.length === 0 && selectedPreset && !showVisionFallback && (
-                    <div className="mt-2 text-[calc(var(--ui-fs)-2px)] text-t3 italic">
-                      {t("refresh_models_vision_hint")}
-                    </div>
-                  )}
-
                   <ProviderBindingPanel
                     form={form}
                     favorites={favoriteModelsByProfile[form.id] ?? []}
-                    updateForm={autoSaveField}
+                    onTogglePerModelBinding={(v) => autoSaveField("bindPerModel", v)}
                   />
 
                   <ProviderSamplerPanel values={form} onChange={lazyAutoSaveField} capabilities={capabilities} />

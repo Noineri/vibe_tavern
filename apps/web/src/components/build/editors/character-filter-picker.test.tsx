@@ -41,7 +41,9 @@ const { render, fireEvent, act, waitFor, within } = await import("@testing-libra
 const { useForm, FormProvider } = await import("react-hook-form");
 const { useSnapshotStore } = await import("../../../stores/snapshot-store.js");
 const { wireLoreEntry } = await import("../../../../test/wire-fixtures.js");
+const { popoverMaxHeight } = await import("../../shared/popover-constants.js");
 const { CharacterFilterPicker } = await import("./character-filter-picker.js");
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
 
 import type { UseFormReturn } from "react-hook-form";
 import type { LoreEntryDraft } from "./use-lorebook-editor-state.js";
@@ -87,9 +89,11 @@ function renderPicker(filter: Array<{ id: string | null; name: string }>, exclud
 		});
 		handle.form = form;
 		return (
-			<FormProvider {...form}>
-				<CharacterFilterPicker t={(key) => key} />
-			</FormProvider>
+			<TooltipProvider delayDuration={0}>
+				<FormProvider {...form}>
+					<CharacterFilterPicker t={(key) => key} />
+				</FormProvider>
+			</TooltipProvider>
 		);
 	}
 	const view = render(<Harness />);
@@ -151,8 +155,8 @@ describe("CharacterFilterPicker — characterization (LB-3B)", () => {
 			{ id: null, name: "?" },
 			{ id: "c3", name: "Cory" },
 		]);
-		// The ghost chip is the dashed pill (title = lore_char_filter_bind).
-		const ghost = within(document.body).getByTitle("lore_char_filter_bind");
+		// The ghost chip is the dashed pill containing its unbound name.
+		const ghost = within(document.body).getByText("?", { selector: "span.truncate" }).parentElement!;
 		act(() => {
 			fireEvent.pointerDown(ghost);
 			fireEvent.click(ghost);
@@ -179,6 +183,16 @@ describe("CharacterFilterPicker — characterization (LB-3B)", () => {
 			fireEvent.click(removeCory as HTMLButtonElement);
 		});
 		expect(filterValue(handle)).toEqual([{ id: "c1", name: "Alpha" }]);
+	});
+
+	it("shows the binding hint only for an unbound chip", async () => {
+		const { view } = renderPicker([{ id: "c1", name: "Alpha" }, { id: null, name: "?" }]);
+		const ghost = view.getByText("?", { selector: "span.truncate" }).parentElement!;
+		expect(ghost.getAttribute("title")).toBeNull();
+		fireEvent.pointerMove(ghost, { pointerType: "mouse" });
+		expect((await view.findByRole("tooltip")).textContent).toBe("lore_char_filter_bind");
+		const bound = view.getByText("Alpha").parentElement!;
+		expect(bound.getAttribute("data-state")).toBeNull();
 	});
 
 	it("every character already added → the empty message, no rows", () => {
@@ -261,6 +275,8 @@ describe("CharacterFilterPicker — search / order / mobile (LB-3B)", () => {
 	it("typing filters case-insensitively (incl. Cyrillic), order preserved", () => {
 		renderPicker([]);
 		openAdd();
+		typeQuery("E");
+		expect(rowNames()).toEqual(["bree", "Eli", "Gale"]);
 		typeQuery("BREE");
 		expect(rowNames()).toEqual(["bree"]);
 		typeQuery("\u0410\u041d"); // upper-case Cyrillic query matches the mixed-case name
@@ -292,7 +308,7 @@ describe("CharacterFilterPicker — search / order / mobile (LB-3B)", () => {
 			{ id: "c1", name: "Alpha" },
 			{ id: null, name: "?" },
 		]);
-		const ghost = within(document.body).getByTitle("lore_char_filter_bind");
+		const ghost = within(document.body).getByText("?", { selector: "span.truncate" }).parentElement!;
 		act(() => {
 			fireEvent.pointerDown(ghost);
 			fireEvent.click(ghost);
@@ -325,6 +341,49 @@ describe("CharacterFilterPicker — search / order / mobile (LB-3B)", () => {
 		const rowImg = listRoot().querySelector("button img");
 		expect(rowImg?.getAttribute("loading")).toBe("lazy");
 		expect(rowImg?.getAttribute("decoding")).toBe("async");
+	});
+
+	it("list rides the shared thin ScrollArea lane with the desktop cap on its root (CNR-8e)", async () => {
+		renderPicker([]);
+		openAdd();
+		const area = listRoot().querySelector("[data-scroll-area]") as HTMLElement | null;
+		if (!area) throw new Error("no ScrollArea in the list");
+		expect(area.getAttribute("data-scroll-area")).toBe("thin");
+		const viewport = area.querySelector<HTMLElement>("[data-scroll-viewport]")!;
+		expect(viewport.classList.contains("scrollbar-hide")).toBe(true);
+		// The MAX_VISIBLE_ITEMS budget moved onto the ScrollArea root (the old
+		// inline style on the wrapper div, same value, same boundary).
+		expect(area.style.maxHeight).toBe(`${popoverMaxHeight("singleLine")}px`);
+		// Base UI mounts a scrollbar lazily (overflow observed); happy-dom has no
+		// layout, so fake the measurement the way scroll-area.test.tsx does.
+		Object.defineProperties(viewport, {
+			clientHeight: { value: 100 }, scrollHeight: { value: 1000 },
+			clientWidth: { value: 200 }, scrollWidth: { value: 200 },
+		});
+		await act(async () => {
+			viewport.scrollTop = 200;
+			fireEvent.scroll(viewport);
+		});
+		await waitFor(() => expect(area.querySelector("[data-scroll-thumb]")).not.toBeNull());
+		expect(area.querySelector("[data-scroll-track]")?.getAttribute("data-orientation")).toBe("vertical");
+		// Rows ride the scroll content; their px-3 padding scrolls with them.
+		expect(area.querySelector("[data-scroll-content]")?.textContent).toContain("bree");
+	});
+
+	it("mobile sheet body rides the same lane with the 50vh cap (CNR-8e)", async () => {
+		__isMobile = true;
+		renderPicker([]);
+		openAdd();
+		await waitFor(() =>
+			expect(within(document.body).getAllByText("lore_charfilter_section").length).toBe(2),
+		);
+		const area = document.body.querySelector('[data-scroll-area="thin"]') as HTMLElement | null;
+		if (!area) throw new Error("no ScrollArea in the sheet body");
+		// One body, both shells: the viewport-relative sheet cap sits on the
+		// ScrollArea root on mobile (the lane itself is hidden on phones by
+		// the CNR-7g policy; only the scroller identity is pinned here).
+		expect(area.classList.contains("max-h-[50vh]")).toBe(true);
+		expect(area.querySelector("[data-scroll-viewport]")?.classList.contains("overscroll-contain")).toBe(true);
 	});
 
 	it("mobile: the picker opens as a BottomSheet (no desktop popper) and add works", async () => {

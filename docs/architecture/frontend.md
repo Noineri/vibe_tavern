@@ -25,13 +25,40 @@ The stores split into three layers: **canonical backend-confirmed state**, **UI/
 | `useGalleryStore` | `stores/gallery-store.ts` | Per-character media-gallery cache (UI/cache, not canonical — the server owns the gallery). See [Media Gallery](#media-gallery). |
 | `useProviderDataStore` | `stores/provider-data-store.ts` | Provider profiles, favorite models per profile. |
 | `useCharacterStore` | `stores/character-store.ts` | Build-mode UI state, rename/confirm-destroy dialogs. |
-| `useNavigationStore` | `stores/navigation-store.ts` | Theme, mode (play/build), sidebar/rail state. (`coauthor` is a `ChatMode` on the chat, not a nav mode — see [Shell Dispatch & Chat Modes](#shell-dispatch--chat-modes).) |
+| `useNavigationStore` | `stores/navigation-store.ts` | Mode (play/build), sidebar/rail state and list sorting. (`coauthor` is a `ChatMode` on the chat, not a nav mode — see [Shell Dispatch & Chat Modes](#shell-dispatch--chat-modes).) |
+| `useInterfaceSettingsStore` | `stores/interface-settings-store.ts` | Device-local theme, chat/UI font sizes, message width, locale, rail visibility and lava preference; Zustand `persist` over localStorage, not server settings. |
 | `useProviderStore` | `stores/provider-store.ts` | Connection test UI state. |
 | `useModalStore` | `stores/modal-store.ts` | Modal open/close state. |
 
 Bootstrap reference data (prompt presets, personas, first-run/loading state) lives in the action module `stores/api-actions/bootstrap-actions.ts`, not a dedicated store.
 
 **Key pattern:** `useSnapshotStore.ingestSnapshot(snapshot)` is the normal entry point for snapshot-shaped backend data. API actions (`stores/api-actions/*.ts`) call the backend, receive a snapshot or partial response, and write it through this method. The deliberate exception is `applyInsightsCompletionPatch()`: completion refreshes are not snapshots, so this action first verifies the echoed chat/branch/message target and then merges only `objectiveState` and/or the one target message. No individual component `setState` calls are used for server data.
+
+### Device-local interface settings
+
+`useInterfaceSettingsStore` synchronously hydrates `vibe-tavern.interface-settings` and migrates the old raw `vibe-tavern.theme` / JSON `vibe-tavern.tweaks` keys without deleting them.
+Only preference data is persisted; invalid stored fields fall back independently, and unavailable storage retains working in-memory controls.
+The store resolves saved locale before browser/default fallback, so `main.tsx` initializes i18next before the first render with the same value that the settings control shows.
+`useVibeTavernApp` applies preference-driven CSS/theme effects; `AppShell` and the shared settings body read their own focused store slices instead of receiving a preference prop thread.
+
+`InterfaceSettingsBody` owns both compact rows (desktop quick access and the app-settings Interface section) and the existing mobile quick-access controls.
+Both layouts derive their option sets once; the mobile shell retains its live preview and scroll/chrome, while the section has no popover glass or fixed width.
+The script-warning switch remains backed by `useScriptWarningsToggle` and the existing server-setting API, not by the device preference store.
+`settings-section-registry.ts` is the single source of registered section descriptors and canonical id order; `SettingsModal` renders only registered bodies and uses `MasterDetailModal` for desktop/mobile navigation.
+
+`NetworkSettingsSection` uses the ordered descriptors in `network-settings-registry.ts` as tabs inside the Network detail pane: Proxies by default, Model catalog, and desktop-only Mobile Access.
+The same shared `SegmentedControl mobileScroll` pattern as Providers keeps full labels reachable on phones, where only the first two tabs are admitted and the mobile-access body is never mounted or fetched.
+Only the selected body mounts; switching to a different tab uses the settings lifecycle host's existing leave guard, while phone Back still returns to the Settings section list.
+`NetworkSettingsProvider` supplies AppShell's existing proxy collection/default id and operation callbacks, also used by provider selectors; there is no second proxy cache.
+Proxy drafts stay local to the block, survive parent refreshes, and reset when leaving the section; the shared settings lifecycle host docks editor actions and guards discard on Back, section changes and closing.
+Mobile access uses the existing API-fetch seam and only enables after an explicit action in its disabled row, not when navigating to Network.
+The former proxy/mobile-access modal bodies are now `ProxySettingsSection` and `MobileAccessSection`; their standalone shells have been removed.
+Quick-access rows use `openNetworkSettings()` → `openSettings("network")`, which closes quick access in the same store update; no proxy/mobile-access modal flags or opener callback props remain.
+
+`ImageDescriptionSettingsSection` is the desktop and phone editor for the single server-owned `BootstrapData.uiSettings.imageDescriptionSetting` record.
+The shared dropdowns pick an exact saved provider and cached vision model, the shared mode control selects when to describe, and only Save or Clear model patches the server.
+Legacy, adopted, cleared, and unavailable saved targets are shown distinctly; the Provider modal no longer edits the legacy per-profile assignment.
+The composers' `useImageRouteWarning` rechecks the advisory on changes to the active model or the saved Images setting, only for included, undescribed image or video attachments; send remains authoritative.
 
 ### Selectors
 
@@ -51,6 +78,19 @@ Streaming-target selectors live in `stores/chat-selectors.ts`:
 1. Never return freshly allocated objects from selectors without memoization (`useShallow` or `useMemo`).
 2. Effects that write to Zustand must use primitive dependencies and equality guards.
 3. `AppShell` does NOT receive a large `snapshot` prop — it reads exact fields from stores.
+
+---
+
+## Model Capability Oracle
+
+The oracle's frontend is three owned pieces over the settings-feature API: an operational store, one app-wide event hook, and the Network settings block. Generation-side policy is backend-only (see [Backend — Model Capability Oracle](./backend.md#model-capability-oracle)); the frontend never derives capability facts itself.
+
+- **API** — `api/model-oracle-api.ts`: `getModelCatalogStatus` / `refreshModelCatalog` go through the shared `apiFetch` with the contract schemas and the existing RPC error decoder; `subscribeToModelOracle` is the authenticated SSE subscription (native EventSource with the existing token-query helper, `ready` / `model.oracle` events) that validates every notice against `modelOracleNoticeSchema` before delivery.
+- **Store** — `stores/model-oracle-store.ts`: coalesces manual refresh, preserves the last successful status on request failure, and fences delayed reads by operation/notice ownership; it stores no per-model or proxy data. `connect(onFallback?)` is a reference-counted lease over ONE shared EventSource: leases share the connection, status is re-read after each ready/reconnect (closing the GET/SSE gap), `cache-changed` notices forward through the existing canonical provider-cache action (fetching only already-present affected profiles, patching only their `cachedModels`), and the connection closes at the last release. The typed `effort-fallback` observer port lets the app-wide hook and the settings block share one connection.
+- **App hook** — `hooks/use-model-oracle-events.ts`, mounted once from `useVibeTavernApp`: leases the store's connection and shows one localized requested→accepted toast per `effort-fallback` notice (dedup by `eventId`, bounded seen-set); it never reconnects on locale changes and is disabled when the session is revoked.
+- **Settings block** — `components/settings/model-catalog-settings-block.tsx`, registered at boot into `NETWORK_SETTINGS_ORDER.modelCatalog` (Network, between Proxies and Mobile access): manual Load/refresh action, auto-refresh and use-default-proxy toggles (both off by default), status/timestamp/model count with retained last-good facts on failure, and the lower/higher fallback-direction choice. Preferences save through the real `patchUiSettingsAction` (BootstrapData `uiSettings`); the default-proxy explanation reads AppShell's `NetworkSettingsContext` via `useNetworkDefaultProxy()` — there is no second proxy cache.
+- **Provider views** — a saved profile opens with the authoritative cache, including facts applied from the mirror at startup. Refresh Models shows the enriched response immediately; subsequent catalog `cache-changed` notices update the open picker and capability panel without replacing its draft or selected model. Capability flags are display data, not a command to assign a description model.
+- **Effort scale** — `components/settings/provider/reasoning-effort-control.tsx` renders the seven-choice scale (auto/off/lowest/low/medium/high/max) from the domain `REASONING_EFFORT` order; `ProviderSamplerPanel` mounts it on a full row with no capability or sampler-enable visibility gate, so all choices stay available for unknown models and Off never disappears. A stored value outside the scale is never normalized to Auto.
 
 ---
 
@@ -305,6 +345,38 @@ Manual-summary recovery in the memory modal follows the summary status/Stop API 
 
 ---
 
+## Agent Feed (sidechat / assistant shells)
+
+Every in-product assistant feed (sidechat, experience copilot, script agent, mini-app hosts) renders through ONE `AgentShell` → `AgentChatPane` → `AgentMessageList` stack, virtualized on the store-free `MessageScrollerCore` exactly like the RP feed's hybrid model (virtualized older prefix + stable mounted tail, `chat/message-render-window.ts`'s 20/100 partition) — with no RP-store dependency and no story rail (component contract: [components doc](./components.md#agent-feed-scroller)).
+
+**Paged history, not full-thread downloads.** Hosts whose transport carries `feed` (all three built-in kinds since AFP-12) never call the legacy full-list reads on open, switch or settle: `agent-shell/use-agent-feed.ts` loads one bounded newest page (policy 100 records; older pages 40) and reconciles it into covered-range windows (`agent-feed-reconcile.ts` — per-thread history epoch, cursor-keyset positions, typed-stale 409 adoption).
+A settle/compaction/edit refresh walks the gap back to the retained head with bounded bridge pages (an overlapping newest page costs exactly one read); old-page edits re-read the edited row's neighborhood, deletions vanish through the server's `deletedMessageIds`.
+Hosts without `transport.feed` keep the legacy full-list path byte-identically.
+Nothing here touches stored history or model context — prompt assembly, compaction and replay read exactly what they read before.
+
+**Lazy frozen details.** Context events (`rp_sync` etc.) arrive as text-free summaries; opening one separator fetches only its first detail slice (50 items) through ONE shared bounded cache (`agent-event-detail-cache.ts`, 32 entries / 2 MiB, request coalescing, unobserved eviction; observed oversized pages are released on their last observer's unmount). The frozen snapshot is immutable — source edits/deletions never rewrite it.
+
+**Retained memory, stated honestly.** The mounted render set is bounded by the stable suffix + viewport overscan regardless of thread length; initial and settle reads are bounded pages.
+Older feed pages a user explicitly requests accumulate for the active session and are released on a real session/owner change, without silent eviction; AFP-19 still owns any residual-growth fix after the owner's long-session check.
+Browser find cannot search unmounted/unloaded rows; the sidechat additionally offers dedicated selected-session transcript search rather than intercepting native find.
+
+**Selected-session search.** The sidechat opts into the host's optional `transport.search`; `use-sidechat-search.ts` owns query/request/snapshot intent and `SidechatSearch` renders the same bounded inline search on desktop and phone.
+The dependency-leaf grammar is shared with the server, including short words and explicit continuation when a bounded scan is incomplete; the wire and exact semantics are in [API Reference](./api-reference.md#selected-sidechat-transcript-search).
+Only explicitly requested result metadata/snippets accumulate until close, raw-query change or actual owner/session change, with no aggregate cap, hidden eviction, automatic continuation or separate full-body cache; result virtualization bounds mounted rows, not total retained memory.
+Selecting a hit uses the existing bounded around-message feed operation and the core's one navigation owner, with current scope/epoch/body/mount checks and a brief soft highlight of the actual message, never a second fetch/scroll pipeline or a decorative stripe.
+
+**Frozen selected-text quotes.** The shared native-selection action captures only the eligible rendered saved RP variant or loaded persisted sidechat body, freezes its literal selection and source label, then opens the existing sidechat without replacing its actual typed draft, attaching a whole variant, creating a session or sending.
+The quote preview uses a desktop popover or mobile sheet with one literal inspector; pins, whole variants and files remain independent, and a missing-session shell keeps its explicit New-session action beside waiting previews.
+Both actual composers consume only their own saved-user-row receipt, removing the captured quote IDs and automatically clearing only unchanged captured text plus captured file IDs while preserving later selections, edits and files; finish, Stop and missing acknowledgement do not prove persistence or retry safety.
+Ask/permission answers bypass normal-message quote preparation, and ordinary sends without quotes or retained delivery keep their original defaults; protocol and lifecycle details are in [Agent Shell](./agent-shell.md#selected-session-search-and-quote-drafts).
+
+**Feedback chrome.** Initial loading/error/retry, older-page load/error, refresh and neighborhood errors, stale-edge revalidation, missing-range continuation and the true loaded-history start are explicit compact actions (`AgentFeedFeedback`) — never a viewport-measurement fetch loop, so hidden mobile tabs and panel resizes cannot chase all history.
+For loaded history, these controls are quiet inline content at the start of the scrolling transcript, not a fixed panel beneath the chat header.
+Virtuoso measures the core's stable header slot; loading and retries keep using the existing prepend anchor and navigation controller without adding render rows or changing inverse indexes.
+
+
+---
+
 ## Build Mode & Panel Registry
 
 ### Dynamic Tab Registration
@@ -350,14 +422,26 @@ LorebookEditor
 
 `EXPERIENCE_COPILOT_PLAN_MODE_PLAN` — the web side of the script-owned agent plan (backend mechanics: [backend doc](./backend.md#agent-plan-mechanic)). One plan per script, shared by the copilot's `plan`/`read_plan` tools and the user-facing editor. PM-7 (owner ruling 2026-10-11) restored the todo mechanic BESIDE it: **todo = the thread's session quick checklist; plan = the script's durable document surviving sessions** — both render in the copilot column, todo ABOVE plan, each hiding itself when its data is empty.
 
-- **One data source** — `useAgentPlan(owner)` (`hooks/use-agent-plan.ts`) is the ONLY web-side plan state: a module-level cache per owner (keyed by the owner — `kind: "script"` by scriptId, `kind: "chatBranch"` by chat + branch), one lazy GET on the first consumer's mount, `save` (PUT), and `applyToolResult(args, output)` — the live tool-event seam that replaces the cached plan only when the streamed args AND the success envelope both parse. The same module exports the NON-HOOK seam — `readAgentPlan(owner)` / `subscribeAgentPlan(owner, listener)` — for non-React consumers (the proposal cards read the stored plan through it; never a second fetch path). Every consumer (panel, editor modal, the copilot shell's controller) reads this one hook.
-- **Shared UI, no copilot coupling** — `components/shared/agent-plan/AgentPlanPanel.tsx` (the pinned collapsible summary: current task + pulsing live glyph + remaining count; expanded shows every task but only the active task's body) and `AgentPlanEditorModal.tsx` (goal / constraints / task rows with status, reorder, remove; saves through PUT; shows the server's 422 for two active tasks). Both are prop-driven and import nothing from the copilot dirs. DR-9 widened the panel for the story plan: `presentation="curtain"` (the expanded part as an overlay below the row — no layout shift, closes on outside click / Esc / chevron), `actions` (end of the collapsed row and the expanded header), `headerActionsBefore` (expanded-header actions before the editor button — wraps to its own row on the phone), `showEditorInCollapsedRow` (default true), `onRevertTask` («return to work» on completed events in curtain mode), and `flashTitle` (the passed-check flash on the success tint, curtain only). `AgentPlanSection` (the shell's mount) forwards the set and picks the labels from the owner kind — a `chatBranch` owner renders the story labels and the curtain; script owners stay byte-identical inline panels.
+- **One data source** — `useAgentPlan(owner)` (`hooks/use-agent-plan.ts`) is the ONLY web-side plan state: a module-level cache per owner (keyed by the owner — `kind: "script"` by scriptId, `kind: "chatBranch"` by chat + branch), one lazy GET on the first consumer's mount, honest `isLoading`/`error`/`retry()` states, `save` (PUT), and `applyToolResult(args, output)` — the live tool-event seam that replaces the cached plan only when the streamed args AND the success envelope both parse. The same module exports the NON-HOOK seam — `readAgentPlan(owner)` / `subscribeAgentPlan(owner, listener)` / `refreshAgentPlan(owner)` — for non-React consumers (the proposal cards and `useStoryDeck.play` use it; never a second fetch path). Every consumer (panel, editor modal, the copilot shell's controller) reads this one hook.
+- **Shared UI, no copilot coupling** — `components/shared/agent-plan/AgentPlanPanel.tsx` and `AgentPlanEditorModal.tsx` (goal / constraints / task rows with status, reorder, remove, dirty-close `ConfirmCloseModal`, top-layer `Escape` isolation, and remote-refresh draft reconciliation; saves through PUT; shows the server's 422 for two active tasks). Both are prop-driven and import nothing from the copilot dirs. In `presentation="curtain"` mode (`chatBranch` owners), the panel renders a centered bounded `780px` `.glass-blur-under` overlay below a constant `h-11` anchor (no outside-click close; `Escape` scoped through `getTopmostOverlayPortal()`), a dual-role resize/toggle handle pill (`useStoryCurtainResize`), pinned `StoryCurtainTabs` above one `ScrollArea`, collapsible premise, event timeline with optional `cardSuit` badges, `onRevertTask`, and passed-check / clock-promotion flashes; script owners stay byte-identical inline panels.
 - **Copilot mount** — `CopilotPlanSection` pins the panel directly below the todo section (never scrolling with the feed) and owns the modal's open state; the shell's controller routes `plan` tool results into the same cache via `applyPlanToolResult`, so the panel updates live during a turn.
 - **Todo twin** — the restored session checklist rides the turn store (`todoByThread`, seeded from the thread wire by the controller, rewritten live by `todo` tool events) and renders through `CopilotTodoSection` → `CopilotTodoPanel` (read-only, objective-tracker glyphs, hidden until the first `todo` call). It never touches the plan cache; the plan cache never touches it.
 - **Locked during streams** — the shell passes `locked={isSending}` down: the panel's editor button disables and the modal locks every field + save (with a visible reason line) while a turn streams, so the model's rewrite and the user's edit can never race. If the modal is open when a turn starts it locks in place.
 - **Tool-activity cards** — a `plan` tool call renders through the ordinary card mechanism labelled by the "Plan updated" i18n key (`agent_plan_updated`); `read_plan` cards read "Plan" (`agent_plan_title`). Raw envelopes/plan JSON never reach a card title.
 
 **Adding a new host**: one owner arm in `AgentPlanOwner` + one column mount (the panel/modal beside the host's surface) + pass `owner` and the host's `locked` flag. Nothing else changes — the chatBranch arm (the sidechat's story plan) landed exactly this way.
+
+**The story curtain** (DIRECTOR_DECK_CALENDAR_PLAN, Waves 1–4) — a `chatBranch` owner's curtain is an opt-in RP chat add-on (`insightsConfig.storyPlanEnabled`, toggled in `InsightsPanel` and auto-enabled when accepting a `story-plan` or `story-deck` proposal; disabled hides without deleting data or changing tracker/goals execution):
+`PlayMode` mounts `StoryPlanStrip` in an absolute top overlay within the message pane (forwarding measured collapsed clearance into `MessageList`'s `topInset` and `--story-curtain-available-height` for bounded expansion), while `AgentShell` suppresses its inline `AgentPlanSection` for mobile `chatBranch` owners so mobile sidechat never duplicates the chat-pane curtain.
+`useStoryCurtainResize` (`hooks/use-story-curtain-resize.ts`) persists the user's clamped curtain height under `vt.story-curtain.height` with a 6px pointer drag threshold that suppresses trailing toggle clicks plus `ArrowUp`/`ArrowDown`/`Home`/`End` keyboard steps.
+`AgentPlanSection` owns the pinned `StoryCurtainTabs` (`events` / `deck` / `calendar`, per-chat selection in `stores/story-curtain-tab-store.ts`) and lifts the unified `StoryCardDialog` above conditional tab bodies (closing stale requests on branch switches) so edits survive tab switches and curtain collapse.
+The deck tab's data is `hooks/use-story-deck.ts`, the plan cache's twin (one GET per branch with honest `isLoading`/`error`/`retry()`, `save`/`play`/`playToPlan`, `setMode`, `setTarotPreset`, `setTarotDrawCount`, `stageCard`/`stageCards`/`unstageCard`/`clearStaged`, `drawTarot`, plus imperative `readCachedStoryDeck` and `refreshStoryDeckIfLoaded`); `useStoryDeck.play` immediately calls `refreshAgentPlan` so a card promoted into the Story Plan appears in Events without reloading, while `stores/story-card-style-store.ts` persists the `#2` Playing / `#3` Engraved card appearance in `localStorage` (`vibe-tavern.story-card-style`) independently of Event/Tarot mode.
+Wave 5 (DK-22) adds the docked `StoryCardsPendingChip` in `PlayMode`'s shared launcher bar (desktop Radix Popover ↔ mobile `BottomSheet`, returns `null` when Story Plan is off or `staged` is empty), threads `storyCardCommit` through `hooks/chat-send-conflict-handlers.ts` and `use-chat-controller.ts` (handling `stale_revision`/`cards_not_found` by keeping the draft, refreshing the deck, and toasting `story_cards_pending_conflict`), captures `pendingStoryCards` on `chat-store.ts` for `PendingUserMessage`, and registers the frozen user-message `story-cards` meta chip (`message-meta/story-cards.tsx`, order `7`).
+Its client `api/agent-branch-deck-api.ts` turns the play route's typed 409 `story_deck_foreign_goals` into `StoryDeckForeignGoalsError` through a read-once interception, `StoryCardDialog`'s calm replace-goals confirm retries with `{ replaceForeignGoals: true }`, and a successful play emits a confirmation toast, refreshes the active chat snapshot (`fetchChatAction`), switches the curtain to Events, and closes the dialog.
+The story clock is `hooks/use-story-scene-clock.ts` — the web's ONE branch read (the latest assistant message's selected variant's record, valid against the live config's `schemaHash`; `clockOn` is the schema-marks-a-day-field gate the calendar's off state uses), mirroring the server's `readBranchStoryClock` composition.
+It is read ONCE, in `AgentPlanSection` (unconditionally, per hook rules), and threaded EXPLICITLY down as a `storyClock` prop into the shared panel and the shared editor modal — they never read the hook themselves, because a script plan can render while the active branch has a readable clock and must stay byte-identical (a script owner passes null whatever the branch reads).
+The dated-event chrome composes from one derivation, `components/shared/agent-plan/story-event-time.ts` (`PART_LABEL_KEYS`, `storyEventTimeLabel`, `storyEventTimeChipCls`): the events tab shows a muted time chip on dated rows and the "awaits its time" mark on pending not-yet-due rows — the wait decision is the domain's `isStoryEventDue`, never a hand-rolled comparison — the plan-proposal card reuses the same chip, and the editor's "When" row renders only for a `chatBranch` owner while the clock actually reads.
+Component details: [components doc](./components.md#storydeckview) and [components doc](./components.md#storycalendarview).
 
 ---
 
@@ -460,6 +544,7 @@ Reserved-but-unimplemented modes (`novel`, `group`) have no package entry and fa
 A deliberate remount detail: `MessageList` is keyed by `${chatId}|${branchId}` so message-local UI and Virtuoso's old-history cache reset at the branch boundary. `useStickToBottom` receives the same scope and establishes the native bottom position in a layout effect.
 
 The story-plan strip (`components/chat/sidechat/StoryPlanStrip.tsx`, DR-11) mounts as the FIRST child of `PlayModeChatPane` — the shared chat pane behind both the desktop chat column and the mobile «Chat» tab — so both viewports show the same row: the active branch's story plan in curtain presentation, nothing while the plan is empty, the passed-check flash after a check, and the call-director / check-now actions (component details: [components doc](./components.md#storyplanstrip)).
+Since DK-9 the strip carries the flash's second tone: when the server's clock advance (`advanceByClock` via the scene-record observer) promoted a due dated event, the refreshed plan's new current event flashes the promotion label (`story_cal_flash_promoted`) on the accent tint for ~6 s — the strip reads the branch clock through its own `useStorySceneClock` mount to gate the flash on the domain's due rule, and the two tones are mutually exclusive per change.
 
 ---
 

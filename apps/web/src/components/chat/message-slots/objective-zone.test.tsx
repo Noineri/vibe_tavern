@@ -24,10 +24,12 @@ import type { AgentPlan } from "@vibe-tavern/api-contracts";
 import { ingestAgentPlan } from "../../../hooks/use-agent-plan.js";
 
 useDomEnv();
-const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { act, fireEvent, render: rtlRender, waitFor } = await import("@testing-library/react");
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useHeaderZoneExpansionStore } from "../../../stores/header-zone-expansion.js";
 import type { InsightsCompletionPatchResponse, ObjectiveState } from "../../../api/types.js";
+import { brandId, normalizeInsightsConfig, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
+import { wireChat, wireMessage } from "../../../../test/wire-fixtures.js";
 
 const mocks = {
   updateObjectiveTaskAction: mock(),
@@ -41,7 +43,10 @@ const mocks = {
 };
 const realChatApi = await import("../../../api/chat-api.js");
 const realChatActions = await import("../../../stores/api-actions/chat-actions.js");
-const realTooltip = await import("../../shared/Tooltip.js");
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(node: ReactNode) {
+  return rtlRender(node, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 
 mock.module("sonner", () => ({ toast: { error: mocks.toastError } }));
 
@@ -60,14 +65,6 @@ mock.module("../../../stores/api-actions/chat-actions.js", () => ({
   selectObjectiveShortTermGoalAction: mocks.selectObjectiveShortTermGoalAction,
   generateObjectiveTasksAction: mocks.generateObjectiveTasksAction,
   checkObjectiveCompletionAction: mocks.checkObjectiveCompletionAction,
-}));
-
-// CustomTooltip is presentational; these tests verify zone button behavior, not
-// tooltip rendering. Passthrough children so no Radix TooltipProvider is needed.
-mock.module("../../shared/Tooltip.js", () => ({
-  ...realTooltip,
-  CustomTooltip: ({ children }: { children: ReactNode }) => children,
-  TooltipProvider: ({ children }: { children: ReactNode }) => children,
 }));
 
 let AssistantContextHeader: typeof import("../AssistantContextHeader.js").AssistantContextHeader;
@@ -91,17 +88,17 @@ afterEach(() => {
   mocks.checkObjectiveCompletionAction.mockReset();
   mocks.refreshInsightsCompletion.mockReset();
   mocks.toastError.mockReset();
-  cancelInsightsCompletionRefresh("c1" as never);
+  cancelInsightsCompletionRefresh(brandId<ChatId>("c1"));
 });
 
 function seedState(state: ObjectiveState, objectiveEnabled: boolean, branchId?: string) {
   useSnapshotStore.setState({
-    activeChat: {
-      id: "c1",
-      ...(branchId !== undefined ? { activeBranchId: branchId } : {}),
-      insightsConfig: { objectiveEnabled, trackerEnabled: false },
+    activeChat: wireChat({
+      id: brandId<ChatId>("c1"),
+      ...(branchId !== undefined ? { activeBranchId: brandId<ChatBranchId>(branchId) } : {}),
+      insightsConfig: normalizeInsightsConfig({ objectiveEnabled, trackerEnabled: false }),
       insightsObjectiveState: state,
-    } as never,
+    }),
   });
 }
 
@@ -369,17 +366,14 @@ describe("Objective slot + real AssistantContextHeader", () => {
     };
     seedState(exhausted, true);
     useSnapshotStore.getState().ingestSnapshot({
-      messages: [{
-        id: "m1",
-        chatId: "c1",
-        branchId: "b1",
-        role: "assistant",
-        position: 1,
-        content: "Committed reply",
-        variants: [],
-        selectedVariantIndex: null,
-        modelId: null,
-      } as never],
+      messages: [
+        wireMessage("m1", {
+          chatId: brandId<ChatId>("c1"),
+          branchId: brandId<ChatBranchId>("b1"),
+          position: 1,
+          content: "Committed reply",
+        }),
+      ],
     });
 
     let resolveRefresh: (response: InsightsCompletionPatchResponse) => void = () => {};
@@ -401,7 +395,7 @@ describe("Objective slot + real AssistantContextHeader", () => {
     expect(container.textContent).not.toContain("Enter the forest");
     expect(container.querySelector('[class*="bg-border"]')).toBeNull();
 
-    act(() => startInsightsCompletionRefresh("c1" as never, { branchId: "b1", messageId: "m1" }));
+    act(() => startInsightsCompletionRefresh(brandId<ChatId>("c1"), { branchId: "b1", messageId: "m1" }));
     expect(container.textContent).not.toContain("Enter the forest");
 
     await act(async () => {
@@ -497,4 +491,30 @@ describe("Objective slot vs the story plan (DR-13 §8)", () => {
     expect(container.querySelector('[aria-label="obj_zone_expand"]')).not.toBeNull();
     expect(container.querySelector('[class*="bg-border"]')).not.toBeNull();
   });
+});
+
+it("exposes clipped full text in the button through a measured themed hint", async () => {
+  const scrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+  const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(HTMLElement.prototype, "scrollWidth", { configurable: true, get: () => 300 });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 100 });
+  try {
+    seedState(GOALS, true);
+    const view = render(<ObjectiveZone chatId="c1" messageId="m1" />);
+    const text = view.getByText("Free the city");
+    expect(text.tagName).toBe("SPAN");
+    expect(text.className).toBe("truncate block");
+    fireEvent.pointerMove(text, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("Free the city");
+    view.unmount();
+    const outer = render(<ObjectiveZone chatId="c1" messageId="m1" />);
+    fireEvent.pointerMove(outer.getByLabelText("obj_zone_expand"), { pointerType: "mouse" });
+    expect((await outer.findByRole("tooltip")).textContent).toBe("obj_zone_expand");
+    outer.unmount();
+  } finally {
+    if (scrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", scrollWidth);
+    else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+    if (clientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth);
+    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+  }
 });

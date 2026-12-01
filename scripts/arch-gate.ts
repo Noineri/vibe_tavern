@@ -77,6 +77,7 @@ export const DND_KIT_EXEMPT_FILES = {
 	"apps/web/src/components/settings/prompt/InjectionTable.tsx": "Prompt-canvas cross-zone drag table (CanvasCard rows over multiple SortableContexts), not a master-detail list.",
 	"apps/web/src/components/build/editors/LoreEntryList.tsx": "Build-panel lore entry cards on useReorderableList, not a master-detail modal list.",
 	"apps/web/src/components/build/editors/ScriptEditor.tsx": "Build-panel script editor with its own drag canvas, not a master-detail modal list.",
+	"apps/web/src/components/shared/agent-plan/story-calendar-dnd.tsx": "Story calendar cross-slot drag grid (dated chips and undated events across day-part slots), not a master-detail list.",
 } as const;
 
 export interface LayerImport {

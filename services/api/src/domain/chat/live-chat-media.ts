@@ -10,6 +10,10 @@ export function visionExecutionOptions(input: LiveChatMediaInput) {
     assetLoader: input.visionAssets?.assetLoader,
     visionDescribePrompt: input.visionAssets?.visionDescribePrompt,
     voiceTranscriber: input.voiceTranscriber,
+    // NI-32: the adopted global image-description policy rides the same
+    // projection into every executor input.
+    imageDescriptionSetting: input.imageDescriptionSetting,
+    imageDescriptionProfiles: input.imageDescriptionProfiles,
   };
 }
 

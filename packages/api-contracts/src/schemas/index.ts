@@ -2,6 +2,34 @@ export { pronounFormsSchema, createPersonaSchema, updatePersonaSchema, setPerson
 export { agentPlanSchema, agentPlanTaskSchema } from "./agent-plan-schema.js";
 export type { AgentPlan, AgentPlanTask } from "./agent-plan-schema.js";
 export {
+  storyDeckSchema,
+  storyCardSchema,
+  storyDeckModeSchema,
+  storyTarotPresetSchema,
+  storyTarotCardSchema,
+  storyTarotDeckSchema,
+  storyStagedEventCardSchema,
+  storyStagedTarotCardSchema,
+  storyStagedCardSchema,
+  messageStoryCardSnapshotSchema,
+  storyCardCommitSchema,
+  storyDeckPlaySchema,
+} from "./story-deck-schema.js";
+export type {
+  StoryDeck,
+  StoryCard,
+  StoryDeckMode,
+  StoryTarotPreset,
+  StoryTarotCard,
+  StoryTarotDeck,
+  StoryStagedEventCard,
+  StoryStagedTarotCard,
+  StoryStagedCard,
+  MessageStoryCardSnapshot,
+  StoryCardCommitRequest,
+  StoryDeckPlayRequest,
+} from "./story-deck-schema.js";
+export {
   agentToolStatusSchema, agentTodoActivityResultSchema, agentAskStateSchema,
   agentPermissionStateSchema, agentToolActivitySchema, agentReviewActivitySchema,
   agentReviewBufferSnapshotSchema, agentDanglingCaptureSchema,
@@ -26,6 +54,52 @@ export type {
 } from "./agent-branch-sidechat-schema.js";
 export { agentThreadEventSchema } from "./agent-thread-event-schema.js";
 export type { AgentThreadEventWire } from "./agent-thread-event-schema.js";
+export {
+  agentFeedOrderPositionSchema,
+  agentFeedCursorPayloadSchema,
+  agentFeedQuerySchema,
+  resolveAgentFeedMode,
+  agentFeedDefaultLimit,
+  agentFeedEventSummarySchema,
+  agentFeedBoundarySchema,
+  agentFeedResponseSchema,
+  agentFeedStaleWindowErrorSchema,
+  agentEventDetailQuerySchema,
+  agentEventDetailCursorPayloadSchema,
+  agentEventDetailResponseSchema,
+  AGENT_EVENT_DETAIL_ERROR_CODES,
+  agentEventDetailErrorSchema,
+} from "./agent-feed-schema.js";
+export type {
+  AgentFeedOrderPosition,
+  AgentFeedCursorPayload,
+  AgentFeedQuery,
+  AgentFeedMode,
+  AgentFeedEventSummary,
+  AgentFeedBoundary,
+  AgentFeedResponse,
+  AgentFeedStaleWindowError,
+  AgentEventDetailQuery,
+  AgentEventDetailCursorPayload,
+  AgentEventDetailResponse,
+  AgentEventDetailErrorCode,
+  AgentEventDetailError,
+} from "./agent-feed-schema.js";
+export {
+  SIDECHAT_SEARCH_POLICY,
+  sidechatSearchQuerySchema,
+  sidechatSearchCursorPayloadSchema,
+  sidechatSearchResultSchema,
+  sidechatSearchResponseSchema,
+  sidechatSearchStaleErrorSchema,
+} from "./sidechat-search-schema.js";
+export type {
+  SidechatSearchQuery,
+  SidechatSearchCursorPayload,
+  SidechatSearchResult,
+  SidechatSearchResponse,
+  SidechatSearchStaleError,
+} from "./sidechat-search-schema.js";
 export { agentThreadProposalApplyRequestSchema } from "./agent-thread-proposal-schema.js";
 export type { AgentThreadProposalApplyRequest } from "./agent-thread-proposal-schema.js";
 export {
@@ -140,6 +214,11 @@ export {
   reorderCoauthorProviderProfilesSchema,
 } from "./provider-schema.js";
 export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue } from "./provider-schema.js";
+export {
+  modelCatalogErrorSchema, modelCatalogStatusSchema,
+  modelCatalogRefreshRequestSchema, modelCatalogRefreshResponseSchema, modelOracleNoticeSchema,
+  type ModelCatalogError, type ModelCatalogStatus, type ModelOracleNotice,
+} from "./model-oracle-schema.js";
 export { reorderTtsProfilesSchema } from "./tts-schema.js";
 export { reorderSttProfilesSchema } from "./stt-schema.js";
 export { reorderImageGenProfilesSchema } from "./image-gen-schema.js";
@@ -398,6 +477,41 @@ export type {
   CopilotProfileUpdate,
 } from "./experience-copilot-schema.js";
 
+export {
+  DIRECTOR_MESSAGE_TOOLS,
+  DIRECTOR_MESSAGE_TOOL_NAMES,
+  DIRECTOR_MESSAGE_RECORD_TYPES,
+  proposeMessageEditInputSchema,
+  proposeMessageVariantInputSchema,
+  requestMessageSwipeInputSchema,
+  directorMessageSourceIdentitySchema,
+  directorMessageEditProposalSchema,
+  directorMessageVariantProposalSchema,
+  directorSwipePermissionMarkerSchema,
+  directorSwipeGrantedReceiptSchema,
+  directorSwipeDeniedReceiptSchema,
+  directorSwipeToolOutputSchema,
+  directorSwipeRunOutcomeSchema,
+  DIRECTOR_SWIPE_RUN_OUTCOME_SSE_EVENT,
+  directorSwipeRunOutcomeFrameSchema,
+} from "./director-message-tools-schema.js";
+export type {
+  DirectorMessageToolName,
+  DirectorMessageRecordType,
+  DirectorMessageSourceIdentity,
+  ProposeMessageEditInput,
+  ProposeMessageVariantInput,
+  RequestMessageSwipeInput,
+  DirectorMessageEditProposal,
+  DirectorMessageVariantProposal,
+  DirectorSwipePermissionMarker,
+  DirectorSwipeGrantedReceipt,
+  DirectorSwipeDeniedReceipt,
+  DirectorSwipeToolOutput,
+  DirectorSwipeRunOutcome,
+  DirectorSwipeRunOutcomeFrame,
+} from "./director-message-tools-schema.js";
+
 export { experienceTestDiscoverRequestSchema } from "./experience-test-discover-schema.js";
 export type { ExperienceTestDiscoverRequestDto } from "./experience-test-discover-schema.js";
 
@@ -591,3 +705,16 @@ export {
   providerQuotaConfigSchema,
   updateProviderQuotaConfigSchema,
 } from "./provider-quota-schema.js";
+export { MAX_USER_THEME_BYTES, USER_THEME_SLUG_PATTERN, userThemeSlugSchema, uploadUserThemeSchema, userThemeSummarySchema, userThemeSchema } from "./user-theme-schema.js";
+export type { UploadUserTheme, UserThemeSummary, UserTheme } from "./user-theme-schema.js";
+export { diagnosticsSelectionSchema, diagnosticsPreviewRequestSchema, diagnosticsZipRequestSchema } from "./diagnostics-schema.js";
+export type { DiagnosticsSelectionInput, DiagnosticsPreviewRequest, DiagnosticsZipRequest } from "./diagnostics-schema.js";
+// The image-description setting's record types stay domain-owned
+// (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`
+// from @vibe-tavern/domain) — the schemas are annotated with them, so only the
+// schemas are exported here; no parallel wire type vocabulary.
+export {
+  imageDescriptionTargetSchema,
+  imageDescriptionSelectionSchema,
+  imageDescriptionSettingSchema,
+} from "./image-description-settings-schema.js";

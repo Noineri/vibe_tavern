@@ -20,6 +20,7 @@ import {
   type MigrationJournal,
 } from './db-migration-repair.js';
 import { getDbTemplateBytes, shouldCloneFromTemplate, type CreateDbOptions } from './db-template.js';
+import { registerSidechatSearchFunctions } from './sidechat-search-functions.js';
 
 export type AppDb = ReturnType<typeof drizzle<typeof schema>>;
 
@@ -682,6 +683,7 @@ export async function createDb(dbPath: string, migrationsFolderOverride?: string
     // Register the raw handle so test suites can release it (and sweep the temp
     // dirs) in a single global afterAll — see closeAllDbs. No-op for production.
     openedDatabases.add(sqlite);
+    registerSidechatSearchFunctions(sqlite);
     sqlite.exec('PRAGMA journal_mode = WAL');
     sqlite.exec(`PRAGMA busy_timeout = 5000`);
     sqlite.exec('PRAGMA foreign_keys = ON');
@@ -692,6 +694,7 @@ export async function createDb(dbPath: string, migrationsFolderOverride?: string
   // Register the raw handle so test suites can release it (and sweep the temp
   // dirs) in a single global afterAll — see closeAllDbs. No-op for production.
   openedDatabases.add(sqlite);
+  registerSidechatSearchFunctions(sqlite);
   sqlite.exec('PRAGMA journal_mode = WAL');
   // Transient write contention (a second local process sharing this WAL db —
   // dev server + prod server + ad-hoc probes) must WAIT, not throw instantly:

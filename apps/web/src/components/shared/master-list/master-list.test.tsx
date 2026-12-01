@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { ComponentProps } from "react";
+import type { DragCancelEvent, DragEndEvent, DragOverEvent, DragStartEvent } from "@dnd-kit/core";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 
@@ -179,6 +180,18 @@ describe("master-list primitive", () => {
     const calmRow = view.getByTestId("tone-row-b");
     expect(calmRow.querySelector(".bg-danger")).toBeNull();
     expect(calmRow.querySelector(".bg-success")).toBeNull();
+
+    expect(dndHandlers).toBeTruthy();
+    const startEvent: DragStartEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "a", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    };
+    act(() => {
+      dndHandlers!.onDragStart!(startEvent);
+    });
+    const overlayRow = view.getAllByText("Alpha").at(-1)?.closest("div") ?? null;
+    expect(overlayRow?.querySelector(".bg-danger")).toBeTruthy();
+    expect(overlayRow?.querySelector(".bg-success")).toBeNull();
   });
 
   it("starts drag from the handle only; tapping the row selects", () => {
@@ -195,9 +208,16 @@ describe("master-list primitive", () => {
     expect(onSelect).toHaveBeenCalledWith("a");
 
     expect(dndHandlers).toBeTruthy();
-    const endEvent = { active: { id: "a" }, over: { id: "b" } } as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragEnd"]>
-    >[0];
+    // Member-for-member dnd-kit event literals (the 7c annotation shape): the
+    // handlers read only active/over ids; the remaining members ride inert
+    // defaults.
+    const endEvent: DragEndEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "a", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+      collisions: null,
+      delta: { x: 0, y: 0 },
+      over: { id: "b", rect: { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, disabled: false, data: { current: undefined } },
+    };
     act(() => {
       dndHandlers!.onDragEnd!(endEvent);
     });
@@ -279,15 +299,56 @@ describe("master-list primitive", () => {
     expect(view.getAllByLabelText("drag")).toHaveLength(2);
   });
 
+  it("scrolls rows on a thin ScrollArea with slots docked outside; selection re-render keeps the scroller", () => {
+    const { props } = listProps();
+    const view = render(<MasterList {...props} />);
+
+    // CNR-8f: the row body is a thin ScrollArea lane (3px rest / 5px hover)
+    // taking the remaining column space (flex-1); rows and the drag slot
+    // live inside its viewport.
+    const row = view.getByTestId("row-a");
+    const root = row.closest('[data-scroll-area="thin"]') as HTMLElement;
+    expect(root).toBeTruthy();
+    expect(root.className).toContain("flex-1");
+    const viewport = row.closest("[data-scroll-viewport]") as HTMLElement;
+    expect(viewport.contains(row)).toBe(true);
+    // Header, search and footer stay docked OUTSIDE the scroller.
+    expect(viewport.contains(view.getByTestId("list-header"))).toBe(false);
+    expect(viewport.contains(view.getByTestId("list-search"))).toBe(false);
+    expect(viewport.contains(view.getByTestId("list-footer"))).toBe(false);
+
+    // Selection persistence: a re-render that changes the selection (the
+    // consumer state flip a row click drives) reconciles keyed rows inside
+    // the SAME viewport element — the scroll identity never resets to top.
+    const { props: nextProps, onSelect } = listProps({
+      renderRow: (item: Item) => (
+        <SortableMasterListPhoneRow
+          sortableId={item.id}
+          selected={item.id === "b"}
+          active={item.id === "a"}
+          status={<div data-testid={`dot-${item.id}`} className="test-dot" />}
+          title={item.name}
+          secondLine={`second-${item.id}`}
+          onSelect={() => onSelect(item.id)}
+          rowTestId={`row-${item.id}`}
+        />
+      ),
+    });
+    view.rerender(<MasterList {...nextProps} />);
+    expect(view.getByTestId("row-b").classList.contains("bg-accent-dim")).toBe(true);
+    expect(view.getByTestId("row-a").closest("[data-scroll-viewport]")).toBe(viewport);
+  });
+
   it("renders the drag overlay for the active item while dragging", () => {
     const { props } = listProps();
     const view = render(<MasterList {...props} />);
 
     expect(view.getAllByText("Beta")).toHaveLength(1);
     expect(dndHandlers).toBeTruthy();
-    const startEvent = { active: { id: "b" } } as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragStart"]>
-    >[0];
+    const startEvent: DragStartEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "b", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    };
     act(() => {
       dndHandlers!.onDragStart!(startEvent);
     });
@@ -312,9 +373,10 @@ describe("master-list primitive", () => {
     const view = render(<MasterList {...props} />);
     expect(view.queryByTestId("flow-slot")).toBeNull();
     expect(dndHandlers).toBeTruthy();
-    const startEvent = { active: { id: "b" } } as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragStart"]>
-    >[0];
+    const startEvent: DragStartEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "b", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    };
     act(() => { dndHandlers!.onDragStart!(startEvent); });
     expect(seen).toEqual(["start"]);
     const slot = view.getByTestId("flow-slot");
@@ -325,14 +387,22 @@ describe("master-list primitive", () => {
     expect(scroll).toBeTruthy();
     expect(slot.parentElement).toBe(scroll!);
     expect(slot.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const overEvent = { active: { id: "b" }, over: null } as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragOver"]>
-    >[0];
+    const overEvent: DragOverEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "b", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+      collisions: null,
+      delta: { x: 0, y: 0 },
+      over: null,
+    };
     act(() => { dndHandlers!.onDragOver!(overEvent); });
     expect(seen).toEqual(["start", "over"]);
-    const cancelEvent = {} as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragCancel"]>
-    >[0];
+    const cancelEvent: DragCancelEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "b", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+      collisions: null,
+      delta: { x: 0, y: 0 },
+      over: null,
+    };
     act(() => { dndHandlers!.onDragCancel!(cancelEvent); });
     expect(seen).toEqual(["start", "over", "cancel"]);
     expect(view.queryByTestId("flow-slot")).toBeNull();
@@ -343,9 +413,10 @@ describe("master-list primitive", () => {
     const view = render(<MasterList {...props} />);
 
     expect(dndHandlers).toBeTruthy();
-    const startEvent = { active: { id: "b" } } as unknown as Parameters<
-      NonNullable<RealDndContextProps["onDragStart"]>
-    >[0];
+    const startEvent: DragStartEvent = {
+      activatorEvent: new Event("pointerdown"),
+      active: { id: "b", data: { current: undefined }, rect: { current: { initial: null, translated: null } } },
+    };
     act(() => {
       dndHandlers!.onDragStart!(startEvent);
     });

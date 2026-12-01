@@ -18,6 +18,7 @@ import {
  *  escape hatch is the explicit `bare` mode below. */
 import { cn, } from "../../lib/cn.js";
 import { monoMod, textareaCls } from "../../lib/field-tokens.js";
+import { ScrollArea } from "./scroll-area.js";
 
 /** Native HTML textarea attributes that AutoTextarea doesn't consume itself. */
 export type AutoTextareaPassthrough = Omit<
@@ -32,6 +33,11 @@ export interface AutoTextareaProps extends AutoTextareaPassthrough {
    *  lib/field-tokens.ts). Since the FS-8b flip a passed className EXTENDS
    *  the base (base always composes) — the silent-replace window is closed. */
   className?: string;
+  /** Layout classes on the custom-scrollbar root (always rendered since the
+   *  CNR-8n flip), e.g. `flex-1` when the field sits in a horizontal flex row —
+   *  the row's remaining width must size the ROOT; a flex class on the nested
+   *  textarea cannot size it (8h2 lesson). className still styles the editor. */
+  containerClassName?: string;
   /** Explicit no-base mode — the composer-family escape hatch (FS-8b).
    *  When set, the primitive applies NO base at all: the caller's className
    *  carries everything (borderless composer chrome, bubble/strip shells).
@@ -40,6 +46,11 @@ export interface AutoTextareaProps extends AutoTextareaPassthrough {
    *  under prose font), so the composer family opts out DELIBERATELY.
    *  Regular fields never set this. */
   bare?: boolean;
+  /** Accepted for explicitness at the existing composer seams (CNR-7d/7f/8h2)
+   *  — since the CNR-8n flip `"thin"` IS the default for every consumer, so
+   *  ordinary form fields never pass it. The textarea remains the real
+   *  viewport: native focus/caret/IME element, autosized by the lib. */
+  scrollbarSize?: "thin";
   /** Inline styles. NOTE: `minHeight` / `maxHeight` / `height` are NOT supported
    *  here — the underlying library owns element height and throws at runtime if
    *  they appear in `style`. Use `minRows` / `maxRows` for size control. */
@@ -111,10 +122,26 @@ const textareaValueSetter = typeof window === "undefined"
  * via the native-value-setter + `input` dispatch so both react-hook-form and
  * controlled-mode handlers see the change. Unresolved macros are harmless
  * (resolved at chat time), so the picker is on by default everywhere.
+ *
+ * Scroll chrome (CNR-8n flip): the DEFAULT is the shared thin custom lane
+ * (3px thumb, 5px on hover/drag — the CNR-8b contract) — the field is
+ * composed into `ScrollArea` as a native-editor viewport, exactly like the
+ * composer seam proven by 7d/7f/8h2. The textarea itself stays the native
+ * scroller (focus, caret, IME, autosize, register refs — all on the same DOM
+ * node); the native scrollbar is hidden by the viewport's `scrollbar-hide`
+ * and the overlay lane appears only when the capped field really overflows
+ * (Base UI mounts tracks on real overflow only). Non-scrolling fields render
+ * no chrome. On phones the field lane hides with every other non-composer
+ * lane (owner ruling 2026-11-02, CNR-8n rider on CNR-8o): only the composer
+ * family (`bare`, marked `data-scroll-composer`) keeps its 3px thumb —
+ * `scrollbar-hide` removed the native affordance, and phones scroll by touch,
+ * so an overflowing field is reachable without any visible chrome.
  */
 export function AutoTextarea({
   className,
+  containerClassName,
   bare,
+  scrollbarSize = "thin",
   mono,
   style,
   disabled,
@@ -291,8 +318,7 @@ export function AutoTextarea({
   // lib's Style narrows height to number and forbids minHeight/maxHeight. Cast
   // at the seam — callers must keep those keys out of style (the lib's runtime
   // guard makes a mistake loud, not silent).
-  return (
-    <>
+  const input = (
       <TextareaAutosize
         {...rest}
         {...(register ? { name: register.name } : {})}
@@ -314,6 +340,13 @@ export function AutoTextarea({
         maxRows={maxRows}
         minRows={minRows}
       />
+  );
+  return (
+    <>
+      {/* `bare` is the composer-family marker (FS-8b): exactly these lanes
+          carry data-scroll-composer, the one exception the phone-hiding rule
+          keeps visible (owner ruling 2026-11-02, CNR-8n rider on CNR-8o). */}
+      <ScrollArea className={containerClassName} scrollbarSize={scrollbarSize} data-scroll-composer={bare ? "" : undefined} viewportRender={input} />
       {macroAutocomplete && acOpen
         ? createPortal(
             <MacroAutocomplete

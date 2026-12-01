@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, mock, beforeEach, afterEach } from "bun:test";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
+import { resolveSamplerCapabilities } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
 import type { FormState } from "../../modals/ProviderModal.js";
@@ -135,11 +136,34 @@ function form(): FormState {
   };
 }
 
+describe("ProviderSamplerPanel manual reasoning", () => {
+  it.each([
+    undefined,
+    null,
+    { samplers: { ...resolveSamplerCapabilities("openai", "openai_compat"), reasoningEffort: false }, reasoning: false },
+    { reasoningEffort: { supportedEfforts: [] } },
+    { reasoningEffort: { supportedEfforts: ["high"], mandatory: true } },
+  ])("keeps all seven options independent of capabilities (%j)", (capabilities) => {
+    const onChange = mock();
+    const values = { ...form(), customSamplers: false };
+    const view = render(<ProviderSamplerPanel values={values} onChange={onChange} capabilities={capabilities} />);
+    const group = view.getByRole("radiogroup", { name: "reasoning_effort" });
+    expect(group.querySelectorAll('[role="radio"]')).toHaveLength(7);
+    const off = view.getByRole("radio", { name: "effort_off" });
+    expect(off.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(off);
+    expect(onChange).toHaveBeenCalledWith("reasoningEffort", "off");
+    view.rerender(<ProviderSamplerPanel values={{ ...values, reasoningEffort: "off" }} onChange={onChange} capabilities={capabilities} />);
+    expect(off.getAttribute("aria-checked")).toBe("true");
+  });
+});
+
 describe("ProviderSamplerPanel advanced disclosure", () => {
   it("opens the real advanced sampler body from its collapsed header", () => {
     const { getByText, queryByText } = render(
       <ProviderSamplerPanel values={form()} onChange={mock()} />,
     );
+    expect(getByText("token_padding")).toBeTruthy();
     expect(queryByText("sampler_top_p")).toBeNull();
 
     fireEvent.click(getByText("samplers_advanced"));
@@ -148,6 +172,12 @@ describe("ProviderSamplerPanel advanced disclosure", () => {
   });
 
   it("hides token padding only when explicitly requested", () => {
+    const { getByText, unmount } = render(
+      <ProviderSamplerPanel values={form()} onChange={mock()} />,
+    );
+    expect(getByText("token_padding")).toBeTruthy();
+    unmount();
+
     const { queryByText } = render(
       <ProviderSamplerPanel values={form()} onChange={mock()} showTokenPadding={false} />,
     );
@@ -180,18 +210,55 @@ describe("ProviderSamplerPanel advanced disclosure", () => {
     const view = render(<ProviderSamplerPanel values={form()} onChange={mock()} />);
     fireEvent.click(view.getByText("samplers_advanced"));
 
-    // The label + range + number box twin is gone: no <label> carries a sampler name any more.
-    expect([...view.container.querySelectorAll("label")].some((el) => el.textContent?.includes("sampler_top_k"))).toBe(false);
-    const topK = view.getByLabelText("sampler_top_k") as HTMLInputElement;
-    const shell = topK.closest("[data-slider-field-shell]");
-    if (!shell) throw new Error("Sampler row is not a slider field");
-    expect(shell.querySelector("[data-slider-field-label]")?.textContent).toBe("sampler_top_k?");
-    expect(shell.querySelector("[data-slider-field-help]")?.textContent).toBe("?");
-    expect(shell.querySelector("[data-slider-field-value]")?.textContent).toBe("0");
+    const expectedRows: ReadonlyArray<{ label: string; hasHelp: boolean }> = [
+      { label: "sampler_temperature", hasHelp: true },
+      { label: "sampler_top_p", hasHelp: true },
+      { label: "sampler_freq_penalty", hasHelp: true },
+      { label: "sampler_top_k", hasHelp: true },
+      { label: "sampler_pres_penalty", hasHelp: true },
+      { label: "sampler_top_a", hasHelp: true },
+      { label: "sampler_rep_penalty", hasHelp: true },
+      { label: "sampler_min_p", hasHelp: true },
+      { label: "sampler_typical_p", hasHelp: true },
+      { label: "sampler_tfs_z", hasHelp: true },
+      { label: "sampler_unified_linear", hasHelp: true },
+      { label: "sampler_unified_quad", hasHelp: true },
+      { label: "sampler_unified_conf", hasHelp: true },
+      { label: "sampler_repetition_penalty_slope", hasHelp: false },
+      { label: "sampler_adaptive_target", hasHelp: true },
+      { label: "sampler_adaptive_decay", hasHelp: true },
+      { label: "sampler_dynatemp_range", hasHelp: true },
+      { label: "sampler_dynatemp_exponent", hasHelp: true },
+      { label: "sampler_top_n_sigma", hasHelp: true },
+      { label: "sampler_smoothing_factor", hasHelp: true },
+      { label: "sampler_repeat_last_n", hasHelp: true },
+      { label: "sampler_mirostat", hasHelp: true },
+      { label: "sampler_mirostat_tau", hasHelp: true },
+      { label: "sampler_mirostat_eta", hasHelp: true },
+      { label: "sampler_dry_multiplier", hasHelp: true },
+      { label: "sampler_dry_base", hasHelp: true },
+      { label: "sampler_dry_allowed_length", hasHelp: true },
+      { label: "sampler_dry_penalty_last_n", hasHelp: true },
+      { label: "sampler_xtc_threshold", hasHelp: true },
+      { label: "sampler_xtc_probability", hasHelp: true },
+    ];
+    const bareLabels = [...view.container.querySelectorAll("label")];
+    for (const { label, hasHelp } of expectedRows) {
+      // The label + range + number box twin is gone: no <label> carries a slider sampler name any more.
+      expect(bareLabels.some((el) => el.textContent?.includes(label))).toBe(false);
+      const input = view.getByLabelText(label) as HTMLInputElement;
+      expect(input.type).toBe("range");
+      const shell = input.closest("[data-slider-field-shell]");
+      if (!shell) throw new Error(`Sampler row ${label} is not a slider field`);
+      expect(shell.querySelector("[data-slider-field-value]")).not.toBeNull();
+      expect(shell.querySelector("[data-slider-field-label]")?.textContent).toBe(hasHelp ? `${label}?` : label);
+      if (hasHelp) {
+        expect(shell.querySelector("[data-slider-field-help]")?.textContent).toBe("?");
+      }
+    }
+    expect(view.getByLabelText("sampler_top_k").closest("[data-slider-field-shell]")?.querySelector("[data-slider-field-value]")?.textContent).toBe("0");
     // Temperature sits outside the grid. Behavior change: its label (and accessible name) lost the " (value)" suffix, the field shows the value once.
-    const temperature = view.getByLabelText("sampler_temperature") as HTMLInputElement;
-    expect(temperature.type).toBe("range");
-    expect(temperature.closest("[data-slider-field-shell]")?.querySelector("[data-slider-field-value]")?.textContent).toBe("0.70");
+    expect(view.getByLabelText("sampler_temperature").closest("[data-slider-field-shell]")?.querySelector("[data-slider-field-value]")?.textContent).toBe("0.70");
     view.unmount();
   });
 
@@ -412,7 +479,9 @@ function makeHarness(initial: FormState) {
   const calls: Array<{ k: keyof FormState; v: unknown }> = [];
   const updateForm = <K extends keyof FormState>(k: K, v: FormState[K]) => {
     calls.push({ k, v: v as unknown });
-    (current as unknown as Record<string, unknown>)[k as string] = v;
+    // The key/value pair is correlated (same K on both sides) — the
+    // compiler checks the write without an index-signature view cast.
+    current[k] = v;
   };
   return { current, calls, updateForm };
 }
@@ -444,12 +513,12 @@ function confirmModalButtons(): { confirm: HTMLElement | null; open: boolean } {
 describe("ProviderSamplerPanel sampler-set row (LS-5)", () => {
   let view: PanelView;
 
-  function panelElement(h: ReturnType<typeof makeHarness>, capabilities?: Record<string, unknown>) {
+  function panelElement(h: ReturnType<typeof makeHarness>, capabilities?: ComponentProps<typeof ProviderSamplerPanel>["capabilities"]) {
     return (
       <ProviderSamplerPanel
         values={{ ...h.current }}
-        onChange={h.updateForm as never}
-        capabilities={capabilities as never}
+        onChange={h.updateForm}
+        capabilities={capabilities}
       />
     );
   }

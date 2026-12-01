@@ -20,7 +20,7 @@
 | `<SegmentedControl>` | `<select>` for 2-5 items | `SegmentedControl.tsx` | Radio pill bar |
 | `<DropdownSelect>` | `<select>` | `DropdownSelect.tsx` | Searchable combobox (cmdk + Radix Popover) |
 | `<TextInput>` | raw `<input>` | `text-input.tsx` | Canonical single-line input — bakes in `inputCls`; `mono` / `readOnly` modifiers compose |
-| `<AutoTextarea>` | `<textarea>` | `auto-textarea.tsx` | Auto-resizing textarea; canon field base by default, `className` extends (FS-8b), `bare` = composer escape hatch |
+| `<AutoTextarea>` | `<textarea>` | `auto-textarea.tsx` | Auto-resizing textarea; canon field base + thin custom scroll lane by default (CNR-8n), `className` extends (FS-8b), `bare` = composer-family chrome escape hatch, `containerClassName` = scrollbar-root layout |
 | `<SearchInput>` | hand-rolled search shells | `SearchInput.tsx` | Search field: shell owns chrome, borderless input inside, glass icon default, `trailing` slot (clear-✕) |
 | `<InlineRenameInput>` | hand-rolled rename inputs | `InlineRenameInput.tsx` | Compact inline-rename field; accent-at-rest border = edit-state marker |
 | `<ChipInput>` | Custom tag input | `ChipInput.tsx` | Tag/chip input, chips inside the box; `mode="tokens"` (Shift+Enter commits) / `mode="words"` (Enter commits) |
@@ -37,6 +37,7 @@
 | `<MasterList>` + `<SortableMasterListRow>` / `<MasterListPhoneRow>` + `<MasterListDragOverlayRow>` | Hand-rolled master-list rows + `@dnd-kit/*` per list | `master-list/master-list.tsx` + `master-list-row.tsx` + `master-list-phone-row.tsx` + `master-list-overlay-row.tsx` | The ONE master-detail list primitive: header/search/sortable/empty-state/footer slots, wrapping title (`rowTitleCls`), second line (`rowSecondCls`), status slot with ★ active marker, handle-only drag, pinned rows without handles |
 | `<ConfirmCloseModal>` | Custom confirm | `confirm-close-modal.tsx` | "Discard changes?" dialog |
 | `<DestructiveConfirmModal>` | Custom confirm | `destructive-confirm-modal.tsx` | "Are you sure?" for delete actions (+ optional secondary) |
+| `<BottomSheet>` | Mobile sheets & card drawers | `BottomSheet.tsx` | Base UI drawer sheet (`.glass-blur` default or opt-in `appearance="card"`, `dirty` guard, overlay-stack isolation) |
 | `<ActionSheet>` | Mobile action menus | `ActionSheet.tsx` | Mobile bottom-sheet action menu (portaled) |
 | `<SaveBar>` / `<SaveButton>` | Custom save buttons | `SaveBar.tsx` | Sticky save button with dirty/saved state |
 | `<TokenCounter>` | Custom token display | `TokenCounter.tsx` | "123 tokens" badge |
@@ -54,8 +55,161 @@
 | `textarea-helpers` | — | `textarea-helpers.ts` | Shared utilities for textarea behavior (not a component) |
 | `<DiceFaces>` | per-feature dice markup | `dice-faces.tsx` | Shared 2D SVG dice renderer + pure helpers |
 | `<ResizableSidePane>` | per-panel drag/resize code | `resizable-side-pane.tsx` | Resizable side column: persisted width, drag line, width glide open/close |
+| `<AnimatedDisclosure>` | abrupt conditional body mounts | `AnimatedDisclosure.tsx` | Shared height/opacity open and exit; optional clamped `expandedHeight` and `transition` for resizable bodies |
+| `<ScrollArea>` | Custom-chrome scroll regions | `scroll-area.tsx` | Base UI native viewport with themed overlay chrome: 3px-at-rest thumbs (thin) expanding to 5px over an invisible wider grab lane, static 8px (regular), vertical/horizontal/biaxial via `orientation` |
+| `<AgentFeedScroller>` | Agent virtual-feed scroll chrome | `agent-shell/agent-feed-scroller.tsx` | Store-free core adapter: Virtuoso and the shared thin lane use one viewport, without the RP story rail |
+| `<MessageQuoteAction>` + `useMessageQuoteSelection` | Per-message selected-text quote controls | `MessageQuoteAction.tsx` + `use-message-quote-selection.ts` | Native-copy-safe action over a caller-owned eligible body, never a whole-message fallback |
+| `<SidechatSearch>` | Selected-session transcript search | `agent-shell/SidechatSearch.tsx` | Bounded inline SearchInput/results/continuation surface, using the existing transcript navigation owner |
+| `<SidechatQuoteDrafts>` | Pending selection-quote preview | `agent-shell/SidechatQuoteDrafts.tsx` | Frozen literal inspector and independent removal, desktop popover / mobile BottomSheet |
+| `<ChatScrollRail>` / `<ScrollRail>` | Transcript native scrollbar | `chat/scroll-rail.tsx` | Shared RP/Co-Author story map: quiet thread, hover previews, desktop jumps/drag and mobile edge scrub |
+| `<ReasoningEffortControl>` | hand-rolled effort selects | `settings/provider/reasoning-effort-control.tsx` | The seven-choice reasoning-effort scale (auto…max), domain-derived order, no capability gate |
+| `<NetworkSettingsSection>` | — | `settings/network-settings-section.tsx` | Registry-driven desktop/phone tabs; reuses the Settings leave guard |
+| `<ModelCatalogSettingsBlock>` | — | `settings/model-catalog-settings-block.tsx` | Network tab for the model catalog: manual load, opt-in auto/proxy, fallback direction |
+| `<ImageDescriptionSettingsSection>` | — | `settings/image-description-settings-section.tsx` | Shared description model and policy; saves or clears the exact pair explicitly |
 
 ---
+
+## Animated Disclosure
+
+**File:** `AnimatedDisclosure.tsx`.
+The default accordion animates height `0` to `auto` and opacity over 0.25 seconds with `easeOut`, preserving the original LorebookAccordion motion.
+`AnimatePresence` retains a closing body until its exit finishes, then unmounts it; `keepMounted` instead retains collapsed content inert and hidden from the accessibility tree.
+Resizable consumers can pass a clamped numeric `expandedHeight` and an optional Motion `transition` without changing the defaults of existing accordions.
+The story curtain uses the mockup's 0.24-second CSS `ease` curve (`[0.25, 0.1, 0.25, 1]`) and sets duration to zero during a pointer drag or under `prefers-reduced-motion`.
+Its numeric height comes only from `useStoryCurtainResize`, whose bound is the actual chat/composer space; do not duplicate that clamp in the disclosure primitive.
+Do not wrap `AnimatedDisclosure` itself in `open &&`: the primitive must remain mounted to manage both entry and exit.
+
+## Scroll Area
+
+**File:** `scroll-area.tsx`.
+Wraps the installed Base UI Root/Viewport/Content/Scrollbar/Thumb/Corner; the viewport remains a native scroll container, with native scrollbar chrome hidden by Base UI itself and the cross axis clipped by the orientation.
+`orientation="vertical"` (the default) clips horizontal overflow; `orientation="horizontal"` clips vertical overflow; `orientation="both"` keeps one biaxial scroller and mounts exactly two lanes plus one inert (`pointer-events-none`, aria-hidden) Corner at their intersection.
+Vertical-list Content is explicitly viewport-wide (`width: 100%; min-width: 0` inline), overriding Base UI's inline `min-width: fit-content`; long names must truncate inside their list rather than expand headers, rows or portal contents beyond the clipped viewport.
+Keep that width contract in the shared primitive, not in per-row pixel widths or stacking overrides; it does not apply to horizontal/biaxial regions (which keep Base UI's `fit-content` so wide content really overflows) or to the native-editor viewport branch, which has no Content wrapper.
+Wave-7 hover contract (CNR-8b, owner-approved): the track is an invisible absolutely positioned grab lane — the real pointer hit target — and the visible thumb hugs the lane's outer edge with a `--border2` fill and fully rounded ends in Chromium and Firefox alike.
+`scrollbarSize="thin"` rests at a 3px thumb expanding to 5px only while the pointer is inside the lane or a drag is held, over a minimal 5px lane (owner ruling 2026-11-02: the invisible overlay must not eat interactive content at list edges; 5px still exceeds the 3px thumb so the hit target never moves); the default `regular` keeps today's static 8px mapping (lane, rest and hover all 8px) so unmigrated consumers look exactly as before.
+All geometry budgets (`--vt-scrollbar-lane`, `--vt-scrollbar-thumb`, `--vt-scrollbar-thumb-hover`) live once in the `styles.css` custom-property layer keyed off the root `data-scroll-area` variant and the track `data-orientation`; themes override the variables, and migration units may widen `--vt-scrollbar-lane` per surface where the scroll edge has no interactive content, never per-screen CSS.
+Expansion is paint-only: only the thumb's cross-axis size changes inside the overlay lane, so the viewport's `clientWidth`/`clientHeight` never change on hover or drag and no content reflows, wraps or shifts.
+Hover expansion is gated behind `@media (hover: hover)` so touch devices never keep a sticky 5px thumb after a tap, and `prefers-reduced-motion` disables the 120ms cross-axis transition (only the cross axis transitions — Base UI's inline scroll-length sizing is never smoothed).
+The installed Base UI 1.9.0 exposes no dragging state (its drag latch lives in refs, and `data-scrolling` is a 500ms scroll debounce that drops while a held drag merely pauses), so the component mirrors the library's own drag lifecycle — primary pointerdown on the lane through pointerup/cancel/lost-capture — as `data-dragging` on the track, which the stylesheet keys the held 5px thumb on.
+`className`/`style` size the root (including flex or max-height constraints); `contentClassName` carries row layout, gaps and padding; `viewportProps` forwards the ref, accessible name, scroll events and viewport-local classes to the actual scroller.
+Use `render={<section />}` when the existing semantic root must remain a section.
+Base UI owns measurement, conditional scrollbar mounting, thumb dragging and native keyboard/wheel/touch interaction; non-overflowing viewports stay out of tab order.
+`viewportRender` composes a native editor element as the vertical viewport without a Content wrapper (it implies `orientation="vertical"`); native inputs remain focusable even without overflow and keep their own focus chrome.
+After editor renders, a programmatic scroll notification refreshes Base UI's measurements when a capped textarea's value changes scrollHeight without resizing its box; no scroll position is assigned and the editor is not remounted.
+Since the CNR-8n flip every `AutoTextarea` (form fields and composers alike) composes into the thin lane by default, with the textarea itself as the native viewport — autosizing, native selection/caret scrolling, register refs and macro autocomplete retained; the lane mounts only when the capped field really overflows.
+Both agent-shell composers (`AgentInputArea` and `AgentMobileInputArea`, including Experience Copilot) keep their explicit `AutoTextarea scrollbarSize="thin"` (pre-flip opt-ins, still valid), preserving their 3–12 / 1–6 row autosizing, controlled prefills, mentions, attachments and desktop Enter-to-send / mobile button-only send behavior; form fields get the same chrome without passing anything.
+In the mobile agent input row, `containerClassName="flex-1"` assigns the row's remaining width to the ScrollArea root; a flex class on the nested textarea alone cannot size that root.
+The mobile RP/Co-Author composers (hand-rolled px-capped `<textarea>`, no autosize lib) compose the same way directly — `ScrollArea scrollbarSize="thin" viewportRender={<textarea …/>}` with the root taking the input row's `flex-1` — keeping their imperative 40vh growth cap, native refs, attachment/send controls and touch input.
+The primitive does not replace the message navigation rail, CodeMirror, or sandboxed iframe documents (their integrations are later Wave-7 migration units).
+The host stylesheet hides native chrome on non-textareas at widths up to 768px and on touch-first devices (`hover: none` with `pointer: coarse`), including the real RP/Co-Author navigation drawers, collapsed strips, sheets, modal lists, CodeMirror scrollers and horizontal markdown overflow; it never changes their overflow/touch-action behavior.
+The same media rule hides non-editor ScrollArea lanes and corners from layout and pointer hit testing; `data-scroll-editor` identifies the existing native-editor composition, whose 3px thumb remains visible when overflowing.
+Viewport/input-capability changes update this policy through CSS, preserving mounted editor/list state; desktop lanes and the separate transcript navigation rail are unchanged.
+Opaque-origin experience documents receive the host stylesheet's phone-policy verdict through `ExperienceFrame`: since CNR-8r the signal is the stylesheet-owned root custom property `--vt-hide-content-scrollbars`, set ONLY inside the same phone-policy media block that hides native chrome (unset/empty at desktop widths), read via `getComputedStyle` on `documentElement` — computed `scrollbar-width` is no longer a reliable verdict now that the host is custom-chrome-only (a custom-only future suppresses native chrome on desktop too). The property is baked into both generated documents initially and then kept live through a parent-source/type/boolean-validated layout-only message on load, viewport resize and touch-first input changes.
+The frame's own width is never used to infer phone state; a narrow desktop mini-app retains desktop chrome, while host policy changes hide non-textarea body/list chrome without reloading the blob, restarting a round, changing the gameplay bridge/SDK or relaxing sandbox/CSP.
+Inside those documents the scrollbar chrome itself is the vanilla micro-scrollbar (`experience/experience-frame-micro-scrollbar.ts`, CNR-8q): host CSS cannot cross the opaque-origin boundary (CNR-8a probe D), so both document builders bake one self-contained CSS+JS script next to the CNR-7h policy receiver. It re-implements the shared thin contract — 3px resting thumb expanding to 5px only over a stable invisible 5px grab lane, held through drag by a `data-dragging` latch, `@media (hover: hover)` gated, transition-free under reduced motion — over one fixed click-through overlay layer, so lane mounting and expansion are paint-only and no user-owned element is ever mutated (native chrome is hidden by CSS, not by touching the visual's styles).
+Coverage is automatic: the root/body scroller, every `overflow:auto/scroll/overlay` region the authored visual or the realtime runtime creates (MutationObserver), resizes (ResizeObserver) and every scroll (one capture-phase listener, coalesced into a single rAF pass) — textareas included on desktop (the CNR-8n default-thin precedent), with their native chrome returning under the phone policy when the whole layer hides.
+The thumb color comes from the `--vt-sb-thumb` token the builders bake from the host's computed `--border2` (neutral fallback baked alongside); there is no per-surface configuration — one system per document.
+Native gallery grids, the mobile media picker and the gallery lightbox ride the shared thin lanes directly (CNR-8k); caption/description textareas compose as editor viewports, and image zoom/pan remains separate from scrollbar handling.
+
+## Agent Feed Scroller
+
+**File:** `agent-shell/agent-feed-scroller.tsx`.
+`AgentFeedScroller` composes `MessageScrollerCore` with a module-scope custom Virtuoso Scroller backed by the existing `ScrollArea scrollbarSize="thin"`.
+The virtualizer's ref, id, styles, classes and events reach the actual ScrollArea viewport; the lane root only sizes the region and never scrolls independently.
+The sibling overlay track forwards primary-pointer intent through the core context to `useStickToBottom`, which remains the only bottom-follow/navigation owner; Base UI owns thumb geometry and dragging.
+The adapter inherits the core's explicit identity, render partition, paging/navigation and chrome slots, and adds no RP-store subscriptions, story rail, jump UI or recovery boundary of its own.
+Its hoisted Scroller preserves viewport/row identity through live updates and resize; the existing stylesheet controls desktop thin-lane geometry and hides content lanes on phones without changing native touch scrolling.
+`AgentMessageList` uses this adapter with the existing `AgentJumpToBottom` chrome; the old AgentFeedScroll/useAgentListScroll modules have been retired.
+The agent adapter retains its strict 40px return-to-bottom geometry through an explicit core predicate; the RP/co-author default remains 2px.
+An upward user displacement releases follow immediately even inside that band; continuous scroll frames, inertia and held-thumb movement retain manual-reading ownership through layout and streaming until downward return into the bottom band, an explicit bottom jump or session reset.
+Browser/virtualizer restoration is still rejected while genuinely following; explicit navigation, prepend anchoring and image-generation suppression remain controller-owned.
+Virtuoso's absolutely positioned inner content does not resize Base UI's normal-flow Content wrapper, so measured tail/prefix layout notifications refresh the lane through `scroll-layout-notification.ts`, after the core reconciles position and suppression.
+These explicitly tagged native scroll notifications still reach ScrollArea's measurement listener but the controller ignores them before reading/consuming input intent or moving/re-pinning the viewport.
+`agent-feed-model.ts` owns historical ordering, card/event anchors, captions, flow boundaries and the last historical tool identity; live-text flushes reuse its snapshot and the historical React elements instead of rebuilding or re-rendering old bodies.
+The render-unit model covers all loaded history without slicing it; the mounted suffix uses stable append coordinates, omits null bodies and groups tight text-only captions with their messages to preserve spacing.
+`AgentChatPane` owns the session-local row UI provider outside the one TranslateErrorBoundary around the feed, retaining disclosures, inner event/digest reading offsets and dirty edit drafts across virtual unmount or feed recovery.
+Real session changes clear that store; explicit discard, source deletion and the existing busy rules clear affected drafts even when their rows are offscreen.
+
+Since AFP-14 the same list also renders the PAGED feed: hosts whose transport carries `feed` mount `agent-shell/use-agent-feed.ts`, which owns covered-range windows (`agent-feed-reconcile.ts`), the per-thread history epoch, bounded bridge walks and the typed-stale reconnect, feeding the list through `pageWindows` and the inverse prepend coordinate (`firstItemIndex`), with explicit older/around reads replacing any measurement-driven fetch loop.
+`AgentFeedFeedback` (mounted by the list inside `AgentFeedFeedbackProvider`) renders initial loading/error/retry, older-page states, refresh/neighborhood errors, stale-edge revalidation, missing-range continuation and the true loaded-history start as explicit compact actions — a failed read never clears mounted rows and a hidden/zero-height tab never requests history.
+With loaded rows, the adapter mounts this feedback through `MessageScrollerCore.renderHeader(api)`, inside Virtuoso's measured normal-flow header, so the quiet centered text actions scroll with the transcript instead of reserving a toolbar beneath the chat header.
+The header component is hoisted and receives content through context, preserving its DOM and pending prepend navigation through loading, errors and spacer changes; it is not a render row and does not affect `firstItemIndex`.
+Frozen context events arrive as text-free summaries; `AgentEventDetail` (inside an OPEN disclosure only) pages immutable detail slices through the one shared bounded cache `agent-event-detail-cache.ts` (32 entries / 2 MiB, coalesced, unobserved eviction), retaining only continuation cursors plus their epoch in row UI state.
+Browser find still cannot search unmounted rows; selected-session transcript search and quote composition are the opt-in sidechat surfaces below, not an expansion of the feed scroller's responsibilities.
+
+## Message Selection Quotes
+
+**Files:** `use-message-quote-selection.ts`, `MessageQuoteAction.tsx`.
+The hook receives the caller's actual body ref, eligibility, scope identity, source and label; it accepts one noncollapsed native range wholly inside that visible body and snapshots its exact `Selection.toString()`.
+Controls, editors, inert/hidden neighbors, media and `data-quote-exclude` regions are not quote bodies, and a missing or stale range never falls back to the whole message.
+`MessageQuoteAction` takes `selection` and `onQuote`; its compact action uses the hook's `actionRef`, `armAction` and final `take()` revalidation before passing the selected `SidechatQuoteInput` to the caller.
+The action floats next to the last viewport-visible fragment of the native selection, not at the message footer, through the existing portal-owner lookup and Radix base Popper virtual anchor with viewport collision handling.
+The positioner follows scroll/resize without a dialog, autofocus, focus trap, Tab loop or native-menu replacement; the button has a touch-sized minimum on narrow screens and compact desktop chrome.
+The hook retains a native Range only for the unused action's live geometry, replaces its anchor even when another occurrence has identical selected text, and never adds Range/DOM data to the frozen quote DTO or store.
+Escape dismisses the active action intent without clearing the browser range or reviving that action on key release/copy; deliberate new selection intent remains available.
+Consuming an intent does not clear native selection or copy behavior; an old consumed range cannot revive on key release/copy, while a deliberate new pointer or Shift-navigation selection may quote again.
+RP and persisted sidechat wrappers own saved-row/selected-variant/live/edit eligibility and destination authority rather than putting those rules into a second selection implementation.
+
+## Sidechat Search and Quote Drafts
+
+**Files:** `agent-shell/SidechatSearch.tsx`, `agent-shell/SidechatQuoteDrafts.tsx`.
+`SidechatSearch` composes the existing `SearchInput`, thin `ScrollArea` and Virtuoso result window inside one bounded inline panel on both desktop and phone.
+Help, validation, loading and reveal feedback share the bounded results viewport; the input, close action, count and explicit continuation/refresh actions remain outside it and reachable, with wrapping authored copy rather than truncation.
+Snippets are plain React text with merged UTF-16 highlight ranges, never Markdown/HTML, and result activation delegates to the existing owned around-message navigation bridge.
+`SidechatQuoteDrafts` reads immutable quote-store snapshots; source labels wrap, only the identification excerpt ellipsizes, and each quote has separate inspect/remove controls.
+The desktop Radix popover and mobile `BottomSheet` share one literal-text inspector with a bounded thin scroll area and reachable footer, using the captured parent portal across breakpoint changes.
+In these search/quote surfaces, only the actual quoted text has a semantic left rule; result/status/error/quote-chip chrome uses restrained frames, readable copy and appropriate icons, never isolated decorative strokes.
+Existing ask/error cards' outer accent frames are unaffected.
+The composers' shared `AgentComposerAttachedRow` bounds content-aware strips while keeping context pins, whole variants and files independent; hosts without a content adapter retain their existing strip.
+Waiting-session, next-normal-message, sending and unconfirmed feedback does not create sessions or send, and removing every chip cannot erase a retained unconfirmed-delivery lock.
+The content/save protocol is documented in [Agent Shell](./agent-shell.md#normal-message-tickets-and-saved-input), and the query contract in [API Reference](./api-reference.md#selected-sidechat-transcript-search).
+
+## Chat Navigation Rail
+
+**Files:** `chat/scroll-rail.tsx`, `chat/scroll-rail-model.ts`, `chat/message-jump.ts`.
+
+`MessageScroller` mounts one `ChatScrollRail` for both RP and Co-Author and hides only the transcript's native scrollbar through `scrollbar-hide`.
+Since CNR-8r the host is custom-chrome-only: the global native fallback (8px WebKit geometry + the Firefox-thin `@supports` rule) is REMOVED from `styles.css` — every desktop-visible scrollbar is the shared lane system (or a named exception below). Standard properties still override WebKit geometry in Chromium wherever both are present, and utility-based hiding (`.scrollbar-hide`, the phone-policy block) still wins because it is unlayered against Tailwind's layered utilities.
+RP and Co-Author character/chat lists, collapsed avatar strips, and RP build navigation use the shared `ScrollArea scrollbarSize="thin"` for true 3px custom chrome in Chromium and Firefox.
+Sidebar-owned portal lists opt in explicitly too: both chat flyouts and both build-character switcher variants use the same primitive, with Radix available-height bounds applied to the complete popup so header/search height is included.
+The expanded build-character switcher also caps its content-driven popup width at Radix's available viewport width, keeping the trigger-width minimum without letting long names place the popup offscreen.
+Their section headers, row controls, filtering, and height allocation remain inside native scroll viewports; editors, modal panels, and the transcript rail are unchanged (the experience frame documents own their in-document micro-scrollbar chrome).
+The engine-knowledge fact survives the fallback's removal in new context: Firefox 153+ also accepts WebKit selectors, so selector support no longer identifies the engine — which is why every surviving native-chrome rule in the host (`.scrollbar-hide`, the phone-policy block) always pairs the standard property with the WebKit selector instead of gating on either alone.
+
+#### CNR-8r residual verdicts and the CNR-8r2 handoff
+
+Settled by CNR-8r (source-level audit + pins in the touched suites):
+
+- **Migrated onto thin lanes**: the ExperienceModal host viewport (the confirm overlays stay absolutely positioned INSIDE the viewport scroller, scrolling with content — only the scrollbar changed), the ExperienceDetachedWindow twin viewport (a desktop-resizable popup must not fall back to raw native), the markdown table wrapper (`.md-table-wrap`, same 8c horizontal idiom as language code blocks — the 8a inventory's diff/code row had missed it), the ThemeTuner tool panes (`.tt-scroll`/`.tt-stage`/`.tt-editor` + the export textarea as an editor viewport, baked 7px rules removed; the tuner stylesheet lives in `dev/theme-tuner-css.ts`), and the missed modal-body family batch (CreateCharacterModal, UpdateModal body + release-notes quote + error-detail pre, ImportPreview list, ImportPreviewModal body, ImportModals bodies + error lists, PresetImportModal desktop block list, RegexImportModal body, AgentSettingsModal body, CoauthorCharacterForm editor body).
+- **Phone-only (fork-gated ≤768px/mobile-UA; the 7g media rule hides native chrome there)**: ToolbarSelect's mobile BottomSheet list, QuickSwitchPopover's mobile half, MobileInputArea's persona/preset sheets, CoauthorLoreAssistantSettings' mobile BottomSheet half, PresetImportModal's mobile preview wrapper. BottomSheet and ActionSheet primitives render no scroller of their own (consumers own lists).
+- **Already migrated by earlier units (stale ledger entries)**: dice-rolls and experience-report popovers (CNR-8p), MobileModelSheet (CNR-8m).
+- **Sanctioned exceptions**: the `.scrollbar-hide` utility and the phone-policy block (the only surviving native-chrome rules in the host stylesheet); deliberately hidden strips (`BuildMode`, `CharacterForm` tag row, `AttachmentPreview`, `mobile-variant-carousel`); the ThemeTuner preview-window replicas (`.tt-win-list`/`.tt-win-messages` — fixed sample content, excluded by design in the 8a inventory, 7px baked chrome retained); library-inlined inert `overflow` classes (Radix/cmdk Viewports).
+
+**CNR-8r2 (settled) — the CNR-8r residual surfaces migrated onto thin lanes**: `chat/DiceTray.tsx`'s attempt-detail popover body (cap `max-h-[60vh]` on the lane root, `space-y-2 p-3` on the content), the dice tray's no-actor fallback, and the desktop wide split (checks column keeps its `w-[15rem]` cap + split border on the lane root; results padding rides the content), `coauthor/CoauthorLoreAssistantSettings.tsx`'s desktop Popover.Content (the flyout idiom — available-height cap on the Radix content, lane `flex-1` inside), `hooks/use-st-persona-import.tsx`'s ST preview list (cap `max-h-[200px]` on the lane root, `space-y-1.5` on the content, confirm row docked outside), `settings/provider/ProviderModelList.tsx`'s cmdk list (the 8d idiom from DropdownSelect — cap on the lane root, `Command.List` keeps `p-1`, cmdk's element-level active-item `scrollIntoView` rides the lane viewport unchanged), and `agent-shell/AgentTimelineSeparator.tsx`'s disclosure body (cap + card chrome on the lane root — the element the `timeline-separator-body` testid marks — with `p-2.5` on the content). Phone-only halves stay native under the 7g policy: the dice tray's narrow stacked branch and the lore-assistant mobile BottomSheet half; shared bodies (attempt detail, ST preview) render their lanes hidden on phone, identical to their already-hidden native chrome. Idiom notes that stayed validated through 8r2: caps/docked controls live outside the scroll content (8g), padding that scrolled with content rides `contentClassName` (8j), and a `{/* comment */}` may NOT precede the element inside a `) : (` expression arm — put it inside the element's children.
+
+- **Rest:** a quiet 2px thread and accent viewport thumb on desktop; a 2.5px mobile thread rides the reading position inside a transparent 24×48px handle, 4px inboard of the edge.
+- **Hover / focus:** desktop reveals typographic ticks, user turns use the theme's quoted-text warmth, and nearby ticks expand into a fisheye wave.
+- **Preview:** one persistent contrast card uses the shared tooltip's `bg-t1` / `text-bg` chrome and UI font ladder, shows canonical number, speaker, role, and a three-line content snippet, and is measured/clamped inside the live pane.
+- **Desktop navigation:** press/click teleports, captured pointer movement scrubs live, and Home/End/Arrow/Page keys navigate the same entries.
+- **Desktop hit lanes:** the straight 36px rail hugs the transcript edge unless the shell's closed-sidechat opener is mounted; only then it moves 28px inboard (24px toggle target plus a 4px gap).
+  `chat-rail-layout.css` derives the inset from the actual direct-child opener in `AppShell`, including close-slide completion, rather than duplicating served-mode or pane-open state.
+  Preview clearance and jump-to-bottom placement consume the same inherited geometry; the button sits 24px left of the full hit lane (22px even at its 1.1 hover scale), at a 60px edge offset without the opener or 88px with it.
+- **Mobile navigation:** only the inboard handle claims touch input, the full-height rail remains pointer-transparent, and captured scrubbing shows the same card centered above the finger; release/cancel ends the scrub and fades the card.
+- **Haptics:** a changed mobile selection calls `navigator.vibrate(8)` when available; unsupported browsers retain visual feedback, with no polyfill or new setting.
+- **Accessibility:** the named vertical scrollbar exposes its controlled transcript, ordinal range, and canonical message number/speaker as value text; pending-only/empty lists expose no rail.
+
+The pure model derives entries from the caller's display IDs and canonical message records.
+Numbers are always wire `position + 1`, never the rail ordinal; synthetic pending IDs, tools, missing records, and records without a canonical position are excluded.
+Co-Author supplies its grouped turn IDs through the existing renderer, so the rail does not introduce another grouping or numbering source.
+At most one tick per 4px is rendered (2px minimum tick + 2px gap); contiguous merged buckets never reduce pointer access to the underlying messages.
+Store subscriptions stay inside `ChatScrollRail`, below the transcript renderer, and scroll/resize/content observations update only the rail.
+
+Every jump goes through `jumpToMessage` and `useStickToBottom.beginExplicitNavigation()`.
+The controller drops the pin before navigation, suppresses follow during the transaction, owns mounted-row alignment, and re-evaluates the real bottom only on settlement.
+Stable-tail rows settle directly; virtualized rows use Virtuoso's forced-start `scrollIntoView` with its `done` callback, not a guessed timeout.
+Native scroll intent, another navigation, explicit bottom navigation, chat/branch reset, or teardown invalidates an old completion so it cannot realign a stale target.
+The landing highlight is local to the target row and is cancelled on the next landing or list reset.
 
 ## Toggle
 
@@ -298,9 +452,13 @@ Masked write-only key input + show/hide eye toggle + "empty keeps stored key" st
 
 Size control is **row-based** (`minRows` / `maxRows`), never pixel heights — the app drives font-size through user-adjustable CSS variables, so rows scale with the font while a pixel cap would fight the user. The lib throws at runtime on `style.minHeight` / `style.maxHeight`.
 
+**Scroll chrome (CNR-8n):** the default is the shared thin custom lane (3px thumb, 5px on hover/drag) — the same composition the composers proved: the field is a `ScrollArea` editor viewport, the textarea stays the real native scroller (focus/caret/IME/autosize on one DOM node), the native scrollbar is hidden, and the overlay lane mounts only when the capped field actually overflows — non-scrolling fields show no chrome. On phones the field rides the CNR-7g mobile editor exception: its 3px thumb stays the scrollbar affordance. A field inside a horizontal flex row must carry its row layout (`flex-1` etc.) on `containerClassName` — a flex class on the nested textarea cannot size the scrollbar root (the 8h2 lesson).
+
 | Prop | Type | Description |
 |------|------|-------------|
 | `className` | `string?` | Extension appended AFTER the base (base always composes — the FS-8b flip killed the silent-replace window) |
+| `containerClassName` | `string?` | Layout classes on the always-rendered custom-scrollbar root (CNR-8n), e.g. `flex-1` in a horizontal composer row; does not change the native textarea's classes |
+| `scrollbarSize` | `"thin"?` | Accepted for explicitness at the pre-flip composer seams; `"thin"` IS the default for every consumer — the textarea remains the native viewport |
 | `bare` | `boolean?` | Explicit no-base mode — the composer-family escape hatch; the caller's className carries everything |
 | `mono` | `boolean?` | Composes `monoMod` onto the base |
 | `value` / `onChange` | `string?` / `(e) => void?` | Controlled mode |
@@ -567,10 +725,12 @@ Use for entity names/labels in sidebars and lists where truncation is expected b
 | `compact` | `boolean?` | Force centered on mobile (small confirm dialogs); default: fullscreen on mobile |
 | `hideOverlay` | `boolean?` | Skip overlay rendering (nested modals sharing the parent overlay) |
 | `title` | `string?` | Accessible title for Radix Dialog (visually hidden) |
+| `description` | `string?` | Accessible description for Radix Dialog (visually hidden) |
+| `onOpenAutoFocus` | `((event: Event) => void)?` | Optional Radix `Dialog.Content` open auto-focus hook (used by `StoryCardDialog` in read-only/face-down modes so focus moves to the dialog container instead of auto-opening the corner close tooltip) |
 
 **Key behaviors:** focus trap (Tab cycles within), scroll lock, Escape to close, overlay click prevented. Mobile: fullscreen edge-to-edge by default.
 
-**Portal anchor:** renders `<div id="modal-portal">` inside Dialog.Content; `DropdownSelect` portals its popup inside the focus trap via `getModalPortal()`.
+**Portal anchor:** renders `<div id="modal-portal" data-overlay-portal="modal" style={{ ..., zIndex: 1 }}>` inside `Dialog.Content` (lifting portaled popups above `isolate`d card layers) and registers it with `registerOverlayPortal()`; `DropdownSelect` portals its popup inside the focus trap via `getModalPortal()`.
 
 **Nested modals:** `overlayClassName="z-[700]"` + `hideOverlay` on the inner modal.
 
@@ -584,6 +744,13 @@ Use for entity names/labels in sidebars and lists where truncation is expected b
 - **Mobile:** a single stack with drill-down navigation; `MasterDetailMobileDrillDown` is the chevron button that triggers `openDetail()`.
 
 State is shared via context: `useMasterDetail()` returns `{ isMobile, isDetailOpen, openDetail, closeDetail }`. Call it inside a `MasterDetailModal` to drive the mobile transition (e.g. showing a back button when `isDetailOpen`).
+
+`beforeBack(continueBack)` is an optional navigation guard: the phone detail pane stays mounted until the consumer invokes the continuation.
+It does not replace `onBack`; that callback still runs after the approved transition, and callers that omit the guard retain the original immediate behavior.
+
+App settings sections use `settings/settings-section-lifecycle.tsx`: `SettingsSectionHost` centralizes close/section-change/mobile-back guarding and dirty state for one open modal.
+`SettingsSectionFooter` portals the section's existing `MasterDetailFooter` into the host's docked footer slot, outside the detail scroller; no footer content is rendered for sections that do not supply it.
+`useSettingsSectionLeaveGuard`, `useSettingsSectionDirty` and `useSettingsSectionClose` let editors preserve discard confirmation and save actions without nesting another modal shell or moving draft state into a global store.
 
 Consumers: `ProviderModal` (provider profiles), `PromptManagerModal` (prompt presets / regex presets / service prompt profiles / image prompt profiles — one master-detail per tab; image prompt profiles live in `ImagePromptTemplatesPane`, a fork of the service-prompt profile flow whose detail side is mode rows × family dropdowns, kept SEPARATE from service-prompt profiles and LLM presets), `PersonaModal` (personas), `ContextMemoryModal`, coauthor module/skill modals. Canonical structure: header/title/subtitle/dirty-dot/headerActions + master list (scrollable rows with `border-l-2` + active dot, dashed "+ New" docked at the list bottom — never in headerActions) + stable footer with `border-t`.
 
@@ -633,6 +800,29 @@ The `right` slot remains one atomic action row; move controls that cannot fit be
 | `secondaryLabel` + `onSecondary` | `string?` + `(() => void)?` | Optional secondary destructive action (lesser scope), rendered as outline-danger between Cancel and confirm. Both must be provided together. |
 
 **Always use before delete/discard operations.** Cancel is the primary button; confirm is the destructive button with danger hover.
+
+---
+
+## BottomSheet
+
+**File:** `BottomSheet.tsx` — Base UI `@base-ui/react/drawer` wrapper providing portal session stabilization, scrim backdrop (`.inset-0`), focus trapping, swipe-to-dismiss, and overlay-stack registration (`data-overlay-portal="bottom-sheet"`).
+
+```tsx
+<BottomSheet open={open} onClose={requestClose} appearance="card" dirty={dirty} title="Card">
+  {children}
+</BottomSheet>
+```
+
+| Prop | Type | Default | Description |
+|------|------|---------|-------------|
+| `open` | `boolean` | — | Visibility |
+| `onClose` | `() => void` | — | User dismissal handler (backdrop tap, swipe down, Escape) |
+| `title` | `ReactNode?` | — | Optional title; visible header in `"sheet"` mode, `sr-only` accessible name in `"card"` mode |
+| `appearance` | `"sheet" \| "card"` | `"sheet"` | `"sheet"` renders the rounded `.glass-blur` frame + grabber; `"card"` removes the outer frame/grabber/visible header so an inner card supplies the single surface within safe-area / `100dvh` bounds |
+| `dirty` | `boolean?` | `false` | Synchronously cancels Base UI's close/swipe transition (`eventDetails.cancel()`) before calling `onClose`, so callers can open `ConfirmCloseModal` without tearing down or hiding the sheet |
+| `children` | `ReactNode` | — | Sheet or card body |
+
+- **Overlay stacking & Escape ordering:** before firing `onClose`, `BottomSheet` checks `getTopmostOverlayPortal()` and `event.defaultPrevented`. When a higher overlay such as Radix `ConfirmCloseModal` or `DestructiveConfirmModal` (`<Modal>`) renders over the sheet, its `[data-overlay-portal="modal"]` sits atop the stack, so `Escape` and outside dismissal close only that topmost confirmation modal while preserving the underlying sheet and draft until confirmation finishes.
 
 ---
 
@@ -1016,23 +1206,78 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 
 ## StoryPlanStrip
 
-**File:** `chat/sidechat/StoryPlanStrip.tsx` — the chat column's story-plan row (DR-11): the active branch's plan as a compact, constant-height strip pinned above the message list, mounted as the first child of `PlayModeChatPane` (so the desktop surface and the mobile «Chat» pane share it).
+**File:** `chat/sidechat/StoryPlanStrip.tsx` — the RP chat column's story-plan curtain entry (DR-11, reworked in Wave 4 DK-13c–DK-15): mounted inside `PlayModeChatPane`'s absolute top overlay (`z-30`) so desktop and mobile «Chat» share one entry without reflowing the transcript, while `PlayMode` forwards the strip's measured collapsed height as `MessageList`'s `topInset` and supplies `--story-curtain-available-height`.
 
-- Composition, not a fork: a thin mount of the shared `AgentPlanSection` in curtain presentation — the SAME `useAgentPlan` chatBranch cache, editor modal and revert write the sidechat pane uses — plus the strip's own extras: no editor button in the collapsed row, the goal tracker's manual check («Check now», `story_plan_check_now`) through the panel's `headerActionsBefore` slot, and the call-director button through the `actions` slot (disabled while a sidechat turn streams).
-- Renders NOTHING while the active branch's plan is empty (without a plan the chat pane is byte-identical); after the last event completes the strip stays with the done label (A8).
-- The row refreshes the plan entry (`refreshAgentPlan`) whenever the chat's objective state changes in the snapshot — the server's follow-back writes completed statuses into the plan, and the re-GET is how the row learns the next event (no second fetch path, no second objective derivation).
-- Passed-check flash (R4): a goal-status transition of the plan's current event IS «the check passed this event» (the projection copies ids 1:1), so the strip shows the passed label on the success tint for ~6 s (`STORY_PLAN_FLASH_MS`), then the next event — no toast.
-- The call-director default handler runs the `callDirector` store action (open + optional profile switch + one queued message, DR-12); `onCallDirector` stays an override for tests.
+- Visibility gates solely on `activeChat.insightsConfig.storyPlanEnabled` (opt-in Chat additions toggle in `InsightsPanel`, auto-enabled on `story-plan`/`story-deck` proposal Accept): disabled chats render nothing, while enabled empty chats mount the centered handle and expose all three tabs plus manual creation without requiring a director.
+- Centered bounded `780px` curtain (`glass-blur-under` + `bg-glass-bg`, `rounded-b-2xl`) with pinned `StoryCurtainTabs` above one shared `ScrollArea` body; the collapsed handle pill doubles as pointer/keyboard resize grab (`useStoryCurtainResize`, `vt.story-curtain.height`, 6px drag threshold suppressing trailing click), has no outside-click close, and scopes `Escape` through `getTopmostOverlayPortal()` so portaled modals/confirms always dismiss before the curtain.
+- Events tab hierarchy: collapsible `<details>` premise disclosure, vertical timeline with accent ring on the current event, three `CustomTooltip` `Ic.*` actions inside the current event heading row (manual objective check `Ic.regen`, plan editor `Ic.edit`, universal `callDirector` `Ic.film`), optional card-origin suit badge (`Ic.cards` + localized suit label) on card-backed events, and a compact card icon on the collapsed pill when the active event carries `cardSuit` and no flash is active.
+- Refreshes the plan entry (`refreshAgentPlan`) when the chat's objective state changes in the snapshot, with mutually exclusive ~6 s (`STORY_PLAN_FLASH_MS`) flashes for passed checks (`before:bg-success-dim`) and clock-promoted dated events (`before:bg-accent-dim`, `story_cal_flash_promoted`).
+- `AgentPlanEditorModal` tracks baseline/dirty state with `ConfirmCloseModal` on dirty close/Escape, top-layer `Escape` isolation, and remote-refresh reconciliation (syncs when clean, preserves local edits with a notice and explicit apply action when dirty).
+
+---
+
+## StoryDeckView
+
+**File:** `shared/agent-plan/StoryDeckView.tsx` — the story curtain's DECK tab body (DK-6/DK-7/DK-16, extended for two-mode Events/Tarot in Wave 5 DK-22b, mounted by `AgentPlanSection` when the tab strip selects it; data layer in [frontend](./frontend.md#agent-plan-mechanic)).
+
+- Renders an inner `SegmentedControl` mode switcher (`Events` / `Tarot`) above the deck body (including empty states); switching to Tarot lazily seeds the localized 22 Major Arcana preset via `useStoryDeck.setMode`.
+- Events toolbar carries the title/count (desktop), the independent `#2` Playing / `#3` Engraved `SegmentedControl` appearance switcher (`useStoryCardStyleStore`), draw-random (`story_deck_draw_random`), and refill-from-director (`story_deck_call_director` / short key on phone).
+- Tarot toolbar carries the `22 Major` / `78 Full` preset `SegmentedControl`, the same `#2`/`#3` style switcher, `NumberInput` draw count (default `3`), Draw N button opening `StoryTarotDrawDialog`, director suggestion call (`story_tarot_call_director_message`), and a dynamic suit filter `SegmentedControl` when multiple arcana/suit groups exist.
+- Both modes share the responsive CSS Grid (`grid-cols-[repeat(auto-fill,minmax(min(100%,calc(var(--ui-fs)*11.5)),1fr))] max-md:grid-cols-2`) of `--ui-fs`-scaled `StoryCardFace` / `StoryTarotCardFace` cards with staged badges and a matching dashed add-card tile.
+- Surfaces honest `isLoading` and `error` + `retry` states via `useStoryDeck`; empty states render tilted bespoke `StoryCardBack` artwork, director refill call (disabled while streaming), and manual card creation without requiring a director.
+
+---
+
+## StoryCard
+
+**File:** `shared/agent-plan/StoryCard.tsx` + `story-card-artwork.tsx` — Event and Tarot card faces, bespoke WebP backs, and artwork (DK-6/DK-16 + Wave 5 DK-22b).
+
+- Exported `STORY_CARD_SURFACE_CLS` is the single source of opaque cardstock chrome across all themes for both appearances: `#2` Playing (default, warm ivory cardstock with five high-contrast suit inks) and `#3` Engraved (dark slate cardstock with antique gold double hairline frame and five bespoke thin-line SVG engravings in `story-card-artwork.tsx` keyed exhaustively to `StoryCard["suit"]` with Roman indices `I`–`V`).
+- `STORY_CARD_SUIT_META` is the single suit derivation (`threat` / `encounter` / `discovery` / `mystery` / `change` → i18n label key, glyph, theme token tones, playing ink, and Roman numeral) shared across card faces, `StoryCardDialog`, `StoryCardsPendingChip`, `message-meta/story-cards.tsx`, `AgentPlanPanel` card badges, and `StoryCalendarView`.
+- `StoryTarotCardFace` renders the 27 bundled Gothic-arch WebP engravings (`/story-cards/*.webp`, CSS-tinted crimson for `#2` and antique gold for `#3`), localized pips, `staged`/`selected` states, and names-only titles; `StoryCardBack` renders `/story-cards/back-{playing,engraved}.webp` across `sm`, `grid`, and `big` sizes.
+- `StoryCardFace` isolates its stacking context (`isolate`), centers the suit header and `font-body` title while keeping card prose left-aligned, scales grid faces with `--ui-fs`, clamps `sm` proposal previews to two lines, and marks model text `translate="yes"`.
+
+---
+
+## StoryCardDialog & StoryTarotDrawDialog
+
+**Files:** `shared/agent-plan/StoryCardDialog.tsx`, `story-card-dialog-surface.tsx`, `story-tarot-card-dialog-surface.tsx`, and `StoryTarotDrawDialog.tsx` — unified single-card surface across Event (`proposal`, `view`, `new`, `draw`) and Tarot (`tarot-card`, `tarot-new`, `tarot-proposal`) modes plus the multi-card Tarot draw overlay (DK-17b–DK-19, Wave 5 DK-22b).
+
+- Single cards render only the painted card surface (desktop `Modal` with `onOpenAutoFocus` ↔ phone `BottomSheet appearance="card" dirty={dirty}`): primary big-emblem click stages/unstages the card for the next RP reply (`stageCard`/`unstageCard`), while Event cards expose a secondary bottom-bar «Send to story plan» trigger (`playToPlan` + 409 `StoryDeckForeignGoalsError` confirm + Events tab switch).
+- `StoryTarotDrawDialog` renders a responsive multi-card Tarot spread (`Modal` with `modalPanelCls` on desktop ↔ `BottomSheet` on phone) with per-card selection toggles, «Show backs / Reveal cards» flip control, local unique redraw, zero-write «Return to deck», and «Apply (N)» staging all selected Tarot cards.
+- All confirmations (`ConfirmCloseModal` for dirty close, `DestructiveConfirmModal` for inline discard, remove, and 409 foreign-goals retry) mount once above the shells with `getTopmostOverlayPortal()` top-layer `Escape` isolation.
+
+---
+
+## StoryCardsPendingChip & User Message-Meta Chip
+
+**Files:** `chat/StoryCardsPendingChip.tsx` and `chat/message-meta/story-cards.tsx` (Wave 5 DK-22c).
+
+- `StoryCardsPendingChip` docks inside `PlayMode`'s shared launcher bar beside `DicePanel` and `ExperienceLauncher`, returns `null` with zero fetches when `storyPlanEnabled` is off or `staged` is empty, and opens a desktop Radix `Popover` / mobile `BottomSheet` listing armed Event & Tarot cards with kind/suit badges, per-card `×` removal, and «Clear all».
+- `message-meta/story-cards.tsx` registers `story-cards` (`order: 7`, `roles: ["user"]`) via `message-meta/badges.tsx` and renders frozen `ctx.storyCards` snapshots (populated from `PendingUserMessage` while streaming and `MessageDto.storyCards` after commit) in a read-only desktop `Popover` / mobile `BottomSheet`.
+
+---
+
+## StoryCalendarView
+
+**File:** `shared/agent-plan/StoryCalendarView.tsx` + `story-calendar-dnd.tsx` — adaptive story curtain CALENDAR tab body (DK-9/DK-18, plus post-DK-18 unassign & cross-slot DnD).
+
+- Header renders the scene record's date label verbatim in the RP font, day/part line, and «→ Next» / «+1 day» controls writing through `editSceneAction` (`nextStoryDayPart` / `addStoryDay`), guarded by a shared concurrency write lock (`writingRef`/`writing`) alongside assign and unassign.
+- Desktop renders a fluid grid (`minmax(88px, auto) repeat(N, minmax(128px, 1fr))` inside `ScrollArea`, `min-h-[48px]` blank rows, `sticky left-0` capitalized part labels + glyphs, accent ring on current cell, muted past fill, measured DOM `offsetLeft`/`offsetWidth` scroll-to-today, Radix `Popover` assign); mobile (`useIsMobile`) renders a vertical day-agenda with today at top, collapsible past-days summary, full-width part rows, and `ActionSheet` assign.
+- Dated chips show optional card-origin `Ic.cards` icon when `task.cardSuit` is set, open `AgentPlanEditorModal` focused on that event without closing the curtain, offer 1-click `×` unassign (`story-cal-unassign`), and support cross-slot `@dnd-kit/core` drag-and-drop through companion module `story-calendar-dnd.tsx` (`StoryCalendarDndContext`, `DroppableCalendarSlot`, `DraggableCalendarChip` with whole-chip drag on desktop and touch handle on phone, `DraggableUndatedItem`, `DroppableUndatedSection`).
+- Below the grid/agenda, undated events render as clickable rows (`story-cal-undated-item`) opening the plan editor in place and acting as drag sources/drop targets for unassigning.
+- Off state (no marked day field in the chat's scene schema) adds `STORY_CLOCK_SCENE_FIELDS` through `updateInsightsConfigAction` and enables Scene Tracker when off; the streaming `locked` prop disables all clock, assign, unassign, and drag mutations.
 
 ---
 
 ## Sidechat proposal cards
 
-**Files:** `chat/sidechat/ObjectiveProposalCard.tsx` (source), `StoryPlanProposalCard.tsx` (fork #1, DR-10a), `TrackerSceneProposalCard.tsx` (fork #2, DR-10b) — the review cards for the sidechat's three record proposals, registered in the sidechat host's `recordProposalRenderers` (`objective`, `story-plan`, `tracker-scene`).
+**Files:** `chat/sidechat/ObjectiveProposalCard.tsx` (source), `StoryPlanProposalCard.tsx` (fork #1, DR-10a), `TrackerSceneProposalCard.tsx` (fork #2, DR-10b), `StoryDeckProposalCard.tsx` (fork #4, DK-8/DK-13b/DK-18) — the review cards for the sidechat's record proposals, registered in the sidechat host's `recordProposalRenderers` (`objective`, `story-plan`, `tracker-scene`, `story-deck`; the Director message pair shares `director-message-proposal-card.tsx`).
 
-- The Objective card is the fork source: it is itself fork #1 of the shell's `RecordProposalFallbackCard`, carries the fork count (`forks: 2`) in its header, and each fork's header carries its own correspondence map (the house fork rule).
-- The StoryPlan card shows the model's summary, the proposed events as a pure diff by id against the stored branch plan (new / changed / removed markers, the current event's body), the goals-replacement warning only when Accept will replace goals not from the plan, and the auto-check toggle (only while the tracker's frequency is 0, off by default, sent with Accept).
+- The Objective card is the fork source: it is itself fork #1 of the shell's `RecordProposalFallbackCard`, carries the fork count (`forks: 4`) in its header, and each fork's header carries its own correspondence map (the house fork rule).
+- The StoryPlan card shows the model's summary, the proposed events as a pure diff by id against the stored branch plan (new / changed / removed markers, the current event's body), the goals-replacement warning only when Accept will replace goals not from the plan, and the auto-check toggle (only while the tracker's frequency is 0, off by default, sent with Accept); Accept refreshes the active chat snapshot (`fetchChatAction`) so auto-enabled `storyPlanEnabled: true` appears immediately.
 - The TrackerScene card shows the generated scene half through the shared `TrackerTemplateSchemaPreview` — the objective half never rides it (goals come from the plan).
+- The StoryDeck card renders proposed Event cards (`StoryCardFace size="sm"`) or Wave 5 Tarot cards (`StoryTarotCardFace size="sm"` + Tarot badge) as a responsive `ScrollArea` fan of clickable buttons (vertical wrap on desktop, horizontal scroll on phone) opening shared `StoryCardDialog` in read-only `proposal` / `tarot-proposal` preview mode without triggering `GET /deck`; Accept resolves through the shared apply route, calls `refreshStoryDeck`, and refreshes the chat snapshot via `fetchChatAction` so auto-enabled `storyPlanEnabled: true` surfaces without reloading.
 - The Objective card itself gained a plan mode (R3): while the active branch plan has events it retitles («New story-plan event», «will go next, after …») and Accept inserts the goal as the next plan event; with no plan events it is exactly the original goal card.
 
 ---
@@ -1056,3 +1301,20 @@ Owns the 6 px `col-resize` drag line (GalleryViewer mousedown → window mousemo
 - **Interactive (trailing awaiting ask):** the question, option chips (click = answer), the single `recommended` chip accent-highlighted with a star marker (defensively only when it is actually one of `options`), a free-text `AutoTextarea` with Enter-submit, and a skip button. Submitting goes through the controller's `handleAnswer` → the stream endpoint in answer mode — the answer resumes the same logical turn (no user row is ever appended).
 - **Read-only states:** answered (shows the answer text), skipped (muted skip label), expired/unanswered (a later activity superseded this ask — rendered muted, non-interactive).
 - State comes from the activity's `ask` payload (`{ question, options?, recommended?, status, answer? }`), produced identically by live SSE ingestion and persisted hydration (the parity parsers in the turn store are the guarantee).
+
+## ReasoningEffortControl
+
+**File:** `settings/provider/reasoning-effort-control.tsx` — the seven-choice reasoning-effort renderer (`auto / off / lowest / low / medium / high / max`), derived from the domain `REASONING_EFFORT` scale order — one label mapping, no hand-written option list and no second derivation.
+
+- Uses the shared `SegmentedControl` with `mobileSelect`: wrapping radio pills on desktop, the shared dropdown on phone — the canonical dual-mode shape, not an inline fork.
+- Controlled component (`value` / `onChange` with the VT scale id); a stored value outside the scale is rendered as-is, never silently normalized to Auto.
+- No metadata/protocol visibility gate by design: all choices stay available for an unknown model and Off is always reachable (owner ruling). `ProviderSamplerPanel` mounts it on a full grid row (both existing modal consumers) with no sampler-enable or capability gate.
+
+## ModelCatalogSettingsBlock
+
+**File:** `settings/model-catalog-settings-block.tsx` — the model-catalog block in Settings → Network, self-registered at boot (`main.tsx` → `registerModelCatalogSettingsBlock()`) into `NETWORK_SETTINGS_ORDER.modelCatalog`, between Proxies and desktop-only Mobile access.
+
+- Layout budget assumes RU at 26 px UI text: vertical heading/description/action/status stack, two shared `Toggle` rows (auto-refresh, use default proxy) and one labelled two-choice wrapping `SegmentedControl` (fallback direction lower/higher) with normal-whitespace labels — copy wraps instead of truncating.
+- Manual Load/refresh button with loading state; `role="status" aria-live="polite"` carries timestamp/count/retained-snapshot facts, `role="alert"` carries errors. A request error does not clear the retained snapshot and leaves the retry button enabled — the owned service coalesces admitted operations.
+- Preferences persist through the real `patchUiSettingsAction` (BootstrapData `uiSettings`); the default-proxy state comes from `useNetworkDefaultProxy()` (AppShell's `NetworkSettingsContext`) — there is no second proxy cache.
+- On mount it leases the store's shared notice connection (`connect()` from `model-oracle-store`); the lease is released on unmount and the last lease closes the EventSource. `registerModelCatalogSettingsBlock({ store })` is the registration export with an injectable store for tests.

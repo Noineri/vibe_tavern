@@ -15,6 +15,10 @@ const DICE_CONFLICT_CODES = new Set(["stale_revision", "unresolved_choose"]);
 // attachment moved under us. Disjoint from DICE_CONFLICT_CODES.
 const EXPERIENCE_CONFLICT_CODES = new Set(["not_found", "already_bound", "stale_queue", "stale_session"]);
 
+// Wave 5 (DK-22c) Story card bind conflict codes carried on DiceApiError (HTTP
+// 409) or ProviderStreamError (SSE error event).
+const STORY_CARD_CONFLICT_CODES = new Set(["stale_revision", "cards_not_found"]);
+
 /** Extract the dice commit-conflict code from either send-mode error: non-stream
  *  throws {@link DiceApiError} (HTTP 409 body `error.details.code`), stream
  *  throws {@link ProviderStreamError} (SSE error event `code`). */
@@ -29,6 +33,12 @@ export function diceConflictCode(error: unknown): string | undefined {
 export function experienceConflictCode(error: unknown): string | undefined {
   const code = error instanceof DiceApiError || error instanceof ProviderStreamError ? error.code : undefined;
   return code !== undefined && EXPERIENCE_CONFLICT_CODES.has(code) ? code : undefined;
+}
+
+/** Extract the story-card bind-conflict code from either send-mode error (Wave 5). */
+export function storyCardConflictCode(error: unknown): string | undefined {
+  const code = error instanceof DiceApiError || error instanceof ProviderStreamError ? error.code : undefined;
+  return code !== undefined && STORY_CARD_CONFLICT_CODES.has(code) ? code : undefined;
 }
 
 /** Typed attachment-gate failures (vision / voice transcribe). Non-stream

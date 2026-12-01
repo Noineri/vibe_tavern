@@ -30,11 +30,13 @@ export const SERVICE_PROMPT_ASSET_FILES: Record<ServicePromptFieldKey, string> =
   skill: "skill-ai-prompt.md",
   // summary (1)
   summary: "summary-ai-prompt.md",
-  // insights (4)
+  // insights (6)
   objective_generate: "objective-generate.md",
   objective_generate_goals: "objective-generate-goals.md",
   objective_check: "objective-check.md",
   scene_generate: "scene-generate.md",
+  story_event_cards: "story-event-cards.md",
+  story_tarot: "story-tarot.md",
   // bases (12)
   coauthor_base: "coauthor/base.md",
   coauthor_summary: "coauthor/summary.md",

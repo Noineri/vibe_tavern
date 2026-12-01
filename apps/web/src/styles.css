@@ -6,6 +6,7 @@
 @import "./themes/mystic-dawn.css";
 @import "./themes/light-lava.css";
 @import "./themes/dark-lava.css";
+@import "./components/chat/chat-rail-layout.css";
 
 /* ─── Font faces ─── */
 @font-face {
@@ -183,8 +184,6 @@ html,body{height:100%;background:var(--page-bg, var(--bg));color:var(--t1);overf
    stacking context above the canvas so app content shines over the lamp, while
    portaled modals/toasts (body children, z>=40) still stack above both. */
 #root{position:relative;z-index:1}
-::-webkit-scrollbar{width:3px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:var(--border2);border-radius:2px}
-
 /* ── Sidebar icon button ── */
 .iBtn{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:5px;cursor:pointer;color:var(--t3);transition:background .1s,color .1s;flex-shrink:0}
 .iBtn:hover{background:var(--s2);color:var(--t1)}
@@ -246,7 +245,10 @@ html,body{height:100%;background:var(--page-bg, var(--bg));color:var(--t1);overf
 .md-del{text-decoration:line-through;color:var(--t3)}
 
 /* ── Links ── */
-.md-link{color:var(--accent-t);text-decoration:underline;text-underline-offset:2px;text-decoration-color:color-mix(in srgb, var(--accent-t) 40%, transparent);transition:text-decoration-color .15s,color .15s}
+/* Long URLs wrap anywhere so a link never pushes its paragraph (and the host) wider
+   than the viewport; `anywhere` (not break-word) counts the break opportunities
+   toward min-content sizing, so the paragraph itself stops growing (owner fix). */
+.md-link{color:var(--accent-t);text-decoration:underline;text-underline-offset:2px;text-decoration-color:color-mix(in srgb, var(--accent-t) 40%, transparent);transition:text-decoration-color .15s,color .15s;overflow-wrap:anywhere}
 .md-link:hover{color:var(--accent);text-decoration-color:var(--accent)}
 
 /* ── Task-list checkboxes ── */
@@ -590,13 +592,99 @@ select option{padding:2px 6px}
   transform: translateZ(0);
 }
 
-/* Scrollable containers — hide scrollbar on mobile */
+/* Explicit native-chrome hiding on any viewport (including the transcript).
+   Both engines' rules are always paired: Firefox 153+ also accepts WebKit
+   selectors, so selector support no longer identifies the engine — never
+   drop one half of the pair (the CNR-8r residual audit keeps this the only
+   sanctioned native-chrome styling left in the host stylesheet). */
 .scrollbar-hide {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 .scrollbar-hide::-webkit-scrollbar {
   display: none;
+}
+
+/* ── Shared ScrollArea hover contract (CNR-8b) ──
+   Owner-approved visual system for every custom-chrome surface: the track is
+   an invisible absolutely positioned grab lane wider than the resting thumb
+   (probe B: elementFromPoint at lane center resolves to the lane), and the
+   thumb rests at 3px (`thin`) expanding to 5px only while the pointer is
+   inside the lane or a drag is held. Because the lane is a pure overlay and
+   only the thumb's cross-axis size changes, expansion is paint-only — the
+   viewport's clientWidth/clientHeight never change and no content reflows.
+   `regular` maps every budget to today's static 8px so unmigrated consumers
+   keep their exact appearance; themes may override any budget. */
+[data-scroll-area] {
+  --vt-scrollbar-lane: 8px;
+  --vt-scrollbar-thumb: 8px;
+  --vt-scrollbar-thumb-hover: 8px;
+}
+[data-scroll-area="thin"] {
+  /* Owner ruling 2026-11-02: the default lane is minimal (5px) — the lane is an
+     invisible overlay that intercepts pointer events over content at the scroll
+     edge, and wider defaults eat interactive content (right-aligned row
+     buttons). 5px > the 3px resting thumb, so the hit target still exceeds the
+     visible strip and never moves under the pointer; migration units may widen
+     this per surface via --vt-scrollbar-lane where the edge has no interactive
+     content. */
+  --vt-scrollbar-lane: 5px;
+  --vt-scrollbar-thumb: 3px;
+  --vt-scrollbar-thumb-hover: 5px;
+}
+/* The lane, not the 3px strip, is the real hit target; it must stay the same
+   width across hover/drag so the target never moves under the pointer. */
+[data-scroll-track][data-orientation="vertical"] { width: var(--vt-scrollbar-lane); }
+[data-scroll-track][data-orientation="horizontal"] { height: var(--vt-scrollbar-lane); }
+/* Thumb cross-size hugs the lane's outer edge (ms/mt auto), so expansion grows
+   toward the content and the resting 3px visual is unchanged from CNR-7. */
+[data-scroll-track][data-orientation="vertical"] > [data-scroll-thumb] { width: var(--vt-scrollbar-thumb); }
+[data-scroll-track][data-orientation="horizontal"] > [data-scroll-thumb] { height: var(--vt-scrollbar-thumb); }
+/* Only the cross axis transitions — the scroll-length axis stays under Base
+   UI's inline sizing so overscroll/per-frame feedback is never smoothed. */
+[data-scroll-track][data-orientation="vertical"] > [data-scroll-thumb] { transition: width 120ms ease-out; }
+[data-scroll-track][data-orientation="horizontal"] > [data-scroll-thumb] { transition: height 120ms ease-out; }
+/* Hover drives real pointers only: touch devices never get a sticky simulated
+   :hover that would leave a 5px thumb after a tap (Wave 7 rule 10). */
+@media (hover: hover) {
+  [data-scroll-track][data-orientation="vertical"]:hover > [data-scroll-thumb] { width: var(--vt-scrollbar-thumb-hover); }
+  [data-scroll-track][data-orientation="horizontal"]:hover > [data-scroll-thumb] { height: var(--vt-scrollbar-thumb-hover); }
+}
+/* Base UI 1.9.0 has no dragging state (see scroll-area.tsx), so the component
+   mirrors its drag lifecycle as data-dragging: the expanded thumb holds
+   through the drag until release even if the pointer leaves the lane. */
+[data-scroll-track][data-orientation="vertical"][data-dragging] > [data-scroll-thumb] { width: var(--vt-scrollbar-thumb-hover); }
+[data-scroll-track][data-orientation="horizontal"][data-dragging] > [data-scroll-thumb] { height: var(--vt-scrollbar-thumb-hover); }
+@media (prefers-reduced-motion: reduce) {
+  /* [data-orientation] matches the base transition rules' specificity — the
+     earlier bare [data-scroll-track] > thumb override lost the cascade and the
+     120ms transition survived reduce (found in the CNR-8q/8r browser batch). */
+  [data-scroll-track][data-orientation] > [data-scroll-thumb] { transition: none; }
+}
+
+/* Phone-sized viewports and touch-first tablets: hide chrome, not scrolling.
+   Native textareas keep their scrollbar; every DOM lane hides EXCEPT the
+   composer family's (owner ruling 2026-11-02, CNR-8n rider on CNR-8o: on
+   phones hide everything except the composer — `data-scroll-composer` is set
+   only by the composer seams, so flipped form fields hide like every other
+   lane). Hiding only native chrome cannot hide a DOM track.
+   CSS responds to open-surface resizes without remounting editors or lists. */
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  /* Stylesheet-owned phone-policy signal (CNR-8r): ExperienceFrame reads this
+     root custom property as the host scrollbar-visibility verdict for the
+     opaque-origin frame documents (unset/empty at desktop widths). It lives
+     in THIS block so the signal and the hiding below stay in lockstep by
+     construction — computed `scrollbar-width` stopped being a reliable verdict
+     once the host went custom-chrome-only (the global native fallback is
+     gone, so custom-only native suppression reads `none` on desktop too). */
+  :root { --vt-hide-content-scrollbars: 1; }
+  :where(:not(textarea)) { scrollbar-width: none; }
+  :not(textarea)::-webkit-scrollbar { display: none; }
+  [data-scroll-area]:not([data-scroll-composer]) > [data-scroll-track],
+  [data-scroll-area]:not([data-scroll-composer]) > [data-scroll-corner] {
+    display: none;
+    pointer-events: none;
+  }
 }
 
 /* ── CodeMirror widget buffer (Firefox-only bug fix) ──

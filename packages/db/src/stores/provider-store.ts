@@ -1,8 +1,12 @@
 import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_PROFILE_GENERATION_DEFAULTS, type CoauthorTransport, type GenerationMode, type StoredProviderProfileRecord, type ProviderProxyMode, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderGenerationFormat, type PhraseRepPen, type ThinkingMode } from '@vibe-tavern/domain';
 import { and, asc, eq, sql } from 'drizzle-orm';
+import type { ModelCapabilities } from '@vibe-tavern/domain';
 import { providerProfiles, cachedModels, providerModelFavorites, providerModelSettings } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
+import { mapCachedModelRow, type CachedModel } from './provider-cache-row.js';
+
+export type { CachedModel } from './provider-cache-row.js';
 
 /** Safe JSON parse that returns [] on missing/invalid data (handles pre-migration state). */
 function safeParseJson<T>(value: string | null | undefined): T {
@@ -18,16 +22,6 @@ function safeParseJson<T>(value: string | null | undefined): T {
  * Uses plain `string` IDs (brands are applied at the API boundary).
  */
 export type ProviderProfile = StoredProviderProfileRecord;
-
-export interface CachedModel {
-  id: string;
-  providerProfileId: string;
-  modelSlug: string;
-  modelName: string;
-  contextLength: number | null;
-  capabilities: { reasoning?: boolean; tools?: boolean; vision?: boolean };
-  fetchedAt: string;
-}
 
 export interface FavoriteModel {
   id: string;
@@ -129,7 +123,7 @@ export interface CachedModelData {
   modelSlug: string;
   modelName: string;
   contextLength?: number | null;
-  capabilities?: { reasoning?: boolean; tools?: boolean; vision?: boolean };
+  capabilities?: ModelCapabilities;
 }
 
 export interface FavoriteModelData {
@@ -521,7 +515,7 @@ export class ProviderStore {
       .from(cachedModels)
       .where(eq(cachedModels.providerProfileId, providerId))
       .all();
-    return rows.map((row) => this.mapCachedModelRow(row));
+    return rows.map(mapCachedModelRow);
   }
 
   // ─── Favorite models ───────────────────────────────────────────────────────
@@ -749,23 +743,6 @@ export class ProviderStore {
       generationFormat: parseGenerationFormat(row.generationFormatJson),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
-    };
-  }
-
-  private mapCachedModelRow(row: typeof cachedModels.$inferSelect): CachedModel {
-    const parsed = JSON.parse(row.capabilitiesJson) as { thinking?: boolean; reasoning?: boolean; tools?: boolean; vision?: boolean };
-    return {
-      id: row.id,
-      providerProfileId: row.providerProfileId,
-      modelSlug: row.modelSlug,
-      modelName: row.modelName,
-      contextLength: row.contextLength,
-      capabilities: {
-        ...(parsed.reasoning !== undefined ? { reasoning: parsed.reasoning } : parsed.thinking !== undefined ? { reasoning: parsed.thinking } : {}),
-        ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
-        ...(parsed.vision !== undefined ? { vision: parsed.vision } : {}),
-      },
-      fetchedAt: row.fetchedAt,
     };
   }
 

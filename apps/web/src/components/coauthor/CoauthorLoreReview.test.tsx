@@ -19,10 +19,12 @@ useDomEnv();
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 
+let TooltipProvider: typeof import("../shared/Tooltip.js").TooltipProvider;
 let CoauthorLoreReview: typeof import("./CoauthorLoreReview.js").CoauthorLoreReview;
 
 beforeAll(async () => {
 	({ render, fireEvent } = await import("@testing-library/react"));
+	({ TooltipProvider } = await import("../shared/Tooltip.js"));
 	({ CoauthorLoreReview } = await import("./CoauthorLoreReview.js"));
 });
 
@@ -93,7 +95,7 @@ function renderReview(overrides: Partial<Parameters<typeof CoauthorLoreReview>[0
 		labels,
 		...overrides,
 	};
-	const result = render(<CoauthorLoreReview {...props} />);
+	const result = render(<TooltipProvider><CoauthorLoreReview {...props} /></TooltipProvider>);
 	return { ...result, onToggleLorebook, onToggleEntry, bundle: b };
 }
 
@@ -105,6 +107,16 @@ describe("CoauthorLoreReview — rendering (CTX-L3)", () => {
 		expect(getByText("global")).toBeTruthy();
 		expect(getByText("Char Lore")).toBeTruthy();
 		expect(getByText("entity")).toBeTruthy();
+	});
+
+	it("rides the shared thin scroll lane with the flex share on the root (CNR-8p)", () => {
+		const { container } = renderReview();
+		const lane = container.querySelector('[data-scroll-area="thin"]');
+		expect(lane).toBeTruthy();
+		expect((lane as HTMLElement).className).toContain("flex-1");
+		// Book/entry cards ride inside the lane's viewport; the gap-2 rhythm
+		// + px-3 py-2 padding scroll with the cards on the content element.
+		expect(lane!.querySelector("[data-scroll-viewport]")?.textContent).toContain("World Lore");
 	});
 
 	it("renders entry title, content, primary + secondary key chips, and the constant badge", () => {
@@ -248,13 +260,17 @@ describe("CoauthorLoreReview — parent-dependency (CTX-L3)", () => {
 		});
 		// The e1 entry card carries opacity-50 when its parent is deselected.
 		expect(container.textContent).toContain("Eldoria");
-		// Smoke-test the dimming class is applied somewhere on the entry card:
-		// find the entry card div (contains "Eldoria") and check opacity-50.
 		const entryCard = Array.from(container.querySelectorAll("div")).find((d) =>
-			d.textContent?.includes("Eldoria") && d.textContent?.includes("always-on") === false,
+			d.classList.contains("opacity-50")
+			&& d.textContent?.includes("Eldoria")
+			&& d.textContent?.includes("always-on") === false,
 		);
-		// The entry card itself or an ancestor carries opacity-50; assert it exists.
-		expect(entryCard).toBeTruthy();
+		expect(entryCard).toBeDefined();
+		// Contrast: the entry whose parent lb2 IS selected does not carry opacity-50.
+		const selectedEntryDimmed = Array.from(container.querySelectorAll("div")).find((d) =>
+			d.classList.contains("opacity-50") && d.textContent?.includes("Vex's Fear"),
+		);
+		expect(selectedEntryDimmed).toBeUndefined();
 	});
 });
 
@@ -292,4 +308,25 @@ describe("CoauthorLoreReview — edit badge (CE-B2)", () => {
 		// No proposed parent checkbox exists; the entry is independently selectable.
 		expect((getByRole("checkbox") as HTMLButtonElement).disabled).toBe(false);
 	});
+});
+
+it("shows a clipped persisted lorebook id in a measured tooltip", async () => {
+  const scrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+  const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(HTMLElement.prototype, "scrollWidth", { configurable: true, get: () => 300 });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 100 });
+  try {
+    const b: CoauthorLoreBundle = { lorebooks: [], entries: [{ id: "ePersisted", lorebookId: "lb_existing", title: "Cross-turn edit", content: "Updated prose", keys: [], secondaryKeys: [], constant: false, position: "before_char", depth: 4, enabled: true, mode: "edit", parentMode: "persisted" }] };
+    const view = renderReview({ bundle: b, ...allSelected(b) });
+    const value = view.getByText("lb_existing");
+    expect(value.className).toContain("truncate max-w-[16rem]");
+    fireEvent.pointerMove(value, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("lb_existing");
+    view.unmount();
+  } finally {
+    if (scrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", scrollWidth);
+    else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+    if (clientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth);
+    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+  }
 });

@@ -6,7 +6,8 @@
  * into their generateText() / streamText() call.
  *
  * When `customSamplers` is false, only basic params (temperature, maxOutputTokens,
- * stopSequences, seed, reasoningEffort) are sent to the provider. All advanced
+ * stopSequences, seed) are sent to the provider. Reasoning effort is serialized
+ * separately at SDK model acquisition (reasoning-effort-model.ts). All advanced
  * sampler fields (topP, topK, minP, topA, typical/tfs, mirostat, DRY/XTC,
  * penalties) are skipped so the provider uses its own defaults.
  *
@@ -40,9 +41,6 @@ export interface SamplerConfig {
   presencePenalty?: number;
   seed?: number;
   topK?: number;
-  /** SDK-neutral effort enables provider-native thinking. Anthropic 4.5/4.6
-   *  effort-only models instead use providerOptions to preserve sampling. */
-  reasoning?: "low" | "medium" | "high";
   providerOptions?: Record<string, Record<string, JSONValue>>;
 }
 
@@ -209,22 +207,12 @@ export function buildNovelaiOrder(
   return order;
 }
 
-/** Map the stored reasoning-effort value onto the concrete levels the SDK
- *  accepts. Only low/medium/high map 1:1; "auto" (the profile default) and
- *  any empty/unknown value send NOTHING — no `reasoning` key and no
- *  providerOptions — so the provider applies its own default and the request
- *  stays byte-identical to a profile that never touched the control. */
-function mapReasoningEffort(effort: string | null | undefined): "low" | "medium" | "high" | undefined {
-  return effort === "low" || effort === "medium" || effort === "high" ? effort : undefined;
-}
-
 /**
  * Build the sampler config for a given provider profile.
  *
- * `requestModel` is the model id actually used for THIS call (the executors'
- * `input.model`) — required for model-family-sensitive routing (Anthropic
- * effort vs thinking budget). Omitted, it degrades to the conservative
- * path (never sends a body an older model would reject).
+ * The optional `_requestModel` parameter is retained for caller compatibility
+ * while MCE-4c1 threads model-scoped reasoning snapshots directly at model
+ * acquisition (`reasoning-effort-model.ts`).
  *
  * Returns an object that can be spread directly into generateText() / streamText().
  * Routes each sampler field to either native AI SDK params or providerOptions
@@ -238,7 +226,7 @@ function mapReasoningEffort(effort: string | null | undefined): "low" | "medium"
  */
 export function buildSamplerConfig(
   profile: StoredProviderProfileRecord,
-  requestModel?: string,
+  _requestModel?: string,
 ): SamplerConfig {
   const providerType = normalizeProviderType(profile.providerPreset);
   const caps = resolveSamplerCapabilities(profile.providerPreset, providerType);
@@ -340,11 +328,6 @@ export function buildSamplerConfig(
         }
       }
 
-      // reasoningEffort — gated by capabilities
-      if (can("reasoningEffort") && profile.reasoningEffort != null) {
-        providerOpts.reasoningEffort = profile.reasoningEffort;
-      }
-
       // Unsloth Studio: map showReasoning -> enable_thinking (Unsloth-specific body field
       // consumed by the underlying llama-server). Forwarded via providerOptions.unsloth.
       if (providerType === PROVIDER_TYPE.unsloth) {
@@ -367,46 +350,23 @@ export function buildSamplerConfig(
 
     // -- Anthropic ------------------------------------------------------------
     case PROVIDER_TYPE.anthropic: {
-      // Native topK (gated); no frequencyPenalty, presencePenalty, or seed
+      // Native topK (gated); no frequencyPenalty, presencePenalty, or seed.
+      // Reasoning effort/thinking policy lives in reasoning-effort-model.ts.
       if (can("topK") && profile.topK != null) config.topK = profile.topK;
-      // On either/or models, effort alone must not enable thinking and drop
-      // sampling. All other models use the SDK's native reasoning mapping.
-      const effort = mapReasoningEffort(profile.reasoningEffort);
-      if (can("reasoningEffort") && effort != null) {
-        if (/opus-4-[5-6]|sonnet-4-[6-9]/i.test(requestModel ?? "")) {
-          config.providerOptions = { anthropic: { effort } };
-        } else {
-          config.reasoning = effort;
-        }
-      }
       break;
     }
 
     // -- Google (classic) ------------------------------------------------------
     case PROVIDER_TYPE.google: {
       // Only temperature, topP, maxOutputTokens, stopSequences (already set above).
-      // reasoningEffort -> SDK-neutral `reasoning` call setting: nothing reaches
-      // the model unless set here — @ai-sdk/google maps it to
-      // generationConfig.thinkingConfig (thinkingLevel on Gemini 3,
-      // thinkingBudget on 2.5).
-      const effort = mapReasoningEffort(profile.reasoningEffort);
-      if (can("reasoningEffort") && effort != null) config.reasoning = effort;
+      // Reasoning policy lives in reasoning-effort-model.ts.
       break;
     }
 
     // -- Google Interactions ---------------------------------------------------
     case PROVIDER_TYPE.googleInteractions: {
       // Only temperature, topP, maxOutputTokens, stopSequences (already set above).
-      // reasoningEffort -> providerOptions.google.thinkingLevel (request body
-      // generation_config.thinking_level): the Interactions language model in
-      // @ai-sdk/google NEVER reads the SDK-neutral `reasoning` call setting,
-      // so the effort must ride the providerOptions.google namespace that
-      // model documents for exactly this ("per-call options that the AI SDK
-      // doesn't natively expose live here" — googleInteractionsLanguageModelOptions).
-      const effort = mapReasoningEffort(profile.reasoningEffort);
-      if (can("reasoningEffort") && effort != null) {
-        config.providerOptions = { google: { thinkingLevel: effort } };
-      }
+      // Reasoning policy lives in reasoning-effort-model.ts.
       break;
     }
 

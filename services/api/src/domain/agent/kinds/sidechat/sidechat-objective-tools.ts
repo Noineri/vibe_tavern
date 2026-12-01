@@ -9,13 +9,14 @@
  * `domain/sidechat/sidechat-objective-proposal.ts`) are the only writers of
  * the tracker.
  *
- * The proposal `id` is the tool call's own `toolCallId` (the SDK hands it to
- * execute): one stable id shared by the persisted row and the route that
- * resolves it, with no second id space to keep in sync. `payload` is the
+ * Execute returns a provisional `id: toolCallId` for its local receipt.
+ * The generic stream assigns an independent review ID before SSE/persistence
+ * because provider IDs can repeat; cards resolve that review ID (legacy
+ * saved cards use their exact tool-row ID). `payload` is the
  * tool input verbatim (`{ description, reason? }` — `reason` omitted from
  * the payload when the model omitted it), `recordType: "objective"`,
  * `op: "create"`, `status: "pending"` — SC-13 renders this exact shape and
- * the review card's Accept/Reject posts back the `toolCallId`.
+ * the review card's Accept/Reject posts back its stable review reference.
  *
  * forks: 1 — `kinds/sidechat/sidechat-director-tools.ts` (DR-4a: the
  * director proposal tools clone this builder skeleton).

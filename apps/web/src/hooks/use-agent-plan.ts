@@ -18,12 +18,19 @@ export interface AgentPlanToolCall {
 interface AgentPlanCacheEntry {
   plan: AgentPlan;
   isLoading: boolean;
+  error: string | null;
   loaded: boolean;
   loadPromise: Promise<void> | null;
   listeners: Set<() => void>;
 }
 
 const cacheByOwner = new Map<string, AgentPlanCacheEntry>();
+
+function toLoadErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) return error.message;
+  if (typeof error === "string" && error.length > 0) return error;
+  return "Failed to load plan";
+}
 
 /** The per-owner cache key — the two union arms address different routes
  *  (script rows vs branch rows), so their entries never mix. */
@@ -40,6 +47,7 @@ function entryFor(owner: AgentPlanOwner): AgentPlanCacheEntry {
     entry = {
       plan: EMPTY_AGENT_PLAN,
       isLoading: false,
+      error: null,
       loaded: false,
       loadPromise: null,
       listeners: new Set(),
@@ -55,6 +63,7 @@ function notify(entry: AgentPlanCacheEntry): void {
 
 function replacePlan(entry: AgentPlanCacheEntry, plan: AgentPlan): void {
   entry.plan = plan;
+  entry.error = null;
   notify(entry);
 }
 
@@ -62,6 +71,7 @@ function loadPlan(owner: AgentPlanOwner, entry: AgentPlanCacheEntry): void {
   if (entry.loaded || entry.loadPromise) return;
   const key = ownerKey(owner);
   entry.isLoading = true;
+  entry.error = null;
   notify(entry);
   // SC-0i: each union arm reads its own route (script rows vs branch rows) —
   // a branch owner here is routed, never rejected (the SC-0h interim guard
@@ -74,10 +84,12 @@ function loadPlan(owner: AgentPlanOwner, entry: AgentPlanCacheEntry): void {
     .catch((error: unknown) => {
       // A failed GET (server down, transient 5xx) must not become an unhandled
       // rejection fired into whatever test/DOM context mounted the hook. The
-      // entry keeps the empty plan and stops loading (one attempt per owner
-      // per process — no retry storm); the panel stays hidden and the editor
-      // modal surfaces its own save errors. Logged for diagnosability,
+      // entry keeps the empty/prior plan, surfaces `error` honestly so callers
+      // never confuse failure with an empty plan, and stops loading (one
+      // attempt per owner per process — no retry storm until `retry` /
+      // `refreshAgentPlan` re-runs the GET). Logged for diagnosability,
       // mirroring the db store's defensive-parse logging.
+      entry.error = toLoadErrorMessage(error);
       console.error(`[use-agent-plan] failed to load the plan for '${key}':`, error);
     })
     .finally(() => {
@@ -174,6 +186,8 @@ export function parseAgentPlanToolResult(output: unknown): AgentPlanToolResult |
 export function useAgentPlan(owner: AgentPlanOwner | undefined): {
   plan: AgentPlan;
   isLoading: boolean;
+  error: string | null;
+  retry(): void;
   save(plan: AgentPlan): Promise<AgentPlan>;
   applyToolResult(toolCall: AgentPlanToolCall): void;
   applyToolResult(args: unknown, output: unknown): void;
@@ -197,6 +211,13 @@ export function useAgentPlan(owner: AgentPlanOwner | undefined): {
     current.listeners.add(listener);
     loadPlan(currentOwner, current);
     return () => { current.listeners.delete(listener); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  const retry = useCallback((): void => {
+    const currentOwner = ownerRef.current;
+    if (currentOwner === undefined) return;
+    refreshAgentPlan(currentOwner);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
@@ -227,5 +248,12 @@ export function useAgentPlan(owner: AgentPlanOwner | undefined): {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
-  return { plan: entry?.plan ?? EMPTY_AGENT_PLAN, isLoading: entry?.isLoading ?? false, save, applyToolResult };
+  return {
+    plan: entry?.plan ?? EMPTY_AGENT_PLAN,
+    isLoading: entry?.isLoading ?? false,
+    error: entry?.error ?? null,
+    retry,
+    save,
+    applyToolResult,
+  };
 }

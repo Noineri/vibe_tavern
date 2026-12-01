@@ -2,11 +2,12 @@
  * Pure hydration logic for provider profile → connection state.
  *
  * computeHydration:  profiles + current state → hydration plan  (no side effects)
- * applyHydration:    plan → patch store, persist vision model, probe  (all side effects)
+ * The plan's only consumer is use-provider-profiles' hydrateActiveProviderProfile,
+ * which applies it: patch connection state, load cached models, probe.
  *
- * Separating these makes the data path trivially testable and debuggable:
- *   • If visionModel is wrong after hydration, check computeHydration output.
- *   • If the DB write fails, check applyHydration.
+ * MCE-6a: hydration NEVER plans a vision-model write. Cached capability facts —
+ * even a newly enriched mixed list — must not assign a vision model by
+ * themselves; an explicit stored assignment passes through the patch untouched.
  */
 
 import type { ConnectionState } from "../components/layout/app-shell-types.js";
@@ -33,9 +34,6 @@ export interface HydrationPlan {
     capabilities?: { thinking?: boolean; tools?: boolean; vision?: boolean };
   }> | null;
 
-  /** Auto-detected vision model that should be persisted to DB. null = skip. */
-  autoWriteVision: { profileId: string; modelId: string } | null;
-
   /** Whether a network probe should be fired for this profile. */
   shouldProbe: boolean;
 }
@@ -53,7 +51,7 @@ export function computeHydration(
   const activeProfile = profiles.find((p) => p.isActive) ?? null;
 
   if (!activeProfile) {
-    return { profileId: null, connectionPatch: null, cachedModels: null, autoWriteVision: null, shouldProbe: false };
+    return { profileId: null, connectionPatch: null, cachedModels: null, shouldProbe: false };
   }
 
   const connectionPatch: Partial<ConnectionState> = {
@@ -85,19 +83,10 @@ export function computeHydration(
     streamResponse: activeProfile.streamResponse,
   };
 
-  // Cached models
+  // Cached models (capability facts feed badges and the vision editor only —
+  // MCE-6a: they never assign a vision model by themselves)
   const cached = activeProfile.cachedModels;
   const cachedModels = cached && cached.models.length > 0 ? cached.models : null;
-
-  // Auto-detect vision model from capabilities
-  let autoWriteVision: HydrationPlan["autoWriteVision"] = null;
-  if (cachedModels && !activeProfile.visionModel) {
-    const visionModels = cachedModels.filter((m) => m.capabilities?.vision);
-    const nonAllVision = visionModels.length > 0 && visionModels.length < cachedModels.length;
-    if (nonAllVision) {
-      autoWriteVision = { profileId: activeProfile.id, modelId: visionModels[0]!.id };
-    }
-  }
 
   // Probe on first hydration only (skip if already probed or no model)
   const shouldProbe = !!activeProfile.defaultModel && !alreadyProbedIds.has(activeProfile.id);
@@ -106,12 +95,10 @@ export function computeHydration(
     profileId: activeProfile.id,
     name: activeProfile.name,
     defaultModel: activeProfile.defaultModel,
-    visionModel_in: activeProfile.visionModel,
     visionModel_patch: connectionPatch.visionModel,
-    autoWriteVision: autoWriteVision?.modelId ?? "(skip)",
     cachedModelsCount: cachedModels?.length ?? 0,
     shouldProbe,
   });
 
-  return { profileId: activeProfile.id, connectionPatch, cachedModels, autoWriteVision, shouldProbe };
+  return { profileId: activeProfile.id, connectionPatch, cachedModels, shouldProbe };
 }

@@ -8,7 +8,9 @@ import type { AgentHostTransport } from "../../../lib/agent-host-registry.js";
 import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import { agentLiveReasoningOf, agentLiveTextOf, useAgentLiveStreamStore } from "../../../stores/agent-live-stream-store.js";
 import { AgentReviewPersistence } from "../../../lib/agent-review-persistence.js";
+import { createAgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
 import { useAgentController, type AgentController } from "./use-agent-controller.js";
+import { testFetch } from "@vibe-tavern/test-fetch";
 
 useDomEnv();
 const { act, renderHook, waitFor } = await import("@testing-library/react");
@@ -57,7 +59,7 @@ beforeEach(() => {
   useAgentTurnStore.setState(originalTurns, true);
   useAgentLiveStreamStore.setState(originalLive, true);
   runs = new Map(); requests = []; afterDiscovery = undefined; discoveryGate = undefined;
-  globalThis.fetch = (async (input, init) => {
+  globalThis.fetch = testFetch(async (input, init) => {
     const url = new URL(String(input), "http://gateway.test");
     const method = init?.method ?? "GET";
     requests.push({ method, path: url.pathname, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
@@ -78,7 +80,7 @@ beforeEach(() => {
       return Response.json({ stopped: true });
     }
     return response(runs.get(id)!, Number(url.searchParams.get("after")));
-  }) as typeof fetch;
+  });
 });
 afterAll(() => {
   globalThis.fetch = originalFetch;
@@ -172,12 +174,22 @@ for (const action of ["send", "ask", "permission", "regenerate"] as const) {
   test(`${action}: ${preflight ? "review preflight" : "409"} follows the winning run without failure or another preparation`, async () => {
     let prepared = 0;
     const outcomes: boolean[] = [];
+    const delivery: string[] = [];
+    const dispatch = createAgentComposerDispatch({
+      content: "Refused", isCurrent: () => true,
+      onSubmitted: () => delivery.push("submitted"), onSaved: (id) => delivery.push(`saved:${id}`),
+      onRefused: () => delivery.push("refused"), onUnknown: () => delivery.push("unknown"),
+    });
     const persistence = new AgentReviewPersistence({
       api: { isRunning: agentThreadRuns.isRunning, get: async () => null, put: async (_id, value) => value, delete: async () => {} },
       read: () => null, apply: () => {}, readLegacy: () => null, removeLegacy: () => {},
     });
     // Another client wins immediately after this client's idle discovery.
-    afterDiscovery = () => { run("thread"); emit("thread", "text-delta", { delta: "Winner" }); };
+    afterDiscovery = () => {
+      run("thread");
+      emit("thread", "user-message-saved", { messageId: "winner-row" });
+      emit("thread", "text-delta", { delta: "Winner" });
+    };
     const h = renderHook(() => useAgentController({
       kind: "sidechat-ooc", threadId: "thread", providerProfileId: "provider", transport,
       prepareTurn: (id, signal) => { prepared++; return preflight ? persistence.prepare(id, signal) : undefined; },
@@ -188,7 +200,7 @@ for (const action of ["send", "ask", "permission", "regenerate"] as const) {
     try {
       await waitFor(() => expect(h.result.current.isSending).toBe(false));
       await act(() => {
-        pending = action === "send" ? h.result.current.handleSend("Refused")
+        pending = action === "send" ? h.result.current.handleSend("Refused", undefined, dispatch)
           : action === "ask" ? h.result.current.handleAnswer("ask", { text: "Yes" })
           : action === "permission" ? h.result.current.handleAnswer("permission", { decision: "allow" })
           : h.result.current.handleRegenerate();
@@ -203,6 +215,7 @@ for (const action of ["send", "ask", "permission", "regenerate"] as const) {
       if (action === "regenerate") expect(h.result.current.hiddenRegeneratedIds).toBeNull();
       await act(async () => { emit("thread", "finish", { finishReason: "stop" }); await pending; });
       expect(outcomes).toEqual([true]);
+      expect(delivery).toEqual(action === "send" ? preflight ? ["refused"] : ["submitted", "refused"] : []);
     } finally {
       h.unmount();
       if (runs.get("thread")?.active) emit("thread", "finish", { finishReason: "stop" });
@@ -230,17 +243,30 @@ test("an existing run that finishes between discovery and GET remains replayable
 test("idle discovery creates no false generating edge and an early send waits rather than being dropped", async () => {
   let discover!: () => void;
   discoveryGate = new Promise<void>((resolve) => { discover = resolve; });
+  const delivery: string[] = [];
+  const dispatch = createAgentComposerDispatch({
+    content: "  Frozen before discovery  ", isCurrent: () => true,
+    onSubmitted: () => delivery.push("submitted"), onSaved: (id) => delivery.push(`saved:${id}`),
+    onRefused: () => delivery.push("refused"), onUnknown: () => delivery.push("unknown"),
+  });
   const h = renderHook(() => useAgentController({ kind: "script", threadId: "thread", providerProfileId: "provider", transport }));
   let pending: Promise<void> | undefined;
   try {
     expect(h.result.current.isSending).toBe(false);
-    await act(() => { pending = h.result.current.handleSend("Early send"); });
+    await act(() => { pending = h.result.current.handleSend("Early send", undefined, dispatch); });
+    await act(async () => { await h.result.current.handleSend("Duplicate before discovery", undefined, dispatch); });
     expect(streamRequests()).toEqual([]);
+    expect(delivery).toEqual([]);
     await act(() => { discover(); });
     await waitFor(() => expect(streamRequests()).toHaveLength(1));
     expect(h.result.current.isSending).toBe(true);
+    expect(streamRequests()[0].body).toEqual({ content: dispatch.content, providerProfileId: "provider" });
+    expect(delivery).toEqual(["submitted"]);
+    await act(() => { emit("thread", "user-message-saved", { messageId: "actual-early-row" }); });
+    expect(delivery).toEqual(["submitted", "saved:actual-early-row"]);
     await act(async () => { emit("thread", "finish", { finishReason: "stop" }); await pending; });
     expect(h.result.current.isSending).toBe(false);
+    expect(delivery).toEqual(["submitted", "saved:actual-early-row"]);
   } finally {
     discover(); h.unmount();
     if (runs.get("thread")?.active) emit("thread", "finish", { finishReason: "stop" });

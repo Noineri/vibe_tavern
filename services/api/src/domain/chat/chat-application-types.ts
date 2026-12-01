@@ -69,6 +69,16 @@ export interface SendMessageRequest {
     queueRevision: number;
     sessionRevision: number;
   };
+  /**
+   * Wave 5 (DK-21b): optional Story Deck staged-cards commit intent. Runs in
+   * the same atomic `addMessageWithBind` transaction alongside Dice and
+   * Experience commits; verifies `stagedRevision`, binds staged cards onto the
+   * user message (`message_story_cards`), consumes staged event cards from the
+   * branch event deck, and keeps Tarot cards in the Tarot deck.
+   */
+  storyCardCommit?: {
+    stagedRevision: number;
+  };
 }
 
 export interface SendMessageResponse {

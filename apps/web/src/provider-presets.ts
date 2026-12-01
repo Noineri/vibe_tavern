@@ -30,6 +30,9 @@ export const PRESET_GROUPS: Array<{ id: ProviderPresetGroup; label: string }> = 
   { id: PROVIDER_PRESET_GROUP.local, label: "Local" },
 ];
 
+// forks: 1 — services/api/src/domain/providers/model-enrichment-service.ts
+// (LOCAL_CATALOG_EXCLUDED_PRESETS mirrors this table's local preset group to
+// gate catalog enrichment; the backend cannot import from apps/web).
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   { id: "openai", label: "OpenAI", type: PROVIDER_TYPE.openaiCompat, baseUrl: "https://api.openai.com/v1", group: PROVIDER_PRESET_GROUP.cloud },
   { id: "openrouter", label: "OpenRouter", type: PROVIDER_TYPE.openaiCompat, baseUrl: "https://openrouter.ai/api/v1", group: PROVIDER_PRESET_GROUP.cloud },

@@ -10,7 +10,12 @@ import type { ProviderFetch } from '../providers/provider-fetch-factory.js';
 import type { AgentPromptMessage, AgentStreamDeps, AgentStreamStoredMessage, AgentStreamStore } from './agent-stream.js';
 
 export type AgentVisionAssets = Pick<AttachmentMediaInput,
-  'cachedModels' | 'visionModel' | 'assetLoader' | 'visionDescribePrompt' | 'voiceTranscriber'>;
+  'cachedModels' | 'visionModel' | 'assetLoader' | 'visionDescribePrompt' | 'voiceTranscriber' |
+  // NI-33 (NETWORK_AND_IMAGE_SETTINGS_PLAN Wave 3 rule 9): the shared agent
+  // hosts carry the same frozen image-description policy as the chat send —
+  // the persisted setting and the target-profile lookup resolve in the media
+  // step (prepareAttachmentMedia) from each host's OWN effective profile.
+  'imageDescriptionSetting' | 'imageDescriptionProfiles'>;
 
 /** The append port intentionally returns unknown; legacy fakes need no edits. */
 function hasMessageId(value: unknown): value is { id: string } {

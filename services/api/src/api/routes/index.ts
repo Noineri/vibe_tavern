@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { createUserThemeRoutes } from "./user-theme.js";
 import type { RuntimeApi } from "../contract/runtime-api.js";
 import { createDebugRoutes } from "./debug.js";
 import { createChatRoutes } from "./chat.js";
@@ -22,11 +23,13 @@ import { createMobileAccessRoutes } from "./mobile-access.js";
 import { createInsightsRoutes } from "./insights.js";
 import { createRuntimeRoutes } from "./runtime.js";
 import { createFsRoutes } from "./fs.js";
+import { createDiagnosticsRoutes } from "./diagnostics.js";
 import { createCoauthorSkillRoutes } from "./coauthor-skill.js";
 import { createCopilotSkillRoutes } from "./copilot-skill.js";
 import { createCopilotProfileRoutes } from "./copilot-profile.js";
 import { createAgentPlanRoutes } from "./agent-plan.js";
 import { createAgentBranchPlanRoutes } from "./agent-branch-plan.js";
+import { createAgentBranchDeckRoutes } from "./agent-branch-deck.js";
 import { createSamplerSetRoutes } from "./sampler-set.js";
 import { createFormatTemplateRoutes } from "./format-template.js";
 import { createAiInstructionTemplateRoutes } from "./ai-instruction-template.js";
@@ -38,12 +41,15 @@ import { createAgentKindSettingsRoutes } from "./agent-kind-settings.js";
 import { createAgentChatSettingsRoutes } from "./agent-chat-settings.js";
 import { createAgentThreadProposalRoutes } from "./agent-thread-proposals.js";
 import { createAgentThreadEventsRoutes } from "./agent-thread-events.js";
+import { createAgentFeedRoutes } from "./agent-feed.js";
+import { createSidechatSearchRoutes } from "./sidechat-search.js";
 import { createAgentBranchSidechatRoutes } from "./agent-branch-sidechat.js";
 
 export type { RuntimeApi } from "../contract/runtime-api.js";
 
 export function createApiRouter(runtime: RuntimeApi) {
   return new Hono()
+    .route("/", createUserThemeRoutes(runtime.userThemes))
     .route("/", createDebugRoutes({ bootstrap: runtime.bootstrap }))
     .route("/", createChatRoutes(runtime.chat))
     .route("/", createCharacterRoutes(runtime.character))
@@ -72,14 +78,18 @@ export function createApiRouter(runtime: RuntimeApi) {
     .route("/", createAgentChatSettingsRoutes(runtime.experienceCopilot))
     .route("/", createAgentThreadProposalRoutes(runtime.agentThreadProposals))
     .route("/", createAgentThreadEventsRoutes(runtime.experienceCopilot))
+    .route("/", createAgentFeedRoutes(runtime.agentFeed))
+    .route("/", createSidechatSearchRoutes(runtime.sidechatSearch))
     .route("/", createAgentBranchSidechatRoutes(runtime.experienceCopilot))
     .route("/", createRuntimeRoutes())
-    .route("/", createFsRoutes())
+    .route("/", createFsRoutes(runtime.system))
+    .route("/", createDiagnosticsRoutes(runtime.diagnostics))
     .route("/", createCoauthorSkillRoutes(runtime.coauthorSkills))
     .route("/", createCopilotSkillRoutes(runtime.copilotSkills))
     .route("/", createCopilotProfileRoutes(runtime.copilotProfiles))
     .route("/", createAgentPlanRoutes(runtime.agentPlan))
     .route("/", createAgentBranchPlanRoutes(runtime.agentPlan))
+    .route("/", createAgentBranchDeckRoutes(runtime.storyDeck))
     .route("/", createSamplerSetRoutes(runtime.samplerSets))
     .route("/", createFormatTemplateRoutes(runtime.formatTemplates))
     .route("/", createAiInstructionTemplateRoutes(runtime.aiInstructionTemplates))

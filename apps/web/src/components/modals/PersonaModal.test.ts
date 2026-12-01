@@ -161,6 +161,30 @@ describe("PersonaModal master-detail wiring", () => {
 		await act(async () => {});
 	}
 
+	test("a clipped persona name exposes its full text in the row", async () => {
+		const scrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+		const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+		Object.defineProperty(HTMLElement.prototype, "scrollWidth", { configurable: true, get: () => 300 });
+		Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 100 });
+		try {
+			const calls: Calls = { setActive: [], saveEdit: [] };
+			const view = renderOpen(calls);
+			await settled();
+			const name = view.getAllByText("Alice").find((element) => element.className.includes("truncate"));
+			if (!name) throw new Error("Missing persona name");
+			expect(name.tagName).toBe("SPAN");
+			expect(name.className).toContain("truncate min-w-0");
+			fireEvent.pointerMove(name, { pointerType: "mouse" });
+			expect((await view.findByRole("tooltip")).textContent).toBe("Alice");
+			view.unmount();
+		} finally {
+			if (scrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", scrollWidth);
+			else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+			if (clientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth);
+			else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+		}
+	});
+
 	test("opening the modal seeds the editor with the active persona (no blank detail pane)", async () => {
 		useModalStore.setState({ isPersonaModalOpen: false });
 		const calls: Calls = { setActive: [], saveEdit: [] };
@@ -285,6 +309,63 @@ describe("PersonaModal master-detail wiring", () => {
 		const desc = Array.from(document.querySelectorAll(".line-clamp-5")).find(el => el.textContent === "Second persona");
 		expect(desc).toBeTruthy();
 		expect(desc!.parentElement!.className).toContain("justify-center");
+	});
+
+	test("master pane scrolls on the thin ScrollArea; the dock stays outside the scroller (CNR-8f)", async () => {
+		const calls: Calls = { setActive: [], saveEdit: [] };
+		renderOpen(calls);
+		await settled();
+		// The hand-rolled persona list body rides the same thin lane as every
+		// MasterList master pane: cap layout on the root (min-h-0 flex-1), rows
+		// inside the viewport, py-2 padding on the content. The "+ New" dock
+		// and the ST-import slot stay docked OUTSIDE the scroller.
+		const row = document.querySelectorAll(".line-clamp-5")[0]!.closest("[data-scroll-area]") as HTMLElement | null;
+		expect(row).toBeTruthy();
+		expect(row!.getAttribute("data-scroll-area")).toBe("thin");
+		expect(row!.className).toContain("flex-1");
+		const viewport = row!.querySelector(":scope > [data-scroll-viewport]") as HTMLElement;
+		expect(viewport.contains(document.querySelectorAll(".line-clamp-5")[0]!)).toBe(true);
+		expect(row!.querySelector("[data-scroll-content]")!.className).toContain("py-2");
+		const dock = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.includes("create_new_persona"));
+		expect(dock).toBeTruthy();
+		expect(viewport.contains(dock!)).toBe(false);
+	});
+
+	test("the ST import preview list rides the thin lane; the confirm row stays docked outside it (CNR-8r2)", async () => {
+		const calls: Calls = { setActive: [], saveEdit: [] };
+		renderOpen(calls);
+		await settled();
+		// Drive the single-file ST import path with a real settings.json shape
+		// (the parse → preview seam is the same one the folder pick uses).
+		const input = document.querySelector('input[accept="application/json,.json"]');
+		if (!(input instanceof HTMLInputElement)) throw new Error("ST file input missing");
+		const stJson = JSON.stringify({
+			power_user: {
+				personas: { "zed.png": "Zed", "quinn.png": "Quinn" },
+				persona_descriptions: {
+					"zed.png": { description: "Imported one", position: 0, depth: 2, role: 0 },
+					"quinn.png": { description: "Imported two", position: 0, depth: 2, role: 0 },
+				},
+				default_persona: "zed.png",
+			},
+		});
+		Object.defineProperty(input, "files", { value: [new File([stJson], "settings.json", { type: "application/json" })], configurable: true });
+		fireEvent.change(input);
+		await settled();
+		// The preview list (the old max-h-[200px] native scroller) is a thin
+		// lane now: cap on the root, row spacing on the content, rows in the
+		// viewport — and the confirm/cancel row docked after the lane.
+		const lane = Array.from(document.querySelectorAll<HTMLElement>('[data-scroll-area="thin"]'))
+			.find(el => el.querySelector("[data-scroll-content]")?.textContent?.includes("Zed"));
+		if (!lane) throw new Error("import preview lane not rendered");
+		expect(lane.className).toContain("max-h-[200px]");
+		const content = lane.querySelector("[data-scroll-content]") as HTMLElement;
+		expect(content.className).toContain("space-y-1.5");
+		const zedRow = Array.from(document.querySelectorAll("span")).find(s => s.textContent === "Zed")!;
+		expect(lane.querySelector("[data-scroll-viewport]")!.contains(zedRow)).toBe(true);
+		const confirm = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.includes("st_persona_confirm_import"));
+		expect(confirm).toBeTruthy();
+		expect(confirm!.closest("[data-scroll-area]")).toBeNull();
 	});
 });
 

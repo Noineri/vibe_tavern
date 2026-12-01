@@ -40,6 +40,7 @@ import type {
 	LanguageModelV4StreamResult,
 } from "@ai-sdk/provider";
 import { GENERATION_MODE, type GenerationMode, log } from "@vibe-tavern/domain";
+import { openRouterHeadersForEndpoint } from "./provider-transport.js";
 import type { ProviderFetch } from "./provider-fetch-factory.js";
 import {
 	serializeCompletionPrompt,
@@ -293,10 +294,12 @@ export interface OpenAiCompatModelOptions {
  * absent/`chat` mode resolves chat exactly as before LS-2).
  */
 export function resolveOpenAiCompatLanguageModel(options: OpenAiCompatModelOptions): LanguageModelV4 {
+	const openRouterHeaders = openRouterHeadersForEndpoint(options.baseURL);
 	const shared = {
 		name: options.name,
 		apiKey: options.apiKey || "not-needed",
 		baseURL: options.baseURL,
+		...(openRouterHeaders ? { headers: openRouterHeaders } : {}),
 		...(options.supportsStructuredOutputs ? { supportsStructuredOutputs: true } : {}),
 	};
 

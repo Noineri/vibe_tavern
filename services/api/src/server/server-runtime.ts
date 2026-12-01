@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Hono } from "hono";
-import { EventBus } from "@vibe-tavern/domain";
+import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { setTokenCountFn, setSeparatorSideFn } from "@vibe-tavern/prompt-pipeline";
 import { TokenCountStore } from "@vibe-tavern/db";
 import {
@@ -27,6 +27,8 @@ import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
+import { ModelOracleService } from "../domain/providers/model-oracle-service.js";
+import { replaceModelOracleRuntime } from "../domain/providers/model-oracle-runtime.js";
 import {
 	setProviderFetchFactory,
 	createProviderFetchFactory,
@@ -36,6 +38,8 @@ import { QuotaService } from "../domain/quota/quota-service.js";
 import { createQuotaFeature } from "../domain/quota/quota-feature.js";
 import { createAgentRunEventsFeature } from "../domain/agent/agent-run-events-feature.js";
 import { RuntimeApiAdapter } from "../api/adapters/runtime-api-adapter.js";
+import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
+import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
 import { createAiAssistantFeature } from "../domain/ai-assistant/ai-assistant-feature.js";
 import { createRuntimeStore } from "../runtime/session/session-runtime-store.js";
@@ -90,6 +94,11 @@ import { ensurePortAvailable } from "./server-port.js";
 export { apiNotReadyResponse } from "./loading-placeholder.js";
 export { serveErrorResponse } from "./serve-error.js";
 import { runStartupFileChecks } from "./startup-checks.js";
+
+/** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
+export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
+/** Same keepalive cadence as the source agent-run events transport. */
+export const MODEL_ORACLE_HEARTBEAT_MS = 15_000;
 
 /**
  * Everything needed to build the live Hono application: data dirs, startup
@@ -247,6 +256,13 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// importing the other.
 	const events = new EventBus();
 	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events);
+	// Hydrate only local oracle files, then bind before model consumers exist.
+	// Due opted-in work is detached; readiness never waits for catalog HTTP.
+	const modelOracle = await ModelOracleService.create({
+		stores, dataDir: config.dataDir, freshnessMs: MODEL_CATALOG_FRESHNESS_MS,
+	});
+	addRuntimeTeardown(() => modelOracle.dispose());
+	replaceModelOracleRuntime(modelOracle);
 	const proxyService = createProxyService(stores.proxies);
 	const promptPresetService = new PromptPresetService(stores.presets, stores.chats);
 	// Skill library is constructed before SessionRuntime so the catalog can be
@@ -271,7 +287,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	);
 	// Sidechat skill library (SIDECHAT_PLAN SC-5) — the same generic service
 	// over the sidechat roots (<dataDir>/agent-sidechat/skills + the built-in
-	// asset root): the sidechat kind serves its own (today empty) library, and
+	// asset root): the sidechat kind serves its own library, and
 	// a skill pinned in a sidechat thread resolves from it, never another
 	// kind's roots.
 	const sidechatSkillService = new SkillLibraryService(
@@ -303,12 +319,24 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync.reconcileActiveBranch(chatId),
 	);
 	const trackerService = new SceneTrackerService(stores, sessionRuntime, providerProfileService);
+	// DK-4b — the Scene clock drives the branch plan: every successful Scene
+	// record write (generate / edit / auto / backfill) nudges the ACTIVE
+	// branch's plan — a dated event whose story time has arrived becomes the
+	// current event, no extra model call. Fire-and-forget from the Scene write
+	// path (the tracker service never awaits it); the chain cannot loop
+	// because advanceByClock writes the plan + goal projection and never a
+	// scene record (pinned in tests).
+	trackerService.registerRecordWrittenObserver((chatId, branchId) =>
+		storyPlanSync.advanceByClock(chatId, branchId),
+	);
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
 		sessionRuntime.chatApp,
 		providerOrchestrator,
 		events,
-		(chatId: string) => sessionRuntime.resolveChatModeStrategy(chatId as never),
+		// The orchestrator hands raw strings; the runtime's strategy resolver
+		// takes the domain brand — the canon brandId() boundary conversion.
+		(chatId: string) => sessionRuntime.resolveChatModeStrategy(brandId<ChatId>(chatId)),
 		composeForwardStateWait(objectiveService, trackerService),
 		new RegexHookService(stores).createHooks(),
 	);
@@ -384,12 +412,18 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		sidechatSkillService,
 		summaryAssetLoader,
 		storyPlanSync,
+		config.dataDir,
 	);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });
 	features.register(agentRunEventsFeature);
 	addRuntimeTeardown(() => agentRunEventsFeature.deactivate());
+	const modelOracleFeature = createModelOracleFeature({
+		api: new ModelOracleAdapter(modelOracle), heartbeatMs: MODEL_ORACLE_HEARTBEAT_MS,
+	});
+	features.register(modelOracleFeature);
+	addRuntimeTeardown(() => modelOracleFeature.deactivate());
 
 	// Provider quota poller — automatic, per-profile, no manual refresh surface.
 	// Started after the feature registry so its events have subscribers.
@@ -473,6 +507,9 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		if (stats?.skippedByMarker) scheduleBootChunkSweep(stores);
 	});
 
+	// Start optional catalog automation only after successful composition;
+	// the bound reader was already available to every consumer above.
+	modelOracle.start();
 	return app;
 }
 

@@ -1,3 +1,4 @@
+import { CustomTooltip } from "../../shared/Tooltip.js";
 // ────────────────────────────────────────────────────────────────────────────
 // Dice rolls message-meta badge (DICE-F10)
 // ────────────────────────────────────────────────────────────────────────────
@@ -28,6 +29,7 @@ import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useT } from "../../../i18n/context.js";
 import { DiceFaces } from "../../shared/dice-faces.js";
 import { BottomSheet } from "../../shared/BottomSheet.js";
+import { ScrollArea } from "../../shared/scroll-area.js";
 import { Ic } from "../../shared/icons.js";
 import { getModalPortal } from "../../shared/modal-helpers.js";
 import {
@@ -128,11 +130,16 @@ export function DiceRollsBadge({ rolls }: { rolls: DiceRollSnapshot[] }) {
  *  Exported for direct testing without the Popover/portal harness. */
 export function DiceRollDetailContent({ rolls }: { rolls: DiceRollSnapshot[] }) {
   return (
-    <div className="max-h-[70vh] space-y-2 overflow-y-auto p-3">
+    // CNR-8p: the shared detail body (desktop popover + mobile sheet) rides
+    // the thin vertical lane instead of the native overflow-y-auto fallback;
+    // the 70vh cap sits on the root, the space-y-2 rhythm + p-3 padding scroll
+    // with the cards on the content element. Attempt cards are tall (dice
+    // rows, subtotals, outcomes), so multi-roll details truly overflow.
+    <ScrollArea scrollbarSize="thin" className="max-h-[70vh]" contentClassName="space-y-2 p-3">
       {rolls.map((roll) => (
         <DetailRollCard key={String(roll.rollId)} roll={roll} />
       ))}
-    </div>
+    </ScrollArea>
   );
 }
 
@@ -145,12 +152,11 @@ function DetailRollCard({ roll }: { roll: DiceRollSnapshot }) {
         <span className="font-mono text-[calc(var(--ui-fs)-3px)] text-t3">{roll.notation}</span>
         <span className="build-tag">{roll.mode === "immersive" ? t("dice_tray_mode_immersive") : t("dice_tray_mode_normal")}</span>
       </div>
-      <div
-        className="mt-0.5 text-[calc(var(--ui-fs)-3px)] text-t3"
-        title={t("dice_meta_captured_rev_title", { revision: roll.scriptRevision })}
-      >
+      <CustomTooltip content={t("dice_meta_captured_rev_title", { revision: roll.scriptRevision })}>
+        <div className="mt-0.5 text-[calc(var(--ui-fs)-3px)] text-t3">
         {roll.actor.actorLabel} · {roll.scriptLabel}
       </div>
+      </CustomTooltip>
       {roll.attempts.map((attempt, index) => (
         <div key={attempt.attemptId} className="mt-2 rounded-md border border-border bg-surface/60 p-2">
           <div className="mb-1.5 flex items-center gap-2 text-[calc(var(--ui-fs)-3px)]">

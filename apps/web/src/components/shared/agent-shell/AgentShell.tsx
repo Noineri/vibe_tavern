@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { toast } from "sonner";
 import type {
   AgentThreadEventWire,
-  ExperienceCopilotContextLink,
-  ExperienceCopilotContextTargetType,
   ExperienceCopilotMessageWire,
   ExperienceCopilotThreadWire,
 } from "@vibe-tavern/api-contracts";
@@ -15,6 +13,10 @@ import { useT } from "../../../i18n/context.js";
 import { agentOwnerKey, agentThreadKey, getAgentHost, scriptOwnerId, type AgentHostBridge, type AgentHostContext, type AgentKind } from "../../../lib/agent-host-registry.js";
 import { useAgentController, type AgentSendOptions } from "./use-agent-controller.js";
 import { useAgentThreadRefresh } from "./use-agent-thread-refresh.js";
+import { useAgentShellFeed } from "./use-agent-shell-feed.js";
+import { useAgentSessionAuthority } from "./use-agent-session-authority.js";
+import { AgentEventDetailProvider } from "./agent-event-detail.js";
+import { AgentFeedFeedbackProvider } from "./agent-feed-scroller.js";
 import { useVisibleAgentThread } from "../../../lib/agent-run-visibility.js";
 import { useAgentPlan } from "../../../hooks/use-agent-plan.js";
 import { useAgentModelBinding } from "./use-agent-model-binding.js";
@@ -23,7 +25,7 @@ import { useCopilotContext } from "../../../hooks/use-copilot-context.js";
 import { listPersonas } from "../../../api/persona-api.js";
 import { listAllLorebooks } from "../../../api/lorebook-api.js";
 import { listAllScripts } from "../../../api/script-api.js";
-import { listCoauthorSkills } from "../../../api/skill-api.js";
+import { listCopilotSkills } from "../../../api/copilot-skill-api.js";
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useAgentShellMobileTab } from "./use-agent-shell-mobile-tab.js";
 import type { MentionAutocompleteItem } from "../mention-autocomplete-query.js";
@@ -35,7 +37,7 @@ import { useAgentInputPrefill } from "./use-agent-input-prefill.js";
 import { useAgentCallDirector } from "./use-agent-call-director.js";
 import { AgentShellTabButton } from "./AgentShellTabButton.js";
 import { AgentShellDesktopTwoPane } from "./desktop-two-pane.js";
-import type { AgentContextPillItem } from "./AgentContextPills.js";
+import { useAgentContextLinks } from "./use-agent-context-links.js";
 
 /**
  * AgentShell (AGENT_SHELL_PLAN AS-6b2) — the GENERIC two-pane agent surface
@@ -96,6 +98,11 @@ export interface AgentShellProps {
   hostProps?: unknown;
 }
 
+/** AFP-14: stable empty array for the paged path's unused legacy events prop
+ *  — a fresh `[]` per render would re-run the list's model memo every shell
+ *  render (LAG-3's contract). */
+const EMPTY_PAGED_EVENTS: readonly AgentThreadEventWire[] = [];
+
 export function AgentShell(props: AgentShellProps) {
   return <AgentShellSession key={`${props.kind}:${agentOwnerKey(props.owner)}`} {...props} />;
 }
@@ -129,10 +136,6 @@ function AgentShellSession({
   const [sessions, setSessions] = useState<ExperienceCopilotThreadWire[]>([]);
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
-  // ── Pinned context (CX-6) ───────────────────────────────────────────────
-  // The thread's contextLinks (from every thread wire that arrives) + the
-  // merged mention catalog. Pins are optimistically PATCHed (full-replace).
-  const [contextLinks, setContextLinks] = useState<ExperienceCopilotContextLink[]>([]);
   const [mentionCatalog, setMentionCatalog] = useState<MentionAutocompleteItem[]>([]);
   // ── Session checklist todo (TAG-8, restored PM-7) ──────────────────────
   // The thread wire's `todo` — the session checklist living BESIDE the plan.
@@ -167,15 +170,25 @@ function AgentShellSession({
   // changed key still refetches with the current owner.
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
+  const beginSessionOperation = useAgentSessionAuthority(host, owner);
+
+  // ── AFP-14: paged feed lifecycle (the whole wiring lives in
+  //  `use-agent-shell-feed.ts`, extracted by the file-size ratchet) ─────────
+  const shellFeed = useAgentShellFeed({ kind, ownerKey, threadId, transport });
+  const isPagedFeed = shellFeed.isPaged;
+  const pageWindows = shellFeed.pageWindows;
+  const feedMessages = shellFeed.messages;
+  const feedRefresh = shellFeed.refresh;
+  const feedOutcome = shellFeed.outcome;
+  const detailSource = shellFeed.detailSource;
   const planOwner = host.planOwner?.({ owner });
   const agentPlan = useAgentPlan(planOwner);
-  // DR-9 (P1): the DESKTOP sidechat panel drops its plan section — the story
-  // plan's desktop presentation becomes the chat column's strip (DR-11); the
-  // mobile sidechat pane keeps the section (the phone's strip lives in the
-  // Chat pane, mockup §9). One pane prop from here — the pane itself stays
-  // viewport-agnostic; script/mini-app owners (kind "script") keep their
-  // section on both viewports.
-  const showPlanSection = !(planOwner?.kind === "chatBranch" && !isMobile);
+  // DK-13a: StoryPlanStrip in PlayModeChatPane is the single owner of `chatBranch`
+  // plans on both desktop and phone, so mobile sidechat drops its duplicate
+  // AgentPlanSection; script/mini-app owners (kind "script") keep their section
+  // on both viewports. The shell still loads `useAgentPlan(planOwner)` for
+  // starter/handoff awareness.
+  const showPlanSection = planOwner?.kind !== "chatBranch";
 
   // Characters come from the live snapshot store (already app-wide); the other
   // four catalog sources are fetched ONCE per shell mount (best-effort — a
@@ -187,7 +200,7 @@ function AgentShellSession({
   const presetCatalog = useAgentPresetCatalog(kind);
   useEffect(() => {
     let cancelled = false;
-    void Promise.allSettled([listPersonas(), listAllLorebooks(), listAllScripts(), listCoauthorSkills()]).then(
+    void Promise.allSettled([listPersonas(), listAllLorebooks(), listAllScripts(), listCopilotSkills(kind)]).then(
       ([personas, lorebooks, scripts, skills]) => {
         if (cancelled) return;
         const next: MentionAutocompleteItem[] = [];
@@ -215,7 +228,7 @@ function AgentShellSession({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [kind]);
 
   // The live character list is folded in reactively (it changes as the user
   // edits/creates characters elsewhere). Fixed order: characters, personas,
@@ -231,58 +244,8 @@ function AgentShellSession({
     return [...characters, ...mentionCatalog, ...presetCatalog];
   }, [allCharacters, mentionCatalog, presetCatalog]);
 
-  // Pills: resolve each link's display label from the catalog; a dangling
-  // target (deleted entity) falls back to the raw id.
-  const pinnedContext = useMemo<AgentContextPillItem[]>(
-    () =>
-      contextLinks.map((l) => ({
-        targetType: l.targetType,
-        targetId: l.targetId,
-        label: catalog.find((c) => c.targetType === l.targetType && c.id === l.targetId)?.label ?? l.targetId,
-      })),
-    [contextLinks, catalog],
-  );
-
-  // Optimistic full-replace PATCH: the pills update immediately; on failure
-  // they revert to the previous set and a toast surfaces (the next turn would
-  // otherwise run with server-state ≠ UI).
-  const handleSetContextLinks = useCallback(
-    (next: ExperienceCopilotContextLink[]) => {
-      if (!threadId) return;
-      const prev = contextLinks;
-      setContextLinks(next);
-      void transport.setContextLinks(threadId, next).catch(() => {
-        setContextLinks(prev);
-        toast.error(t("copilot_context_pin_error"));
-      });
-    },
-    [threadId, contextLinks, transport, t],
-  );
-
-  const handlePinContext = useCallback(
-    (item: MentionAutocompleteItem) => {
-      if (contextLinks.length >= 64) return; // schema max — the PATCH would 400
-      if (contextLinks.some((l) => l.targetType === item.targetType && l.targetId === item.id)) return; // already pinned
-      // Narrow cast: the catalog is built in this shell from the six fixed
-      // target types only (see the catalog effect and the sidechat-gated
-      // preset fold), so the generic MentionAutocompleteItem.targetType is
-      // always a valid link type here.
-      handleSetContextLinks([
-        ...contextLinks,
-        { targetType: item.targetType as ExperienceCopilotContextTargetType, targetId: item.id },
-      ]);
-    },
-    [contextLinks, handleSetContextLinks],
-  );
-
-  const handleUnpinContext = useCallback(
-    (targetType: string, targetId: string) => {
-      handleSetContextLinks(
-        contextLinks.filter((l) => !(l.targetType === targetType && l.targetId === targetId)),
-      );
-    },
-    [contextLinks, handleSetContextLinks],
-  );
+  const { contextLinks, setContextLinks, pinnedContext, handlePinContext, handleUnpinContext, clearSubmittedPresets } =
+    useAgentContextLinks(threadId, transport, catalog);
 
   // ── Toolbar modal open state (AP-27: the gear opens the settings summary,
   //  the profile modal is its child now) ───────────────────────────────────
@@ -375,19 +338,30 @@ function AgentShellSession({
 
   // ── Session load (mount + retry) ─────────────────────────────────────────
   const loadSession = useCallback(async () => {
+    const current = beginSessionOperation();
     setSessionLoading(true);
     setSessionError(null);
     try {
       const active = await transport.getActiveThread(ownerRef.current);
+      if (!current(active?.id ?? null)) return;
       if (active) {
         setThreadId(active.id);
         setContextLinks(active.contextLinks ?? []); // CX-6: seed the pinned pills
         setThreadTodo(active.todo); // TAG-8 (restored PM-7): seed the checklist panel
-        const msgs = await transport.listMessages(active.id);
-        setMessages(msgs);
-        setEvents(await fetchEvents(active.id));
+        if (!isPagedFeed) {
+          const msgs = await transport.listMessages(active.id);
+          setMessages(msgs);
+          setEvents(await fetchEvents(active.id));
+        }
+        // AFP-14 (paged host): the feed hook commits this thread's initial
+        // page atomically on the `threadId` change above — no full-list read.
       } else {
+        if (host.sessionLifecycle?.allowAutoCreate(ownerRef.current) === false) {
+          setThreadId(null);
+          return;
+        }
         const thread = await transport.startSession(ownerRef.current);
+        if (!current(thread.id)) return;
         setThreadId(thread.id);
         setContextLinks(thread.contextLinks ?? []); // CX-6: a fresh thread has no pins
         setThreadTodo(thread.todo); // TAG-8 (restored PM-7): a fresh thread has no checklist
@@ -395,11 +369,11 @@ function AgentShellSession({
         setEvents([]);
       }
     } catch (error) {
-      setSessionError(error instanceof Error ? error.message : t("agent_load_session_error"));
+      if (current()) setSessionError(error instanceof Error ? error.message : t("agent_load_session_error"));
     } finally {
-      setSessionLoading(false);
+      if (current()) setSessionLoading(false);
     }
-  }, [ownerKey, transport, fetchEvents]);
+  }, [ownerKey, transport, fetchEvents, isPagedFeed, beginSessionOperation, host.sessionLifecycle]);
 
   // Session list (active + archived) for the switcher. Fetched in parallel with
   // `loadSession` on mount, then refetched after every switch/new so the active
@@ -431,6 +405,7 @@ function AgentShellSession({
     fetchEvents,
     setMessages,
     setEvents,
+    feedRefresh, // AFP-14: present ⇒ every refresh above routes through the paged feed
     host,
     ownerRef,
     scriptId,
@@ -461,10 +436,16 @@ function AgentShellSession({
     providerProfileId,
     model,
     onTurnSettled: handleTurnSettled,
+    onPromptAttachmentsSent: clearSubmittedPresets,
     onMetrics: copilotContext.applyMetrics,
     applyPlanToolResult: agentPlan.applyToolResult, // PM-6: `plan` tool results → the plan cache
     threadTodo, // TAG-7 (restored PM-7): seeds the session-scoped todo panel state (mount/switch)
-    threadMessages: messages, // AP-10: the edit-last delete target resolves from the live list
+    // AP-10: the edit-last delete target resolves from the live list; AFP-14:
+    // a paged host feeds the feed hook's covered-window rows instead (the
+    // last user row and every regenerate-replaced row live in the newest
+    // window) — legacy hosts keep the full-list state.
+    threadMessages: isPagedFeed ? feedMessages : messages,
+    feedOutcome, // AFP-14: turn-originated edits/deletes carry their rows into the invalidation path
     streamingMirrorKey: ownerKey, // DR-11: publish isSending for outside readers (the story strip)
   });
 
@@ -478,13 +459,13 @@ function AgentShellSession({
     owner,
     scriptId,
     threadId,
+    contextLinks,
     isSending: ctrl.isSending,
     hostProps,
     bridge,
   };
-  // SC-18: the host's row inside the composer's input card (the sidechat's
-  // variant chips; undefined for hosts that define no slot).
-  const composerTopSlot = host.composerTopSlot?.(hostCtx);
+  // Host options stay fresh at dispatch; the pane now renders composer slots
+  // with its canonical ask mode.
   const sendWithOptions = (dispatch: (opts?: AgentSendOptions) => void) => {
     dispatch(host.buildSendOptions(hostCtx));
   };
@@ -511,42 +492,55 @@ function AgentShellSession({
   const handleActivate = useCallback(
     async (targetThreadId: string) => {
       if (ctrl.isSending) return;
+      const current = beginSessionOperation();
       try {
         const activated = await transport.activateSession(targetThreadId);
+        if (!current()) return;
         if (!activated) {
           toast.error(t("agent_switch_error"));
           return;
         }
-        setThreadId(targetThreadId);
+        current(activated.id);
+        setThreadId(activated.id);
         setContextLinks(activated.contextLinks ?? []); // CX-6: switch → that thread's pins
         setThreadTodo(activated.todo); // TAG-8 (restored PM-7): switch → that thread's checklist
-        const msgs = await transport.listMessages(targetThreadId);
-        setMessages(msgs);
-        setEvents(await fetchEvents(targetThreadId));
+        if (!isPagedFeed) {
+          const msgs = await transport.listMessages(targetThreadId);
+          setMessages(msgs);
+          setEvents(await fetchEvents(targetThreadId));
+        }
+        // AFP-14 (paged host): the feed hook's session switch resets
+        // synchronously and commits the new thread's first page atomically.
         await fetchSessions();
       } catch {
         // Best-effort — leave threadId/messages unchanged and surface the error.
-        toast.error(t("agent_switch_error"));
+        if (current()) toast.error(t("agent_switch_error"));
       }
     },
-    [ctrl.isSending, fetchSessions, fetchEvents, transport, t],
+    [ctrl.isSending, fetchSessions, fetchEvents, transport, t, isPagedFeed, beginSessionOperation],
   );
 
   const handleNewSession = useCallback(async () => {
     if (ctrl.isSending) return;
+    const current = beginSessionOperation();
     try {
       const thread = await transport.startSession(ownerRef.current);
+      if (!current(thread.id)) return;
       setThreadId(thread.id);
       setContextLinks(thread.contextLinks ?? []); // CX-6: new session → no pins
       setThreadTodo(thread.todo); // TAG-8 (restored PM-7): new session → no checklist
-      setMessages([]);
-      setEvents([]); // a brand-new session has no frozen events yet
+      if (!isPagedFeed) {
+        setMessages([]);
+        setEvents([]); // a brand-new session has no frozen events yet
+      }
+      // AFP-14 (paged host): the fresh thread id swaps the feed state
+      // atomically (empty until its own first page commits).
       await fetchSessions();
     } catch {
       // Best-effort — leave threadId/messages unchanged and surface the error.
-      toast.error(t("agent_new_session_error"));
+      if (current()) toast.error(t("agent_new_session_error"));
     }
-  }, [ctrl.isSending, ownerKey, transport, fetchSessions, t]);
+  }, [ctrl.isSending, ownerKey, transport, fetchSessions, t, isPagedFeed, beginSessionOperation]);
 
   // ── Session rename (2026-08-17) ──────────────────────────────────────────
   // Fire-and-refresh: the switcher exits rename mode immediately and the shell
@@ -574,7 +568,11 @@ function AgentShellSession({
   // arch-gate line cap); the element below is built ONCE here and rendered
   // by every layout branch — mobile tabbed / mobile chat-only / desktop
   // chat-only / desktop two-pane — exactly the pre-split `chatPane` shape.
-  const chatPane = (
+  // AFP-14: a paged host renders the pane inside the lazy-detail provider
+  // (summaries ride in `pageWindows`; bodies open through `transport.feed
+  // .detail` under the feed's history epoch), and the legacy `messages`/
+  // `events` pair arrives EMPTY — the list takes its rows from the windows.
+  const chatPaneContent = (
     <AgentChatPane
       kind={kind}
       isMobile={isMobile}
@@ -585,8 +583,9 @@ function AgentShellSession({
       threadId={threadId}
       loadSession={loadSession}
       sessions={sessions}
-      messages={messages}
-      events={events}
+      messages={isPagedFeed ? feedMessages : messages}
+      events={isPagedFeed ? EMPTY_PAGED_EVENTS : events}
+      pageWindows={pageWindows}
       handleActivate={handleActivate}
       handleNewSession={handleNewSession}
       handleRenameSession={handleRenameSession}
@@ -617,7 +616,6 @@ function AgentShellSession({
       pinnedContext={pinnedContext}
       handlePinContext={handlePinContext}
       handleUnpinContext={handleUnpinContext}
-      composerTopSlot={composerTopSlot}
       onStarterPick={handleStarterPick}
       emptyPresentation={emptyPresentation}
       starterKeysOverride={starterKeys}
@@ -625,6 +623,9 @@ function AgentShellSession({
       refreshMessages={refreshMessages}
     />
   );
+  const chatPane = <AgentFeedFeedbackProvider feed={isPagedFeed ? shellFeed.feed : null}>
+    {detailSource !== null ? <AgentEventDetailProvider source={detailSource}>{chatPaneContent}</AgentEventDetailProvider> : chatPaneContent}
+  </AgentFeedFeedbackProvider>;
 
   // The host's editor pane (absent descriptor = chat-only host: no pane, no
   // mobile tab row — see the layout branches below). Captured in a local so

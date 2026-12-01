@@ -5,6 +5,7 @@ import { COPILOT_TOOL_KEYS, type ExperienceCopilotLaunchContext } from "@vibe-ta
 import { Icons } from "../../../shared/icons.js";
 import { EmptyState } from "../../../shared/empty-state.js";
 import { SegmentedControl } from "../../../shared/SegmentedControl.js";
+import { CustomTooltip } from "../../../shared/Tooltip.js";
 import { ExperiencePlayground } from "../ExperiencePlayground.js";
 import { ExperienceFrame } from "../../../experience/ExperienceFrame.js";
 import { useT } from "../../../../i18n/context.js";
@@ -26,7 +27,9 @@ import {
   setExperienceCopilotContextLinks,
   startExperienceCopilotSession,
 } from "../../../../api/experience-copilot-api.js";
+import { getAgentEventDetail, getAgentFeedPage } from "../../../../api/agent-feed-api.js";
 import { AgentBufferReviewEditor } from "../../../shared/agent-shell/AgentBufferReviewEditor.js";
+import { ScrollArea } from "../../../shared/scroll-area.js";
 import {
   useExperienceCopilotReviewFeedback,
   useExperienceCopilotReviewSession,
@@ -225,11 +228,12 @@ function ExperienceEditorPane({
     return (
       <span className="inline-flex items-center gap-1.5">
         {label}
-        <span
-          data-testid={`copilot-buffer-dot-${value}`}
-          title={t("copilot_review_pending_badge")}
-          className="h-1.5 w-1.5 rounded-full bg-accent"
-        />
+        <CustomTooltip content={t("copilot_review_pending_badge")}>
+          <span
+            data-testid={`copilot-buffer-dot-${value}`}
+            className="h-1.5 w-1.5 rounded-full bg-accent"
+          />
+        </CustomTooltip>
       </span>
     );
   };
@@ -240,11 +244,12 @@ function ExperienceEditorPane({
     ? (
       <span className="inline-flex items-center gap-1.5">
         {t("agent_code")}
-        <span
-          data-testid="copilot-outer-dot-code"
-          title={t("copilot_review_pending_badge")}
-          className="h-1.5 w-1.5 rounded-full bg-accent"
-        />
+        <CustomTooltip content={t("copilot_review_pending_badge")}>
+          <span
+            data-testid="copilot-outer-dot-code"
+            className="h-1.5 w-1.5 rounded-full bg-accent"
+          />
+        </CustomTooltip>
       </span>
     )
     : t("agent_code");
@@ -267,7 +272,8 @@ function ExperienceEditorPane({
   const playground = <ExperiencePlayground code={rulesCode} visualSource={visualSource || null} scriptId={ownerId} script={script} onSendToCopilot={handleSendToCopilot} onShowInCode={(line) => setRulesRevealLine({ line })} onLaunchContextChange={handleLaunchContextChange} />;
 
   /* 4a follow-up round 2: on mobile the code branch is ONE scroll document
-     — the pane root itself scrolls (max-md:overflow-y-auto) and every fixed
+     — the pane-root lane's viewport scrolls it (the max-md overflow the
+     native div owned) and every fixed
      row above the editor (buffer radios, sub-toggle, the visual toolbar wall,
      validator) scrolls away with it. Previously the toolbar stack (measured
      322px for the visual buffer) stayed pinned as shrink-0 rows and the
@@ -279,8 +285,17 @@ function ExperienceEditorPane({
      branches keep their inner scroll (their containers stay flex-1 min-h-0,
      so the root never overflows there — no double scrollbar). Desktop (>=md)
      is untouched. */
+  /* CNR-8o (fork of script-agent-editor-pane's pane root): the pane root
+     rides the thin ScrollArea lane — on mobile (Code branch) it stays the
+     single scroll DOCUMENT the max-md overflow made it; on desktop the
+     content column is h-full so the preview/sandbox bodies keep their own
+     inner scrollers and the lane never overflows (no chrome mounts). */
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-bg max-md:overflow-y-auto">
+    <ScrollArea
+      scrollbarSize="thin"
+      className="min-h-0 min-w-0 flex-1 bg-bg"
+      contentClassName="flex h-full min-h-0 min-w-0 flex-col"
+    >
       {/* XU-5 outer tabs: [Preview | Code | Try] — preview is the default
           layer; the Try tab renders the shared playground inline in BOTH modes
           (XU-6, quote 10 — the old sandbox "Test it" button + modal are gone). */}
@@ -390,7 +405,7 @@ function ExperienceEditorPane({
           />
         </>
       )}
-    </div>
+    </ScrollArea>
   );
 }
 
@@ -482,6 +497,10 @@ registerAgentHost({
     // owner-agnostic (the same per-thread routes serve both owners).
     getActiveThread: (owner) => getExperienceCopilotActive(scriptOwnerId(owner)),
     listMessages: listExperienceCopilotMessages,
+    // AFP-12: the additive paged feed/detail reads — the shared
+    // thread-scoped client fns by IDENTITY (no wrapper), so the windowed
+    // consumer (AFP-13) never falls back to a full-thread fetch.
+    feed: { page: getAgentFeedPage, detail: getAgentEventDetail },
     startSession: (owner, title?) => startExperienceCopilotSession(scriptOwnerId(owner), title),
     listSessions: (owner) => listExperienceCopilotSessions(scriptOwnerId(owner)),
     activateSession: activateExperienceCopilotSession,

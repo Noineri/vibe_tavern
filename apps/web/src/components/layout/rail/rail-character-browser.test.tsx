@@ -60,7 +60,7 @@ installSnapshotStoreSeam();
 // register the real arm; the same effect is harmless against the real store.
 installExperienceStoreSeam();
 
-const { act, fireEvent, render } = await import("@testing-library/react");
+const { act, fireEvent, render: rtlRender } = await import("@testing-library/react");
 
 // ── Doubles ──────────────────────────────────────────────────────────────
 
@@ -71,12 +71,10 @@ installI18nContextSeam({
 	},
 });
 
-const realTooltip = await import("../../shared/Tooltip.js");
-mock.module("../../shared/Tooltip.js", () => ({
-	...realTooltip,
-	CustomTooltip: ({ children }: { children: ReactNode }) => children,
-	TooltipProvider: ({ children }: { children: ReactNode }) => children,
-}));
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(ui: React.ReactNode, options?: Parameters<typeof rtlRender>[1]) {
+  return rtlRender(ui, { wrapper: TooltipProvider, ...options });
+}
 
 const activateBranchAction = mock(async (_chatId: ChatId, _branchId: ChatBranchId): Promise<void> => {});
 const renameBranchAction = mock(async (_chatId: ChatId, _branchId: ChatBranchId, _label: string): Promise<void> => {});
@@ -486,6 +484,15 @@ describe("Rail drawer — the actions reachable before the drill-in", () => {
 		expect(view.getByText("fantasy")).toBeTruthy();
 		expect(view.getByText("scifi")).toBeTruthy();
 		fireEvent.click(view.getByText("fantasy"));
+		// CNR-8m: the tag rows ride the shared thin lane with the cap on the
+		// root; the sheet's header row (label + reset) stays docked outside the
+		// scroller. The lane is the shared [data-scroll-area] root, so the
+		// CNR-7g ≤768px media query hides its chrome on phones (pinned in
+		// scroll-area.test.tsx) — native scrolling under the sheet is unchanged.
+		const tagLane = view.getByText("fantasy").closest('[data-scroll-area="thin"]');
+		expect(tagLane, "tag rows must ride the shared thin lane").not.toBeNull();
+		expect(tagLane?.getAttribute("class")).toContain("max-h-[45vh]");
+		expect(view.getByText("reset").closest("[data-scroll-area]")).toBeNull();
 		expect(listedCharacters(view)).toEqual(["Aria", "Cora"]);
 		fireEvent.click(view.getByText("scifi"));
 		expect(listedCharacters(view)).toEqual(["Cora"]);
@@ -769,6 +776,21 @@ describe("Rail drawer — «N chats · when» on the character rows", () => {
 });
 
 describe("Rail drawer — build mode keeps the build-panel list", () => {
+	it("keeps the build drawer on the same global native non-editor policy as the character browser", async () => {
+		useNavigationStore.setState({ mode: "build" });
+		const view = render(<Rail />);
+		await act(async () => { openDrawer(); });
+		const list = drawer(view).querySelector<HTMLElement>(".overflow-y-scroll")!;
+		expect(list).not.toBeNull();
+		expect(list.matches(":not(textarea)")).toBe(true);
+		expect(list.closest("[data-scroll-area]")).toBeNull();
+		const css = await Bun.file(`${import.meta.dir}/../../../styles.css`).text();
+		expect(css).toContain(":where(:not(textarea)) { scrollbar-width: none; }");
+		await act(async () => { list.scrollTop = 100; fireEvent.scroll(list); });
+		expect(list.scrollTop).toBe(100);
+		expect(screenTitle(view)).toBe("editor");
+	});
+
 	it("shows the editor header and no character browser", () => {
 		seedStores();
 		useNavigationStore.setState({ mode: "build" });

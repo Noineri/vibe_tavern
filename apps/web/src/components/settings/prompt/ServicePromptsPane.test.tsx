@@ -26,7 +26,9 @@ const stableTDynamic = (key: string, opts?: Record<string, unknown>) => {
 const realTooltip = await import("../../shared/Tooltip.js");
 
 const listMock = mock(async () => ({ profiles: [] as ServicePromptProfile[], activeProfileId: null as string | null }));
-const getDetailMock = mock(async (_id: string) => null as unknown as Awaited<ReturnType<typeof realApi.getServicePromptProfileDetail>>);
+// Typed to the API's own return (detail | null): the default answers the
+// "not found" null member, and tests re-implement full details on it.
+const getDetailMock = mock(async (_id: string): Promise<Awaited<ReturnType<typeof realApi.getServicePromptProfileDetail>>> => null);
 const createMock = mock(async (body: { name: string; overrides: Record<string, string> }) => ({ id: "new_id", name: body.name, isDefault: false, sortOrder: 1, overrides: body.overrides, createdAt: "", updatedAt: "" } as ServicePromptProfile));
 const updateMock = mock(async (id: string, body: { name?: string; overrides?: Record<string, string> }) => ({ id, name: body.name ?? "Renamed", isDefault: false, sortOrder: 0, overrides: body.overrides ?? {}, createdAt: "", updatedAt: "" } as ServicePromptProfile));
 const deleteMock = mock(async (_id: string) => undefined);
@@ -135,11 +137,17 @@ function Harness({ active = true, onClose }: { active?: boolean; onClose?: () =>
 // tap below uses pointerDown. Clicks on buttons (edit, retry, confirm, drill)
 // keep fireEvent.click: those are real click handlers.
 async function openAllFamilies(detailEl: HTMLElement) {
-	const buttons = Array.from(detailEl.querySelectorAll("button")) as HTMLButtonElement[];
+	// Request invocation can precede the resolved detail commit. An empty
+	// button snapshot silently skipped every accordion under full-suite load.
+	const buttons = await waitFor(() => {
+		const families = Array.from(detailEl.querySelectorAll("button")).filter((button) =>
+			button.textContent?.includes("promptManager.servicePrompts.family."),
+		);
+		expect(families.length).toBeGreaterThan(0);
+		return families;
+	});
 	for (const btn of buttons) {
-		if (btn.textContent?.includes("promptManager.servicePrompts.family.")) {
-			await act(async () => { fireEvent.click(btn); });
-		}
+		await act(async () => { fireEvent.click(btn); });
 	}
 }
 
@@ -216,16 +224,49 @@ describe("ServicePromptsPane", () => {
 		// FS-6: default texts render as codeQuoteCls displays — the boundary is
 		// "the default profile is read-only": zero editable textareas, and every
 		// field's default value is visible in the detail pane.
+		const resolved = makeResolved();
 		await waitFor(() => {
 			expect(detail.querySelectorAll("textarea").length).toBe(0);
+			for (const key of SERVICE_PROMPT_FIELD_KEYS.slice(0, 3)) {
+				expect(detail.textContent).toContain(resolved[key].default.slice(0, 20));
+			}
 		});
-		const resolved = makeResolved();
-		for (const key of SERVICE_PROMPT_FIELD_KEYS.slice(0, 3)) {
-			expect(detail.textContent).toContain(resolved[key].default.slice(0, 20));
-		}
 		const footer = getByTestId("footer");
 		expect(footer.textContent).toContain("promptManager.servicePrompts.duplicateButton");
 		expect(queryByText("promptManager.servicePrompts.reset")).toBeNull();
+	});
+
+	test("Default-detail canon quotes ride the thin ScrollArea lane with the cap on the root (CNR-8i)", async () => {
+		const def = makeDefaultProfile();
+		listMock.mockResolvedValue({ profiles: [def], activeProfileId: null });
+		getDetailMock.mockResolvedValue({ profile: def, resolved: makeResolved() });
+
+		const { getByTestId } = render(<Harness active={true} />);
+		const detail = getByTestId("detail");
+		// A request being called is not its resolved detail being committed —
+		// wait for the real family controls before expanding them.
+		await waitFor(() => expect(detail.textContent).toContain("promptManager.servicePrompts.family.assistant"));
+		await openAllFamilies(detail);
+		// Every field's canon quote is a thin-lane ScrollArea; the frame +
+		// max-h-40 cap sit on the ROOT (border fixed at the cap), the quote
+		// body (padding + text) on the content element.
+		const lanes = await waitFor(() => {
+			const found = Array.from(detail.querySelectorAll("[data-scroll-area='thin']"));
+			expect(found.length).toBe(SERVICE_PROMPT_FIELD_KEYS.length);
+			return found as HTMLElement[];
+		});
+		for (const lane of lanes) {
+			expect(lane.className).toContain("max-h-40");
+			expect(lane.className).toContain("border");
+			const content = lane.querySelector("[data-scroll-content]");
+			expect(content?.className).toContain("whitespace-pre-wrap");
+			expect(content?.className).toContain("p-2");
+		}
+		// The canon bytes ride INSIDE the lanes' viewports, not beside them.
+		const viewportText = Array.from(detail.querySelectorAll("[data-scroll-area='thin'] [data-scroll-viewport]"))
+			.map((node) => node.textContent ?? "")
+			.join("");
+		expect(viewportText).toContain("default-summary-value");
 	});
 
 	test("reset clears override and enables save (footer Save on right)", async () => {
@@ -349,6 +390,9 @@ describe("ServicePromptsPane", () => {
 		const { getByTestId, rerender } = render(<Harness active={true} />);
 		await waitFor(() => expect(getDetailMock).toHaveBeenCalled());
 		const detail = getByTestId("detail");
+		// A request being called is not its resolved detail being committed.
+		// Wait for the real family controls before attempting to expand them.
+		await waitFor(() => expect(detail.textContent).toContain("promptManager.servicePrompts.family.assistant"));
 		await openAllFamilies(detail);
 		// FS-6: default-profile fields render as codeQuote displays (max-h-40
 		// is the display block's scroll cap), not editable textareas.
@@ -362,8 +406,12 @@ describe("ServicePromptsPane", () => {
 		const callsBefore = getDetailMock.mock.calls.length;
 		rerender(<Harness active={true} />);
 		const detail2 = getByTestId("detail");
-		await openAllFamilies(detail2);
+		// The loaded pane retains its family expansion across inactive slots.
+		// Toggling these controls again would CLOSE them and race their exit.
 		await waitFor(() => expect(detail2.querySelectorAll(".max-h-40").length).toBe(SERVICE_PROMPT_FIELD_KEYS.length));
+		for (const field of SERVICE_PROMPT_FIELD_KEYS) {
+			expect(detail2.textContent).toContain(makeResolved()[field].default);
+		}
 		expect(getDetailMock.mock.calls.length).toBe(callsBefore);
 	});
 
@@ -529,7 +577,12 @@ describe("ServicePromptsPane", () => {
 		getDetailMock.mockResolvedValue({ profile: def, resolved: makeResolved() });
 		const { getByTestId } = render(<Harness active={true} />);
 		await waitFor(() => expect(getByTestId("service-row-p2")).toBeTruthy());
-		expect(getByTestId("service-row-p2").querySelector(".bg-success")).toBeTruthy();
+		const liveRow = getByTestId("service-row-p2");
+		expect(liveRow.querySelector(".bg-success")).toBeTruthy();
+		expect(liveRow.className).not.toContain("bg-success");
+		const idleRow = getByTestId("service-row-default");
+		expect(idleRow.querySelector(".bg-success")).toBeNull();
+		expect(idleRow.querySelector(".bg-danger")).toBeNull();
 	});
 
 	test("row titles wrap instead of truncating", async () => {
@@ -545,5 +598,43 @@ describe("ServicePromptsPane", () => {
 		const row = getByTestId("service-row-p2");
 		expect(row.querySelector(".truncate")).toBeNull();
 		expect(row.querySelector(".break-words")).toBeTruthy();
+	});
+
+	test("story_event_cards and story_tarot display a read-only fixed header/data prefix in both Default and custom profiles", async () => {
+		const def = makeDefaultProfile();
+		const p2 = makeProfile({ id: "p2", name: "Custom Deck", sortOrder: 1, overrides: {} });
+		listMock.mockResolvedValue({ profiles: [def, p2], activeProfileId: null });
+		getDetailMock.mockImplementation(async (id: string) => ({
+			profile: id === "default" ? def : p2,
+			resolved: makeResolved(),
+		}));
+
+		const { getByTestId } = render(<Harness active={true} />);
+		await waitFor(() => expect(getDetailMock).toHaveBeenCalled());
+		const detail = getByTestId("detail");
+		await waitFor(() => expect(detail.textContent).toContain("promptManager.servicePrompts.family.insights"));
+		await openAllFamilies(detail);
+
+		// Default (read-only) profile renders the locked header/data prefix for both story card fields only.
+		const eventPrefixDefault = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_event_cards"]');
+		const tarotPrefixDefault = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_tarot"]');
+		expect(eventPrefixDefault).toBeTruthy();
+		expect(eventPrefixDefault?.textContent).toContain("[Story Event Cards]");
+		expect(eventPrefixDefault?.textContent).toContain("promptManager.servicePrompts.fixedPrefixLabel");
+		expect(tarotPrefixDefault).toBeTruthy();
+		expect(tarotPrefixDefault?.textContent).toContain("[Story Tarot]");
+		expect(tarotPrefixDefault?.textContent).toContain("Drawn cards:");
+		expect(detail.querySelector('[data-testid="service-prompt-fixed-prefix-scene_generate"]')).toBeNull();
+
+		// Switching to an editable custom profile preserves the non-editable prefix above the editable textarea.
+		await act(async () => { fireEvent.pointerDown(getByTestId("service-row-p2")); });
+		await waitFor(() => expect(getDetailMock.mock.calls.some((c) => c[0] === "p2")).toBe(true));
+		const eventPrefixCustom = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_event_cards"]');
+		const tarotPrefixCustom = detail.querySelector('[data-testid="service-prompt-fixed-prefix-story_tarot"]');
+		expect(eventPrefixCustom).toBeTruthy();
+		expect(eventPrefixCustom?.querySelector("textarea")).toBeNull();
+		expect(tarotPrefixCustom).toBeTruthy();
+		expect(tarotPrefixCustom?.querySelector("textarea")).toBeNull();
+		expect(detail.querySelectorAll("textarea").length).toBe(SERVICE_PROMPT_FIELD_KEYS.length);
 	});
 });

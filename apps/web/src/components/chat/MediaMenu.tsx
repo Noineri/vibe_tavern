@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Icons } from "../shared/icons.js";
+import { ScrollArea } from "../shared/scroll-area.js";
 import { getModalPortal } from "../shared/modal-helpers.js";
 import { CustomTooltip } from "../shared/Tooltip.js";
 import { useT } from "../../i18n/context.js";
@@ -143,7 +144,12 @@ function DesktopMediaMenu({ characterId }: { characterId: string }) {
                 </button>
               </div>
             ) : (
-              <div className="grid max-h-[240px] w-[360px] grid-cols-3 gap-1.5 overflow-y-auto">
+              // CNR-8k: the popover grid rides the shared thin vertical lane —
+              // the 240px cap and 360px width sit on the ROOT (the 8d
+              // popup-caps idiom), the grid layout on the content element.
+              // Desktop-only surface (mobile opens MediaModal instead), so
+              // the lane chrome is always visible here.
+              <ScrollArea scrollbarSize="thin" className="max-h-[240px] w-[360px]" contentClassName="grid grid-cols-3 gap-1.5">
                 {list.map((row) => {
                   const id = row.id as string;
                   const isSending = sendingId === id;
@@ -161,20 +167,21 @@ function DesktopMediaMenu({ characterId }: { characterId: string }) {
                       <div className="pointer-events-none absolute inset-0 bg-black/35 opacity-0 transition-opacity group-hover:opacity-100" />
                       {/* Send-to-chat: corner action button (mirrors GalleryGrid's
                           expand/menu pattern — small, z-20, stopPropagation). */}
-                      <button
-                        type="button"
-                        className="absolute bottom-1 right-1 z-20 flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white opacity-0 backdrop-blur-sm transition-all hover:bg-accent hover:text-on-accent group-hover:opacity-100 disabled:opacity-40"
-                        onClick={(e) => { e.stopPropagation(); void sendImage(row); }}
-                        disabled={isSending}
-                        title={t("media_send_to_chat")}
-                        aria-label={t("media_send_to_chat")}
-                      >
-                        {isSending ? <span className="text-[calc(var(--ui-fs)-4px)]">…</span> : <Icons.send className="h-3.5 w-3.5" />}
-                      </button>
+                      <CustomTooltip content={t("media_send_to_chat")}>
+                        <button
+                          type="button"
+                          className="absolute bottom-1 right-1 z-20 flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white opacity-0 backdrop-blur-sm transition-all hover:bg-accent hover:text-on-accent group-hover:opacity-100 disabled:opacity-40"
+                          onClick={(e) => { e.stopPropagation(); void sendImage(row); }}
+                          disabled={isSending}
+                          aria-label={t("media_send_to_chat")}
+                        >
+                          {isSending ? <span className="text-[calc(var(--ui-fs)-4px)]">…</span> : <Icons.send className="h-3.5 w-3.5" />}
+                        </button>
+                      </CustomTooltip>
                     </div>
                   );
                 })}
-              </div>
+              </ScrollArea>
             )}
           </Popover.Content>
         </Popover.Portal>

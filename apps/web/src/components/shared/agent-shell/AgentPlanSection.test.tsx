@@ -15,13 +15,15 @@
  * later one).
  */
 import { afterAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import type { AgentPlan } from "@vibe-tavern/api-contracts";
 
 useDomEnv();
 
-const { fireEvent, render, waitFor } = await import("@testing-library/react");
+const { act, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentPlanSection } = await import("./AgentPlanSection.js");
+const { STORY_CURTAIN_TABS, useStoryCurtainTabStore } = await import("../../../stores/story-curtain-tab-store.js");
 
 const originalFetch = globalThis.fetch;
 let putBody: unknown = null;
@@ -53,6 +55,9 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
     putBody = JSON.parse(String(init?.body ?? "{}"));
     return jsonResponse({ plan: (putBody as { plan: AgentPlan }).plan });
   }
+  if (/\/deck$/.test(path) && method === "GET") {
+    return jsonResponse({ deck: { cards: [] } });
+  }
   if (/\/api\/scripts\/[^/]+\/agent-plan$/.test(path) && method === "GET") {
     lastPath = path;
     return jsonResponse({ plan: PLAN });
@@ -64,7 +69,7 @@ beforeEach(() => {
   putBody = null;
   lastPath = "";
   fetchRouter.mockClear();
-  globalThis.fetch = fetchRouter as unknown as typeof fetch;
+  globalThis.fetch = testFetch(fetchRouter);
 });
 
 afterAll(() => {
@@ -95,6 +100,40 @@ describe("AgentPlanSection — branch owner (DR-9)", () => {
     expect(saved.constraints).toEqual(PLAN.constraints);
     // The hono client prefixes the gateway base — match the suffix.
     expect(lastPath.endsWith("/api/agent/chats/sec-chat/branches/sec-branch/plan")).toBe(true);
+  });
+
+  it("keeps a card draft mounted across tab switches and body collapse", async () => {
+    const chatId = "draft-chat";
+    const view = render(<AgentPlanSection owner={{ kind: "chatBranch", chatId, branchId: "draft-branch" }} locked={false} />);
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("The fridge raid"));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    act(() => useStoryCurtainTabStore.getState().setTab(chatId, STORY_CURTAIN_TABS.deck));
+    await waitFor(() => expect(view.getByTestId("story-deck-empty-add")).toBeDefined());
+    fireEvent.click(view.getByTestId("story-deck-empty-add"));
+    const input = await waitFor(() => {
+      const element = document.querySelector("input");
+      if (!element) throw new Error("card title input not mounted");
+      return element;
+    });
+    fireEvent.change(input, { target: { value: "Draft twist" } });
+    act(() => useStoryCurtainTabStore.getState().setTab(chatId, STORY_CURTAIN_TABS.events));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe("Draft twist");
+  });
+
+  it("closes the card dialog when the branch owner changes", async () => {
+    const chatId = "switch-dialog-chat";
+    const view = render(<AgentPlanSection owner={{ kind: "chatBranch", chatId, branchId: "branch-a" }} locked={false} />);
+    await waitFor(() => expect(view.getByTestId("agent-plan-panel").textContent).toContain("The fridge raid"));
+    fireEvent.click(view.getByTestId("agent-plan-toggle"));
+    act(() => useStoryCurtainTabStore.getState().setTab(chatId, STORY_CURTAIN_TABS.deck));
+    await waitFor(() => expect(view.getByTestId("story-deck-empty-add")).toBeDefined());
+    fireEvent.click(view.getByTestId("story-deck-empty-add"));
+    expect(view.getByTestId("story-card-dialog")).toBeDefined();
+
+    view.rerender(<AgentPlanSection owner={{ kind: "chatBranch", chatId, branchId: "branch-b" }} locked={false} />);
+    await waitFor(() => expect(view.queryByTestId("story-card-dialog")).toBeNull());
   });
 
   it("the revert respects the streaming lock — no PUT while locked", async () => {

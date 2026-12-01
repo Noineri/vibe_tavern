@@ -1,7 +1,9 @@
 import type { ScriptKind } from "@vibe-tavern/domain";
+export type { RuntimeApi } from "./runtime-api-composite.js";
 import type { AiAssistantStreamChunk } from "../../domain/ai-assistant/reasoning-split.js";
 import type { AiAssistantStreamRequest } from "../../domain/ai-assistant/ai-assistant-stream.js";
 import type { PersonaRecord } from "../../domain/persona/persona-runtime.js";
+import type { StPersonaSlice, VtPersonaPayload } from "../../domain/persona/persona-export.js";
 import type { ClientProviderProfileRecord, ClientProxyRecord } from "../../runtime/session/session-runtime-dto.js";
 import type {
 	BootstrapState,
@@ -36,7 +38,7 @@ export type { CoauthorConnectionSettingsRuntimeApi };
 import type { CoauthorModuleRuntimeApi } from "./coauthor-module-contracts.js";
 export type { CoauthorModuleRuntimeApi };
 import type { FormatTemplateRuntimeApi, AiInstructionTemplateRuntimeApi } from "./template-library-contracts.js";
-import type { TrackerTemplateApi, TrackerTemplateCharacterRuntimeApi, TrackerTemplateInsightsRuntimeApi } from "./tracker-template-api.js";
+import type { TrackerTemplateCharacterRuntimeApi, TrackerTemplateInsightsRuntimeApi } from "./tracker-template-api.js";
 export type { FormatTemplateRuntimeApi, AiInstructionTemplateRuntimeApi };
 // Lorebook + Script contracts live in their own module (extracted when the
 // «Текущие» participating queries grew them past this file's line baseline —
@@ -46,6 +48,8 @@ import type { LorebookRuntimeApi, ScriptRuntimeApi } from "./lorebook-script-con
 export type { LorebookRuntimeApi, ScriptRuntimeApi };
 import type { AgentPlanRuntimeApi } from "./agent-plan-contracts.js";
 export type { AgentPlanRuntimeApi };
+import type { StoryDeckRuntimeApi } from "./story-deck-contracts.js";
+export type { StoryDeckRuntimeApi };
 import type { CopilotProfileRuntimeApi } from "./copilot-profile-contracts.js";
 export type { CopilotProfileRuntimeApi };
 import type { ChatMessageRuntimeApi } from "./chat-runtime-contracts.js";
@@ -292,9 +296,15 @@ export interface PersonaRuntimeApi {
 	// Vision describe (A6) — uses the active provider profile's visionModel.
 	describePersonaAvatar: (personaId: string) => Promise<{ description: string }>;
 
-	// Export (PR-5). Single returns a format-shaped JSON body; bulk returns a
-	// download-ready JSON (ST backup shape or VT-native array of payloads).
-	exportPersona: (personaId: string, format: "st" | "vt") => Promise<{ body: Record<string, unknown>; filename: string; contentType: string }>;
+	// Export (PR-5). Single returns a format-shaped JSON body — the ST backup
+	// slice or the VT-native payload, exactly as the persona-export builders
+	// produce them; bulk returns a download-ready JSON (ST backup shape or
+	// VT-native array of payloads).
+	exportPersona: (personaId: string, format: "st" | "vt") => Promise<{
+		body: (StPersonaSlice & { default_persona: string }) | VtPersonaPayload;
+		filename: string;
+		contentType: string;
+	}>;
 	exportAllPersonas: (format: "st" | "vt") => Promise<{ body: unknown; filename: string; contentType: string }>;
 	// Import/restore: accepts a VT bulk payload (array of VT v1 payloads), creates
 	// personas + writes avatars. Returns a per-persona result summary.
@@ -784,42 +794,3 @@ export interface SamplerSetRuntimeApi {
 /** Named custom format templates + AI-editor instruction templates live in
  *  template-library-contracts.ts (extracted for the size ratchet; re-exported
  *  above). */
-
-export interface RuntimeApi extends TrackerTemplateApi {
-	bootstrap: BootstrapRuntimeApi["bootstrap"];
-	servicePrompts: ServicePromptRuntimeApi;
-	imagePromptProfiles: ImagePromptProfileRuntimeApi;
-	chat: ChatRuntimeApi;
-	character: CharacterRuntimeApi & CharacterAssetRuntimeApi;
-	persona: PersonaRuntimeApi;
-	lorebook: LorebookRuntimeApi;
-	script: ScriptRuntimeApi;
-	regex: RegexRuntimeApi;
-	tts: TtsRuntimeApi;
-	stt: SttRuntimeApi;
-	imageGen: ImageGenRuntimeApi;
-	provider: ProviderRuntimeApi;
-	proxy: ProxyRuntimeApi;
-	preset: PresetRuntimeApi;
-	importExport: ImportExportRuntimeApi;
-	asset: AssetRuntimeApi;
-	coauthorSkills: CoauthorSkillsRuntimeApi;
-	/** Copilot skills (CP-5, AS-8d1) — same wire contract as coauthorSkills,
-	 * keyed by agent kind: each kind with a skill library answers `?kind=`. */
-	copilotSkills: CopilotSkillsByKindRuntimeApi;
-	aiAssistant: AiAssistantRuntimeApi;
-	settings: SettingsRuntimeApi;
-	mobileAccess: MobileAccessRuntimeApi;
-	insights: InsightsRuntimeApi;
-	dice: DiceRuntimeApi;
-	experience: ExperienceRuntimeApi;
-	experienceCopilot: ExperienceCopilotRuntimeApi;
-	/** Thread proposal resolution (SC-11) — the sidechat objective proposals'
-	 * apply/reject slice (its own adapter, like every sub-interface). */
-	agentThreadProposals: AgentThreadProposalsRuntimeApi;
-	copilotProfiles: CopilotProfileRuntimeApi;
-	agentPlan: AgentPlanRuntimeApi;
-	samplerSets: SamplerSetRuntimeApi;
-	formatTemplates: FormatTemplateRuntimeApi;
-	aiInstructionTemplates: AiInstructionTemplateRuntimeApi;
-}

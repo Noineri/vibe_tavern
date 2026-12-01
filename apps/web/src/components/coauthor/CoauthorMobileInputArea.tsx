@@ -11,6 +11,7 @@ import type { ChangeEvent } from "react";
 import { cn } from "../../lib/cn.js";
 import { composerCls } from "../../lib/field-tokens.js";
 import { Icons } from "../shared/icons.js";
+import { ScrollArea } from "../shared/scroll-area.js";
 import { ToolbarSelect } from "../shared/ToolbarSelect.js";
 import { QuickSwitchPopover } from "../shared/QuickSwitchPopover.js";
 import { TokenCounterPopover } from "../shared/TokenCounterPopover.js";
@@ -121,6 +122,7 @@ export function CoauthorMobileInputArea({ data }: { data: CoauthorInputAreaData 
 						trigger={
 							<button
 								type="button"
+								aria-label={t("starred_models")}
 								disabled={!canUseLiveApi}
 								data-testid="coauthor-favorites-pill"
 								className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-s3 text-warning-text active:bg-s2"
@@ -135,16 +137,25 @@ export function CoauthorMobileInputArea({ data }: { data: CoauthorInputAreaData 
 				{draftAttachments.length > 0 && <AttachmentPreview attachments={draftAttachments} onRemove={data.remove} />}
 				<div className="flex items-end gap-2">
 					<input type="file" ref={fileInputRef} className="hidden" accept={accept} multiple onChange={onFileInputChange} />
-					<textarea
-						ref={mobileTextareaRef}
-						data-testid="coauthor-input-textarea"
-						className={composerCls}
-						placeholder={canUseLiveApi ? t("coauthor.input.placeholder") : t("coauthor.input.choose_model")}
-						value={draft}
-						onChange={mobileOnChange}
-						onPaste={handlePaste}
-						rows={1}
-					/>
+					{/* CNR-7e: the textarea itself composes as the Base UI viewport
+						(ScrollArea viewportRender — same seam as the desktop
+						composers) for the 3px custom thumb; the element, its ref,
+						the 40vh growth cap and touch input stay native. The root
+						takes the row's flex-1 role the textarea held as a direct
+						child. `data-scroll-composer` marks this lane as the one
+						phone-visible exception (CNR-8n rider on CNR-8o). */}
+					<ScrollArea scrollbarSize="thin" className="flex-1" data-scroll-composer viewportRender={
+						<textarea
+							ref={mobileTextareaRef}
+							data-testid="coauthor-input-textarea"
+							className={composerCls}
+							placeholder={canUseLiveApi ? t("coauthor.input.placeholder") : t("coauthor.input.choose_model")}
+							value={draft}
+							onChange={mobileOnChange}
+							onPaste={handlePaste}
+							rows={1}
+						/>
+					} />
 					<div className="flex shrink-0 items-center">
 						<TokenCounterPopover
 							mobile
@@ -175,6 +186,7 @@ export function CoauthorMobileInputArea({ data }: { data: CoauthorInputAreaData 
 						) : (
 							<button
 								type="button"
+								aria-label={t("send")}
 								data-testid="coauthor-send-btn"
 								className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-on-accent disabled:opacity-45 active:scale-95"
 								disabled={!canSend}

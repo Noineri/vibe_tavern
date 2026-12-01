@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock,
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import { wireProviderProfile, wireUiSettings } from "../../../test/wire-fixtures.js";
+import { strictTestDouble } from "../../../test/strict-test-double.js";
 import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { TooltipProvider } from "../shared/Tooltip.js";
 import type { CoauthorInputAreaData } from "./use-coauthor-input-area.js";
@@ -54,9 +55,12 @@ function restore() {
   // crashes on `.then` of undefined (only in hand-bundled multi-file runs;
   // the official runner isolates files). Re-prime it; per-file this is a
   // no-op — the real action fn has no `.mockImplementation` slot.
-  const listFn = chatActions.listCoauthorModulesAction as unknown as {
+  // The probe asks whether the live action fn currently carries bun's mock
+  // slot; an intersection with the optional slot annotates that without a cast
+  // (a function object is assignable to its own type plus optional members).
+  const listFn: typeof chatActions.listCoauthorModulesAction & {
     mockImplementation?: (impl: () => Promise<unknown[]>) => unknown;
-  };
+  } = chatActions.listCoauthorModulesAction;
   if (typeof listFn?.mockImplementation === "function") {
     listFn.mockImplementation(async () => []);
   }
@@ -73,7 +77,10 @@ afterAll(restore);
 // Every spy/store restored; no paths, real i18n init, sleeps or DB setup.
 function setupComposer() {
   const handleSend = mock(async () => {});
-  spies.push(spyOn(controller, "useChatController").mockReturnValue({ handleSend, handleCancelGeneration: () => {} } as unknown as ReturnType<typeof controller.useChatController>));
+  spies.push(spyOn(controller, "useChatController").mockReturnValue(strictTestDouble<ReturnType<typeof controller.useChatController>>(
+    { handleSend, handleCancelGeneration: () => {} },
+    "useChatController(coauthor mobile composer)",
+  )));
   spies.push(spyOn(chatActions, "listCoauthorModulesAction").mockResolvedValue([]));
   useBootstrapStore.setState({ data: {
     initialChatId: null, snapshot: null, isFirstRun: false, allCharacters: [], promptPresets: [], agentKindSettings: {}, isArmServer: false,
@@ -137,32 +144,41 @@ describe("CoauthorMobileInputArea attachments (CA-3b)", () => {
 
 /** Minimal CoauthorInputAreaData — only the fields this component reads. */
 function makeData(draft = "hello world") {
-  const handleSend = mock();
-  const data = {
-    t: (k: string) => k,
-    chat: { handleSend, handleCancelGeneration: mock() },
-    draft,
-    setDraft: mock(),
-    isSending: false,
-    activeChatId: "chat-1",
-    canUseLiveApi: true,
-    canSend: true,
-    fileInputRef: { current: null }, accept: "image/png,.md", draftAttachments: [],
-    onFileInputChange: mock(), handlePaste: mock(), remove: mock(), attachmentOverflow: null,
-    activeProfileId: "p1",
-    favorites: [],
-    activeModelId: "m1",
-    handleSelectModel: mock(),
-    sendLabel: "Send",
-    sendButtonText: "Send",
-    buckets: { moduleTokens: 0, skillTokens: 0, profileTokens: 0, context: 0, memory: 0, history: 0 },
-    inputTokens: 6000,
-    permanent: 0,
-    contextSize: 8192,
-    maxTokens: 1024,
-    availableBudget: 7168,
-    tokenState: "mid",
-  } as unknown as CoauthorInputAreaData;
+  const handleSend = mock(async () => {});
+  const data = strictTestDouble<CoauthorInputAreaData>(
+    {
+      t: (k: string) => k,
+      chat: { handleSend, handleCancelGeneration: mock() },
+      draft,
+      setDraft: mock(),
+      isSending: false,
+      activeChatId: brandId<ChatId>("chat-1"),
+      canUseLiveApi: true,
+      canSend: true,
+      fileInputRef: { current: null }, accept: "image/png,.md", draftAttachments: [],
+      onFileInputChange: mock(), handlePaste: mock(), remove: mock(),
+      // The real member is `{…} | undefined` (never null) — the erased literal's
+      // null read identically falsy through `data.attachmentOverflow?.overflow`.
+      attachmentOverflow: undefined,
+      // The erased literal omitted this member; the component reads it on every
+      // render, and `false` is the same falsy path the `undefined` took.
+      attachmentVisionWarning: false,
+      activeProfileId: "p1",
+      favorites: [],
+      activeModelId: "m1",
+      handleSelectModel: mock(),
+      sendLabel: "Send",
+      sendButtonText: "Send",
+      buckets: { moduleTokens: 0, skillTokens: 0, profileTokens: 0, context: 0, memory: 0, history: 0 },
+      inputTokens: 6000,
+      permanent: 0,
+      contextSize: 8192,
+      maxTokens: 1024,
+      availableBudget: 7168,
+      tokenState: "mid",
+    },
+    "CoauthorInputAreaData(mobile input)",
+  );
   return { data, handleSend };
 }
 
@@ -198,6 +214,62 @@ describe("CoauthorMobileInputArea — Enter does not send (E4)", () => {
     const { getByTestId } = render(<TooltipProvider><CoauthorMobileInputArea data={data} /></TooltipProvider>);
     fireEvent.click(getByTestId("coauthor-send-btn"));
     expect(handleSend).toHaveBeenCalledTimes(1);
+  });
+});
+
+// CNR-7e characterization, written BEFORE the thin-scrollbar opt-in: the
+// hand-rolled mobile growth — content height until 40% of the viewport, the
+// same node kept across draft changes. The opt-in must not disturb it.
+describe("CoauthorMobileInputArea draft growth (CNR-7e)", () => {
+  const textbox = (v: ReturnType<typeof render>) => v.getByTestId("coauthor-input-textarea") as HTMLTextAreaElement;
+
+  it("grows with the draft and caps the box at 40% of the viewport height", () => {
+    const { data } = makeData();
+    const view = render(<TooltipProvider><CoauthorMobileInputArea data={data} /></TooltipProvider>);
+    const ta = textbox(view);
+    expect(ta.classList.contains("max-h-[40vh]")).toBe(true);
+    Object.defineProperty(ta, "scrollHeight", { configurable: true, get: () => 60 });
+    fireEvent.change(ta, { target: { value: "short" } });
+    expect(ta.style.height).toBe("60px");
+    Object.defineProperty(ta, "scrollHeight", { configurable: true, get: () => 5000 });
+    fireEvent.change(ta, { target: { value: "a much longer draft" } });
+    // The CSSOM read-back normalizes the float; compare parsed numbers.
+    const capped = Math.min(5000, window.innerHeight * 0.4);
+    expect(parseFloat(ta.style.height)).toBeCloseTo(capped, 6);
+    expect(parseFloat(ta.style.height)).toBeLessThan(5000);
+    expect(textbox(view)).toBe(ta);
+  });
+
+  // New boundary (fails before the CNR-7e opt-in): the textarea IS the thin
+  // scroll-area viewport — no wrapper div, no Content node, native tab stop.
+  it("composes the native textarea as the 3px thin-viewport and mounts the track only on overflow", async () => {
+    const { data } = makeData();
+    const view = render(<TooltipProvider><CoauthorMobileInputArea data={data} /></TooltipProvider>);
+    await act(async () => {});
+    const ta = textbox(view);
+    expect(ta.hasAttribute("data-scroll-viewport")).toBe(true);
+    expect(ta.querySelector("[data-scroll-content]")).toBeNull();
+    expect(ta.tabIndex).toBe(0);
+    expect(view.container.querySelector("[data-scroll-track]")).toBeNull();
+    Object.defineProperties(ta, {
+      clientHeight: { configurable: true, value: 100 }, scrollHeight: { configurable: true, get: () => 1000 },
+      clientWidth: { configurable: true, value: 200 }, scrollWidth: { configurable: true, value: 200 },
+    });
+    view.rerender(<TooltipProvider><CoauthorMobileInputArea data={makeData().data} /></TooltipProvider>);
+    const track = await waitFor(() => {
+      const el = view.container.querySelector("[data-scroll-track]")!;
+      expect(el).not.toBeNull();
+      return el;
+    });
+    // CNR-8b: thin chrome is keyed by the root variant + track wiring; the 3px
+    // geometry contract lives in styles.css (pinned in scroll-area.test.tsx).
+    expect(track.closest("[data-scroll-area]")!.getAttribute("data-scroll-area")).toBe("thin");
+    expect(track.getAttribute("data-orientation")).toBe("vertical");
+    // CNR-8n rider (owner ruling): the composer lane carries the ONE phone
+    // exception marker — its thumb stays visible on phones, everything else
+    // hides (styles.css selector pinned in auto-textarea.test.tsx).
+    expect(track.closest("[data-scroll-area]")!.hasAttribute("data-scroll-composer")).toBe(true);
+    expect(textbox(view)).toBe(ta);
   });
 });
 

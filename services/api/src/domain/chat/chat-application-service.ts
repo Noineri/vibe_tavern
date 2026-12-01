@@ -89,7 +89,7 @@ export class ChatApplicationService {
     private readonly messageStore: MessageStore,
     private readonly diceRollStore: DiceRollStore,
     private readonly experienceStore: ExperienceStore,
-    private readonly macroStores: Pick<StoreContainer, "characters" | "personas">,
+    private readonly macroStores: Pick<StoreContainer, "characters" | "personas"> & Partial<Pick<StoreContainer, "storyDecks">>,
   ) {}
 
   private activeBranchReconciler: ActiveBranchReconciler | null = null;
@@ -224,6 +224,13 @@ export class ChatApplicationService {
       const { attachmentId, queueRevision, sessionRevision } = input.experienceCommit;
       bindHooks.push((tx, messageId) =>
         this.experienceStore.verifyAndBindAttachmentInTx(tx, attachmentId, queueRevision, sessionRevision, messageId),
+      );
+    }
+    if (input.storyCardCommit && this.macroStores.storyDecks) {
+      const { stagedRevision } = input.storyCardCommit;
+      const storyDeckStore = this.macroStores.storyDecks;
+      bindHooks.push((tx, messageId) =>
+        storyDeckStore.bindStagedAndConsumeInTx(tx, chat.id, targetBranchId, stagedRevision, messageId),
       );
     }
     if (bindHooks.length > 0) {
@@ -382,16 +389,37 @@ export class ChatApplicationService {
     return removed;
   }
 
-  async editMessage(messageId: string, content: string, expectedVariantId?: string): Promise<Message> {
+  /**
+   * The ordinary guarded edit (volatile macros frozen on the candidate,
+   * selected-variant guard). DMT-22 adds the optional `expectedBaseContent`
+   * guard: the proposal apply passes the reviewed diff base so the store's
+   * transactional check refuses (409) when the selected variant's content
+   * changed since — a newer edit to the same variant id is never overwritten.
+   * Callers without the extra guard keep today's behavior byte-identical.
+   */
+  async editMessage(
+    messageId: string,
+    content: string,
+    expectedVariantId?: string,
+    expectedBaseContent?: string,
+  ): Promise<Message> {
     try {
       const existing = await this.messageStore.getMessageById(messageId);
       if (!existing) throw notFound("Message", `Message '${messageId}' was not found.`);
       const chat = await this.requireChat(existing.chatId as ChatId);
-      const message = await this.messageStore.editMessage(messageId, await this.freezeVolatileMacros(chat, content), expectedVariantId);
+      const message = await this.messageStore.editMessage(
+        messageId,
+        await this.freezeVolatileMacros(chat, content),
+        expectedVariantId,
+        expectedBaseContent,
+      );
       return mapDbMessage(message);
     } catch (error) {
       if (error instanceof Error && error.name === "SelectedVariantMismatchError") {
         throw conflict("The selected message variant changed before this edit could be applied.");
+      }
+      if (error instanceof Error && error.name === "SelectedVariantContentMismatchError") {
+        throw conflict("The selected message variant's content changed before this edit could be applied.");
       }
       throw error;
     }
@@ -436,26 +464,28 @@ export class ChatApplicationService {
   }
 
   async deleteMessage(messageId: string): Promise<void> {
-    // DICE-B12: delete bound Dice rolls BEFORE the message row. The
-    // bound_message_id FK is onDelete:set-null, so deleting the message first
-    // would orphan the rolls (boundMessageId → null) and the roll delete would
-    // find nothing. This is a compensating write, not transaction-reliant (per
-    // the lifecycle contract) — the two deletes are independent operations.
+    // DICE-B12 + Wave 5 (DK-21b): run compensating pre-delete hooks BEFORE
+    // removing the message row — Dice rolls have onDelete:set-null, and bound
+    // story event cards must return to the branch event deck before the
+    // message cascade removes `message_story_cards`.
     await this.diceRollStore.deleteRollsWithMessage(messageId);
+    await this.macroStores.storyDecks?.restoreEventCardsFromMessage(messageId);
     await this.messageStore.deleteMessage(messageId);
   }
 
   async createBranch(chatId: ChatId, input: CreateBranchRequest): Promise<CreateBranchResponse> {
-    // DICE-B12 + IR-53: clone bound Dice rolls AND bound experience
-    // attachments onto the new forked messages inside the fork transaction
-    // (atomic + synchronous — both roll back with the fork). Only bindings on
-    // copied messages (position <= fork point) move; later unsent state stays.
+    // DICE-B12 + IR-53 + Wave 5 (DK-21b): clone bound Dice rolls, experience
+    // attachments, and story-card snapshots onto the new forked messages inside
+    // the fork transaction (atomic + synchronous — all roll back with the fork).
     const branch = await this.chatStore.forkBranch(
       chatId,
       input.forkedFromMessageId ?? "",
       input.label,
       (tx, msgIdMap) => this.diceRollStore.forkCopyRollsInTx(tx, msgIdMap),
-      (tx, msgIdMap, newBranchId) => this.experienceStore.forkCopyAttachmentsInTx(tx, msgIdMap, newBranchId),
+      (tx, msgIdMap, newBranchId) => {
+        this.experienceStore.forkCopyAttachmentsInTx(tx, msgIdMap, newBranchId);
+        this.macroStores.storyDecks?.forkCopyMessageCardsInTx(tx, msgIdMap, newBranchId);
+      },
     );
 
     if (input.activateFork !== false) {

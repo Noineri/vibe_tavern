@@ -88,6 +88,7 @@ function DesktopInput({ data }: { data: ReturnType<typeof useCoauthorInputArea> 
 				<input type="file" ref={fileInputRef} className="hidden" accept={accept} multiple onChange={onFileInputChange} />
 				<AutoTextarea
 					bare
+					scrollbarSize="thin"
 					data-testid="coauthor-input-textarea"
 					className={cn(composerCls, "w-full !min-h-[55px] !px-4 !pt-[13px] !pb-2 !text-[calc(var(--ui-fs)+1px)] !leading-tight")}
 					maxRows={12}
@@ -189,6 +190,7 @@ function DesktopInput({ data }: { data: ReturnType<typeof useCoauthorInputArea> 
 							trigger={
 								<button
 									type="button"
+									aria-label={t("starred_models")}
 									disabled={!canUseLiveApi}
 									data-testid="coauthor-favorites-pill"
 									className="flex h-8 items-center justify-center rounded-[5px] bg-s2 px-2.5 text-warning-text transition-colors hover:bg-s3 hover:brightness-110"

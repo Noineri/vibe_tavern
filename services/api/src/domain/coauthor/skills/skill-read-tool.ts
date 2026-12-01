@@ -121,7 +121,7 @@ export async function readSkillFile(
 export function buildReadSkillFileTool(skillRoots: readonly string[]): Tool {
   return tool({
     description:
-      "Read one UTF-8 text file from the Co-Author skill library (a SKILL.md manifest, a referenced template, or a reference file). " +
+      "Read one UTF-8 text file from this agent's skill library (a SKILL.md manifest, a referenced template, or a reference file). " +
       "Use it to follow the standard skill flow: match the request against the 'Available skills' catalog, read the relevant SKILL.md, obey its workflow, and read only the assets/references needed for the current task. " +
       "`path` is ROOT-RELATIVE (e.g. 'janitor-card-creator/SKILL.md', 'janitor-card-creator/assets/character-template.md', 'shared-card-references/evaluation-principles.md'). " +
       "It must resolve inside a skill root; absolute, traversal-escape, directory, symlink, and binary paths are rejected. Reads are immutable — call this as many times as needed in one turn.",

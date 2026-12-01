@@ -20,7 +20,26 @@ export async function bootstrapApp(): Promise<{
   return unwrapRpc(await client.api.bootstrap.$get());
 }
 
-export async function updateUiSettings(input: Partial<Pick<UiSettingsRecord, "theme" | "chatFontSize" | "uiFontSize" | "messageWidth" | "language" | "activePromptPresetId" | "aiAssistantProviderId" | "aiAssistantModelName" | "chatImpersonateEnhanceDraft" | "summaryProviderId" | "summaryModelName" | "messageEditorProviderId" | "messageEditorModelName" | "coauthorProviderId" | "coauthorLoreProviderId" | "coauthorLoreModelName" | "copilotProviderId" | "copilotModelName" | "githubStarred" | "nextStarPromptAt" | "starPromptDeferrals" | "activeDictationProfileId">>): Promise<UiSettingsRecord> {
+export type UiSettingsPatch = Partial<Pick<UiSettingsRecord,
+  | "theme" | "chatFontSize" | "uiFontSize" | "messageWidth" | "language" | "activePromptPresetId"
+  | "aiAssistantProviderId" | "aiAssistantModelName" | "chatImpersonateEnhanceDraft"
+  | "summaryProviderId" | "summaryModelName" | "messageEditorProviderId" | "messageEditorModelName"
+  | "coauthorProviderId" | "coauthorLoreProviderId" | "coauthorLoreModelName" | "copilotProviderId" | "copilotModelName"
+  | "githubStarred" | "nextStarPromptAt" | "starPromptDeferrals" | "activeDictationProfileId"
+  | "modelCatalogAutoRefresh" | "modelCatalogUseProxy" | "reasoningEffortFallbackDirection"
+  | "imageDescriptionSetting"
+>>;
+
+/**
+ * PATCH /api/settings/ui. Unlike the individually filtered fields above, the
+ * `imageDescriptionSetting` value is atomic (NI-23): the server validates the
+ * whole record and the target's eligibility against known local data, and a
+ * malformed/partial value or ineligible target rejects the WHOLE patch
+ * (RpcError 400/422) without mutating any setting. The canonical write path
+ * is `patchUiSettingsAction` over `BootstrapData.uiSettings` — the returned
+ * record replaces the live value wholesale; there is no device-local copy.
+ */
+export async function updateUiSettings(input: UiSettingsPatch): Promise<UiSettingsRecord> {
   const response = await client.api.settings.ui.$patch({ json: input });
   return unwrapRpc(response);
 }

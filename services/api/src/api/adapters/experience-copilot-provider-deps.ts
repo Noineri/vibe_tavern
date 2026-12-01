@@ -39,6 +39,15 @@ export function buildAgentProviderDeps({ stores, attachmentAssetLoader }: {
       visionModel: profile.visionModel,
       assetLoader: attachmentAssetLoader,
       visionDescribePrompt: await resolveVisionDescribePrompt(stores.db),
+      // NI-33: the shared agents' automatic describes ride the SAME frozen
+      // image-description policy as the chat send (chat-adapter's
+      // resolveReplyMediaAssets twin) — the persisted global setting and the
+      // providers store (its getById is the whole lookup seam) resolve once
+      // per media step in attachment-media.ts, from THIS call's effective
+      // profile. The unset setting keeps the legacy visionModel above in
+      // force byte-identically.
+      imageDescriptionSetting: (await stores.uiSettings.get()).imageDescriptionSetting,
+      imageDescriptionProfiles: stores.providers,
     }),
     // DR-2 (M1): the profile's own-model row keyed by the resolved profile's
     // own (kind, id) — null when none is stored (same as sidechat). The row's

@@ -8,12 +8,13 @@ useDomEnv();
 import { TTS_BACKEND, type TtsBackendSlug } from "@vibe-tavern/domain";
 import { __setTtsDiscoveryDepsForTests } from "../../../../hooks/use-tts-discovery.js";
 import type { TtsProfileRecord } from "../../../../api/tts-api.js";
+import type { TtsProfileForm } from "../../../../hooks/use-tts-profiles.js";
 import type { DiscoveredServer, ProbeOutcome } from "@vibe-tavern/domain";
 
-const { render, act, cleanup, fireEvent, within } = await import("@testing-library/react");
+const { render, act, cleanup, fireEvent, within, waitFor } = await import("@testing-library/react");
 
-// Track setForm calls
-let lastFormPatch: Record<string, unknown> | null = null;
+// Track setForm calls (the patch shape is the hook's real setForm contract)
+let lastFormPatch: Partial<TtsProfileForm> | null = null;
 const ttsHookBase: {
   profiles: TtsProfileRecord[];
   loading: boolean;
@@ -40,7 +41,7 @@ const ttsHookBase: {
   saving: boolean;
   select: () => void;
   startCreate: () => void;
-  setForm: (patch: Record<string, unknown>) => void;
+  setForm: (patch: Partial<TtsProfileForm>) => void;
   save: () => Promise<void>;
   remove: () => Promise<void>;
   cancelEdit: () => void;
@@ -71,11 +72,11 @@ const ttsHookBase: {
   saving: false,
   select: () => {},
   startCreate: () => {},
-  setForm: (patch: Record<string, unknown>) => {
+  setForm: (patch: Partial<TtsProfileForm>) => {
     lastFormPatch = patch;
     // Apply to form for subsequent renders (simulate)
     if (patch.config !== undefined) {
-      (ttsHookBase.form as unknown as { config: Record<string, unknown> }).config = patch.config as Record<string, unknown>;
+      ttsHookBase.form.config = patch.config;
     }
   },
   save: async () => {},
@@ -90,8 +91,9 @@ function makeTtsHook(overrides: Partial<typeof ttsHookBase> = {}) {
 
 // Mock clipboard via deps seam pattern: we mock the module using safe pattern
 // but the panel uses copyText directly; we mock the clipboard module.
-const realClipboard = await import("../../../../lib/clipboard.js");
-let clipboardResult: { ok: true } | { ok: false; error: "unsupported" | "rejected" } = { ok: true };
+const realClipboard = { ...(await import("../../../../lib/clipboard.js")) };
+type ClipboardResult = Awaited<ReturnType<typeof realClipboard.copyText>>;
+let clipboardResult: ClipboardResult | Promise<ClipboardResult> = { ok: true };
 mock.module("../../../../lib/clipboard.js", () => ({
   ...realClipboard,
   copyText: async () => clipboardResult,
@@ -114,14 +116,14 @@ const { TtsLocalServerPanel } = await import("./TtsLocalServerPanel.js");
 async function openHelp(view: { getByTestId: (id: string) => ReturnType<ReturnType<typeof render>["getByTestId"]> }) {
   await act(async () => {
     fireEvent.click(view.getByTestId("tts-setup-help-toggle"));
-    await new Promise((r) => setTimeout(r, 350));
   });
+  await waitFor(() => expect(view.getByTestId("tts-help-step-choose")).toBeTruthy());
 }
 
 beforeEach(() => {
   lastFormPatch = null;
   clipboardResult = { ok: true };
-  (ttsHookBase.form as unknown as { config: Record<string, unknown> }).config = {};
+  ttsHookBase.form.config = {};
   ttsHookBase.form.backend = TTS_BACKEND.OpenAiCompatible;
   cleanup();
 });
@@ -265,7 +267,8 @@ describe("TtsLocalServerPanel", () => {
   });
 
   test("copy button flips label on success", async () => {
-    clipboardResult = { ok: true };
+    const pendingCopy = Promise.withResolvers<ClipboardResult>();
+    clipboardResult = pendingCopy.promise;
     const tts = makeTtsHook();
     const view = render(React.createElement(TtsLocalServerPanel, { tts, form: tts.form }));
     await openHelp(view);
@@ -273,9 +276,17 @@ describe("TtsLocalServerPanel", () => {
     expect(btn.textContent).toContain("tts_quickstart_copy");
     await act(async () => {
       fireEvent.click(btn);
-      await new Promise((r) => setTimeout(r, 20));
     });
-    expect(view.getByTestId("tts-help-copy-kokoro-fastapi-download-docker-0").textContent).toContain("tts_quickstart_copied");
+    // A click is not a clipboard acknowledgement: keep the response parked
+    // until the pending UI has been checked, then complete the real flow.
+    expect(btn.textContent).not.toContain("tts_quickstart_copied");
+    await act(async () => {
+      pendingCopy.resolve({ ok: true });
+      await pendingCopy.promise;
+    });
+    await waitFor(() => {
+      expect(view.getByTestId("tts-help-copy-kokoro-fastapi-download-docker-0").textContent).toContain("tts_quickstart_copied");
+    });
     cleanup();
   });
 
@@ -306,9 +317,8 @@ describe("TtsLocalServerPanel", () => {
     expect(view.getByTestId("tts-help-step-choose")).toBeTruthy();
     await act(async () => {
       fireEvent.click(view.getByTestId("tts-setup-help-toggle"));
-      await new Promise((r) => setTimeout(r, 350));
     });
-    expect(view.queryByTestId("tts-help-step-choose")).toBeNull();
+    await waitFor(() => expect(view.queryByTestId("tts-help-step-choose")).toBeNull());
     cleanup();
   });
 
@@ -325,18 +335,27 @@ describe("TtsLocalServerPanel", () => {
   test("adopt writes endpoint via tts.setForm", async () => {
     const discovered: DiscoveredServer = { port: 8880, baseUrl: "http://127.0.0.1:8880", kind: "kokoro-fastapi", voiceIds: ["a"], modelIds: [] };
     const outcomes: ProbeOutcome[] = [{ port: 8880, status: "found", server: discovered }];
-    const discoverMock = mock(async () => outcomes);
+    const pendingDiscovery = Promise.withResolvers<ProbeOutcome[]>();
+    const discoverMock = mock(() => pendingDiscovery.promise);
     __setTtsDiscoveryDepsForTests({ discover: () => discoverMock() });
 
     const tts = makeTtsHook();
     const panelProps = { tts, form: tts.form };
-    const { getByTestId } = render(React.createElement(TtsLocalServerPanel, panelProps));
-    const discoverBtn = getByTestId("tts-discover-btn");
+    const view = render(React.createElement(TtsLocalServerPanel, panelProps));
+    const discoverBtn = view.getByTestId("tts-discover-btn");
     await act(async () => {
       fireEvent.click(discoverBtn);
-      await new Promise((r) => setTimeout(r, 30));
     });
-    const adoptBtn = getByTestId("tts-discover-adopt-8880");
+    expect(discoverMock).toHaveBeenCalledTimes(1);
+    expect(discoverBtn.hasAttribute("disabled")).toBe(true);
+    expect(view.queryByTestId("tts-discover-adopt-8880")).toBeNull();
+    expect(lastFormPatch).toBeNull();
+    await act(async () => {
+      pendingDiscovery.resolve(outcomes);
+      await pendingDiscovery.promise;
+    });
+    const adoptBtn = await view.findByTestId("tts-discover-adopt-8880");
+    expect(discoverBtn.hasAttribute("disabled")).toBe(false);
     await act(async () => {
       fireEvent.click(adoptBtn);
     });
@@ -349,19 +368,29 @@ describe("TtsLocalServerPanel", () => {
       { port: 8000, status: "timeout" },
       { port: 7851, status: "http-error", httpStatus: 500 },
     ];
-    const discoverMock = mock(async () => outcomes);
+    const pendingDiscovery = Promise.withResolvers<ProbeOutcome[]>();
+    const discoverMock = mock(() => pendingDiscovery.promise);
     __setTtsDiscoveryDepsForTests({ discover: () => discoverMock() });
 
     const tts = makeTtsHook();
     const panelProps = { tts, form: tts.form };
-    const { getByTestId, queryByTestId } = render(React.createElement(TtsLocalServerPanel, panelProps));
+    const view = render(React.createElement(TtsLocalServerPanel, panelProps));
+    const discoverBtn = view.getByTestId("tts-discover-btn");
     await act(async () => {
-      fireEvent.click(getByTestId("tts-discover-btn"));
-      await new Promise((r) => setTimeout(r, 30));
+      fireEvent.click(discoverBtn);
     });
-    expect(queryByTestId("tts-discover-none")).not.toBeNull();
-    const diag = getByTestId("tts-discover-diag");
-    expect(diag.textContent?.length).toBeGreaterThan(0);
+    expect(discoverMock).toHaveBeenCalledTimes(1);
+    expect(discoverBtn.hasAttribute("disabled")).toBe(true);
+    expect(view.queryByTestId("tts-discover-none")).toBeNull();
+    expect(view.queryByTestId("tts-discover-diag")).toBeNull();
+    await act(async () => {
+      pendingDiscovery.resolve(outcomes);
+      await pendingDiscovery.promise;
+    });
+    await view.findByTestId("tts-discover-none");
+    expect(discoverBtn.hasAttribute("disabled")).toBe(false);
+    const diag = view.getByTestId("tts-discover-diag");
+    expect(diag.textContent).toBe("tts_discover_diag_timeout");
   });
 
   // ── Manual done-marks (owner flow 2026-09-06): tick a command you RAN. ──

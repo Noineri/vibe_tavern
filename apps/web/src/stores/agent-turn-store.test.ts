@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "bun:test";
+import { describe, expect, it, beforeEach, afterAll } from "bun:test";
 import {
   extractHistoricalTurnActivities,
   extractPersistedAgentActivities,
@@ -9,12 +9,63 @@ import {
   wireToToolSource,
 } from "./agent-turn-store.js";
 import type { AppMessage } from "../api/types.js";
-import type { CopilotTodoItem, ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
+import type { CopilotTodoItem, ExperienceCopilotMessageWire, RecordProposal } from "@vibe-tavern/api-contracts";
+import { agentThreadKey } from "../lib/agent-host-registry.js";
+
+const originalTurnState = useAgentTurnStore.getState();
+afterAll(() => useAgentTurnStore.setState(originalTurnState));
 
 describe("useAgentTurnStore", () => {
   beforeEach(() => {
     // Reset to a clean state before each case (the store is process-global).
     useAgentTurnStore.setState({ turnsByThread: {}, feedByThread: {}, todoByThread: {} });
+  });
+
+  it("resolveProposalActivity rewrites the live activity's proposal payload (remount-resurrection guard)", () => {
+    // The 2026-11 incident: a resolved proposal re-offered accept/reject on
+    // every chat re-entry. The live store's cached activity held the ORIGINAL
+    // pending payload forever (nothing updated it on Accept/Reject), and the
+    // history dedupe in AgentMessageList prefers the live copy — so the stale
+    // pending card kept rendering after remount. resolveProposalActivity is
+    // the card→host handover: it patches the cached activity to the server's
+    // final row, so the live copy and the refetched history agree.
+    const pending = {
+      kind: "record" as const,
+      id: "tc-plan",
+      recordType: "story-plan",
+      op: "update" as const,
+      targetId: "b1",
+      payload: {},
+      status: "pending" as const,
+    };
+    useAgentTurnStore.getState().upsertActivity("sidechat", "thread-1", {
+      toolCallId: "tc-plan",
+      toolName: "propose_plan",
+      status: "done",
+      summary: JSON.stringify(pending),
+    });
+
+    const resolved = { ...pending, status: "applied" as const };
+    useAgentTurnStore.getState().resolveProposalActivity("sidechat", "thread-1", "tc-plan", resolved);
+
+    const activity = useAgentTurnStore
+      .getState()
+      .getActivities("sidechat", "thread-1")
+      .find((a) => a.toolCallId === "tc-plan");
+    expect(activity).toBeDefined();
+    // The summary parses back to the RESOLVED proposal (the live fallback's
+    // raw shape — parseAgentToolOutput passes it through unwrapped).
+    expect(JSON.parse(activity!.summary!)).toMatchObject({ id: "tc-plan", status: "applied" });
+    // The card's other fields survive untouched.
+    expect(activity!.toolName).toBe("propose_plan");
+    expect(activity!.status).toBe("done");
+
+    // A foreign toolCallId is a no-op, never a throw (history-rendered card,
+    // live store already cleared).
+    useAgentTurnStore.getState().resolveProposalActivity("sidechat", "thread-1", "tc-other", resolved);
+    expect(
+      useAgentTurnStore.getState().getActivities("sidechat", "thread-1"),
+    ).toHaveLength(1);
   });
 
   it("rebuilds only the latest committed non-streaming turn with tool names and proposals", () => {
@@ -151,25 +202,49 @@ describe("useAgentTurnStore", () => {
     // aggregation. The extractor's fallback branch emits a graceful done card
     // whose summary is the raw tool-result content.
     const runTestContent = JSON.stringify({ passed: true, failures: [] });
+    const runSimContent = JSON.stringify({ simulated: true, turnCount: 3 });
+    const suggestVisualContent = JSON.stringify({ target: "mood", confidence: 0.9 });
     const messages = [
       { id: "user_new", role: "user", content: "run the tests" },
       {
         id: "assistant_call",
         role: "assistant",
         content: "",
-        toolCalls: [{ id: "call_test", name: "run_test", args: { testName: "smoke" } }],
+        toolCalls: [
+          { id: "call_test", name: "run_test", args: { testName: "smoke" } },
+          { id: "call_sim", name: "run_simulate", args: { turns: 3 } },
+          { id: "call_vis", name: "suggest_visual_binding", args: { field: "mood" } },
+        ],
       },
       { id: "tool_test", role: "tool", toolCallId: "call_test", content: runTestContent },
+      { id: "tool_sim", role: "tool", toolCallId: "call_sim", content: runSimContent },
+      { id: "tool_vis", role: "tool", toolCallId: "call_vis", content: suggestVisualContent },
       { id: "assistant_final", role: "assistant", content: "Done" },
     ] as AppMessage[];
 
-    expect(extractPersistedAgentActivities(messages)).toEqual([{
-      toolCallId: "call_test",
-      toolName: "run_test",
-      args: { testName: "smoke" },
-      status: "done",
-      summary: runTestContent,
-    }]);
+    expect(extractPersistedAgentActivities(messages)).toEqual([
+      {
+        toolCallId: "call_test",
+        toolName: "run_test",
+        args: { testName: "smoke" },
+        status: "done",
+        summary: runTestContent,
+      },
+      {
+        toolCallId: "call_sim",
+        toolName: "run_simulate",
+        args: { turns: 3 },
+        status: "done",
+        summary: runSimContent,
+      },
+      {
+        toolCallId: "call_vis",
+        toolName: "suggest_visual_binding",
+        args: { field: "mood" },
+        status: "done",
+        summary: suggestVisualContent,
+      },
+    ]);
   });
 
   it("reconstructs operation input from selected-variant fields used by the real snapshot", () => {
@@ -317,6 +392,105 @@ function wire(over: Partial<ExperienceCopilotMessageWire>): ExperienceCopilotMes
     ...over,
   };
 }
+
+describe("record review identity across live state and legacy history", () => {
+  beforeEach(() => useAgentTurnStore.setState({ turnsByThread: {}, feedByThread: {}, todoByThread: {} }));
+  const kind = "sidechat-ooc";
+  const threadId = "thread-1";
+  const key = agentThreadKey(kind, threadId);
+  const proposal = (id: string): RecordProposal => ({
+    kind: "record", id, recordType: "objective", op: "create", payload: { description: `Review ${id}` }, status: "pending",
+  });
+
+  it("keeps two proposals with reused native IDs in arrival order and resolves only the selected cached card", () => {
+    for (const id of ["review-one", "review-two"]) {
+      const store = useAgentTurnStore.getState();
+      store.appendActivityRef(kind, threadId, "call_0");
+      store.upsertActivity(kind, threadId, { toolCallId: "call_0", toolName: "propose_objective", status: "streaming", args: { description: id } });
+      store.appendActivityRef(kind, threadId, "call_0");
+      store.upsertActivity(kind, threadId, { toolCallId: "call_0", toolName: "propose_objective", status: "done", summary: JSON.stringify(proposal(id)) });
+      store.appendTextDelta(kind, threadId, `after ${id}`);
+      store.closeTextSegment(kind, threadId);
+    }
+    const activities = useAgentTurnStore.getState().getActivities(kind, threadId);
+    expect(activities.map((activity) => activity.toolCallId)).toEqual(["review-one", "review-two"]);
+    expect(activities.map((activity) => activity.args)).toEqual([{ description: "review-one" }, { description: "review-two" }]);
+    const feed = useAgentTurnStore.getState().feedByThread[key]!;
+    expect(feed.map((entry) => entry.kind === "activity" ? entry.id : entry.text)).toEqual(["review-one", "after review-one", "review-two", "after review-two"]);
+    useAgentTurnStore.getState().resolveProposalActivity(kind, threadId, "review-one", { ...proposal("review-one"), status: "applied" });
+    expect(useAgentTurnStore.getState().getActivities(kind, threadId).map((activity) => JSON.parse(activity.summary!).status)).toEqual(["applied", "pending"]);
+    useAgentTurnStore.getState().resolveProposalActivity(kind, threadId, "review-two", { ...proposal("review-two"), status: "rejected" });
+    expect(useAgentTurnStore.getState().getActivities(kind, threadId).map((activity) => JSON.parse(activity.summary!).status)).toEqual(["applied", "rejected"]);
+    expect(useAgentTurnStore.getState().feedByThread[key]).toEqual(feed);
+  });
+
+  it("deduplicates replayed result-only frames and preserves one canonical reference and the captured args", () => {
+    const store = useAgentTurnStore.getState();
+    store.appendActivityRef(kind, threadId, "call_0");
+    store.upsertActivity(kind, threadId, { toolCallId: "call_0", toolName: "propose_objective", status: "streaming", args: { description: "original" } });
+    for (let replay = 0; replay < 3; replay++) {
+      store.appendActivityRef(kind, threadId, "call_0");
+      store.upsertActivity(kind, threadId, { toolCallId: "call_0", toolName: "propose_objective", status: "done", summary: JSON.stringify(proposal("review-one")) });
+    }
+    expect(useAgentTurnStore.getState().getActivities(kind, threadId)).toEqual([{
+      toolCallId: "review-one", toolName: "propose_objective", status: "done", args: { description: "original" }, summary: JSON.stringify(proposal("review-one")),
+    }]);
+    expect(useAgentTurnStore.getState().feedByThread[key]).toEqual([{ kind: "activity", id: "review-one" }]);
+  });
+
+  it("does not resurrect a server-resolved proposal when its original pending result replays", () => {
+    const store = useAgentTurnStore.getState();
+    const pending = { toolCallId: "call_0", toolName: "propose_objective", status: "done" as const, summary: JSON.stringify(proposal("review-one")) };
+    store.appendActivityRef(kind, threadId, "call_0");
+    store.upsertActivity(kind, threadId, pending);
+    store.resolveProposalActivity(kind, threadId, "review-one", { ...proposal("review-one"), status: "applied" });
+    store.appendActivityRef(kind, threadId, "call_0");
+    store.upsertActivity(kind, threadId, pending);
+    const activities = useAgentTurnStore.getState().getActivities(kind, threadId);
+    expect(activities).toHaveLength(1);
+    expect(JSON.parse(activities[0]!.summary!).status).toBe("applied");
+    expect(useAgentTurnStore.getState().feedByThread[key]).toEqual([{ kind: "activity", id: "review-one" }]);
+  });
+
+  for (const wrapped of [true, false]) {
+    it(`projects legacy proposals to their own row IDs with chronological call metadata (wrapped: ${wrapped})`, () => {
+      const output = proposal("call_0");
+      const content = (toolName: string) => JSON.stringify(wrapped ? { toolName, output } : output);
+      const messages = [
+        wire({ id: "user", role: "user" }),
+        wire({ id: "carrier-one", role: "assistant", toolCallsJson: JSON.stringify([{ toolCallId: "call_0", toolName: "propose_objective", input: { description: "first" } }]) }),
+        wire({ id: "legacy-one", role: "tool", toolCallId: "call_0", content: content("propose_objective") }),
+        wire({ id: "carrier-two", role: "assistant", toolCallsJson: JSON.stringify([{ toolCallId: "call_0", toolName: "propose_objective", input: { description: "second" } }]) }),
+        wire({ id: "legacy-two", role: "tool", toolCallId: "call_0", content: content("propose_objective") }),
+        wire({ id: "carrier-read", role: "assistant", toolCallsJson: JSON.stringify([{ toolCallId: "call_0", toolName: "read_skill_file", input: { path: "writer/SKILL.md" } }]) }),
+        wire({ id: "read-row", role: "tool", toolCallId: "call_0", content: JSON.stringify({ toolName: "read_skill_file", output: { path: "writer/SKILL.md", content: "Read only." } }) }),
+        wire({ id: "final", role: "assistant", content: "Done." }),
+      ];
+      const before = JSON.stringify(messages);
+      const activities = extractPersistedAgentActivities(messages.map(wireToToolSource));
+      expect(activities.map((activity) => activity.toolCallId)).toEqual(["legacy-one", "legacy-two", "call_0"]);
+      expect(activities.map((activity) => activity.toolName)).toEqual(["propose_objective", "propose_objective", "read_skill_file"]);
+      expect(activities.map((activity) => activity.args)).toEqual([{ description: "first" }, { description: "second" }, { path: "writer/SKILL.md" }]);
+      for (const [index, activity] of activities.slice(0, 2).entries()) {
+        const parsed = JSON.parse(activity.summary!);
+        expect(wrapped ? parsed.output : parsed).toEqual({ ...output, id: index === 0 ? "legacy-one" : "legacy-two" });
+      }
+      expect(activities[2]!.readPath).toBe("writer/SKILL.md");
+      expect(activities.map((activity) => activity.status)).toEqual(["done", "done", "done"]);
+      expect(extractHistoricalTurnActivities(messages)[0]!.activities).toEqual(activities);
+      expect(JSON.stringify(messages)).toBe(before);
+    });
+  }
+
+  it("retains independent review IDs when a saved page contains only result rows", () => {
+    const messages = ["review-one", "review-two"].map((id, index) => wire({
+      id: `row-${index}`, role: "tool", toolCallId: "call_0", content: JSON.stringify({ toolName: "propose_objective", output: proposal(id) }),
+    }));
+    const activities = extractPersistedAgentActivities(messages.map(wireToToolSource));
+    expect(activities.map((activity) => activity.toolCallId)).toEqual(["review-one", "review-two"]);
+    expect(activities.map((activity) => activity.summary)).toEqual(messages.map((message) => message.content));
+  });
+});
 
 describe("persisted tool-content wrapper (persistTurn shape)", () => {
   it("unwraps the {toolName, output} wrapper the backend actually persists", () => {

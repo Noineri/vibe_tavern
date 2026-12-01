@@ -21,6 +21,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun
 import type { ReactElement, ReactNode } from "react";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
+import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installRadixPopoverSeam } from "../../../../test/radix-popover-seam.js";
 import { installToggleSeam } from "../../../../test/toggle-seam.js";
@@ -31,6 +32,8 @@ import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import { useBootstrapStore } from "../../../stores/api-actions/bootstrap-actions.js";
 import { useCopilotProfileStore } from "../../../stores/copilot-profile-store.js";
+
+import { agentFeedPageFromMessages } from "../../../../test/agent-feed-page.js";
 
 useDomEnv();
 
@@ -215,6 +218,8 @@ const SIDECHAT_PROFILES = {
 const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 	const path = new URL(String(input), "http://gateway.test").pathname;
 	const method = (init?.method ?? "GET").toUpperCase();
+	const feedThreadId = /\/api\/agent\/threads\/([^/]+)\/feed$/.exec(path)?.[1];
+	if (method === "GET" && feedThreadId) return jsonResponse(agentFeedPageFromMessages(feedThreadId, []));
 	if (method === "GET" && path.includes("/api/scripts/") && path.endsWith("/agent-plan")) {
 		planUrls.push(path);
 		return jsonResponse({ plan: PLAN });
@@ -223,6 +228,8 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
 		planUrls.push(path);
 		return jsonResponse({ plan: dr7Plan });
 	}
+	if (/\/deck$/.test(path) && method === "GET") return jsonResponse({ deck: { cards: [] } });
+	if (path.endsWith("/api/agent-runs") && method === "GET") return jsonResponse([]);
 	// DR-7: the sidechat host's chat-kind routes — the active thread (canned
 	// wire), the sessions list, the messages/events reads, the profiles list
 	// (the chip's load feeds BOTH parked-choice instances), and the (chat,
@@ -275,7 +282,9 @@ function withIsolatedI18n(node: ReactNode) {
 let unsubs: Array<() => void> = [];
 
 beforeAll(async () => {
-	globalThis.fetch = fetchRouter as unknown as typeof globalThis.fetch;
+	// The typed test-fetch seam wraps the mock router (call tracking stays on
+	// the original variable; only the install is wrapped).
+	globalThis.fetch = testFetch(fetchRouter);
 	({ render, fireEvent, waitFor } = await import("@testing-library/react"));
 	({ AgentShell } = await import("./AgentShell.js"));
 	({ registerAgentHost, scriptOwnerId } = await import("../../../lib/agent-host-registry.js"));
@@ -343,6 +352,16 @@ describe("AgentShell plan section from the host (SC-0i)", () => {
 		expect(planUrls.some((url) => url.includes("/api/scripts/sc0i-shell-script/agent-plan"))).toBe(true);
 	});
 
+	it("a script host with planOwner still renders the panel on mobile (DK-13a)", async () => {
+		const { getByTestId } = render(
+			withIsolatedI18n(
+				<AgentShell kind="sc0i-plan-host" owner={{ kind: "script", scriptId: "sc0i-shell-script-mobile" }} isMobile />,
+			),
+		);
+		await waitFor(() => expect(getByTestId("agent-plan-panel")).toBeDefined());
+		expect(planUrls.some((url) => url.includes("/api/scripts/sc0i-shell-script-mobile/agent-plan"))).toBe(true);
+	});
+
 	it("a host without planOwner performs no plan fetch and renders no plan block", async () => {
 		const { getByTestId, queryByTestId } = render(
 			withIsolatedI18n(
@@ -403,7 +422,7 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 		return render(withIsolatedI18n(<AgentShell kind="sidechat-ooc" owner={ownerFor(branchId)} isMobile={mobile} />));
 	}
 
-	it("the director effective: ITS four starters + title/subtitle, no hand-off row", async () => {
+	it("the director effective: ITS five starters + title/subtitle, no hand-off row", async () => {
 		dr7ChatProfileId = "builtin-director";
 		dr7Plan = EMPTY_PLAN;
 		const { getByTestId, getByText, getAllByText, queryByTestId } = renderSidechat("director");
@@ -411,7 +430,11 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 		// (chat, kind) read + profile list land (before that the fallback
 		// renders — the composer alone is not a settle signal).
 		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_director_plan"));
+		expect(getByTestId("agent-starter-1").textContent).toBe("agent_starter_director_character_card");
+		expect(getByTestId("agent-starter-2").textContent).toBe("agent_starter_director_scene_tracker");
 		expect(getByTestId("agent-starter-3").textContent).toBe("agent_starter_director_recap");
+		expect(getByTestId("agent-starter-4").textContent).toBe("agent_starter_director_deck");
+		expect(queryByTestId("agent-starter-5")).toBeNull();
 		// The director's localized name shows in BOTH surfaces that render it
 		// here: the empty state's title AND the header chip's label (DR-7's
 		// one-derivation name — key echo under the isolated i18n).
@@ -425,11 +448,16 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 	it("the first built-in: its four starters + the hand-off row; the click writes the chat row AND prefills the composer (never sent)", async () => {
 		dr7ChatProfileId = null;
 		dr7Plan = EMPTY_PLAN;
-		const { getByTestId } = renderSidechat("handoff");
+		const { getByTestId, queryByTestId } = renderSidechat("handoff");
 		await waitFor(() => expect(getByTestId("copilot-chat-input")).toBeDefined());
 
+		// The independent initial feed read must commit before the empty state.
 		// «Вне роли»'s own state is byte-identical plus the accent row.
-		expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap");
+		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap"));
+		expect(getByTestId("agent-starter-1").textContent).toBe("agent_starter_sidechat_feelings");
+		expect(getByTestId("agent-starter-2").textContent).toBe("agent_starter_sidechat_twists");
+		expect(getByTestId("agent-starter-3").textContent).toBe("agent_starter_sidechat_pacing");
+		expect(queryByTestId("agent-starter-4")).toBeNull();
 		const row = getByTestId("agent-handoff-row");
 		expect(row.textContent).toBe("sidechat_director_row");
 
@@ -449,16 +477,19 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 	it("hidden while the branch plan has events (tasks); the host's four starters stay", async () => {
 		dr7ChatProfileId = null;
 		dr7Plan = PLAN; // one task = one story event
-		// DR-9 (P1) moved this pin to MOBILE: the desktop sidechat no longer
-		// renders the plan section (the strip, DR-11, becomes its home), so the
-		// panel-mounted anchor below lives in the mobile «Сайдчат» pane.
+		// DK-13a: mobile sidechat no longer mounts a duplicate AgentPlanSection
+		// in AgentChatPane, while still loading useAgentPlan(planOwner) so the
+		// hand-off row hides once the branch plan with a task resolves.
 		const { getByTestId, queryByTestId } = renderSidechat("planned", true);
-		// Terminal state: the plan PANEL mounts once the branch plan with a
-		// task lands — only then is the row's absence stable (before it, the
-		// still-empty cache would render the row).
-		await waitFor(() => expect(getByTestId("agent-plan-panel")).toBeDefined());
-		expect(queryByTestId("agent-handoff-row")).toBeNull();
+		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-planned"))).toBe(true));
+		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap"));
+		await waitFor(() => expect(queryByTestId("agent-handoff-row")).toBeNull());
+		expect(queryByTestId("agent-plan-panel")).toBeNull();
 		expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap");
+		expect(getByTestId("agent-starter-1").textContent).toBe("agent_starter_sidechat_feelings");
+		expect(getByTestId("agent-starter-2").textContent).toBe("agent_starter_sidechat_twists");
+		expect(getByTestId("agent-starter-3").textContent).toBe("agent_starter_sidechat_pacing");
+		expect(queryByTestId("agent-starter-4")).toBeNull();
 	});
 
 	it("a user profile keeps the host's starters and shows the hand-off row (owner ruling 2026-11-01)", async () => {
@@ -470,7 +501,7 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 		// localize); the starter fallback alone cannot (it is also the
 		// pre-read state).
 		await waitFor(() => expect(getByTestId("agent-profile-chip").textContent).toContain("My grim director"));
-		expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap");
+		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_sidechat_recap"));
 		// Behavior change: a user profile HID the row under DR-7 → SHOWS it now
 		// (owner ruling 2026-11-01: discovery of the director outranks
 		// profile-choice non-nagging). The chip anchor above proves the
@@ -486,10 +517,12 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 		// Terminal state: the chip proves the effective read landed (the raw
 		// wire name — a user profile never localizes, even with a source).
 		await waitFor(() => expect(getByTestId("agent-profile-chip").textContent).toContain("My director copy"));
-		// STARTERS are the one thing a duplicate inherits: the director's four.
-		expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_director_plan");
+		// STARTERS are the one thing a duplicate inherits: the director's own
+		// list — since DK-5b FIVE chips (the twist-deck starter appended).
+		await waitFor(() => expect(getByTestId("agent-starter-0").textContent).toBe("agent_starter_director_plan"));
 		expect(getByTestId("agent-starter-3").textContent).toBe("agent_starter_director_recap");
-		expect(queryByTestId("agent-starter-4")).toBeNull();
+		expect(getByTestId("agent-starter-4").textContent).toBe("agent_starter_director_deck");
+		expect(queryByTestId("agent-starter-5")).toBeNull();
 		// The PRESENTATION stays built-in-only: the host's own title renders
 		// (the kind label — its empty-state title), never the director's
 		// localized name or its empty-state line.
@@ -503,35 +536,32 @@ describe("AgentShell sidechat empty state (DR-7)", () => {
 	});
 });
 
-// ─── DR-9 (P1): the sidechat plan section is desktop-hidden only ───────────
-// The REAL sidechat host on a chat+branch owner: the DESKTOP sidechat panel
-// drops its plan section (the story plan's desktop home becomes the chat
-// column's strip, DR-11); the MOBILE «Сайдчат» pane keeps it (mockup §9 —
-// the phone's strip lives in the «Чат» pane). Script hosts keep their
-// section on both viewports (pinned by the SC-0i describe above).
-describe("AgentShell sidechat plan section (DR-9 P1)", () => {
+// ─── DK-13a (supersedes DR-9 P1): chatBranch omits AgentPlanSection everywhere
+// StoryPlanStrip in PlayModeChatPane is the single owner on both desktop and
+// phone, so AgentShell hides `agent-plan-panel` for `chatBranch` on BOTH
+// viewports (preventing mobile duplication) while still fetching the plan for
+// starter/handoff awareness. Script hosts keep their section on both viewports.
+describe("AgentShell sidechat plan section deduplication (DK-13a)", () => {
 	// Same shape as the DR-7 suite's ownerFor — local so this describe stands
 	// alone (per-test owners: `useAgentPlan`'s cache is keyed by owner).
 	function p1Owner(branchId: string) {
 		return { kind: "chat" as const, chatId: `dr7-chat-${branchId}`, branchId, agentKind: "sidechat-ooc" };
 	}
 
-	it("hidden on desktop, kept on mobile — same host, same plan", async () => {
+	it("omits AgentPlanSection on both desktop and mobile for chatBranch while still loading the plan", async () => {
 		dr7ChatProfileId = null;
 		dr7Plan = PLAN; // one task = one story event (the plan is fetched on both)
 
 		const desktop = render(withIsolatedI18n(<AgentShell kind="sidechat-ooc" owner={p1Owner("p1-desktop")} isMobile={false} />));
-		// Settle: the loaded-session branch (the input) plus the plan GET
-		// having been issued; the desktop pane's absence is prop-gated (the
-		// section is unmounted), so it cannot race the fetch.
 		await waitFor(() => expect(desktop.getByTestId("copilot-chat-input")).toBeDefined());
 		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-p1-desktop"))).toBe(true));
 		expect(desktop.queryByTestId("agent-plan-panel")).toBeNull();
 		desktop.unmount();
 
 		const mobile = render(withIsolatedI18n(<AgentShell kind="sidechat-ooc" owner={p1Owner("p1-mobile")} isMobile />));
-		// Terminal state: the panel mounts once the branch plan lands.
-		await waitFor(() => expect(mobile.getByTestId("agent-plan-panel")).toBeDefined());
+		await waitFor(() => expect(mobile.getByTestId("copilot-chat-input")).toBeDefined());
+		await waitFor(() => expect(planUrls.some((url) => url.includes("dr7-chat-p1-mobile"))).toBe(true));
+		expect(mobile.queryByTestId("agent-plan-panel")).toBeNull();
 		mobile.unmount();
 	});
 });

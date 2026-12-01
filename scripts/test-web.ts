@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { failingFiles, filesWithTests, junitCrossAttribution } from "./test-junit.js";
 import { classifySuiteRun, readQuarantineList } from "./test-quarantine.js";
 import { testTimeoutArgs } from "./test.js";
+import { getTestProfileCommand, getWebTestWorkers, readTestProfile, type TestProfile } from "./test-profile.js";
 
 // The JUnit parsers live in ./test-junit.js since the orchestrator started
 // collecting reports for every suite (TH-8 fix step 10.2); re-exported here so
@@ -14,6 +15,7 @@ export { failingFiles, filesWithTests, junitCrossAttribution, type FailingFile }
 
 interface ParsedCli {
 	readonly files: readonly string[];
+	readonly gentle: boolean;
 	readonly randomize: boolean;
 	readonly seed: string | undefined;
 }
@@ -30,13 +32,6 @@ const ROOT = resolve(import.meta.dir, "..");
 const SOURCE_PATTERN = "apps/web/src/**/*.test.{ts,tsx}";
 const TOOLING_PATTERN = "apps/web/test/*.test.{ts,tsx}";
 const HARNESS_FILE = "apps/web/test/harness.smoke.test.tsx";
-/**
- * Deliberately below `nproc`. `scripts/test.ts` runs this suite alongside the
- * other seven, so an unbounded default would oversubscribe the box. Measured on
- * a 16-core machine: 14.0s at 8 workers against 13.7s at 16 — the cap costs
- * essentially nothing and keeps the envelope the per-file runner had.
- */
-const CONCURRENCY = 8;
 
 function normalizePath(root: string, input: string): string | null {
 	const path = relative(root, resolve(root, input));
@@ -57,11 +52,11 @@ function parseCli(args: readonly string[]): ParsedCli | string {
 	try {
 		const { values, positionals } = parseArgs({
 			args,
-			options: { randomize: { type: "boolean" }, seed: { type: "string" } },
+			options: { randomize: { type: "boolean" }, seed: { type: "string" }, gentle: { type: "boolean" } },
 			strict: true,
 			allowPositionals: true,
 		});
-		return { files: positionals, randomize: values.randomize ?? false, seed: values.seed };
+		return { files: positionals, randomize: values.randomize ?? false, seed: values.seed, gentle: values.gentle ?? false };
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
 	}
@@ -98,7 +93,7 @@ async function validateFiles(root: string, files: readonly string[], write: Outp
 }
 
 /**
- * One `bun test` invocation for the whole suite.
+ * A bounded number of `bun test` invocations, each with the same isolated pool.
  *
  * `--parallel` implies `--isolate`: every file gets a fresh global object AND a
  * fresh module registry, which is the property this suite actually depends on.
@@ -114,12 +109,12 @@ async function validateFiles(root: string, files: readonly string[], write: Outp
 export function createWebTestCommand(
 	files: readonly string[],
 	reportPath: string,
-	options: { readonly randomize: boolean; readonly seed: string | undefined },
+	options: { readonly randomize: boolean; readonly seed: string | undefined; readonly profile?: TestProfile },
 ): readonly string[] {
 	return [
 		process.execPath,
 		"test",
-		`--parallel=${CONCURRENCY}`,
+		`--parallel=${getWebTestWorkers(options.profile ?? "normal")}`,
 		...testTimeoutArgs(),
 		...(options.randomize ? ["--randomize"] : []),
 		...(options.seed === undefined ? [] : ["--seed", options.seed]),
@@ -128,6 +123,38 @@ export function createWebTestCommand(
 		reportPath,
 		...files,
 	];
+}
+
+/** Windows caps a process command line at 32K UTF-16 units. Leave space for
+ * quoting/runtime overhead and keep explicit selection (directory filters can
+ * accidentally discover fixtures). Batches run sequentially, not per file. */
+export function createWebTestCommands(
+	files: readonly string[],
+	reportPath: string,
+	options: { readonly randomize: boolean; readonly seed: string | undefined; readonly profile?: TestProfile },
+): readonly (readonly string[])[] {
+	const budget = 24_000;
+	const size = (arg: string) => JSON.stringify(arg).length + 1;
+	const commands: Array<readonly string[]> = [];
+	let batch: string[] = [];
+	const reportForBatch = () => `${reportPath}.${commands.length}`;
+	const baseSize = () => createWebTestCommand([], reportForBatch(), options).reduce((total, arg) => total + size(arg), 0);
+	let length = baseSize();
+	for (const file of files) {
+		if (length + size(file) > budget && batch.length > 0) {
+			commands.push(createWebTestCommand(batch, reportForBatch(), options));
+			batch = []; length = baseSize();
+		}
+		if (length + size(file) > budget) throw new Error(`Web test path exceeds command budget: ${file}`);
+		batch.push(file); length += size(file);
+	}
+	if (batch.length > 0) commands.push(createWebTestCommand(batch, reportForBatch(), options));
+	return commands;
+}
+
+/** Preserve one valid JUnit document for the orchestrator's existing parser. */
+export function mergeWebTestReports(reports: readonly string[]): string {
+	return `<testsuites>\n${reports.map((report) => report.replace(/<\?xml[^?]*\?>/g, "").replace(/<\/?testsuites\b[^>]*>/g, "")).join("\n")}\n</testsuites>`;
 }
 
 async function forward(stream: ReadableStream<Uint8Array>, write: OutputWriter): Promise<void> {
@@ -140,9 +167,10 @@ async function runBunTest(
 	command: readonly string[],
 	reportPath: string,
 	write: OutputWriter,
+	profile: TestProfile,
 ): Promise<RunOutcome> {
 	try {
-		const child = Bun.spawn([...command], {
+		const child = Bun.spawn([...getTestProfileCommand(command, profile)], {
 			cwd: root,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -176,6 +204,7 @@ export async function runWebTestCli(
 	 * inherit it and clobber an outer suite's report.
 	 */
 	junitHandoffPath?: string,
+	inheritedProfile: TestProfile = "normal",
 ): Promise<number> {
 	const parsed = parseCli(args);
 	if (typeof parsed === "string") {
@@ -183,6 +212,7 @@ export async function runWebTestCli(
 		return 2;
 	}
 
+	const profile = parsed.gentle ? "gentle" : inheritedProfile;
 	let files: readonly string[];
 	if (parsed.files.length > 0) {
 		const normalized: string[] = [];
@@ -212,14 +242,25 @@ export async function runWebTestCli(
 	if (!(await validateFiles(root, files, write))) return 1;
 
 	const order = parsed.randomize ? `randomized${parsed.seed === undefined ? "" : ` seed ${parsed.seed}`}` : "sorted";
-	write(`Running ${files.length} isolated web test files (${order}, max ${CONCURRENCY} workers)...`);
+	write(`Running ${files.length} isolated web test files (${order}, max ${getWebTestWorkers(profile)} workers${profile === "gentle" ? ", gentle profile" : ""})...`);
 
 	const reportDirectory = await mkdtemp(join(tmpdir(), "vibe-tavern-test-web-reports-"));
 	const reportPath = join(reportDirectory, "web.xml");
 	let outcome: RunOutcome;
 	try {
-		const command = createWebTestCommand(files, reportPath, parsed);
-		outcome = await runBunTest(root, command, reportPath, write);
+		const commands = createWebTestCommands(files, reportPath, { ...parsed, profile });
+		const outcomes: RunOutcome[] = [];
+		for (const [index, command] of commands.entries()) {
+			if (commands.length > 1) write(`Web test batch ${index + 1}/${commands.length}`);
+			const result = await runBunTest(root, command, `${reportPath}.${index}`, write, profile);
+			outcomes.push(result);
+			if (result.spawnError !== null) break;
+		}
+		outcome = {
+			exitCode: outcomes.some((result) => result.exitCode !== 0) ? 1 : 0,
+			report: mergeWebTestReports(outcomes.map((result) => result.report)),
+			spawnError: outcomes.find((result) => result.spawnError !== null)?.spawnError ?? null,
+		};
 		// The orchestrator's handoff: it cannot append reporter flags to this
 		// suite's `bun run test` command (strict parseArgs exits 2 on unknown
 		// flags), so it hands a target path down instead and classifies the web
@@ -314,5 +355,6 @@ if (import.meta.main) {
 		console.log,
 		console.error,
 		handoff === undefined || handoff === "" ? undefined : handoff,
+		readTestProfile(Bun.env, process.argv.slice(2).includes("--gentle")),
 	);
 }

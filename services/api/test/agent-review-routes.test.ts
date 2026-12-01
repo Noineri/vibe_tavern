@@ -1,4 +1,7 @@
 /** BR-2b1: real routes, production adapter/service and SQLite, no test doubles. */
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { createStoreContainer } from "@vibe-tavern/db";
@@ -20,7 +23,10 @@ function envelope(proposed = "New rules"): AgentReviewEnvelope {
   };
 }
 async function setup() {
-  const stores = await createStoreContainer(":memory:");
+  // TS-4: a unique mkdtemp data root — a one-argument container scanned the
+  // shared workspace data tree instead of an isolated fixture.
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-agent-review-routes-"));
+  const stores = await createStoreContainer(":memory:", dataRoot);
   const thread = await stores.experienceCopilot.startNewSession("script", "Review");
   const adapter = new ExperienceCopilotAdapter(stores);
   const app = createExperienceCopilotRoutes(adapter);
@@ -31,7 +37,7 @@ async function setup() {
   const put = (body: unknown, url = path) => app.request(url, {
     method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  return { stores, thread, app, path, put };
+  return { stores, thread, app, path, put, dataRoot };
 }
 
 describe("agent review routes", () => {
@@ -92,5 +98,19 @@ describe("agent review routes", () => {
     expect((await h.stores.agentReviewRounds.get(h.thread.id))!.envelopeJson).toBe("broken JSON");
     expect((await h.put(envelope())).status).toBe(200);
     expect(await (await h.app.request(h.path)).json()).toEqual(envelope());
+  });
+
+  test("each fixture owns a unique data root, isolated from the workspace tree (TS-4)", async () => {
+    const first = await setup();
+    const second = await setup();
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath("personas", markerName);
+    await first.stores.content.fileStore.writeText(marker, "fixture-owned");
+    expect(await first.stores.content.fileStore.readText(marker)).toBe("fixture-owned");
+    const secondMarker = second.stores.content.fileStore.resolvePath("personas", markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), "data", "personas", markerName)).exists()).toBe(false);
   });
 });

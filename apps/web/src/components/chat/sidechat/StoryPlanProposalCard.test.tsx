@@ -23,10 +23,12 @@
  * module-global plan cache entries disjoint.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { testFetch } from "@vibe-tavern/test-fetch";
+import { brandId, normalizeInsightsConfig, normalizeObjectiveState, type ChatBranchId, type ChatId, type ObjectiveState } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../../test/i18n-context-seam.js";
+import { wireChat } from "../../../../test/wire-fixtures.js";
 import type { AgentPlan, AgentPlanTask, RecordProposal } from "@vibe-tavern/api-contracts";
-import type { ObjectiveState } from "@vibe-tavern/domain";
 import en from "../../../i18n/locales/en.json";
 import ru from "../../../i18n/locales/ru.json";
 
@@ -34,7 +36,6 @@ useDomEnv();
 const { fireEvent, render, renderHook, waitFor } = await import("@testing-library/react");
 import { useSnapshotStore } from "../../../stores/snapshot-store.js";
 import { useAgentPlan } from "../../../hooks/use-agent-plan.js";
-import type { AppSnapshot } from "../../../api/types.js";
 
 const mocks = {
   applyStoryPlanProposal: mock(),
@@ -111,7 +112,7 @@ const fetchCalls: string[] = [];
 beforeEach(() => {
   storedPlansByBranch.clear();
   fetchCalls.length = 0;
-  globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+  globalThis.fetch = testFetch(async (input: RequestInfo | URL): Promise<Response> => {
     const url = String(input);
     fetchCalls.push(url);
     if (url.includes("/plan")) {
@@ -122,7 +123,7 @@ beforeEach(() => {
       });
     }
     return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
-  }) as unknown as typeof fetch;
+  });
   mocks.applyStoryPlanProposal.mockReset();
   mocks.rejectStoryPlanProposal.mockReset();
   mocks.fetchChatAction.mockReset();
@@ -138,8 +139,9 @@ afterAll(() => {
 });
 
 /** Seed the ACTIVE chat the card reads the tracker state and ids from (the
- *  ObjectiveProposalCard seed pattern: minimal wire double through
- *  `ingestSnapshot`). */
+ *  ObjectiveProposalCard seed pattern: the wire factory through
+ *  `ingestSnapshot`; the objective state rides the domain's persisted-column
+ *  seam, which keeps valid `goals`/`route` modes and known task statuses). */
 function seedChat(over: {
   branchId: string;
   items?: { id: string; description: string; status: string }[];
@@ -148,11 +150,11 @@ function seedChat(over: {
   autoCheckFrequency?: number;
 }) {
   useSnapshotStore.getState().ingestSnapshot({
-    activeChat: {
-      id: "c1",
-      activeBranchId: over.branchId,
-      insightsConfig: { objectiveEnabled: true, trackerEnabled: false },
-      insightsObjectiveState: {
+    activeChat: wireChat({
+      id: brandId<ChatId>("c1"),
+      activeBranchId: brandId<ChatBranchId>(over.branchId),
+      insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false }),
+      insightsObjectiveState: normalizeObjectiveState({
         mode: over.mode ?? "goals",
         objectiveDescription: "",
         tasks: over.items ?? [],
@@ -165,9 +167,9 @@ function seedChat(over: {
         generatePrompt: "",
         checkPrompt: "",
         injectPrompt: "",
-      },
-    },
-  } as unknown as AppSnapshot);
+      }),
+    }),
+  });
 }
 
 function proposal(over: Partial<RecordProposal> & { payload?: unknown }): RecordProposal {
@@ -192,11 +194,18 @@ async function mountCard(over?: {
   stored?: AgentPlan;
   branchId?: string;
   chat?: Parameters<typeof seedChat>[0];
+  onResolved?: (proposal: RecordProposal) => void;
 }) {
   const branchId = over?.branchId ?? "b1";
   storedPlansByBranch.set(branchId, over?.stored ?? planOf(STORED_TASKS));
   seedChat({ branchId, ...(over?.chat ?? {}) });
-  const view = render(<StoryPlanProposalCard proposal={proposal({ targetId: branchId })} threadId="thread-1" />);
+  const view = render(
+    <StoryPlanProposalCard
+      proposal={proposal({ targetId: branchId })}
+      threadId="thread-1"
+      {...(over?.onResolved !== undefined ? { onResolved: over.onResolved } : {})}
+    />,
+  );
   await waitFor(() => expect(view.getByTestId("story-plan-proposal-events")).not.toBeNull());
   return view;
 }
@@ -306,7 +315,7 @@ describe("willAcceptReplaceForeignGoals", () => {
 
 describe("StoryPlanProposalCard (DR-10a)", () => {
   it("renders the revision rows with markers and the current event's body (mock §6)", async () => {
-    const { getAllByTestId, getByTestId } = await mountCard();
+    const { getAllByTestId, getByTestId } = await mountCard({ branchId: "b-revision-rows" });
     const rows = getAllByTestId("story-plan-event");
     expect(rows.map((row) => [row.getAttribute("data-event-id"), row.getAttribute("data-marker")])).toEqual([
       ["ev1", ""],
@@ -401,19 +410,45 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
     // Seed BEFORE the hook mounts: its lazy GET must serve the stored plan.
     storedPlansByBranch.set("b-ingest", planOf(STORED_TASKS));
     seedChat({ branchId: "b-ingest" });
+    expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(false);
     const hook = renderHook(() => useAgentPlan({ kind: "chatBranch", chatId: "c1", branchId: "b-ingest" }));
     const { getByTestId } = await mountCard({ branchId: "b-ingest" });
     await waitFor(() => expect(hook.result.current.plan.tasks).toHaveLength(5));
     const getsBefore = fetchCalls.length;
     mocks.applyStoryPlanProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }), plan: APPLIED_PLAN });
-    mocks.fetchChatAction.mockResolvedValue(undefined);
+    mocks.fetchChatAction.mockImplementation(async () => {
+      useSnapshotStore.getState().ingestSnapshot({
+        activeChat: wireChat({
+          id: brandId<ChatId>("c1"),
+          activeBranchId: brandId<ChatBranchId>("b-ingest"),
+          insightsConfig: normalizeInsightsConfig({ objectiveEnabled: true, trackerEnabled: false, storyPlanEnabled: true }),
+        }),
+      });
+    });
 
     fireEvent.click(getByTestId("story-plan-proposal-accept"));
 
     await waitFor(() => expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1));
     expect(mocks.fetchChatAction).toHaveBeenCalledWith("c1");
+    await waitFor(() =>
+      expect(useSnapshotStore.getState().activeChat?.insightsConfig.storyPlanEnabled).toBe(true),
+    );
     await waitFor(() => expect(hook.result.current.plan.tasks).toHaveLength(3));
     expect(fetchCalls.length).toBe(getsBefore);
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("Accept swallows a transient fetchChatAction error without reverting or toasting (DK-18)", async () => {
+    const { getByTestId } = await mountCard({ branchId: "b-accept-chat-fail" });
+    mocks.applyStoryPlanProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }), plan: APPLIED_PLAN });
+    mocks.fetchChatAction.mockRejectedValue(new Error("chat refetch failed"));
+
+    fireEvent.click(getByTestId("story-plan-proposal-accept"));
+
+    await waitFor(() =>
+      expect(getByTestId("story-plan-proposal-card").getAttribute("data-status")).toBe("applied"),
+    );
+    expect(mocks.fetchChatAction).toHaveBeenCalledTimes(1);
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
@@ -431,6 +466,39 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
     expect(mocks.fetchChatAction).not.toHaveBeenCalled();
     expect(mocks.applyStoryPlanProposal).not.toHaveBeenCalled();
     expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("Accept/Reject/409 notify the host's live feed (onResolved) — the remount-resurrection guard", async () => {
+    // The 2026-11 incident: after accepting, every chat re-entry re-offered
+    // the proposal. The card resolved its LOCAL state only; the live turn
+    // store kept the pending payload and its copy shadows the refetched
+    // history on remount (AgentMessageList dedupes by toolCallId, live
+    // wins). onResolved is the handover: the host patches the live store to
+    // the server's final row, so the remounted card renders resolved.
+    const onResolved = mock();
+    const { getByTestId } = await mountCard({ branchId: "b-live", onResolved });
+    mocks.applyStoryPlanProposal.mockResolvedValue({ proposal: proposal({ status: "applied" }), plan: APPLIED_PLAN });
+
+    fireEvent.click(getByTestId("story-plan-proposal-accept"));
+
+    await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
+    expect(onResolved).toHaveBeenCalledWith(proposal({ status: "applied" }));
+
+    // The typed 409 (another tab resolved it first) ALSO notifies — our live
+    // copy is stale in that scenario too.
+    onResolved.mockClear();
+    const second = await mountCard({ branchId: "b-live-409", onResolved });
+    mocks.applyStoryPlanProposal.mockRejectedValue(
+      new realProposalsApi.ObjectiveProposalApiError(
+        409,
+        "This objective proposal was already rejected.",
+        realProposalsApi.OBJECTIVE_PROPOSAL_ALREADY_RESOLVED_CODE,
+        "rejected",
+      ),
+    );
+    fireEvent.click(second.getByTestId("story-plan-proposal-accept"));
+    await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
+    expect(onResolved).toHaveBeenCalledWith(proposal({ targetId: "b-live-409", status: "rejected" }));
   });
 
   it("409 already-resolved shows the server's final status", async () => {
@@ -514,6 +582,11 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
       "Goal tracker goals will be replaced by the plan's events",
     );
     expect(record["agent.story_plan_proposal.auto_check_label"]).toBe("Check completion after each reply");
+    // DK-10: the dated rows' time chip — the ONE derivation the events tab
+    // renders too, so its labels are card strings as well.
+    expect(record["story_event_at_day"]).toBe("day {day}");
+    expect(record["story_event_at_day_part"]).toBe("day {day} · {part}");
+    expect(record["story_event_awaits_time"]).toBe("awaits its time");
 
     const ruRecord = ru as Record<string, string>;
     expect(ruRecord["agent.story_plan_proposal.title"]).toBe("План сюжета");
@@ -533,6 +606,9 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
     expect(ruRecord["agent.story_plan_proposal.auto_check_label"]).toBe(
       "Проверять выполнение после каждого ответа",
     );
+    expect(ruRecord["story_event_at_day"]).toBe("день {day}");
+    expect(ruRecord["story_event_at_day_part"]).toBe("день {day} · {part}");
+    expect(ruRecord["story_event_awaits_time"]).toBe("ждёт своего часа");
   });
 
   it("pins the propose_plan tool label (the profile modal's sidechat toggle)", async () => {
@@ -544,5 +620,39 @@ describe("StoryPlanProposalCard (DR-10a)", () => {
     const ruRecord = ru as Record<string, string>;
     expect(record["agent_tool_propose_plan"]).toBe("Propose a story plan");
     expect(ruRecord["agent_tool_propose_plan"]).toBe("Предлагать план сюжета");
+  });
+});
+
+// ─── DK-10 (mockup §6): the dated event's muted time chip ───────────────────
+// Payload-only: the card reads NO clock, so a dated proposed row carries the
+// chip (the ONE storyEventTimeLabel derivation) and nothing ever carries the
+// "awaits its time" mark here. Key-echo i18n: the part-bearing chip echoes
+// story_event_at_day_part, the partless one story_event_at_day — the two
+// shapes are distinguishable without a locale.
+describe("StoryPlanProposalCard — the time chip (DK-10, mockup §6)", () => {
+  it("a dated proposed event carries the chip; a partless at renders the day-only label; undated carries none", async () => {
+    const branchId = "b1-chip";
+    const proposed: AgentPlanTask[] = [
+      { id: "d1", title: "Vet visit", body: "", status: "pending", at: { day: 4, part: "evening" } },
+      { id: "d2", title: "Undated task", body: "", status: "pending" },
+      { id: "d3", title: "Day-only task", body: "", status: "pending", at: { day: 2, part: null } },
+    ];
+    storedPlansByBranch.set(branchId, planOf([]));
+    seedChat({ branchId });
+    const view = render(
+      <StoryPlanProposalCard
+        proposal={proposal({ targetId: branchId, payload: { plan: planOf(proposed) } })}
+        threadId="thread-1"
+      />,
+    );
+    await waitFor(() => expect(view.getByTestId("story-plan-proposal-events")).not.toBeNull());
+    const chips = view.getAllByTestId("story-plan-event-time");
+    expect(chips).toHaveLength(2);
+    // Row order = the proposed order: the part-bearing chip first, the
+    // day-only chip on the third row.
+    expect(chips[0]!.textContent).toBe("story_event_at_day_part");
+    expect(chips[1]!.textContent).toBe("story_event_at_day");
+    // No wait mark exists in the card at all (payload-only).
+    expect(view.queryByText("story_event_awaits_time")).toBeNull();
   });
 });

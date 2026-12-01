@@ -1,10 +1,33 @@
+/**
+ * ExperienceCopilotShell — the campaign's largest behavioral suite (ER waves).
+ * The router/seed/reset/drain scaffolding comes from the shared harness
+ * (apps/web/test/agent-shell-harness.ts — ASHU-8, fork #7 of 7, the census
+ * CLOSES here): the harness supplies the micro/fixture/reset primitives and
+ * the fail-loud tail; this file's stateful routes (the script-shaped owner
+ * triple, activate, the review envelope map, the feed with per-thread
+ * messages, context GET/PATCH with live metrics, context-links, compact, the
+ * stream with failure/hold modes, the experience test/playground endpoints,
+ * the skills catalog, agent-plan) ride the custom-first escape hatch; the
+ * streamEvents literals carry their own framing and adapt through the
+ * harness sseResponse (one stripped-and-readded terminator per event).
+ */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, jest, mock } from "bun:test";
-import { wireUiSettings } from "../../../../../test/wire-fixtures.js";
+import { testFetch } from "@vibe-tavern/test-fetch";
+import { wireProviderProfile, wireUiSettings } from "../../../../../test/wire-fixtures.js";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { useDomEnv } from "../../../../../test/dom-env.js";
+import {
+  chatThread,
+  flushSessionLoad,
+  jsonResponse,
+  resetShellStores,
+  shellRouter,
+  sseResponse as harnessSse,
+} from "../../../../../test/agent-shell-harness.js";
+import { agentFeedPageFromMessages } from "../../../../../test/agent-feed-page.js";
 import { installRadixPopoverSeam } from "../../../../../test/radix-popover-seam.js";
 import { installToggleSeam } from "../../../../../test/toggle-seam.js";
 import { expectReviewOutcomeFixture, type ReviewOutcomeFixture } from "../../../../../test/review-outcome-fixtures.js";
@@ -17,7 +40,6 @@ import { useAgentTurnStore, type AgentToolActivity } from "../../../../stores/ag
 import { useAgentReviewRoundStore } from "../../../../stores/agent-review-store.js";
 import { useAgentPendingReviewStore } from "../../../../stores/agent-pending-review-store.js";
 import { useBootstrapStore } from "../../../../stores/api-actions/bootstrap-actions.js";
-import type { ProviderProfileRecord } from "../../../../api/types.js";
 
 useDomEnv();
 
@@ -78,22 +100,12 @@ const CONTEXT_METRICS: ExperienceCopilotContextMetrics = {
   measuredAt: "2026-08-15T00:00:00.000Z",
 };
 
-const jsonResponse = (payload: unknown) =>
-  new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
-
 const FINISH_STOP = 'event: finish\ndata: {"finishReason":"stop"}\n\n';
 
-const sseResponse = (events: readonly string[]) =>
-  new Response(
-    new ReadableStream<Uint8Array>({
-      start(controller) {
-        const encoder = new TextEncoder();
-        for (const chunk of events) controller.enqueue(encoder.encode(chunk));
-        controller.close();
-      },
-    }),
-    { status: 200, headers: { "Content-Type": "text/event-stream" } },
-  );
+/** This file's stream literals carry their OWN framing (trailing "\n\n" per
+ *  event) — strip one terminator per event so the harness re-adds exactly one
+ *  (byte-identical bodies; the ASHU-7 adapter form). */
+const sseResponse = (events: readonly string[]) => harnessSse(events.map((event) => event.replace(/\n\n$/, "")));
 
 function makeDigest(threadId: string): ExperienceCopilotMessageWire {
   return {
@@ -109,99 +121,107 @@ function makeDigest(threadId: string): ExperienceCopilotMessageWire {
   };
 }
 
-const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-  const path = new URL(String(input), "http://gateway.test").pathname;
-  const method = (init?.method ?? "GET").toUpperCase();
-  if (method === "GET" && path.endsWith("/api/agent-runs")) return jsonResponse([]);
-  const reviewId = path.match(/\/api\/experience-copilot\/([^/]+)\/review$/)?.[1];
-  if (reviewId) {
-    if (method === "PUT") serverReviews.set(reviewId, JSON.parse(String(init?.body)));
-    if (method === "DELETE") { serverReviews.delete(reviewId); return jsonResponse({ ok: true }); }
-    return jsonResponse(serverReviews.get(reviewId) ?? null);
-  }
-  if (method === "GET" && /\/api\/experience-copilot\/script\/[^/]+\/active$/.test(path)) {
-    return jsonResponse(router.activeThread);
-  }
-  if (method === "GET" && /\/api\/experience-copilot\/([^/]+)\/messages$/.test(path)) {
-    const threadId = path.match(/\/api\/experience-copilot\/([^/]+)\/messages$/)?.[1] ?? "";
-    return jsonResponse(router.messagesFor ? router.messagesFor(threadId) : router.messages);
-  }
-  if (method === "POST" && /\/api\/experience-copilot\/script\/[^/]+\/session$/.test(path)) {
-    return jsonResponse(router.newSession);
-  }
-  if (method === "GET" && /\/api\/experience-copilot\/script\/[^/]+\/sessions$/.test(path)) {
-    return jsonResponse(router.sessions);
-  }
-  if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/activate$/.test(path)) {
-    return jsonResponse(router.activateReturns);
-  }
-  if (method === "GET" && /\/api\/experience-copilot\/[^/]+\/context$/.test(path)) {
-    return jsonResponse({ metrics: router.contextMetrics, autoCompact: true });
-  }
-  if (method === "PATCH" && /\/api\/experience-copilot\/[^/]+\/context$/.test(path)) {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { autoCompact?: boolean };
-    return jsonResponse({ metrics: router.contextMetrics, autoCompact: body.autoCompact ?? true });
-  }
-  if (method === "GET" && /\/api\/experience-copilot\/[^/]+\/context-links$/.test(path)) {
-    return jsonResponse(router.contextLinks);
-  }
-  if (method === "PATCH" && /\/api\/experience-copilot\/[^/]+\/context-links$/.test(path)) {
-    if (router.contextLinksFail) {
-      return new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 });
-    }
-    const body = JSON.parse(String(init?.body ?? "{}")) as { links?: ExperienceCopilotContextLink[] };
-    router.contextLinks = body.links ?? [];
-    return jsonResponse(router.contextLinks);
-  }
-  if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/compact$/.test(path)) {
-    const threadId = path.match(/\/api\/experience-copilot\/([^/]+)\/compact$/)?.[1] ?? "";
-    return jsonResponse({ digest: makeDigest(threadId), metrics: null });
-  }
-  if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/stream$/.test(path)) {
-    if (router.nextStreamFailures > 0) {
-      router.nextStreamFailures--;
-      return new Response(JSON.stringify({ error: { message: "pre-stream failure" } }), { status: 400 });
-    }
-    if (router.holdStreamOpen) {
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            const encoder = new TextEncoder();
-            router.releaseStream = () => {
-              controller.enqueue(encoder.encode(FINISH_STOP));
-              controller.close();
-            };
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "text/event-stream" } },
-      );
-    }
-    return sseResponse(router.streamEvents);
-  }
-  // NOTE: the gateway base resolves to "/null" under happy-dom (unset env
-  // falls back to `String(null)` in build-config) — route on path SUFFIXES,
-  // never exact equality.
-  if (method === "POST" && path.endsWith("/api/experience/test/discover")) return jsonResponse({ definition: TEST_RUN_DATA.definition });
-  if (method === "POST" && path.endsWith("/api/experience/test/run")) return jsonResponse(TEST_RUN_DATA);
-  if (method === "POST" && path.endsWith("/api/experience/playground/start")) return jsonResponse(PLAYGROUND_DATA);
-  // CX-6: the shell fetches the mention catalog on mount (best-effort). Serve
-  // the empty/default shapes so the picks come from the test-seeded snapshot
-  // store instead of the router.
-  if (method === "GET" && path.endsWith("/api/personas")) return jsonResponse([]);
-  if (method === "GET" && path.endsWith("/api/lorebooks/all")) return jsonResponse([]);
-  if (method === "GET" && path.endsWith("/api/scripts/all")) return jsonResponse([]);
-  if (method === "GET" && path.endsWith("/api/coauthor/skills")) return jsonResponse({ entries: SKILL_CATALOG_ENTRIES, errors: [] });
-  // PM-6: the shell's useAgentPlan fetches the script-owned plan once per
-  // scriptId (module-level cache in use-agent-plan.ts — one GET per unique
-  // id per process, which is exactly what the apiCalls assertions below see).
-  if (method === "GET" && /\/api\/scripts\/[^/]+\/agent-plan$/.test(path)) {
-    return jsonResponse({ plan: router.agentPlan });
-  }
-  // Unmodeled endpoints (e.g. best-effort model-favorites) get a 404 body —
-  // callers treat it like any RPC failure and swallow it.
-  if (method === "GET" && path.endsWith("/model-favorites")) return jsonResponse([]);
-  return new Response(JSON.stringify({ error: { message: `Unhandled fetch in test: ${method} ${path}` } }), { status: 404 });
-});
+const fetchRouter = mock(
+  shellRouter({
+    custom: ({ path, method, init }) => {
+      // NOTE: the gateway base resolves to "/null" under happy-dom (unset env
+      // falls back to `String(null)` in build-config) — route on path SUFFIXES,
+      // never exact equality.
+      if (method === "GET" && path.endsWith("/api/agent-runs")) return jsonResponse([]);
+      const reviewId = path.match(/\/api\/experience-copilot\/([^/]+)\/review$/)?.[1];
+      if (reviewId) {
+        if (method === "PUT") serverReviews.set(reviewId, JSON.parse(String(init?.body)));
+        if (method === "DELETE") { serverReviews.delete(reviewId); return jsonResponse({ ok: true }); }
+        return jsonResponse(serverReviews.get(reviewId) ?? null);
+      }
+      if (method === "GET" && /\/api\/experience-copilot\/script\/[^/]+\/active$/.test(path)) {
+        return jsonResponse(router.activeThread);
+      }
+      if (method === "GET" && /\/api\/agent\/threads\/([^/]+)\/feed$/.test(path)) {
+        // AFP-14: the built-in hosts' paged feed read — one coherent newest
+        // page over the SAME rows the legacy `/messages` fixture serves.
+        const feedThreadId = path.match(/\/api\/agent\/threads\/([^/]+)\/feed$/)?.[1] ?? "";
+        return jsonResponse(agentFeedPageFromMessages(feedThreadId, router.messagesFor ? router.messagesFor(feedThreadId) : router.messages));
+      }
+      if (method === "GET" && /\/api\/experience-copilot\/([^/]+)\/messages$/.test(path)) {
+        const threadId = path.match(/\/api\/experience-copilot\/([^/]+)\/messages$/)?.[1] ?? "";
+        return jsonResponse(router.messagesFor ? router.messagesFor(threadId) : router.messages);
+      }
+      if (method === "POST" && /\/api\/experience-copilot\/script\/[^/]+\/session$/.test(path)) {
+        return jsonResponse(router.newSession);
+      }
+      if (method === "GET" && /\/api\/experience-copilot\/script\/[^/]+\/sessions$/.test(path)) {
+        return jsonResponse(router.sessions);
+      }
+      if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/activate$/.test(path)) {
+        return jsonResponse(router.activateReturns);
+      }
+      if (method === "GET" && /\/api\/experience-copilot\/[^/]+\/context$/.test(path)) {
+        return jsonResponse({ metrics: router.contextMetrics, autoCompact: true });
+      }
+      if (method === "PATCH" && /\/api\/experience-copilot\/[^/]+\/context$/.test(path)) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { autoCompact?: boolean };
+        return jsonResponse({ metrics: router.contextMetrics, autoCompact: body.autoCompact ?? true });
+      }
+      if (method === "GET" && /\/api\/experience-copilot\/[^/]+\/context-links$/.test(path)) {
+        return jsonResponse(router.contextLinks);
+      }
+      if (method === "PATCH" && /\/api\/experience-copilot\/[^/]+\/context-links$/.test(path)) {
+        if (router.contextLinksFail) {
+          return new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as { links?: ExperienceCopilotContextLink[] };
+        router.contextLinks = body.links ?? [];
+        return jsonResponse(router.contextLinks);
+      }
+      if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/compact$/.test(path)) {
+        const threadId = path.match(/\/api\/experience-copilot\/([^/]+)\/compact$/)?.[1] ?? "";
+        return jsonResponse({ digest: makeDigest(threadId), metrics: null });
+      }
+      if (method === "POST" && /\/api\/experience-copilot\/[^/]+\/stream$/.test(path)) {
+        if (router.nextStreamFailures > 0) {
+          router.nextStreamFailures--;
+          return new Response(JSON.stringify({ error: { message: "pre-stream failure" } }), { status: 400 });
+        }
+        if (router.holdStreamOpen) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const encoder = new TextEncoder();
+                router.releaseStream = () => {
+                  controller.enqueue(encoder.encode(FINISH_STOP));
+                  controller.close();
+                };
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          );
+        }
+        return sseResponse(router.streamEvents);
+      }
+      if (method === "POST" && path.endsWith("/api/experience/test/discover")) return jsonResponse({ definition: TEST_RUN_DATA.definition });
+      if (method === "POST" && path.endsWith("/api/experience/test/run")) return jsonResponse(TEST_RUN_DATA);
+      if (method === "POST" && path.endsWith("/api/experience/playground/start")) return jsonResponse(PLAYGROUND_DATA);
+      // CX-6: the shell fetches the mention catalog on mount (best-effort). Serve
+      // the empty/default shapes so the picks come from the test-seeded snapshot
+      // store instead of the router.
+      if (method === "GET" && path.endsWith("/api/personas")) return jsonResponse([]);
+      if (method === "GET" && path.endsWith("/api/lorebooks/all")) return jsonResponse([]);
+      if (method === "GET" && path.endsWith("/api/scripts/all")) return jsonResponse([]);
+      if (method === "GET" && path.endsWith("/api/copilot/skills")) return jsonResponse({ entries: SKILL_CATALOG_ENTRIES, errors: [] });
+      // PM-6: the shell's useAgentPlan fetches the script-owned plan once per
+      // scriptId (module-level cache in use-agent-plan.ts — one GET per unique
+      // id per process, which is exactly what the apiCalls assertions below see).
+      if (method === "GET" && /\/api\/scripts\/[^/]+\/agent-plan$/.test(path)) {
+        return jsonResponse({ plan: router.agentPlan });
+      }
+      // Unmodeled endpoints (e.g. best-effort model-favorites) get an error
+      // body — callers treat it like any RPC failure and swallow it.
+      if (method === "GET" && path.endsWith("/model-favorites")) return jsonResponse([]);
+      return null; // fall through to the harness fail-loud tail (500 — the original 404 was never asserted)
+    },
+  }),
+);
 
 /** Router fetch calls matching method + path pattern, with parsed JSON bodies. */
 function apiCalls(
@@ -227,7 +247,7 @@ let serverReviews = new Map<string, unknown>();
 // cares only that message text reaches the list.
 // CD-8: capture the conflict toast (safe pattern — spread real sonner first).
 const toastWarning = mock();
-const realSonner = await import("sonner");
+const realSonner = { ...(await import("sonner")) }; // R15 load-time copy
 mock.module("sonner", () => ({
   ...realSonner,
   toast: Object.assign((...a: Parameters<typeof realSonner.toast>) => realSonner.toast(...a), realSonner.toast, {
@@ -235,19 +255,15 @@ mock.module("sonner", () => ({
   }),
 }));
 
-const realMarkdown = await import("../../../../lib/markdown.js");
+const realMarkdown = { ...(await import("../../../../lib/markdown.js")) }; // R15 load-time copy
 mock.module("../../../../lib/markdown.js", () => ({
   ...realMarkdown,
   Markdown: ({ text }: { text: string }) => <div>{text}</div>,
 }));
 
-// Radix Tooltip needs a global Provider the isolated render here doesn't mount.
-const realTooltip = await import("../../../shared/Tooltip.js");
-mock.module("../../../shared/Tooltip.js", () => ({
-  ...realTooltip,
-  CustomTooltip: ({ children }: { children: ReactNode }) => <>{children}</>,
-  TooltipProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-}));
+// Radix tooltips require a provider; isolated renders mount the real provider
+// so the pending-review hint is exercised instead of replaced by an inert mock.
+const { TooltipProvider } = await import("../../../shared/Tooltip.js");
 
 // The shared Toggle wraps Radix Switch (no happy-dom anchor); the shell test
 // renders the REAL meter (so its compact button is clickable) — stub the switch
@@ -263,7 +279,7 @@ installToggleSeam({ stub: true });
 function FakeToolbarSelect(props: { trigger: ReactElement }) {
   return <>{props.trigger}</>;
 }
-const realToolbarSelect = await import("../../../shared/ToolbarSelect.js");
+const realToolbarSelect = { ...(await import("../../../shared/ToolbarSelect.js")) }; // R15 load-time copy
 mock.module("../../../shared/ToolbarSelect.js", () => ({
   ...realToolbarSelect,
   ToolbarSelect: FakeToolbarSelect,
@@ -326,7 +342,7 @@ const PLAYGROUND_DATA: Awaited<ReturnType<typeof import("../../../../api/experie
 };
 
 // The shell reads `useIsMobile` (matchMedia). Mock it to a controllable flag.
-const realMobile = await import("../../../../hooks/use-mobile.js");
+const realMobile = { ...(await import("../../../../hooks/use-mobile.js")) }; // R15 load-time copy
 mock.module("../../../../hooks/use-mobile.js", () => ({
   ...realMobile,
   useIsMobile: () => mobileOverride,
@@ -336,7 +352,7 @@ mock.module("../../../../hooks/use-mobile.js", () => ({
 // in its own suite — stub it here so the gear test only pins the gear →
 // modal wiring (click sets settingsModalOpen → the modal mounts). SAFE:
 // capture real first.
-const realAgentSettingsModal = await import("../../../shared/agent-shell/AgentSettingsModal.js");
+const realAgentSettingsModal = { ...(await import("../../../shared/agent-shell/AgentSettingsModal.js")) }; // R15 load-time copy
 mock.module("../../../shared/agent-shell/AgentSettingsModal.js", () => ({
   ...realAgentSettingsModal,
   AgentSettingsModal: ({ isOpen }: { isOpen: boolean }) => (isOpen ? <div data-testid="agent-settings-modal-stub" /> : null),
@@ -355,7 +371,7 @@ installRadixPopoverSeam({ stubAllRoots: true });
 // DOM/CSP/URL lifecycle is pinned in ExperienceFrame.test.tsx. The shell test
 // only needs to assert the shell mounts the frame in the preview modal, so
 // replace the component with a marker stub (SAFE: capture real first, spread).
-const realFrame = await import("../../../experience/ExperienceFrame.js");
+const realFrame = { ...(await import("../../../experience/ExperienceFrame.js")) }; // R15 load-time copy
 mock.module("../../../experience/ExperienceFrame.js", () => ({
   ...realFrame,
   ExperienceFrame: () => <div data-testid="experience-frame-stub" />,
@@ -373,7 +389,7 @@ const realFetch = globalThis.fetch;
 const outcomesBeforeShellSuite = useAgentReviewOutcomeStore.getState().outcomesByThread;
 const supersededBeforeShellSuite = useAgentReviewOutcomeStore.getState().supersededByThread;
 beforeAll(async () => {
-  globalThis.fetch = fetchRouter as unknown as typeof globalThis.fetch;
+  globalThis.fetch = testFetch(fetchRouter);
   ({ render, fireEvent, waitFor, act } = await import("@testing-library/react"));
   ({ EditorView } = await import("@codemirror/view"));
   ({ EditorState } = await import("@codemirror/state"));
@@ -386,19 +402,9 @@ afterAll(() => {
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
+/** The shell's thread fixture: the harness base + this suite's scriptId/title deltas. */
 function thread(id: string): ExperienceCopilotThreadWire {
-  return {
-    id,
-    scriptId: "script-1",
-    draftSessionId: null,
-    title: "Copilot",
-    archivedAt: null,
-    createdAt: "",
-    updatedAt: "",
-    metrics: null,
-    contextLinks: [],
-    todo: [],
-  };
+  return chatThread({ id, scriptId: "script-1", title: "Copilot" });
 }
 
 function msg(over: Partial<ExperienceCopilotMessageWire> = {}): ExperienceCopilotMessageWire {
@@ -419,17 +425,23 @@ function msg(over: Partial<ExperienceCopilotMessageWire> = {}): ExperienceCopilo
 // Two profiles; p1 carries one tool-capable cached model so the REAL
 // `useProviderModels` hook serves the model list from cache (no fetch).
 const PROFILES = [
-  {
+  wireProviderProfile({
     id: "p1",
     name: "OpenAI Pro",
-    cachedModels: { models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }] },
-  },
-  {
+    cachedModels: {
+      models: [{ id: "m1", label: "Model One", contextLength: 128000, capabilities: { tools: true } }],
+      cachedAt: "2026-01-01T00:00:00.000Z",
+    },
+  }),
+  wireProviderProfile({
     id: "p2",
     name: "Anthropic",
-    cachedModels: { models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }] },
-  },
-] as unknown as ProviderProfileRecord[];
+    cachedModels: {
+      models: [{ id: "m2", label: "Model Two", contextLength: 200000, capabilities: { tools: true } }],
+      cachedAt: "2026-01-01T00:00:00.000Z",
+    },
+  }),
+];
 
 function hasHiddenClass(el: HTMLElement): boolean {
   return el.className.split(/\s+/).includes("hidden");
@@ -438,12 +450,8 @@ function hasHiddenClass(el: HTMLElement): boolean {
 beforeEach(() => {
   serverReviews = new Map();
   mobileOverride = false;
-  useAgentTurnStore.setState({ turnsByThread: {}, todoByThread: {} });
+  resetShellStores();
   useAgentReviewOutcomeStore.setState({ outcomesByThread: outcomesBeforeShellSuite, supersededByThread: supersededBeforeShellSuite });
-  // The review round + the persisted server review now SURVIVE shell
-  // unmounts (the whole point of the round store) — reset both, or a
-  // previous test's hanging review leaks into the next mount.
-  useAgentReviewRoundStore.setState({ roundsByThread: {} });
   // AP-15: the pending-review summary seam — same rationale (an unmounted
   // test's entry must not leak into the next mount).
   useAgentPendingReviewStore.setState({ summariesByThread: {} });
@@ -499,7 +507,7 @@ function makeIsolatedI18n() {
 // The provider must wrap BOTH the initial render and every rerender: a root
 // element type change between render and rerender unmounts/remounts the tree.
 function withIsolatedI18n(node: ReactNode) {
-  return <I18nextProvider i18n={makeIsolatedI18n()}>{node}</I18nextProvider>;
+  return <I18nextProvider i18n={makeIsolatedI18n()}><TooltipProvider delayDuration={0}>{node}</TooltipProvider></I18nextProvider>;
 }
 
 function renderShell(over: Partial<Parameters<typeof ExperienceCopilotShell>[0]> = {}) {
@@ -518,20 +526,6 @@ function renderShell(over: Partial<Parameters<typeof ExperienceCopilotShell>[0]>
   return { ...utils, props };
 }
 
-/**
- * Drain the chained async `loadSession` microtasks (and React's scheduler
- * macrotasks) inside `act`, so its `setThreadId`/`setMessages`/`setSessionLoading`
- * updates are captured and do not emit React 19 "not wrapped in act" warnings.
- * Mirrors the bounded drain in `test/dom-env.ts`.
- */
-async function flushSessionLoad() {
-  await act(async () => {
-    for (let i = 0; i < 5; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-  });
-}
-
 describe("ExperienceCopilotShell — session lifecycle", () => {
   it("loads an ACTIVE session and renders its messages", async () => {
     router.activeThread = thread("thread-1");
@@ -547,7 +541,8 @@ describe("ExperienceCopilotShell — session lifecycle", () => {
     expect(getByText("Make it scarier")).toBeDefined();
     expect(getByText("Here are the rules")).toBeDefined();
     expect(apiCalls("GET", /\/script\/script-1\/active$/)).toHaveLength(1);
-    expect(apiCalls("GET", /\/experience-copilot\/thread-1\/messages$/)).toHaveLength(1);
+    expect(apiCalls("GET", /\/api\/agent\/threads\/thread-1\/feed$/)).toHaveLength(1);
+    expect(apiCalls("GET", /\/experience-copilot\/thread-1\/messages$/)).toHaveLength(0);
     // threadId is set → the chat input area is mounted (only rendered past the
     // loading/error/threadId branch).
     expect(getByTestId("copilot-send-btn")).toBeDefined();
@@ -583,7 +578,7 @@ describe("ExperienceCopilotShell — context meter + compact flow (CM-7/CM-8)", 
 
     expect(getByTestId("copilot-context-ring")).toBeDefined();
     expect(getByTestId("copilot-context-meter")).toBeDefined();
-    const callsBefore = apiCalls("GET", /\/experience-copilot\/thread-1\/messages$/).length;
+    const callsBefore = apiCalls("GET", /\/api\/agent\/threads\/thread-1\/feed$/).length;
 
     fireEvent.click(getByTestId("copilot-context-compact-btn"));
     await flushSessionLoad();
@@ -592,7 +587,7 @@ describe("ExperienceCopilotShell — context meter + compact flow (CM-7/CM-8)", 
     // (restored binding p1/m1 from the persisted uiSettings in this test).
     expect(apiCalls("POST", /\/experience-copilot\/thread-1\/compact$/)[0]?.body).toMatchObject({ providerProfileId: "p1", model: "m1" });
     // onCompacted → handleTurnSettled → refetch messages so the digest card appears.
-    expect(apiCalls("GET", /\/experience-copilot\/thread-1\/messages$/).length).toBeGreaterThan(callsBefore);
+    expect(apiCalls("GET", /\/api\/agent\/threads\/thread-1\/feed$/).length).toBeGreaterThan(callsBefore);
   });
 });
 
@@ -843,7 +838,7 @@ describe("ExperienceCopilotShell — session switcher (ER-12b)", () => {
     await flushSessionLoad();
 
     expect(apiCalls("POST", /\/experience-copilot\/thread-2\/activate$/)).toHaveLength(1);
-    expect(apiCalls("GET", /\/experience-copilot\/thread-2\/messages$/)).toHaveLength(1);
+    expect(apiCalls("GET", /\/api\/agent\/threads\/thread-2\/feed$/)).toHaveLength(1);
     expect(getByText("archived message")).toBeDefined();
     // Fetched once on mount, refetched once after the switch.
     expect(apiCalls("GET", /\/script\/script-1\/sessions$/)).toHaveLength(2);
@@ -863,7 +858,7 @@ describe("ExperienceCopilotShell — session switcher (ER-12b)", () => {
 
     expect(apiCalls("POST", /\/script\/script-1\/session$/)).toHaveLength(1);
     // Messages are cleared (no thread rehydration for a brand-new thread).
-    expect(apiCalls("GET", /messages$/)).toHaveLength(1); // only the initial mount fetch
+    expect(apiCalls("GET", /\/api\/agent\/threads\/thread-1\/feed$/)).toHaveLength(1); // only the initial mount fetch
     expect(apiCalls("GET", /\/script\/script-1\/sessions$/)).toHaveLength(2); // mount + refetch
   });
 });
@@ -1099,10 +1094,15 @@ describe("ExperienceCopilotShell — mobile tabs", () => {
     if (!(messageListRoot instanceof HTMLElement)) throw new Error("message list root missing");
     expect(messageListRoot.classList.contains("min-w-0")).toBe(true);
 
-    // 4a follow-up round 2: on mobile the EDIT pane content root is the single
-    // scroll document — the toolbar wall (visual buffer ~322px) scrolls away
-    // with the code instead of pinning above a ~72px flex remainder.
-    expect(editRoot.classList.contains("max-md:overflow-y-auto")).toBe(true);
+    // 4a follow-up round 2, restated for the CNR-8o lane: on mobile the EDIT
+    // pane content root is the single scroll document — the toolbar wall
+    // (visual buffer ~322px) scrolls away with the code instead of pinning
+    // above a ~72px flex remainder. The pane root is now the thin ScrollArea
+    // lane; its viewport (Base UI overflow:scroll, chrome hidden on phones
+    // by the 7g rule) owns that document scroll.
+    expect(editRoot.hasAttribute("data-scroll-area")).toBe(true);
+    const editViewport = editRoot.querySelector("[data-scroll-viewport]");
+    expect((editViewport as HTMLElement).style.overflow).toBe("scroll");
   });
 });
 
@@ -1437,14 +1437,23 @@ describe("ExperienceCopilotShell — CD-3: freeze/unfreeze + revert", () => {
     await flushSessionLoad();
     // No turn yet → no revert affordance.
     expect(queryByTestId("copilot-toolbar-revert")).toBeNull();
+    // AFP-14 pin baseline: the feed reads on this thread so far (the settle →
+    // refetch chain must add one — captured BEFORE the send, because the
+    // immediately-resolving stream can drain the whole settle chain inside
+    // the `streamCalls()` waitFor below).
+    const feedCallsBefore = apiCalls("GET", /\/api\/agent\/threads\/[^/]+\/feed$/).length;
 
     // A full turn against the v1 buffers (the stream mock resolves immediately).
     const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "edit the rules" } });
     fireEvent.click(document.querySelector('[data-testid="copilot-send-btn"]') as HTMLElement);
     await waitFor(() => expect(streamCalls()).toHaveLength(1));
-    // Drain the settle → refetch chain.
-    await waitFor(() => expect(apiCalls("GET", /messages$/).length).toBeGreaterThan(0));
+    // Drain the settle → refetch chain. AFP-14: the settle routes through the
+    // paged feed (this test starts with NO active thread — `startSession`
+    // created `thread-new` — so the pin is ANY thread's feed read beyond the
+    // baseline captured before the send, exactly the settle→refresh chain the
+    // pre-AFP-14 `/messages$/` pin covered without a thread id).
+    await waitFor(() => expect(apiCalls("GET", /\/api\/agent\/threads\/[^/]+\/feed$/).length).toBeGreaterThan(feedCallsBefore));
 
     // Buffers still equal the snapshot → revert stays hidden.
     expect(queryByTestId("copilot-toolbar-revert")).toBeNull();
@@ -2182,15 +2191,21 @@ describe("ExperienceCopilotShell — RO-4: resolved outcomes through real HTTP",
 describe("ExperienceCopilotShell — CD-6: inline review flow", () => {
   it("shows the review bar + tab dot after a proposal and accepts all into the buffer", async () => {
     const onRulesChange = mock();
-    const { getByTestId, queryByTestId } = renderShell({ onRulesChange, rulesSaved: false, visualSaved: true });
+    const { getByTestId, queryByTestId, findByRole } = renderShell({ onRulesChange, rulesSaved: false, visualSaved: true });
     await flushSessionLoad();
+    // AFP-14 pin baseline, captured before the send for the same reason as
+    // CD-3 (the immediately-resolving stream drains the settle chain inside
+    // the `streamCalls()` waitFor).
+    const feedCallsBefore = apiCalls("GET", /\/api\/agent\/threads\/[^/]+\/feed$/).length;
 
     // A real turn (snapshot) against the v1 buffers.
     const textarea = document.querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "edit the rules" } });
     fireEvent.click(document.querySelector('[data-testid="copilot-send-btn"]') as HTMLElement);
     await waitFor(() => expect(streamCalls()).toHaveLength(1));
-    await waitFor(() => expect(apiCalls("GET", /messages$/).length).toBeGreaterThan(0));
+    // AFP-14: same settle → feed-refresh drain as CD-3 (any thread — this
+    // test's session is also the freshly created `thread-new`).
+    await waitFor(() => expect(apiCalls("GET", /\/api\/agent\/threads\/[^/]+\/feed$/).length).toBeGreaterThan(feedCallsBefore));
 
     // The turn's write_buffer proposal lands in the live store (as the SSE
     // tool-result path would fill it).
@@ -2218,6 +2233,11 @@ describe("ExperienceCopilotShell — CD-6: inline review flow", () => {
     expect(queryByTestId("copilot-buffer-dot-visual")).toBeNull();
     // XU-5: the OUTER Code tab also carries a dot (review dots on both levels).
     expect(queryByTestId("copilot-outer-dot-code")).not.toBeNull();
+    const dot = getByTestId("copilot-buffer-dot-rules");
+    expect(dot.getAttribute("title")).toBeNull();
+    expect(getByTestId("copilot-outer-dot-code").getAttribute("title")).toBeNull();
+    fireEvent.pointerMove(dot, { pointerType: "mouse" });
+    expect((await findByRole("tooltip")).textContent).toBe("copilot_review_pending_badge");
 
     // Accept-all writes the proposed buffer into the rules draft.
     fireEvent.click(getByTestId("copilot-accept-all"));
@@ -2837,6 +2857,9 @@ describe("ExperienceCopilotShell — pinned context (CX-6)", () => {
 
     // The pill resolves "My Skill" from the mounted catalog's skills entry.
     await waitFor(() => expect(getByTestId("copilot-context-pill-skill-s1").textContent).toContain("My Skill"));
+    const catalogRequests = fetchRouter.mock.calls.map(([input]) => new URL(String(input), "http://gateway.test"));
+    expect(catalogRequests.some((url) => url.pathname.endsWith("/api/copilot/skills") && url.searchParams.get("kind") === "experience")).toBe(true);
+    expect(catalogRequests.some((url) => url.pathname.endsWith("/api/coauthor/skills"))).toBe(false);
   });
 
   it("@-pick PATCHes the appended link and shows the new pill", async () => {

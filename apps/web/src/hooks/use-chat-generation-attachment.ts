@@ -4,6 +4,7 @@ import { fetchChat, isChatGenerationRunning } from "../api/chat-api.js";
 import { useChatStore } from "../stores/chat-store.js";
 import { useSnapshotStore } from "../stores/snapshot-store.js";
 import { useGenerationQueueStore } from "../stores/generation-queue-store.js";
+import { useChatRunActivityStore } from "../stores/chat-run-activity-store.js";
 
 /** Mounted ONCE by AppShell, not by every useChatController consumer. A live
  * local send keeps its existing reader across switches (BR-0); a missing reader
@@ -16,7 +17,7 @@ export function useChatGenerationAttachment(reattach: ChatControllerActions["rea
   useEffect(() => {
     if (!chatId || snapshotChatId !== chatId) return;
     const controller = new AbortController();
-    let discovering = false, dirty = false, queueWake = false;
+    let discovering = false, dirty = false, wakeOnSettle = false;
     const discover = async () => {
       dirty = true;
       if (discovering) return;
@@ -25,7 +26,7 @@ export function useChatGenerationAttachment(reattach: ChatControllerActions["rea
         do {
           dirty = false;
           if (controller.signal.aborted || useChatStore.getState().generations[chatId]?.isSending) return;
-          queueWake = false;
+          wakeOnSettle = false;
           const running = await isChatGenerationRunning(chatId, controller.signal);
           if (controller.signal.aborted || useChatStore.getState().generations[chatId]?.isSending) return;
           if (!running) {
@@ -39,20 +40,26 @@ export function useChatGenerationAttachment(reattach: ChatControllerActions["rea
         if (!controller.signal.aborted) console.warn("[chat-run] discovery failed", error);
       } finally { discovering = false; }
     };
-    // A new queue job can start while the old reader is still revealing its
-    // final text. Wake again on local settlement; never detach a reader just
-    // because isSending changed as a result of attaching it.
+    // A server-started run (sidechat swipe / queue) can begin while the old
+    // reader still reveals its final text. Keep the wake until settlement;
+    // never detach a reader because attaching it changed isSending.
     const unsubscribeChat = useChatStore.subscribe((state, previous) => {
-      if (queueWake && previous.generations[chatId]?.isSending && !state.generations[chatId]?.isSending) void discover();
+      if (wakeOnSettle && previous.generations[chatId]?.isSending && !state.generations[chatId]?.isSending) void discover();
+    });
+    const unsubscribeRuns = useChatRunActivityStore.subscribe((state, previous) => {
+      if (state.running[chatId] !== previous.running[chatId]) {
+        wakeOnSettle = true;
+        void discover();
+      }
     });
     const runningJob = () => useGenerationQueueStore.getState().jobsByChat[chatId]?.find((job) => job.status === "running")?.id;
     let previousJob = runningJob();
-    queueWake = previousJob !== undefined;
+    wakeOnSettle = previousJob !== undefined;
     const unsubscribeQueue = useGenerationQueueStore.subscribe(() => {
       const next = runningJob();
-      if (next !== previousJob) { previousJob = next; queueWake = true; void discover(); }
+      if (next !== previousJob) { previousJob = next; wakeOnSettle = true; void discover(); }
     });
     void discover();
-    return () => { unsubscribeChat(); unsubscribeQueue(); controller.abort(); };
+    return () => { unsubscribeChat(); unsubscribeQueue(); unsubscribeRuns(); controller.abort(); };
   }, [chatId, snapshotChatId]);
 }

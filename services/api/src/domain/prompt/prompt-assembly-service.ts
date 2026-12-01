@@ -1,4 +1,4 @@
-import { brandId, promptVisibleAttachmentsOf, OBJECTIVE_MODE, OBJECTIVE_TASK_STATUS, normalizeSceneTrackerConfig, resolveEffectiveGenerationFormat, CUSTOM_TEMPLATE_SELECTION_PREFIX, GENERATION_FORMAT_MODE, log, type ProviderGenerationFormat } from "@vibe-tavern/domain";
+import { brandId, promptVisibleAttachmentsOf, OBJECTIVE_MODE, OBJECTIVE_TASK_STATUS, STORY_STAGED_CARD_KIND, normalizeSceneTrackerConfig, resolveEffectiveGenerationFormat, CUSTOM_TEMPLATE_SELECTION_PREFIX, GENERATION_FORMAT_MODE, log, type ProviderGenerationFormat } from "@vibe-tavern/domain";
 import type {
   AssemblePromptResponse,
   CustomInjection,
@@ -11,6 +11,7 @@ import type {
   LoreEntry,
   LoreEntryId,
   MessageId,
+  MessageStoryCardSnapshot,
   PromptPresetId,
   PromptTrace,
   PromptTraceId,
@@ -35,6 +36,7 @@ import { mapPromptLayerDto } from "./prompt-layer-dto.js";
 import { priorUserMessageCreatedAt } from "./idle-duration.js";
 import { sanitizeGenerationFormatPayload } from "./generation-format-payload.js";
 import type { PromptAssemblyResolver } from "./prompt-assembly-resolver.js";
+import { resolveServicePromptText } from "../service-prompts/service-prompt-resolver.js";
 
 // The resolver seam lives in prompt-assembly-resolver.ts (SC-4c extraction);
 // re-exported here so every existing importer keeps its path.
@@ -81,6 +83,14 @@ export interface AssemblePromptForChatInput {
    * global default). This is the queue's per-job preset key (frozen at enqueue).
    */
   presetId?: PromptPresetId;
+  /** DMT-13 (director message tools): the ONE-SHOT request instruction for a
+   *  SINGLE directed regeneration (request_message_swipe Allow). Threaded
+   *  into the pipeline context for THIS assembly only — the pure pipeline
+   *  builds its budgeted `user` `in_chat` depth-1 layer from it (see
+   *  PromptAssemblyContext.requestInstruction). Request-local by
+   *  construction: an assembly input, NOT a persisted chat setting, never
+   *  inherited by a later generation. Absent/null/blank = unchanged output. */
+  requestInstruction?: string | null;
   /** LS-10: the ACTIVE provider profile's stored generation format (the
    *  format block in provider settings), threaded by the session runtime. The
    *  decision-(c) resolution applies — see resolveEffectiveGenerationFormat:
@@ -461,12 +471,23 @@ export class PromptAssemblyService {
       windowedMessages.map((message) => message.id),
     );
 
+    // Batch-load bound Story Deck card snapshots for the windowed messages
+    // (Wave 5, DK-21c). Only the trailing user message emits the dedicated
+    // `story_cards` layer inside the pure prompt pipeline; earlier user turns
+    // carry snapshots harmlessly without leaking into prompt layers.
+    const storyCardsByMessage = "storyDecks" in this.stores
+      ? await this.stores.storyDecks.getCardsForMessages(
+          windowedMessages.map((message) => message.id),
+        )
+      : new Map<string, MessageStoryCardSnapshot[]>();
+
     const recentMessages = windowedMessages.map((message) => {
       const rolls = diceRollsByMessage.get(message.id);
       const attachments = attachmentsByMessage.get(message.id);
       const reports = attachments
         ?.map(storeAttachmentToReportSnapshot)
         .filter((r): r is NonNullable<typeof r> => r !== null) ?? [];
+      const storyCards = storyCardsByMessage.get(message.id);
       return {
         id: message.id as MessageId,
         role: message.role as 'system' | 'user' | 'assistant' | 'tool',
@@ -474,6 +495,7 @@ export class PromptAssemblyService {
         ...(message.attachmentsJson ? { attachments: promptVisibleAttachmentsOf(message.attachmentsJson) } : {}),
         ...(rolls?.length ? { diceRolls: rolls.map(storeRollToSnapshot) } : {}),
         ...(reports.length ? { experienceReports: reports } : {}),
+        ...(storyCards?.length ? { storyCards } : {}),
       };
     });
     const idleDuration = formatIdleDuration(new Date(), priorUserMessageCreatedAt(branchMessages));
@@ -563,6 +585,30 @@ export class PromptAssemblyService {
     // the pipeline as the `sceneState` injection layer. null when the tracker is
     // off, injectLastN is 0, or no current-scene records exist in the window.
     const sceneState = await this.resolveSceneInjection(chat.insightsConfig, branchId);
+
+    // Resolve editable Story Deck card instructions from the active service
+    // prompt profile ONLY when the trailing user message actually carries
+    // bound cards on a live chat turn (zero extra DB reads on ordinary turns).
+    let storyCardsPrompts: { eventInstruction?: string; tarotInstruction?: string } | undefined;
+    const trailingMessage = recentMessages.at(-1);
+    if (
+      !input.summary
+      && trailingMessage?.role === "user"
+      && trailingMessage.storyCards?.length
+      && "db" in this.stores
+      && this.stores.db
+    ) {
+      const hasEvent = trailingMessage.storyCards.some((c) => c.kind === STORY_STAGED_CARD_KIND.event);
+      const hasTarot = trailingMessage.storyCards.some((c) => c.kind === STORY_STAGED_CARD_KIND.tarot);
+      const [eventInstruction, tarotInstruction] = await Promise.all([
+        hasEvent ? resolveServicePromptText(this.stores.db, "story_event_cards") : Promise.resolve(undefined),
+        hasTarot ? resolveServicePromptText(this.stores.db, "story_tarot") : Promise.resolve(undefined),
+      ]);
+      storyCardsPrompts = {
+        ...(eventInstruction ? { eventInstruction } : {}),
+        ...(tarotInstruction ? { tarotInstruction } : {}),
+      };
+    }
 
     const pipelineContext = {
       macroVariableScope,
@@ -660,6 +706,12 @@ export class PromptAssemblyService {
       instructions: {
         toolInstructions: [promptPreset?.tools, this.resolver.getToolInstructions()].filter(Boolean).join("\n") || null,
       },
+      // DMT-13: the request-local one-shot instruction rides into the pure
+      // pipeline ONLY when this assembly was given one (non-blank) — the
+      // pipeline emits its depth-1 user layer from it and nothing else reads
+      // it. Absent key → byte-identical assembly to before DMT-13.
+      ...(input.requestInstruction?.trim() ? { requestInstruction: input.requestInstruction } : {}),
+      ...(storyCardsPrompts ? { storyCardsPrompts } : {}),
       config: {
         contextBudget: input.contextBudget ?? null,
         responseReserve: input.responseReserve ?? 0,

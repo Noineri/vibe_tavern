@@ -2,7 +2,7 @@ import { describe, expect, it, mock, afterEach, afterAll, beforeEach } from "bun
 import React from "react";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
-import { brandId, type ChatBranchId, type ChatId, type MessageId, type MessageVariantId } from "@vibe-tavern/domain";
+import { brandId, IMAGE_GENERATION_MODES, type ChatBranchId, type ChatId, type MessageId, type MessageVariantId } from "@vibe-tavern/domain";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import type { AppMessage, ProviderProfileRecord } from "../../api/types.js";
@@ -14,9 +14,12 @@ installI18nContextSeam();
 const realImageGenApi = await import("../../api/image-gen-api.js");
 const realProviderActions = await import("../../stores/api-actions/provider-actions.js");
 
+let providerModelsByProfile: Record<string, Array<{ id: string; label: string }>> = {};
 mock.module("../../stores/api-actions/provider-actions.js", () => ({
   ...realProviderActions,
-  fetchProviderModelsAction: async () => ({ models: [{ id: "model-a", label: "Model A" }] }),
+  fetchProviderModelsAction: async (id: string) => ({
+    models: providerModelsByProfile[id] ?? [{ id: "model-a", label: "Model A" }],
+  }),
 }));
 
 type ProfileRecord = import("../../api/image-gen-api.js").ImageGenProfileRecord;
@@ -253,7 +256,7 @@ async function pickOption(triggerId: string, label: string) {
     const el = document.body.querySelector(`[data-testid="${triggerId}"]`);
     expect(el).toBeTruthy();
     return el as HTMLElement;
-  });
+  }, { timeout: 5000 });
   await act(async () => {
     trigger.click();
   });
@@ -263,7 +266,7 @@ async function pickOption(triggerId: string, label: string) {
     );
     expect(el).toBeTruthy();
     return el as HTMLElement;
-  });
+  }, { timeout: 5000 });
   await act(async () => {
     option.click();
   });
@@ -333,6 +336,7 @@ afterEach(() => {
   generateCalls.length = 0;
   draftPromptCalls.length = 0;
   draftPromptImplementation = async () => ({ prompt: "drafted prompt" });
+  providerModelsByProfile = {};
   updateProfileCalls.length = 0;
   useProviderDataStore.setState({ profiles: [], favoritesByProfile: {}, coauthorFavoritesByProfile: {}, copilotFavoritesByProfile: {} });
   // The store is a module singleton shared across files in this worker —
@@ -431,12 +435,28 @@ describe("ImageGenFineTuningChip — the IG-16 gate + pill canon (IG-17, CF1)", 
     act(() => armChat("chat-mobile"));
     await waitFor(() => expect(view.container.querySelectorAll('[data-testid="image-gen-ft-chip"]').length).toBe(1));
     openChip();
-    await waitFor(() => expect(within(view.baseElement).getByTestId("image-gen-ft-body")).toBeTruthy());
-    expect(within(view.baseElement).getByTestId("image-gen-ft-profile-select")).toBeTruthy();
+    const body = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-body"));
+    const popup = document.body.querySelector(".bs-popup");
+    expect(popup).toBeTruthy();
+    expect(popup!.contains(body)).toBe(true);
+    expect(popup!.contains(within(view.baseElement).getByTestId("image-gen-ft-profile-select"))).toBe(true);
+    expect(document.body.querySelector("[data-radix-popper-content-wrapper]")).toBeNull();
+
+    // Toggle closed and back open — BottomSheet unmounts and remounts cleanly.
+    openChip();
+    await waitFor(() => expect(within(view.baseElement).queryByTestId("image-gen-ft-body")).toBeNull());
+    expect(document.body.querySelector(".bs-popup")).toBeNull();
+
+    openChip();
+    const reopenedBody = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-body"));
+    const reopenedPopup = document.body.querySelector(".bs-popup");
+    expect(reopenedPopup).toBeTruthy();
+    expect(reopenedPopup!.contains(reopenedBody)).toBe(true);
+    expect(document.body.querySelector("[data-radix-popper-content-wrapper]")).toBeNull();
   });
 });
 
-function providerProfile(): ProviderProfileRecord {
+function providerProfile(overrides: Partial<ProviderProfileRecord> = {}): ProviderProfileRecord {
   return {
     id: "llm-p1", name: "Prompt writer", providerPreset: "openai", coauthorTransport: "chat_completions", generationMode: "chat", endpoint: "https://api.example.test/v1",
     defaultModel: "model-a", visionModel: null, temperature: 1, topP: 1, minP: 0, topK: 0, topA: 0,
@@ -447,6 +467,7 @@ function providerProfile(): ProviderProfileRecord {
     stopSequences: [], logitBias: [], seed: null, reasoningEffort: "auto", showReasoning: false, streamResponse: true,
     customSamplers: false, proxyMode: "inherit", proxyId: null, samplerSetId: null, generationFormat: null, isActive: true, hasStoredApiKey: true,
     createdAt: "2026-01-01", updatedAt: "2026-01-01",
+    ...overrides,
   };
 }
 
@@ -458,21 +479,62 @@ describe("ImageGenFineTuningChip — AI quick pill (FT-B1)", () => {
       llmProviderProfileId: "llm-p1",
       llmModelId: "model-a",
     }];
-    useProviderDataStore.setState({ profiles: [providerProfile()] });
+    providerModelsByProfile = {
+      "llm-p1": [{ id: "model-a", label: "Model A" }],
+      "llm-p2": [{ id: "model-b", label: "Model B" }, { id: "model-c", label: "Model C" }],
+    };
+    useProviderDataStore.setState({
+      profiles: [
+        providerProfile(),
+        providerProfile({ id: "llm-p2", name: "Story writer", defaultModel: "model-b", isActive: false }),
+      ],
+    });
     const view = renderChip(<ImageGenFineTuningChip chatId="chat-b1" />);
     act(() => armChat("chat-b1"));
     openChip();
-    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").parentElement as HTMLElement);
+    // CNR-8n: the thin-lane root sits between the field and its zone — walk
+    // past it to the zone that carries the pill row (same boundary as before).
+    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").closest('[data-scroll-area]')!.parentElement as HTMLElement);
     const pillButtons = within(promptRow).getAllByRole("button");
     expect(pillButtons).toHaveLength(2);
 
     await act(async () => { fireEvent.click(pillButtons[1]!); });
-    await waitFor(() => expect(within(view.baseElement).getByText("Prompt writer")).toBeTruthy());
+    const providerTrigger = await waitFor(() => {
+      const btn = within(view.baseElement).getByText("Prompt writer").closest("button");
+      expect(btn).toBeTruthy();
+      return btn as HTMLElement;
+    });
+
+    await act(async () => { fireEvent.click(providerTrigger); });
+    const secondProviderOpt = await waitFor(() => {
+      const el = Array.from(document.body.querySelectorAll("[cmdk-item]")).find(
+        (n) => n.textContent?.trim() === "Story writer",
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    await act(async () => { secondProviderOpt.click(); });
+
+    const modelTrigger = await waitFor(() => {
+      const btn = within(view.baseElement).getByText("model-b").closest("button");
+      expect(btn).toBeTruthy();
+      return btn as HTMLElement;
+    });
+    await act(async () => { fireEvent.click(modelTrigger); });
+    const modelCOpt = await waitFor(() => {
+      const el = Array.from(document.body.querySelectorAll("[cmdk-item]")).find(
+        (n) => n.textContent?.trim() === "Model C",
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    await act(async () => { modelCOpt.click(); });
+    await waitFor(() => expect(within(view.baseElement).getByText("Model C")).toBeTruthy());
 
     await act(async () => { fireEvent.click(within(view.baseElement).getByText("done_btn")); });
     await waitFor(() => expect(updateProfileCalls).toEqual([{
       id: "p1",
-      body: { llmAssistEnabled: true, llmProviderProfileId: "llm-p1", llmModelId: "model-a" },
+      body: { llmAssistEnabled: true, llmProviderProfileId: "llm-p2", llmModelId: "model-c" },
     }]));
   });
 });
@@ -490,7 +552,7 @@ describe("ImageGenFineTuningChip — AI prompt draft (FT-B2)", () => {
     act(() => armChat("chat-b2-fill"));
     act(() => useImageGenChatStore.getState().setFineTuningDraft("chat-b2-fill", { target: "portrait" }));
     openChip();
-    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").parentElement as HTMLElement);
+    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").closest('[data-scroll-area]')!.parentElement as HTMLElement);
     await act(async () => { fireEvent.click(within(promptRow).getAllByRole("button")[0]!); });
     await waitFor(() => expect(useImageGenChatStore.getState().fineTuningDraftByChat["chat-b2-fill"]).toEqual({
       prompt: "English portrait prompt",
@@ -507,7 +569,7 @@ describe("ImageGenFineTuningChip — AI prompt draft (FT-B2)", () => {
     act(() => armChat("chat-b2-no-negative"));
     act(() => useImageGenChatStore.getState().setFineTuningDraft("chat-b2-no-negative", { target: "portrait" }));
     openChip();
-    const noNegativeRow = await waitFor(() => within(noNegative.baseElement).getByTestId("image-gen-ft-prompt").parentElement as HTMLElement);
+    const noNegativeRow = await waitFor(() => within(noNegative.baseElement).getByTestId("image-gen-ft-prompt").closest('[data-scroll-area]')!.parentElement as HTMLElement);
     await act(async () => { fireEvent.click(within(noNegativeRow).getAllByRole("button")[0]!); });
     await waitFor(() => expect(useImageGenChatStore.getState().fineTuningDraftByChat["chat-b2-no-negative"]).toEqual({
       prompt: "Only positive",
@@ -525,7 +587,7 @@ describe("ImageGenFineTuningChip — AI prompt draft (FT-B2)", () => {
     act(() => armChat("chat-b2-cancel"));
     act(() => useImageGenChatStore.getState().setFineTuningDraft("chat-b2-cancel", { target: "portrait" }));
     openChip();
-    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").parentElement as HTMLElement);
+    const promptRow = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-prompt").closest('[data-scroll-area]')!.parentElement as HTMLElement);
     const star = within(promptRow).getAllByRole("button")[0]!;
     await act(async () => { fireEvent.click(star); });
     await waitFor(() => expect(draftPromptCalls).toHaveLength(1));
@@ -578,6 +640,8 @@ describe("ImageGenFineTuningChip — editor body (IG-17)", () => {
     const counter = within(armed.baseElement).getByTestId("image-gen-ft-prompt-cap");
     expect(counter.textContent).toBe("0 / 1200");
     expect(counter.className).not.toContain("text-danger");
+    fireEvent.pointerMove(counter, { pointerType: "mouse" });
+    expect((await armed.findByRole("tooltip")).textContent).toBe("image_gen_prompt_cap_hint");
 
     // Typing past the cap → the counter goes red (advisory — the send stays
     // enabled; the counter is a warning, never a gate).
@@ -588,6 +652,15 @@ describe("ImageGenFineTuningChip — editor body (IG-17)", () => {
       expect(within(armed.baseElement).getByTestId("image-gen-ft-prompt-cap").textContent).toBe("1300 / 1200");
     });
     expect(within(armed.baseElement).getByTestId("image-gen-ft-prompt-cap").className).toContain("text-danger");
+
+    const genBtn = within(armed.baseElement).getByTestId("image-gen-ft-generate") as HTMLButtonElement;
+    expect(genBtn.disabled).toBe(false);
+    act(() => {
+      fireEvent.click(genBtn);
+    });
+    expect(generateCalls.length).toBe(1);
+    expect(generateCalls[0]![0]).toBe("chat-cap2");
+    expect(generateCalls[0]![1].prompt).toBe("x".repeat(1300));
   });
 
   it("a caps profile renders the negative row; edits write the per-chat draft (FT-A1: no one-shot sampler row)", async () => {
@@ -678,7 +751,7 @@ describe("ImageGenFineTuningChip — editor body (IG-17)", () => {
 });
 
 describe("ImageGenFineTuningChip — target + resolution (FT-A2)", () => {
-  it("target selector lists the six registry modes with Free as the display default; switching preselects the profile's per-mode preset", async () => {
+  it("target selector lists all eight registry modes with Free as the display default; switching preselects the profile's per-mode preset", async () => {
     profilesStore = [
       {
         ...profile("p1", "A1111 local", fullCaps(), "sdxl-base"),
@@ -695,9 +768,23 @@ describe("ImageGenFineTuningChip — target + resolution (FT-A2)", () => {
     expect(within(view.baseElement).getByTestId("image-gen-ft-target-select").textContent).toContain("image_gen_mode_free");
     expect(useImageGenChatStore.getState().fineTuningDraftByChat["chat-t2a"]).toBeUndefined();
 
-    // The six registry modes ride the opened list (the message popover's
-    // list — no new names).
-    await pickOption("image-gen-ft-target-select", "image_gen_mode_portrait");
+    // All eight registry modes ride the opened list (shared domain registry order).
+    const trigger = within(view.baseElement).getByTestId("image-gen-ft-target-select");
+    await act(async () => {
+      trigger.click();
+    });
+    const expectedModes = Object.values(IMAGE_GENERATION_MODES).map((mode) => `image_gen_mode_${mode}`);
+    const targetItems = await waitFor(() => {
+      const items = Array.from(document.body.querySelectorAll("[cmdk-item]"));
+      expect(items.length).toBe(expectedModes.length);
+      return items as HTMLElement[];
+    });
+    expect(targetItems.map((el) => el.textContent?.trim())).toEqual(expectedModes);
+    const portraitItem = targetItems.find((el) => el.textContent?.trim() === "image_gen_mode_portrait");
+    expect(portraitItem).toBeTruthy();
+    await act(async () => {
+      portraitItem!.click();
+    });
     const draft = useImageGenChatStore.getState().fineTuningDraftByChat["chat-t2a"];
     expect(draft?.target).toBe("portrait");
     // The mode's profile preset preselected (changeable — the dropdown is
@@ -779,9 +866,24 @@ describe("ImageGenFineTuningChip — target + resolution (FT-A2)", () => {
     act(() => armChat("chat-t2c"));
     await waitFor(() => expect(view.container.querySelectorAll('[data-testid="image-gen-ft-chip"]').length).toBe(1));
     openChip();
-    await waitFor(() => expect(within(view.baseElement).getByTestId("image-gen-ft-resolution-select")).toBeTruthy());
+    const trigger = await waitFor(() => within(view.baseElement).getByTestId("image-gen-ft-resolution-select"));
+    await act(async () => {
+      trigger.click();
+    });
+    const resolutionItems = await waitFor(() => {
+      const items = Array.from(document.body.querySelectorAll("[cmdk-item]"));
+      expect(items.length).toBe(4);
+      return items as HTMLElement[];
+    });
+    const labels = resolutionItems.map((el) => el.textContent?.trim());
+    expect(labels).toEqual(["image_gen_size_auto", "1024×1024", "768×1344", "512×512"]);
+    expect(labels).not.toContain("image_gen_size_custom");
 
-    await pickOption("image-gen-ft-resolution-select", "512×512");
+    const userSizeOpt = resolutionItems.find((el) => el.textContent?.trim() === "512×512");
+    expect(userSizeOpt).toBeTruthy();
+    await act(async () => {
+      userSizeOpt!.click();
+    });
     expect(useImageGenChatStore.getState().fineTuningDraftByChat["chat-t2c"]).toEqual({
       prompt: "",
       negative: "",
@@ -950,6 +1052,26 @@ describe("ImageGenFineTuningChip — LoRA section (CG-C3)", () => {
     return within(view.baseElement).getAllByTestId("image-gen-ft-lora-row");
   }
 
+  it("exposes a clipped LoRA name through its measured tooltip", async () => {
+    const scrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+    const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", { configurable: true, get: () => 300 });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 100 });
+    try {
+      comfyProfile("chat-lora-tooltip");
+      seedLoras();
+      const view = await openSection("chat-lora-tooltip");
+      const name = await within(view.baseElement).findByText("nijireol_krea2_v1_ep5.safetensors");
+      fireEvent.pointerMove(name, { pointerType: "mouse" });
+      expect((await view.findByRole("tooltip")).textContent).toBe("nijireol_krea2_v1_ep5.safetensors");
+    } finally {
+      if (scrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", scrollWidth);
+      else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+      if (clientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
+  });
+
   it("renders ONLY for a supportsLoras profile — false hides, absent (= false) hides too", async () => {
     comfyProfile("chat-lr0");
     seedLoras();
@@ -1010,6 +1132,15 @@ describe("ImageGenFineTuningChip — LoRA section (CG-C3)", () => {
     // The profile's model is krea2ray → family "Krea 2" auto-preselected:
     // only the two Krea loras render (dragonPony is SDXL, arden unknown).
     await waitFor(() => expect(rows(view).length).toBe(2));
+    // CNR-8l: the capped lora well rides the shared thin vertical lane —
+    // the max-h-56 cap and the grid span sit on the ScrollArea root
+    // (caps-on-root), the row gap + 2px edge inset scroll with the rows on
+    // the content element, and the native viewport keeps the scrolling.
+    const lorasWell = within(view.baseElement).getByTestId("image-gen-ft-loras-list");
+    expect(lorasWell.getAttribute("data-scroll-area")).toBe("thin");
+    expect(lorasWell.className).toContain("max-h-56");
+    expect(lorasWell.querySelector<HTMLElement>("[data-scroll-viewport]")!.classList.contains("scrollbar-hide")).toBe(true);
+    expect(lorasWell.querySelector<HTMLElement>("[data-scroll-content]")!.className).toContain("gap-1");
     expect(rows(view).map((r) => r.dataset.lora)).toEqual([
       "nijireol_krea2_v1_ep5.safetensors",
       "kreaDraw_v2.safetensors",
@@ -1091,7 +1222,8 @@ describe("ImageGenFineTuningChip — LoRA section (CG-C3)", () => {
     // Truncation contract: the row may clip the chip, but the FULL joined
     // words stay reachable in the tooltip.
     const dragonBtn = within(dragonRow).getByTestId("image-gen-ft-lora-triggers");
-    expect(dragonBtn.title).toBe("Dragon, dragon lord");
+    fireEvent.pointerMove(dragonBtn, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("Dragon, dragon lord");
     await act(async () => {
       dragonBtn.click();
     });
@@ -1425,7 +1557,7 @@ describe("ImageGenFineTuningChip — model settings (IG-CF15 15d)", () => {
     }
   });
 
-  it("IF-11: Krea 2 controls — krea-2 models only; creativity + sliders commit the overlay krea block; the display inherits the profile BASE", async () => {
+  it("IF-11: Krea 2 controls — krea-2 models only; creativity + sliders commit the overlay krea block; the display shows the overlay anchor default", async () => {
     profilesStore = [
       {
         ...profile("kr1", "Krea cloud", noCaps(), "krea/krea-2/medium"),
@@ -1516,7 +1648,7 @@ describe("ImageGenFineTuningChip — model settings (IG-CF15 15d)", () => {
     expect(within(view2.baseElement).queryByTestId("image-gen-ft-overlay-scheduler")).toBeNull();
   });
 
-  it("ADetailer is hidden for non-A1111 backends and for servers without the extension", async () => {
+  it("ADetailer is hidden for cloud backends and for A1111 servers without the extension", async () => {
     profilesStore = [profile("ig1", "Cloud", fullCaps())];
     modelsStore["ig1"] = [{ id: "m1", label: "SDXL Base" }];
     extensionsStore["ig1"] = ["adetailer"]; // even WITH the extension present
@@ -1950,8 +2082,18 @@ describe("ImageGenFineTuningChip — comfyui ADetailer (IF-6)", () => {
     await waitFor(() => expect(upsertCalls.length).toBe(2));
     expect(upsertCalls[1]!.settings).toEqual({ adetailer: true, adetailerModel: "bbox/face_yolov8n.pt" });
 
-    // The probe runs ONLY for comfy dialects — the a1111 path (extensions
-    // probe) never calls the face-detectors endpoint (dialect separation).
+    // The probe runs ONLY for comfy dialects — render a real A1111 instance
+    // with the ADetailer extension and verify it mounts via extensions without
+    // hitting the face-detectors endpoint (dialect separation).
+    expect(faceDetectorCalls).toEqual(["cfa"]);
+
+    cleanup();
+    profilesStore = [{ ...profile("a11-pos", "Forge pos", fullCaps()), backend: "a1111" }];
+    modelsStore = { "a11-pos": [{ id: "sdxl-base", label: "SDXL Base" }] };
+    extensionsStore = { "a11-pos": ["adetailer"] };
+    armChat("chat-if6a-a1111");
+    const a11View = await openAccordion("chat-if6a-a1111");
+    await waitFor(() => expect(within(a11View.baseElement).getByTestId("image-gen-ft-adetailer")).toBeTruthy());
     expect(faceDetectorCalls).toEqual(["cfa"]);
   });
 
@@ -2012,17 +2154,24 @@ describe("ImageGenFineTuningChip — ICR-3 body layout (the redesign's single co
 
     // Report C: the scroll region is the body root's first child — the body
     // rolls inside it, the footer is pinned outside below it. ICR-3: the
-    // scroll region's own px-3 is the body's only horizontal inset.
+    // scroll region's own px-3 is the body's only horizontal inset. CNR-8l:
+    // the region rides the shared thin vertical lane — the flex sizing on
+    // the ScrollArea root, the insets + column layout on the content
+    // element so both scroll with the fields; the native viewport keeps
+    // the real scrolling.
     const scroll = within(view.baseElement).getByTestId("image-gen-ft-scroll");
-    expect(scroll.className).toContain("overflow-y-auto");
-    expect(scroll.className).toContain("px-3");
+    expect(scroll.getAttribute("data-scroll-area")).toBe("thin");
+    expect(scroll.className).toContain("flex-1");
+    expect(scroll.querySelector<HTMLElement>("[data-scroll-viewport]")!.classList.contains("scrollbar-hide")).toBe(true);
+    const scrollContent = scroll.querySelector<HTMLElement>("[data-scroll-content]")!;
+    expect(scrollContent.className).toContain("px-3");
     expect(scroll.parentElement).toBe(body);
 
     // The desktop base grid: two columns at a comfortable container width —
-    // the scroll region's first child, holding the four base fields in
+    // the scroll content's first child, holding the four base fields in
     // reading order. happy-dom computes no container-query layout — the pin
     // is the class contract the component owns.
-    const grid = scroll.firstElementChild as HTMLElement;
+    const grid = scrollContent.firstElementChild as HTMLElement;
     expect(grid.className).toContain("@min-[480px]:grid-cols-2");
     expect(grid.contains(within(view.baseElement).getByTestId("image-gen-ft-profile-select"))).toBe(true);
     expect(grid.contains(within(view.baseElement).getByTestId("image-gen-ft-target-select"))).toBe(true);
@@ -2120,8 +2269,13 @@ describe("ImageGenFineTuningChip — wide two-pane layout (owner mockup chip-wid
     const right = within(view.baseElement).getByTestId("image-gen-ft-pane-right");
     for (const pane of [left, right]) {
       expect(pane.parentElement).toBe(panes);
-      expect(pane.className).toContain("overflow-y-auto");
+      // CNR-8l: each pane rides its own thin vertical lane — the pane cap
+      // on the ScrollArea root (a grid child of the bounded row), the
+      // gap/inset layout on the content element, native scrolling on the
+      // viewport.
+      expect(pane.getAttribute("data-scroll-area")).toBe("thin");
       expect(pane.className).toContain("min-h-0");
+      expect(pane.querySelector<HTMLElement>("[data-scroll-viewport]")!.classList.contains("scrollbar-hide")).toBe(true);
     }
     // The right pane is its own container: the sections' two-column grids
     // query the pane's width, not the whole popover's.

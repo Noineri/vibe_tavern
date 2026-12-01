@@ -34,7 +34,11 @@ import type { ExperienceAssignmentProps } from "./ExperienceAssignment.js";
 
 useDomEnv();
 
-const { render, fireEvent, waitFor } = await import("@testing-library/react");
+const { render: rtlRender, fireEvent, waitFor } = await import("@testing-library/react");
+const { TooltipProvider } = await import("../../shared/Tooltip.js");
+function render(ui: React.ReactNode) {
+  return rtlRender(ui, { wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider> });
+}
 
 // Shared mock state is defined before the module registrations.
 const mocks = {
@@ -47,6 +51,7 @@ const mocks = {
       insightsConfig: {
         objectiveEnabled: boolean;
         trackerEnabled: boolean;
+        storyPlanEnabled?: boolean;
         diceEnabled?: boolean;
         diceMode?: "normal" | "immersive";
         diceScriptIds?: string[] | null;
@@ -101,7 +106,6 @@ const realCharacterTrackerTemplate = await import("../../../hooks/use-character-
 const realExperienceAssignment = await import("./ExperienceAssignment.js");
 const realDestructiveConfirmModal = await import("../../shared/destructive-confirm-modal.js");
 const realUseMobile = await import("../../../hooks/use-mobile.js");
-const realTooltip = await import("../../shared/Tooltip.js");
 const realAiAssistantModal = await import("../../shared/AiAssistantModal.js");
 
 installI18nContextSeam();
@@ -215,13 +219,7 @@ mock.module("./ObjectiveConfig.js", () => ({
 }));
 
 
-// TrackerConfig renders CustomTooltip (icon buttons); presentational here —
-// passthrough so no Radix TooltipProvider is needed.
-mock.module("../../shared/Tooltip.js", () => ({
-  ...realTooltip,
-  CustomTooltip: ({ children, content }: { children: ReactNode; content?: ReactNode }) => <>{children}{content}</>,
-  TooltipProvider: ({ children }: { children: ReactNode }) => children,
-}));
+// TrackerConfig and DiceAssignment use real themed tooltips; the wrapper supplies their Radix context.
 
 mock.module("../../shared/destructive-confirm-modal.js", () => ({
   ...realDestructiveConfirmModal,
@@ -303,7 +301,7 @@ describe("InsightsPanel (INS-2)", () => {
     expect(getByRole("button", { name: "insights_template_save_as_character" })).toBeTruthy();
   });
 
-  it("disables loading and exposes its tooltip when the character has no template", () => {
+  it("disables loading and exposes its tooltip when the character has no template", async () => {
     mocks.activeChat = {
       id: "chat_template",
       characterId: "char_template",
@@ -311,9 +309,11 @@ describe("InsightsPanel (INS-2)", () => {
       insightsConfig: { objectiveEnabled: false, trackerEnabled: false },
     };
 
-    const { getByRole, getByText } = render(<InsightsPanel />);
-    expect(getByRole("button", { name: "insights_template_load_from_character" }).hasAttribute("disabled")).toBe(true);
-    expect(getByText("insights_template_empty_tooltip")).toBeTruthy();
+    const view = render(<InsightsPanel />);
+    const button = view.getByRole("button", { name: "insights_template_load_from_character" });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.pointerMove(button.parentElement!, { pointerType: "mouse" });
+    expect((await view.findByRole("tooltip")).textContent).toBe("insights_template_empty_tooltip");
   });
 
   it("applies a character template through the snapshot patch and shows its schema and goals", async () => {
@@ -370,6 +370,23 @@ describe("InsightsPanel (INS-2)", () => {
     expect(mocks.refetchCharacterTrackerTemplate).toHaveBeenCalled();
   });
 
+  it("saves directly without confirmation when the character has no template", async () => {
+    mocks.activeChat = {
+      id: "chat_template",
+      characterId: "char_template",
+      mode: "rp",
+      insightsConfig: { objectiveEnabled: false, trackerEnabled: false },
+    };
+    mocks.characterTrackerTemplate = null;
+
+    const { getByRole, queryByText } = render(<InsightsPanel />);
+    fireEvent.click(getByRole("button", { name: "insights_template_save_as_character" }));
+    expect(queryByText("insights_template_save_title")).toBeNull();
+
+    await waitFor(() => expect(mocks.saveAsCharacterTrackerTemplate).toHaveBeenCalledWith("chat_template"));
+    expect(mocks.refetchCharacterTrackerTemplate).toHaveBeenCalled();
+  });
+
   it("does not render tracker-template actions for Co-Author chats", () => {
     mocks.activeChat = {
       id: "chat_coauthor",
@@ -383,23 +400,63 @@ describe("InsightsPanel (INS-2)", () => {
     expect(queryByRole("button", { name: "insights_template_save_as_character" })).toBeNull();
   });
 
-  it("renders all four toggles unchecked when the config is all-off (default)", () => {
+  it("renders all five toggles unchecked when the config is all-off (default)", () => {
     mocks.activeChat = {
       id: "chat_1",
-      insightsConfig: { objectiveEnabled: false, trackerEnabled: false },
+      insightsConfig: { objectiveEnabled: false, trackerEnabled: false, storyPlanEnabled: false },
     };
     const { getByText, getAllByRole } = render(<InsightsPanel />);
     expect(getByText("insights_objective_title")).toBeTruthy();
     expect(getByText("insights_tracker_title")).toBeTruthy();
+    expect(getByText("insights_story_plan_title")).toBeTruthy();
+    expect(getByText("insights_story_plan_desc")).toBeTruthy();
     expect(getByText("insights_experience_title")).toBeTruthy();
     const switches = getAllByRole("switch");
-    expect(switches).toHaveLength(4);
+    expect(switches).toHaveLength(5);
     for (const sw of switches) {
       expect(sw.getAttribute("aria-checked")).toBe("false");
     }
-    // The all-off hint appears only when Objective, Tracker, Dice AND Experience
-    // are all off.
+    // The all-off hint appears only when Objective, Tracker, Story Plan, Dice
+    // AND Experience are all off.
     expect(getByText("insights_coming_soon_hint")).toBeTruthy();
+  });
+
+  it("Story Plan toggle reflects live state, dispatches storyPlanEnabled-only patch optimistically, rolls back on error, and hides all-off hint (DK-13a)", async () => {
+    mocks.activeChat = {
+      id: "chat_sp",
+      insightsConfig: { objectiveEnabled: false, trackerEnabled: false, storyPlanEnabled: true },
+    };
+    const initial = render(<InsightsPanel />);
+    const liveSwitch = initial.getByRole("switch", { name: "insights_story_plan_title" });
+    expect(liveSwitch.getAttribute("aria-checked")).toBe("true");
+    // When Story Plan is the only enabled add-on, the all-off hint stays hidden.
+    expect(initial.queryByText("insights_coming_soon_hint")).toBeNull();
+    initial.unmount();
+
+    // Turning on dispatches `{ insightsConfig: { storyPlanEnabled: true } }` only.
+    mocks.activeChat = {
+      id: "chat_sp2",
+      insightsConfig: { objectiveEnabled: false, trackerEnabled: false, storyPlanEnabled: false },
+    };
+    mocks.updateInsightsConfigAction.mockImplementation(() => new Promise<void>(() => {}));
+    const pendingView = render(<InsightsPanel />);
+    const toggle = pendingView.getByRole("switch", { name: "insights_story_plan_title" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(pendingView.container.querySelector(".opacity-60")).toBeNull();
+    expect(mocks.updateInsightsConfigAction).toHaveBeenCalledWith("chat_sp2", {
+      insightsConfig: { storyPlanEnabled: true },
+    });
+    pendingView.unmount();
+
+    // Failure rolls back to the confirmed config without affecting other rows.
+    mocks.updateInsightsConfigAction.mockReset();
+    mocks.updateInsightsConfigAction.mockRejectedValue(new Error("offline"));
+    const rollbackView = render(<InsightsPanel />);
+    const rollbackSwitch = rollbackView.getByRole("switch", { name: "insights_story_plan_title" });
+    fireEvent.click(rollbackSwitch);
+    expect(rollbackSwitch.getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(rollbackSwitch.getAttribute("aria-checked")).toBe("false"));
   });
 
   it("reflects the live config — objective on, tracker off", () => {
@@ -541,8 +598,10 @@ describe("InsightsPanel (INS-2)", () => {
       ],
     });
 
-    const { findAllByRole } = render(<InsightsPanel />);
+    const { findAllByRole, findByRole } = render(<InsightsPanel />);
     const removeBtns = await findAllByRole("button", { name: "insights_dice_remove" });
+    fireEvent.pointerMove(removeBtns[0], { pointerType: "mouse" });
+    expect((await findByRole("tooltip")).textContent).toBe("insights_dice_remove");
     // Remove Fate Die (first row) — the chat set freezes to the remainder.
     fireEvent.click(removeBtns[0]);
     expect(mocks.updateInsightsConfigAction).toHaveBeenCalledWith("chat_9", {
@@ -764,7 +823,7 @@ describe("InsightsPanel (INS-2)", () => {
     );
 
     const { container, getAllByRole } = render(<InsightsPanel />);
-    const experienceSwitch = getAllByRole("switch")[3];
+    const experienceSwitch = getAllByRole("switch")[4];
     fireEvent.click(experienceSwitch);
 
     // Optimistic flip — immediate, no dimming.
@@ -817,7 +876,7 @@ describe("InsightsPanel (INS-2)", () => {
     mocks.updateExperienceConfig.mockRejectedValue(new Error("server down"));
 
     const { getAllByRole } = render(<InsightsPanel />);
-    const experienceSwitch = getAllByRole("switch")[3];
+    const experienceSwitch = getAllByRole("switch")[4];
     fireEvent.click(experienceSwitch);
     // Optimistic flip before the rejection settles.
     expect(experienceSwitch.getAttribute("aria-checked")).toBe("true");
@@ -841,8 +900,8 @@ describe("InsightsPanel (INS-2)", () => {
     );
 
     const { rerender, getAllByRole } = render(<InsightsPanel />);
-    fireEvent.click(getAllByRole("switch")[3]); // enable Experience on chat_a
-    expect(getAllByRole("switch")[3].getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(getAllByRole("switch")[4]); // enable Experience on chat_a
+    expect(getAllByRole("switch")[4].getAttribute("aria-checked")).toBe("true");
 
     // Switch to a different chat/branch while the chat_a request is in flight.
     mocks.activeChat = {
@@ -855,7 +914,7 @@ describe("InsightsPanel (INS-2)", () => {
 
     // chat_b's Experience toggle reflects its OWN confirmed config (false), NOT
     // the leaked optimistic true from chat_a.
-    expect(getAllByRole("switch")[3].getAttribute("aria-checked")).toBe("false");
+    expect(getAllByRole("switch")[4].getAttribute("aria-checked")).toBe("false");
 
     // Resolving the chat_a request rehydrates the EXACT origin (chat_a/branch_a),
     // never the newly-active chat_b.
@@ -873,9 +932,9 @@ describe("InsightsPanel (INS-2)", () => {
     mocks.experienceConfig = makeConfig({ chatId: "chat_8", enabled: true });
 
     const { getAllByRole, queryByText } = render(<InsightsPanel />);
-    // Experience is on (index 3) while Objective/Tracker/Dice are off.
-    expect(getAllByRole("switch")[3].getAttribute("aria-checked")).toBe("true");
-    // The hint requires ALL four off, so it is hidden.
+    // Experience is on (index 4) while Objective/Tracker/Story Plan/Dice are off.
+    expect(getAllByRole("switch")[4].getAttribute("aria-checked")).toBe("true");
+    // The hint requires ALL five off, so it is hidden.
     expect(queryByText("insights_coming_soon_hint")).toBeNull();
   });
 

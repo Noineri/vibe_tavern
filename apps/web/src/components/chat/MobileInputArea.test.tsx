@@ -1,66 +1,84 @@
 import { beforeAll, describe, expect, it, mock } from "bun:test";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
+import { strictTestDouble, type PartialMembers } from "../../../test/strict-test-double.js";
 import { TooltipProvider } from "../shared/Tooltip.js";
 import type { InputAreaData } from "./use-input-area.js";
+import type { FavoriteProviderModelRecord } from "../../api/types.js";
 import { estimateAttachmentOverflow } from "../../hooks/attachment-overflow.js";
 import { useImageRouteWarning } from "../../hooks/use-image-route-warning.js";
-import type { Attachment } from "@vibe-tavern/domain";
+import { brandId, type Attachment, type ChatId } from "@vibe-tavern/domain";
 
 useDomEnv();
 
 // House i18n test pattern via the shared co-load seam: raw keys render as-is;
 // the context-meter pins read the bundled EN templates ("Context: {n}%",
-// "Context") — byte-identical to the previous hand-built values.
+// "Context") — byte-identical to the previous hand-built values.
 installI18nContextSeam({ interpolateKeys: ["context_usage_percent", "context_label"] });
 
+let act: typeof import("@testing-library/react").act;
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
 let MobileInputArea: typeof import("./MobileInputArea.js").MobileInputArea;
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ act, render, fireEvent, waitFor } = await import("@testing-library/react"));
   ({ MobileInputArea } = await import("./MobileInputArea.js"));
 });
 
-function makeData(overrides: Record<string, unknown> = {}) {
-  return {
-    t: (key: string) => key,
-    chat: { handleSend: mock(), handleCancelGeneration: mock() },
-    character: { handleSetChatPersona: mock() },
-    preset: { handleSetActivePromptPresetId: mock() },
-    draft: "hello world",
-    setDraft: mock(),
-    isSending: false,
-    activeChatId: "chat-1",
-    chatMeta: undefined,
-    personas: [],
-    activePersonaId: null,
-    promptPresets: [],
-    activePromptPresetId: null,
-    favoriteModels: [],
-    activeModelId: null,
-    handleSelectFavoriteModel: mock(),
-    fileInputRef: { current: null },
-    draftAttachments: [],
-    onFileInputChange: mock(),
-    handlePaste: mock(),
-    canSend: true,
-    showGenerateMore: false,
-    handleGenerateMore: mock(),
-    buckets: { system: 0, character: 0, persona: 0, lore: 0, memory: 0, tools: 0, history: 0 },
-    inputTokens: 6000,
-    permanent: 0,
-    contextSize: 8192,
-    maxTokens: 1024,
-    availableBudget: 7168,
-    tokenState: "mid",
-    perSendPrefillSupported: false,
-    handleVoiceRecorded: mock(),
-    provider: { activeProviderProfile: null },
-    ...overrides,
-  } as unknown as InputAreaData;
+/** The props double rides the web strict-double seam: every provided member is
+ *  checked against the REAL InputAreaData member type, and a member the double
+ *  did not provide throws a labeled error instead of reading undefined. The
+ *  two guarded reads (`attachmentOverflow`, `attachmentVisionWarning`) are
+ *  present as explicit undefineds so `data.x?.…` behaves exactly as the erased
+ *  literal did; `accept` (always read for the file input) gets the inert "",
+ *  and `remove` (read as soon as an attachment chip renders) the inert no-op.
+ */
+function makeData(overrides: PartialMembers<InputAreaData> = {}) {
+  return strictTestDouble<InputAreaData>(
+    {
+      t: (key: string) => key,
+      chat: { handleSend: mock(), handleCancelGeneration: mock() },
+      character: { handleSetChatPersona: mock() },
+      preset: { handleSetActivePromptPresetId: mock() },
+      draft: "hello world",
+      setDraft: mock(),
+      isSending: false,
+      activeChatId: brandId<ChatId>("chat-1"),
+      chatMeta: undefined,
+      personas: [],
+      activePersonaId: null,
+      promptPresets: [],
+      activePromptPresetId: null,
+      favoriteModels: [],
+      activeModelId: undefined,
+      handleSelectFavoriteModel: mock(),
+      fileInputRef: { current: null },
+      accept: "",
+      draftAttachments: [],
+      onFileInputChange: mock(),
+      handlePaste: mock(),
+      canSend: true,
+      showGenerateMore: false,
+      handleGenerateMore: mock(),
+      attachmentOverflow: undefined,
+      attachmentVisionWarning: undefined,
+      buckets: { system: 0, character: 0, persona: 0, lore: 0, memory: 0, tools: 0, history: 0 },
+      inputTokens: 6000,
+      permanent: 0,
+      contextSize: 8192,
+      maxTokens: 1024,
+      availableBudget: 7168,
+      tokenState: "mid",
+      perSendPrefillSupported: false,
+      remove: () => {},
+      handleVoiceRecorded: mock(),
+      provider: { activeProviderProfile: null },
+      ...overrides,
+    },
+    "MobileInputArea data",
+  );
 }
 
 // behavior change: was "the RP context ring renders immediately before the send
@@ -103,9 +121,11 @@ describe("MobileInputArea attachment overflow warning (CA-1e)", () => {
 });
 
 describe("MobileInputArea starred-models sheet", () => {
-  const FAVORITES = [
-    { modelId: "model-a", label: "Alpha" },
-    { modelId: "model-b", label: "" },
+  // Complete favorite rows (the erasure-era literals carried only the two
+  // fields the sheet renders; the record's identity members were hidden).
+  const FAVORITES: FavoriteProviderModelRecord[] = [
+    { id: "fav-1", providerProfileId: "p1", modelId: "model-a", scope: "rp", label: "Alpha", contextLength: null, createdAt: "2026-01-01T00:00:00.000Z" },
+    { id: "fav-2", providerProfileId: "p1", modelId: "model-b", scope: "rp", label: "", contextLength: null, createdAt: "2026-01-01T00:00:00.000Z" },
   ];
 
   function openStarSheet(data: InputAreaData) {
@@ -168,6 +188,78 @@ describe("MobileInputArea context breakdown (via the model sheet)", () => {
     ] as const) {
       expect(text).toContain(`${label}${value}`);
     }
+  });
+});
+
+// CNR-7e characterization, written BEFORE the thin-scrollbar opt-in: the
+// hand-rolled mobile growth — content height until 40% of the viewport, the
+// same node kept across draft changes, clear recomputes the height. The
+// opt-in must not disturb any of it.
+describe("MobileInputArea draft growth (CNR-7e)", () => {
+  const textbox = (v: ReturnType<typeof render>) => v.getByRole("textbox") as HTMLTextAreaElement;
+
+  it("grows with the draft and caps the box at 40% of the viewport height", async () => {
+    const view = render(<TooltipProvider><MobileInputArea data={makeData()} /></TooltipProvider>);
+    await act(async () => {}); // the mounted voice button's STT fetch settles inside act
+    const ta = textbox(view);
+    expect(ta.classList.contains("max-h-[40vh]")).toBe(true);
+    // Short draft: the box takes the measured content height.
+    Object.defineProperty(ta, "scrollHeight", { configurable: true, get: () => 60 });
+    fireEvent.change(ta, { target: { value: "short" } });
+    expect(ta.style.height).toBe("60px");
+    // Long draft: the manual growth stops at window.innerHeight * 0.4 (the
+    // same cap as the max-h-[40vh] class). The CSSOM read-back normalizes the
+    // float, so compare parsed numbers, not the raw string.
+    Object.defineProperty(ta, "scrollHeight", { configurable: true, get: () => 5000 });
+    fireEvent.change(ta, { target: { value: "a much longer draft" } });
+    const capped = Math.min(5000, window.innerHeight * 0.4);
+    expect(parseFloat(ta.style.height)).toBeCloseTo(capped, 6);
+    expect(parseFloat(ta.style.height)).toBeLessThan(5000);
+    expect(textbox(view)).toBe(ta);
+  });
+
+  it("keeps the same native textarea across draft changes and recomputes on clear", async () => {
+    const view = render(<TooltipProvider><MobileInputArea data={makeData()} /></TooltipProvider>);
+    await act(async () => {});
+    const ta = textbox(view);
+    Object.defineProperty(ta, "scrollHeight", { configurable: true, get: () => 26 });
+    view.rerender(<TooltipProvider><MobileInputArea data={makeData({ draft: "" })} /></TooltipProvider>);
+    await act(async () => {});
+    // draft "" runs the shrink effect (adjustTextareaHeight) without a change event.
+    expect(ta.style.height).toBe("26px");
+    expect(textbox(view)).toBe(ta);
+  });
+
+  // New boundary (fails before the CNR-7e opt-in): the textarea IS the thin
+  // scroll-area viewport — no wrapper div, no Content node, native tab stop.
+  it("composes the native textarea as the 3px thin-viewport and mounts the track only on overflow", async () => {
+    const view = render(<TooltipProvider><MobileInputArea data={makeData()} /></TooltipProvider>);
+    await act(async () => {});
+    const ta = textbox(view);
+    expect(ta.hasAttribute("data-scroll-viewport")).toBe(true);
+    expect(ta.querySelector("[data-scroll-content]")).toBeNull();
+    expect(ta.tabIndex).toBe(0);
+    expect(view.container.querySelector("[data-scroll-track]")).toBeNull();
+    Object.defineProperties(ta, {
+      clientHeight: { configurable: true, value: 100 }, scrollHeight: { configurable: true, get: () => 1000 },
+      clientWidth: { configurable: true, value: 200 }, scrollWidth: { configurable: true, value: 200 },
+    });
+    view.rerender(<TooltipProvider><MobileInputArea data={makeData({ draft: "a long overflowing draft" })} /></TooltipProvider>);
+    const track = await waitFor(() => {
+      const el = view.container.querySelector("[data-scroll-track]")!;
+      expect(el).not.toBeNull();
+      return el;
+    });
+    // CNR-8b: the 3px is no longer a track class — the thin variant marker on
+    // the ScrollArea root plus the track wiring carry it (styles.css owns the
+    // geometry contract, pinned in scroll-area.test.tsx).
+    expect(track.closest("[data-scroll-area]")!.getAttribute("data-scroll-area")).toBe("thin");
+    expect(track.getAttribute("data-orientation")).toBe("vertical");
+    // CNR-8n rider (owner ruling): the composer lane carries the ONE phone
+    // exception marker — its thumb stays visible on phones, everything else
+    // hides (styles.css selector pinned in auto-textarea.test.tsx).
+    expect(track.closest("[data-scroll-area]")!.hasAttribute("data-scroll-composer")).toBe(true);
+    expect(textbox(view)).toBe(ta);
   });
 });
 

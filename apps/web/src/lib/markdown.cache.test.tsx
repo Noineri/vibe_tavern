@@ -34,6 +34,7 @@ installReactMarkdownSeam();
 let Markdown: typeof import("./markdown.js").Markdown;
 let configureMarkdownResultCacheForTests: typeof import("./markdown-result-cache.js").configureMarkdownResultCacheForTests;
 let resetMarkdownResultCacheForTests: typeof import("./markdown-result-cache.js").resetMarkdownResultCacheForTests;
+let resetKatexStylesheetForTests: typeof import("./markdown-math.js").resetKatexStylesheetForTests;
 
 beforeAll(async () => {
   ({ Markdown } = await import("./markdown.js"));
@@ -41,6 +42,7 @@ beforeAll(async () => {
     configureMarkdownResultCacheForTests,
     resetMarkdownResultCacheForTests,
   } = await import("./markdown-result-cache.js"));
+  ({ resetKatexStylesheetForTests } = await import("./markdown-math.js"));
 });
 
 beforeEach(() => {
@@ -53,6 +55,7 @@ afterAll(() => {
   // module-global; a co-loaded sibling must not inherit test bounds), and
   // remove this file's injected KaTeX stylesheet link.
   resetMarkdownResultCacheForTests();
+  resetKatexStylesheetForTests();
 });
 
 /**
@@ -127,13 +130,18 @@ describe("Markdown — result cache (LC-4)", () => {
     for (const fixture of FIXTURES) {
       it(`serves the cached element tree — ${fixture.name}`, () => {
         const first = render(<Markdown text={fixture.text} />);
-        const firstHtml = first.container.innerHTML;
+        // CNR-8c: language code blocks render inside Base UI's ScrollArea,
+        // whose viewport carries a module-scoped generated data-id
+        // (base-ui-_r_N_-viewport) that increments per mount. It is chrome
+        // the component owns, not part of the cached markdown tree —
+        // normalize it before the byte-identity check.
+        const firstHtml = first.container.innerHTML.replace(/base-ui-_r_\d+_-/g, "base-ui-_r_-");
         fixture.sanity?.(first.container);
         first.unmount();
 
         seamCalls.length = 0;
         const second = render(<Markdown text={fixture.text} />);
-        expect(second.container.innerHTML).toBe(firstHtml);
+        expect(second.container.innerHTML.replace(/base-ui-_r_\d+_-/g, "base-ui-_r_-")).toBe(firstHtml);
         // The cached re-mount must not run the parse pipeline.
         expect(seamCalls).toHaveLength(0);
         second.unmount();

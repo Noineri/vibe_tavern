@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useKeyDown } from "../../../hooks/use-key-down.js";
+import { CustomTooltip } from "../../shared/Tooltip.js";
 import { Icons } from "../../shared/icons.js";
 import { AutoTextarea } from "../../shared/auto-textarea.js";
+import { ScrollArea } from "../../shared/scroll-area.js";
 import { useT } from "../../../i18n/context.js";
 import { serveCharacterAssetUrl } from "../../../api/gallery-api.js";
 import type { CharacterAsset } from "@vibe-tavern/domain";
@@ -86,51 +88,61 @@ export function GalleryLightbox({ characterId, assets, index, onIndexChange, onC
       <div className="absolute right-4 top-4 z-10 flex gap-2">
         {!editing && (
           <>
-            <button
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
-              onClick={(e) => { e.stopPropagation(); startEdit(); }}
-              title={currentDescription ? t("gallery_edit_description") : t("gallery_add_description")}
-            >
-              <Icons.edit className="h-4 w-4" />
-            </button>
-            {isRegenerating ? (
-              <button
-                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-danger/80 text-on-danger transition-colors hover:bg-danger active:scale-95"
-                onClick={(e) => { e.stopPropagation(); cancelRegenerate(); }}
-                title={t("gallery_describe_regenerate")}
-              >
-                <Icons.close className="h-4 w-4" />
-              </button>
-            ) : (
+            <CustomTooltip content={currentDescription ? t("gallery_edit_description") : t("gallery_add_description")}>
               <button
                 className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
-                onClick={(e) => { e.stopPropagation(); regenerate(); }}
-                title={t("gallery_regenerate")}
+                onClick={(e) => { e.stopPropagation(); startEdit(); }}
+                aria-label={currentDescription ? t("gallery_edit_description") : t("gallery_add_description")}
               >
-                <Icons.regen />
+                <Icons.edit className="h-4 w-4" />
               </button>
+            </CustomTooltip>
+            {isRegenerating ? (
+              <CustomTooltip content={t("gallery_describe_regenerate")}>
+                <button
+                  className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-danger/80 text-on-danger transition-colors hover:bg-danger active:scale-95"
+                  onClick={(e) => { e.stopPropagation(); cancelRegenerate(); }}
+                  aria-label={t("gallery_describe_regenerate")}
+                >
+                  <Icons.close className="h-4 w-4" />
+                </button>
+              </CustomTooltip>
+            ) : (
+              <CustomTooltip content={t("gallery_regenerate")}>
+                <button
+                  className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
+                  onClick={(e) => { e.stopPropagation(); regenerate(); }}
+                  aria-label={t("gallery_regenerate")}
+                >
+                  <Icons.regen />
+                </button>
+              </CustomTooltip>
             )}
           </>
         )}
-        <button
-          className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
-          onClick={(e) => { e.stopPropagation(); onClose(); }}
-          title={t("close")}
-        >
-          <Icons.close className="h-5 w-5" />
-        </button>
+        <CustomTooltip content={t("close")}>
+          <button
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
+            onClick={(e) => { e.stopPropagation(); onClose(); }}
+            aria-label={t("close")}
+          >
+            <Icons.close className="h-5 w-5" />
+          </button>
+        </CustomTooltip>
       </div>
 
       {/* Prev / next nav. */}
       {hasNav && (
         <>
           <button
+            aria-label={t("gallery_prev")}
             className="absolute left-4 top-1/2 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
             onClick={(e) => { e.stopPropagation(); goPrev(); }}
           >
             <Icons.Caret direction="l" className="h-6 w-6" />
           </button>
           <button
+            aria-label={t("gallery_next")}
             className="absolute right-4 top-1/2 flex h-12 w-12 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-white/20 active:scale-95"
             onClick={(e) => { e.stopPropagation(); goNext(); }}
           >
@@ -139,8 +151,20 @@ export function GalleryLightbox({ characterId, assets, index, onIndexChange, onC
         </>
       )}
 
-      {/* Image + description stack. */}
-      <div className="flex max-h-full w-full max-w-2xl flex-col items-center gap-3 overflow-y-auto p-2" onClick={(e) => e.stopPropagation()}>
+      {/* Image + description stack. CNR-8k: the stack rides the shared thin
+          vertical lane — the max-h-full cap and width stay on the ROOT (caps
+          as today), the centered stack layout + p-2 padding ride the content
+          element (padding scrolls with content, the 8e idiom), and the
+          backdrop-close click-guard moves to the root so clicks inside still
+          stop propagation. This lightbox has no film strip (paging is the
+          prev/next buttons + keyboard nav below), so no strip ref exists to
+          repoint; the image is a plain fit-to-view img, not a zoom/pan stage. */}
+      <ScrollArea
+        scrollbarSize="thin"
+        className="max-h-full w-full max-w-2xl"
+        contentClassName="flex flex-col items-center gap-3 p-2"
+        onClick={(e) => e.stopPropagation()}
+      >
         <img
           src={src}
           alt={alt}
@@ -203,7 +227,7 @@ export function GalleryLightbox({ characterId, assets, index, onIndexChange, onC
             </div>
           </div>
         )}
-      </div>
+      </ScrollArea>
     </div>
   );
 }

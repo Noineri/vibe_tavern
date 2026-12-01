@@ -1,4 +1,10 @@
 import { eq } from 'drizzle-orm';
+import { IMAGE_DESCRIPTION_MODE, MODEL_ORACLE_DEFAULTS } from '@vibe-tavern/domain';
+import type {
+  ImageDescriptionMode,
+  ImageDescriptionSetting,
+  ImageDescriptionTarget,
+} from '@vibe-tavern/domain';
 import { uiSettings } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
@@ -8,7 +14,7 @@ import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../
 /**
  * Store-level UI settings — app preferences projected from a DB row.
  */
-export interface UiSettings {
+export interface UiSettings extends OracleSettings {
   id: string;
   theme: string;
   chatFontSize: number;
@@ -64,12 +70,22 @@ export interface UiSettings {
    *  isDefault fallback / no transcription. */
   activeDictationProfileId: string | null;
   activeVoiceMessageProfileId: string | null;
+  /** Global image-description preference (NI-22): the whole atomic
+   *  selection record, or null — the SQL NULL legacy sentinel. Null means
+   *  old settings: the current profile's own legacy `visionModel`
+   *  assignment stays in force until explicit adoption (a new install
+   *  invents no model). A record with a target pair is adopted; a record
+   *  with `target: null` is an explicit clear that never re-enables legacy
+   *  assignments. */
+  imageDescriptionSetting: ImageDescriptionSetting;
   updatedAt: string;
 }
 
 // ─── Input type ───────────────────────────────────────────────────────────────
 
-export interface UiSettingsUpdate {
+type OracleSettings = Pick<typeof uiSettings.$inferSelect, keyof typeof MODEL_ORACLE_DEFAULTS>;
+
+export interface UiSettingsUpdate extends Partial<OracleSettings> {
   theme?: string;
   chatFontSize?: number;
   uiFontSize?: number;
@@ -101,6 +117,10 @@ export interface UiSettingsUpdate {
   stockImageGenSetWorkflowFamiliesBackfilled?: boolean;
   activeDictationProfileId?: string | null;
   activeVoiceMessageProfileId?: string | null;
+  /** The whole atomic image-description value (NI-22). Omitted or null → the
+   *  legacy NULL sentinel; a record adopts the mode and exact pair (or the
+   *  explicit cleared target). */
+  imageDescriptionSetting?: ImageDescriptionSetting;
 }
 
 // ─── Defaults ─────────────────────────────────────────────────────────────────
@@ -138,7 +158,51 @@ const UI_SETTINGS_DEFAULTS: Omit<UiSettings, 'updatedAt'> = {
   stockImageGenSetWorkflowFamiliesBackfilled: false,
   activeDictationProfileId: null,
   activeVoiceMessageProfileId: null,
+  // The legacy NULL sentinel: a fresh install invents no model (NI-22).
+  imageDescriptionSetting: null,
+  ...MODEL_ORACLE_DEFAULTS,
 };
+
+// ─── Image-description codec (NI-22) ─────────────────────────────────────────
+
+const IMAGE_DESCRIPTION_MODE_VALUES: readonly string[] = Object.values(IMAGE_DESCRIPTION_MODE);
+
+function isImageDescriptionMode(value: unknown): value is ImageDescriptionMode {
+  return typeof value === 'string' && IMAGE_DESCRIPTION_MODE_VALUES.includes(value);
+}
+
+function isImageDescriptionTarget(value: unknown): value is ImageDescriptionTarget {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as { providerProfileId?: unknown; model?: unknown };
+  return typeof record.providerProfileId === 'string' && typeof record.model === 'string';
+}
+
+/** Encode the atomic setting for its text column: SQL NULL is the legacy
+ *  compatibility sentinel, a record serializes whole (never split pointers). */
+function encodeImageDescriptionSetting(value: ImageDescriptionSetting): string | null {
+  return value === null ? null : JSON.stringify(value);
+}
+
+/** Decode the stored column value. NI-23 validates every write upstream, so a
+ *  non-NULL value that fails this shape check can only be external corruption:
+ *  it degrades to the NULL legacy sentinel instead of throwing — the read path
+ *  must never crash the settings load, and legacy semantics are the plan's
+ *  conservative default for untrusted absence (Wave 2 rule 3). */
+function decodeImageDescriptionSetting(stored: string | null): ImageDescriptionSetting {
+  if (stored === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stored);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const { mode, target } = parsed as { mode?: unknown; target?: unknown };
+  if (!isImageDescriptionMode(mode)) return null;
+  if (target === null) return { mode, target: null };
+  if (!isImageDescriptionTarget(target)) return null;
+  return { mode, target };
+}
 
 // ─── Store ────────────────────────────────────────────────────────────────────
 
@@ -146,6 +210,25 @@ export class UiSettingsStore {
   private readonly db: AppDb;
   private readonly clock: StoreClock;
   private readonly idGen: StoreIdGenerator;
+  private readonly listeners = new Set<(settings: UiSettings) => void>();
+
+  /** Observe committed settings on this store instance; disposal must unsubscribe. */
+  subscribe(listener: (settings: UiSettings) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private publish(settings: UiSettings): UiSettings {
+    for (const listener of this.listeners) {
+      try {
+        listener(structuredClone(settings));
+      } catch {
+        // The row is already committed: an observer must never report a failed save.
+        console.warn("[settings] A committed-settings observer failed.");
+      }
+    }
+    return settings;
+  }
 
   constructor(db: AppDb, options?: { clock?: StoreClock; idGenerator?: StoreIdGenerator }) {
     this.db = db;
@@ -169,9 +252,15 @@ export class UiSettingsStore {
   async update(partial: UiSettingsUpdate): Promise<UiSettings> {
     const existing = await this.db.select().from(uiSettings).where(eq(uiSettings.id, 'default')).get();
     if (existing) {
-      const values: Partial<typeof uiSettings.$inferInsert> = { ...partial, updatedAt: this.clock.now() };
+      // The setting travels as its encoded whole; the plain-field spread must
+      // not carry the record object into the SQL values.
+      const { imageDescriptionSetting, ...plainFields } = partial;
+      const values: Partial<typeof uiSettings.$inferInsert> = { ...plainFields, updatedAt: this.clock.now() };
+      if (imageDescriptionSetting !== undefined) {
+        values.imageDescriptionSetting = encodeImageDescriptionSetting(imageDescriptionSetting);
+      }
       const [row] = await this.db.update(uiSettings).set(values).where(eq(uiSettings.id, 'default')).returning();
-      return this.mapRow(row!);
+      return this.publish(this.mapRow(row!));
     }
     const [row] = await this.db.insert(uiSettings).values({
       id: 'default',
@@ -206,9 +295,13 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: partial.stockImageGenSetWorkflowFamiliesBackfilled ?? UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: partial.activeDictationProfileId ?? UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: partial.activeVoiceMessageProfileId ?? UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      imageDescriptionSetting: encodeImageDescriptionSetting(partial.imageDescriptionSetting ?? UI_SETTINGS_DEFAULTS.imageDescriptionSetting),
+      modelCatalogAutoRefresh: partial.modelCatalogAutoRefresh ?? UI_SETTINGS_DEFAULTS.modelCatalogAutoRefresh,
+      modelCatalogUseProxy: partial.modelCatalogUseProxy ?? UI_SETTINGS_DEFAULTS.modelCatalogUseProxy,
+      reasoningEffortFallbackDirection: partial.reasoningEffortFallbackDirection ?? UI_SETTINGS_DEFAULTS.reasoningEffortFallbackDirection,
       updatedAt: this.clock.now(),
     }).returning();
-    return this.mapRow(row!);
+    return this.publish(this.mapRow(row!));
   }
 
   async ensureDefaults(): Promise<UiSettings> {
@@ -250,6 +343,8 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      imageDescriptionSetting: encodeImageDescriptionSetting(UI_SETTINGS_DEFAULTS.imageDescriptionSetting),
+      ...MODEL_ORACLE_DEFAULTS,
       updatedAt: this.clock.now(),
     }).returning();
 
@@ -292,6 +387,10 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: row.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: row.activeDictationProfileId ?? null,
       activeVoiceMessageProfileId: row.activeVoiceMessageProfileId ?? null,
+      imageDescriptionSetting: decodeImageDescriptionSetting(row.imageDescriptionSetting),
+      modelCatalogAutoRefresh: row.modelCatalogAutoRefresh,
+      modelCatalogUseProxy: row.modelCatalogUseProxy,
+      reasoningEffortFallbackDirection: row.reasoningEffortFallbackDirection,
       updatedAt: row.updatedAt,
     };
   }

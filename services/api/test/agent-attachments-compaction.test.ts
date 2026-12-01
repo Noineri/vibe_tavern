@@ -1,3 +1,6 @@
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
 import { describe, expect, mock, test } from 'bun:test';
 import { createStoreContainer, ExperienceCopilotStore } from '@vibe-tavern/db';
 import type { Attachment } from '@vibe-tavern/domain';
@@ -7,20 +10,22 @@ import { ExperienceCopilotCompactionService } from '../src/domain/interactive/co
 import { ScriptAgentCompactionService } from '../src/domain/agent/script-agent/script-agent-compaction.js';
 import { SidechatOocCompactionService } from '../src/domain/sidechat/sidechat-compaction.js';
 import { assembleScriptAgentPrompt } from '../src/domain/agent/script-agent/script-agent-prompt.js';
-import type { ProviderExecutionInput } from '../src/infrastructure/ai/provider-execution-types.js';
-import type { nonstreamingProviderExecute } from '../src/infrastructure/ai/nonstreaming-provider-executor.js';
+import type { ProviderExecutionInput, GenerationResult } from '../src/infrastructure/ai/provider-execution-types.js';
 import type { AttachmentAssetLoader } from '../src/infrastructure/ai/vision-gate.js';
 import '../src/domain/agent/kinds/script-kind.js';
 
 // T0 estimate + T2 real store/compaction/renderer; only the external executor
-// and asset loader are injected. Paths: none; global mutations/restores: none;
-// no waits or platform/order assumptions; stable completed calls only. Fresh
-// template-backed DBs and local deterministic clocks/ids per fixture.
+// and asset loader are injected. Paths: a unique mkdtemp data root per fixture
+// (TS-4 — one-argument containers scanned the shared workspace data tree);
+// global mutations/restores: none; no waits or platform/order assumptions;
+// stable completed calls only. Fresh template-backed DBs and local
+// deterministic clocks/ids per fixture.
 const file: Attachment = { id: 'file', assetId: 'file-asset', type: 'file', name: 'notes.md', mimeType: 'text/markdown', sizeBytes: 10, tokenCount: 30000 };
 const image: Attachment = { id: 'image', assetId: 'image-asset', type: 'image', name: 'tower.png', mimeType: 'image/png', sizeBytes: 4, description: 'A tall tower' };
 const fullText = 'FULL FILE TEXT\nLast line';
 async function fixture(attachments: Attachment[], kind: 'experience' | 'script' | 'sidechat' = 'experience') {
-  const stores = await createStoreContainer(':memory:');
+  const dataRoot = await mkdtemp(join(tmpdir(), 'vt-agent-attachments-compaction-'));
+  const stores = await createStoreContainer(':memory:', dataRoot);
   const profiles = createProviderProfileService(stores.providers, stores.proxies);
   const profile = await profiles.saveProviderProfile({ name: 'Test', providerPreset: 'openai_compat', defaultModel: 'model', apiKey: 'test-key' });
   let step = 0;
@@ -38,10 +43,14 @@ async function fixture(attachments: Attachment[], kind: 'experience' | 'script' 
   await store.appendMessage(thread.id, { role: 'assistant', content: 'Understood' });
   for (let index = 0; index < 8; index++) await store.appendMessage(thread.id, { role: index % 2 ? 'assistant' : 'user', content: `Kept ${index}` });
   const calls: ProviderExecutionInput[] = [];
-  const execute = (async (input: ProviderExecutionInput) => {
+  // Typed to the REAL executor seam the service injects (6b precedent): the
+  // erased literal returned `{ providerResponse: {} }`, hiding that the
+  // trace's required members were missing; the trace shape here matches the
+  // one the real nonstreaming executor answers with.
+  const execute = async (input: ProviderExecutionInput): Promise<GenerationResult> => {
     calls.push(input);
-    return { text: 'Digest', providerResponse: {} };
-  }) as unknown as typeof nonstreamingProviderExecute;
+    return { text: 'Digest', providerResponse: { mode: 'nonstream', steps: [] } };
+  };
   const loader = mock(async (id: string) => {
     if (id !== file.assetId) throw new Error('Compaction must never load image bytes');
     return Buffer.from(fullText);
@@ -53,7 +62,7 @@ async function fixture(attachments: Attachment[], kind: 'experience' | 'script' 
     await service.compact({ threadId: thread.id, providerProfileId: profile.id });
     return calls.at(-1)!.prompt;
   }
-  return { compact, loader };
+  return { compact, loader, stores, dataRoot };
 }
 
 describe('agent attachment estimates and digest (CA-4c)', () => {
@@ -115,5 +124,18 @@ describe('agent attachment estimates and digest (CA-4c)', () => {
     const withLoader = await fixture([]);
     expect(JSON.stringify(await withLoader.compact(withLoader.loader))).toBe(JSON.stringify(await without.compact()));
     expect(withLoader.loader).not.toHaveBeenCalled();
+  });
+  test('each fixture owns a unique data root, isolated from the workspace tree (TS-4)', async () => {
+    const first = await fixture([]);
+    const second = await fixture([]);
+    expect(first.stores.content.fileStore.dataRoot).toBe(resolve(first.dataRoot));
+    expect(second.stores.content.fileStore.dataRoot).not.toBe(first.stores.content.fileStore.dataRoot);
+    const markerName = `ts4-${basename(first.dataRoot)}.txt`;
+    const marker = first.stores.content.fileStore.resolvePath('personas', markerName);
+    await first.stores.content.fileStore.writeText(marker, 'fixture-owned');
+    expect(await first.stores.content.fileStore.readText(marker)).toBe('fixture-owned');
+    const secondMarker = second.stores.content.fileStore.resolvePath('personas', markerName);
+    expect(await second.stores.content.fileStore.pathExists(secondMarker)).toBe(false);
+    expect(await Bun.file(join(process.cwd(), 'data', 'personas', markerName)).exists()).toBe(false);
   });
 });

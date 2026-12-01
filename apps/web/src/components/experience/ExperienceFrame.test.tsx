@@ -13,21 +13,27 @@
  * URL.createObjectURL / revokeObjectURL are spied so we both observe the
  * lifecycle and can read back the exact document bytes handed to the frame.
  */
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, afterEach } from "bun:test";
+import type { DetachedWindowAPI } from "happy-dom";
 
 import { createRef } from "react";
 import { useDomEnv } from "../../../test/dom-env.js";
 import {
   ExperienceFrame,
   EXPERIENCE_FRAME_CSP,
+  EXPERIENCE_FRAME_REALTIME_CSP,
   buildExperienceFrameDocument,
   type ExperienceFrameHandle,
 } from "./ExperienceFrame.js";
 import { VIBE_EXPERIENCE_SDK_SOURCE } from "../../lib/experience-sdk.js";
+import {
+  FRAME_MICRO_SCROLLBAR_SCRIPT,
+  FRAME_SCROLLBAR_NEUTRAL_THUMB,
+} from "./experience-frame-micro-scrollbar.js";
 
 useDomEnv();
 
-const { render, act } = await import("@testing-library/react");
+const { render, act, fireEvent } = await import("@testing-library/react");
 const { waitFor } = await import("@testing-library/react");
 
 const VISUAL = [
@@ -41,6 +47,29 @@ const createdBlobs: Blob[] = [];
 const revokedUrls: string[] = [];
 const realCreate = URL.createObjectURL;
 const realRevoke = URL.revokeObjectURL;
+// The registered global window IS a happy-dom Window (dom-env's
+// GlobalRegistrator installs one), but the DOM-lib `window` type cannot
+// express the `happyDOM` driver surface. Documented test-driver view: the
+// DOM window intersected with the happy-dom API actually installed at
+// runtime — the one narrowing this file needs to reach the settings object.
+type HappyDomGlobalWindow = typeof window & { happyDOM: DetachedWindowAPI };
+const browserSettings = (window as HappyDomGlobalWindow).happyDOM.settings;
+const originalIframeLoading = browserSettings.enableIframePageLoading;
+// CNR-8r: the phone-policy signal is the stylesheet-owned
+// --vt-hide-content-scrollbars root custom property (set only inside the
+// phone-policy media block in styles.css), driven in these tests through the
+// same inline-style seam the old computed scrollbar-width pins used.
+const HIDE_SIGNAL = "--vt-hide-content-scrollbars";
+
+// These spies navigate ONLY to about:blank, never to the generated visual.
+// Enable that supported local navigation instead of emitting a disabled-load
+// error per mount; isolation/handshake behavior still belongs to live browsers.
+beforeAll(() => { browserSettings.enableIframePageLoading = true; });
+afterAll(() => {
+  browserSettings.enableIframePageLoading = originalIframeLoading;
+  document.documentElement.style.removeProperty(HIDE_SIGNAL);
+  restoreUrl();
+});
 
 function installUrlSpies() {
   let n = 0;
@@ -66,6 +95,7 @@ afterEach(() => {
   createdBlobs.length = 0;
   revokedUrls.length = 0;
   restoreUrl();
+  document.documentElement.style.removeProperty(HIDE_SIGNAL);
 });
 
 // ─── buildExperienceFrameDocument (pure) ────────────────────────────────────
@@ -87,25 +117,94 @@ describe("buildExperienceFrameDocument", () => {
     expect(doc.indexOf(VIBE_EXPERIENCE_SDK_SOURCE)).toBeLessThan(doc.indexOf(VISUAL));
   });
 
-  it("runs under allow-scripts only (no allow-same-origin in the CSP)", () => {
-    // The sandbox attribute is on the <iframe>, not the doc; here we only assert
-    // the doc itself does not relax isolation. The attribute is asserted below.
-    expect(EXPERIENCE_FRAME_CSP).not.toContain("allow-same-origin");
+  it("pins the document CSP directives (no unsafe-eval in turn mode, network and frames closed)", () => {
+    // The `allow-scripts` / absent `allow-same-origin` sandbox attribute lives
+    // on the <iframe> element and is pinned by the mounted component test below.
+    // Here we pin the document meta-CSP directives themselves.
+    expect(EXPERIENCE_FRAME_CSP).toContain("script-src 'unsafe-inline'");
+    expect(EXPERIENCE_FRAME_CSP).not.toContain("'unsafe-eval'");
+    expect(EXPERIENCE_FRAME_CSP).toContain("style-src 'unsafe-inline'");
+    expect(EXPERIENCE_FRAME_CSP).toContain("img-src data: blob:");
+    expect(EXPERIENCE_FRAME_CSP).toContain("font-src data:");
+    expect(EXPERIENCE_FRAME_CSP).toContain("frame-src 'none'");
+    expect(EXPERIENCE_FRAME_CSP).toContain("media-src 'none'");
+    // Realtime CSP unlocks unsafe-eval for rules while keeping network/frames closed.
+    expect(EXPERIENCE_FRAME_REALTIME_CSP).toContain("script-src 'unsafe-inline' 'unsafe-eval'");
+    expect(EXPERIENCE_FRAME_REALTIME_CSP).toContain("connect-src 'none'");
+    expect(EXPERIENCE_FRAME_REALTIME_CSP).toContain("frame-src 'none'");
   });
 
-  it("bakes the host scrollbar color into the base style (theme-aware)", () => {
-    // The frame is opaque-origin, so it cannot inherit the host's ::-webkit-scrollbar
-    // rule or --border2 token; the color must be baked into the srcdoc.
+  it("bakes the host scrollbar color into the thumb token (theme-aware)", () => {
+    // The frame is opaque-origin, so it cannot inherit the host's scrollbar
+    // CSS or --border2 token; the in-frame micro-scrollbar reads its thumb
+    // color from the token baked into the base style.
     const doc = buildExperienceFrameDocument(VISUAL, "oklch(0.4 0.02 290)");
-    expect(doc).toContain("::-webkit-scrollbar");
-    expect(doc).toContain("scrollbar-width:thin");
-    expect(doc).toContain("oklch(0.4 0.02 290)");
+    expect(doc).toContain(":root{--vt-sb-thumb:oklch(0.4 0.02 290)}");
   });
 
   it("falls back to a neutral scrollbar when no theme color is provided", () => {
     const doc = buildExperienceFrameDocument(VISUAL);
-    expect(doc).toContain("::-webkit-scrollbar");
-    expect(doc).toContain("rgba(140,140,140,0.5)");
+    expect(doc).toContain(`:root{--vt-sb-thumb:${FRAME_SCROLLBAR_NEUTRAL_THUMB}}`);
+  });
+
+  it("frames drop the baked native fallback; the HOST is custom-chrome-only and its stylesheet owns the phone-policy signal", async () => {
+    const host = await Bun.file(`${import.meta.dir}/../../styles.css`).text();
+    const turn = buildExperienceFrameDocument(VISUAL, "var(--test-thumb)");
+    const realtime = buildRealtimeExperienceFrameDocument(VISUAL, "", {
+      rulesSource: "", seed: 1, tickMs: 33, initialState: {}, initialSettings: {},
+      participants: [], scriptSeats: [], viewer: { kind: "human", participantId: "p1" },
+    }, "var(--test-thumb)");
+    // CNR-8r end state: the host's global native fallback (8px WebKit geometry
+    // + the Firefox-thin @supports rule) is REMOVED — every desktop-visible
+    // scrollbar is the shared custom lane system. The only surviving
+    // ::-webkit-scrollbar rules are sanctioned DISPLAY-NONE hiding (the
+    // .scrollbar-hide utility and the phone-policy block), and no standard
+    // scrollbar-width:thin / scrollbar-color remains anywhere in the host.
+    expect(host).not.toContain("::-webkit-scrollbar{width:8px");
+    expect(host).not.toContain("@supports (-moz-appearance:none)");
+    expect(host).not.toContain("scrollbar-width:thin");
+    expect(host).not.toContain("scrollbar-color:");
+    expect(host).toContain(".scrollbar-hide");
+    for (const rule of host.match(/[^{}]*::-webkit-scrollbar[^{}]*\{[^}]*\}/g) ?? []) {
+      expect(rule).toContain("display: none");
+    }
+    // The phone-policy block (7g hiding itself is NOT this unit's scope) now
+    // owns the signal state: --vt-hide-content-scrollbars is set ONLY inside
+    // that exact media policy, so the property and the hiding rule stay in
+    // lockstep by construction (exactly one occurrence, none outside).
+    const phonePolicy = "@media (max-width: 768px), (hover: none) and (pointer: coarse)";
+    const blockStart = host.indexOf(phonePolicy);
+    expect(blockStart).toBeGreaterThan(-1);
+    let depth = 0;
+    let blockEnd = -1;
+    for (let i = host.indexOf("{", blockStart); i < host.length; i++) {
+      if (host[i] === "{") depth++;
+      else if (host[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          blockEnd = i + 1;
+          break;
+        }
+      }
+    }
+    expect(blockEnd).toBeGreaterThan(blockStart);
+    const phoneBlock = host.slice(blockStart, blockEnd);
+    expect(phoneBlock).toContain("--vt-hide-content-scrollbars: 1;");
+    expect(phoneBlock).toContain(":where(:not(textarea)) { scrollbar-width: none; }");
+    const outsideBlock = host.slice(0, blockStart) + host.slice(blockEnd);
+    expect(outsideBlock).not.toContain("--vt-hide-content-scrollbars");
+    expect(host.split("--vt-hide-content-scrollbars").length - 1).toBe(1);
+    // CNR-8q scope keeps holding: the custom overlay script replaces the
+    // baked native chrome inside BOTH frame documents (its own CSS hides
+    // native chrome).
+    for (const doc of [turn, realtime]) {
+      expect(doc).not.toContain("::-webkit-scrollbar{width:8px");
+      expect(doc).not.toContain("border-radius:4px");
+      expect(doc).not.toContain("@supports (-moz-appearance:none)");
+      expect(doc).not.toContain("scrollbar-width:thin");
+    }
+    const baseStyle = (doc: string) => doc.slice(doc.indexOf("<style>"), doc.indexOf("</style>"));
+    expect(baseStyle(turn)).toBe(baseStyle(realtime));
   });
 });
 
@@ -331,7 +430,6 @@ describe("ExperienceFrame — session-scoped bridge lifetime (IR-73B seam #4)", 
 
 import {
   buildRealtimeExperienceFrameDocument,
-  EXPERIENCE_FRAME_REALTIME_CSP,
 } from "./ExperienceFrame.js";
 import type { ExperienceLoopConfig } from "../../lib/experience-loop-host.js";
 
@@ -346,6 +444,193 @@ const REALTIME_CONFIG: ExperienceLoopConfig = {
   viewer: { kind: "human", participantId: "p1" },
   scriptSeats: [],
 };
+
+describe("ExperienceFrame — host scrollbar visibility", () => {
+  for (const mode of ["turn", "realtime"] as const) {
+    const build = (hidden: boolean) => mode === "turn"
+      ? buildExperienceFrameDocument(VISUAL, undefined, hidden)
+      : buildRealtimeExperienceFrameDocument(VISUAL, RUNTIME_STUB, REALTIME_CONFIG, undefined, hidden);
+
+    it(`${mode}: initializes the host policy and validates layout messages independently of the SDK`, () => {
+      const mobile = build(true);
+      expect(mobile).toContain('<html data-vt-hide-content-scrollbars>');
+      expect(build(false)).toContain('<html>');
+      expect(mobile).toContain(':not(textarea)');
+      expect(mobile).toContain('scrollbar-width:none');
+      // scrollbar-width is INHERITED: the :not(textarea) exemption stops the
+      // rule from matching the textarea but does not reset the value it
+      // inherits from its parent — without this explicit reset Firefox phones
+      // lose the textarea's native scrollbar (CNR-8q/8r browser batch).
+      expect(mobile).toContain(
+        'html[data-vt-hide-content-scrollbars] textarea{scrollbar-width:auto}',
+      );
+      expect(mobile).not.toContain('max-width: 768px');
+      const tag = '<script id="__vt_scrollbar_policy">';
+      const start = mobile.indexOf(tag);
+      expect(start).toBeGreaterThan(0);
+      const script = mobile.slice(start + tag.length, mobile.indexOf('</script>', start));
+      const root = document.createElement('html');
+      const parent = {};
+      const listeners: Array<(event: { source: unknown; data: unknown }) => void> = [];
+      const frameWindow = { parent, addEventListener: (type: string, listener: typeof listeners[number]) => {
+        expect(type).toBe('message');
+        listeners.push(listener);
+      } };
+      new Function('window', 'document', script)(frameWindow, { documentElement: root });
+      expect(listeners.length).toBe(1);
+      const send = (source: unknown, data: unknown) => listeners[0]!({ source, data });
+      const valid = { type: 'vt:scrollbar-visibility', hidden: true };
+      for (const source of [null, {}, frameWindow]) {
+        send(source, valid);
+        expect(root.hasAttribute('data-vt-hide-content-scrollbars')).toBe(false);
+      }
+      for (const data of [null, [], 'mobile', {}, { ...valid, type: 'hello' }, { ...valid, hidden: 'true' }, { ...valid, hidden: 1 }]) {
+        send(parent, data);
+        expect(root.hasAttribute('data-vt-hide-content-scrollbars')).toBe(false);
+      }
+      send(parent, valid);
+      expect(root.hasAttribute('data-vt-hide-content-scrollbars')).toBe(true);
+      send(parent, { ...valid, hidden: false });
+      expect(root.hasAttribute('data-vt-hide-content-scrollbars')).toBe(false);
+    });
+
+    it(`${mode}: sends current stylesheet signal state on load/resize without replacing the document or session`, async () => {
+      installUrlSpies();
+      document.documentElement.style.setProperty(HIDE_SIGNAL, "1");
+      const ref = createRef<ExperienceFrameHandle>();
+      const { container, unmount } = render(<ExperienceFrame
+        ref={ref} visualSource={VISUAL} sessionId="visibility-session" initialRevision={4}
+        onAction={() => {}} realtime={mode === 'realtime' ? { config: REALTIME_CONFIG } : undefined}
+      />);
+      await waitFor(() => expect(createdBlobs.length).toBe(1));
+      expect(await createdBlobs[0]!.text()).toContain('<html data-vt-hide-content-scrollbars>');
+      const iframe = container.querySelector('iframe')!;
+      const url = iframe.src;
+      const nonce = ref.current!.sessionNonce;
+      const messages: unknown[] = [];
+      // Element-local window boundary, leaving the real session bridge intact.
+      Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: {
+        postMessage: (data: unknown) => messages.push(data),
+      } });
+      document.documentElement.style.removeProperty(HIDE_SIGNAL);
+      fireEvent.load(iframe);
+      expect(messages).toContainEqual({ type: 'vt:scrollbar-visibility', hidden: false });
+      document.documentElement.style.setProperty(HIDE_SIGNAL, "1");
+      fireEvent(window, new Event('resize'));
+      expect(messages.at(-1)).toEqual({ type: 'vt:scrollbar-visibility', hidden: true });
+      document.documentElement.style.removeProperty(HIDE_SIGNAL);
+      fireEvent(window, new Event('resize'));
+      expect(messages.at(-1)).toEqual({ type: 'vt:scrollbar-visibility', hidden: false });
+      expect(iframe.src).toBe(url);
+      expect(container.querySelector('iframe')).toBe(iframe);
+      expect(ref.current!.sessionNonce).toBe(nonce);
+      expect(createdBlobs.length).toBe(1);
+      expect(revokedUrls.length).toBe(0);
+      unmount();
+      const count = messages.length;
+      fireEvent(window, new Event('resize'));
+      expect(messages.length).toBe(count);
+      expect(revokedUrls.length).toBe(1);
+    });
+  }
+});
+
+// ─── in-frame micro-scrollbar chrome (CNR-8q) ───────────────────────────────
+// Probe D (CNR-8a): host CSS cannot cross the opaque-origin boundary, so the
+// only DOM-custom mechanism for the frames is a vanilla script shipped through
+// the document builders. These pins hold the BAKED DOCUMENT boundary — script
+// presence, the removed native fallback, the CNR-7h interplay and the
+// untouched gameplay surface. Rendered geometry is the browser harness's job;
+// happy-dom cannot prove it and must not fake it.
+describe("ExperienceFrame — in-frame micro-scrollbar chrome (CNR-8q)", () => {
+  const buildBoth = () => ({
+    turn: buildExperienceFrameDocument(VISUAL, "oklch(0.4 0.02 290)"),
+    realtime: buildRealtimeExperienceFrameDocument(VISUAL, RUNTIME_STUB, REALTIME_CONFIG, "oklch(0.4 0.02 290)"),
+  });
+
+  it("ships the vanilla micro-scrollbar script in BOTH documents, after the CNR-7h policy script", () => {
+    const { turn, realtime } = buildBoth();
+    for (const doc of [turn, realtime]) {
+      const tag = '<script id="__vt_micro_scrollbar">';
+      expect(doc).toContain(tag);
+      expect(doc).toContain(FRAME_MICRO_SCROLLBAR_SCRIPT);
+      // The layout policy stays FIRST: the micro-scrollbar CSS is keyed on
+      // the very attribute that receiver toggles.
+      expect(doc.indexOf(tag)).toBeGreaterThan(doc.indexOf('<script id="__vt_scrollbar_policy">'));
+    }
+    // The static script must never terminate its own host tag.
+    expect(FRAME_MICRO_SCROLLBAR_SCRIPT).not.toContain("</script");
+  });
+
+  it("the script self-installs its own CSS and defers DOM wiring to DOMContentLoaded", () => {
+    // Element-local double (the CNR-7h receiver-test pattern): no real DOM,
+    // no globals — only the synchronous install path runs.
+    const styleEl = { id: "", textContent: "" };
+    const appended: unknown[] = [];
+    const listenerTypes: string[] = [];
+    const documentDouble = {
+      readyState: "loading",
+      createElement: () => styleEl,
+      head: { appendChild: (el: unknown) => { appended.push(el); } },
+      addEventListener: (type: string) => { listenerTypes.push(type); },
+    };
+    expect(() =>
+      new Function("window", "document", FRAME_MICRO_SCROLLBAR_SCRIPT)({}, documentDouble),
+    ).not.toThrow();
+    expect(appended).toEqual([styleEl]);
+    expect(styleEl.id).toBe("__vt_micro_scrollbar_style");
+    expect(listenerTypes).toEqual(["DOMContentLoaded"]);
+    const css = styleEl.textContent;
+    // Native chrome hidden on desktop only (scoped to the phone attribute) —
+    // so textareas fall back to native chrome exactly when lanes hide.
+    expect(css).toContain("html:not([data-vt-hide-content-scrollbars])");
+    // Phone policy: every custom track hides with the layer.
+    expect(css).toContain("html[data-vt-hide-content-scrollbars] .vt-sb-layer{display:none}");
+    // 3px resting thumb on both axes, 5px expansion over the lane.
+    expect(css).toContain("width:3px");
+    expect(css).toContain("height:3px");
+    expect(css).toContain("width:5px");
+    expect(css).toContain("height:5px");
+    // Reduced-motion override must match the axis rules' specificity
+    // (.vt-sb-lane[data-axis] > thumb) — a bare .vt-sb-lane>.vt-sb-thumb
+    // selector loses to the 120ms transition rules and reduce never applies
+    // (found in the CNR-8q/8r browser batch — same bug as the host lane CSS).
+    expect(css).toContain(
+      '@media (prefers-reduced-motion:reduce){.vt-sb-lane[data-axis]>.vt-sb-thumb{transition:none}}',
+    );
+    // Hover expansion gated to real pointers; no sticky 5px thumb after a tap.
+    expect(css).toContain("@media (hover:hover)");
+    // The drag latch holds the expanded thumb through the drag.
+    expect(css).toContain("[data-dragging]");
+    // Correct states reachable without animation.
+    expect(css).toContain("@media (prefers-reduced-motion:reduce)");
+    // Themed via the baked token with the neutral fallback.
+    expect(css).toContain(`var(--vt-sb-thumb,${FRAME_SCROLLBAR_NEUTRAL_THUMB})`);
+  });
+
+  it("keeps the CNR-7h phone exemption verbatim (native textareas keep their chrome)", () => {
+    const { turn } = buildBoth();
+    expect(turn).toContain(
+      "html[data-vt-hide-content-scrollbars],html[data-vt-hide-content-scrollbars] :not(textarea){scrollbar-width:none!important}",
+    );
+    expect(turn).toContain(
+      "html[data-vt-hide-content-scrollbars]::-webkit-scrollbar,html[data-vt-hide-content-scrollbars] :not(textarea)::-webkit-scrollbar{display:none!important}",
+    );
+  });
+
+  it("leaves the gameplay boundary untouched: same CSP, pure vanilla script", () => {
+    const { turn, realtime } = buildBoth();
+    expect(turn).toContain(`<meta http-equiv="Content-Security-Policy" content="${EXPERIENCE_FRAME_CSP}">`);
+    expect(realtime).toContain(`<meta http-equiv="Content-Security-Policy" content="${EXPERIENCE_FRAME_REALTIME_CSP}">`);
+    expect(EXPERIENCE_FRAME_CSP).toContain("connect-src 'none'");
+    // Opaque-origin constraints: no network, no module system, no host refs.
+    // (Word-boundary: CSS !important is not a module system.)
+    expect(FRAME_MICRO_SCROLLBAR_SCRIPT).not.toMatch(/\bimport\b/);
+    expect(FRAME_MICRO_SCROLLBAR_SCRIPT).not.toMatch(/\bfetch\b/);
+    expect(FRAME_MICRO_SCROLLBAR_SCRIPT).not.toContain("http://");
+    expect(FRAME_MICRO_SCROLLBAR_SCRIPT).not.toContain("https://");
+  });
+});
 
 function roundtripDocConfig(doc: string): unknown {
   const open = '<script type="application/json" id="__vt_round_config">';

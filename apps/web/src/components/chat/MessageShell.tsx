@@ -593,8 +593,6 @@ export function MessageShell(props: MessageShellProps) {
             <MobileMessageActions
               aiEditTooltip={tDynamic("message_ai_editor_tooltip")}
               canAiEdit={canAiEdit}
-              aiAnnotateTooltip={tDynamic("message_ai_editor_mode_annotate")}
-              canAiAnnotate={canAiAnnotate}
               branchLabel={branchLabel}
               canBranch={canBranch}
               canContinue={canContinue}
@@ -613,7 +611,6 @@ export function MessageShell(props: MessageShellProps) {
               selectedVariantIndex={selectedVariantIndex}
               variantCount={variantCount}
               onAiEdit={actions.onAiEdit}
-              onAiAnnotate={onAiAnnotate}
               onBranch={actions.onBranch}
               onContinue={actions.onContinue}
               onNarrate={actions.onNarrate}
@@ -734,7 +731,9 @@ function MobileSlotMessageActions(props: {
       <div className="flex min-w-0 justify-center">
         {canSwitchVariant && variantControls}
       </div>
-      <div className="flex justify-end gap-1">{children}</div>
+      {/* Same rail-lane clearance pr-4 as message-shell-actions' rows — the
+          slot row's controls must clear the mobile rail's 24px edge handle. */}
+      <div className="flex justify-end gap-1 pr-4">{children}</div>
     </div>
   );
 }
