@@ -21,14 +21,14 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
       runtime.deleteProviderProfile(c.req.param("providerId"));
       return c.json({ ok: true });
     })
-    .patch("/api/providers/:providerId", zValidator("json", schemas.updateProviderProfileSchema), async (c) => {
+    .patch("/api/providers/:providerId", zValidator("json", schemas.updateProviderWithAuthorizationSchema), async (c) => {
       return c.json(await runtime.updateProviderProfile(c.req.param("providerId"), c.req.valid("json")));
     })
     .post("/api/providers/test", zValidator("json", schemas.testProviderDraftSchema), async (c) => {
       const body = c.req.valid("json");
       return c.json(await runtime.testProviderDraft({ ...body, providerType: body.providerType }));
     })
-    .post("/api/providers", zValidator("json", schemas.saveProviderDraftSchema), async (c) => {
+    .post("/api/providers", zValidator("json", schemas.saveProviderWithAuthorizationSchema), async (c) => {
       const body = c.req.valid("json");
       return c.json(await runtime.saveProviderDraft(body));
     })

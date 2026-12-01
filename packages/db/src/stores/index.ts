@@ -24,6 +24,7 @@ export type { CreatePresetData, UpdatePresetData, PromptPreset } from './preset-
 
 export { ProviderStore } from './provider-store.js';
 export type { CreateProviderData, UpdateProviderData, ProviderProfile, CachedModel, CachedModelData, FavoriteModel, FavoriteModelData, ProviderModelSettings } from './provider-store.js';
+export { ProviderOAuthStore, type ProviderOAuthRegistration, type ProviderOAuthLink } from './provider-oauth-store.js';
 
 export { ProxyStore } from './proxy-store.js';
 export type { ProxyProfile } from './proxy-store.js';

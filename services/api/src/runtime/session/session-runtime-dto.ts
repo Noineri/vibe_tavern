@@ -1,9 +1,10 @@
 import { brandId, type CharacterId, type ChatId, type ChatBranchId, type MessageId, type MessageVariantId, type PersonaId, type PromptPresetId, type PromptTraceRecordDto, type ModelSettingsOverlay } from "@vibe-tavern/domain";
 import type { ChatBranch, LoreEntry, Message, MessageVariant, Attachment, SceneTrackerRecord, DiceRollSnapshot, ExperienceMessageReport, MessageStoryCardSnapshot } from "@vibe-tavern/domain";
-import { parseStoredAttachments } from "@vibe-tavern/domain";
-import type { Chat as DbChat, ChatBranch as DbChatBranch, PromptTrace as DbPromptTrace, Message as DbMessage, MessageVariant as DbMessageVariant } from "@vibe-tavern/db";
+import { parseStoredAttachments, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, resolveProviderAuthorization, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import type { Chat as DbChat, ChatBranch as DbChatBranch, PromptTrace as DbPromptTrace, Message as DbMessage, MessageVariant as DbMessageVariant, ProviderOAuthRegistration, ProviderOAuthLink } from "@vibe-tavern/db";
 import type {
 	ChatDto,
+	ClientProviderAuthorization,
 	ClientProviderProfileRecord,
 	CachedProviderModelsRecord,
 	FavoriteProviderModelRecord,
@@ -231,7 +232,27 @@ export function entryMatchesRecentText(entry: LoreEntry, lowerText: string): boo
   }
 }
 
-export function toClientProviderProfile(profile: import("@vibe-tavern/domain").StoredProviderProfileRecord): ClientProviderProfileRecord {
+export type ProviderConnectionMetadata =
+  | { account: Pick<ProviderOAuthRegistration, "id" | "email" | "displayLabel"> | null }
+  | { link: Pick<ProviderOAuthLink, "id" | "alias" | "revokedAt" | "localAccountId"> | null };
+
+function toClientProviderAuthorization(profile: StoredProviderProfileWithAuthorization, metadata?: ProviderConnectionMetadata): ClientProviderAuthorization {
+  const auth = resolveProviderAuthorization(profile.authorization);
+  if (auth.authKind === PROVIDER_AUTH_KIND.apiKey) return { authKind: auth.authKind };
+  const { authKind, planBinding } = auth;
+  if (planBinding.kind === PROVIDER_PLAN_BINDING_KIND.local) {
+    const account = metadata && "account" in metadata && metadata.account?.id === planBinding.accountId
+      ? metadata.account : null;
+    // Verified account metadata alone does not prove that this install has an eligible token set.
+    return { authKind, planBinding: { kind: planBinding.kind, accountId: planBinding.accountId }, readiness: "needs_sign_in", displayLabel: account?.displayLabel ?? null, email: account?.email ?? null };
+  }
+  const link = metadata && "link" in metadata && metadata.link?.id === planBinding.linkId && metadata.link.localAccountId === null
+    ? metadata.link : null;
+  return { authKind, planBinding: { kind: planBinding.kind, linkId: planBinding.linkId }, readiness: link?.revokedAt ? "helper_revoked" : "helper_offline", displayLabel: link?.alias ?? null };
+}
+
+export function toClientProviderProfile(profile: StoredProviderProfileWithAuthorization, metadata?: ProviderConnectionMetadata): ClientProviderProfileRecord {
+  const authorization = toClientProviderAuthorization(profile, metadata);
   return {
     id: profile.id,
     name: profile.name,
@@ -293,7 +314,8 @@ export function toClientProviderProfile(profile: import("@vibe-tavern/domain").S
     proxyId: profile.proxyId,
     samplerSetId: profile.samplerSetId,
     generationFormat: profile.generationFormat ?? null,
-    hasStoredApiKey: !!profile.apiKey,
+    hasStoredApiKey: authorization.authKind === PROVIDER_AUTH_KIND.apiKey && !!profile.apiKey,
+    authorization,
     isActive: profile.isActive,
     createdAt: profile.createdAt,
     updatedAt: profile.updatedAt,

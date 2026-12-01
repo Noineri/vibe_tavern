@@ -16,7 +16,8 @@ import type { ProviderFetch } from "../../domain/providers/provider-fetch-factor
 import type { CompletionFormatHandoff } from "../../domain/providers/protocol-types.js";
 import { generationFormatToTemplate, DEFAULT_COMPLETION_TEMPLATE } from "../../domain/providers/completion-prompt.js";
 import { builtinFormatTemplateBySelection } from "@vibe-tavern/domain";
-import type { GenerationFormat } from "@vibe-tavern/domain";
+import type { GenerationFormat, StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { assertApiKeyTransportAvailable } from "../../domain/providers/provider-plan-authority.js";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
 import type { ReasoningEffortModelProfile } from "./reasoning-effort-model.js";
@@ -177,13 +178,14 @@ export interface ResolveModelOptions {
  * reaches the Responses resolver.
  */
 export function resolveModel(
-  profile: ReasoningEffortModelProfile,
+  profile: ReasoningEffortModelProfile & Pick<StoredProviderProfileWithAuthorization, "authorization">,
   model: string,
   transport: CoauthorTransport = COAUTHOR_TRANSPORT.chatCompletions,
   fetch?: ProviderFetch,
   format?: CompletionFormatHandoff,
   options?: ResolveModelOptions,
 ): LanguageModel {
+  assertApiKeyTransportAvailable(profile);
   const providerType = normalizeProviderType(profile.providerPreset);
   const resolvedTransport = options?.policySnapshot?.transport ?? transport;
   const innerModel = (() => {

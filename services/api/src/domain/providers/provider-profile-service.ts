@@ -1,5 +1,5 @@
 import type { ProviderStore, ProxyStore } from "@vibe-tavern/db";
-import { COAUTHOR_TRANSPORT, PROVIDER_PROFILE_CHANGE_KIND, canUseCoauthorResponsesTransport, PROXY_MODE, type EventBus, type StoredProviderProfileRecord, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
 import {
   toClientProviderProfile,
   resolveStoredApiKey,
@@ -8,22 +8,23 @@ import {
   type FavoriteProviderModelRecord,
   type ProviderModelSettingsRecord,
 } from "../../runtime/session/session-runtime-dto.js";
-import { notFound, validation } from "../../shared/errors.js";
+import { notFound } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
+import { assertApiKeyTransportAvailable, resolveProfileRoute, type ProviderPlanMetadata } from "./provider-plan-authority.js";
 
 // ─── Public contract (duck-typed — consumers import this as `type`) ──────
 
 export interface ProviderProfileService {
   listProviderProfiles(): Promise<ClientProviderProfileRecord[]>;
-  saveProviderProfile(profile: Partial<StoredProviderProfileRecord>): Promise<ClientProviderProfileRecord>;
+  saveProviderProfile(profile: Partial<StoredProviderProfileWithAuthorization>): Promise<ClientProviderProfileRecord>;
   deleteProviderProfile(id: string): Promise<void>;
   reorderProviderProfiles(updates: Array<{ id: string; sortOrder: number }>): Promise<ClientProviderProfileRecord[]>;
   activateProviderProfile(id: string): Promise<ClientProviderProfileRecord>;
   resolveActiveProviderProfile(): Promise<StoredProviderProfileRecord | null>;
   updateProviderProfile(
     id: string,
-    patch: Partial<Omit<StoredProviderProfileRecord, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
+    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
   getProviderProfileForClient(id: string): Promise<ClientProviderProfileRecord | null>;
@@ -104,31 +105,42 @@ function emitProfileChanged(
   });
 }
 
-export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus): ProviderProfileService {
+export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata): ProviderProfileService {
+  // Validation of the effective route and its write must not interleave with a second route edit.
+  let routeWriteTail = Promise.resolve();
+  function serializeRouteWrite<T>(write: () => Promise<T>): Promise<T> {
+    const next = routeWriteTail.then(write);
+    routeWriteTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async function projectProfile(profile: StoredProviderProfileWithAuthorization): Promise<ClientProviderProfileRecord> {
+    const auth = profile.authorization;
+    if (auth?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return toClientProviderProfile(profile);
+    const binding = auth.planBinding;
+    return binding.kind === PROVIDER_PLAN_BINDING_KIND.local
+      ? toClientProviderProfile(profile, { account: await oauth?.getRegistration(binding.accountId) ?? null })
+      : toClientProviderProfile(profile, { link: await oauth?.getLink(binding.linkId) ?? null });
+  }
+
   return {
     listProviderProfiles: async () => {
       const profiles = await providers.listAll();
-      const clientProfiles = profiles.map(toClientProviderProfile);
-      return Promise.all(clientProfiles.map((p) => withCachedModels(providers, p)));
+      return Promise.all(profiles.map(async (p) => withCachedModels(providers, await projectProfile(p))));
     },
 
     reorderProviderProfiles: async (updates) => {
       const profiles = await providers.reorder(updates);
-      const clientProfiles = profiles.map(toClientProviderProfile);
-      return Promise.all(clientProfiles.map((p) => withCachedModels(providers, p)));
+      return Promise.all(profiles.map(async (p) => withCachedModels(providers, await projectProfile(p))));
     },
 
-    saveProviderProfile: async (profile) => {
+    saveProviderProfile: (profile) => serializeRouteWrite(async () => {
       const existing = profile.id
         ? await providers.getById(profile.id)
         : null;
 
-      const providerPreset = profile.providerPreset ?? existing?.providerPreset ?? "openai";
-      const coauthorTransport = profile.coauthorTransport ?? existing?.coauthorTransport ?? COAUTHOR_TRANSPORT.chatCompletions;
-      if (coauthorTransport === COAUTHOR_TRANSPORT.responses && !canUseCoauthorResponsesTransport(providerPreset)) {
-        throw validation(`Co-Author Responses transport is available only for OpenAI-compatible provider presets; '${providerPreset}' uses a native transport.`, { providerPreset, coauthorTransport });
-      }
-
+      const route = await resolveProfileRoute(existing, profile, oauth);
+      const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
       const proxyPolicy = await resolveProviderProxyPolicy(existing, profile, proxies);
 
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(profile, "apiKey");
@@ -156,6 +168,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         } = profile;
         const patch = {
           ...profilePatch,
+          ...(plan ? route : {}),
           proxyMode: proxyPolicy.proxyMode,
           proxyId: proxyPolicy.proxyId,
         };
@@ -171,7 +184,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
           dbApiKeyLength: updated.apiKey?.length ?? 0,
         });
         emitProfileChanged(events, updated.id, PROVIDER_PROFILE_CHANGE_KIND.upsert, existing, updated);
-        return toClientProviderProfile(updated);
+        return projectProfile(updated);
       }
 
       logSendDebug("provider.save.create", {
@@ -181,10 +194,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       });
       const created = await providers.create({
         name: profile.name ?? "New Provider",
-        providerPreset,
-        coauthorTransport,
-        generationMode: profile.generationMode,
-        endpoint: profile.endpoint ?? "",
+        ...route,
         apiKey,
         defaultModel: profile.defaultModel,
         visionModel: profile.visionModel,
@@ -239,8 +249,8 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         dbApiKeyLength: created.apiKey?.length ?? 0,
       });
       emitProfileChanged(events, created.id, PROVIDER_PROFILE_CHANGE_KIND.upsert, null, null);
-      return toClientProviderProfile(created);
-    },
+      return projectProfile(created);
+    }),
 
     deleteProviderProfile: async (id) => {
       try {
@@ -255,7 +265,10 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       }
     },
 
-    activateProviderProfile: async (id) => {
+    activateProviderProfile: (id) => serializeRouteWrite(async () => {
+      const target = await providers.getById(id);
+      if (!target) throw notFound("ProviderProfile", `Provider profile '${id}' was not found.`);
+      assertApiKeyTransportAvailable(target);
       try {
         await providers.activate(id);
       } catch (error) {
@@ -269,8 +282,8 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       if (!profile) {
         throw notFound("ProviderProfile", `Provider profile '${id}' was not found after activation.`);
       }
-      return toClientProviderProfile(profile);
-    },
+      return projectProfile(profile);
+    }),
 
     resolveActiveProviderProfile: async () => {
       const profile = await providers.getActive();
@@ -288,16 +301,13 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       return profile;
     },
 
-    updateProviderProfile: async (id, patch) => {
+    updateProviderProfile: (id, patch) => serializeRouteWrite(async () => {
       const existing = await providers.getById(id);
       if (!existing) {
         throw notFound("ProviderProfile", `Provider profile '${id}' was not found.`);
       }
-      const providerPreset = patch.providerPreset ?? existing.providerPreset;
-      const coauthorTransport = patch.coauthorTransport ?? existing.coauthorTransport;
-      if (coauthorTransport === COAUTHOR_TRANSPORT.responses && !canUseCoauthorResponsesTransport(providerPreset)) {
-        throw validation(`Co-Author Responses transport is available only for OpenAI-compatible provider presets; '${providerPreset}' uses a native transport.`, { providerPreset, coauthorTransport });
-      }
+      const route = await resolveProfileRoute(existing, patch, oauth);
+      const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
       const proxyPolicy = await resolveProviderProxyPolicy(existing, patch, proxies);
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(patch, "apiKey");
       const apiKey = hasApiKeyInput
@@ -317,6 +327,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
       const updateData = {
         ...patch,
+        ...(plan ? route : {}),
         proxyMode: proxyPolicy.proxyMode,
         proxyId: proxyPolicy.proxyId,
       };
@@ -338,17 +349,19 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         dbVisionModel: updated.visionModel,
       });
       emitProfileChanged(events, id, PROVIDER_PROFILE_CHANGE_KIND.upsert, existing, updated);
-      return toClientProviderProfile(updated);
-    },
+      return projectProfile(updated);
+    }),
 
     getProviderProfile: async (id) => {
-      return providers.getById(id);
+      const profile = await providers.getById(id);
+      if (profile) assertApiKeyTransportAvailable(profile);
+      return profile;
     },
 
     getProviderProfileForClient: async (id) => {
       const profile = await providers.getById(id);
       if (!profile) return null;
-      return withCachedModels(providers, toClientProviderProfile(profile));
+      return withCachedModels(providers, await projectProfile(profile));
     },
 
     getCachedProviderModels: async (providerProfileId) => {

@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Hono } from "hono";
 import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { setTokenCountFn, setSeparatorSideFn } from "@vibe-tavern/prompt-pipeline";
-import { TokenCountStore } from "@vibe-tavern/db";
+import { ProviderOAuthStore, TokenCountStore } from "@vibe-tavern/db";
 import {
 	countTokens,
 	warmupTokenizers,
@@ -255,7 +255,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// mutations on it, which the quota poller consumes without either module
 	// importing the other.
 	const events = new EventBus();
-	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events);
+	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, new ProviderOAuthStore(stores.db));
 	// Hydrate only local oracle files, then bind before model consumers exist.
 	// Due opted-in work is detached; readiness never waits for catalog HTTP.
 	const modelOracle = await ModelOracleService.create({
