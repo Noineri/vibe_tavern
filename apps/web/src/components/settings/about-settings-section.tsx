@@ -80,7 +80,7 @@ function AboutProjectBlock() {
         <button
           type="button"
           className={compactActionCls}
-          onClick={() => window.open(`${repoWebUrl()}/issues/new`, "_blank", "noopener,noreferrer")}
+          onClick={() => window.open(`${repoWebUrl()}/issues/new?template=issue.yml`, "_blank", "noopener,noreferrer")}
         >
           <Icons.alert />
           {t("settings_about_issue")}

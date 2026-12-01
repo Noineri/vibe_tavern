@@ -349,10 +349,10 @@ describe("about project block", () => {
     expect(requests.filter((entry) => entry.startsWith("PATCH")).length).toBe(1);
   });
 
-  test("the issue button opens the new-issue page in a new tab", () => {
+  test("the issue button opens the Bug form directly in a new tab", () => {
     const view = render(<AboutSettingsSection />);
     fireEvent.click(view.getByRole("button", { name: "settings_about_issue" }));
-    expect(openSpy).toHaveBeenCalledWith("https://github.com/Noineri/vibe_tavern/issues/new", "_blank", "noopener,noreferrer");
+    expect(openSpy).toHaveBeenCalledWith("https://github.com/Noineri/vibe_tavern/issues/new?template=issue.yml", "_blank", "noopener,noreferrer");
   });
 
   test("open data folder posts the route on desktop and hides on mobile", () => {
