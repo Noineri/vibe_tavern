@@ -537,7 +537,7 @@ Reasoning-effort control is split into three owned pieces: **policy** in the dom
 
 - **Policy** — `packages/domain/src/reasoning-effort.ts` (`resolveReasoningEffort`). The VT scale is `auto | off | lowest | low | medium | high | max` (`REASONING_EFFORT`), deliberately independent of any vendor vocabulary, so every effort surface offers the same choices even for an unknown model. Outcomes: `auto` (no override sent), `resolved` (a native rung or disable token, with `match: exact | directed-fallback | extremum | disable-token | reasoning-unsupported`), `unknown` (absent/empty ladder, no disable token), or `incompatible` (typed refusal, below). Exact matches always win; intermediate rungs round in the configured direction; `lowest`/`max` select model-relative bottom/top rungs; strict `off` resolves only through reported disable tokens (`"none"`/`"off"`) or `reasoning: false` and never silently falls back to an enabled rung. A stored value the scale does not know (e.g. legacy `"xhigh"`) is surfaced as `incompatible`, never silently normalized to `auto`.
 - **Fallback direction** — `reasoningEffortFallbackDirection` (a `ui_settings` column, default `higher`, set in the Network settings catalog block) decides which way an unavailable intermediate rung rounds; `MODEL_ORACLE_DEFAULTS` in `packages/domain/src/model-capabilities.ts` carries the owner-approved defaults.
-- **Wire serialization** — `infrastructure/ai/reasoning-effort-model.ts` (`resolveReasoningWirePlan`) maps the resolved policy onto per-protocol wire shapes: the neutral AI SDK `reasoning` setting, `providerOptions.anthropic.effort` for either/or families (output_config.effort, temperature/topK preserved — owner tradeoff 2026-10-04), adaptive thinking for sampling-rejected Anthropic families, Google classic vs Interactions `thinkingLevel` routing, OpenAI Responses `reasoning.effort`, Z.ai `thinking.type`, and disable representations for strict Off. Direct native protocols (Anthropic, Google) keep only static/vendor-authoritative facts — the aggregator catalog's ladders describe routes, not the direct APIs.
+- **Wire serialization** — `infrastructure/ai/reasoning-effort-model.ts` (`resolveReasoningWirePlan`) maps the resolved policy onto per-protocol wire shapes: the neutral AI SDK `reasoning` setting, `providerOptions.anthropic.effort` for either/or families (output_config.effort, temperature/topK preserved — owner tradeoff 2026-10-04), adaptive thinking for sampling-rejected Anthropic families, Google classic vs Interactions `thinkingLevel` routing, OpenAI Responses `reasoning.effort`, Z.ai `thinking.type`, and disable representations for strict Off. The direct native reasoning paths, including Z.AI Coding, do not use router-sourced effort restrictions as native wire authority. A wire value is not proof of native admission: [Z.AI documents that GLM-5.3 and GLM-5.3-Flash reject `thinking.type: disabled`](https://docs.z.ai/guides/capabilities/thinking).
 - **One mount point** — `infrastructure/ai/provider-executor-utils.ts` `resolveModel()` wraps EVERY resolved SDK model with `wrapModelWithReasoningEffort` (`reasoning-effort-middleware.ts`, AI SDK v4 `wrapLanguageModel`). Every generation surface (RP stream/non-stream, Co-Author Chat Completions and Responses, agent/sidechat, stateless assistant, structured interactive calls) resolves models through this one call, so the policy applies once at acquisition with no per-executor branches.
 - **Policy authority** — `ProviderExecutionInput.policySnapshot` (`ModelPolicySnapshot`, captured before generation from the effective profile, runtime metadata and global direction) is the frozen authority the middleware reads; when no snapshot was captured it falls back to a synchronous `enrichModelFacts` lookup through the oracle runtime.
 - **Honest refusal** — `ReasoningEffortIncompatibleError` (a `ProviderExecutionError` with `invalid_request`) is raised BEFORE dispatch when a choice cannot be represented honestly: model without reasoning support, mandatory reasoning asked to disable, a disable-only ladder, no candidate in the chosen direction, or an unrecognized stored value.
@@ -612,7 +612,7 @@ The oracle is the single metadata authority for per-model capability facts (reas
 - The static map (`model-capability-static-map.ts`) holds only facts verified against vendor docs (DeepSeek native thinking vocabulary/vision, Z.ai GLM vision variants) — it is deliberately tiny.
 - Vendor facts arrive through the protocol adapters' model-list responses and `extractCapabilities` in `vendor-registry.ts`.
 - Catalog facts enter only through the runtime seam below, as a read-only lookup — no discovery call ever starts a catalog fetch.
-- Matching rules: unqualified model ids are catalog-matched only through the six verified owner presets (openai, anthropic, google, google_interactions, deepseek, zai→z-ai); owners are never guessed from model names. Local adapter presets (ollama, llamacpp, koboldcpp, unsloth, vllm, ooba, tabby, aphrodite, lmstudio) are excluded from catalog enrichment by preset id. The merge is fill-only per field — it never overwrites a filled higher-priority fact, never loses a known `false`, and a catalog refresh replaces only catalog-sourced facts, so re-enriching cached rows needs no second vendor sweep.
+- Matching rules: prefer the exact qualified identity, then an unambiguous canonical slug within the verified owner, then a documented preset-local alias through the same lookup. A bare id needs a verified preset → owner mapping: `openai`, `anthropic`, `google`, `google_interactions` → `google`, `deepseek`, and both `zai` and `zai-coding` → `z-ai`. For example, `deepseek-flash` has a documented versioned alias; a miss never guesses an owner or renames the vendor's stored/wire id. The local presets excluded by `isCatalogModelPreset` never enter catalog enrichment. The merge preserves higher-priority facts and known `false`; a refreshed catalog may replace its own facts.
 
 **Durable catalog mirror** — `domain/providers/model-catalog-mirror.ts` owns one parsed OpenRouter snapshot: a keyless public `GET /api/v1/models` (no Authorization header, no model-specific query), atomic staged-rename persistence of the raw payload, hydration that re-parses through the shared `parseModelCatalog` (a corrupt file is cold, not a failed refresh), single-flight coalescing, and a 30 s abort bound per attempt. Exactly four displayable failure reasons cross the boundary (`missing-default-proxy`, `fetch-failed`, `invalid-catalog`, `cache-write-failed`) — raw exceptions never do, and the last-good snapshot is always retained on failure.
 
@@ -621,7 +621,7 @@ The oracle is the single metadata authority for per-model capability facts (reas
 **Service and runtime** — `ModelOracleService` (`model-oracle-service.ts`) owns one dataDir-relative mirror and the learned cache: it hydrates without HTTP, publishes typed `status` / `cache-changed` / `effort-fallback` notices, coalesces the whole load-and-re-enrich operation, and re-enriches currently cached cloud rows without another vendor sweep or any profile/model selection change. `model-oracle-runtime.ts` is the process-wide seam (bind/replace/reset/get) mirroring the provider-fetch-factory startup pattern; the unbound default answers every catalog lookup with `undefined` (pure static/vendor enrichment — never a network call), and `bind` refuses to shadow a different bound runtime. `server-runtime.ts` binds the hydrated instance before consumers, registers teardown, and starts optional automation only after successful composition — catalog HTTP never delays readiness.
 
 **Lifecycle — manual-first, opt-in automation:**
-- Manual Load/refresh is always available; it is the only operation that authorizes catalog network I/O.
+- Manual Load/refresh and enabled, due automation are the only operations that authorize catalog network I/O.
 - Auto-refresh is **off by default** (`modelCatalogAutoRefresh`, a `ui_settings` column); an opted-in instance waits the remaining freshness interval (`MODEL_CATALOG_FRESHNESS_MS`, 24 h) and rechecks daily, cancelling immediately when disabled while admitted work may finish.
 - Disabling automation never discards the retained snapshot — saved facts stay usable with updates off.
 - Failures retain usable data and retry on the same interval without blocking an immediate manual retry.
@@ -630,7 +630,9 @@ The oracle is the single metadata authority for per-model capability facts (reas
 
 **Settings feature** — the owned service is exposed through a settings feature (`api/routes/model-oracle.ts`): `GET /api/settings/model-oracle/status`, `POST /api/settings/model-oracle/refresh`, and SSE `GET /api/settings/model-oracle/events` (heartbeat `MODEL_ORACLE_HEARTBEAT_MS`, 15 s). See [API reference — Settings](./api-reference.md#settings). The feature's SSE lifecycle is a counted fork of `agent-run-events-feature.ts` — both headers name it.
 
-**Enrichment consumers** — three projections route through the one service: `ProviderOrchestrator.refreshProfileModels()` saves and returns enriched records; the adapter's `fetchProviderModels` saves the enriched projection while the returned list stays the raw vendor options (the wire contract carries pricing/description and the vendor's own flags); `model-cache-service`'s `resolveCachedModels` saves and returns enriched rows on the shared `ModelCapabilities` shape. The orchestrator's `defaultModel` fallback row stays deliberately un-enriched, so a transient failure does not pin a one-row capability cache.
+**Enrichment consumers** — three discovery projections route through the one service: `ProviderOrchestrator.refreshProfileModels()`, the adapter's saved-profile `fetchProviderModels`, and `model-cache-service`'s `resolveCachedModels`. The saved-profile refresh returns the same enriched facts it persists, with transient vendor display fields such as pricing and description retained in the response. The orchestrator's `defaultModel` fallback row stays deliberately un-enriched, so a transient failure does not pin a one-row capability cache.
+
+**Applying the saved catalog** — both warm startup with a valid mirror and a successful manual or opted-in catalog refresh run the same changed-only projection over existing cached rows. Startup awaits that local projection before serving authoritative profile reads; neither path lists vendor models, and startup does not download the mirror. Cache updates preserve selections and settings, avoid overwriting a newer discovery/edit, and publish only committed changes.
 
 ---
 
@@ -712,26 +714,21 @@ The engine the copilot authors against — kernel, sandbox, durable effects (`mo
 
 ## Vision and Attachment Pipeline
 
-**Modules:** `infrastructure/ai/vision-gate.ts`, `image-compress.ts`, the two provider executors, and `api/adapters/chat-adapter.ts`.
+`domain/providers/image-description-target.ts` freezes the effective primary model's cached image capability (native, unsupported or unknown) and the saved description policy once per operation.
+RP, Co-Author and shared agent hosts use `infrastructure/ai/attachment-media.ts` and `vision-gate.ts`; their image-route advisory projects the same policy without sending the attachment.
 
-Image/video attachments attached to a message take one of three paths depending on the active profile's capabilities. The decision is made per-send in the provider executors (`infrastructure/ai/stream-provider-executor.ts` / `nonstreaming-provider-executor.ts`) and finalized in `resolveMultimodalContent`.
+| Saved policy | When a separate description runs |
+|---|---|
+| Only when needed (`when_needed`) | An included attachment has no usable caption and the primary is confirmed not to accept images; unknown capability alone does not authorize a request. |
+| Always (`always`) | An included attachment has no usable caption, even if the primary can receive the original image. |
+| Manual only (`manual_only`) | Never automatically. Manual description still works with a valid target. |
+| Legacy unset (SQL `NULL`) | The old per-profile `visionModel` and describe-if-configured behavior stay in effect until adoption; the migration neither copies nor changes those assignments. |
 
-### The three paths
-
-| # | Condition | What happens |
-|---|-----------|--------------|
-| 1 | Primary model **has vision** (`capabilities.vision`) | Attachment is sent to the provider as an `ImagePart`. Large PNGs are compressed to JPEG first (`compressForVision`). |
-| 2 | Primary model **lacks vision**, but a **`visionModel`** is configured in the profile | Attachments are first *described* by the vision model into text, then injected into the prompt as a `TextPart`: `[Attached image: <name>]\n<description>`. The original `image`/`video` attachment is rewritten to `type: "file"` so it is never sent as an image. |
-| 3 | Primary model **lacks vision** *and* **no vision model** is configured | Send is rejected with `VisionNotSupportedError` → HTTP **422** `vision_not_supported`. |
-
-### Describe step (path 2) — `describeAttachments`
-
-Runs in the executor **before** `resolveMultimodalContent`, only when `shouldDescribe = hasAttachments && visionModel`:
-
-1. **Skip-if-described guard** — only attachments with `!description?.trim()` are collected. Attachments that already carry a description (auto-generated on a previous turn, or hand-edited in the lightbox) are left untouched. This is the non-destructive caching rule: descriptions are generated **once**, never re-generated unless the user explicitly asks.
-2. **Describe** — for each remaining image/video attachment, `generateText` is called against the profile's `visionModel` (same provider/endpoint/apiKey as the primary model), using the `vision_describe` system prompt (see resolution below). One call per attachment; no batching.
-3. **Reasoning strip** — the full response is passed through `splitReasoningFromText` (the same splitter the AI Assistant modal uses). Chain-of-thought (`<think>…</think>`, reasoning markers) is stripped so it never leaks into the persisted description or the model's context on later turns. Falls back to the raw text only if stripping yields an empty string.
-4. **Persist** — descriptions are written back to the message's attachments JSON via `onAttachmentDescriptions` callback → `chatApp.updateSingleAttachmentDescription`. This is **unconditional**: even when the primary model *has* vision (path 1), a `visionModel` config still triggers describing + persisting, purely so the lightbox can show the caption. The difference is the attachment keeps `type: "image"` (so `resolveMultimodalContent` sends it as an image), rather than being rewritten to `file`.
+An adopted target is the exact pair from Settings → Images, resolved with that profile's own protocol, credentials and proxy; clearing it disables automatic and explicit description via that setting without restoring the legacy target.
+Missing or ineligible targets are inert and no alternate provider is selected.
+Existing or hand-written captions are never overwritten automatically. A native image stays an image (large PNGs may be compressed); a non-native input uses the usable caption as text.
+An undeliverable current attachment fails explicitly; history placeholder and prompt-exclusion behavior remain independent, and image capability alone does not authorize native video.
+`describeAttachments` uses the `vision_describe` prompt once per missing attachment and persists usable captions through each host's existing attachment-update callback.
 
 ### Prompt resolution (unified with the AI Assistant)
 
@@ -742,11 +739,11 @@ Runs in the executor **before** `resolveMultimodalContent`, only when `shouldDes
 Because of the skip-if-described guard, a described attachment is never re-described automatically. Forced re-description is exposed as an explicit user action:
 
 `ChatAdapter.regenerateAttachmentDescription(chatId, messageId, attachmentId)` (`api/adapters/chat-adapter.ts`) —
-- Validates the attachment is `image`/`video` and a `visionModel` is configured.
-- Calls `describeAttachments([single])` using the **same** vision resolution path as send (active profile's `visionModel` + the `vision_describe` prompt), **ignoring** any existing description.
+- Validates the attachment is `image`/`video` and resolves the same exact target as send, even in Manual only.
+- Calls `describeAttachments([single])` with the `vision_describe` prompt, **ignoring** any existing description.
 - Persists the new description via `updateSingleAttachmentDescription`.
 
-This keeps the auto-describe cache non-destructive while still letting the user force a fresh caption (or add one to a previously-empty attachment) from the lightbox.
+The agent lightbox and explicit character gallery, character avatar and persona avatar actions share the target resolver; their original permission and persistence boundaries stay in place.
 
 ### Text files
 

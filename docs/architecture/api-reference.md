@@ -368,12 +368,12 @@ Delete a message.
 
 ### `POST /api/chats/:chatId/messages/:messageId/attachments/:attachmentId/regenerate-description`
 
-Force-re-describe a single image/video attachment with the active profile's vision model, ignoring any existing description (even a hand-edited one). Uses the same vision resolution path as message send (profile `visionModel` + the `vision_describe` system prompt).
+Force-re-describe a single image/video attachment, ignoring any existing description (even a hand-edited one). Uses the exact shared description provider and model from Settings → Images, or the effective profile's legacy `visionModel` if the global setting is unset, with the `vision_describe` prompt. Manual only still allows this explicit action.
 
-**Preconditions:** the attachment must be `image` or `video`, and a `visionModel` must be configured in the active provider profile.
+**Preconditions:** the attachment must be `image` or `video`, and the configured description target must resolve.
 
 **Errors:**
-- `400` — attachment is not an image/video, or no vision model is configured.
+- `400` — attachment is not an image/video, or no description target is available.
 - `404` — attachment not found.
 
 **Response:** `{ description: string }` — the new description, also persisted to the message's attachments JSON. Reasoning (`<think>…`) is stripped before persistence.
@@ -1690,6 +1690,8 @@ Get the UI settings record (theme, layout prefs, editor toggles).
 Update UI settings (partial patch).
 
 **Body:** partial UI settings object.
+
+`imageDescriptionSetting` is one atomic field, also returned by GET and bootstrap. Omit it to preserve the current value. An adopted setting is `{ "mode": "when_needed" | "always" | "manual_only", "target": { "providerProfileId": string, "model": string } | null }`; `target: null` explicitly clears the target without restoring legacy assignments, while a top-level `null` is the legacy compatibility state. A malformed value returns `400`; an ineligible target returns `422` using only the saved profile and local cached model facts. Neither error applies the rest of the patch.
 
 ### Mobile access
 

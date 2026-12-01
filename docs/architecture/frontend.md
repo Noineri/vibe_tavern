@@ -46,14 +46,19 @@ Both layouts derive their option sets once; the mobile shell retains its live pr
 The script-warning switch remains backed by `useScriptWarningsToggle` and the existing server-setting API, not by the device preference store.
 `settings-section-registry.ts` is the single source of registered section descriptors and canonical id order; `SettingsModal` renders only registered bodies and uses `MasterDetailModal` for desktop/mobile navigation.
 
-`NetworkSettingsSection` renders blocks from `network-settings-registry.ts`; the core registration at boot adds proxies, then desktop-only mobile access.
-`NETWORK_SETTINGS_ORDER.modelCatalog` sits between them; the model-catalog block registers itself at boot (`main.tsx` → `registerModelCatalogSettingsBlock()`) without editing the section — see [Model Capability Oracle](#model-capability-oracle).
-Each block can specify the same desktop/mobile layout gate as the section registry; the mobile-access body is not mounted or fetched on phone layouts.
+`NetworkSettingsSection` uses the ordered descriptors in `network-settings-registry.ts` as tabs inside the Network detail pane: Proxies by default, Model catalog, and desktop-only Mobile Access.
+The same shared `SegmentedControl mobileScroll` pattern as Providers keeps full labels reachable on phones, where only the first two tabs are admitted and the mobile-access body is never mounted or fetched.
+Only the selected body mounts; switching to a different tab uses the settings lifecycle host's existing leave guard, while phone Back still returns to the Settings section list.
 `NetworkSettingsProvider` supplies AppShell's existing proxy collection/default id and operation callbacks, also used by provider selectors; there is no second proxy cache.
 Proxy drafts stay local to the block, survive parent refreshes, and reset when leaving the section; the shared settings lifecycle host docks editor actions and guards discard on Back, section changes and closing.
 Mobile access uses the existing API-fetch seam and only enables after an explicit action in its disabled row, not when navigating to Network.
 The former proxy/mobile-access modal bodies are now `ProxySettingsSection` and `MobileAccessSection`; their standalone shells have been removed.
 Quick-access rows use `openNetworkSettings()` → `openSettings("network")`, which closes quick access in the same store update; no proxy/mobile-access modal flags or opener callback props remain.
+
+`ImageDescriptionSettingsSection` is the desktop and phone editor for the single server-owned `BootstrapData.uiSettings.imageDescriptionSetting` record.
+The shared dropdowns pick an exact saved provider and cached vision model, the shared mode control selects when to describe, and only Save or Clear model patches the server.
+Legacy, adopted, cleared, and unavailable saved targets are shown distinctly; the Provider modal no longer edits the legacy per-profile assignment.
+The composers' `useImageRouteWarning` rechecks the advisory on changes to the active model or the saved Images setting, only for included, undescribed image or video attachments; send remains authoritative.
 
 ### Selectors
 
@@ -84,6 +89,7 @@ The oracle's frontend is three owned pieces over the settings-feature API: an op
 - **Store** — `stores/model-oracle-store.ts`: coalesces manual refresh, preserves the last successful status on request failure, and fences delayed reads by operation/notice ownership; it stores no per-model or proxy data. `connect(onFallback?)` is a reference-counted lease over ONE shared EventSource: leases share the connection, status is re-read after each ready/reconnect (closing the GET/SSE gap), `cache-changed` notices forward through the existing canonical provider-cache action (fetching only already-present affected profiles, patching only their `cachedModels`), and the connection closes at the last release. The typed `effort-fallback` observer port lets the app-wide hook and the settings block share one connection.
 - **App hook** — `hooks/use-model-oracle-events.ts`, mounted once from `useVibeTavernApp`: leases the store's connection and shows one localized requested→accepted toast per `effort-fallback` notice (dedup by `eventId`, bounded seen-set); it never reconnects on locale changes and is disabled when the session is revoked.
 - **Settings block** — `components/settings/model-catalog-settings-block.tsx`, registered at boot into `NETWORK_SETTINGS_ORDER.modelCatalog` (Network, between Proxies and Mobile access): manual Load/refresh action, auto-refresh and use-default-proxy toggles (both off by default), status/timestamp/model count with retained last-good facts on failure, and the lower/higher fallback-direction choice. Preferences save through the real `patchUiSettingsAction` (BootstrapData `uiSettings`); the default-proxy explanation reads AppShell's `NetworkSettingsContext` via `useNetworkDefaultProxy()` — there is no second proxy cache.
+- **Provider views** — a saved profile opens with the authoritative cache, including facts applied from the mirror at startup. Refresh Models shows the enriched response immediately; subsequent catalog `cache-changed` notices update the open picker and capability panel without replacing its draft or selected model. Capability flags are display data, not a command to assign a description model.
 - **Effort scale** — `components/settings/provider/reasoning-effort-control.tsx` renders the seven-choice scale (auto/off/lowest/low/medium/high/max) from the domain `REASONING_EFFORT` order; `ProviderSamplerPanel` mounts it on a full row with no capability or sampler-enable visibility gate, so all choices stay available for unknown models and Off never disappears. A stored value outside the scale is never normalized to Auto.
 
 ---

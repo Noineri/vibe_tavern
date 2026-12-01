@@ -63,7 +63,9 @@
 | `<SidechatQuoteDrafts>` | Pending selection-quote preview | `agent-shell/SidechatQuoteDrafts.tsx` | Frozen literal inspector and independent removal, desktop popover / mobile BottomSheet |
 | `<ChatScrollRail>` / `<ScrollRail>` | Transcript native scrollbar | `chat/scroll-rail.tsx` | Shared RP/Co-Author story map: quiet thread, hover previews, desktop jumps/drag and mobile edge scrub |
 | `<ReasoningEffortControl>` | hand-rolled effort selects | `settings/provider/reasoning-effort-control.tsx` | The seven-choice reasoning-effort scale (auto…max), domain-derived order, no capability gate |
-| `<ModelCatalogSettingsBlock>` | — | `settings/model-catalog-settings-block.tsx` | Network settings block for the model catalog: manual load, opt-in auto/proxy, fallback direction |
+| `<NetworkSettingsSection>` | — | `settings/network-settings-section.tsx` | Registry-driven desktop/phone tabs; reuses the Settings leave guard |
+| `<ModelCatalogSettingsBlock>` | — | `settings/model-catalog-settings-block.tsx` | Network tab for the model catalog: manual load, opt-in auto/proxy, fallback direction |
+| `<ImageDescriptionSettingsSection>` | — | `settings/image-description-settings-section.tsx` | Shared description model and policy; saves or clears the exact pair explicitly |
 
 ---
 
