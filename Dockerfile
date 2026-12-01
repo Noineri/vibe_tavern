@@ -17,8 +17,9 @@ COPY packages/domain/package.json packages/domain/
 COPY packages/import-export/package.json packages/import-export/
 COPY packages/prompt-pipeline/package.json packages/prompt-pipeline/
 COPY services/api/package.json services/api/
+# Browser workers do not need the optional Node CUDA binaries in this builder.
 RUN --mount=type=cache,target=/root/.bun/install/cache \
-    bun install --frozen-lockfile
+    ONNXRUNTIME_NODE_INSTALL_CUDA=skip bun install --frozen-lockfile
 
 # Source & build
 COPY . .

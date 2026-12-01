@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+# Match CI: the browser workers do not need the optional Node CUDA binaries.
+env:
+  ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false

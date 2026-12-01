@@ -166,6 +166,8 @@ jobs:
 
       - run: bun install --frozen-lockfile --prefer-offline
         if: steps.published.outputs.already == 'false'
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
 
       - name: Build npm distribution
         if: steps.published.outputs.already == 'false'

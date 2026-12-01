@@ -21,6 +21,11 @@ on:
 permissions:
   contents: read
 
+# Kokoro and Whisper run in browser workers; the native Node CUDA download
+# on Linux is unnecessary and the archive for Kokoro's locked version is unavailable.
+env:
+  ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
