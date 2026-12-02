@@ -55,6 +55,8 @@ const linkSummarySchema = z.strictObject({
 
 export const providerOAuthStatusSchema = z.strictObject({
   capabilities: z.strictObject({ directSignIn: z.boolean(), localHelper: z.boolean(), headlessPairing: z.boolean() }),
+  /** Browser admission is projected by the HTTP route, not by the runtime adapter. */
+  localAdmin: z.boolean().optional(),
   accounts: z.array(accountSummarySchema),
   links: z.array(linkSummarySchema),
 });

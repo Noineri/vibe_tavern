@@ -1,8 +1,65 @@
 import type { ProviderProfileRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderModelOption, TestChatResponse, CoauthorConnectionSettingsRecord } from "./types.js";
-import type { UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
+import {
+  providerOAuthBackgroundConsentSchema, providerOAuthFlowStatusSchema, providerOAuthLoginResponseSchema,
+  providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
+  type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type UpsertCoauthorConnectionSettingsValue,
+} from "@vibe-tavern/api-contracts";
 import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode } from "@vibe-tavern/domain";
-import { client } from "./client.js";
+import { client, getGatewayBaseUrl } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
+
+const planOAuth = client.api.providers.oauth.openai;
+const cookieInit = { credentials: "include", cache: "no-store" } as const;
+
+function oauthReadInit(signal?: AbortSignal): RequestInit {
+  const deadline = AbortSignal.timeout(15_000);
+  return { ...cookieInit, signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+}
+
+export async function getProviderOAuthStatus(signal?: AbortSignal) {
+  return providerOAuthStatusSchema.parse(await unwrapRpc(await planOAuth.status.$get({}, { init: oauthReadInit(signal) })));
+}
+
+export async function startProviderOAuthLogin(accountId?: string) {
+  return providerOAuthLoginResponseSchema.parse(await unwrapRpc(await planOAuth.login.$post({ json: { accountId } }, { init: oauthReadInit() })));
+}
+
+export function providerOAuthLaunchUrl(login: ProviderOAuthLoginResponse): string {
+  const { launchPath } = providerOAuthLoginResponseSchema.parse(login);
+  return new URL(launchPath, getGatewayBaseUrl()).href;
+}
+
+export async function readProviderOAuthFlow(flowId: string, signal: AbortSignal) {
+  const result = providerOAuthFlowStatusSchema.parse(await unwrapRpc(await planOAuth.login[":flowId"].status.$get({
+    param: { flowId },
+  }, { init: oauthReadInit(signal) })));
+  if (result.flowId !== flowId) throw new Error("Unexpected ChatGPT sign-in flow.");
+  return result;
+}
+
+export async function cancelProviderOAuthLogin(flowId: string) {
+  const result = providerOAuthFlowStatusSchema.parse(await unwrapRpc(await planOAuth.login[":flowId"].cancel.$post({
+    param: { flowId }, json: {},
+  }, { init: oauthReadInit() })));
+  if (result.flowId !== flowId) throw new Error("Unexpected ChatGPT sign-in flow.");
+  return result;
+}
+
+export async function signOutProviderOAuthAccount(accountId: string) {
+  return providerOAuthSignOutResponseSchema.parse(await unwrapRpc(await planOAuth.accounts[":accountId"]["sign-out"].$post({
+    param: { accountId }, json: {},
+  }, { init: cookieInit })));
+}
+
+export async function acknowledgeProviderOAuthWelcome(accountId: string) {
+  return providerOAuthWelcomeResponseSchema.parse(await unwrapRpc(await planOAuth.accounts[":accountId"]["acknowledge-welcome"].$post({
+    param: { accountId }, json: {},
+  }, { init: cookieInit })));
+}
+
+export async function setProviderOAuthBackgroundConsent(input: ProviderOAuthBackgroundConsent) {
+  return providerOAuthBackgroundConsentSchema.parse(await unwrapRpc(await planOAuth["background-consent"].$post({ json: input }, { init: cookieInit })));
+}
 
 export async function listProviderProfiles(): Promise<ProviderProfileRecord[]> {
   const response = await client.api.providers.$get();

@@ -3,10 +3,27 @@ import type { CoauthorConnectionSettingsRecord, FavoriteProviderModelRecord, Pro
 import type { CoauthorTransport, ModelFavoriteScope, ModelSettingsOverlay, ProviderProbeResponse, ProviderProxyMode } from "@vibe-tavern/domain";
 import type { UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
 import { useProviderDataStore } from "../provider-data-store.js";
+import { getProviderOAuthStatus } from "../../api/provider-api.js";
 
 // ---------------------------------------------------------------------------
 // Provider Actions
 // ---------------------------------------------------------------------------
+
+let latestOAuthRead: symbol | undefined;
+
+/** Only the latest non-aborted overview may replace the shared connection state. */
+export async function refreshProviderOAuthStatusAction(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  const ticket = Symbol();
+  latestOAuthRead = ticket;
+  try {
+    const status = await getProviderOAuthStatus(signal);
+    if (!signal?.aborted && latestOAuthRead === ticket) useProviderDataStore.getState().setOAuthStatus(status);
+  } catch (error) {
+    if (!signal?.aborted && latestOAuthRead === ticket) useProviderDataStore.getState().setOAuthStatus(null);
+    throw error;
+  }
+}
 
 export async function loadProviderProfilesAction(): Promise<void> {
   const profiles = await listProviderProfiles();

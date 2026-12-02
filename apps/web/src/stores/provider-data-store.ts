@@ -1,9 +1,11 @@
 import { create } from "zustand";
+import type { ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { MODEL_FAVORITE_SCOPE, type ModelFavoriteScope } from "@vibe-tavern/domain";
 import type { CoauthorConnectionSettingsRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderProfileRecord } from "../api/types.js";
 
 export interface ProviderDataState {
   profiles: ProviderProfileRecord[];
+  oauthStatus: ProviderOAuthStatus | null;
   /** RP-scoped favorites consumed by ProviderModal and RP quick switches. */
   favoritesByProfile: Record<string, FavoriteProviderModelRecord[]>;
   coauthorFavoritesByProfile: Record<string, FavoriteProviderModelRecord[]>;
@@ -21,6 +23,7 @@ export interface ProviderDataState {
 
 export interface ProviderDataActions {
   setProfiles: (profiles: ProviderProfileRecord[]) => void;
+  setOAuthStatus: (status: ProviderOAuthStatus | null) => void;
   setFavorites: (profileId: string, scope: ModelFavoriteScope, favorites: FavoriteProviderModelRecord[]) => void;
   setModelSettings: (profileId: string, records: ProviderModelSettingsRecord[]) => void;
   setCoauthorSettings: (profileId: string, record: CoauthorConnectionSettingsRecord | null) => void;
@@ -28,12 +31,14 @@ export interface ProviderDataActions {
 
 export const useProviderDataStore = create<ProviderDataState & ProviderDataActions>((set) => ({
   profiles: [],
+  oauthStatus: null,
   favoritesByProfile: {},
   coauthorFavoritesByProfile: {},
   copilotFavoritesByProfile: {},
   modelSettingsByProfile: {},
   coauthorSettingsByProfile: {},
   setProfiles: (profiles) => set({ profiles }),
+  setOAuthStatus: (oauthStatus) => set({ oauthStatus }),
   setFavorites: (profileId, scope, favorites) => set((state) => {
     if (scope === MODEL_FAVORITE_SCOPE.rp) return { favoritesByProfile: { ...state.favoritesByProfile, [profileId]: favorites } };
     if (scope === MODEL_FAVORITE_SCOPE.coauthor) return { coauthorFavoritesByProfile: { ...state.coauthorFavoritesByProfile, [profileId]: favorites } };

@@ -68,18 +68,22 @@ function requireSessionOwner(c: Context): string {
 
 /** Strict loopback-socket gate for credential operations (see module comment). */
 const requireLocalAdmin: MiddlewareHandler = async (c, next) => {
-  if (!LOOPBACK_SOCKETS.has(c.get("remoteIp"))) {
+  if (!isPrivateAdmin(c)) {
     return c.json({ error: { kind: "Forbidden", message: LOCAL_ADMIN_MESSAGE } }, 403);
   }
   await next();
 };
 
-/** An SSH-forwarded admin page sees a loopback URL on a loopback socket. Ordinary reverse proxies are not an admin path. */
-const requirePrivateHelperAdmin: MiddlewareHandler = async (c, next) => {
+function isPrivateAdmin(c: Context): boolean {
   const url = new URL(c.req.url);
   const origin = c.req.header("Origin");
-  if (!LOOPBACK_SOCKETS.has(c.get("remoteIp")) || !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) ||
-    hasForwardedHeaders(c.req.raw.headers) || (origin !== undefined && origin !== url.origin)) {
+  return LOOPBACK_SOCKETS.has(c.get("remoteIp")) && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
+    !hasForwardedHeaders(c.req.raw.headers) && (origin === undefined || origin === url.origin);
+}
+
+/** An SSH-forwarded admin page sees a loopback URL on a loopback socket. Ordinary reverse proxies are not an admin path. */
+const requirePrivateHelperAdmin: MiddlewareHandler = async (c, next) => {
+  if (!isPrivateAdmin(c)) {
     return c.json({ error: { kind: "Forbidden", message: "Manage the ChatGPT helper from a private local admin page." } }, 403);
   }
   await next();
@@ -101,7 +105,7 @@ export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
     .use(`${OAUTH_ROOT}/*`, noStore)
     // ── Safe status reads: ordinary VT auth/origin policy only ──
     .get(`${OAUTH_ROOT}/status`, async (c) => {
-      return c.json(await runtime.status());
+      return c.json({ ...await runtime.status(), localAdmin: isPrivateAdmin(c) });
     })
     .get(`${OAUTH_ROOT}/login/:flowId/status`, zValidator("param", schemas.providerOAuthFlowParamsSchema), async (c) => {
       return c.json(await runtime.flowStatus(c.req.valid("param").flowId, requireSessionOwner(c)));

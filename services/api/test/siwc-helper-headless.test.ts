@@ -9,6 +9,8 @@ import {
 import { createStoreContainer, ProviderOAuthStore } from "@vibe-tavern/db";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
 import { readSiwcHeadlessPort, startSiwcHeadlessRuntime } from "../src/domain/providers/siwc/helper-headless-runtime.js";
+import { getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../src/domain/providers/siwc/openai-plan-models.js";
+import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../src/infrastructure/ai/provider-execution-types.js";
 import { createApp } from "../src/server/app-factory.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
 import { testFetch } from "./test-fetch-seam.js";
@@ -27,11 +29,19 @@ async function setup() {
   const headless = await startSiwcHeadlessRuntime({ dataDir: root, port: 0, displayLabel: "Test headless VT", oauth });
   cleanup.push(() => headless.close());
   const requests: string[] = [];
+  const previousCatalog = getActiveOpenAiPlanCatalog();
+  const previousInvocation = getActiveOpenAiPlanInvocation();
   const providerOAuth = createProviderOAuthAdapter({ stores, dataDir: root, headless, fetch: testFetch((request) => {
     requests.push(String(request));
     return new Response(null, { status: 500 });
   }) });
-  cleanup.push(providerOAuth.dispose);
+  cleanup.push(async () => {
+    try { await providerOAuth.dispose(); }
+    finally {
+      setActiveOpenAiPlanCatalog(previousCatalog);
+      setActiveOpenAiPlanInvocation(previousInvocation);
+    }
+  });
   const app = await createApp({ runtime: makeRuntimeApi({ providerOAuth }), mobileAccessToken: MOBILE_TOKEN, enforceMobileAuth: true });
   const localAdmin = async (path: string, init?: RequestInit) =>
     app.request(`http://127.0.0.1:8787${API}${path}`, init, { requestIP: () => ({ address: "127.0.0.1" }) });
@@ -71,7 +81,11 @@ describe("the headless ChatGPT helper port", () => {
   it("does not enable OAuth in headless mode or open pairing to remote or foreign-origin browsers", async () => {
     const { app, localAdmin, requests, root } = await setup();
     const status = providerOAuthStatusSchema.parse(await (await localAdmin("/status")).json());
-    expect(status).toEqual({ capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, accounts: [], links: [] });
+    expect(status).toEqual({ capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, localAdmin: true, accounts: [], links: [] });
+    const remoteStatus = await app.request(`http://127.0.0.1:8787${API}/status`, { headers: { Authorization: `Bearer ${MOBILE_TOKEN}` } }, { requestIP: () => ({ address: "192.0.2.12" }) });
+    expect(providerOAuthStatusSchema.parse(await remoteStatus.json())).toEqual({ ...status, localAdmin: false });
+    const forwardedStatus = await localAdmin("/status", { headers: { Forwarded: "for=192.0.2.12" } });
+    expect(providerOAuthStatusSchema.parse(await forwardedStatus.json())).toEqual({ ...status, localAdmin: false });
     const direct = await localAdmin("/login", json({}));
     expect(direct.status).toBe(409);
     expect(direct.headers.get("cache-control")).toBe("no-store");
