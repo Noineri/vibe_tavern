@@ -7,9 +7,10 @@
  */
 
 import { asSchema, jsonSchema } from "ai";
+import { validation } from "../../shared/errors.js";
 import type { AssistantContent, LanguageModel, ModelMessage, ToolCallPart, ToolContent, ToolSet } from "ai";
 import type { JSONSchema7 } from "@ai-sdk/provider";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_TYPE, normalizeProviderType, resolveNativeTextCompletion, type CoauthorTransport, type GenerationMode, type ProviderType, log } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_TYPE, normalizeProviderType, resolveNativeTextCompletion, resolveProviderAuthorization, type CoauthorTransport, type GenerationMode, type ProviderType, log } from "@vibe-tavern/domain";
 import { resolveProtocol } from "../../domain/providers/protocol-registry.js";
 import { openRouterHeadersForEndpoint } from "../../domain/providers/provider-transport.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
@@ -18,7 +19,9 @@ import { generationFormatToTemplate, DEFAULT_COMPLETION_TEMPLATE } from "../../d
 import { builtinFormatTemplateBySelection } from "@vibe-tavern/domain";
 import type { GenerationFormat, StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { assertApiKeyTransportAvailable } from "../../domain/providers/provider-plan-authority.js";
+import type { OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenAiPlanResponsesModel } from "./openai-plan-model-wrapper.js";
 import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
 import type { ReasoningEffortModelProfile } from "./reasoning-effort-model.js";
 import { wrapModelWithReasoningEffort } from "./reasoning-effort-middleware.js";
@@ -166,6 +169,11 @@ function resolveResponsesModel(
 export interface ResolveModelOptions {
   /** Frozen reasoning policy authority captured before generation starts. */
   policySnapshot?: ModelPolicySnapshot;
+  /** The authorized ChatGPT-plan transport (SO-31's invocation seam: token
+   * supplier, account cancel registry, shared wire sanitizer). Required to
+   * execute a plan profile; never supplied for API-key profiles — a plan
+   * profile without it stays fail-closed exactly as SO-14 pinned. */
+  plan?: OpenAiPlanInvocation;
 }
 
 /**
@@ -176,6 +184,13 @@ export interface ResolveModelOptions {
  * AI assistants, and provider tests cannot inherit a profile's Co-Author-only
  * preference by accident. Only a caller that explicitly threads `responses`
  * reaches the Responses resolver.
+ *
+ * A ChatGPT-plan profile takes the dedicated plan Responses path: the strict
+ * plan model policy at the pinned endpoint, credentials materialized per
+ * request through the authorized {@link ResolveModelOptions.plan} transport.
+ * The route never falls back to another billing path — without the authorized
+ * transport, or for a helper link before the wave-4 helper exists, it fails
+ * closed.
  */
 export function resolveModel(
   profile: ReasoningEffortModelProfile & Pick<StoredProviderProfileWithAuthorization, "authorization">,
@@ -185,10 +200,33 @@ export function resolveModel(
   format?: CompletionFormatHandoff,
   options?: ResolveModelOptions,
 ): LanguageModel {
-  assertApiKeyTransportAvailable(profile);
+  const authorization = resolveProviderAuthorization(profile.authorization);
   const providerType = normalizeProviderType(profile.providerPreset);
   const resolvedTransport = options?.policySnapshot?.transport ?? transport;
   const innerModel = (() => {
+    if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+      // The dedicated plan Responses path. Without the authorized transport
+      // threaded, the SO-14 authority guard is the one source of this
+      // fail-closed failure — it always throws for a plan profile, and the
+      // throw below is its compiler-visible continuation.
+      const invocation = options?.plan;
+      if (invocation === undefined) {
+        assertApiKeyTransportAvailable(profile);
+        throw validation("ChatGPT plan execution is not available without an authorized plan transport.", { code: "chatgpt-plan-not-ready" });
+      }
+      // The binding names the local account whose tokens the transport
+      // materializes. A helper link has no transport until the wave-4 helper
+      // exists — fail closed rather than improvise a billing path.
+      const binding = authorization.planBinding;
+      if (binding.kind !== PROVIDER_PLAN_BINDING_KIND.local) {
+        throw validation("ChatGPT plan execution over a helper link is not available until the wave-4 helper transport.", { code: "chatgpt-plan-helper-not-ready" });
+      }
+      if (resolvedTransport !== COAUTHOR_TRANSPORT.responses) {
+        throw validation("ChatGPT plan authorization requires the Responses transport.", { code: "chatgpt-plan-transport" });
+      }
+      return createOpenAiPlanResponsesModel({ model, transportFetch: invocation.transportFetch(binding.accountId, fetch) });
+    }
+    assertApiKeyTransportAvailable(profile);
     if (resolvedTransport === COAUTHOR_TRANSPORT.responses) {
       if (providerType !== PROVIDER_TYPE.openaiCompat) {
         throw new Error(`Responses transport is available only for OpenAI-compatible providers; '${profile.providerPreset}' uses '${providerType}'.`);
