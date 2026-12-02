@@ -5,16 +5,30 @@ import {
   SIWC_HELPER_MAX_FRAME_BYTES, SIWC_HELPER_PROTOCOL_VERSION as v, SIWC_HELPER_SOCKET_PATH,
   decodeSiwcHelperFrame, siwcHelperCodeSchema, siwcHelperEventSchema, siwcHelperPortSchema,
   type ProviderOAuthLinkSummary, type SiwcHeadlessPairing, type SiwcHelperCommand,
+  type SiwcHelperEvent, type SiwcHelperFailure, type SiwcHelperResponseEvent, type SiwcHelperResponsesBody,
 } from "@vibe-tavern/api-contracts";
 import type { ProviderOAuthStore } from "@vibe-tavern/db";
 import { conflict, notFound } from "../../../shared/errors.js";
 import { createSiwcHelperLinks, type SiwcHelperLease, type SiwcHelperPairingOffer } from "./helper-link.js";
+import type { OpenAiPlanCatalog, OpenAiPlanCatalogFailure } from "./openai-plan-models.js";
+import { MODEL_LIST_TIMEOUT_MS } from "../provider-transport.js";
 
 const LISTEN_HOST = "127.0.0.1";
 const MAX_PEERS = 64;
 const FIRST_FRAME_TIMEOUT_MS = 10_000;
 const LINK_CLOSED = 1008;
 const INSTANCE_FILE = "siwc-helper-instance-id";
+const GENERATION_TIMEOUT_MS = 15 * 60_000;
+
+type Operation = { kind: "check" } | { kind: "list_models" } | { kind: "generate"; body: SiwcHelperResponsesBody };
+type ResultFrame = Extract<SiwcHelperEvent, { requestId: string }>;
+interface PendingOperation {
+  kind: Operation["kind"];
+  sequence: number;
+  emit(frame: ResultFrame): void;
+  fail(reason: SiwcHelperFailure): void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 type Peer = Bun.ServerWebSocket<PeerState>;
 interface PeerState {
@@ -22,6 +36,7 @@ interface PeerState {
   lease?: SiwcHelperLease;
   timer?: ReturnType<typeof setTimeout>;
   committing?: boolean;
+  pending?: Map<string, PendingOperation>;
 }
 
 type LinkStore = Pick<ProviderOAuthStore, "getLink" | "listLinks" | "saveLink" | "revokeLink" | "setLinkBackgroundConsent">;
@@ -69,7 +84,16 @@ function plain(status: number): Response {
 }
 
 function send(peer: Peer, frame: SiwcHelperCommand): boolean {
-  return peer.send(JSON.stringify(frame)) > 0;
+  const message = JSON.stringify(frame);
+  return Buffer.byteLength(message) <= SIWC_HELPER_MAX_FRAME_BYTES && peer.send(message) > 0;
+}
+
+function catalogFailure(reason: SiwcHelperFailure): OpenAiPlanCatalogFailure {
+  switch (reason) {
+    case "needs_sign_in": case "permission_required": return reason;
+    case "helper_unavailable": return "helper_not_ready";
+    default: return "provider_error";
+  }
 }
 
 export type SiwcHeadlessRuntime = Awaited<ReturnType<typeof startSiwcHeadlessRuntime>>;
@@ -95,12 +119,76 @@ export async function startSiwcHeadlessRuntime(opts: {
     }
     if (state.timer !== undefined) clearTimeout(state.timer);
     peers.delete(peer);
+    for (const op of state.pending?.values() ?? []) {
+      clearTimeout(op.timer);
+      op.fail("helper_unavailable");
+    }
+    state.pending?.clear();
   }
 
   function closePeer(peer: Peer): void {
     drop(peer);
     peer.close(LINK_CLOSED, "Private helper link closed");
   }
+
+  function dispatch(linkId: string, operation: Operation, emit: PendingOperation["emit"], fail: PendingOperation["fail"]): () => void {
+    const lease = links.getLease(linkId);
+    const peer = peersByLink.get(linkId);
+    const requestId = crypto.randomUUID();
+    if (!lease || !peer || peer.data.lease !== lease || !links.begin(lease, requestId)) {
+      fail("helper_unavailable");
+      return () => undefined;
+    }
+    const key = { v, linkId, epoch: lease.epoch, requestId } as const;
+    const pending = peer.data.pending ??= new Map();
+    const cancel = () => {
+      const op = pending.get(requestId);
+      if (!op) return;
+      pending.delete(requestId);
+      links.finish(lease, requestId);
+      clearTimeout(op.timer);
+      if (!send(peer, { ...key, kind: "cancel" })) closePeer(peer);
+    };
+    const timer = setTimeout(() => {
+      cancel();
+      fail(operation.kind === "generate" ? "provider_unavailable" : "helper_unavailable");
+    }, operation.kind === "generate" ? GENERATION_TIMEOUT_MS : MODEL_LIST_TIMEOUT_MS);
+    pending.set(requestId, { kind: operation.kind, sequence: 0, emit, fail, timer });
+    if (!send(peer, { ...key, ...operation })) closePeer(peer);
+    return cancel;
+  }
+
+  function result(peer: Peer, lease: SiwcHelperLease, frame: SiwcHelperEvent): void {
+    if (!("requestId" in frame) || frame.linkId !== lease.linkId || frame.epoch !== lease.epoch) return closePeer(peer);
+    if (!links.owns(lease, frame.requestId)) return; // Late result after cancel or already received terminal result.
+    const op = peer.data.pending?.get(frame.requestId);
+    if (!op) return closePeer(peer);
+    if (frame.kind !== "failed" && !((op.kind === "check" && frame.kind === "checked") ||
+      (op.kind === "list_models" && frame.kind === "models") ||
+      (op.kind === "generate" && frame.kind === "response_event" && frame.sequence === op.sequence++))) return closePeer(peer);
+    const terminal = frame.kind !== "response_event" || frame.event.type === "response.completed";
+    if (terminal) {
+      peer.data.pending?.delete(frame.requestId);
+      links.finish(lease, frame.requestId);
+      clearTimeout(op.timer);
+    }
+    if (frame.kind === "failed") op.fail(frame.reason);
+    else op.emit(frame);
+  }
+
+  const catalog: OpenAiPlanCatalog = {
+    async checkBinding(binding) {
+      if (binding.kind !== "helper") return { ready: false, reason: "needs_sign_in" };
+      return new Promise((resolve) => dispatch(binding.linkId, { kind: "check" },
+        () => resolve({ ready: true }), (reason) => resolve({ ready: false, reason: reason === "needs_sign_in" || reason === "permission_required" ? reason : "helper_not_ready" })));
+    },
+    async listModels(binding) {
+      if (binding.kind !== "helper") return { ok: false, reason: "needs_sign_in" };
+      return new Promise((resolve) => dispatch(binding.linkId, { kind: "list_models" },
+        (frame) => resolve(frame.kind === "models" ? { ok: true, models: frame.models } : { ok: false, reason: "helper_not_ready" }),
+        (reason) => resolve({ ok: false, reason: catalogFailure(reason) })));
+    },
+  };
 
   const socketData: PeerState = {};
   const server = Bun.serve({
@@ -132,7 +220,8 @@ export async function startSiwcHeadlessRuntime(opts: {
         const frame = decodeSiwcHelperFrame(siwcHelperEventSchema, message);
         if (!frame) return closePeer(peer);
         const state = peer.data;
-        if (!state.offer && !state.lease) {
+        if (state.lease) return result(peer, state.lease, frame);
+        if (!state.offer) {
           if (frame.kind !== "pair") return closePeer(peer);
           const offer = links.claim(frame.code, { sourceId: frame.sourceId, displayLabel: frame.displayLabel });
           if (!offer) return closePeer(peer);
@@ -178,6 +267,12 @@ export async function startSiwcHeadlessRuntime(opts: {
   const port = server.port ?? opts.port;
   return {
     port,
+    catalog,
+    generate(linkId: string, body: SiwcHelperResponsesBody, emit: (frame: SiwcHelperResponseEvent) => void, fail: (reason: SiwcHelperFailure) => void): () => void {
+      return dispatch(linkId, { kind: "generate", body }, (frame) => {
+        if (frame.kind === "response_event") emit(frame.event);
+      }, fail);
+    },
     async issuePairing(linkId?: string): Promise<SiwcHeadlessPairing> {
       const row = linkId === undefined ? null : await incoming(linkId);
       if (row && row.revokedAt !== null) throw conflict("This helper link has been revoked.");

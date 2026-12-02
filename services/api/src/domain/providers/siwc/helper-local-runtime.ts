@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import {
-  SIWC_HELPER_PROTOCOL_VERSION as v, SIWC_HELPER_SOCKET_PATH,
-  decodeSiwcHelperFrame, siwcHelperCommandSchema, siwcLocalHelperConnectSchema,
-  type ProviderOAuthAccountSummary, type SiwcHelperCommand, type SiwcHelperEvent,
+  SIWC_HELPER_PROTOCOL_VERSION as v, SIWC_HELPER_SOCKET_PATH, SIWC_HELPER_MAX_FRAME_BYTES,
+  decodeSiwcHelperFrame, siwcHelperCommandSchema, siwcHelperEventSchema, siwcLocalHelperConnectSchema,
+  type ProviderOAuthAccountSummary, type SiwcHelperCommand, type SiwcHelperEvent, type SiwcHelperFailure,
   type SiwcLocalHelperApproval, type SiwcLocalHelperConnected, type SiwcLocalHelperConnect, type SiwcLocalHelperOffer,
 } from "@vibe-tavern/api-contracts";
 import type { ProviderOAuthLink, ProviderOAuthStore } from "@vibe-tavern/db";
@@ -11,6 +11,8 @@ import { conflict, notFound, validation } from "../../../shared/errors.js";
 import type { OpenAiPlanTokenManager } from "./openai-plan-tokens.js";
 import type { AccountPlanCallRegistry, PlanCallHandle } from "./provider-oauth-account-service.js";
 import { readSiwcHelperInstanceId } from "./helper-headless-runtime.js";
+import { SIWC_HELPER_MAX_CONCURRENT_REQUESTS, SIWC_HELPER_MAX_SEEN_REQUEST_IDS } from "./helper-link.js";
+import type { SiwcHelperProviderOperations } from "./helper-provider-events.js";
 
 const MAX_CONNECTIONS = 64;
 const HANDSHAKE_MS = 10_000;
@@ -32,6 +34,8 @@ type Connection = {
   tracker?: PlanCallHandle;
   offerResult: PromiseWithResolvers<Offer | null>;
   readyResult: PromiseWithResolvers<boolean>;
+  active: Map<string, AbortController>;
+  seen: Set<string>;
 };
 
 type LocalLinkStore = Pick<ProviderOAuthStore, "getLink" | "saveLink" | "revokeLink">;
@@ -42,6 +46,7 @@ export function createSiwcLocalHelper(deps: {
   listAccounts: () => Promise<readonly ProviderOAuthAccountSummary[]>;
   calls: AccountPlanCallRegistry;
   runAccountExclusive: OpenAiPlanTokenManager["runExclusively"];
+  operations?: SiwcHelperProviderOperations;
 }) {
   const connections = new Map<string, Connection>();
   let disposed = false;
@@ -55,6 +60,8 @@ export function createSiwcLocalHelper(deps: {
     connections.delete(connection.id);
     if (connection.timer !== undefined) clearTimeout(connection.timer);
     connection.tracker?.dispose();
+    for (const controller of connection.active.values()) controller.abort();
+    connection.active.clear();
     connection.offerResult.resolve(null);
     connection.readyResult.resolve(false);
     connection.socket.close();
@@ -66,9 +73,54 @@ export function createSiwcLocalHelper(deps: {
   }
 
   function send(connection: Connection, frame: SiwcHelperEvent): boolean {
-    if (!alive(connection) || connection.socket.readyState !== WebSocket.OPEN) return false;
-    connection.socket.send(JSON.stringify(frame));
-    return true;
+    if (!alive(connection) || connection.socket.readyState !== WebSocket.OPEN ||
+      connection.socket.bufferedAmount > SIWC_HELPER_MAX_FRAME_BYTES) return false;
+    const message = JSON.stringify(frame);
+    if (Buffer.byteLength(message) > SIWC_HELPER_MAX_FRAME_BYTES) return false;
+    try {
+      connection.socket.send(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function execute(connection: Connection, command: Extract<SiwcHelperCommand, { kind: "generate" | "list_models" | "check" }>): Promise<void> {
+    const { linkId, epoch, requestId } = command;
+    const key = { v, linkId, epoch, requestId } as const;
+    if (connection.seen.has(requestId) || connection.seen.size >= SIWC_HELPER_MAX_SEEN_REQUEST_IDS ||
+      connection.active.size >= SIWC_HELPER_MAX_CONCURRENT_REQUESTS) return close(connection);
+    const controller = new AbortController();
+    connection.seen.add(requestId);
+    connection.active.set(requestId, controller);
+    const reply = (event: SiwcHelperEvent) => {
+      if (controller.signal.aborted || !alive(connection)) return;
+      if (!siwcHelperEventSchema.safeParse(event).success || !send(connection, event)) close(connection);
+    };
+    const fail = (reason: SiwcHelperFailure) => reply({ ...key, kind: "failed", reason });
+    try {
+      const { operations } = deps;
+      if (!operations) return fail("helper_unavailable");
+      if (command.kind === "check") {
+        const reason = await operations.check(connection.accountId);
+        if (reason) fail(reason);
+        else reply({ ...key, kind: "checked" });
+      } else if (command.kind === "list_models") {
+        const result = await operations.list(connection.accountId, controller.signal);
+        if (typeof result === "string") fail(result);
+        else reply({ ...key, kind: "models", models: result.models });
+      } else {
+        let sequence = 0;
+        const reason = await operations.generate(connection.accountId, command.body, controller.signal, (event) => {
+          reply({ ...key, kind: "response_event", sequence: sequence++, event });
+        });
+        if (reason) fail(reason);
+      }
+    } catch {
+      fail("provider_unavailable");
+    } finally {
+      connection.active.delete(requestId);
+    }
   }
 
   function receive(connection: Connection, data: unknown): void {
@@ -92,6 +144,12 @@ export function createSiwcLocalHelper(deps: {
       if (connection.timer !== undefined) clearTimeout(connection.timer);
       connection.phase = "ready";
       connection.readyResult.resolve(true);
+      return;
+    }
+    if (connection.phase === "ready" && message && "requestId" in message &&
+      message.linkId === connection.offer?.linkId && message.epoch === connection.offer?.epoch) {
+      if (message.kind === "cancel") connection.active.get(message.requestId)?.abort();
+      else void execute(connection, message);
       return;
     }
     close(connection);
@@ -132,6 +190,7 @@ export function createSiwcLocalHelper(deps: {
         const entry: Connection = {
           id: crypto.randomUUID(), owner, accountId, expected, socket, phase: "opening",
           offerResult: Promise.withResolvers<Offer | null>(), readyResult: Promise.withResolvers<boolean>(),
+          active: new Map(), seen: new Set(),
         };
         connections.set(entry.id, entry);
         entry.tracker = deps.calls.track(accountId, () => close(entry));

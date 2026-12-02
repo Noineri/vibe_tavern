@@ -3,8 +3,8 @@ import { isProviderPlanBindingId } from "@vibe-tavern/domain";
 
 const PAIRING_LIFETIME_MS = 5 * 60_000;
 const MAX_LINKS = 64;
-const MAX_CONCURRENT_REQUESTS = 8;
-const MAX_SEEN_REQUEST_IDS = 65_536;
+export const SIWC_HELPER_MAX_CONCURRENT_REQUESTS = 8;
+export const SIWC_HELPER_MAX_SEEN_REQUEST_IDS = 65_536;
 
 type LinkSource = Readonly<{ sourceId: string; displayLabel: string }>;
 type SocketIdentity = Readonly<{ linkId: string; epoch: string }>;
@@ -52,7 +52,7 @@ export function createSiwcHelperLinks({ now = Date.now }: { now?: () => number }
   }
 
   return {
-    maxConcurrentRequests: MAX_CONCURRENT_REQUESTS,
+    maxConcurrentRequests: SIWC_HELPER_MAX_CONCURRENT_REQUESTS,
     issue(reconnect?: { linkId: string; sourceId: string }): PairingCode | null {
       expire();
       if (closed || slots.size >= MAX_LINKS) return null;
@@ -93,8 +93,8 @@ export function createSiwcHelperLinks({ now = Date.now }: { now?: () => number }
     },
     begin(lease: SiwcHelperLease, requestId: string): boolean {
       const slot = approved(lease);
-      if (!slot || !isProviderPlanBindingId(requestId) || slot.pending.size >= MAX_CONCURRENT_REQUESTS ||
-        slot.seen.size >= MAX_SEEN_REQUEST_IDS || slot.seen.has(requestId)) return false;
+      if (!slot || !isProviderPlanBindingId(requestId) || slot.pending.size >= SIWC_HELPER_MAX_CONCURRENT_REQUESTS ||
+        slot.seen.size >= SIWC_HELPER_MAX_SEEN_REQUEST_IDS || slot.seen.has(requestId)) return false;
       slot.seen.add(requestId);
       slot.pending.add(requestId);
       return true;
