@@ -15,6 +15,8 @@
  * fork #1 of services/api/test/openai-plan-model-wrapper.test.ts — the
  * recording/gated fetch, cancel-registry, invocation, and SSE fixture doubles
  * (count header there; a third occurrence must unify).
+ * forks: 1 — services/api/test/openai-plan-agent-execution.test.ts (SO-33's
+ * agent-turn doubles; store-persisted profiles, per-account token routing).
  *
  * Testing L1:
  * 1. Paths — repo-relative workspace imports; the only filesystem use is the

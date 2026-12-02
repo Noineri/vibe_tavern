@@ -1,5 +1,5 @@
 import type { StoreContainer } from '@vibe-tavern/db';
-import { COAUTHOR_TRANSPORT, resolveEffectiveSettings } from '@vibe-tavern/domain';
+import { COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, resolveEffectiveSettings, resolveProviderAuthorization } from '@vibe-tavern/domain';
 import type { CopilotProfile } from '@vibe-tavern/api-contracts';
 import type { AgentStreamDeps } from '../../domain/agent/agent-stream.js';
 import type { AgentOwnModelBinding } from '../../domain/agent/agent-own-model.js';
@@ -33,7 +33,21 @@ export function buildAgentProviderDeps({ stores, attachmentAssetLoader }: {
       profile,
       model,
       fetch,
-    ) => resolveModel(profile, model, COAUTHOR_TRANSPORT.chatCompletions, fetch),
+    ) =>
+      resolveModel(
+        profile,
+        model,
+        // SO-33 fill twin of resolveModel's plan-transport guard (the
+        // chat-adapter RP derivation): the EFFECTIVE profile's own binding
+        // names the route — a plan binding takes the pinned Responses
+        // transport (the invocation itself fills from the process
+        // composition, as for every ordinary caller), an API-key profile
+        // keeps today's protocol adapter byte-identically.
+        resolveProviderAuthorization(profile.authorization).authKind === PROVIDER_AUTH_KIND.chatgptPlan
+          ? COAUTHOR_TRANSPORT.responses
+          : COAUTHOR_TRANSPORT.chatCompletions,
+        fetch,
+      ),
     resolveVisionAssets: async (profile) => ({
       cachedModels: await resolveCachedModels(stores, profile),
       visionModel: profile.visionModel,

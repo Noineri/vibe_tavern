@@ -34,7 +34,7 @@ import { extractProviderErrorMessage } from "../../infrastructure/ai/provider-er
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { createAgentTransportTrace } from "../../shared/agent-transport-trace.js";
 import { notFound, validation } from "../../shared/errors.js";
-import { promptVisibleAttachments, type Attachment, type AttachmentPatch, type PromptAttachment } from "@vibe-tavern/domain";
+import { promptVisibleAttachments, type Attachment, type AttachmentPatch, type PromptAttachment, type ProviderAuthorization } from "@vibe-tavern/domain";
 import { prepareAgentModelMessages, type AgentVisionAssets } from "./agent-attachments.js";
 import { resolveTurnOwnModel, type AgentOwnModelBinding } from "./agent-own-model.js";
 import { resolveDigestBoundary, type AgentHistoryMessage } from "./agent-prompt.js";
@@ -151,7 +151,17 @@ export interface AgentStreamDeps<THREAD extends AgentStreamThread = AgentStreamT
   readonly getProviderProfile: (id: string) => Promise<ProviderProfile | null>;
   readonly getEffectiveProviderProfile: (id: string, model: string) => Promise<ProviderProfile>;
   readonly resolveModel: (
-    profile: { providerPreset: string; endpoint: string; apiKey: string | null },
+    profile: {
+      providerPreset: string;
+      endpoint: string;
+      apiKey: string | null;
+      /** SO-33: the non-secret plan authorization the host's EFFECTIVE
+       *  profile carries (the store projects it on every row); the deps
+       *  builder derives the plan Responses transport from THIS binding —
+       *  the profile this turn resolved, never the RP active profile's.
+       *  Absent = an ordinary API-key profile. */
+      authorization?: ProviderAuthorization;
+    },
     model: string,
     fetch?: ProviderFetch,
   ) => LanguageModel;
