@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { getT } from "../../../i18n/locale-helpers.js";
-import { copilotTurnFailureOf, useAgentTurnActions, type AgentPendingAskAnswer, type AgentPendingPermissionAnswer, type AgentTurnActions, type AgentTurnFailure } from "./use-agent-turn-actions.js";
+import { captureAgentPlanRecoveryTarget, copilotTurnFailureOf, useAgentTurnActions, type AgentPendingAskAnswer, type AgentPendingPermissionAnswer, type AgentTurnActions, type AgentTurnFailure } from "./use-agent-turn-actions.js";
 import {
   agentThreadKey,
   type AgentHostTransport,
@@ -17,7 +17,8 @@ import { useAgentStreamingStore } from "../../../stores/agent-streaming-store.js
 import { useAgentLiveStreamStore } from "../../../stores/agent-live-stream-store.js";
 import { toSendAttachment } from "../../../lib/send-attachments.js";
 import { createAgentStreamCallbacks } from "./agent-stream-callbacks.js";
-import { guardAgentStreamCallbacks } from "./agent-stream-guard.js";
+import { guardAgentStreamCallbacks, isAgentRunActiveError } from "./agent-stream-guard.js";
+import type { ProviderPlanRecoveryTarget } from "../../../lib/provider-plan-presentation.js";
 import { useAgentRunAttachment } from "./use-agent-run-attachment.js";
 import { isAgentComposerRequestRefused, type AgentComposerDispatch } from "../../../lib/agent-composer-dispatch.js";
 import type { Attachment } from "@vibe-tavern/domain";
@@ -296,7 +297,7 @@ export function useAgentController(
         delete next[key];
         return next;
       }
-      if (prev[key]?.category === failure.category) return prev;
+      if (prev[key]?.category === failure.category && prev[key]?.planTarget === failure.planTarget) return prev;
       return { ...prev, [key]: failure };
     });
   }, []);
@@ -373,6 +374,7 @@ export function useAgentController(
       isSendingRef.current = true;
       const failureKey = agentThreadKey(kind, threadId);
       let requestStarted = false;
+      let planTarget: ProviderPlanRecoveryTarget | undefined;
       const ownSaved: CopilotStreamOpts["onUserMessageSaved"] = dispatch
         ? ({ messageId }) => dispatch.saved(messageId)
         : undefined;
@@ -437,11 +439,13 @@ export function useAgentController(
           },
         };
         requestStarted = true;
+        planTarget = captureAgentPlanRecoveryTarget(providerProfileId);
         return transport.sendStream(threadId, request, callbacks);
       };
       try {
         const streamResult = await start().catch((error: unknown) => {
           if (!requestStarted || isAgentComposerRequestRefused(error)) dispatch?.refuse();
+          if (isAgentRunActiveError(error)) planTarget = undefined;
           return attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, { current: false }));
         });
         if (streamResult === null || !attachment.isCurrent(controller, threadId)) return;
@@ -473,7 +477,7 @@ export function useAgentController(
         } else {
           // AP-13: the turn failure owns the surface — the card renders the
           // category description, so the toast is gone.
-          writeTurnFailure(failureKey, copilotTurnFailureOf(error));
+          writeTurnFailure(failureKey, copilotTurnFailureOf(error, planTarget));
         }
         // LAG-2: drain before the failure/abort clear — buffered deltas land
         // in the feed (byte-identical to per-token writes), the frame is
@@ -533,6 +537,7 @@ export function useAgentController(
       isSendingRef.current = true;
       const failureKey = agentThreadKey(kind, threadId);
       const sawStreamEvent = { current: false };
+      let planTarget: ProviderPlanRecoveryTarget | undefined;
       const start = async () => {
         const prepared = prepareTurn(threadId, controller.signal);
         if (prepared) await prepared;
@@ -558,6 +563,7 @@ export function useAgentController(
           });
         }
 
+        planTarget = captureAgentPlanRecoveryTarget(providerProfileId);
         return transport.answerAsk(
           threadId,
           {
@@ -623,7 +629,10 @@ export function useAgentController(
         );
       };
       try {
-        const streamResult = await start().catch((error: unknown) => attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, sawStreamEvent)));
+        const streamResult = await start().catch((error: unknown) => {
+          if (isAgentRunActiveError(error)) planTarget = undefined;
+          return attachment.followExisting(error, threadId, controller, buildStreamCallbacks(threadId, sawStreamEvent));
+        });
         if (!attachment.isCurrent(controller, threadId)) return;
 
         // Same CM-7 metrics surfacing as handleSend.
@@ -658,7 +667,7 @@ export function useAgentController(
         } else {
           // AP-13: the turn failure owns the surface — the card renders the
           // category description, so the toast is gone.
-          writeTurnFailure(failureKey, copilotTurnFailureOf(error));
+          writeTurnFailure(failureKey, copilotTurnFailureOf(error, planTarget));
         }
         // LAG-2: drain before the failure/abort clear (the send path's
         // invariant — nothing can write after the clear).

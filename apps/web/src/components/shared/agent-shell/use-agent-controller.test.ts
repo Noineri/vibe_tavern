@@ -14,6 +14,8 @@ import type { CopilotStreamOpts } from "../../../api/experience-copilot-api.js";
 import type { RevealScheduler } from "../../../lib/streaming-reveal.js";
 import type { ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
+import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 
 useDomEnv();
 
@@ -161,6 +163,7 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
 });
 
 const { useAgentController } = await import("./use-agent-controller.js");
+const { useProviderDataStore } = await import("../../../stores/provider-data-store.js");
 const { useAgentTurnStore } = await import("../../../stores/agent-turn-store.js");
 const { useAgentLiveStreamStore, agentLiveTextOf, agentLiveReasoningOf } = await import("../../../stores/agent-live-stream-store.js");
 const { useAgentStreamingStore } = await import("../../../stores/agent-streaming-store.js");
@@ -2276,6 +2279,45 @@ describe("useExperienceCopilotController — turn failure record (AP-13)", () =>
     expect(result.current.isSending).toBe(false);
     expect(onTurnSettled).toHaveBeenCalledTimes(1);
     expect(onTurnSettled).toHaveBeenCalledWith(false);
+  });
+
+  test("an in-flight Sidechat failure keeps the dispatched plan source after changing the selection", async () => {
+    const original = useProviderDataStore.getState();
+    const binding = { kind: "helper", linkId: "sidechat_link" } as const;
+    const plan = wireProviderProfile({ id: "sidechat_plan", defaultModel: "plan-model", authorization: {
+      authKind: "chatgpt_plan", planBinding: binding, displayLabel: "Sidechat helper", readiness: "ready",
+    } });
+    const rp = wireProviderProfile({ id: "rp_key", isActive: true });
+    useProviderDataStore.getState().setProfiles([plan, rp]);
+    let arrived!: (id: string) => void;
+    const dispatched = new Promise<string>((resolve) => { arrived = resolve; });
+    let fail!: (reason: Error) => void;
+    const pendingProvider = new Promise<never>((_resolve, reject) => { fail = reject; });
+    streamExperienceCopilot.mockImplementation((_thread, body) => {
+      arrived(body.providerProfileId);
+      return pendingProvider;
+    });
+    const onTurnSettled = mock();
+    try {
+      const { result, rerender } = renderHook(({ providerProfileId }) =>
+        useAgentController({ transport: testTransport, kind: SIDECHAT_AGENT_KIND, threadId: THREAD, providerProfileId, model: "plan-model", onTurnSettled }),
+        { initialProps: { providerProfileId: plan.id } });
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = result.current.handleSend("Keep the thread");
+        expect(await dispatched).toBe(plan.id);
+      });
+      await act(async () => {
+        rerender({ providerProfileId: rp.id });
+        fail(new ProviderStreamError("Raw helper failure", "plan_helper_unavailable"));
+        await pending;
+      });
+      expect(result.current.turnFailure).toEqual({ category: "plan_helper_unavailable", planTarget: { profileId: plan.id, binding } });
+      expect(onTurnSettled.mock.calls).toEqual([[false]]);
+      expect(requestCount).toBe(1);
+    } finally {
+      useProviderDataStore.setState(original);
+    }
   });
 
   test("a non-provider send failure records { category: 'unknown' }", async () => {

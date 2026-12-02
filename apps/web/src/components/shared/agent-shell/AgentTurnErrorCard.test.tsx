@@ -10,12 +10,15 @@
  */
 import { describe, expect, it, mock } from "bun:test";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
 import type { AgentTurnFailure } from "./use-agent-turn-actions.js";
 
-useDomEnv();
+useDomEnv({ failOnNetwork: true });
 
 const { render, fireEvent } = await import("@testing-library/react");
 const { AgentTurnErrorCard } = await import("./AgentTurnErrorCard.js");
+const { useProviderDataStore } = await import("../../../stores/provider-data-store.js");
+const { useModalStore } = await import("../../../stores/modal-store.js");
 
 function renderCard(failure: AgentTurnFailure | null, onRetry?: () => void) {
   const retry = onRetry ?? mock(() => {});
@@ -62,6 +65,40 @@ describe("AgentTurnErrorCard", () => {
     expect(getByText("copilot_turn_error_unanswered_title")).toBeDefined();
     expect(queryByTestId("copilot-error-card-description")).toBeNull();
     expect(getByTestId("copilot-error-card-retry")).toBeDefined();
+  });
+
+  it("a typed limit offers only the official Usage link, not a resend", () => {
+    const view = renderCard({ category: "plan_usage_limit" });
+    const link = view.getByRole("link", { name: "provider_plan_manage_usage" });
+    expect(link.getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(view.getByTestId("copilot-error-card-description").textContent).toBe("provider_plan_usage_limit");
+    expect(view.queryByTestId("copilot-error-card-retry")).toBeNull();
+    expect(view.retry).not.toHaveBeenCalled();
+  });
+
+  it("reconnect opens the failed turn's exact helper profile without retrying", () => {
+    const saved = useProviderDataStore.getState();
+    const modals = useModalStore.getState();
+    const binding = { kind: "helper", linkId: "sidechat_link" } as const;
+    const target = { profileId: "sidechat", binding };
+    useProviderDataStore.getState().setProfiles([
+      wireProviderProfile({ id: "rp", isActive: true }),
+      wireProviderProfile({ id: target.profileId, authorization: {
+        authKind: "chatgpt_plan", planBinding: binding, displayLabel: "Sidechat helper", readiness: "helper_offline",
+      } }),
+    ]);
+    try {
+      const view = renderCard({ category: "plan_helper_unavailable", planTarget: target });
+      expect(view.queryByTestId("copilot-error-card-retry")).toBeNull();
+      expect(useModalStore.getState().isProviderModalOpen).toBe(false);
+      fireEvent.click(view.getByRole("button", { name: "provider_helper_reconnect" }));
+      expect(useModalStore.getState().providerPlanRecoveryTarget).toEqual(target);
+      expect(view.retry).not.toHaveBeenCalled();
+    } finally {
+      useProviderDataStore.setState(saved);
+      useModalStore.setState(modals);
+    }
   });
 
   it("retry click retries (the pane wires it to handleRegenerate)", () => {

@@ -23,6 +23,8 @@
 import { cn } from "../../../lib/cn.js";
 import { Ic } from "../icons.js";
 import { useT } from "../../../i18n/context.js";
+import { providerPlanRecovery } from "../../../lib/provider-plan-presentation.js";
+import { useModalStore } from "../../../stores/modal-store.js";
 import { copilotFailureDescriptionKey, type AgentTurnFailure } from "./use-agent-turn-actions.js";
 
 export interface AgentTurnErrorCardProps {
@@ -36,7 +38,16 @@ export interface AgentTurnErrorCardProps {
 
 export function AgentTurnErrorCard({ failure, onRetry }: AgentTurnErrorCardProps) {
   const { t } = useT();
-  const descriptionKey = failure !== null ? copilotFailureDescriptionKey(failure.category) : undefined;
+  const plan = failure ? providerPlanRecovery(failure.category, failure.planTarget) : undefined;
+  const descriptionKey = failure && copilotFailureDescriptionKey(failure.category);
+  const description = plan
+    ? [t(plan.message), plan.hint && t(plan.hint)].filter(Boolean).join(" ")
+    : descriptionKey && t(descriptionKey);
+  const action = plan?.action;
+  const actionClassName = cn(
+    "flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1",
+    action ? "min-h-11 py-1.5 text-left [overflow-wrap:anywhere]" : "h-7",
+  );
 
   return (
     <div
@@ -46,33 +57,32 @@ export function AgentTurnErrorCard({ failure, onRetry }: AgentTurnErrorCardProps
     >
       <span className="flex min-w-0 items-center gap-1.5 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-danger-text">
         <span className="shrink-0 leading-[1.45]"><Ic.alert /></span>
-        <span className="min-w-0 truncate">
+        <span className="min-w-0 [overflow-wrap:anywhere]">
           {t(failure !== null ? "copilot_turn_error_title" : "copilot_turn_error_unanswered_title")}
         </span>
       </span>
 
-      {descriptionKey !== undefined && (
+      {description && (
         <span
           data-testid="copilot-error-card-description"
           className="min-w-0 whitespace-normal break-words font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t3"
         >
-          {t(descriptionKey)}
+          {description}
         </span>
       )}
 
-      <span>
-        <button
-          type="button"
-          data-testid="copilot-error-card-retry"
-          onClick={onRetry}
-          className={cn(
-            "flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1",
-          )}
-        >
+      {action?.kind === "usage" ? (
+        <a className={actionClassName} href={action.href} target="_blank" rel="noopener noreferrer">{t(action.label)}</a>
+      ) : action?.kind === "connection" ? (
+        <button type="button" className={actionClassName} onClick={() => useModalStore.getState().openProviderPlanRecovery(action.target)}>
+          {t(action.label)}
+        </button>
+      ) : (!plan || plan.canRetry) && (
+        <button type="button" data-testid="copilot-error-card-retry" onClick={onRetry} className={actionClassName}>
           <Ic.regen />
           {t("retry")}
         </button>
-      </span>
+      )}
     </div>
   );
 }

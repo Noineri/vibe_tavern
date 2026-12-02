@@ -19,6 +19,8 @@ import {
   type ProviderErrorCategory,
 } from "@vibe-tavern/api-contracts";
 import { ProviderStreamError } from "../../../api/provider-stream-error.js";
+import { capturePlanRecoveryTarget, providerPlanRecovery, type ProviderPlanRecoveryTarget } from "../../../lib/provider-plan-presentation.js";
+import { useProviderDataStore } from "../../../stores/provider-data-store.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import { isAgentRunActiveError } from "./agent-stream-guard.js";
 import type { AgentFeedLocalMutation } from "./agent-feed-reconcile.js";
@@ -50,11 +52,18 @@ const TRANSIENT_PROVIDER_CATEGORIES: ReadonlySet<ProviderErrorCategory> = new Se
  */
 export interface AgentTurnFailure {
   category: ProviderErrorCategory;
+  planTarget?: ProviderPlanRecoveryTarget;
+}
+
+/** Capture the source of the actual dispatched profile, not the RP or editor selection. */
+export function captureAgentPlanRecoveryTarget(profileId: string): ProviderPlanRecoveryTarget | undefined {
+  return capturePlanRecoveryTarget(useProviderDataStore.getState().profiles.find(({ id }) => id === profileId));
 }
 
 /** AP-13: the error from a failed turn run narrowed to the failure record. */
-export function copilotTurnFailureOf(error: unknown): AgentTurnFailure {
-  return { category: error instanceof ProviderStreamError ? error.category : "unknown" };
+export function copilotTurnFailureOf(error: unknown, planTarget?: ProviderPlanRecoveryTarget): AgentTurnFailure {
+  const category = error instanceof ProviderStreamError ? error.category : "unknown";
+  return planTarget && providerPlanRecovery(category) ? { category, planTarget } : { category };
 }
 
 /**
@@ -82,8 +91,10 @@ export function copilotFailureDescriptionKey(
  * paths (imported back there) — one spelling for the mapping.
  */
 export function showProviderErrorToast(error: unknown, t: TFunc): void {
-  const message = error instanceof Error && error.message ? error.message : t("message_send_failed");
-  const descriptionKey = copilotFailureDescriptionKey(copilotTurnFailureOf(error).category);
+  const { category } = copilotTurnFailureOf(error);
+  const plan = providerPlanRecovery(category);
+  const message = plan ? t(plan.message) : error instanceof Error && error.message ? error.message : t("message_send_failed");
+  const descriptionKey = plan?.hint ?? copilotFailureDescriptionKey(category);
   if (descriptionKey !== undefined) {
     toast.error(message, { description: t(descriptionKey) });
     return;
@@ -534,6 +545,7 @@ export function useAgentTurnActions(
       abortRef.current = controller;
       isSendingRef.current = true;
       const sawStreamEvent = { current: false };
+      let planTarget: ProviderPlanRecoveryTarget | undefined;
       const start = async () => {
         const prepared = args.prepareTurn?.(threadId, controller.signal);
         if (prepared) await prepared;
@@ -555,7 +567,7 @@ export function useAgentTurnActions(
         flushDeltaBuffer();
         clearLiveStreamText();
         // No new user row: the server reruns the surviving thread state.
-
+        planTarget = captureAgentPlanRecoveryTarget(providerProfileId);
         return transport.sendStream(
           threadId,
           {
@@ -588,6 +600,7 @@ export function useAgentTurnActions(
       try {
         const streamResult = await start().catch((error: unknown) => {
           if (isAgentRunActiveError(error)) {
+            planTarget = undefined;
             // A refused regenerate removed no rows. The winning run may be a
             // normal send, so its completion must not keep old rows hidden.
             setIsRegenerating(false);
@@ -626,7 +639,7 @@ export function useAgentTurnActions(
         } else {
           // AP-13: the turn failure owns the surface — the card renders
           // the category description, so the toast is gone.
-          setTurnFailure(copilotTurnFailureOf(error));
+          setTurnFailure(copilotTurnFailureOf(error, planTarget));
         }
         // LAG-2: drain before the failure/abort clear (nothing can write
         // after the clear).
