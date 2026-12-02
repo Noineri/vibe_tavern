@@ -21,8 +21,6 @@ import type { AgentController } from "./use-agent-controller.js";
 import type { CopilotContextController } from "../../../hooks/use-copilot-context.js";
 import type { MentionAutocompleteItem } from "../mention-autocomplete-query.js";
 import { AgentChatHeader } from "./AgentChatHeader.js";
-import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
-import { PlanUsageStatusForProfile } from "../../chat/plan-usage-status.js";
 import { SidechatSearch } from "./SidechatSearch.js";
 import { useSidechatSearch } from "./use-sidechat-search.js";
 import { agentFeedSessionKey, type UseAgentFeedResult } from "./use-agent-feed.js";
@@ -469,8 +467,6 @@ export function AgentChatPane({
               itself when nothing is pending for this thread and in the
               sidechat — no kind-switch here. */}
           <AgentPendingStrip kind={kind} threadId={threadId} />
-          {kind === SIDECHAT_AGENT_KIND && <PlanUsageStatusForProfile profileId={providerProfileId} modelId={model} stacked={isMobile}
-            className={isMobile ? "shrink-0 px-3 pt-2" : "shrink-0 px-4 pt-2"} />}
           {isMobile ? (
             <AgentMobileInputArea
               contentAdapter={contentAdapter}

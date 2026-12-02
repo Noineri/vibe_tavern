@@ -40,7 +40,7 @@ let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
 let cleanup: typeof import("@testing-library/react").cleanup;
-import type { CoauthorModule } from "@vibe-tavern/api-contracts";
+import type { CoauthorModule, ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { useChatStore } from "../../stores/chat-store.js";
 import { useProviderStore } from "../../stores/provider-store.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
@@ -219,7 +219,7 @@ describe("CoauthorInputArea", () => {
 });
 
 for (const width of [1280, 320]) {
-  it(`shows the Co-Author binding's plan status, not the RP active profile, at width ${width}`, async () => {
+  it(`keeps the Co-Author draft and model control without a plan status row at width ${width}`, async () => {
     seedReady();
     browser.happyDOM.setWindowSize({ width });
     const rp = wireProviderProfile({ id: "rp_plan", isActive: true, defaultModel: "rp-model", authorization: {
@@ -228,23 +228,32 @@ for (const width of [1280, 320]) {
     const author = wireProviderProfile({ id: "p1", defaultModel: "author-model", authorization: {
       authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: "author_account" }, displayLabel: "Author account", email: null, readiness: "ready",
     } });
-    useProviderDataStore.getState().setProfiles([rp, author]);
-    const read = spyOn(providerApi, "getProviderOAuthStatus").mockResolvedValue({
-      capabilities: { directSignIn: true, localHelper: true, headlessPairing: false }, accounts: [
+    const status: ProviderOAuthStatus = {
+      localAdmin: true, capabilities: { directSignIn: true, localHelper: true, headlessPairing: false }, accounts: [
         { accountId: "rp_account", displayLabel: "RP account", email: null, readiness: "ready", backgroundConsent: false, welcomeAcknowledged: true },
-        { accountId: "author_account", displayLabel: "Author account", email: null, readiness: "needs_sign_in", backgroundConsent: false, welcomeAcknowledged: true },
+        { accountId: "author_account", displayLabel: "Author account", email: null, readiness: "ready", backgroundConsent: false, welcomeAcknowledged: true },
       ], links: [],
-    });
+    };
+    useProviderDataStore.setState({ profiles: [rp, author], oauthStatus: status });
+    const read = spyOn(providerApi, "getProviderOAuthStatus").mockResolvedValue(status);
     spies.push(read);
     const view = render(<CoauthorInputArea />);
-    expect(await view.findByText("provider_plan_needs_sign_in")).toBeDefined();
+    await view.findByText("Default Co-Author");
     expect(view.queryByText("provider_plan_using")).toBeNull();
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
+    fireEvent.change(view.getByTestId("coauthor-input-textarea"), { target: { value: "Kept draft" } });
+    act(() => useProviderDataStore.getState().setOAuthStatus({
+      ...status, accounts: status.accounts.map((account) => account.accountId === "author_account" ? { ...account, readiness: "needs_sign_in" } : account),
+    }));
+    expect(view.queryByText("provider_plan_needs_sign_in")).toBeNull();
     act(() => useProviderDataStore.getState().setProfiles([rp, {
       ...author, authorization: { authKind: "api_key" }, cachedModels: { cachedAt: "2026-01-01T00:00:00.000Z", models: [{ id: "author-model", label: "Author model" }] },
     }]));
-    expect(view.queryByText("provider_plan_needs_sign_in")).toBeNull();
-    expect(view.queryByText("provider_plan_using")).toBeNull();
+    expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
+    expect(view.getByTestId("coauthor-favorites-pill").hasAttribute("disabled")).toBe(false);
+    expect(view.getByDisplayValue("Kept draft")).toBeDefined();
+    expect(handleSend).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
   });
 }
 

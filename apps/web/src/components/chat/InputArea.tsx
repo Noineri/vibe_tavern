@@ -19,7 +19,6 @@ import { DictationButton } from "./DictationButton.js";
 import { VoiceMessageButton } from "./VoiceMessageButton.js";
 import { MobileInputArea } from "./MobileInputArea.js";
 import { QuotaIndicator } from "./QuotaIndicator.js";
-import { PlanUsageStatus } from "./plan-usage-status.js";
 import { useInputArea } from "./use-input-area.js";
 
 export function InputArea() {
@@ -79,7 +78,6 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
             capability AND the active preset's opt-in toggle. */}
         {data.attachmentVisionWarning && <AttachmentVisionWarning />}
         {data.attachmentOverflow?.overflow && <AttachmentOverflowWarning {...data.attachmentOverflow} />}
-        <PlanUsageStatus profile={profile} modelId={profile?.defaultModel} className="mb-1.5" />
         <div className="relative rounded-lg border border-border bg-input-bg transition-colors duration-150 focus-within:border-border2">
           {showGenerateMore && (
             <div className="absolute right-2 top-2 z-20">

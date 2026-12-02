@@ -18,13 +18,16 @@
  *
  * Runner: bun:test + happy-dom (per-file process via scripts/test-web.ts).
  */
-import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import type { ReactNode } from "react";
 import type { Attachment } from "@vibe-tavern/domain";
 import { estimateAttachmentOverflow } from "../../hooks/attachment-overflow.js";
 import { useImageRouteWarning } from "../../hooks/use-image-route-warning.js";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
+import { wireProviderProfile } from "../../../test/wire-fixtures.js";
+import type { ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
+import type { ProviderProfileRecord } from "../../api/types.js";
 
 useDomEnv();
 
@@ -60,12 +63,12 @@ mock.module("./use-input-area.js", () => ({
 
 /** Minimal fake of the useInputArea controller seam — only the fields the
  * desktop surface reads. All callbacks are inert spies. */
-function makeFakeData() {
+function makeFakeData(activeProviderProfile: ProviderProfileRecord | null = null) {
   return {
     t: (k: string) => k,
     chat: { handleSend: mock(), handleCancelGeneration: mock() },
     character: { handleSetChatPersona: mock() },
-    provider: { activeProviderProfile: null, handleSelectFavoriteProviderModel: mock() },
+    provider: { activeProviderProfile, handleSelectFavoriteProviderModel: mock() },
     draft: "",
     setDraft: mock(),
     isSending: false,
@@ -139,6 +142,38 @@ describe("InputArea attachment overflow warning (CA-1e)", () => {
 beforeEach(() => {
   fakeData = makeFakeData();
   usePerSendPrefillStore.getState().clear();
+});
+
+it("a plan-bound RP composer does not show a persistent status or Usage link", async () => {
+  const { act } = await import("@testing-library/react");
+  const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
+  const providerApi = await import("../../api/provider-api.js");
+  const original = useProviderDataStore.getState();
+  const status: ProviderOAuthStatus = {
+    localAdmin: true, capabilities: { directSignIn: true, localHelper: true, headlessPairing: false }, links: [],
+    accounts: [{ accountId: "rp_account", displayLabel: "RP account", email: null, readiness: "ready", backgroundConsent: false, welcomeAcknowledged: true }],
+  };
+  const reply = Promise.resolve(status);
+  const read = spyOn(providerApi, "getProviderOAuthStatus").mockReturnValue(reply);
+  const profile = wireProviderProfile({ id: "rp_plan", defaultModel: "rp-model", authorization: {
+    authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: "rp_account" }, displayLabel: "RP account", email: null, readiness: "ready",
+  } });
+  useProviderDataStore.getState().setOAuthStatus(status);
+  fakeData = makeFakeData(profile);
+  fakeData.activeModelId = "rp-model";
+  fakeData.draft = "Kept draft";
+  const view = render(<InputArea />);
+  try {
+    await act(async () => { await reply; });
+    expect(view.queryByText("provider_plan_using")).toBeNull();
+    expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
+    expect(view.getByDisplayValue("Kept draft")).toBeDefined();
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    read.mockRestore();
+    useProviderDataStore.setState(original, true);
+  }
 });
 
 describe("InputArea — per-send prefill chip + bubble (LS-8)", () => {

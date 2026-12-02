@@ -17,7 +17,7 @@ import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { useDomEnv } from "../../../../test/dom-env.js";
 import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
-import type { ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
+import type { ExperienceCopilotMessageWire, ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import { useAgentPendingReviewStore } from "../../../stores/agent-pending-review-store.js";
 import type { AgentController } from "./use-agent-controller.js";
@@ -329,36 +329,41 @@ beforeEach(() => {
 afterAll(() => useAgentPendingReviewStore.setState({ summariesByThread: {} }));
 
 for (const isMobile of [false, true]) {
-  it(`puts the Sidechat dispatch binding's plan source above the ${isMobile ? "phone" : "desktop"} composer`, async () => {
+  it(`keeps the Sidechat binding and draft without a plan row in the ${isMobile ? "phone" : "desktop"} composer`, async () => {
     await import("../../chat/sidechat/sidechat-host.js");
     const { useProviderDataStore } = await import("../../../stores/provider-data-store.js");
     const providerApi = await import("../../../api/provider-api.js");
     const original = useProviderDataStore.getState();
     const rp = wireProviderProfile({ id: "rp_key", isActive: true, authorization: { authKind: "api_key" } });
-    const sidechat = wireProviderProfile({ id: "sidechat_plan", defaultModel: "plan-model", cachedModels: {
+    const sidechat = wireProviderProfile({ id: "sidechat_plan", name: "Sidechat profile", defaultModel: "plan-model", cachedModels: {
       cachedAt: "2026-01-01T00:00:00.000Z", models: [{ id: "plan-model", label: "Plan model", capabilities: { tools: true } }],
     }, authorization: { authKind: "chatgpt_plan", planBinding: { kind: "helper", linkId: "sidechat_link" }, displayLabel: "Sidechat helper", readiness: "ready" } });
-    useProviderDataStore.setState({ profiles: [rp, sidechat], oauthStatus: null, copilotFavoritesByProfile: { [sidechat.id]: [] } });
-    const read = spyOn(providerApi, "getProviderOAuthStatus").mockResolvedValue({
-      capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, accounts: [],
+    const status: ProviderOAuthStatus = {
+      localAdmin: true, capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, accounts: [],
       links: [{ linkId: "sidechat_link", displayLabel: "Sidechat helper", readiness: "ready", backgroundConsent: false }],
-    });
+    };
+    useProviderDataStore.setState({ profiles: [rp, sidechat], oauthStatus: status, copilotFavoritesByProfile: { [sidechat.id]: [] } });
+    const reply = Promise.resolve(status);
+    const read = spyOn(providerApi, "getProviderOAuthStatus").mockReturnValue(reply);
     let cleanupPane: (() => void) | undefined;
     try {
       const view = renderPane({ kind: SIDECHAT_AGENT_KIND, isMobile, providerProfileId: sidechat.id, model: "plan-model" });
       cleanupPane = view.unmount;
-      const usage = await view.findByRole("link", { name: "provider_plan_manage_usage" });
-      expect(usage.getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+      await act(async () => { await reply; });
+      expect(view.queryByText("provider_plan_using")).toBeNull();
+      expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
+      expect(view.getByTestId("copilot-provider-pill").textContent).toContain("Sidechat profile");
       const draft = view.getByTestId("copilot-chat-input") as HTMLTextAreaElement;
       fireEvent.change(draft, { target: { value: "Kept draft" } });
       act(() => useProviderDataStore.getState().setProfiles([rp, { ...sidechat, authorization: { authKind: "api_key" } }]));
       expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
       expect(draft.value).toBe("Kept draft");
       expect(view.ctrl.handleSend).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
     } finally {
       cleanupPane?.();
       read.mockRestore();
-      useProviderDataStore.setState(original);
+      useProviderDataStore.setState(original, true);
     }
   });
 }
