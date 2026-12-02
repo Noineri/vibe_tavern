@@ -29,7 +29,6 @@
 	"provider_plan_authorization": "Authorization",
 	"provider_plan_api_key": "API key",
 	"provider_plan_chatgpt": "ChatGPT plan",
-	"provider_plan_using": "Using ChatGPT plan",
 	"provider_plan_configuration_hint": "ChatGPT plan always uses streaming Responses. Sampling controls and response length limits are kept in this profile but are not sent with plan requests.",
 	"provider_plan_account": "ChatGPT account",
 	"provider_plan_helper": "Local helper",

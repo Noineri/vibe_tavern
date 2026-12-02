@@ -13,7 +13,6 @@
 import { useState } from "react";
 import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import type { FavoriteProviderModelRecord, ProviderProfileRecord } from "../../api/types.js";
-import { PlanUsageStatus } from "./plan-usage-status.js";
 import { useT } from "../../i18n/context.js";
 import { useProviderQuotaDisplay } from "../../hooks/use-provider-quota-display.js";
 import { cn } from "../../lib/cn.js";
@@ -46,7 +45,7 @@ export interface MobileModelSheetProps {
   open: boolean;
   onClose: () => void;
   context: ModelSheetContext;
-  /** The active model source; the key-quota and plan states are separate. */
+  /** The active model source. Only API-key profiles can show provider quota. */
   providerProfile: Pick<ProviderProfileRecord, "id" | "name" | "authorization"> | null;
   favoriteModels: FavoriteProviderModelRecord[];
   activeModelId: string | null;
@@ -91,7 +90,6 @@ function MobileModelSheetBody({ onClose, context, providerProfile, favoriteModel
           repoints. */}
       <ScrollArea scrollbarSize="thin" className="max-h-[70vh]">
         <ContextCard context={context} />
-        <PlanUsageStatus profile={providerProfile} modelId={activeModelId} stacked onRecoveryOpen={onClose} className="mx-3.5 mb-2.5 rounded-xl bg-s2 px-3 py-2.5" />
         {showQuota && (
           <div className="mx-3.5 mb-2.5 rounded-xl bg-s2 px-3 py-2.5">
             <div className="mb-1.5 flex items-baseline justify-between gap-3 text-[calc(var(--ui-fs)-1px)]">

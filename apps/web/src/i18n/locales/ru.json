@@ -29,7 +29,6 @@
 	"provider_plan_authorization": "Авторизация",
 	"provider_plan_api_key": "API-ключ",
 	"provider_plan_chatgpt": "План ChatGPT",
-	"provider_plan_using": "Используется план ChatGPT",
 	"provider_plan_configuration_hint": "План ChatGPT всегда использует потоковый режим Responses. Настройки сэмплинга и ограничения длины ответа сохраняются в профиле, но не передаются в запросах через план.",
 	"provider_plan_account": "Аккаунт ChatGPT",
 	"provider_plan_helper": "Локальный помощник",

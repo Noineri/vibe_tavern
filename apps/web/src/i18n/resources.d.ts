@@ -2821,7 +2821,6 @@ export default interface Resources {
     "provider_plan_terms": "Sign in with ChatGPT terms",
     "provider_plan_unavailable": "Connection status is unavailable.",
     "provider_plan_usage_limit": "The ChatGPT plan usage limit was reached.",
-    "provider_plan_using": "Using ChatGPT plan",
     "provider_plan_vault_unavailable": "Vibe Tavern could not access private credential storage on this device.",
     "provider_plan_waiting": "Finish signing in with OpenAI in your browser, then return here.",
     "provider_plan_welcome_acknowledge": "Got it",
