@@ -231,6 +231,12 @@ export {
   type ProviderOAuthFlowStatus, type ProviderOAuthLinkSummary, type ProviderOAuthLoginRequest,
   type ProviderOAuthLoginResponse, type ProviderOAuthSignOutResponse, type ProviderOAuthStatus, type ProviderOAuthWelcomeResponse,
 } from "./provider-oauth-schema.js";
+export {
+  SIWC_HELPER_PROTOCOL_VERSION, SIWC_HELPER_SOCKET_PATH, SIWC_HELPER_MAX_FRAME_BYTES,
+  decodeSiwcHelperFrame, siwcHelperPortSchema, siwcHelperCodeSchema,
+  siwcHelperCommandSchema, siwcHelperEventSchema, siwcHelperResponsesBodySchema, siwcHelperResponseEventSchema,
+  type SiwcHelperCommand, type SiwcHelperEvent, type SiwcHelperResponsesBody, type SiwcHelperFailure, type SiwcHelperResponseEvent,
+} from "./provider-helper-schema.js";
 export { reorderTtsProfilesSchema } from "./tts-schema.js";
 export { reorderSttProfilesSchema } from "./stt-schema.js";
 export { reorderImageGenProfilesSchema } from "./image-gen-schema.js";
