@@ -9,7 +9,7 @@ import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../do
 import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
 import { createOpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { createOpenAiPlanCatalog, getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../../domain/providers/siwc/openai-plan-models.js";
-import { createProviderOAuthVault, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
+import { createProviderOAuthVault, type ProviderOAuthCredentialRecord, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
@@ -58,7 +58,12 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
   const vault = deps.vault ?? createProviderOAuthVault(deps.dataDir);
   const clock = deps.clock ?? (() => Date.now());
   const fetchSeam = deps.fetch ?? globalFetchSeam();
-  const tokens = createOpenAiPlanTokenManager({ vault, clock, fetch: fetchSeam, delay: timerDelay });
+  const authorizeCredential = async (credential: ProviderOAuthCredentialRecord): Promise<boolean> => {
+    const row = await oauth.getRegistration(credential.registrationId);
+    return row !== null && row.signedOutAt === null && row.issuer === credential.issuer
+      && row.subject === credential.subject && row.clientId === credential.clientId;
+  };
+  const tokens = createOpenAiPlanTokenManager({ vault, authorizeCredential, clock, fetch: fetchSeam, delay: timerDelay });
   const flows = createOpenAiPlanOAuthFlowManager({
     vault, clock, fetch: fetchSeam,
     // Re-login facts: the retained issued client ID and subject, regardless
@@ -88,7 +93,7 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
     },
   });
   const accountOps = createProviderOAuthAccountService({
-    vault, tokens,
+    vault, tokens, authorizeCredential,
     listRegistrations: async () => (await oauth.listRegistrations()).map((row) => ({
       accountId: row.id,
       email: row.email,

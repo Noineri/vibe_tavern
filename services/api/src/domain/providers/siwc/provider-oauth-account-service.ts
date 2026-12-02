@@ -118,6 +118,7 @@ export interface ProviderOAuthSignOutPreview {
 
 export interface ProviderOAuthAccountDeps {
   readonly vault: ProviderOAuthVault;
+  readonly authorizeCredential?: (record: ProviderOAuthCredentialRecord) => Promise<boolean>;
   /** Owns the per-account serialization; sign-out runs inside its queue. */
   readonly tokens: OpenAiPlanTokenManager;
   /** Token-free registration facts, in picker order (store insertion order). */
@@ -173,6 +174,7 @@ export function createProviderOAuthAccountService(deps: ProviderOAuthAccountDeps
     let stored: ProviderOAuthCredentialRecord | null;
     try {
       stored = await deps.vault.read(entry.accountId);
+      if (stored && deps.authorizeCredential && !(await deps.authorizeCredential(stored))) return "needs_sign_in";
     } catch {
       return "needs_sign_in";
     }
@@ -210,22 +212,23 @@ export function createProviderOAuthAccountService(deps: ProviderOAuthAccountDeps
       // in-flight refresh finishes first, so the revocation always names the
       // token actually stored, and no refresh can start mid-sign-out.
       return deps.tokens.runExclusively(accountId, async (): Promise<ProviderOAuthSignOutResponse> => {
-        // 1. Stop this account's use: abort its in-flight plan calls/links.
+        // Stop new use durably before remote I/O or removing the credential.
+        // A vault failure during sign-out must not leave a usable bearer.
         calls.abortAllFor(accountId);
-        // 2. Bounded remote revocation with the issued client id.
+        await deps.markRegistrationSignedOut(accountId);
+        // Bounded remote revocation with the issued client id.
         const stored = await readStoredCredential(accountId);
         let revocation: OpenAiPlanRevocation = "unconfirmed";
         if (stored !== null && stored.refreshToken !== null) {
           revocation = await deps.tokens.revoke(stored);
         }
-        // 3. Clear the local tokens; 4. retain the registration, marked.
+        // Clear the local tokens; retain the marked registration.
         try {
           await deps.vault.remove(accountId);
         } catch (error) {
           if (error instanceof ProviderOAuthVaultError) throw new ProviderOAuthAccountError("vault_unavailable");
           throw error;
         }
-        await deps.markRegistrationSignedOut(accountId);
         return { status: "signed_out", revocation };
       });
     },

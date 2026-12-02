@@ -66,6 +66,7 @@ export const OPENAI_PLAN_RESPONSES_OMITTED_FIELDS = [
  * misuse (a request that is not the pinned JSON Responses POST). */
 export type OpenAiPlanInvocationFailureReason =
   | "needs_sign_in"
+  | "permission_required"
   | "terminal_grant"
   | "transient"
   | "invalid_client"
@@ -75,6 +76,7 @@ export type OpenAiPlanInvocationFailureReason =
 
 const ERROR_MESSAGES: Record<OpenAiPlanInvocationFailureReason, string> = {
   needs_sign_in: "This ChatGPT account needs a fresh sign-in before it can run plan requests.",
+  permission_required: "This ChatGPT account has not granted ChatGPT plan usage.",
   terminal_grant: "This ChatGPT account's plan authorization is no longer usable; sign in again.",
   transient: "The ChatGPT plan token service is temporarily unavailable; try again.",
   invalid_client: "This Vibe Tavern installation's OpenAI registration is misconfigured.",

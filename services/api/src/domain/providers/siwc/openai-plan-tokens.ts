@@ -41,7 +41,7 @@
  */
 
 import { z } from "zod";
-import { CHATGPT_PLAN_ENDPOINT, isProviderPlanBindingId } from "@vibe-tavern/domain";
+import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE, isProviderPlanBindingId } from "@vibe-tavern/domain";
 import {
   fetchOpenIdConfiguration, PROVIDER_FETCH_TIMEOUT_MS, SIWC_TOKEN_ENDPOINT, type OpenIdConfiguration,
 } from "./oidc-discovery.js";
@@ -63,6 +63,7 @@ export const REVOCATION_BACKOFF_MS = 1_000;
  * configuration defect; `vault_unavailable` is local storage. */
 export type OpenAiPlanTokenFailure =
   | "needs_sign_in"
+  | "permission_required"
   | "terminal_grant"
   | "transient"
   | "invalid_client"
@@ -76,6 +77,8 @@ export type OpenAiPlanRevocation = "confirmed" | "unconfirmed";
 
 export interface OpenAiPlanTokenDeps {
   readonly vault: ProviderOAuthVault;
+  /** Production binds the protected record to its live, exact registration. */
+  readonly authorizeCredential?: (record: ProviderOAuthCredentialRecord) => Promise<boolean>;
   /** Epoch milliseconds; owns expiry and hint comparisons. */
   readonly clock: () => number;
   /** All OpenAI token/revocation/discovery traffic goes through this seam. */
@@ -141,6 +144,12 @@ function parseEarliestRefreshAt(value: unknown, nowMs: number): number | null {
     if (Number.isFinite(fromString)) parsedMs = fromString;
   }
   return parsedMs !== null && parsedMs > nowMs ? parsedMs : null;
+}
+
+function usablePlanBearer(credential: ProviderOAuthCredentialRecord): OpenAiPlanTokenOutcome {
+  return credential.scopes.includes(SIWC_DIRECT_SCOPE)
+    ? { ok: true, accessToken: credential.accessToken }
+    : { ok: false, reason: "permission_required" };
 }
 
 export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiPlanTokenManager {
@@ -215,17 +224,16 @@ export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiP
     } catch {
       return { ok: false, reason: "transient" };
     }
-    // A present-but-empty or invalid scope string is an anomaly, not a grant
-    // change (scope was omitted from the request); only a parsed, non-empty
-    // list updates the stored scopes.
-    const granted = parsed.scope === undefined ? null : parseGrantedScopes(parsed.scope);
+    // An omitted OAuth scope retains the grant. An explicitly returned scope
+    // replaces it, even when empty: never assume permission was retained.
+    const granted = parsed.scope === undefined ? stored.scopes : parseGrantedScopes(parsed.scope);
     const rotated: ProviderOAuthCredentialRecord = {
       ...stored,
       accessToken: parsed.access_token,
       refreshToken: parsed.refresh_token,
       idToken: parsed.id_token ?? stored.idToken,
       expiresAt: new Date(deps.clock() + parsed.expires_in * 1000).toISOString(),
-      scopes: granted !== null && granted.length > 0 ? granted : stored.scopes,
+      scopes: granted,
     };
     try {
       await deps.vault.save(rotated);
@@ -239,7 +247,7 @@ export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiP
     } else {
       earliestRefreshHints.delete(accountId);
     }
-    return { ok: true, accessToken: parsed.access_token };
+    return usablePlanBearer(rotated);
   }
 
   return {
@@ -249,13 +257,18 @@ export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiP
         let stored: ProviderOAuthCredentialRecord | null;
         try {
           stored = await deps.vault.read(accountId);
+          if (stored === null || stored.registrationId !== accountId ||
+            (deps.authorizeCredential && !(await deps.authorizeCredential(stored)))) {
+            return { ok: false, reason: "needs_sign_in" };
+          }
         } catch {
           return { ok: false, reason: "vault_unavailable" };
         }
-        if (stored === null) return { ok: false, reason: "needs_sign_in" };
+        const bearer = usablePlanBearer(stored);
+        if (!bearer.ok) return bearer;
         const expiresAtMs = Date.parse(stored.expiresAt);
         if (Number.isFinite(expiresAtMs) && expiresAtMs > deps.clock() + TOKEN_REFRESH_MARGIN_MS) {
-          return { ok: true, accessToken: stored.accessToken };
+          return bearer;
         }
         return refreshCredential(accountId, stored);
       });

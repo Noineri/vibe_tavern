@@ -55,7 +55,7 @@ import {
   PROVIDER_PLAN_BINDING_KIND,
   type StoredProviderProfileRecord,
 } from "@vibe-tavern/domain";
-import { createStoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, ProviderOAuthStore } from "@vibe-tavern/db";
 import { OpenAiPlanInvocationError, createOpenAiPlanInvocation } from "../src/domain/providers/siwc/openai-plan-invocation.js";
 import type { OpenAiPlanTokenOutcome } from "../src/domain/providers/siwc/openai-plan-tokens.js";
 import type { AccountPlanCallRegistry } from "../src/domain/providers/siwc/provider-oauth-account-service.js";
@@ -597,6 +597,11 @@ it("the runtime composition installs the plan transport; an executor call with n
     { preconnect: globalThis.fetch.preconnect },
   ) as typeof fetch;
 
+  const oauth = new ProviderOAuthStore(container.db);
+  await oauth.saveRegistration({
+    id: ACCOUNT_ID, issuer: credential.issuer, subject: credential.subject, clientId: credential.clientId,
+    email: null, displayLabel: "Fixture account",
+  });
   const adapter = createProviderOAuthAdapter({ stores: container, dataDir: root, vault, fetch: openaiFetch });
   try {
     expect(getActiveOpenAiPlanInvocation()).toBeDefined();
@@ -609,6 +614,9 @@ it("the runtime composition installs the plan transport; an executor call with n
     expect(requests).toHaveLength(1);
     expect(requests[0].url).toBe(`${CHATGPT_PLAN_ENDPOINT}/responses`);
     expect(requests[0].headers.get("authorization")).toBe("Bearer vt-vault-access-token");
+    await oauth.markRegistrationSignedOut(ACCOUNT_ID);
+    await expect(nonstreamingProviderExecute(planInput())).rejects.toMatchObject({ category: "plan_authorization" });
+    expect(requests).toHaveLength(1);
     expect(openaiTraffic).toEqual([]);
   } finally {
     await adapter.dispose();

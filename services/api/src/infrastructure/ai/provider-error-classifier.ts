@@ -220,6 +220,7 @@ const PLAN_CATEGORY_BY_PROVIDER_CODE: Record<string, ProviderPlanErrorCategory> 
  * request-shape bug. */
 const PLAN_CATEGORY_BY_INVOCATION_REASON: Record<OpenAiPlanInvocationFailureReason, ProviderPlanErrorCategory | undefined> = {
   needs_sign_in: "plan_authorization",
+  permission_required: "plan_consent_required",
   terminal_grant: "plan_authorization",
   transient: "plan_provider_unavailable",
   invalid_client: undefined,

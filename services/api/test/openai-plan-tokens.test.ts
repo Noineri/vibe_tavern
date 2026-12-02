@@ -184,7 +184,11 @@ let activeHarness: Harness | null = null;
 
 afterEach(() => { activeHarness = null; });
 
-async function createHarness(options: { vault?: ProviderOAuthVault; realVault?: boolean } = {}): Promise<Harness> {
+async function createHarness(options: {
+  vault?: ProviderOAuthVault;
+  realVault?: boolean;
+  authorizeCredential?: (record: ProviderOAuthCredentialRecord) => Promise<boolean>;
+} = {}): Promise<Harness> {
   const vault = options.vault ?? (options.realVault === true
     ? createProviderOAuthVault(await mkdtemp(join(tmpdir(), "vt-siwc-tokens-")))
     : createMemoryVault());
@@ -198,6 +202,8 @@ async function createHarness(options: { vault?: ProviderOAuthVault; realVault?: 
   const linkQueries: string[] = [];
   const tokens = createOpenAiPlanTokenManager({
     vault,
+    authorizeCredential: async (record) => registrations.get(record.registrationId)?.signedOut !== true
+      && (await options.authorizeCredential?.(record) ?? true),
     clock: () => now,
     fetch: provider.fetchFn,
     delay: async (ms) => { delays.push(ms); },
@@ -206,7 +212,11 @@ async function createHarness(options: { vault?: ProviderOAuthVault; realVault?: 
     vault,
     tokens,
     listRegistrations: async () => [...registrations.values()],
-    markRegistrationSignedOut: async (accountId) => { marksSignedOut.push(accountId); },
+    markRegistrationSignedOut: async (accountId) => {
+      marksSignedOut.push(accountId);
+      const row = registrations.get(accountId);
+      if (row) registrations.set(accountId, { ...row, signedOut: true, backgroundConsent: false });
+    },
     countAccountProfiles: async (accountId) => { profileQueries.push(accountId); return profileCounts.get(accountId) ?? 0; },
     countAccountLinks: async (accountId) => { linkQueries.push(accountId); return 0; },
   });
@@ -252,6 +262,27 @@ describe("OpenAI ChatGPT-plan token lifecycle", () => {
     expect(stored.idToken).toBe("id-rotated-1");
     expect(stored.scopes).toEqual([...SIWC_SCOPES]);
     expect(stored.expiresAt).toBe(new Date(NOW + 3_600_000).toISOString());
+  });
+
+  test("does not materialize a plan bearer or refresh an identity-only grant", async () => {
+    const h = await createHarness();
+    for (const expiresAt of [credential().expiresAt, new Date(NOW + 30_000).toISOString()]) {
+      await h.vault.save(credential({ scopes: ["openid"], expiresAt }));
+      expect(await h.tokens.getAccessToken(ACCOUNT)).toEqual({ ok: false, reason: "permission_required" });
+    }
+    expect(h.provider.refreshCalls).toHaveLength(0);
+  });
+
+  test.each(["openid", ""])("persists a rotated grant but never uses it without the direct scope (%j)", async (scope) => {
+    const h = await createHarness();
+    await h.vault.save(credential({ expiresAt: new Date(NOW + 30_000).toISOString() }));
+    h.provider.onRefresh(() => jsonResponse({
+      access_token: "access-narrowed", refresh_token: "refresh-narrowed", expires_in: 3600, scope,
+    }));
+    expect(await h.tokens.getAccessToken(ACCOUNT)).toEqual({ ok: false, reason: "permission_required" });
+    expect((await h.vault.read(ACCOUNT))?.refreshToken === "refresh-narrowed").toBe(true);
+    expect(await h.tokens.getAccessToken(ACCOUNT)).toEqual({ ok: false, reason: "permission_required" });
+    expect(h.provider.refreshCalls).toHaveLength(1);
   });
 
   test("serializes concurrent refreshes into exactly one provider call", async () => {
@@ -529,6 +560,24 @@ describe("provider-oauth-account-service", () => {
     expect(h.provider.revocationCalls[0]?.get("token")).toBe("refresh-rotated-1");
     expect(await h.vault.read(ACCOUNT)).toBeNull();
     expect(h.marksSignedOut).toEqual([ACCOUNT]);
+  });
+
+  test("does not materialize credentials outside their live registration", async () => {
+    const h = await createHarness({ authorizeCredential: async (record) => record.clientId === "oaiapp_expected" });
+    await h.vault.save(credential());
+    expect(await h.tokens.getAccessToken(ACCOUNT)).toEqual({ ok: false, reason: "needs_sign_in" });
+    expect(h.provider.refreshCalls).toHaveLength(0);
+  });
+
+  test("disables account use even if sign-out cannot remove its local record", async () => {
+    const vault = createMemoryVault();
+    const h = await createHarness({ vault: { ...vault, remove: async () => { throw new ProviderOAuthVaultError("storage_unavailable"); } } });
+    h.registrations.set(ACCOUNT, registration(ACCOUNT));
+    await h.vault.save(credential());
+    await expect(h.service.signOut(ACCOUNT)).rejects.toMatchObject({ code: "vault_unavailable" });
+    expect((await h.vault.read(ACCOUNT)) !== null).toBe(true);
+    expect(await h.tokens.getAccessToken(ACCOUNT)).toEqual({ ok: false, reason: "needs_sign_in" });
+    expect((await h.service.listAccounts())[0]?.readiness).toBe("needs_sign_in");
   });
 
   test("refuses new token use after sign-out while same-email accounts stay isolated", async () => {
