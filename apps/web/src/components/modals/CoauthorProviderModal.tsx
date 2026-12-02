@@ -15,6 +15,7 @@ import { MasterDetailModal } from "../shared/MasterDetailModal.js";
 import { ProviderProfileList } from "../settings/provider/ProviderProfileList.js";
 import { CoauthorModelSelector } from "../settings/provider/CoauthorModelSelector.js";
 import { ProviderSamplerPanel } from "../settings/provider/ProviderSamplerPanel.js";
+import { ProviderPlanTuning } from "../settings/provider/provider-plan-tuning.js";
 import { ProviderTestHelloButton } from "../settings/provider/ProviderTestHelloButton.js";
 import { SearchInput } from "../shared/SearchInput.js";
 import { cn } from "../../lib/cn.js";
@@ -85,34 +86,33 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
   const favorites = selectedProfileId ? favoritesByProfile[selectedProfileId] ?? [] : [];
   const planAuth = selectedProfile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? selectedProfile.authorization : null;
   const overview = useProviderOAuthStatus(isOpen && planAuth !== null);
-  const source = resolveProviderPlanSource(overview.status, planAuth?.planBinding);
+  const source = overview.readError ? null : resolveProviderPlanSource(overview.status, planAuth?.planBinding);
   const readyForPlan = !planAuth || source?.readiness === "ready";
-  const currentPlanReady = () => !planAuth || resolveProviderPlanSource(useProviderDataStore.getState().oauthStatus, planAuth.planBinding)?.readiness === "ready";
+  const currentPlanReady = () => !planAuth || (readyForPlan && resolveProviderPlanSource(useProviderDataStore.getState().oauthStatus, planAuth.planBinding)?.readiness === "ready");
 
   useEffect(() => {
     if (selectedProfileId) void loadFavoriteModelsAction(selectedProfileId, MODEL_FAVORITE_SCOPE.coauthor);
   }, [selectedProfileId]);
 
+  const { id: savedId, providerPreset: savedPreset, defaultModel: savedDefault } = selectedProfile ?? {};
   useEffect(() => {
-    if (!selectedProfile) {
-      setForm(null);
-      setBaseline(null);
-      return;
-    }
-    let cancelled = false;
     setForm(null);
     setBaseline(null);
-    void loadCoauthorConnectionSettingsAction(selectedProfile.id).then((row) => {
+    if (!savedId || !savedPreset) return;
+    let cancelled = false;
+    void loadCoauthorConnectionSettingsAction(savedId).then((row) => {
       if (cancelled) return;
-      const next = toCoauthorForm(selectedProfile.providerPreset, row?.modelName ?? selectedProfile.defaultModel, row?.settings);
+      const next = toCoauthorForm(savedPreset, row?.modelName ?? savedDefault ?? null, row?.settings);
       setForm(next);
       setBaseline(next);
     });
     return () => { cancelled = true; };
-  }, [selectedProfile]);
+    // A model cache refresh is not a change to the settings draft's seed.
+  }, [savedId, savedPreset, savedDefault, planAuth?.authKind]);
 
   const canSelectResponses = selectedProfile ? canUseCoauthorResponsesTransport(selectedProfile.providerPreset) : false;
-  const selectedTransport = selectedProfile ? transportByProfile[selectedProfile.id] ?? selectedProfile.coauthorTransport ?? COAUTHOR_TRANSPORT.chatCompletions : COAUTHOR_TRANSPORT.chatCompletions;
+  const selectedTransport = planAuth ? COAUTHOR_TRANSPORT.responses
+    : transportByProfile[selectedProfileId ?? ""] ?? selectedProfile?.coauthorTransport ?? COAUTHOR_TRANSPORT.chatCompletions;
   const selectedPreset = selectedProfile ? PROVIDER_PRESETS.find((preset) => preset.id === selectedProfile.providerPreset) : undefined;
   const samplerCapabilities = selectedProfile ? { samplers: resolveSamplerCapabilities(selectedProfile.providerPreset, selectedPreset?.type ?? PROVIDER_TYPE.openaiCompat) } : undefined;
   useEffect(() => {
@@ -160,7 +160,7 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
     setTestResult(null);
   }
   async function handleTransportChange(transport: CoauthorTransport) {
-    if (!selectedProfile || transport === selectedTransport) return;
+    if (!selectedProfile || planAuth || transport === selectedTransport) return;
     const profileId = selectedProfile.id;
     setTransportByProfile((current) => ({ ...current, [profileId]: transport }));
     setTransportSaving(true);
@@ -208,10 +208,11 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
     headerActions={<button type="button" className="font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t3 transition-colors hover:text-t1" onClick={() => { onClose(); onOpenProviderModal(); }}>{t("coauthor.provider.manage_connections")}</button>}
     masterContent={() => <ProviderProfileList profiles={coauthorProfiles} filteredProfiles={filteredProfiles} editingId={selectedProfileId} activeProfileId={binding.profileId} profileSearch={profileSearch} onProfileSearchChange={setProfileSearch} onSelectProfile={handleSelectProfile} onReorder={(updates) => reorderCoauthorProviderProfilesAction(updates)} selectionOnly />}
     detailContent={!selectedProfile ? <div className="flex h-full items-center justify-center font-ui text-[calc(var(--ui-fs)-1px)] text-t3">{profiles.length === 0 ? t("coauthor.provider.no_profiles") : t("coauthor.provider.select_profile")}</div> : <div className="flex min-h-full flex-col gap-4">
-      <div className="shrink-0 rounded-lg border border-border bg-s2 px-4 py-3"><div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{selectedProfile.name}</div><div className="mt-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{selectedProfile.endpoint}</div></div>
+      <div className="shrink-0 rounded-lg border border-border bg-s2 px-4 py-3"><div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{selectedProfile.name}</div><div className="mt-0.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{planAuth ? t("provider_plan_chatgpt") : selectedProfile.endpoint}</div></div>
       <div className="shrink-0 rounded-lg border border-border bg-s2 px-4 py-3">
         <div className="font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t2">{t("coauthor.provider.transport_label")}</div>
-        {canSelectResponses ? <><div className="mt-2 flex gap-1 rounded-md bg-surface p-1"><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.chatCompletions)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.chatCompletions ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_chat_completions")}</button><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.responses)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.responses ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_responses")}</button></div><p className="mt-2 font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-warning-text">{t("coauthor.provider.transport_may_not_be_supported")}</p></> : <div className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("coauthor.provider.transport_native")}</div>}
+        {planAuth ? <div className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("coauthor.provider.transport_responses")}</div>
+          : canSelectResponses ? <><div className="mt-2 flex gap-1 rounded-md bg-surface p-1"><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.chatCompletions)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.chatCompletions ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_chat_completions")}</button><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.responses)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.responses ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_responses")}</button></div><p className="mt-2 font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-warning-text">{t("coauthor.provider.transport_may_not_be_supported")}</p></> : <div className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("coauthor.provider.transport_native")}</div>}
         {transportError && <p className="mt-2 font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-danger">{transportError}</p>}
       </div>
       {planAuth && <p role="status" className="min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 [overflow-wrap:anywhere]">
@@ -220,7 +221,8 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
       {form ? <>
         <CoauthorModelSelector values={form} models={models} fetching={modelsLoading} fetchError={modelsError} modelSearch={modelSearch} modelListOpen={modelListOpen} favoriteModels={favorites} onChange={updateModelForm} onFetchModels={readyForPlan ? refreshModels : undefined} setModelSearch={setModelSearch} setModelListOpen={setModelListOpen} onToggleFavoriteModel={(model) => void handleToggleFavorite(model)} />
         {form.model && <ProviderTestHelloButton className="shrink-0 mt-2 mb-4" testing={testing} disabled={!readyForPlan} result={readyForPlan ? testResult : null} onTest={() => void handleTest()} replyWrapperClassName="mt-2" errorWrapperClassName="mt-2" />}
-        <ProviderSamplerPanel values={form} onChange={updateForm} showTokenPadding={false} capabilities={samplerCapabilities} />
+        {planAuth ? <ProviderPlanTuning values={form} onChange={updateForm} />
+          : <ProviderSamplerPanel values={form} onChange={updateForm} showTokenPadding={false} capabilities={samplerCapabilities} />}
       </> : <div className="py-6 text-center font-ui text-[calc(var(--ui-fs)-2px)] text-t4">{t("loading")}</div>}
     </div>}
     footer={<div data-testid="coauthor-modal-footer" className={cn("flex shrink-0 items-center justify-end gap-2 border-t border-border", isMobile ? "px-4 py-3" : "px-6 py-4")}><button type="button" className="rounded-md px-3 py-1.5 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t3 transition-colors hover:bg-s2 hover:text-t1" onClick={onClose}>{t("cancel")}</button><button type="button" disabled={!canSave} onClick={() => void handleSave()} className={cn("rounded-md px-4 py-1.5 font-ui text-[calc(var(--ui-fs)-2px)] font-medium transition-colors", canSave ? "bg-accent text-accent-t hover:bg-accent/90" : "cursor-not-allowed bg-s3 text-t4")}>{saving ? t("saving") : t("coauthor.provider.use_for_coauthor")}</button></div>}

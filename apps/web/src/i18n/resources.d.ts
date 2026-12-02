@@ -2790,6 +2790,7 @@ export default interface Resources {
     "provider_plan_cancelled": "Sign-in cancelled.",
     "provider_plan_chatgpt": "ChatGPT plan",
     "provider_plan_choose": "Select",
+    "provider_plan_configuration_hint": "ChatGPT plan always uses streaming Responses. Sampling controls and response length limits are kept in this profile but are not sent with plan requests.",
     "provider_plan_connected": "Connected",
     "provider_plan_continue": "Continue with ChatGPT",
     "provider_plan_declined": "Access was declined. Your saved settings are unchanged.",

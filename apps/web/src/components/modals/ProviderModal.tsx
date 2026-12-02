@@ -21,6 +21,7 @@ import {
   ProviderQuotaPanel,
 } from "../settings/provider/index.js";
 import { ProviderTestHelloButton } from "../settings/provider/ProviderTestHelloButton.js";
+import { ProviderPlanTuning } from "../settings/provider/provider-plan-tuning.js";
 import { ConfirmCloseModal } from "../shared/confirm-close-modal.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useModalStore } from "../../stores/modal-store.js";
@@ -659,7 +660,7 @@ export function ProviderModal({
 
                   {/* Generation format (LS-2a) + the LS-10 format block (under the
                       switch; always for native-TC KoboldCPP). */}
-                  <ProviderGenerationModePanel form={form} updateForm={autoSaveField} tcTemplateSource={resolveAutoTemplateSource(form.providerPreset)} />
+                  {!planAuth && <ProviderGenerationModePanel form={form} updateForm={autoSaveField} tcTemplateSource={resolveAutoTemplateSource(form.providerPreset)} />}
 
                   <ProviderBindingPanel
                     form={form}
@@ -667,7 +668,8 @@ export function ProviderModal({
                     onTogglePerModelBinding={(v) => autoSaveField("bindPerModel", v)}
                   />
 
-                  <ProviderSamplerPanel values={form} onChange={lazyAutoSaveField} capabilities={capabilities} />
+                  {planAuth ? <ProviderPlanTuning values={form} onChange={lazyAutoSaveField} />
+                    : <ProviderSamplerPanel values={form} onChange={lazyAutoSaveField} capabilities={capabilities} />}
 
                   {form.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan && <ProviderQuotaPanel providerProfileId={form.id} />}
                 </>

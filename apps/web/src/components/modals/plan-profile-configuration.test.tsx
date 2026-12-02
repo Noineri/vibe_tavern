@@ -37,6 +37,8 @@ const plan = wireProviderProfile({ id: "saved_plan", name: "Exact provider", pro
 function setup() {
   let readiness: "needs_sign_in" | "ready" = "needs_sign_in";
   const calls: Array<{ operation: string; body?: unknown }> = [];
+  const settings = { temperature: 0.42, maxTokens: 4444, streamResponse: false, showReasoning: false };
+  const uiSettings = { ...wireUiSettings(), coauthorProviderId: plan.id };
   globalThis.fetch = testFetch(async (input, init) => {
     const request = input instanceof Request ? input : undefined;
     const path = new URL(request?.url ?? String(input)).pathname;
@@ -44,9 +46,18 @@ function setup() {
     if (method === "GET" && path === "/api/providers/oauth/openai/status") return Response.json({ localAdmin: true,
       capabilities: { directSignIn: true, headlessPairing: false, localHelper: true }, accounts: [{ ...account, readiness }], links: [],
     });
-    if (method === "GET" && path === `/api/providers/${plan.id}/coauthor-settings`) return Response.json({
-      providerProfileId: plan.id, modelName: "kept-model", settings: { temperature: 0.42, maxTokens: 4444 }, sortOrder: null,
-    });
+    if (path === `/api/providers/${plan.id}/coauthor-settings`) {
+      if (method === "GET") return Response.json({ providerProfileId: plan.id, modelName: "kept-model", settings, sortOrder: null });
+      if (method === "PUT") {
+        const body = JSON.parse(request ? await request.clone().text() : String(init?.body));
+        calls.push({ operation: "save", body });
+        return Response.json({ providerProfileId: plan.id, sortOrder: null, ...body });
+      }
+    }
+    if (method === "PATCH" && path === "/api/settings/ui") {
+      calls.push({ operation: "bind", body: JSON.parse(request ? await request.clone().text() : String(init?.body)) });
+      return Response.json(uiSettings);
+    }
     if (method === "GET" && path === `/api/providers/${plan.id}/model-favorites`) return Response.json([{ providerProfileId: plan.id, modelId: "kept-model", label: "Kept favorite", contextLength: null, sortOrder: 0 }]);
     if (method === "GET" && path === "/api/sampler-sets") return Response.json([]);
     if (method === "POST" && path === `/api/providers/${plan.id}/models`) {
@@ -62,7 +73,7 @@ function setup() {
   });
   useProviderDataStore.getState().setProfiles([plan]);
   useBootstrapStore.setState({ data: { initialChatId: null, snapshot: null, isFirstRun: false, allCharacters: [], promptPresets: [],
-    uiSettings: { ...wireUiSettings(), coauthorProviderId: plan.id }, agentKindSettings: {}, isArmServer: false } });
+    uiSettings, agentKindSettings: {}, isArmServer: false } });
   const view = render(<TooltipProvider><CoauthorProviderModal isOpen onClose={() => undefined} onOpenProviderModal={() => undefined} /></TooltipProvider>);
   return { view, calls, async signedIn() {
     readiness = "ready";
@@ -90,4 +101,26 @@ test("Co-Author lists and tests only the ready profile on explicit action and ke
   fireEvent.click(view.getByRole("button", { name: "test_hi_btn" }));
   expect(await view.findByText(/Synthetic greeting/)).toBeDefined();
   expect(calls).toEqual([{ operation: "list" }, { operation: "test", body: { model: "kept-model", transport: "responses" } }]);
+});
+
+test("Co-Author keeps plan tuning on Responses and saves a supported change without rewriting inert settings", async () => {
+  const { view, calls, signedIn } = setup();
+  await view.findByText("provider_plan_configuration_hint");
+  expect(view.queryByRole("button", { name: "coauthor.provider.transport_chat_completions" })).toBeNull();
+  expect(view.getByText("coauthor.provider.transport_responses")).toBeDefined();
+  expect(view.queryByText("stream_response")).toBeNull();
+  expect(view.queryByText("sampler_max_context")).toBeNull();
+  expect(view.queryByText("sampler_temperature")).toBeNull();
+  expect(view.getByText("context_length")).toBeDefined();
+  expect(view.getByText("reasoning_effort")).toBeDefined();
+  await signedIn();
+  fireEvent.click(view.getByRole("switch", { name: "show_reasoning" }));
+  fireEvent.click(view.getByTestId("coauthor-models-refresh"));
+  await waitFor(() => expect(view.getByTestId("coauthor-models-refresh").hasAttribute("disabled")).toBe(false));
+  fireEvent.click(view.getByRole("button", { name: "coauthor.provider.use_for_coauthor" }));
+  await waitFor(() => expect(calls).toEqual([
+    { operation: "list" },
+    { operation: "save", body: { modelName: "kept-model", settings: expect.objectContaining({ showReasoning: true, temperature: 0.42, maxTokens: 4444, streamResponse: false }) } },
+    { operation: "bind", body: { coauthorProviderId: plan.id } },
+  ]));
 });
