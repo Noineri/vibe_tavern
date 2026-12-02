@@ -132,7 +132,13 @@ export async function generateRegexAssist(
     for await (const chunk of result.textStream) fullText += chunk;
   } else {
     const aiModel = deps.resolveModel(effectiveProfile, modelName, await resolveProviderFetchForProfile(effectiveProfile));
-    const result = streamText({ ...streamOpts, model: aiModel });
+    // allowSystemInMessages is required by the installed ai SDK for a system
+    // message in `messages` (the sibling one-shot sites — the assistant md
+    // path, the shared editor task and the structured action choice — all
+    // pass it; this site's tests only exercised the injected streamTextImpl
+    // seam, so the real model path threw AI_InvalidPromptError before any
+    // provider request. Found by SO-34's plan-route drive through this seam).
+    const result = streamText({ ...streamOpts, model: aiModel, allowSystemInMessages: true });
     for await (const chunk of result.textStream) fullText += chunk;
   }
   const json = extractJsonFromText(fullText);

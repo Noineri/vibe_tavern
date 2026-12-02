@@ -34,7 +34,7 @@
 import { streamText } from "ai";
 import type { LanguageModel } from "ai";
 import type { Message, MessageVariant, AppDb } from "@vibe-tavern/db";
-import type { ProviderProxyMode } from "@vibe-tavern/domain";
+import type { ProviderAuthorization, ProviderProxyMode } from "@vibe-tavern/domain";
 import {
   getAiAssistantAssembler,
   setModelHint,
@@ -67,6 +67,11 @@ export interface MessageEditorProviderProfile {
   /** Proxy policy used to resolve the proxy-aware fetch for this profile. */
   readonly proxyMode: ProviderProxyMode;
   readonly proxyId: string | null;
+  /** SO-34: the non-secret plan authorization the store projects on every
+   *  row; `resolveEffectiveSettings` spreads the base, so a per-model overlay
+   *  never drops it. The deps builder derives the plan Responses transport
+   *  from THIS binding. Absent = an ordinary API-key profile. */
+  readonly authorization?: ProviderAuthorization;
 }
 
 export interface MessageEditorPipelineContextInput {
@@ -129,7 +134,19 @@ export interface MessageEditorTaskInput {
 /** The editor-task slice of the stream deps — `StreamDeps` satisfies it structurally. */
 export interface MessageEditorTaskDeps {
   readonly db: AppDb;
-  readonly resolveModel: (profile: { providerPreset: string; endpoint: string; apiKey: string | null }, model: string, fetch?: ProviderFetch) => LanguageModel;
+  readonly resolveModel: (
+    profile: {
+      providerPreset: string;
+      endpoint: string;
+      apiKey: string | null;
+      /** SO-34: the effective profile's non-secret plan authorization — the
+       *  deps builder derives the plan Responses transport from THIS binding.
+       *  Absent = an ordinary API-key profile. */
+      authorization?: ProviderAuthorization;
+    },
+    model: string,
+    fetch?: ProviderFetch,
+  ) => LanguageModel;
   readonly getProviderProfile: (id: string) => Promise<MessageEditorProviderProfile | null>;
   readonly getEffectiveProviderProfile: (id: string, model: string) => Promise<MessageEditorProviderProfile>;
   readonly getMessageEditorChat: (chatId: string) => Promise<{ id: string; activeBranchId: string } | null>;

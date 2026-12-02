@@ -178,6 +178,24 @@ export interface ResolveModelOptions {
 }
 
 /**
+ * The execution transport a profile's own authorization names: a ChatGPT-plan
+ * binding takes the pinned Responses transport, an ordinary API-key profile
+ * keeps the protocol adapter. The ONE derivation for the ordinary entry
+ * points that do not thread an explicit transport — the same fill twin of
+ * {@link resolveModel}'s plan-transport guard that `chat-adapter.ts` (SO-32,
+ * the RP execution transport) and `experience-copilot-provider-deps.ts`
+ * (SO-33, the agent dep) carry inline; SO-34's assistant/structured/vision
+ * consumers read it from here instead of copying it a third time.
+ */
+export function resolveProfileExecutionTransport(
+  profile: ReasoningEffortModelProfile & Pick<StoredProviderProfileWithAuthorization, "authorization">,
+): CoauthorTransport {
+  return resolveProviderAuthorization(profile.authorization).authKind === PROVIDER_AUTH_KIND.chatgptPlan
+    ? COAUTHOR_TRANSPORT.responses
+    : COAUTHOR_TRANSPORT.chatCompletions;
+}
+
+/**
  * Resolve a Vercel AI SDK language model for an explicit execution transport,
  * wrapped with the shared reasoning-effort policy middleware.
  *

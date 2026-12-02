@@ -39,7 +39,7 @@ import type {
 
 import { buildSamplerConfig } from "../../infrastructure/ai/sampler-mapper.js";
 import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
-import { prepareSdkMessages, resolveModel, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
+import { prepareSdkMessages, resolveModel, resolveProfileExecutionTransport, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
 
 // ─── Input / result types ────────────────────────────────────────────────────
 
@@ -118,7 +118,11 @@ export async function generateStructuredActionChoice(
 ): Promise<StructuredActionChoiceResult> {
 	try {
 		const providerFetch = await resolveProviderFetchForProfile(input.profile);
-		const model = resolveModel(input.profile, input.model, undefined, providerFetch);
+		// SO-34: the transport derives from the effective profile's own plan
+		// binding — a plan-bound profile rides the pinned Responses route (the
+		// invocation fills from the process composition, as for every ordinary
+		// caller), an API-key profile keeps the protocol adapter byte-identically.
+		const model = resolveModel(input.profile, input.model, resolveProfileExecutionTransport(input.profile), providerFetch);
 		const { conversationMessages } = await prepareSdkMessages(toSdkMessages(input.prompt), {
 			providerType: normalizeProviderType(input.profile.providerPreset),
 		});

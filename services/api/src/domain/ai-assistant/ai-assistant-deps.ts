@@ -5,13 +5,13 @@ import {
 	type ChatBranchId,
 	type ChatId,
 	type MessageId,
+	type ProviderAuthorization,
 } from "@vibe-tavern/domain";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { StreamDeps } from "./ai-assistant-stream.js";
 import { notFound } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
-import { resolveModel } from "../../infrastructure/ai/provider-executor-utils.js";
-import { COAUTHOR_TRANSPORT } from "@vibe-tavern/domain";
+import { resolveModel, resolveProfileExecutionTransport } from "../../infrastructure/ai/provider-executor-utils.js";
 
 /**
  * Builds the dependency object expected by streamAiAssistant / countAiAssistantTokens.
@@ -53,10 +53,20 @@ export function createAiAssistantDeps(stores: StoreContainer, sessionRuntime: Se
 	return {
 		db: stores.db,
 		resolveModel: (
-			profile: { providerPreset: string; endpoint: string; apiKey: string | null },
+			profile: {
+				providerPreset: string;
+				endpoint: string;
+				apiKey: string | null;
+				/** SO-34: the non-secret plan authorization the effective profile
+				 *  carries (the store projects it on every row); the deps builder
+				 *  derives the plan Responses transport from THIS binding — the
+				 *  profile the assistant/editor/regex call itself resolved, never
+				 *  the RP active profile's. Absent = an ordinary API-key profile. */
+				authorization?: ProviderAuthorization;
+			},
 			model: string,
 			fetch?: import("../../domain/providers/provider-fetch-factory.js").ProviderFetch,
-		) => resolveModel(profile, model, COAUTHOR_TRANSPORT.chatCompletions, fetch),
+		) => resolveModel(profile, model, resolveProfileExecutionTransport(profile), fetch),
 		getProviderProfile: (id: string) => stores.providers.getById(id),
 		getEffectiveProviderProfile: async (id: string, model: string) => {
 			const profile = await stores.providers.getById(id);

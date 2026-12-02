@@ -16,6 +16,9 @@
  * the streaming-only chat-completions double drops the executor's
  * non-streaming branch (the agent loop always streams). A third occurrence
  * must unify.
+ * forks: 1 — services/api/test/openai-plan-assistant-execution.test.ts
+ * (SO-34: the assistant/editor/regex/structured/describe seams over the
+ * production createAiAssistantDeps).
  *
  * Testing L1:
  * 1. Paths — repo-relative workspace imports; filesystem use is per-test

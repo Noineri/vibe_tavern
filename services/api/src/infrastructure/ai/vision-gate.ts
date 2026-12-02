@@ -27,8 +27,8 @@
   * forks: 1 — infrastructure/ai/stt-gate.ts.
 */
 
-import type { Attachment } from "@vibe-tavern/domain";
-import { isTextMime, log } from "@vibe-tavern/domain";
+import type { Attachment, ProviderAuthorization } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, isTextMime, log, resolveProviderAuthorization } from "@vibe-tavern/domain";
 import type { ImagePart, TextPart } from "ai";
 import type { SdkMessage } from "./provider-executor-utils.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
@@ -345,11 +345,18 @@ export async function resolveMultimodalContent(
  * resolves through the target's own protocol and credentials, and `fetch`
  * (already resolved for that same profile by the caller) carries the target's
  * own proxy.
+ *
+ * SO-34: a ChatGPT-plan target rides the pinned Responses route through the
+ * shared executor seam (the invocation fills from the process composition;
+ * the caller's abort signal composes with the account cancel registry as on
+ * every plan call) — an eligible image input follows the plan and model
+ * capability, video never rides the route, and an API-key target keeps the
+ * protocol adapter byte-identically.
  */
 export async function describeAttachments(
   attachments: Attachment[],
   visionModel: string,
-  profile: { providerPreset: string; endpoint: string; apiKey: string | null },
+  profile: { providerPreset: string; endpoint: string; apiKey: string | null; authorization?: ProviderAuthorization },
   assetLoader: (assetId: string) => Promise<Buffer | null>,
   systemPrompt?: string,
   signal?: AbortSignal,
@@ -357,16 +364,30 @@ export async function describeAttachments(
 ): Promise<Map<string, string>> {
   const results = new Map<string, string>();
 
-  // Lazy import to avoid circular deps at module level
+  // Lazy import to avoid circular deps at module level (provider-executor-utils
+  // imports this module for the multimodal gate, so the shared resolveModel
+  // joins the same lazy block as resolveProtocol).
   const { resolveProtocol } = await import("../../domain/providers/protocol-registry.js");
   const { normalizeProviderType } = await import("@vibe-tavern/domain");
   const { generateText } = await import("ai");
+  const { resolveModel: resolveExecutorModel } = await import("../../infrastructure/ai/provider-executor-utils.js");
 
-  const model = resolveProtocol(normalizeProviderType(profile.providerPreset)).resolveModel(profile, visionModel, fetch);
+  const planRoute = resolveProviderAuthorization(profile.authorization).authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const model = planRoute
+    ? resolveExecutorModel(profile, visionModel, COAUTHOR_TRANSPORT.responses, fetch)
+    : resolveProtocol(normalizeProviderType(profile.providerPreset)).resolveModel(profile, visionModel, fetch);
   const resolvedPrompt = systemPrompt?.trim() || "Describe this image in detail.";
 
   for (const att of attachments) {
     if (att.type !== "image" && att.type !== "video") continue;
+    if (planRoute && att.type === "video") {
+      // The plan route admits text, image and file inputs only — video never
+      // rides it. Skip the attachment (staying undescribed; the gate's raw-
+      // media policy explains it downstream) instead of redirecting the
+      // describe onto another billing path.
+      log.tag("vision-gate").warn("Video attachment does not ride the ChatGPT plan route; left undescribed: %s", att.name);
+      continue;
+    }
     const loaded = await assetLoader(att.assetId);
     console.log(`[DESCRIBE] vision-gate.load attId=${att.id} assetId=${att.assetId} mimeType=${att.mimeType} loadedNull=${loaded === null} loadedLen=${loaded?.length ?? -1}`);
     if (!loaded) throw new Error(`Asset not found: ${att.name}`);
