@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { COAUTHOR_TRANSPORT, MODEL_FAVORITE_SCOPE, canUseCoauthorResponsesTransport, resolveCoauthorGenerationSettings, resolveSamplerCapabilities, PROVIDER_TYPE, type CoauthorTransport, type ModelSettingsOverlay } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, MODEL_FAVORITE_SCOPE, PROVIDER_AUTH_KIND, canUseCoauthorResponsesTransport, resolveCoauthorGenerationSettings, resolveSamplerCapabilities, PROVIDER_TYPE, type CoauthorTransport, type ModelSettingsOverlay } from "@vibe-tavern/domain";
 import { useT } from "../../i18n/context.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { useModalStore } from "../../stores/modal-store.js";
 import { useCoauthorProviderBinding } from "../../hooks/use-coauthor-provider-binding.js";
 import { useProviderModels } from "../../hooks/use-provider-models.js";
+import { useProviderOAuthStatus } from "../../hooks/use-provider-oauth.js";
+import { providerPlanReadinessText, resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
 import { type ProviderSamplerOnChange, type ProviderSamplerValues } from "../../lib/provider-sampler-values.js";
 import { PROVIDER_PRESETS } from "../../provider-presets.js";
 import { loadCoauthorConnectionSettingsAction, loadFavoriteModelsAction, reorderCoauthorProviderProfilesAction, testProfileChatAction, toggleFavoriteModelAction, updateProviderProfileAction } from "../../stores/api-actions/provider-actions.js";
@@ -81,6 +83,11 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
   const selectedProfile = useMemo(() => profiles.find((profile) => profile.id === selectedProfileId) ?? null, [profiles, selectedProfileId]);
   const { models, loading: modelsLoading, error: modelsError, refresh: refreshModels } = useProviderModels(selectedProfileId);
   const favorites = selectedProfileId ? favoritesByProfile[selectedProfileId] ?? [] : [];
+  const planAuth = selectedProfile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? selectedProfile.authorization : null;
+  const overview = useProviderOAuthStatus(isOpen && planAuth !== null);
+  const source = resolveProviderPlanSource(overview.status, planAuth?.planBinding);
+  const readyForPlan = !planAuth || source?.readiness === "ready";
+  const currentPlanReady = () => !planAuth || resolveProviderPlanSource(useProviderDataStore.getState().oauthStatus, planAuth.planBinding)?.readiness === "ready";
 
   useEffect(() => {
     if (selectedProfileId) void loadFavoriteModelsAction(selectedProfileId, MODEL_FAVORITE_SCOPE.coauthor);
@@ -125,10 +132,10 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
     return !query ? coauthorProfiles : coauthorProfiles.filter((profile) => profile.name.toLowerCase().includes(query) || profile.providerPreset.toLowerCase().includes(query));
   }, [profileSearch, coauthorProfiles]);
   const dirty = selectedProfileId !== binding.profileId || (form !== null && baseline !== null && JSON.stringify(form) !== JSON.stringify(baseline));
-  const canSave = Boolean(selectedProfileId && form?.model && dirty && !saving);
+  const canSave = Boolean(selectedProfileId && form?.model && dirty && !saving && readyForPlan);
 
   async function handleSave() {
-    if (!selectedProfileId || !form?.model) return;
+    if (!selectedProfileId || !form?.model || !currentPlanReady()) return;
     setSaving(true);
     try {
       await binding.saveBinding(selectedProfileId, form.model, toGenerationSettings(form));
@@ -173,7 +180,7 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
     }
   }
   async function handleTest() {
-    if (!selectedProfileId || !form?.model) return;
+    if (!selectedProfileId || !form?.model || !currentPlanReady()) return;
     setTesting(true);
     setTestResult(null);
     try {
@@ -207,9 +214,12 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
         {canSelectResponses ? <><div className="mt-2 flex gap-1 rounded-md bg-surface p-1"><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.chatCompletions)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.chatCompletions ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_chat_completions")}</button><button type="button" disabled={transportSaving} onClick={() => void handleTransportChange(COAUTHOR_TRANSPORT.responses)} className={cn("flex-1 rounded px-2 py-1.5 font-ui text-[calc(var(--ui-fs)-3px)] font-medium", selectedTransport === COAUTHOR_TRANSPORT.responses ? "bg-accent/15 text-accent-t" : "text-t3 hover:text-t1")}>{t("coauthor.provider.transport_responses")}</button></div><p className="mt-2 font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-warning-text">{t("coauthor.provider.transport_may_not_be_supported")}</p></> : <div className="mt-1 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("coauthor.provider.transport_native")}</div>}
         {transportError && <p className="mt-2 font-ui text-[calc(var(--ui-fs)-3px)] leading-snug text-danger">{transportError}</p>}
       </div>
+      {planAuth && <p role="status" className="min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 [overflow-wrap:anywhere]">
+        {source?.displayLabel && <>{source.displayLabel} · </>}{providerPlanReadinessText(t, source?.readiness)}
+      </p>}
       {form ? <>
-        <CoauthorModelSelector values={form} models={models} fetching={modelsLoading} fetchError={modelsError} modelSearch={modelSearch} modelListOpen={modelListOpen} favoriteModels={favorites} onChange={updateModelForm} onFetchModels={refreshModels} setModelSearch={setModelSearch} setModelListOpen={setModelListOpen} onToggleFavoriteModel={(model) => void handleToggleFavorite(model)} />
-        {form.model && <ProviderTestHelloButton className="shrink-0 mt-2 mb-4" testing={testing} result={testResult} onTest={() => void handleTest()} replyWrapperClassName="mt-2" errorWrapperClassName="mt-2" />}
+        <CoauthorModelSelector values={form} models={models} fetching={modelsLoading} fetchError={modelsError} modelSearch={modelSearch} modelListOpen={modelListOpen} favoriteModels={favorites} onChange={updateModelForm} onFetchModels={readyForPlan ? refreshModels : undefined} setModelSearch={setModelSearch} setModelListOpen={setModelListOpen} onToggleFavoriteModel={(model) => void handleToggleFavorite(model)} />
+        {form.model && <ProviderTestHelloButton className="shrink-0 mt-2 mb-4" testing={testing} disabled={!readyForPlan} result={readyForPlan ? testResult : null} onTest={() => void handleTest()} replyWrapperClassName="mt-2" errorWrapperClassName="mt-2" />}
         <ProviderSamplerPanel values={form} onChange={updateForm} showTokenPadding={false} capabilities={samplerCapabilities} />
       </> : <div className="py-6 text-center font-ui text-[calc(var(--ui-fs)-2px)] text-t4">{t("loading")}</div>}
     </div>}

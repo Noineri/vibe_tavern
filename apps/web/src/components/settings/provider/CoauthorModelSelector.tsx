@@ -20,7 +20,7 @@ interface CoauthorModelSelectorProps {
   modelListOpen: boolean;
   favoriteModels: Array<{ modelId: string; label: string | null; contextLength: number | null }>;
   onChange: (key: "model" | "contextBudget", value: string | number) => void;
-  onFetchModels: () => void;
+  onFetchModels?: () => void;
   setModelSearch: (value: string) => void;
   setModelListOpen: Dispatch<SetStateAction<boolean>>;
   onToggleFavoriteModel: (model: ProviderModelListOption) => void;

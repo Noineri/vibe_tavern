@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import { resolveProviderPlanSource } from "../lib/provider-plan-presentation.js";
 import { fetchProviderProfileModels } from "../api/provider-api.js";
 import { normalizeProviderModel, type ProviderModel } from "../lib/provider-model-capabilities.js";
 import { useProviderDataStore } from "../stores/provider-data-store.js";
@@ -19,6 +21,10 @@ export function useProviderModels(providerProfileId: string | null | undefined):
   const loadLive = useCallback(async () => {
     const profileId = providerProfileId;
     if (!profileId) return;
+    const store = useProviderDataStore.getState();
+    const authorization = store.profiles.find(({ id }) => id === profileId)?.authorization;
+    const plan = authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+    if (plan && resolveProviderPlanSource(store.oauthStatus, authorization.planBinding)?.readiness !== "ready") return;
     const sequence = ++requestSequence.current;
     setLoading(true);
     setError(null);
@@ -28,7 +34,7 @@ export function useProviderModels(providerProfileId: string | null | undefined):
     } catch (reason: unknown) {
       if (sequence !== requestSequence.current) return;
       setError(reason instanceof Error ? reason.message : "Failed to load models");
-      setModels([]);
+      if (!plan) setModels([]);
     } finally {
       if (sequence === requestSequence.current) setLoading(false);
     }
@@ -43,7 +49,8 @@ export function useProviderModels(providerProfileId: string | null | undefined):
       return;
     }
 
-    const cached = profiles.find((profile) => profile.id === providerProfileId)?.cachedModels?.models;
+    const profile = profiles.find(({ id }) => id === providerProfileId);
+    const cached = profile?.cachedModels?.models;
     if (cached && cached.length > 0) {
       setModels(cached.map(normalizeProviderModel));
       setLoading(false);
@@ -51,6 +58,13 @@ export function useProviderModels(providerProfileId: string | null | undefined):
       return;
     }
 
+    // Plan discovery requires an explicit action, even with an empty cache.
+    if (profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+      setModels([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     void loadLive();
   }, [loadLive, profiles, providerProfileId]);
 

@@ -18,7 +18,7 @@ interface ProviderModalModelSelectorProps {
   fetchError: string | null;
   favoriteModels: Array<{ modelId: string; label: string | null; contextLength: number | null }>;
   onChange: (key: "model" | "contextBudget" | "modelFreeOnly" | "modelGroupByOwner", value: string | number | boolean) => void;
-  onRefreshOptions: () => void;
+  onRefreshOptions?: () => void;
   onToggleFavoriteModel: (model: ProviderModelListOption) => void;
   requiresAuthForModels: boolean;
   localEndpoint?: string;

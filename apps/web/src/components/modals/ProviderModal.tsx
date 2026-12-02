@@ -44,6 +44,8 @@ import { useImageProfiles } from "../../hooks/use-image-profiles.js";
 import { profileToForm, type FormState } from "./provider-profile-to-form.js";
 import { useProviderBindingFollow } from "./provider-modal-follow.js";
 import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
+import { resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
+import { useProviderDataStore } from "../../stores/provider-data-store.js";
 
 export type { FormState } from "./provider-profile-to-form.js";
 
@@ -130,6 +132,10 @@ export function ProviderModal({
     fetchForProfile: onFetchModelsForProfile,
   });
   const models = modelFacts.models;
+  const oauthStatus = useProviderDataStore((state) => state.oauthStatus);
+  const planAuth = form?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? form.authorization : null;
+  const readyForPlan = !planAuth || resolveProviderPlanSource(oauthStatus, planAuth.planBinding)?.readiness === "ready";
+  const currentPlanReady = () => !planAuth || resolveProviderPlanSource(useProviderDataStore.getState().oauthStatus, planAuth.planBinding)?.readiness === "ready";
   const { setModels, resetFor, loadCached, applyFetched } = modelFacts;
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -413,7 +419,7 @@ export function ProviderModal({
   const handleTestConnection = async () => {
     if (!form) return;
     const saved = editingId && shouldUsePersistedProviderForTest(editingId, isNew, dirty);
-    if (form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan && !saved) return;
+    if (planAuth && (!saved || !currentPlanReady())) return;
     setTesting(true); setTestOk(null);
     try {
       let r: ProviderProbeResponse;
@@ -430,8 +436,8 @@ export function ProviderModal({
   // ── Fetch models ──
   const handleFetchModels = async () => {
     if (!form || headerMode !== "view") return;
-    const plan = form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
-    if (plan && (!editingId || isNew)) return;
+    const plan = planAuth !== null;
+    if (plan && (!editingId || isNew || !currentPlanReady())) return;
     const ep = form.baseUrl.trim();
     if (!ep) { setFetchError(t("endpoint_url_required")); return; }
     setFetching(true); setFetchError(null);
@@ -449,21 +455,23 @@ export function ProviderModal({
         fetched = await onFetchModels(ep, form.apiKey.trim() || undefined, false, preset?.type, form.proxyMode, form.proxyId);
         setModels(fetched);
       }
-      if (!fetched.length) setFetchError(t("no_models_returned"));
+      if (!fetched.length) setFetchError(plan ? t("no_models_found") : t("no_models_returned"));
       setTestOk(fetched.length > 0);
-      if (!plan && fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
-      autoFillContextBudget(fetched);
+      if (!plan) {
+        if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
+        autoFillContextBudget(fetched);
+      }
       // MCE-6a: no first-vision auto-write on refresh. The enriched list may
       // add vision rows and badges; the stored legacy assignment just passes
       // through (NI-42 retired the per-profile editor).
-    } catch (e) { setModels([]); setTestOk(false); setFetchError(e instanceof Error ? e.message : t("failed_to_fetch_models")); }
+    } catch (e) { if (!plan) setModels([]); setTestOk(false); setFetchError(e instanceof Error ? e.message : t("failed_to_fetch_models")); }
     finally { setFetching(false); }
   };
 
   // ── Test chat ──
   const handleTestChat = async () => {
     if (!form || !form.baseUrl.trim() || !form.model.trim()) return;
-    if (form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan && (!editingId || isNew || dirty)) return;
+    if (planAuth && (!editingId || isNew || dirty || !currentPlanReady())) return;
     setTestingChat(true); setChatResult(null);
     const preset = PROVIDER_PRESETS.find((f) => f.id === form.providerPreset);
     try { setChatResult(await onTestChat(shouldUsePersistedProviderForTest(editingId, isNew, dirty) ? editingId : null, form.baseUrl.trim(), form.apiKey.trim(), form.model.trim(), preset?.type, form.proxyMode, form.proxyId)); }
@@ -626,11 +634,11 @@ export function ProviderModal({
                     options={models}
                     fetching={fetching}
                     fetchError={fetchError}
-                    onRefreshOptions={handleFetchModels}
+                    onRefreshOptions={readyForPlan ? handleFetchModels : undefined}
                     favoriteModels={favoriteModelsByProfile[form.id] ?? []}
                     onChange={autoSaveField}
                     onToggleFavoriteModel={(model) => onToggleFavoriteModel(form.id, model)}
-                    requiresAuthForModels={selectedPreset?.requiresAuthForModels ?? false}
+                    requiresAuthForModels={!planAuth && (selectedPreset?.requiresAuthForModels ?? false)}
                     localEndpoint={form.baseUrl}
                     localConnectionStatus={isLocalProvider ? (fetching || testing ? "checking" : fetchError || testOk === false ? "offline" : testOk === true ? "online" : "unknown") : undefined}
                   />
@@ -639,7 +647,8 @@ export function ProviderModal({
                     <ProviderTestHelloButton
                       className="mt-2 mb-4"
                       testing={testingChat}
-                      result={chatResult}
+                      disabled={!readyForPlan}
+                      result={readyForPlan ? chatResult : null}
                       onTest={() => void handleTestChat()}
                       replyWrapperClassName="mt-2"
                       errorWrapperClassName="mt-2"

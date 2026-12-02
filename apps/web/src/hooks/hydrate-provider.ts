@@ -13,7 +13,7 @@
 import type { ConnectionState } from "../components/layout/app-shell-types.js";
 import type { ProviderProfileRecord } from "../api/types.js";
 import { normalizeOpenAiCompatibleBaseUrl } from "../openai-compatible.js";
-import { PROVIDER_TYPE, tag } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, PROVIDER_TYPE, tag } from "@vibe-tavern/domain";
 
 const hydrateLog = tag("hydrate");
 
@@ -89,7 +89,8 @@ export function computeHydration(
   const cachedModels = cached && cached.models.length > 0 ? cached.models : null;
 
   // Probe on first hydration only (skip if already probed or no model)
-  const shouldProbe = !!activeProfile.defaultModel && !alreadyProbedIds.has(activeProfile.id);
+  const shouldProbe = activeProfile.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan
+    && !!activeProfile.defaultModel && !alreadyProbedIds.has(activeProfile.id);
 
   hydrateLog.debug("computeHydration:", {
     profileId: activeProfile.id,

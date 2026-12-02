@@ -9,6 +9,7 @@ export interface ProviderTestHelloResult {
 
 export interface ProviderTestHelloButtonProps {
   testing: boolean;
+  disabled?: boolean;
   result: ProviderTestHelloResult | null;
   onTest: () => void;
   className?: string;
@@ -30,6 +31,7 @@ const defaultErrorClassName = "inline-flex items-center gap-1.5 rounded bg-dange
 /** Shared model-specific test greeting control; callers retain their own send handlers. */
 export function ProviderTestHelloButton({
   testing,
+  disabled,
   result,
   onTest,
   className,
@@ -60,7 +62,7 @@ export function ProviderTestHelloButton({
   </>;
 
   const content = <>
-    <button type="button" data-testid={buttonTestId} onClick={onTest} disabled={testing} className={buttonClassName}>
+    <button type="button" data-testid={buttonTestId} onClick={onTest} disabled={testing || disabled} className={buttonClassName}>
       {testing ? t("sending") : t("test_hi_btn")}
     </button>
     {resultContent && (resultContainerClassName ? <div className={resultContainerClassName}>{resultContent}</div> : resultContent)}
