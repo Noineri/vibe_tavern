@@ -1,0 +1,121 @@
+import { useId } from "react";
+import { PROVIDER_AUTH_KIND, type ProviderAuthKind, type ProviderPlanBinding } from "@vibe-tavern/domain";
+import { useProviderOAuth, useProviderOAuthStatus, type ProviderOAuthEditorState } from "../../../hooks/use-provider-oauth.js";
+import { useT } from "../../../i18n/context.js";
+import { lblCls } from "../../../lib/field-tokens.js";
+import {
+  CHATGPT_PLAN_PRIVACY_URL, CHATGPT_PLAN_TERMS_URL, providerPlanBindingKey, providerPlanReadinessText, resolveProviderPlanSource,
+} from "../../../lib/provider-plan-presentation.js";
+import { SegmentedControl } from "../../shared/SegmentedControl.js";
+import { ProviderOAuthAccountPicker } from "./provider-oauth-account-picker.js";
+
+const hintCls = "min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 [overflow-wrap:anywhere]";
+const actionCls = "flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 py-1.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:opacity-50";
+const linkCls = "w-fit max-w-full text-accent-t underline underline-offset-2";
+
+function attemptText(t: ReturnType<typeof useT>["t"], state: ProviderOAuthEditorState): string | null {
+  if (state.kind === "starting" || state.kind === "cancelling") return t("provider_plan_working");
+  if (state.kind === "waiting") return t("provider_plan_waiting");
+  if (state.kind === "error") return state.reason === "local_only" ? t("provider_plan_local_only") : t("provider_plan_attempt_failed");
+  if (state.kind !== "terminal") return null;
+  switch (state.result.status) {
+    case "signed_in": return providerPlanReadinessText(t, state.result.account.readiness);
+    case "cancelled": return t("provider_plan_cancelled");
+    case "declined": return t("provider_plan_declined");
+    case "expired": return t("provider_plan_expired");
+    case "failed": return state.result.reason === "vault_unavailable" ? t("provider_plan_vault_unavailable") : t("provider_plan_attempt_failed");
+    default: return null;
+  }
+}
+
+/** Both the saved-profile editor and onboarding own their draft and explicit save. */
+export function ProviderOAuthConnection(props: {
+  scope: string;
+  authKind: ProviderAuthKind;
+  binding: ProviderPlanBinding | null;
+  onAuthKindChange: (authKind: ProviderAuthKind) => void;
+  onBindingChange: (binding: ProviderPlanBinding) => void;
+}) {
+  const { scope, authKind, binding, onAuthKindChange, onBindingChange } = props;
+  const { t } = useT();
+  const labelId = useId();
+  const plan = authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const { status, readError, refresh } = useProviderOAuthStatus(plan);
+  const oauth = useProviderOAuth(plan ? JSON.stringify([scope, authKind, providerPlanBindingKey(binding)]) : null, (account) => {
+    onBindingChange({ kind: "local", accountId: account.accountId });
+    void refresh();
+  });
+  const busy = oauth.state.kind === "starting" || oauth.state.kind === "waiting" || oauth.state.kind === "cancelling";
+  const text = attemptText(t, oauth.state);
+  const error = oauth.state.kind === "error" || (oauth.state.kind === "terminal" && oauth.state.result.status === "failed");
+  const source = resolveProviderPlanSource(status, binding);
+  const accountId = binding?.kind === "local" && source ? binding.accountId : undefined;
+  const signIn = status?.capabilities.directSignIn && status.localAdmin === true;
+  const headless = status?.capabilities.headlessPairing;
+
+  // At 320px the editor lane is <=288px. Auth options can stack; the rest
+  // are independent full-width rows, not controls competing beside a label.
+  return (
+    <section aria-labelledby={labelId} className="min-w-0 w-full">
+      <div id={labelId} className={lblCls}>{t("provider_plan_authorization")}</div>
+      <SegmentedControl
+        value={authKind}
+        onChange={onAuthKindChange}
+        ariaLabel={t("provider_plan_authorization")}
+        options={[
+          { value: PROVIDER_AUTH_KIND.apiKey, label: t("provider_plan_api_key") },
+          { value: PROVIDER_AUTH_KIND.chatgptPlan, label: t("provider_plan_chatgpt") },
+        ]}
+        wrap mobileFill mobileSelect
+      />
+      {plan && (
+        <div className="mt-3 flex min-w-0 flex-col gap-3">
+          <p className={hintCls}>{t("provider_plan_disclosure")}</p>
+          <div className={`flex flex-col gap-1 ${hintCls}`}>
+            <a href={CHATGPT_PLAN_TERMS_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_terms")}</a>
+            <a href={CHATGPT_PLAN_PRIVACY_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_privacy")}</a>
+          </div>
+          {status && <ProviderOAuthAccountPicker status={status} binding={binding} disabled={oauth.state.kind === "cancelling"} onChange={onBindingChange} />}
+          {binding && status && (
+            <div role="status" className={hintCls}>
+              {source && <div className="text-t1">{source.displayLabel}</div>}
+              {source && "email" in source && source.email && source.email !== source.displayLabel && <div>{source.email}</div>}
+              <div>{providerPlanReadinessText(t, source?.readiness)}</div>
+            </div>
+          )}
+          {!status && (readError
+            ? <div className="flex flex-col gap-1.5"><p role="alert" className={hintCls}>{t("provider_plan_unavailable")}</p><button className={actionCls} type="button" onClick={() => void refresh()}>{t("provider_plan_refresh_status")}</button></div>
+            : <p role="status" className={hintCls}>{t("provider_plan_loading")}</p>)}
+          {headless && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
+          {status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
+          {signIn && (
+            <div className="flex min-w-0 flex-col gap-2">
+              {accountId && <button type="button" className={actionCls} disabled={busy} onClick={() => void oauth.start(accountId)}>
+                {source?.readiness === "permission_required" ? t("provider_plan_enable") : t("provider_plan_sign_in_again")}
+              </button>}
+              <button
+                type="button"
+                data-oai-siwc-button=""
+                onClick={() => void oauth.start()}
+                disabled={busy}
+                className="flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-2 rounded-full border border-white/30 bg-black px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-white transition hover:brightness-125 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50"
+              >
+                <img src="/chatgpt-siwc-mark.svg" width={21} height={21} alt="" className="shrink-0" />
+                <span className="min-w-0">{t("provider_plan_continue")}</span>
+              </button>
+            </div>
+          )}
+          {text && <p className={hintCls} role={error ? "alert" : "status"}>{text}</p>}
+          {oauth.state.kind === "waiting" && (
+            <a href={oauth.state.launchUrl} target="_blank" rel="noopener noreferrer" data-oai-siwc-button="" className={`${hintCls} ${linkCls}`}>
+              {t("provider_plan_open_browser")}
+            </a>
+          )}
+          {(oauth.state.kind === "waiting" || oauth.state.kind === "starting") && (
+            <button type="button" className={actionCls} onClick={() => void oauth.cancel()}>{t("cancel")}</button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
