@@ -110,6 +110,11 @@ export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
     .get(`${OAUTH_ROOT}/login/:flowId/status`, zValidator("param", schemas.providerOAuthFlowParamsSchema), async (c) => {
       return c.json(await runtime.flowStatus(c.req.valid("param").flowId, requireSessionOwner(c)));
     })
+    // The composed plan catalog enforces exact owner admission (not the
+    // generic mobile token query or trusted-subnet rules).
+    .post(`${OAUTH_ROOT}/models`, zValidator("json", schemas.providerPlanBindingSchema), async (c) => {
+      return c.json({ models: await runtime.listDraftModels(c.req.valid("json")) });
+    })
     // ── Credential operations: local-admin gate + session ownership ──
     .post(`${OAUTH_ROOT}/login`, requireLocalAdmin, zValidator("json", schemas.providerOAuthLoginRequestSchema), async (c) => {
       const { accountId } = c.req.valid("json");

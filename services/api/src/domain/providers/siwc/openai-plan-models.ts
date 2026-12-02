@@ -314,8 +314,17 @@ export async function listSavedProfilePlanModels(
   if (authorization.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) {
     throw validation("Model discovery through the ChatGPT plan transport requires a plan profile.", { code: "chatgpt-plan-catalog" });
   }
-  const ready = await requireReadyPlanBinding(authorization.planBinding, catalog);
-  const outcome = await ready.listModels(authorization.planBinding, baseFetch);
+  return listPlanModelsForBinding(authorization.planBinding, catalog, baseFetch);
+}
+
+/** Same exact-binding catalog for saved profiles and first-run drafts; no writes. */
+export async function listPlanModelsForBinding(
+  binding: ProviderPlanBinding,
+  catalog: OpenAiPlanCatalog | undefined,
+  baseFetch?: ProviderFetch,
+): Promise<ProviderModelOption[]> {
+  const ready = await requireReadyPlanBinding(binding, catalog);
+  const outcome = await ready.listModels(binding, baseFetch);
   if (!outcome.ok) throw catalogFailureError(outcome.reason);
   return outcome.models;
 }

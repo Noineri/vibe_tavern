@@ -34,8 +34,8 @@ import {
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema,
   providerOAuthWelcomeResponseSchema,
 } from "@vibe-tavern/api-contracts";
-import { SIWC_SCOPES } from "@vibe-tavern/domain";
-import { createStoreContainer, ProviderOAuthStore } from "@vibe-tavern/db";
+import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE, SIWC_SCOPES } from "@vibe-tavern/domain";
+import { createStoreContainer, ProviderOAuthStore, type StoreContainer } from "@vibe-tavern/db";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
 import {
   createProviderOAuthVault,
@@ -112,6 +112,12 @@ function createProviderDouble(keys: readonly ReturnType<typeof makeSigningKey>["
       });
     }
     if (url === JWKS_URL) return jsonResponse({ keys });
+    if (url === `${CHATGPT_PLAN_ENDPOINT}/models` && new Headers(init?.headers).get("authorization") === `Bearer ${ACCESS_TOKEN}`) {
+      return jsonResponse({ models: [
+        { slug: "listed-plan-model", display_name: "Listed model", visibility: "list" },
+        { slug: "hidden-plan-model", visibility: "hidden" },
+      ] });
+    }
     if (url === TOKEN_ENDPOINT) {
       return jsonResponse({
         access_token: ACCESS_TOKEN, id_token: idToken(), refresh_token: "synthetic-refresh-token",
@@ -146,6 +152,7 @@ function memoryVault(): ProviderOAuthVault & { stored: () => number } {
 
 interface Harness {
   readonly app: Awaited<ReturnType<typeof createApp>>;
+  readonly stores: StoreContainer;
   readonly oauth: ProviderOAuthStore;
   readonly vault: ProviderOAuthVault & { stored: () => number };
   readonly provider: ReturnType<typeof createProviderDouble>;
@@ -193,7 +200,7 @@ async function makeHarness(options: { realVault?: boolean } = {}): Promise<Harne
     enforceMobileAuth: true,
   });
   const harness: Harness = {
-    app, oauth, vault, provider,
+    app, stores, oauth, vault, provider,
     advanceClock: (ms) => { now += ms; },
     armNonce: (nonce) => { nonceHolder.nonce = nonce; },
     dispose: () => providerOAuth.dispose(),
@@ -607,6 +614,45 @@ describe("provider oauth routes — account operations", () => {
     );
     expect(echoed).toEqual({ planBinding: { kind: "helper", linkId }, allowed: false });
   });
+});
+
+test("lists draft plan models for the exact admitted binding without saving or selecting a model", async () => {
+  const h = await makeHarness();
+  async function seedAccount(label: string, scopes: string[], accessToken: string) {
+    const subject = `subject-${label}`;
+    const clientId = `issued-${label}`;
+    const accountId = await seedRegistration(h, { subject, clientId, displayLabel: label });
+    await h.vault.save({ registrationId: accountId, issuer: SIWC_ISSUER, subject, clientId,
+      accessToken, refreshToken: null, idToken: "synthetic-id-token", expiresAt: new Date(NOW + 3_600_000).toISOString(), scopes });
+    return { kind: "local", accountId } as const;
+  }
+  const primary = await seedAccount("Ready", [...SIWC_SCOPES], ACCESS_TOKEN);
+  const identityOnly = await seedAccount("Identity only", SIWC_SCOPES.filter((scope) => scope !== SIWC_DIRECT_SCOPE), "other-synthetic-token");
+  const profile = await h.stores.providers.create({ name: "Bound profile", providerPreset: "openai", endpoint: CHATGPT_PLAN_ENDPOINT,
+    coauthorTransport: "responses", authorization: { authKind: "chatgpt_plan", planBinding: primary } });
+  await h.oauth.saveLink({ id: `link_${crypto.randomUUID()}`, alias: "Private VT", remoteInstanceId: "owner_instance", localAccountId: primary.accountId });
+  const before = await h.stores.providers.listAll();
+  const cache = await h.stores.providers.getCachedModels(profile.id);
+  const path = "/api/providers/oauth/openai/models";
+  const input = (binding: object): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(binding) });
+
+  const missingScope = await loopback(h, path, input(identityOnly));
+  expect(missingScope.status).toBe(400);
+  expect(await missingScope.json()).toMatchObject({ error: { details: { reason: "permission_required" } } });
+  const queryOnly = await h.app.request(`${path}?token=${MOBILE_TOKEN}`, input(primary), { requestIP: () => ({ address: LAN_ADDRESS }) });
+  expect(queryOnly.status).toBe(401);
+  expect(h.provider.calls).toEqual([]);
+
+  const admitted = await lanAdmin(h, path, input(primary));
+  expect(admitted.status).toBe(200);
+  expect(admitted.headers.get("Cache-Control")).toBe("no-store");
+  expect(await admitted.json()).toEqual({ models: [{ id: "listed-plan-model", label: "Listed model" }] });
+  expect(h.provider.calls).toEqual([{ method: "GET", url: `${CHATGPT_PLAN_ENDPOINT}/models` }]);
+  expect(await h.stores.providers.listAll()).toEqual(before);
+  expect(await h.stores.providers.getCachedModels(profile.id)).toEqual(cache);
+  const status = providerOAuthStatusSchema.parse(await (await loopback(h, "/api/providers/oauth/openai/status")).json());
+  expect(status.accounts.find((entry) => entry.accountId === primary.accountId)?.signOutImpact).toEqual({ profiles: 1, links: 1 });
+  expect(status.accounts.find((entry) => entry.accountId === identityOnly.accountId)?.signOutImpact).toEqual({ profiles: 0, links: 0 });
 });
 
 describe("provider oauth routes — no-store everywhere", () => {

@@ -8,7 +8,7 @@ import { DomainError, conflict, internal, notFound, validation } from "../../sha
 import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../domain/providers/siwc/openai-plan-oauth.js";
 import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
 import { createOpenAiPlanInvocation, OpenAiPlanInvocationError, type OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
-import { createOpenAiPlanCatalog, getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../../domain/providers/siwc/openai-plan-models.js";
+import { createOpenAiPlanCatalog, getActiveOpenAiPlanCatalog, listPlanModelsForBinding, setActiveOpenAiPlanCatalog } from "../../domain/providers/siwc/openai-plan-models.js";
 import { createProviderOAuthVault, type ProviderOAuthCredentialRecord, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
@@ -17,6 +17,7 @@ import type { SiwcHeadlessRuntime } from "../../domain/providers/siwc/helper-hea
 import { createSiwcLocalHelper } from "../../domain/providers/siwc/helper-local-runtime.js";
 import { createSiwcHelperProviderOperations } from "../../domain/providers/siwc/helper-provider-events.js";
 import { createSiwcHelperTransportFetch } from "../../infrastructure/ai/helper-plan-model.js";
+import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
 
 /**
  * The SO-24 composition of the ChatGPT-plan sign-in slice: this adapter owns
@@ -169,6 +170,7 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
           accounts.some((account) => account.accountId === row.localAccountId && account.readiness === "ready"))),
       };
     },
+    listDraftModels: async (binding) => listPlanModelsForBinding(binding, planCatalog, await resolveProviderFetchForProfile({ proxyMode: "inherit", proxyId: null })),
     startLogin: (owner, accountId) => flows.startSignIn({ owner, accountId }).catch(fail),
     flowStatus: (flowId, owner) => flows.getStatus(flowId, owner).catch(fail),
     cancelLogin: (flowId, owner) => flows.cancel(flowId, owner).catch(fail),
@@ -232,6 +234,7 @@ function createHeadlessOAuthAdapter(helper: SiwcHeadlessRuntime): ProviderOAuthA
       capabilities: { directSignIn: false, localHelper: false, headlessPairing: true },
       accounts: [], links: await helper.listLinks(),
     }),
+    listDraftModels: (binding) => listPlanModelsForBinding(binding, helper.catalog),
     startLogin: directUnavailable, flowStatus: directUnavailable, cancelLogin: directUnavailable,
     launchTarget: directUnavailable, signOut: directUnavailable, acknowledgeWelcome: directUnavailable,
     setBackgroundConsent: async (binding, allowed) => {
@@ -311,6 +314,7 @@ export function createUnavailableProviderOAuthApi(reason: string): ProviderOAuth
   };
   return {
     status: () => refuse(),
+    listDraftModels: () => refuse(),
     startLogin: () => refuse(),
     flowStatus: () => refuse(),
     cancelLogin: () => refuse(),

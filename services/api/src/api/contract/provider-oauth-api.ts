@@ -3,6 +3,8 @@ import type {
   ProviderOAuthSignOutResponse, ProviderOAuthStatus, ProviderOAuthWelcomeResponse, SiwcHeadlessPairing,
   SiwcLocalHelperApproval, SiwcLocalHelperConnected, SiwcLocalHelperConnect, SiwcLocalHelperOffer,
 } from "@vibe-tavern/api-contracts";
+import type { ProviderPlanBinding } from "@vibe-tavern/domain";
+import type { ProviderModelOption } from "../../domain/providers/provider-transport.js";
 
 /**
  * The route-facing slice of the ChatGPT-plan sign-in (plan SO-24, wave 2
@@ -52,6 +54,8 @@ export interface ProviderOAuthRuntimeApi {
   /** The sanitized overview: fixed capabilities plus the saved accounts and
    * helper links with their non-secret readiness and consent markers. */
   status(): Promise<ProviderOAuthStatus>;
+  /** An owner-admitted explicit listing for a draft with no saved profile. */
+  listDraftModels(binding: ProviderPlanBinding): Promise<ProviderModelOption[]>;
   /** Start a sign-in flow for this owner — a new registration, or the given
    * saved account's re-login with its retained issued client ID. Returns the
    * one-use VT launch path, never an OpenAI URL. */

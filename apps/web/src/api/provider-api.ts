@@ -4,7 +4,7 @@ import {
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
   type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type UpsertCoauthorConnectionSettingsValue,
 } from "@vibe-tavern/api-contracts";
-import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization } from "@vibe-tavern/domain";
+import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
 import { client, getGatewayBaseUrl } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
 
@@ -18,6 +18,11 @@ function oauthReadInit(signal?: AbortSignal): RequestInit {
 
 export async function getProviderOAuthStatus(signal?: AbortSignal) {
   return providerOAuthStatusSchema.parse(await unwrapRpc(await planOAuth.status.$get({}, { init: oauthReadInit(signal) })));
+}
+
+export async function fetchDraftPlanModels(binding: ProviderPlanBinding, signal?: AbortSignal): Promise<ProviderModelOption[]> {
+  const result = await unwrapRpc(await planOAuth.models.$post({ json: binding }, { init: oauthReadInit(signal) }));
+  return result.models;
 }
 
 export async function startProviderOAuthLogin(accountId?: string) {
