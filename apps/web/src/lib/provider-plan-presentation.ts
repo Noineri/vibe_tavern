@@ -1,7 +1,8 @@
-import type { ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
+import type { ProviderErrorCategory, ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { PROVIDER_AUTH_KIND, type ProviderPlanBinding } from "@vibe-tavern/domain";
 import type { ProviderProfileRecord } from "../api/types.js";
-import type { useT } from "../i18n/context.js";
+import type { TFunc } from "../i18n/locale-helpers.js";
+import type Resources from "../i18n/resources.js";
 
 export const CHATGPT_PLAN_USAGE_URL = "https://chatgpt.com/settings/usage";
 export const CHATGPT_PLAN_TERMS_URL = "https://openai.com/policies/sign-in-with-chatgpt-terms/";
@@ -46,7 +47,7 @@ export function resolveProviderPlanSource(status: ProviderOAuthStatus | null, bi
 }
 
 export function providerPlanReadinessText(
-  t: ReturnType<typeof useT>["t"],
+  t: TFunc,
   readiness: NonNullable<ReturnType<typeof resolveProviderPlanSource>>["readiness"] | undefined,
 ): string {
   switch (readiness) {
@@ -56,5 +57,48 @@ export function providerPlanReadinessText(
     case "helper_offline": return t("provider_plan_helper_offline");
     case "helper_revoked": return t("provider_plan_helper_revoked");
     default: return t("provider_plan_unavailable");
+  }
+}
+
+type CopyKey = keyof Resources["en"];
+type ConnectionLabel = "provider_plan_sign_in_again" | "provider_plan_enable" | "provider_helper_reconnect";
+type RecoveryAction =
+  | { kind: "usage"; label: "provider_plan_manage_usage"; href: typeof CHATGPT_PLAN_USAGE_URL }
+  | { kind: "connection"; label: ConnectionLabel; target: ProviderPlanRecoveryTarget };
+
+interface PlanRecovery {
+  message: CopyKey;
+  hint?: CopyKey;
+  action?: RecoveryAction;
+  canRetry?: boolean;
+}
+
+/** Only typed plan failures get subscription-specific copy or actions. An
+ * unowned/replayed turn may have no trusted target: never guess a binding. */
+export function providerPlanRecovery(category: ProviderErrorCategory, target?: ProviderPlanRecoveryTarget): PlanRecovery | undefined {
+  const local = target?.binding.kind === "local" ? target : undefined;
+  const helper = target?.binding.kind === "helper" ? target : undefined;
+  switch (category) {
+    case "plan_usage_limit": return {
+      message: "provider_plan_usage_limit", action: { kind: "usage", label: "provider_plan_manage_usage", href: CHATGPT_PLAN_USAGE_URL },
+    };
+    case "plan_authorization": return {
+      message: "provider_plan_needs_sign_in",
+      hint: helper ? "provider_plan_recover_on_helper" : undefined,
+      action: local && { kind: "connection", label: "provider_plan_sign_in_again", target: local },
+    };
+    case "plan_consent_required": return {
+      message: "provider_plan_permission_required",
+      hint: helper ? "provider_plan_recover_on_helper" : undefined,
+      action: local && { kind: "connection", label: "provider_plan_enable", target: local },
+    };
+    case "plan_helper_unavailable": return {
+      message: "provider_plan_helper_offline", hint: "provider_plan_headless_hint",
+      action: helper && { kind: "connection", label: "provider_helper_reconnect", target: helper },
+    };
+    case "plan_ineligible": return { message: "provider_plan_ineligible" };
+    case "plan_unsupported": return { message: "provider_plan_request_unsupported" };
+    case "plan_provider_unavailable": return { message: "provider_plan_provider_unavailable", canRetry: true };
+    default: return undefined;
   }
 }

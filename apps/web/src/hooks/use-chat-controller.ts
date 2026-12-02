@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useRef } from "react";
 import { toast } from "sonner";
 import type { Attachment, ChatBranchId, ChatId, ExperienceMessageReport } from "@vibe-tavern/domain";
 import { getT, type TFunc } from "../i18n/locale-helpers.js";
@@ -6,8 +6,6 @@ import type Resources from "../i18n/resources.js";
 import { fetchChat, generateReplyStream, continueChatMessageStream, regenerateChatMessageStream, sendChatMessageStream, subscribeChatGeneration, stopChatGeneration, type StreamOpts } from "../api/chat-api.js";
 import type { AppMessage, ChatGenerationStatus } from "../api/types.js";
 import { useChatStore } from "../stores/chat-store.js";
-import { useProviderStore } from "../stores/provider-store.js";
-import { useProviderDataStore } from "../stores/provider-data-store.js";
 import { StreamingReveal } from "../lib/streaming-reveal.js";
 import { getProviderErrorText, showProviderErrorToast } from "../lib/provider-error-toast.js";
 import { restoreDraftAfterSendError, settleFailedSendDraft } from "../lib/failed-send-draft.js";
@@ -23,7 +21,6 @@ import {
   startPlainRegenerateRecord,
   updatePlainRegenerateRecordMetadata,
 } from "./generation-batch-lifecycle.js";
-import { useCoauthorBindingState } from "./use-coauthor-provider-binding.js";
 import { notifyUserTurnSettled } from "../lib/star-prompt-trigger.js";
 import { notifyChatGenerationSettled } from "../lib/sound-alerts-subscriber.js";
 import { useTraceHistoryStore } from "../stores/trace-history-store.js";
@@ -58,7 +55,7 @@ import {
   tryHandleSendConflicts,
 } from "./chat-send-conflict-handlers.js";
 import { refreshStoryDeckIfLoaded } from "./use-story-deck.js";
-import { captureQuickSwitchGenerationMetadata, type GenerationMetadata } from "../lib/generation-metadata.js";
+import { captureGenerationPlanRecoveryTarget, captureQuickSwitchGenerationMetadata, useChatGenerationRoute, type GenerationMetadata } from "../lib/generation-metadata.js";
 import { getActiveChatId, getDraft, getEditingDraft, getEditingMessageId, getIsSending } from "./chat-controller-store-reads.js";
 
 // ─── Dice send gate (DICE-F3) ───────────────────────────────────────────
@@ -106,23 +103,7 @@ export interface ChatControllerActions {
 }
 
 export function useChatController(): ChatControllerActions {
-  // --- Provider capabilities (derived internally) ---
-  const providerProfiles = useProviderDataStore((s) => s.profiles);
-  const activeProfile = useMemo(
-    () => providerProfiles.find((p) => p.isActive) ?? null,
-    [providerProfiles],
-  );
-
-  // Co-Author binding — the send gate when the active chat is in coauthor
-  // mode. Resolution (and its CG-2 connection-row model fallback) lives in
-  // useCoauthorBindingState — the single derivation shared with the input UI.
-  const chatMode = useSnapshotStore((s) => s.activeChat?.mode);
-  const coauthorBinding = useCoauthorBindingState();
-
-  const canSendViaActiveProfile = chatMode === "coauthor"
-    ? coauthorBinding.isReady
-    : activeProfile !== null && Boolean(activeProfile.defaultModel);
-  const streamResponse = useProviderStore((s) => s.connection.streamResponse);
+  const { canSendViaActiveProfile, streamResponse } = useChatGenerationRoute();
 
   // Refs for stable access in async callbacks
   const canSendRef = useRef(canSendViaActiveProfile);
@@ -165,6 +146,7 @@ export function useChatController(): ChatControllerActions {
     const store = useChatStore.getState();
     if (!attachment) store.setDraft("");
     let replaying = Boolean(attachment);
+    const planTarget = replaying ? undefined : captureGenerationPlanRecoveryTarget(chatId);
     const owns = () => useChatStore.getState().generations[chatId]?.abortController === controller;
     let contextSeen = false, stopRequested = false, stopping = false;
     const requestStop = () => {
@@ -296,7 +278,7 @@ export function useChatController(): ChatControllerActions {
         await settleDraft();
       } else {
         await settleDraft();
-        showProviderErrorToast(error, getT());
+        showProviderErrorToast(error, getT(), undefined, replaying ? undefined : planTarget);
       }
       useChatStore.getState().setGenerationStatus(chatId, "failed");
       return "failed";

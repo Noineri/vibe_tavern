@@ -1,12 +1,18 @@
 /** BR-0: real controller -> HTTP/SSE -> snapshot stores, with only fetch doubled. */
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { createElement } from "react";
+import { toast } from "sonner";
+import type { DetachedWindowAPI } from "happy-dom";
 import { brandId, normalizeInsightsConfig, type CharacterId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
 import type { AppSnapshot, ProviderProfileRecord } from "../api/types.js";
 import { useDomEnv } from "../../test/dom-env.js";
-import { wireBranch, wireCharacter, wireChat, wireMessage } from "../../test/wire-fixtures.js";
+import { wireBranch, wireCharacter, wireChat, wireMessage, wireProviderProfile, wireUiSettings } from "../../test/wire-fixtures.js";
 
-useDomEnv();
-const { act, renderHook, waitFor } = await import("@testing-library/react");
+useDomEnv({ failOnNetwork: true });
+const browser = window as typeof window & { happyDOM: DetachedWindowAPI };
+const originalUrl = window.location.href;
+browser.happyDOM.setURL("http://localhost");
+const { act, fireEvent, render, renderHook, waitFor } = await import("@testing-library/react");
 const { useChatController } = await import("./use-chat-controller.js");
 const { refreshChatSnapshotCache } = await import("./generation-batch-lifecycle.js");
 const { useChatStore } = await import("../stores/chat-store.js");
@@ -15,10 +21,17 @@ const { useProviderStore } = await import("../stores/provider-store.js");
 const { useProviderDataStore } = await import("../stores/provider-data-store.js");
 const { useGenerationQueueStore } = await import("../stores/generation-queue-store.js");
 const { useBootstrapStore } = await import("../stores/api-actions/bootstrap-actions.js");
+const { useModalStore } = await import("../stores/modal-store.js");
+const localeHelpers = await import("../i18n/locale-helpers.js");
 
 const originalFetch = globalThis.fetch;
 const originalProviders = useProviderDataStore.getState();
 const originalConnection = useProviderStore.getState().connection;
+const originalModals = useModalStore.getState();
+const originalBootstrap = useBootstrapStore.getState();
+const originalChat = useChatStore.getState();
+const originalSnapshot = useSnapshotStore.getState();
+const originalQueue = useGenerationQueueStore.getState();
 const A = brandId<ChatId>("chat-a");
 const B = brandId<ChatId>("chat-b");
 
@@ -103,6 +116,12 @@ afterAll(() => {
   globalThis.fetch = originalFetch;
   useProviderDataStore.setState(originalProviders);
   useProviderStore.setState({ connection: originalConnection });
+  useModalStore.setState(originalModals);
+  useBootstrapStore.setState(originalBootstrap);
+  useChatStore.setState(originalChat);
+  useSnapshotStore.setState(originalSnapshot);
+  useGenerationQueueStore.setState(originalQueue);
+  browser.happyDOM.setURL(originalUrl);
 });
 
 function expectVisible(chatId: ChatId, content: string): void {
@@ -222,6 +241,82 @@ describe(`generation isolation (streaming=${streaming})`, () => {
   });
 });
 }
+
+function clickToastAction(action: Parameters<typeof toast.error>[1], label: string) {
+  const button = action?.action;
+  if (typeof button !== "object" || !button || !("onClick" in button)) throw new Error("Expected a recovery action");
+  const view = render(createElement("button", { onClick: button.onClick }, button.label));
+  fireEvent.click(view.getByRole("button", { name: label }));
+}
+
+function planProfile(id: string, isActive: boolean): ProviderProfileRecord {
+  return wireProviderProfile({ id, isActive, providerPreset: "openai", defaultModel: `${id}-model`, authorization: {
+    authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: `${id}-account` }, displayLabel: id, email: null, readiness: "ready",
+  } });
+}
+
+test("Co-Author's pre-stream plan authorization refusal keeps its draft and recovers the dispatched source", async () => {
+  const rp = planProfile("rp", true);
+  const author = planProfile("author", false);
+  useProviderDataStore.getState().setProfiles([rp, author]);
+  useProviderStore.setState({ connection: { ...originalConnection, streamResponse: false } });
+  const currentChat = snapshots[A]!;
+  useSnapshotStore.getState().ingestSnapshot({ ...currentChat, activeChat: { ...currentChat.activeChat!, mode: "coauthor" } });
+  const setup = { initialChatId: A, snapshot: null, isFirstRun: false, allCharacters: [], promptPresets: [],
+    uiSettings: { ...wireUiSettings(), coauthorProviderId: author.id }, agentKindSettings: {}, isArmServer: false };
+  useBootstrapStore.setState({ data: setup });
+  const show = spyOn(toast, "error").mockImplementation(() => "test-toast");
+  const translation = spyOn(localeHelpers, "getT").mockReturnValue((key) => key);
+  try {
+    const { result } = renderHook(() => useChatController());
+    let pending!: Promise<void>;
+    await act(async () => { pending = result.current.handleSend(); await requested.promise; });
+    await act(async () => {
+      useBootstrapStore.setState({ data: { ...setup, uiSettings: { ...setup.uiSettings, coauthorProviderId: rp.id } } });
+      generation.resolve(Response.json({ error: { message: "Raw refusal", details: { category: "plan_authorization" } } }, { status: 401 }));
+      await pending;
+    });
+    expect(useChatStore.getState().draft).toBe("Hello A");
+    expect(show.mock.calls[0]?.[0]).toBe("provider_plan_needs_sign_in");
+    expect(useModalStore.getState().isProviderModalOpen).toBe(false);
+    clickToastAction(show.mock.calls[0]?.[1], "provider_plan_sign_in_again");
+    expect(useModalStore.getState().providerPlanRecoveryTarget).toEqual({ profileId: author.id, binding: { kind: "local", accountId: "author-account" } });
+    expect(requests).toEqual([`POST /api/chats/${A}/messages/stream`]);
+  } finally {
+    useModalStore.setState(originalModals);
+    show.mockRestore();
+    translation.mockRestore();
+  }
+});
+
+test("a plan limit after a partial reply keeps the server copy and opens only official Usage by request", async () => {
+  useProviderDataStore.getState().setProfiles([planProfile("rp", true)]);
+  const show = spyOn(toast, "error").mockImplementation(() => "test-toast");
+  const open = spyOn(window, "open").mockReturnValue(null);
+  const translation = spyOn(localeHelpers, "getT").mockReturnValue((key) => key);
+  try {
+    const { result } = renderHook(() => useChatController());
+    let pending!: Promise<void>;
+    await act(async () => { pending = result.current.handleSend(); await requested.promise; });
+    snapshots[A] = snapshot(A, "Kept partial reply");
+    await act(async () => {
+      generation.resolve(new Response('event: user-message-saved\ndata: {}\n\nevent: text-delta\ndata: {"delta":"Kept"}\n\nevent: error\ndata: {"message":"Raw refusal","category":"plan_usage_limit","partialSaved":true}\n\n'));
+      await pending;
+    });
+    expectVisible(A, "Kept partial reply");
+    expect(useChatStore.getState().draft).toBe("");
+    expect(show.mock.calls[0]?.[0]).toBe("provider_plan_usage_limit");
+    expect(show.mock.calls[0]?.[1]?.description).toBe("provider_error_partial_saved_desc");
+    expect(open).not.toHaveBeenCalled();
+    clickToastAction(show.mock.calls[0]?.[1], "provider_plan_manage_usage");
+    expect(open).toHaveBeenCalledWith("https://chatgpt.com/settings/usage", "_blank", "noopener,noreferrer");
+    expect(requests).toEqual([`POST /api/chats/${A}/messages/stream`, `GET /api/chats/${A}`]);
+  } finally {
+    show.mockRestore();
+    open.mockRestore();
+    translation.mockRestore();
+  }
+});
 
 test("a refresh checks the active chat after its HTTP response, not before it", async () => {
   const response = deferred<Response>();

@@ -1,5 +1,9 @@
+import { PROVIDER_AUTH_KIND, type ChatMode } from "@vibe-tavern/domain";
+import type { ProviderProfileRecord } from "../api/types.js";
+import { useCoauthorBindingState } from "../hooks/use-coauthor-provider-binding.js";
 import { getT } from "../i18n/locale-helpers.js";
 import { resolveCoauthorBinding } from "./coauthor-provider-binding.js";
+import { capturePlanRecoveryTarget } from "./provider-plan-presentation.js";
 import { useBootstrapStore } from "../stores/api-actions/bootstrap-actions.js";
 import { useProviderDataStore } from "../stores/provider-data-store.js";
 import { useProviderStore } from "../stores/provider-store.js";
@@ -10,23 +14,48 @@ export interface GenerationMetadata {
   presetName: string | null;
 }
 
+function activeRoleplayProfile(profiles: readonly ProviderProfileRecord[]) {
+  return profiles.find(({ isActive }) => isActive);
+}
+
+/** Co-Author resolves its own connection/model, not the RP quick switch. */
+export function useChatGenerationRoute() {
+  const rpProfile = useProviderDataStore(({ profiles }) => activeRoleplayProfile(profiles));
+  const mode = useSnapshotStore(({ activeChat }) => activeChat?.mode);
+  const coauthor = useCoauthorBindingState();
+  const streamResponse = useProviderStore(({ connection }) => connection.streamResponse);
+  const profile = mode === "coauthor" ? coauthor.profile : rpProfile;
+  return {
+    canSendViaActiveProfile: mode === "coauthor" ? coauthor.isReady : Boolean(rpProfile?.defaultModel),
+    // A plan always streams; an old API-key preference is dormant on this route.
+    streamResponse: streamResponse || profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan,
+  };
+}
+
+function readQuickSwitchBinding(mode?: ChatMode) {
+  const { profiles, coauthorSettingsByProfile } = useProviderDataStore.getState();
+  if (mode === "coauthor") {
+    const profileId = useBootstrapStore.getState().data?.uiSettings.coauthorProviderId ?? null;
+    return resolveCoauthorBinding({ coauthorProviderId: profileId,
+      coauthorSettings: profileId ? coauthorSettingsByProfile[profileId] : undefined, profiles });
+  }
+  const profile = activeRoleplayProfile(profiles);
+  return { profile, model: profile?.defaultModel || useProviderStore.getState().connection.model || null };
+}
+
+/** Snapshot the next-turn source at launch. A different chat's binding is
+ * not inferred from the chat currently open on screen. */
+export function captureGenerationPlanRecoveryTarget(chatId: string) {
+  const chat = useSnapshotStore.getState().activeChat;
+  return chat?.id === chatId ? capturePlanRecoveryTarget(readQuickSwitchBinding(chat.mode).profile) : undefined;
+}
+
 /** Snapshot the model and preset currently shown by the chat quick switches. */
 export function captureQuickSwitchGenerationMetadata(chatId: string): GenerationMetadata {
-  const snapshot = useSnapshotStore.getState();
-  const activeChat = snapshot.activeChat?.id === chatId ? snapshot.activeChat : null;
-  const bootstrap = useBootstrapStore.getState().data;
-  const profiles = useProviderDataStore.getState();
-  const modelId = activeChat?.mode === "coauthor"
-    ? resolveCoauthorBinding({
-      coauthorProviderId: bootstrap?.uiSettings.coauthorProviderId ?? null,
-      coauthorSettings: (() => {
-        const profileId = bootstrap?.uiSettings.coauthorProviderId;
-        return profileId ? profiles.coauthorSettingsByProfile[profileId] : undefined;
-      })(),
-      profiles: profiles.profiles,
-    }).model
-    : profiles.profiles.find((profile) => profile.isActive)?.defaultModel || useProviderStore.getState().connection.model || null;
-  const presetName = bootstrap?.promptPresets?.find((preset) => preset.id === activeChat?.promptPresetId)?.name
+  const chat = useSnapshotStore.getState().activeChat;
+  const activeChat = chat?.id === chatId ? chat : null;
+  const { model: modelId } = readQuickSwitchBinding(activeChat?.mode);
+  const presetName = useBootstrapStore.getState().data?.promptPresets?.find((preset) => preset.id === activeChat?.promptPresetId)?.name
     ?? getT()("topbar_default");
   return { modelId, presetName };
 }
