@@ -91,7 +91,10 @@ export function createAccountPlanCallRegistry(): AccountPlanCallRegistry {
         tracked.set(accountId, set);
       }
       set.add(onAbort);
-      return { dispose: () => { set.delete(onAbort); } };
+      return { dispose: () => {
+        set.delete(onAbort);
+        if (set.size === 0 && tracked.get(accountId) === set) tracked.delete(accountId);
+      } };
     },
     abortAllFor: (accountId) => {
       const set = tracked.get(accountId);

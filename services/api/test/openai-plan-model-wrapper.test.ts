@@ -310,6 +310,31 @@ describe("ChatGPT plan Responses transport — credential materialization", () =
     expect(registry.disposedCount()).toBe(1);
   });
 
+  it("owns cancellation until the response body ends, not just until headers arrive", async () => {
+    const registry = makeRecordingRegistry();
+    let sourceCancelled = false;
+    let signal: AbortSignal | null | undefined;
+    const { fetch } = makeRecordingFetch(({ init }) => {
+      signal = init.signal;
+      return new Response(new ReadableStream({ cancel() { sourceCancelled = true; } }));
+    });
+    const { invocation } = makeInvocation({ registry });
+    const transport = invocation.transportFetch(ACCOUNT_ID, fetch);
+    const response = await transport(`${CHATGPT_PLAN_ENDPOINT}/responses`, { method: "POST", body: '{"input":[]}' });
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Expected the streamed response body");
+    try {
+      expect(registry.disposedCount()).toBe(0);
+      expect(registry.abortAll()).toBe(1);
+      expect(signal?.aborted).toBe(true);
+      await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" });
+      expect(sourceCancelled).toBe(true);
+      expect(registry.disposedCount()).toBe(1);
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  });
+
   it("a sign-out abort during an in-flight call rejects the call and disposes the registration", async () => {
     const registry = makeRecordingRegistry();
     const { fetch, called } = makeGatedFetch();
@@ -444,6 +469,17 @@ describe("ChatGPT plan Responses transport — strict wire policy", () => {
 // ─── Completion semantics of the aggregated nonstreaming call ───────────────
 
 describe("ChatGPT plan Responses transport — aggregated completion semantics", () => {
+  it("reports a truncated streaming result as an error instead of a successful finish", async () => {
+    const { fetch } = makeRecordingFetch(() => sseResponse([RESPONSE_CREATED, textDelta("Partial.")]));
+    const { invocation } = makeInvocation({});
+    const model = resolvePlanModel({ invocation, fetch });
+    const { stream } = await model.doStream({ prompt: PLAN_PROMPT });
+    const parts = await Array.fromAsync(stream);
+    expect(parts.some((part) => part.type === "text-delta" && part.delta === "Partial.")).toBe(true);
+    expect(parts.some((part) => part.type === "finish")).toBe(false);
+    expect(parts.find((part) => part.type === "error")).toMatchObject({ error: { reason: "stream_without_completion" } });
+  });
+
   it("aggregates text, finish reason, and usage through response.completed", async () => {
     const { fetch } = makeRecordingFetch(({ url }) => sseResponse([
       RESPONSE_CREATED,

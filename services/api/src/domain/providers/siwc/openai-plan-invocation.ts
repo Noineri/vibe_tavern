@@ -297,6 +297,54 @@ function requestUrl(input: Parameters<typeof fetch>[0]): string {
   return input.url;
 }
 
+/** Keep the account/run lease through body EOF, failure, or consumer cancel.
+ * A fetch promise only owns the headers; the inference still runs after it. */
+function retainResponseLease(response: Response, signal: AbortSignal, release: () => void): Response {
+  if (!response.body) {
+    release();
+    return response;
+  }
+  const reader = response.body.getReader();
+  let closed = false;
+  const finish = () => {
+    closed = true;
+    signal.removeEventListener("abort", abort);
+    release();
+  };
+  let abort = () => { finish(); };
+  const body = new ReadableStream<Uint8Array>({
+    start(stream) {
+      abort = () => {
+        if (closed) return;
+        finish();
+        stream.error(signal.reason);
+        void reader.cancel(signal.reason).catch(() => undefined);
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    },
+    async pull(stream) {
+      try {
+        const result = await reader.read();
+        if (closed) return;
+        if (result.done) {
+          finish();
+          stream.close();
+        } else stream.enqueue(result.value);
+      } catch (error) {
+        if (closed) return;
+        finish();
+        stream.error(error);
+      }
+    },
+    cancel(reason) {
+      finish();
+      return reader.cancel(reason);
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 /**
  * Build the private credential materialization seam. Constructed ONCE at the
  * composition root; every plan call goes through one of its transports.
@@ -315,27 +363,30 @@ export function createOpenAiPlanInvocation(deps: OpenAiPlanInvocationDeps): Open
           }
           if (typeof init?.body !== "string") throw new OpenAiPlanInvocationError("invalid_request_body");
 
-          // 1. Materialize the credential at this boundary — never stored on
-          //    a profile or a model object, never sent before it exists.
-          const outcome = await deps.getAccessToken(accountId);
-          if (!outcome.ok) throw new OpenAiPlanInvocationError(outcome.reason);
-
-          // 2. Account cancellation: track the call so a sign-out aborts it,
-          //    composing with the caller's own abort signal.
+          const body = sanitizeOpenAiPlanResponsesRequest(init.body);
+          const outerSignal = init.signal;
+          outerSignal?.throwIfAborted();
           const controller = new AbortController();
-          const outerSignal = init?.signal ?? null;
           const onOuterAbort = () => controller.abort(outerSignal?.reason);
           outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+          // Register before token acquisition: sign-out also fences a request
+          // waiting for a refresh, even if that refresh returns a valid token.
           const handle = deps.calls?.track(accountId, () => controller.abort());
-          try {
-            // 3. The shared sanitizer on the actual outgoing request.
-            const headers = new Headers(init.headers);
-            headers.set("authorization", `Bearer ${outcome.accessToken}`);
-            const body = sanitizeOpenAiPlanResponsesRequest(init.body);
-            return await transport(input, { ...init, headers, body, signal: controller.signal });
-          } finally {
+          const release = () => {
             handle?.dispose();
             outerSignal?.removeEventListener("abort", onOuterAbort);
+          };
+          try {
+            const outcome = await deps.getAccessToken(accountId);
+            controller.signal.throwIfAborted();
+            if (!outcome.ok) throw new OpenAiPlanInvocationError(outcome.reason);
+            const headers = new Headers(init.headers);
+            headers.set("authorization", `Bearer ${outcome.accessToken}`);
+            const response = await transport(input, { ...init, redirect: "error", headers, body, signal: controller.signal });
+            return retainResponseLease(response, controller.signal, release);
+          } catch (error) {
+            release();
+            throw error;
           }
         },
         { preconnect: transport.preconnect },

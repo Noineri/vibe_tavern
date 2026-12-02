@@ -179,14 +179,43 @@ type AggregatedEntry =
   | { readonly kind: "reasoning"; readonly id: string; text: string }
   | { readonly kind: "tool-call"; readonly part: Extract<LanguageModelV4StreamPart, { type: "tool-call" }> };
 
-/** Best-effort teardown for a stream the aggregator abandons early (a
- * failing call must not leave the SSE connection open). */
-async function abandonStream(stream: ReadableStream<LanguageModelV4StreamPart>): Promise<void> {
-  try {
-    await stream.cancel();
-  } catch {
-    // Cancelling an already-errored stream is best-effort by design.
-  }
+/** SDK EOF can emit a finish without a provider terminal event. Never
+ * forward that finish as a successful chat/agent turn. */
+function requireStreamCompletion(stream: ReadableStream<LanguageModelV4StreamPart>, includeRawChunks: boolean) {
+  let completed = false;
+  let incomplete = false;
+  let failed = false;
+  let finished = false;
+  const failIncomplete = (controller: TransformStreamDefaultController<LanguageModelV4StreamPart>) => {
+    if (failed || finished) return;
+    failed = true;
+    controller.enqueue({
+      type: "error",
+      error: incomplete
+        ? new OpenAiPlanResponsesError("stream_incomplete", "The ChatGPT plan response ended incomplete.")
+        : new OpenAiPlanResponsesError("stream_without_completion", "The ChatGPT plan response ended without completion."),
+    });
+  };
+  return stream.pipeThrough(new TransformStream<LanguageModelV4StreamPart, LanguageModelV4StreamPart>({
+    transform(part, controller) {
+      if (part.type === "raw") {
+        const type = rawChunkType(part.rawValue);
+        if (type === "response.completed") completed = true;
+        if (type === "response.incomplete") incomplete = true;
+        if (!includeRawChunks) return;
+      }
+      if (part.type === "error") failed = true;
+      if (part.type === "finish") {
+        if (!completed || failed || incomplete) {
+          failIncomplete(controller);
+          return;
+        }
+        finished = true;
+      }
+      controller.enqueue(part);
+    },
+    flush: failIncomplete,
+  }));
 }
 
 /**
@@ -267,8 +296,10 @@ async function aggregatePlanStream(stream: ReadableStream<LanguageModelV4StreamP
       }
     }
   } catch (error) {
-    await abandonStream(stream);
+    await reader.cancel().catch(() => undefined);
     throw error;
+  } finally {
+    reader.releaseLock();
   }
 
   if (!completed) {
@@ -309,7 +340,8 @@ export function wrapOpenAiPlanResponsesModel(inner: LanguageModelV4): LanguageMo
     supportedUrls: inner.supportedUrls,
     doStream: async (options) => {
       try {
-        return await inner.doStream(sanitizePlanCallOptions(options));
+        const result = await inner.doStream({ ...sanitizePlanCallOptions(options), includeRawChunks: true });
+        return { ...result, stream: requireStreamCompletion(result.stream, options.includeRawChunks === true) };
       } catch (error) {
         throw withoutAutomaticPlanRetry(error);
       }
