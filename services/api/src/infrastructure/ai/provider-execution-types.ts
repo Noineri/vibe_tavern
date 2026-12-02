@@ -11,6 +11,7 @@ import type { AssemblePromptResponse, CoauthorTransport, ImageDescriptionSetting
 import type { ProviderType } from "@vibe-tavern/domain";
 import type { StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import type { ImageDescriptionProfileLookup } from "../../domain/providers/image-description-target.js";
+import type { OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
 import type { ProviderMetadata, ToolSet } from "ai";
 import type { VoiceTranscriber } from "./stt-gate.js";
@@ -71,6 +72,29 @@ export interface GenerationInput {
   settings: GenerationModelSettings;
   prompt: AssemblePromptResponse;
   signal?: AbortSignal;
+}
+
+/**
+ * The ONE composed ChatGPT-plan transport for this process, installed by the
+ * SO-24 adapter at startup (the `setProviderFetchFactory` startup pattern):
+ * that adapter owns the credential vault, token manager, and account cancel
+ * registry, so it is the only composition that can build the invocation.
+ * Execution boundaries read it through {@link getActiveOpenAiPlanInvocation}
+ * when a call carries no explicit `ProviderExecutionInput.plan`; an explicit
+ * per-call transport wins. Unset (harnesses, tests, pre-composition) keeps
+ * SO-31's fail-closed custody: a plan profile without an authorized transport
+ * never executes — not on an API key, not on another account.
+ */
+let activeOpenAiPlanInvocation: OpenAiPlanInvocation | undefined;
+
+/** Install (or clear, with `undefined`) the process plan transport. */
+export function setActiveOpenAiPlanInvocation(invocation: OpenAiPlanInvocation | undefined): void {
+  activeOpenAiPlanInvocation = invocation;
+}
+
+/** The currently installed process plan transport, if any. */
+export function getActiveOpenAiPlanInvocation(): OpenAiPlanInvocation | undefined {
+  return activeOpenAiPlanInvocation;
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +208,13 @@ export interface ProviderExecutionInput {
   model: string;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
+  /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's
+   *  invocation seam (token supplier, account cancel registry, shared wire
+   *  sanitizer) for the profile's local plan binding. Both executors forward
+   *  it into `resolveModel`'s plan options; an explicit transport wins over
+   *  the process composition ({@link getActiveOpenAiPlanInvocation}). A plan
+   *  profile with neither fails closed — never an API key. */
+  plan?: OpenAiPlanInvocation;
   prompt: AssemblePromptResponse;
   signal?: AbortSignal;
   prefill?: string;

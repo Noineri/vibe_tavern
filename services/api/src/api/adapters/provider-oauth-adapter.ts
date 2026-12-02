@@ -7,8 +7,10 @@ import { type ProviderOAuthLinkSummary, type ProviderOAuthStatus } from "@vibe-t
 import { DomainError, conflict, internal, notFound, validation } from "../../shared/errors.js";
 import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../domain/providers/siwc/openai-plan-oauth.js";
 import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
+import { createOpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { createProviderOAuthVault, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
+import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
 
 /**
@@ -107,8 +109,25 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
       .filter((row) => row.localAccountId === accountId && row.revokedAt === null).length,
   });
 
+  // SO-32: this is the ONE process plan transport. The invocation seam keeps
+  // credential materialization inside SO-31's private boundary over THIS
+  // composition's token manager and account cancel registry; the provider
+  // executors resolve it through the process seam for calls that carry no
+  // explicit per-call transport (the setProviderFetchFactory startup pattern).
+  // Install/uninstall is lifecycle-symmetric: dispose uninstalls OUR OWN
+  // transport only, so a stale dispose can never clear a newer composition's
+  // install and the shared test process never inherits a stale transport.
+  const planInvocation = createOpenAiPlanInvocation({
+    getAccessToken: (accountId) => tokens.getAccessToken(accountId),
+    calls: accountOps.calls,
+  });
+  setActiveOpenAiPlanInvocation(planInvocation);
+
   return {
-    dispose: () => flows.closeAll(),
+    dispose: () => {
+      if (getActiveOpenAiPlanInvocation() === planInvocation) setActiveOpenAiPlanInvocation(undefined);
+      return flows.closeAll();
+    },
     status: async () => {
       const [accounts, links] = await Promise.all([accountOps.listAccounts(), oauth.listLinks()]);
       return {

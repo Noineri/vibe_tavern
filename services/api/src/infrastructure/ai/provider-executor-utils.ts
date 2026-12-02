@@ -20,6 +20,7 @@ import { builtinFormatTemplateBySelection } from "@vibe-tavern/domain";
 import type { GenerationFormat, StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { assertApiKeyTransportAvailable } from "../../domain/providers/provider-plan-authority.js";
 import type { OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
+import { getActiveOpenAiPlanInvocation } from "./provider-execution-types.js";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAiPlanResponsesModel } from "./openai-plan-model-wrapper.js";
 import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
@@ -205,11 +206,13 @@ export function resolveModel(
   const resolvedTransport = options?.policySnapshot?.transport ?? transport;
   const innerModel = (() => {
     if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
-      // The dedicated plan Responses path. Without the authorized transport
-      // threaded, the SO-14 authority guard is the one source of this
-      // fail-closed failure — it always throws for a plan profile, and the
-      // throw below is its compiler-visible continuation.
-      const invocation = options?.plan;
+      // The dedicated plan Responses path. SO-32: an explicit per-call
+      // transport wins; otherwise the process composition (installed by the
+      // SO-24 adapter) fills the binding for ordinary RP/summary/assistant
+      // entry points. With neither, the SO-14 authority guard is the one
+      // source of this fail-closed failure — it always throws for a plan
+      // profile, and the throw below is its compiler-visible continuation.
+      const invocation = options?.plan ?? getActiveOpenAiPlanInvocation();
       if (invocation === undefined) {
         assertApiKeyTransportAvailable(profile);
         throw validation("ChatGPT plan execution is not available without an authorized plan transport.", { code: "chatgpt-plan-not-ready" });

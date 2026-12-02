@@ -31,7 +31,7 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot });
+    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {

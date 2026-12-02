@@ -1,6 +1,6 @@
 import type { ChatRuntimeApi, SttRuntimeApi } from "../contract/runtime-api.js";
 import type { ChatSendBody } from "../contract/chat-runtime-contracts.js";
-import { brandId, parseStoredAttachments, resolveEffectiveSettings, resolveCoauthorGenerationProfile, normalizeSceneTrackerConfig, applySceneTrackerConfigPatch, findInvalidXmlKeys, SCENE_PROMPT_FORMAT, COAUTHOR_TRANSPORT, type ChatId, type ChatBranchId, type MessageId, type MessageVariantId, type PromptPresetId, type SceneTrackerConfigPatch, type CoauthorContextLink, type CoauthorTransport, type StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import { brandId, parseStoredAttachments, resolveEffectiveSettings, resolveCoauthorGenerationProfile, normalizeSceneTrackerConfig, applySceneTrackerConfigPatch, findInvalidXmlKeys, SCENE_PROMPT_FORMAT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type ChatBranchId, type MessageId, type MessageVariantId, type PromptPresetId, type SceneTrackerConfigPatch, type CoauthorContextLink, type CoauthorTransport, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { rebuildCurrentSceneCache } from "../../domain/insights/scene-cache.js";
 import type { Attachment } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
@@ -726,7 +726,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return resolveVisionDescribePrompt(this.stores.db);
 	}
 
-	private async resolveActiveProfileOrThrow() {
+	private async resolveActiveProfileOrThrow(): Promise<StoredProviderProfileWithAuthorization & { defaultModel: string }> {
 		const profile = await this.providerProfileService.resolveActiveProviderProfile();
 		if (!profile) {
 			throw validation("No active provider profile. Activate one in Provider settings.");
@@ -744,8 +744,8 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 * on its existing active-profile and per-model-overlay path.
 	 */
 	private async resolveProfileForMode(chatId?: string, modelOverride?: string | null): Promise<
-		| { mode: "coauthor"; profile: StoredProviderProfileRecord & { defaultModel: string }; transport: CoauthorTransport }
-		| { mode: "rp"; profile: StoredProviderProfileRecord & { defaultModel: string }; transport: CoauthorTransport }
+		| { mode: "coauthor"; profile: StoredProviderProfileWithAuthorization & { defaultModel: string }; transport: CoauthorTransport }
+		| { mode: "rp"; profile: StoredProviderProfileWithAuthorization & { defaultModel: string }; transport: CoauthorTransport }
 	> {
 		if (chatId) {
 			const chat = await this.stores.chats.getById(chatId);
@@ -764,14 +764,16 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				return {
 					mode: "coauthor",
 					profile: resolveCoauthorGenerationProfile(bound, model, coauthorSettings?.settings),
+					// A plan binding is save-locked to `responses` by SO-14's route validation, so the stored transport is already the plan route.
 					transport: bound.coauthorTransport,
 				};
 			}
 		}
+		const profile = await this.resolveActiveProfileOrThrow();
 		return {
 			mode: "rp",
-			profile: await this.resolveActiveProfileOrThrow(),
-			transport: COAUTHOR_TRANSPORT.chatCompletions,
+			profile,
+			transport: resolveProviderAuthorization(profile.authorization).authKind === PROVIDER_AUTH_KIND.chatgptPlan ? COAUTHOR_TRANSPORT.responses : COAUTHOR_TRANSPORT.chatCompletions, // SO-32 fill twin of resolveModel's plan-transport guard
 		};
 	}
 

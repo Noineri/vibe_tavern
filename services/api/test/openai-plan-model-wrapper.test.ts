@@ -23,6 +23,10 @@
  *    result, an awaited rejection, or a captured request after settle).
  * 7. Setup cost — no DB, no migrations, no listeners; SSE fixtures are
  *    in-memory Response bodies.
+ *
+ * forks: 1 — services/api/test/openai-plan-executors.test.ts (SO-32's
+ * executor-level end-to-end suite forks the fetch/registry/invocation/SSE
+ * fixture doubles declared here; a third occurrence must unify).
  */
 
 import { describe, expect, it } from "bun:test";
