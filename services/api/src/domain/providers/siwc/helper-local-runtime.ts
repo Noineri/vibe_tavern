@@ -73,10 +73,9 @@ export function createSiwcLocalHelper(deps: {
   }
 
   function send(connection: Connection, frame: SiwcHelperEvent): boolean {
-    if (!alive(connection) || connection.socket.readyState !== WebSocket.OPEN ||
-      connection.socket.bufferedAmount > SIWC_HELPER_MAX_FRAME_BYTES) return false;
+    if (!alive(connection) || connection.socket.readyState !== WebSocket.OPEN) return false;
     const message = JSON.stringify(frame);
-    if (Buffer.byteLength(message) > SIWC_HELPER_MAX_FRAME_BYTES) return false;
+    if (Buffer.byteLength(message) + connection.socket.bufferedAmount > SIWC_HELPER_MAX_FRAME_BYTES) return false;
     try {
       connection.socket.send(message);
       return true;
@@ -111,10 +110,13 @@ export function createSiwcLocalHelper(deps: {
         else reply({ ...key, kind: "models", models: result.models });
       } else {
         let sequence = 0;
+        let completed = false;
         const reason = await operations.generate(connection.accountId, command.body, controller.signal, (event) => {
+          if (completed) return;
+          completed = event.type === "response.completed";
           reply({ ...key, kind: "response_event", sequence: sequence++, event });
         });
-        if (reason) fail(reason);
+        if (!completed) fail(reason ?? "provider_unavailable");
       }
     } catch {
       fail("provider_unavailable");

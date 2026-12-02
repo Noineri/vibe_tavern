@@ -9,6 +9,7 @@ import type { ProviderFetch } from "../../domain/providers/provider-fetch-factor
 import { OpenAiPlanInvocationError, sanitizeOpenAiPlanResponsesRequest } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { ProviderExecutionError } from "./provider-execution-types.js";
 import { createOpenAiPlanResponsesModel } from "./openai-plan-model-wrapper.js";
+import { createHelperStreamChannel } from "./helper-stream-channel.js";
 
 export type SiwcHelperGenerate = (
   linkId: string, body: SiwcHelperResponsesBody, emit: (frame: SiwcHelperResponseEvent) => void, fail: (reason: SiwcHelperFailure) => void,
@@ -42,41 +43,16 @@ export function createSiwcHelperTransportFetch(linkId: string, generate: SiwcHel
     }
     const parsed = siwcHelperResponsesBodySchema.safeParse(JSON.parse(sanitizeOpenAiPlanResponsesRequest(init.body)));
     if (!parsed.success) throw helperFailure("unsupported_request");
-    const signal = init.signal;
-    signal?.throwIfAborted();
-    let closed = false;
-    let stop: (() => void) | undefined;
-    let release: (() => void) | undefined;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const finish = () => {
-          if (closed) return false;
-          closed = true;
-          signal?.removeEventListener("abort", abort);
-          return true;
-        };
-        const abort = () => {
-          if (!finish()) return;
-          stop?.();
-          controller.error(signal?.reason ?? helperFailure("cancelled"));
-        };
-        release = () => { if (finish()) stop?.(); };
-        signal?.addEventListener("abort", abort, { once: true });
-        stop = generate(linkId, parsed.data, (event) => {
-          if (closed) return;
-          const chunk = encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
-          if (chunk.byteLength > (controller.desiredSize ?? 0)) {
-            finish();
-            stop?.();
-            controller.error(helperFailure("helper_unavailable"));
-            return;
-          }
-          controller.enqueue(chunk);
-          if (event.type === "response.completed" && finish()) controller.close();
-        }, (reason) => { if (finish()) controller.error(helperFailure(reason)); });
-      },
-      cancel() { release?.(); },
-    }, { highWaterMark: STREAM_BUFFER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
+    init.signal?.throwIfAborted();
+    const body = createHelperStreamChannel({
+      signal: init.signal,
+      maxBytes: STREAM_BUFFER_BYTES,
+      overflowError: () => helperFailure("helper_unavailable"),
+      subscribe: (push, end) => generate(linkId, parsed.data, (event) => {
+        push(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        if (event.type === "response.completed") end({ kind: "complete" });
+      }, (reason) => end({ kind: "failed", error: helperFailure(reason) })),
+    });
     return new Response(body, { headers: { "content-type": "text/event-stream" } });
   }, { preconnect: (_url: Parameters<ProviderFetch["preconnect"]>[0]) => undefined });
 }

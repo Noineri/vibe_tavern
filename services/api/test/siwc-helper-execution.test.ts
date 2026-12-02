@@ -12,7 +12,7 @@ import { createOpenAiPlanInvocation } from "../src/domain/providers/siwc/openai-
 import { createOpenAiPlanCatalog } from "../src/domain/providers/siwc/openai-plan-models.js";
 import { createSiwcHelperProviderOperations } from "../src/domain/providers/siwc/helper-provider-events.js";
 import { createAccountPlanCallRegistry } from "../src/domain/providers/siwc/provider-oauth-account-service.js";
-import { createSiwcHelperPlanModel } from "../src/infrastructure/ai/helper-plan-model.js";
+import { createSiwcHelperPlanModel, createSiwcHelperTransportFetch, type SiwcHelperGenerate } from "../src/infrastructure/ai/helper-plan-model.js";
 import { testFetch } from "./test-fetch-seam.js";
 
 const accountId = "test_registration";
@@ -28,6 +28,43 @@ function eventStream(items: object[]): Response {
   return new Response(items.map((item) => `data: ${JSON.stringify(item)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
+function requestHelper(generate: SiwcHelperGenerate) {
+  return createSiwcHelperTransportFetch("link_fixture", generate)(`${CHATGPT_PLAN_ENDPOINT}/responses`, {
+    method: "POST", body: JSON.stringify({ model, input: [] }),
+  });
+}
+
+it("delivers accepted partial bytes before a disconnected helper's terminal error", async () => {
+  const response = await requestHelper((_link, _body, emit, fail) => {
+    emit({ type: "response.output_text.delta", delta: "An already accepted fragment" });
+    fail("helper_unavailable");
+    emit({ type: "response.output_text.delta", delta: "A late fragment" });
+    return () => undefined;
+  });
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing helper response reader");
+  try {
+    const { value } = await reader.read();
+    const text = new TextDecoder().decode(value);
+    expect(text).toContain("An already accepted fragment");
+    expect(text).not.toContain("A late fragment");
+    await expect(reader.read()).rejects.toMatchObject({ category: "plan_helper_unavailable" });
+  } finally {
+    reader.releaseLock();
+  }
+});
+
+it("cancels exactly once when the waiting Responses consumer exceeds its buffer", async () => {
+  let cancelled = 0;
+  const response = await requestHelper((_link, _body, emit) => {
+    emit({ type: "response.output_text.delta", delta: "x".repeat(600 * 1024) });
+    emit({ type: "response.completed" });
+    return () => { cancelled++; };
+  });
+  await expect(response.text()).rejects.toMatchObject({ category: "plan_helper_unavailable" });
+  expect(cancelled).toBe(1);
+});
+
 it("routes catalog and streamed Responses through the exact approved device and keeps tools on the server", async () => {
   const headlessDir = await mkdtemp(join(tmpdir(), "vt-siwc-helper-host-"));
   const localDir = await mkdtemp(join(tmpdir(), "vt-siwc-helper-device-"));
@@ -37,11 +74,20 @@ it("routes catalog and streamed Responses through the exact approved device and 
   const headless = await startSiwcHeadlessRuntime({ dataDir: headlessDir, port: 0, oauth: remoteOauth });
   disposals.push(headless.close);
   const requests: { url: string; header: string | null; body: string }[] = [];
+  let parked: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const fetch = testFetch((request, init) => {
     const url = String(request);
     requests.push({ url, header: new Headers(init?.headers).get("authorization"), body: String(init?.body ?? "") });
     if (url === `${CHATGPT_PLAN_ENDPOINT}/models`) return Response.json({ models: [{ slug: model, display_name: "Plan Model", visibility: "list" }] });
     if (url !== `${CHATGPT_PLAN_ENDPOINT}/responses`) throw new Error("Unexpected destination");
+    if (parked) {
+      const upstream = parked;
+      parked = undefined;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"First fragment"}\n\n')); },
+        cancel() { upstream.resolve(); },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }
     const call = { type: "function_call", id: "fc_1", name: "roll", call_id: "call_1", arguments: "{}", status: "completed" };
     return eventStream([
       { type: "response.created", response: { id: "resp_1", model, created_at: 123, authorization: marker } },
@@ -63,9 +109,13 @@ it("routes catalog and streamed Responses through the exact approved device and 
     invocation: createOpenAiPlanInvocation({ getAccessToken, calls }),
     catalog: createOpenAiPlanCatalog({ getAccessToken, listAccounts, calls, baseFetch: fetch }), fetch,
   });
-  const local = createSiwcLocalHelper({ dataDir: localDir, oauth: new ProviderOAuthStore(device.db), listAccounts, calls,
-    runAccountExclusive: (_id, action) => action(), operations });
-  disposals.push(local.close);
+  const openLocal = () => {
+    const helper = createSiwcLocalHelper({ dataDir: localDir, oauth: new ProviderOAuthStore(device.db), listAccounts, calls,
+      runAccountExclusive: (_id, action) => action(), operations });
+    disposals.push(helper.close);
+    return helper;
+  };
+  const local = openLocal();
   const pairing = await headless.issuePairing();
   const offer = await local.connect("editor", { code: pairing.code, accountId, forwardPort: headless.port });
   const binding = { kind: "helper" as const, linkId: offer.linkId };
@@ -94,4 +144,42 @@ it("routes catalog and streamed Responses through the exact approved device and 
   expect(JSON.stringify(await remoteOauth.listLinks())).not.toContain(marker);
   expect(await remoteOauth.listRegistrations()).toEqual([]);
   expect(await readdir(headlessDir)).not.toContain("local-provider-auth");
+
+  const transport = createSiwcHelperTransportFetch(offer.linkId, headless.generate);
+  async function parkTurn(signal: AbortSignal) {
+    const stopped = Promise.withResolvers<void>();
+    parked = stopped;
+    const response = await transport(`${CHATGPT_PLAN_ENDPOINT}/responses`, {
+      method: "POST", body: JSON.stringify({ model, input: [] }), signal,
+    });
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Missing helper stream");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("First fragment");
+    return { reader, upstreamStopped: stopped.promise };
+  }
+  const stop = new AbortController();
+  const first = await parkTurn(stop.signal);
+  stop.abort();
+  await expect(first.reader.read()).rejects.toMatchObject({ name: "AbortError" });
+  first.reader.releaseLock();
+  await first.upstreamStopped;
+  expect(await headless.catalog.checkBinding(binding)).toEqual({ ready: true });
+
+  const oldTurn = new AbortController();
+  const second = await parkTurn(oldTurn.signal);
+  local.close();
+  await expect(second.reader.read()).rejects.toMatchObject({ category: "plan_helper_unavailable" });
+  second.reader.releaseLock();
+  await second.upstreamStopped;
+  expect(await headless.catalog.checkBinding(binding)).toEqual({ ready: false, reason: "helper_not_ready" });
+  const beforeReconnect = requests.length;
+  const retryPairing = await headless.issuePairing(binding.linkId);
+  const reconnected = openLocal();
+  const newOffer = await reconnected.connect("editor", { linkId: binding.linkId, code: retryPairing.code, accountId, forwardPort: headless.port });
+  await reconnected.approve("editor", newOffer.attemptId, { accountId, instanceId: newOffer.instanceId, allowPromptTransfer: true });
+  oldTurn.abort();
+  expect(await headless.catalog.checkBinding(binding)).toEqual({ ready: true });
+  expect(requests).toHaveLength(beforeReconnect);
+  expect((await generateText({ model: linkedModel, prompt: "A new explicit turn" })).text).toBe("Hello");
+  expect(requests).toHaveLength(beforeReconnect + 1);
 });
