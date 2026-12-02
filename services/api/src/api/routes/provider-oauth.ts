@@ -3,6 +3,7 @@ import { zValidator } from "@hono/zod-validator";
 import { getCookie, setCookie } from "hono/cookie";
 import * as schemas from "@vibe-tavern/api-contracts";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
+import { hasForwardedHeaders } from "../../domain/providers/siwc/helper-headless-runtime.js";
 
 /**
  * The ChatGPT-plan sign-in routes (plan SO-24, wave 2 items 11–12) over the
@@ -73,6 +74,17 @@ const requireLocalAdmin: MiddlewareHandler = async (c, next) => {
   await next();
 };
 
+/** An SSH-forwarded admin page sees a loopback URL on a loopback socket. Ordinary reverse proxies are not an admin path. */
+const requirePrivateHelperAdmin: MiddlewareHandler = async (c, next) => {
+  const url = new URL(c.req.url);
+  const origin = c.req.header("Origin");
+  if (!LOOPBACK_SOCKETS.has(c.get("remoteIp")) || !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) ||
+    hasForwardedHeaders(c.req.raw.headers) || (origin !== undefined && origin !== url.origin)) {
+    return c.json({ error: { kind: "Forbidden", message: "Manage the ChatGPT helper from a private local admin page." } }, 403);
+  }
+  await next();
+};
+
 /** no-store on every response of the module, error responses included. */
 const noStore: MiddlewareHandler = async (c, next) => {
   try {
@@ -83,6 +95,8 @@ const noStore: MiddlewareHandler = async (c, next) => {
 };
 
 export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
+  const requireConsentAdmin: MiddlewareHandler = (c, next) =>
+    (runtime.helperHeadless ? requirePrivateHelperAdmin : requireLocalAdmin)(c, next);
   return new Hono()
     .use(`${OAUTH_ROOT}/*`, noStore)
     // ── Safe status reads: ordinary VT auth/origin policy only ──
@@ -111,8 +125,17 @@ export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
     .post(`${OAUTH_ROOT}/accounts/:accountId/acknowledge-welcome`, requireLocalAdmin, zValidator("param", schemas.providerOAuthAccountParamsSchema), zValidator("json", schemas.providerOAuthEmptyRequestSchema), async (c) => {
       return c.json(await runtime.acknowledgeWelcome(c.req.valid("param").accountId));
     })
-    .post(`${OAUTH_ROOT}/background-consent`, requireLocalAdmin, zValidator("json", schemas.providerOAuthBackgroundConsentSchema), async (c) => {
+    .post(`${OAUTH_ROOT}/background-consent`, requireConsentAdmin, zValidator("json", schemas.providerOAuthBackgroundConsentSchema), async (c) => {
       const body = c.req.valid("json");
       return c.json(await runtime.setBackgroundConsent(body.planBinding, body.allowed));
+    })
+    .post(`${OAUTH_ROOT}/helper/pairing`, requirePrivateHelperAdmin, zValidator("json", schemas.siwcHeadlessPairingRequestSchema), async (c) => {
+      if (!runtime.helperHeadless) return c.notFound();
+      return c.json(await runtime.helperHeadless.issuePairing(c.req.valid("json").linkId));
+    })
+    .post(`${OAUTH_ROOT}/helper/links/:linkId/revoke`, requirePrivateHelperAdmin, zValidator("param", schemas.siwcHelperLinkParamsSchema), zValidator("json", schemas.providerOAuthEmptyRequestSchema), async (c) => {
+      if (!runtime.helperHeadless) return c.notFound();
+      await runtime.helperHeadless.revokeLink(c.req.valid("param").linkId);
+      return c.json(schemas.siwcHelperRevokedSchema.parse({ revoked: true }));
     });
 }

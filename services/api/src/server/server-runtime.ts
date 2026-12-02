@@ -39,6 +39,7 @@ import { createQuotaFeature } from "../domain/quota/quota-feature.js";
 import { createAgentRunEventsFeature } from "../domain/agent/agent-run-events-feature.js";
 import { RuntimeApiAdapter } from "../api/adapters/runtime-api-adapter.js";
 import { createProviderOAuthAdapter } from "../api/adapters/provider-oauth-adapter.js";
+import { readSiwcHeadlessPort, startSiwcHeadlessRuntime } from "../domain/providers/siwc/helper-headless-runtime.js";
 import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
 import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
@@ -110,6 +111,7 @@ export const MODEL_ORACLE_HEARTBEAT_MS = 15_000;
  */
 export interface RuntimeAppConfig {
 	readonly mode: "prod" | "standalone" | "dev";
+	readonly siwcHeadlessPort?: number;
 	readonly rootDir?: string;
 	readonly dataDir: string;
 	readonly assetsDir: string;
@@ -256,7 +258,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// mutations on it, which the quota poller consumes without either module
 	// importing the other.
 	const events = new EventBus();
-	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, new ProviderOAuthStore(stores.db));
+	const providerOAuthStore = new ProviderOAuthStore(stores.db);
+	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, providerOAuthStore);
 	// Hydrate only local oracle files, then bind before model consumers exist.
 	// Due opted-in work is detached; readiness never waits for catalog HTTP.
 	const modelOracle = await ModelOracleService.create({
@@ -389,9 +392,10 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		timerEffects: experienceTimerEffectService,
 		onError: (error) => console.error("[experience] timer scheduler:", error),
 	});
-	// SO-24: the ChatGPT-plan sign-in slice — one composition of the SIWC
-	// vault, flow manager, and account service (the adapter owns all three).
-	const providerOAuthApi = createProviderOAuthAdapter({ stores, dataDir: config.dataDir });
+	const headless = config.siwcHeadlessPort === undefined ? undefined : await startSiwcHeadlessRuntime({
+		dataDir: config.dataDir, port: config.siwcHeadlessPort, oauth: providerOAuthStore,
+	});
+	const providerOAuthApi = createProviderOAuthAdapter({ stores, dataDir: config.dataDir, headless });
 	addRuntimeTeardown(() => providerOAuthApi.dispose());
 	const runtime = new RuntimeApiAdapter(
 		stores,
@@ -596,6 +600,7 @@ export function resolveStaticDirRoutes(config: {
 export async function startServerRuntime(config: ServerRuntimeConfig): Promise<void> {
 	const tag = `[${config.mode}]`;
 	const tlsConfig = resolveTlsConfig();
+	const siwcHeadlessPort = readSiwcHeadlessPort(process.env.VIBE_TAVERN_SIWC_HELPER_PORT, config.port);
 
 	console.log(`${tag} Starting Vibe Tavern...`);
 	if (config.rootDir) console.log(`${tag} Root: ${config.rootDir}`);
@@ -659,7 +664,7 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 		console.log(`${tag} TLS enabled.`);
 	}
 
-	openBrowserOrPrintMessage({
+	if (siwcHeadlessPort === undefined) openBrowserOrPrintMessage({
 		mode: config.mode,
 		frontendAvailable: frontend.available,
 		port: config.port,
@@ -697,6 +702,7 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	try {
 		const app = await createRuntimeApp({
 			mode: config.mode,
+			siwcHeadlessPort,
 			rootDir: config.rootDir,
 			dataDir: config.dataDir,
 			assetsDir: config.assetsDir,

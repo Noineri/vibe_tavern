@@ -13,6 +13,7 @@ import { createProviderOAuthVault, type ProviderOAuthCredentialRecord, type Prov
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
+import type { SiwcHeadlessRuntime } from "../../domain/providers/siwc/helper-headless-runtime.js";
 
 /**
  * The SO-24 composition of the ChatGPT-plan sign-in slice: this adapter owns
@@ -38,6 +39,8 @@ export interface ProviderOAuthAdapterDeps {
   readonly stores: StoreContainer;
   /** The server's data directory; the vault owns `<dataDir>/local-provider-auth`. */
   readonly dataDir: string;
+  /** In this mode the runtime must never construct the local OAuth stack. */
+  readonly headless?: SiwcHeadlessRuntime;
   /** Epoch-millisecond clock; injectable for tests, wall clock in production. */
   readonly clock?: () => number;
   /** All OpenAI discovery/JWKS/token traffic goes through here; injectable
@@ -54,6 +57,7 @@ export interface ProviderOAuthAdapterDeps {
 export type ProviderOAuthAdapterInstance = ProviderOAuthRuntimeApi & { readonly dispose: () => Promise<void> };
 
 export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): ProviderOAuthAdapterInstance {
+  if (deps.headless) return createHeadlessOAuthAdapter(deps.headless);
   const oauth = new ProviderOAuthStore(deps.stores.db);
   const vault = deps.vault ?? createProviderOAuthVault(deps.dataDir);
   const clock = deps.clock ?? (() => Date.now());
@@ -198,7 +202,28 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
   };
 }
 
-/** The capability surface this wave ships (one derivation, adapter-owned). */
+function createHeadlessOAuthAdapter(helper: SiwcHeadlessRuntime): ProviderOAuthAdapterInstance {
+  const directUnavailable = (): never => {
+    throw conflict("ChatGPT sign-in is not available on a headless Vibe Tavern. Connect an authorized local helper instead.");
+  };
+  return {
+    helperHeadless: helper,
+    dispose: helper.close,
+    status: async () => ({
+      capabilities: { directSignIn: false, localHelper: false, headlessPairing: true },
+      accounts: [], links: await helper.listLinks(),
+    }),
+    startLogin: directUnavailable, flowStatus: directUnavailable, cancelLogin: directUnavailable,
+    launchTarget: directUnavailable, signOut: directUnavailable, acknowledgeWelcome: directUnavailable,
+    setBackgroundConsent: async (binding, allowed) => {
+      if (binding.kind !== "helper") return directUnavailable();
+      await helper.setBackgroundConsent(binding.linkId, allowed);
+      return { planBinding: binding, allowed };
+    },
+  };
+}
+
+/** The capability surface of the sign-in device (adapter-owned). */
 const PROVIDER_OAUTH_CAPABILITIES: ProviderOAuthStatus["capabilities"] = {
   directSignIn: true,
   localHelper: false,

@@ -13,6 +13,15 @@ const binding = { linkId: id, epoch: id };
 const request = { ...binding, requestId: id };
 const version = { v: z.literal(SIWC_HELPER_PROTOCOL_VERSION) };
 
+export const siwcHeadlessPairingRequestSchema = z.strictObject({ linkId: id.optional() });
+export const siwcHelperLinkParamsSchema = z.strictObject({ linkId: id });
+export const siwcHelperRevokedSchema = z.strictObject({ revoked: z.literal(true) });
+export const siwcHeadlessPairingSchema = z.strictObject({
+  linkId: id, code: siwcHelperCodeSchema, expiresAt: until,
+  helperPort: siwcHelperPortSchema, instanceId: id, displayLabel: label,
+});
+export type SiwcHeadlessPairing = z.infer<typeof siwcHeadlessPairingSchema>;
+
 const text = z.string();
 const jsonObject = z.record(z.string(), z.json());
 const model = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/);

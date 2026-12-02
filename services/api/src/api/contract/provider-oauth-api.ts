@@ -1,6 +1,6 @@
 import type {
   ProviderOAuthBackgroundConsent, ProviderOAuthFlowStatus, ProviderOAuthLoginResponse,
-  ProviderOAuthSignOutResponse, ProviderOAuthStatus, ProviderOAuthWelcomeResponse,
+  ProviderOAuthSignOutResponse, ProviderOAuthStatus, ProviderOAuthWelcomeResponse, SiwcHeadlessPairing,
 } from "@vibe-tavern/api-contracts";
 
 /**
@@ -36,6 +36,11 @@ import type {
  * other provider material.
  */
 export interface ProviderOAuthRuntimeApi {
+  /** Only present on a runtime explicitly started with the private headless port. */
+  readonly helperHeadless?: {
+    issuePairing(linkId?: string): Promise<SiwcHeadlessPairing>;
+    revokeLink(linkId: string): Promise<void>;
+  };
   /** The sanitized overview: fixed capabilities plus the saved accounts and
    * helper links with their non-secret readiness and consent markers. */
   status(): Promise<ProviderOAuthStatus>;
