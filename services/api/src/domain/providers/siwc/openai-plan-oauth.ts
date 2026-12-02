@@ -228,8 +228,10 @@ function isOpaqueValue(value: string, maxLength: number): boolean {
   return value.length > 0 && value.length <= maxLength && OPAQUE_VALUE_PATTERN.test(value);
 }
 
-/** Fail closed: a response without a documented scope grants nothing. */
-function parseGrantedScopes(scope: string | undefined): string[] {
+/** Fail closed: a response without a documented scope grants nothing.
+ * Shared with the SO-23 refresh path — the one derivation of a granted-scope
+ * string for both sign-in and rotation. */
+export function parseGrantedScopes(scope: string | undefined): string[] {
   if (scope === undefined) return [];
   return scope.split(" ")
     .filter((token) => isOpaqueValue(token, 256) && SCOPE_TOKEN_PATTERN.test(token))

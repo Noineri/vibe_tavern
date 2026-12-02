@@ -48,6 +48,11 @@ export interface OpenIdConfiguration {
   readonly authorizationEndpoint: string;
   readonly tokenEndpoint: string;
   readonly jwksUri: string;
+  /** Taken live from the document (SO-23): the revocation target for
+   * sign-out. Absent, unparsable, or non-https values yield `null` — sign-in
+   * must not break over non-authentication metadata, and revocation then
+   * reports unconfirmed instead of aiming tokens anywhere unpinned. */
+  readonly revocationEndpoint: string | null;
 }
 
 /** One signing key from the issuer's JWKS, narrowed to what verification uses.
@@ -71,6 +76,7 @@ const openIdConfigurationSchema = z.object({
   authorization_endpoint: z.string().min(1).max(2048),
   token_endpoint: z.string().min(1).max(2048),
   jwks_uri: z.string().min(1).max(2048),
+  revocation_endpoint: z.string().min(1).max(2048).optional(),
 });
 
 const jsonWebKeySchema = z.object({
@@ -124,7 +130,20 @@ export async function fetchOpenIdConfiguration(fetchFn: typeof fetch): Promise<O
     authorizationEndpoint: parsed.data.authorization_endpoint,
     tokenEndpoint: parsed.data.token_endpoint,
     jwksUri: parsed.data.jwks_uri,
+    revocationEndpoint: usableRevocationEndpoint(parsed.data.revocation_endpoint),
   };
+}
+
+/** The revocation endpoint is taken live, not pinned: it is only ever aimed
+ * at an absolute https URL, and anything else is unusable rather than fatal. */
+function usableRevocationEndpoint(value: string | undefined): string | null {
+  if (value === undefined) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Fetch the JWKS from the discovery-validated `jwks_uri` and keep only the
