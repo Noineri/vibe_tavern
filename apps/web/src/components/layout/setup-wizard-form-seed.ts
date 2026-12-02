@@ -8,13 +8,14 @@
  * fields are not generation defaults and keep their own values here.
  * Extracted from `SetupWizard.tsx` (arch-gate baseline: extract, never trim).
  */
-import { PROVIDER_PROFILE_GENERATION_DEFAULTS as D } from "@vibe-tavern/domain";
+import { PROVIDER_PROFILE_GENERATION_DEFAULTS as D, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import { profileToForm, type FormState } from "../modals/provider-profile-to-form.js";
 import type { ProviderProfileRecord } from "../../api/types.js";
 import { NEW_PROFILE_CONTEXT_BUDGET } from "../../lib/new-profile-defaults.js";
 import { NOVELAI_SAMPLER_FORM_DEFAULTS } from "../../lib/provider-sampler-values.js";
-import type { FormState } from "../modals/ProviderModal.js";
 
 export function buildWizardFormSeed(existingProfile: ProviderProfileRecord | null): FormState {
+  if (existingProfile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) return profileToForm(existingProfile);
   return {
     id: existingProfile?.id ?? "",
     name: existingProfile?.name ?? "Default",

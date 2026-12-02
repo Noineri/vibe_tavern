@@ -1,4 +1,6 @@
 import React from 'react';
+import { canUseChatgptPlanAuth, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import { ProviderOAuthConnection } from "./provider-oauth-connection.js";
 import { useT } from '../../../i18n/context.js';
 import type { ProviderProfileRecord } from "../../../api/types.js";
 import { PROVIDER_PRESETS, getPresetGroup, getVisibleProviderPresets, getVisiblePresetGroups } from '../../../provider-presets.js';
@@ -54,6 +56,9 @@ export function ProviderForm({
   isArmServer,
 }: ProviderFormProps) {
   const { t } = useT();
+  const authKind = form.authorization?.authKind ?? PROVIDER_AUTH_KIND.apiKey;
+  const plan = authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const binding = form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? form.authorization.planBinding : null;
   const visiblePresets = getVisibleProviderPresets(isArmServer);
   const visiblePresetGroups = getVisiblePresetGroups(isArmServer);
   const presetGroup = getPresetGroup(form.providerPreset);
@@ -126,13 +131,25 @@ export function ProviderForm({
             }}
           />
         </div>
-        <div className="mb-3">
+        {!plan && <div className="mb-3">
           <label className={lblCls}>{t("preset_endpoint_label")}</label>
           <TextInput value={presetEndpoint || t("custom")} readOnly />
-        </div>
+        </div>}
       </div>
 
-      {!hideConnectionFields && (<>
+      {canUseChatgptPlanAuth(form.providerPreset) && (
+        <ProviderOAuthConnection
+          scope={JSON.stringify(["first-run", form.id, form.providerPreset])}
+          authKind={authKind}
+          binding={binding}
+          onAuthKindChange={(kind) => updateForm("authorization", kind === PROVIDER_AUTH_KIND.chatgptPlan
+            ? { authKind: kind, planBinding: null } : { authKind: kind })}
+          onBindingChange={(planBinding) => updateForm("authorization", { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding })}
+        />
+      )}
+      {plan && <p className="font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("provider_plan_chatgpt")} · {t("coauthor.provider.transport_responses")}</p>}
+
+      {!plan && !hideConnectionFields && (<>
       {/* Custom endpoint */}
       <div className="mb-3">
         <label className={lblCls}>{t("custom_endpoint_label")}</label>
