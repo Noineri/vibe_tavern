@@ -2,7 +2,10 @@ import type { ProviderProfileRecord, FavoriteProviderModelRecord, ProviderModelS
 import {
   providerOAuthBackgroundConsentSchema, providerOAuthFlowStatusSchema, providerOAuthLoginResponseSchema,
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
-  type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type UpsertCoauthorConnectionSettingsValue,
+  siwcHeadlessPairingSchema, siwcHelperRevokedSchema, siwcLocalHelperApprovalSchema, siwcLocalHelperCancelledSchema,
+  siwcLocalHelperConnectedSchema, siwcLocalHelperConnectSchema, siwcLocalHelperOfferSchema,
+  type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type SiwcLocalHelperApproval,
+  type SiwcLocalHelperConnect, type UpsertCoauthorConnectionSettingsValue,
 } from "@vibe-tavern/api-contracts";
 import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
 import { client, getGatewayBaseUrl } from "./client.js";
@@ -64,6 +67,36 @@ export async function acknowledgeProviderOAuthWelcome(accountId: string) {
 
 export async function setProviderOAuthBackgroundConsent(input: ProviderOAuthBackgroundConsent) {
   return providerOAuthBackgroundConsentSchema.parse(await unwrapRpc(await planOAuth["background-consent"].$post({ json: input }, { init: cookieInit })));
+}
+
+export async function issueProviderHelperCode(linkId?: string) {
+  const result = siwcHeadlessPairingSchema.parse(await unwrapRpc(await planOAuth.helper.pairing.$post({ json: { linkId } }, { init: oauthReadInit() })));
+  if (linkId !== undefined && result.linkId !== linkId) throw new Error("Unexpected ChatGPT helper link.");
+  return result;
+}
+
+export async function connectProviderHelper(input: SiwcLocalHelperConnect) {
+  return siwcLocalHelperOfferSchema.parse(await unwrapRpc(await planOAuth.helper.connect.$post({
+    json: siwcLocalHelperConnectSchema.parse(input),
+  }, { init: oauthReadInit() })));
+}
+
+export async function approveProviderHelper(attemptId: string, input: SiwcLocalHelperApproval) {
+  return siwcLocalHelperConnectedSchema.parse(await unwrapRpc(await planOAuth.helper.attempts[":attemptId"].approve.$post({
+    param: { attemptId }, json: siwcLocalHelperApprovalSchema.parse(input),
+  }, { init: oauthReadInit() })));
+}
+
+export async function cancelProviderHelper(attemptId: string): Promise<void> {
+  siwcLocalHelperCancelledSchema.parse(await unwrapRpc(await planOAuth.helper.attempts[":attemptId"].cancel.$post({
+    param: { attemptId }, json: {},
+  }, { init: oauthReadInit() })));
+}
+
+export async function revokeProviderHelper(linkId: string): Promise<void> {
+  siwcHelperRevokedSchema.parse(await unwrapRpc(await planOAuth.helper.links[":linkId"].revoke.$post({
+    param: { linkId }, json: {},
+  }, { init: oauthReadInit() })));
 }
 
 export async function listProviderProfiles(): Promise<ProviderProfileRecord[]> {

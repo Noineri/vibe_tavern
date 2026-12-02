@@ -9,6 +9,7 @@ import {
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { ProviderOAuthAccountPicker } from "./provider-oauth-account-picker.js";
 import { ProviderOAuthAccountActions } from "./provider-oauth-account-actions.js";
+import { ProviderHelperSetup } from "./provider-helper-setup.js";
 
 const hintCls = "min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 [overflow-wrap:anywhere]";
 const actionCls = "flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 py-1.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:opacity-50";
@@ -53,6 +54,10 @@ export function ProviderOAuthConnection(props: {
   const accountId = binding?.kind === "local" && source ? binding.accountId : undefined;
   const signIn = status?.capabilities.directSignIn && status.localAdmin === true;
   const headless = status?.capabilities.headlessPairing;
+  const helperTarget = !status?.localAdmin || readError ? null : headless
+    ? { kind: "headless" as const, linkId: binding?.kind === "helper" ? binding.linkId : null }
+    : status.capabilities.localHelper && source?.readiness === "ready" && "accountId" in source
+      ? { kind: "local" as const, account: source } : null;
 
   // At 320px the editor lane is <=288px. Auth options can stack; the rest
   // are independent full-width rows, not controls competing beside a label.
@@ -99,6 +104,10 @@ export function ProviderOAuthConnection(props: {
             />
           )}
           {headless && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
+          {headless && status?.localAdmin === false && <p className={hintCls}>{t("provider_helper_admin_only")}</p>}
+          {status && helperTarget && <ProviderHelperSetup key={JSON.stringify([scope, providerPlanBindingKey(binding)])}
+            target={helperTarget} status={status} refresh={refresh} disabled={busy} actionClassName={actionCls}
+            useLink={(linkId) => onBindingChange({ kind: "helper", linkId })} />}
           {status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
           {signIn && (
             <div className="flex min-w-0 flex-col gap-2">
