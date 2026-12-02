@@ -3,12 +3,11 @@ import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { pickContextSourceModelId, shouldAutoFillContextBudget } from "../../lib/context-autofill.js";
 import type { FavoriteProviderModelRecord, ProviderModelOption, ProviderProfileRecord, ProxyRecord } from "../../api/types.js";
-import { PROVIDER_PRESET_GROUP, PROVIDER_TYPE, resolveAutoTemplateSource, resolveLogitBiasSupport, resolveSamplerCapabilities } from "@vibe-tavern/domain";
-import type { GenerationMode, ProviderGenerationFormat, ProviderProbeResponse, ProviderProxyMode, SamplerCapabilityFlags } from "@vibe-tavern/domain";
-import { saveProviderDraftSchema } from "@vibe-tavern/api-contracts";
+import { PROVIDER_AUTH_KIND, PROVIDER_PRESET_GROUP, PROVIDER_TYPE, resolveAutoTemplateSource, resolveLogitBiasSupport, resolveSamplerCapabilities } from "@vibe-tavern/domain";
+import type { ProviderProbeResponse, ProviderProxyMode, SamplerCapabilityFlags } from "@vibe-tavern/domain";
+import { saveProviderWithAuthorizationSchema } from "@vibe-tavern/api-contracts";
 import { computeSavePatch } from "../../hooks/save-provider-patch.js";
 import { PROVIDER_PRESETS, getVisibleProviderPresets } from "../../provider-presets.js";
-import type { ProviderSamplerValues } from "../../lib/provider-sampler-values.js";
 import { Icons } from "../shared/icons.js";
 import {
   ProviderProfileList,
@@ -42,83 +41,11 @@ import { ImageGenSection } from "../settings/provider/imagegen/ImageGenSection.j
 import { ImageGenProfileEditor } from "../settings/provider/imagegen/ImageGenProfileEditor.js";
 import { ImageGenFooter } from "../settings/provider/imagegen/ImageGenFooter.js";
 import { useImageProfiles } from "../../hooks/use-image-profiles.js";
-import { profileToForm } from "./provider-profile-to-form.js";
+import { profileToForm, type FormState } from "./provider-profile-to-form.js";
 import { useProviderBindingFollow } from "./provider-modal-follow.js";
 import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
 
-export interface FormState extends ProviderSamplerValues {
-  id: string;
-  name: string;
-  providerPreset: string;
-  baseUrl: string;
-  apiKey: string;
-  hasStoredApiKey: boolean;
-  model: string;
-  visionModel: string;
-  temperature: number;
-  topP: number;
-  minP: number;
-  topK: number;
-  topA: number;
-  typicalP: number;
-  tfsZ: number;
-  adaptiveTarget: number;
-  adaptiveDecay: number;
-  dynatempRange: number;
-  dynatempExponent: number;
-  topNSigma: number;
-  smoothingFactor: number;
-  repeatLastN: number;
-  mirostat: number;
-  mirostatTau: number;
-  mirostatEta: number;
-  dryMultiplier: number;
-  dryBase: number;
-  dryAllowedLength: number;
-  drySequenceBreakers: string[];
-  dryPenaltyLastN: number;
-  xtcThreshold: number;
-  xtcProbability: number;
-  frequencyPenalty: number;
-  presencePenalty: number;
-  repetitionPenalty: number;
-  maxTokens: number;
-  contextBudget: number;
-  pinContextBudget: boolean;
-  /** Token padding (LS-1d) — safety margin subtracted from the context budget. */
-  tokenPadding: number;
-  /** Generation mode (LS-2a): chat (default) vs raw text completion. Profile-level. */
-  generationMode: GenerationMode;
-  /** Profile-level toggle: when true, the binding dropdown (Wave 5) is enabled
-   *  and saves route sampler writes to the selected model's overlay instead of
-   *  the profile base. Persisted on the profile (Wave 1 column). */
-  bindPerModel: boolean;
-  /** Model-list display prefs (MODEL_LIST_FILTERS) — persisted on the profile. */
-  modelFreeOnly: boolean;
-  modelGroupByOwner: boolean;
-  /** The model currently selected in the binding dropdown, or null when no
-   *  model is picked (or binding is OFF). Drives overlay save routing + the
-   *  "Editing: <model>" badge. Not persisted on the profile — UI-only state. */
-  editingModelId: string | null;
-  stopSequences: string[];
-  bannedStrings: string[];
-  logitBias: Array<{ tokenId: number; bias: number; text?: string; sourceText?: string; model?: string }>;
-  seed: string | null;
-  reasoningEffort: string;
-  showReasoning: boolean;
-  streamResponse: boolean;
-  customSamplers: boolean;
-  proxyMode: ProviderProxyMode;
-  proxyId: string | null;
-  /** Last-applied named sampler set (LOCAL_SUPPORT_PLAN LS-5a) — the sampler
-   *  panel's dropdown pre-selection + dirty-dot baseline. Profile-level: never
-   *  routes to a model overlay. null = "no set". */
-  samplerSetId: string | null;
-  /** LS-10: the provider-side generation format (the format block under the
-   *  Chat/Text switch). Null = unset — the active preset's format keeps
-   *  applying as the fallback source (supervisor decision (c)). */
-  generationFormat: ProviderGenerationFormat | null;
-}
+export type { FormState } from "./provider-profile-to-form.js";
 
 /** The picker's model row — the wire option shape (shared capability facts ride along). */
 type ModelOption = ProviderModelOption;
@@ -134,7 +61,7 @@ interface ProviderModalProps {
   onDuplicateProfile: (id: string) => Promise<ProviderProfileRecord | null>;
   onDeleteProfile: (id: string) => Promise<void>;
   onActivateProfile: (id: string) => Promise<void>;
-  onSaveProfile: (form: FormState) => Promise<ProviderProfileRecord | null>;
+  onSaveProfile: (form: FormState, saveConnection?: boolean) => Promise<ProviderProfileRecord | null>;
   onTestDraft: (endpoint: string, apiKey: string, providerType?: string, proxyMode?: ProviderProxyMode, proxyId?: string | null, providerProfileId?: string) => Promise<ProviderProbeResponse>;
   onTestProfile: (profileId: string) => Promise<ProviderProbeResponse>;
   onTestChat: (profileId: string | null, baseUrl: string, apiKey: string, model: string, providerType?: string, proxyMode?: ProviderProxyMode, proxyId?: string | null) => Promise<{ success: boolean; reply?: string; error?: string }>;
@@ -233,6 +160,12 @@ export function ProviderModal({
   const lazyAutoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasPendingLazyAutoSave = useRef(false);
   const latestFormRef = useRef<FormState | null>(null);
+  const latestHeaderMode = useRef<HeaderMode>("view");
+
+  const loadSelectionModels = (profile: ProviderProfileRecord) => {
+    if (profile.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) resetFor(profile.id);
+    else void loadCached(profile.id).then(autoFillContextBudget);
+  };
 
   // ── Context-budget auto-fill (LS-7) ──
   // When the model list populates, fill the context budget from the selected
@@ -240,7 +173,7 @@ export function ProviderModal({
   // (still showing the 16 000 default) and unpinned. Never rewrites a
   // deliberate user value; the pin is the override marker.
   const autoFillContextBudget = (fetched: ModelOption[]) => {
-    if (!form || fetched.length === 0) return;
+    if (!form || fetched.length === 0 || form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) return;
     if (!shouldAutoFillContextBudget({ pinned: form.pinContextBudget, formValue: form.contextBudget })) return;
     const sourceId = pickContextSourceModelId(form.model || undefined, fetched);
     if (!sourceId) return;
@@ -256,7 +189,7 @@ export function ProviderModal({
     const target = activeProviderProfileId ?? providerProfiles[0]?.id ?? null;
     if (target) {
       const p = providerProfiles.find((pr) => pr.id === target);
-      if (p) { setEditingId(p.id); setForm(profileToForm(p)); void loadCached(p.id).then(autoFillContextBudget); }
+      if (p) { setEditingId(p.id); setForm(profileToForm(p)); loadSelectionModels(p); }
     }
     setTestOk(null); setHeaderMode("view"); setIsNew(false); setDirty(false); setConfirmClose(false); setConfirmDelete(false);
     // Form was (re)built from the profile — editingModelId reset to null — so
@@ -269,7 +202,8 @@ export function ProviderModal({
 
   useEffect(() => {
     latestFormRef.current = form;
-  }, [form]);
+    latestHeaderMode.current = headerMode;
+  }, [form, headerMode]);
 
   useEffect(() => () => {
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
@@ -308,7 +242,11 @@ export function ProviderModal({
   if (!isOpen) return null;
 
   // ── Form helpers ──
-  const updateForm = <K extends keyof FormState>(k: K, v: FormState[K]) => { setForm((f) => f ? { ...f, [k]: v } : f); setDirty(true); };
+  const updateForm = <K extends keyof FormState>(k: K, v: FormState[K]) => {
+    setForm((f) => f ? { ...f, [k]: v } : f);
+    setDirty(true);
+    if (k === "authorization") setTestOk(null);
+  };
 
   const applyPreset = (presetId: string) => {
     const fmt = visiblePresets.find((f) => f.id === presetId);
@@ -336,8 +274,10 @@ export function ProviderModal({
   };
 
   const persistForm = (next: FormState) => {
-    const draft = { ...computeSavePatch(next), id: next.id };
-    const parsed = saveProviderDraftSchema.safeParse(draft);
+    // Only the connection Save button can commit a connection draft. A model
+    // refresh or delayed sampler autosave must not publish a draft binding.
+    if (latestHeaderMode.current !== "view" || !useModalStore.getState().isProviderModalOpen) return;
+    const parsed = saveProviderWithAuthorizationSchema.safeParse(computeSavePatch(next));
     if (parsed.success) {
       void onSaveProfile(next);
     }
@@ -359,6 +299,7 @@ export function ProviderModal({
 
   // Auto-save: persists a single field immediately (model selection, simple toggles).
   const autoSaveField = <K extends keyof FormState>(k: K, v: FormState[K]) => {
+    if (latestHeaderMode.current !== "view" || latestFormRef.current?.id !== form?.id) return;
     setForm((f) => {
       if (!f) return f;
       const next = { ...f, [k]: v };
@@ -393,7 +334,7 @@ export function ProviderModal({
   // ── Profile selection ──
   const handleSelect = (id: string) => {
     const p = providerProfiles.find((pr) => pr.id === id);
-    if (p) { setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); void loadCached(p.id).then(autoFillContextBudget); setHeaderMode("view"); setIsNew(false); setDirty(false); resetBindingFollow(); }
+    if (p) { flushLazyAutoSave(); setEditingId(p.id); setForm(profileToForm(p)); setTestOk(null); loadSelectionModels(p); setHeaderMode("view"); setIsNew(false); setDirty(false); resetBindingFollow(); }
   };
 
   // ── Add new profile ──
@@ -423,14 +364,13 @@ export function ProviderModal({
 
   // ── Save header (connection settings) ──
   const handleSaveHeader = async () => {
-    if (!form) return;
-    const draft = { ...computeSavePatch(form), id: form.id };
-    const parsed = saveProviderDraftSchema.safeParse(draft);
-    if (!parsed.success) return;
+    if (!form || headerSaving || !saveProviderWithAuthorizationSchema.safeParse(computeSavePatch(form)).success) return;
     setHeaderSaving(true);
     try {
-      const saved = await onSaveProfile(form);
-      if (saved) setForm(profileToForm(saved));
+      const saved = await onSaveProfile(form, true);
+      if (!saved || !useModalStore.getState().isProviderModalOpen || latestFormRef.current !== form) return;
+      if (form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) resetFor(saved.id);
+      setForm(profileToForm(saved));
       setHeaderMode("view"); setIsNew(false); setDirty(false);
     } finally {
       setHeaderSaving(false);
@@ -472,10 +412,12 @@ export function ProviderModal({
   // ── Test connection ──
   const handleTestConnection = async () => {
     if (!form) return;
+    const saved = editingId && shouldUsePersistedProviderForTest(editingId, isNew, dirty);
+    if (form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan && !saved) return;
     setTesting(true); setTestOk(null);
     try {
       let r: ProviderProbeResponse;
-      if (editingId && shouldUsePersistedProviderForTest(editingId, isNew, dirty)) {
+      if (saved) {
         r = await onTestProfile(editingId);
       } else {
         const preset = PROVIDER_PRESETS.find((f) => f.id === form.providerPreset);
@@ -487,7 +429,9 @@ export function ProviderModal({
 
   // ── Fetch models ──
   const handleFetchModels = async () => {
-    if (!form) return;
+    if (!form || headerMode !== "view") return;
+    const plan = form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+    if (plan && (!editingId || isNew)) return;
     const ep = form.baseUrl.trim();
     if (!ep) { setFetchError(t("endpoint_url_required")); return; }
     setFetching(true); setFetchError(null);
@@ -507,7 +451,7 @@ export function ProviderModal({
       }
       if (!fetched.length) setFetchError(t("no_models_returned"));
       setTestOk(fetched.length > 0);
-      if (fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
+      if (!plan && fetched.length && (!form.model || !fetched.find((m) => m.id === form.model))) autoSaveField("model", fetched[0].id);
       autoFillContextBudget(fetched);
       // MCE-6a: no first-vision auto-write on refresh. The enriched list may
       // add vision rows and badges; the stored legacy assignment just passes
@@ -519,6 +463,7 @@ export function ProviderModal({
   // ── Test chat ──
   const handleTestChat = async () => {
     if (!form || !form.baseUrl.trim() || !form.model.trim()) return;
+    if (form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan && (!editingId || isNew || dirty)) return;
     setTestingChat(true); setChatResult(null);
     const preset = PROVIDER_PRESETS.find((f) => f.id === form.providerPreset);
     try { setChatResult(await onTestChat(shouldUsePersistedProviderForTest(editingId, isNew, dirty) ? editingId : null, form.baseUrl.trim(), form.apiKey.trim(), form.model.trim(), preset?.type, form.proxyMode, form.proxyId)); }
@@ -649,6 +594,7 @@ export function ProviderModal({
               {/* ── EDIT HEADER MODE ── */}
               {headerMode === "edit" && (
                 <ProviderEditHeader
+                  key={form.id}
                   form={form} editingId={editingId} providerProfiles={providerProfiles}
                   updateForm={updateForm} applyPreset={applyPreset}
                   proxies={proxies} defaultProxyId={defaultProxyId}
@@ -666,7 +612,8 @@ export function ProviderModal({
               {headerMode === "view" && !isNew && (
                 <ProviderViewHeader
                   form={form} isActive={isActive}
-                  onEdit={() => setHeaderMode("edit")}
+                  savedAuthorization={providerProfiles.find((profile) => profile.id === form.id)?.authorization}
+                  onEdit={() => { flushLazyAutoSave(); setHeaderMode("edit"); }}
                   onActivate={() => void handleActivate()}
                 />
               )}
@@ -713,7 +660,7 @@ export function ProviderModal({
 
                   <ProviderSamplerPanel values={form} onChange={lazyAutoSaveField} capabilities={capabilities} />
 
-                  <ProviderQuotaPanel providerProfileId={form.id} />
+                  {form.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan && <ProviderQuotaPanel providerProfileId={form.id} />}
                 </>
               )}
             </>

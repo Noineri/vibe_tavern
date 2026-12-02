@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { ProviderProbeResponse, ProviderProxyMode } from "@vibe-tavern/domain";
-import { MODEL_FAVORITE_SCOPE, PROVIDER_PROFILE_GENERATION_DEFAULTS, PROVIDER_TYPE, tag } from "@vibe-tavern/domain";
+import { GENERATION_MODE, MODEL_FAVORITE_SCOPE, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS, PROVIDER_TYPE, tag } from "@vibe-tavern/domain";
+import { saveProviderWithAuthorizationSchema } from "@vibe-tavern/api-contracts";
 import { getT } from "../i18n/locale-helpers.js";
 import { computeHydration } from "./hydrate-provider.js";
 import { computeSavePatch, computeOverlayPatch, computeBindingIdentityPatch, connectionToSavePatch, validateSavePatch, buildFavoriteModelSwitchPatch } from "./save-provider-patch.js";
@@ -384,9 +385,14 @@ export function useProviderProfiles() {
   async function handleDuplicateProviderProfile(id: string): Promise<ProviderProfileRecord | null> {
     const existing = providerProfiles.find((p) => p.id === id);
     if (!existing) return null;
+    const authorization = existing.authorization;
     try {
       const saved = await saveProviderProfileAction({
         name: `${existing.name} (copy)`,
+        ...(authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan && {
+          authorization: { authKind: authorization.authKind, planBinding: authorization.planBinding },
+          generationMode: GENERATION_MODE.chat,
+        }),
         providerPreset: existing.providerPreset,
         endpoint: existing.endpoint,
         defaultModel: existing.defaultModel,
@@ -527,10 +533,16 @@ export function useProviderProfiles() {
 
   async function handleSaveProviderProfileFromForm(
     form: FormState,
+    saveConnection = false,
   ): Promise<ProviderProfileRecord | null> {
-    const basePatch = computeSavePatch(form);
-    const validationError = validateSavePatch(basePatch);
-    if (validationError) return null;
+    const patch = computeSavePatch(form);
+    const parsed = saveProviderWithAuthorizationSchema.safeParse(patch);
+    if (!parsed.success || validateSavePatch(patch)) return null;
+    const { authorization, ...fields } = parsed.data;
+    const plan = authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+    // An autosave of model/tuning fields must never rebind authorization.
+    const authPatch = saveConnection || !form.id ? { authorization } : {};
+    const basePatch = { ...fields, ...authPatch };
 
     // Binding routing (plan §Wave 4; owner ruling 2026-09-27 — the editor
     //  follows the profile's ACTIVE model, no manual binding dropdown):
@@ -550,14 +562,17 @@ export function useProviderProfiles() {
         // Identity-only base write (partial PATCH — updateProviderProfileSchema
         // is providerCoreSchema.partial(), so omitted sampler fields are not
         // touched on the base).
-        const identityPatch = computeBindingIdentityPatch(basePatch);
+        const identityPatch = {
+          ...computeBindingIdentityPatch(patch), ...authPatch,
+          ...(plan && { coauthorTransport: fields.coauthorTransport, generationMode: fields.generationMode }),
+        };
         saved = form.id
           ? await updateProviderProfileAction(form.id, identityPatch)
           : await saveProviderProfileAction(basePatch);
         // For a brand-new profile in overlay mode there's nothing sensible to
         // overlay yet (no base to merge over + no favorites to pick from), so
         // we fall back to the full base save and skip the overlay write.
-        if (form.id) {
+        if (form.id && !(plan && saveConnection)) {
           await upsertProviderModelSettingsAction(
             form.id,
             form.editingModelId!,
@@ -570,7 +585,7 @@ export function useProviderProfiles() {
           : await saveProviderProfileAction(basePatch);
       }
       tag("handleSave").debug('saved result:', { id: saved?.id, defaultModel: saved?.defaultModel, visionModel: saved?.visionModel, overlayMode: isInOverlayMode });
-      if (saved && !form.id) {
+      if (saved && !form.id && !plan) {
         await activateProviderProfileAction(saved.id);
       }
       return saved;

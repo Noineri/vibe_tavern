@@ -1,4 +1,6 @@
+import { canUseChatgptPlanAuth, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import type { ProviderProfileRecord, ProxyRecord } from "../../../api/types.js";
+import { ProviderOAuthConnection } from "./provider-oauth-connection.js";
 import { useT } from '../../../i18n/context.js';
 import { PROVIDER_PRESETS, getPresetGroup, getVisiblePresetGroups, getVisibleProviderPresets } from '../../../provider-presets.js';
 import type { FormState } from '../../modals/ProviderModal.js';
@@ -59,6 +61,10 @@ export function ProviderEditHeader({
     : undefined;
   const presetEndpoint = selectedPreset?.baseUrl ?? '';
   const hidesApiKey = selectedPreset?.noApiKey === true;
+  const authorization = form.authorization;
+  const authKind = authorization?.authKind ?? PROVIDER_AUTH_KIND.apiKey;
+  const plan = authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const binding = plan ? authorization.planBinding : null;
 
   const duplicateNameWarning =
     form.name &&
@@ -96,6 +102,7 @@ export function ProviderEditHeader({
               { value: '', label: t("custom") },
             ]}
             onChange={(g) => { if (!g) { updateForm('providerPreset', ''); } else { const first = visiblePresets.find((f) => f.group === g); if (first) applyPreset(first.id); } }}
+            disabled={plan || saving}
             mobileFill
           />
         </div>
@@ -109,32 +116,49 @@ export function ProviderEditHeader({
             value={form.providerPreset || ''}
             options={visiblePresetGroup ? filteredPresets.map((f) => ({ id: f.id, label: f.label })) : []}
             placeholder={t("custom")}
-            disabled={!visiblePresetGroup}
+            disabled={!visiblePresetGroup || plan || saving}
             onChange={(val) => { if (val) applyPreset(val); }}
           />
         </div>
+        {!plan && (
+          <div className="mb-4">
+            <label className={lblCls}>{t("preset_endpoint_label")}</label>
+            <TextInput type="text" value={presetEndpoint || t("custom")} readOnly />
+          </div>
+        )}
+      </div>
+
+      {canUseChatgptPlanAuth(form.providerPreset) && (
         <div className="mb-4">
-          <label className={lblCls}>{t("preset_endpoint_label")}</label>
-          <TextInput type="text" value={presetEndpoint || t("custom")} readOnly />
+          <ProviderOAuthConnection
+            scope={JSON.stringify([form.id, form.providerPreset])}
+            authKind={authKind}
+            binding={binding}
+            onAuthKindChange={(kind) => updateForm("authorization", kind === PROVIDER_AUTH_KIND.chatgptPlan
+              ? { authKind: kind, planBinding: null }
+              : { authKind: kind })}
+            onBindingChange={(planBinding) => updateForm("authorization", { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding })}
+          />
         </div>
-      </div>
+      )}
 
-      {/* Custom endpoint */}
-      <div className="mb-4">
-        <label className={lblCls}>{t("custom_endpoint_label")}</label>
-        <TextInput type="text" value={form.baseUrl} onChange={(e) => updateForm('baseUrl', e.target.value)} placeholder="https://api.openai.com/v1" />
-      </div>
-
-      {/* API key */}
-      {hidesApiKey ? (
-        <div className="mb-4 rounded-md border border-border2 bg-s2 px-3 py-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
-          {t("api_key_not_required")}
-        </div>
+      {plan ? (
+        <p className="mb-4 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("provider_plan_chatgpt")} · {t("coauthor.provider.transport_responses")}</p>
       ) : (
-        <div className="mb-4">
-          <label className={lblCls}>{t("api_key_label")}</label>
-          <TextInput type="password" mono value={form.apiKey} onChange={(e) => updateForm('apiKey', e.target.value)} placeholder={form.hasStoredApiKey ? t("api_key_stored") : t("api_key_placeholder")} />
-        </div>
+        <>
+          <div className="mb-4">
+            <label className={lblCls}>{t("custom_endpoint_label")}</label>
+            <TextInput type="text" value={form.baseUrl} onChange={(e) => updateForm('baseUrl', e.target.value)} placeholder="https://api.openai.com/v1" />
+          </div>
+          {hidesApiKey ? (
+            <div className="mb-4 rounded-md border border-border2 bg-s2 px-3 py-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("api_key_not_required")}</div>
+          ) : (
+            <div className="mb-4">
+              <label className={lblCls}>{t("api_key_label")}</label>
+              <TextInput type="password" mono value={form.apiKey} onChange={(e) => updateForm('apiKey', e.target.value)} placeholder={form.hasStoredApiKey ? t("api_key_stored") : t("api_key_placeholder")} />
+            </div>
+          )}
+        </>
       )}
 
       {/* Proxy policy */}
@@ -157,19 +181,21 @@ export function ProviderEditHeader({
 
       {/* Test connection + Save */}
       <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-        <button type="button"
-          className={cn(
-            'flex min-h-11 items-center justify-center gap-2 rounded-md border px-4 py-2 font-ui text-[calc(var(--ui-fs)-1px)] font-medium transition-colors sm:min-h-0',
-            testOk === true ? 'border-success/30 bg-success/10 text-success' :
-            testOk === false ? 'border-danger/30 bg-danger/10 text-danger' :
-            'border-border bg-s2 text-t2 hover:border-border2 hover:text-t1',
-          )}
-          onClick={() => void onTest()}
-          disabled={testing}
-        >
-          <Icons.trace />
-          {testing ? t("testing") : t("test_connection")}
-        </button>
+        {(!plan || (!isNew && !dirty)) && (
+          <button type="button"
+            className={cn(
+              'flex min-h-11 items-center justify-center gap-2 rounded-md border px-4 py-2 font-ui text-[calc(var(--ui-fs)-1px)] font-medium transition-colors sm:min-h-0',
+              testOk === true ? 'border-success/30 bg-success/10 text-success' :
+              testOk === false ? 'border-danger/30 bg-danger/10 text-danger' :
+              'border-border bg-s2 text-t2 hover:border-border2 hover:text-t1',
+            )}
+            onClick={() => void onTest()}
+            disabled={testing || saving}
+          >
+            <Icons.trace />
+            {testing ? t("testing") : t("test_connection")}
+          </button>
+        )}
         <div className="flex-1" />
         {!isNew && onCancel && (
           <button type="button" onClick={onCancel} className="min-h-11 rounded-md border border-border bg-transparent px-4 py-2 font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t2 transition-colors hover:bg-s2 hover:text-t1 sm:min-h-0">
@@ -180,7 +206,7 @@ export function ProviderEditHeader({
           dirty={dirty}
           saveState={saving ? "saving" : "idle"}
           resetKey={editingId}
-          disabled={saving}
+          disabled={saving || (plan && !binding)}
           label={t("save_settings_btn")}
           onClick={onSave}
           size="touch"

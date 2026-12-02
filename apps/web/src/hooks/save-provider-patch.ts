@@ -17,7 +17,7 @@ import type { FormState } from "../components/modals/ProviderModal.js";
 import type { ProviderSamplerValues } from "../lib/provider-sampler-values.js";
 import { resolveModelContextBudget, RP_UNKNOWN_CONTEXT_BUDGET } from "../lib/context-autofill.js";
 import { normalizeOpenAiCompatibleBaseUrl } from "../openai-compatible.js";
-import { PROVIDER_TYPE, GENERATION_MODE, type GenerationMode, type ModelSettingsOverlay, type PhraseRepPen, type ProviderProxyMode, type ProviderGenerationFormat, type ThinkingMode, tag } from "@vibe-tavern/domain";
+import { CHATGPT_PLAN_ENDPOINT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, PROVIDER_TYPE, GENERATION_MODE, type CoauthorTransport, type GenerationMode, type ModelSettingsOverlay, type PhraseRepPen, type ProviderProxyMode, type ProviderGenerationFormat, type ThinkingMode, tag } from "@vibe-tavern/domain";
 
 const saveLog = tag("save");
 
@@ -27,6 +27,7 @@ const saveLog = tag("save");
 export interface ProviderSavePatch {
   name: string;
   providerPreset: string;
+  coauthorTransport?: CoauthorTransport;
   endpoint: string;
   apiKey: string | undefined;
   defaultModel: string | null;
@@ -103,20 +104,23 @@ export interface ProviderSavePatch {
  * Zero side effects.  All fields explicit — if FormState gains a new field,
  * TypeScript will error here until it's mapped.
  */
-export function computeSavePatch(form: FormState): ProviderSavePatch {
-  const apiKeyInput = form.apiKey.trim();
+export function computeSavePatch(form: FormState): ProviderSavePatch & Pick<FormState, "authorization"> {
+  const plan = form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const apiKeyInput = plan ? "" : form.apiKey.trim();
 
-  const patch: ProviderSavePatch = {
+  const patch = {
     name: form.name.trim(),
     providerPreset: form.providerPreset,
-    endpoint: form.baseUrl.trim(),
-    apiKey: apiKeyInput.length > 0 ? apiKeyInput : undefined,
+    ...(form.authorization && { authorization: form.authorization }),
+    ...(plan && { coauthorTransport: COAUTHOR_TRANSPORT.responses }),
+    endpoint: plan ? CHATGPT_PLAN_ENDPOINT : form.baseUrl.trim(),
+    apiKey: apiKeyInput || undefined,
     defaultModel: form.model.trim() || null,
     visionModel: form.visionModel.trim() || null,
     contextBudget: form.contextBudget || null,
     pinContextBudget: form.pinContextBudget,
     tokenPadding: form.tokenPadding,
-    generationMode: form.generationMode,
+    generationMode: plan ? GENERATION_MODE.chat : form.generationMode,
     bindPerModel: form.bindPerModel,
     modelFreeOnly: form.modelFreeOnly,
     modelGroupByOwner: form.modelGroupByOwner,
@@ -166,7 +170,7 @@ export function computeSavePatch(form: FormState): ProviderSavePatch {
     proxyId: form.proxyMode === "proxy" ? form.proxyId ?? null : null,
     samplerSetId: form.samplerSetId,
     generationFormat: form.generationFormat,
-  };
+  } satisfies ProviderSavePatch & Pick<FormState, "authorization">;
 
   saveLog.debug("computeSavePatch:", {
     id: form.id,

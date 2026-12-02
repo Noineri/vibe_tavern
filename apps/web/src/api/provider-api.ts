@@ -4,7 +4,7 @@ import {
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
   type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type UpsertCoauthorConnectionSettingsValue,
 } from "@vibe-tavern/api-contracts";
-import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode } from "@vibe-tavern/domain";
+import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization } from "@vibe-tavern/domain";
 import { client, getGatewayBaseUrl } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
 
@@ -75,6 +75,7 @@ export async function saveProviderProfile(input: {
   id?: string;
   name: string;
   providerPreset: string;
+  authorization?: ProviderAuthorization;
   coauthorTransport?: CoauthorTransport;
   /** Generation mode (LS-2a): chat (default) vs raw text completion. */
   generationMode?: GenerationMode;
@@ -138,6 +139,7 @@ export async function updateProviderProfile(
   patch: {
     name?: string;
     providerPreset?: string;
+    authorization?: ProviderAuthorization;
     coauthorTransport?: CoauthorTransport;
     /** Generation mode (LS-2a): chat (default) vs raw text completion. */
     generationMode?: GenerationMode;
