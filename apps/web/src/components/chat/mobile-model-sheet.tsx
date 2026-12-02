@@ -11,7 +11,9 @@
 // arranges them into cards.
 
 import { useState } from "react";
-import type { FavoriteProviderModelRecord } from "../../api/types.js";
+import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import type { FavoriteProviderModelRecord, ProviderProfileRecord } from "../../api/types.js";
+import { PlanUsageStatus } from "./plan-usage-status.js";
 import { useT } from "../../i18n/context.js";
 import { useProviderQuotaDisplay } from "../../hooks/use-provider-quota-display.js";
 import { cn } from "../../lib/cn.js";
@@ -44,8 +46,8 @@ export interface MobileModelSheetProps {
   open: boolean;
   onClose: () => void;
   context: ModelSheetContext;
-  /** Active provider profile (id for the quota gate, name for the quota card). */
-  providerProfile: { id: string; name: string } | null;
+  /** The active model source; the key-quota and plan states are separate. */
+  providerProfile: Pick<ProviderProfileRecord, "id" | "name" | "authorization"> | null;
   favoriteModels: FavoriteProviderModelRecord[];
   activeModelId: string | null;
   onSelectModel: (modelId: string) => void;
@@ -71,7 +73,8 @@ export function MobileModelSheet({ open, onClose, context, providerProfile, favo
 
 function MobileModelSheetBody({ onClose, context, providerProfile, favoriteModels, activeModelId, onSelectModel }: Omit<MobileModelSheetProps, "open">) {
   const { t } = useT();
-  const { entry, visible } = useProviderQuotaDisplay(providerProfile?.id ?? null);
+  const usesPlan = providerProfile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const { entry, visible } = useProviderQuotaDisplay(usesPlan ? null : providerProfile?.id ?? null);
   // Countdowns are sampled once when the sheet opens — no ticking interval.
   const [openedAt] = useState(() => Date.now());
   const showQuota = visible && entry.snapshot !== null;
@@ -88,6 +91,7 @@ function MobileModelSheetBody({ onClose, context, providerProfile, favoriteModel
           repoints. */}
       <ScrollArea scrollbarSize="thin" className="max-h-[70vh]">
         <ContextCard context={context} />
+        <PlanUsageStatus profile={providerProfile} modelId={activeModelId} stacked className="mx-3.5 mb-2.5 rounded-xl bg-s2 px-3 py-2.5" />
         {showQuota && (
           <div className="mx-3.5 mb-2.5 rounded-xl bg-s2 px-3 py-2.5">
             <div className="mb-1.5 flex items-baseline justify-between gap-3 text-[calc(var(--ui-fs)-1px)]">

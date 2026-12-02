@@ -2816,6 +2816,7 @@ export default interface Resources {
     "provider_plan_sign_out_unconfirmed": "Signed out on this device. OpenAI could not confirm that access was revoked. Check access in ChatGPT.",
     "provider_plan_terms": "Sign in with ChatGPT terms",
     "provider_plan_unavailable": "Connection status is unavailable.",
+    "provider_plan_using": "Using ChatGPT plan",
     "provider_plan_vault_unavailable": "Vibe Tavern could not access private credential storage on this device.",
     "provider_plan_waiting": "Finish signing in with OpenAI in your browser, then return here.",
     "provider_plan_working": "One moment…",

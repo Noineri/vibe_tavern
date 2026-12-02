@@ -1,0 +1,44 @@
+import { PROVIDER_AUTH_KIND, type ProviderPlanBinding } from "@vibe-tavern/domain";
+import type { ProviderProfileRecord } from "../../api/types.js";
+import { useProviderOAuthStatus } from "../../hooks/use-provider-oauth.js";
+import { useT } from "../../i18n/context.js";
+import { cn } from "../../lib/cn.js";
+import { CHATGPT_PLAN_USAGE_URL, providerPlanBindingKey, providerPlanReadinessText, resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
+
+interface PlanUsageStatusProps {
+  /** The credential source of the next turn, not the most recently edited profile. */
+  profile: Pick<ProviderProfileRecord, "id" | "authorization"> | null;
+  modelId: string | null | undefined;
+  stacked?: boolean;
+  className?: string;
+}
+
+export function PlanUsageStatus({ profile, modelId, stacked, className }: PlanUsageStatusProps) {
+  const authorization = profile?.authorization;
+  if (authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan || !modelId?.trim()) return null;
+  const binding = authorization.planBinding;
+  return <BoundPlanUsageStatus key={providerPlanBindingKey(binding)} binding={binding} stacked={stacked} className={className} />;
+}
+
+function BoundPlanUsageStatus({ binding, stacked, className }: Pick<PlanUsageStatusProps, "stacked" | "className"> & { binding: ProviderPlanBinding }) {
+  const { t } = useT();
+  const { status, readError, refresh } = useProviderOAuthStatus(true);
+  const readiness = readError ? undefined : resolveProviderPlanSource(status, binding)?.readiness;
+  const ready = readiness === "ready";
+  const checking = !status && !readError;
+  const actionClassName = cn("max-w-full text-left text-accent-t underline underline-offset-2", stacked && "flex min-h-11 w-fit items-center");
+
+  return (
+    <div className={cn("flex min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] text-t2 [overflow-wrap:anywhere]",
+      stacked ? "flex-col items-start" : "flex-wrap items-baseline gap-x-3 gap-y-1", className)}>
+      <span role="status">
+        {ready ? t("provider_plan_using") : <>{t("provider_plan_chatgpt")} · <span>{checking ? t("provider_plan_loading") : providerPlanReadinessText(t, readiness)}</span></>}
+      </span>
+      {ready ? (
+        <a className={actionClassName} href={CHATGPT_PLAN_USAGE_URL} target="_blank" rel="noopener noreferrer">{t("provider_plan_manage_usage")}</a>
+      ) : !checking && (
+        <button type="button" className={actionClassName} onClick={() => void refresh()}>{t("provider_plan_refresh_status")}</button>
+      )}
+    </div>
+  );
+}

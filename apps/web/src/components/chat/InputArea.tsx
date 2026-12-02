@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import { PersonaQuickSwitch } from "../modals/PersonaQuickSwitch.js";
 import { TokenCounterPopover } from "../shared/TokenCounterPopover.js";
 import { ToolbarSelect } from "../shared/ToolbarSelect.js";
@@ -18,6 +19,7 @@ import { DictationButton } from "./DictationButton.js";
 import { VoiceMessageButton } from "./VoiceMessageButton.js";
 import { MobileInputArea } from "./MobileInputArea.js";
 import { QuotaIndicator } from "./QuotaIndicator.js";
+import { PlanUsageStatus } from "./plan-usage-status.js";
 import { useInputArea } from "./use-input-area.js";
 
 export function InputArea() {
@@ -38,6 +40,8 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
     isDragOver, handleDragOver, handleDragLeave, handleDrop,
     buckets, inputTokens, permanent, availableBudget, tokenState, showGenerateMore, handleGenerateMore,
   } = data;
+  const profile = provider.activeProviderProfile;
+  const usesPlan = profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
 
   // ── Per-send prefill (LS-8, owner design): a labeled chip (human icon +
   // "prefill") in the chip row opens the one-shot prefill input as a BUBBLE
@@ -75,6 +79,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
             capability AND the active preset's opt-in toggle. */}
         {data.attachmentVisionWarning && <AttachmentVisionWarning />}
         {data.attachmentOverflow?.overflow && <AttachmentOverflowWarning {...data.attachmentOverflow} />}
+        <PlanUsageStatus profile={profile} modelId={profile?.defaultModel} className="mb-1.5" />
         <div className="relative rounded-lg border border-border bg-input-bg transition-colors duration-150 focus-within:border-border2">
           {showGenerateMore && (
             <div className="absolute right-2 top-2 z-20">
@@ -231,7 +236,7 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
               ]}
             />
 
-            <QuotaIndicator providerProfileId={provider.activeProviderProfile?.id ?? null} />
+            <QuotaIndicator providerProfileId={usesPlan ? null : profile?.id ?? null} />
 
             <div className="absolute right-3 bottom-[9px] flex items-center gap-[9px]">
                 <ToolbarSelect

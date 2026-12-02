@@ -19,6 +19,7 @@
 // info, preset + model accent, attach + dictation neutral.
 
 import { useEffect, useRef, useState } from "react";
+import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import { Icons } from "../shared/icons.js";
 import { cn } from "../../lib/cn.js";
 import { composerCls } from "../../lib/field-tokens.js";
@@ -67,7 +68,9 @@ export function MobileInputArea({ data }: { data: InputAreaData }) {
   const [voiceBusy, setVoiceBusy] = useState(false);
 
   const contextPercent = getContextUsage(permanent, buckets.history, inputTokens, availableBudget).percent;
-  const showWarningDot = useModelButtonWarning(tokenState, provider.activeProviderProfile?.id ?? null);
+  const profile = provider.activeProviderProfile;
+  const usesPlan = profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+  const showWarningDot = useModelButtonWarning(tokenState, usesPlan ? null : profile?.id ?? null);
   const hasContent = Boolean(draft.trim()) || draftAttachments.length > 0;
   const slot: "cancel" | "voice" | "send" = isSending && !voiceBusy
     ? "cancel"
@@ -241,9 +244,9 @@ export function MobileInputArea({ data }: { data: InputAreaData }) {
         open={modelDropOpen}
         onClose={() => setModelDropOpen(false)}
         context={{ permanent, history: buckets.history, inputTokens, maxTokens, availableBudget, tokenState, permanentItems }}
-        providerProfile={provider.activeProviderProfile ? { id: provider.activeProviderProfile.id, name: provider.activeProviderProfile.name } : null}
+        providerProfile={profile}
         favoriteModels={favoriteModels}
-        activeModelId={activeModelId}
+        activeModelId={usesPlan ? profile?.defaultModel ?? null : activeModelId}
         onSelectModel={handleSelectFavoriteModel}
       />
       <BottomSheet open={presetDropOpen} onClose={() => setPresetDropOpen(false)} title={t("topbar_prompt_preset")}>
