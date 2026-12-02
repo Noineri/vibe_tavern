@@ -38,6 +38,7 @@ import { QuotaService } from "../domain/quota/quota-service.js";
 import { createQuotaFeature } from "../domain/quota/quota-feature.js";
 import { createAgentRunEventsFeature } from "../domain/agent/agent-run-events-feature.js";
 import { RuntimeApiAdapter } from "../api/adapters/runtime-api-adapter.js";
+import { createProviderOAuthAdapter } from "../api/adapters/provider-oauth-adapter.js";
 import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
 import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
@@ -388,6 +389,10 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		timerEffects: experienceTimerEffectService,
 		onError: (error) => console.error("[experience] timer scheduler:", error),
 	});
+	// SO-24: the ChatGPT-plan sign-in slice — one composition of the SIWC
+	// vault, flow manager, and account service (the adapter owns all three).
+	const providerOAuthApi = createProviderOAuthAdapter({ stores, dataDir: config.dataDir });
+	addRuntimeTeardown(() => providerOAuthApi.dispose());
 	const runtime = new RuntimeApiAdapter(
 		stores,
 		providerProfileService,
@@ -413,6 +418,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		summaryAssetLoader,
 		storyPlanSync,
 		config.dataDir,
+		providerOAuthApi,
 	);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
