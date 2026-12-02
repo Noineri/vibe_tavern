@@ -7,7 +7,7 @@ import { type ProviderOAuthLinkSummary, type ProviderOAuthStatus } from "@vibe-t
 import { DomainError, conflict, internal, notFound, validation } from "../../shared/errors.js";
 import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../domain/providers/siwc/openai-plan-oauth.js";
 import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
-import { createOpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
+import { createOpenAiPlanInvocation, OpenAiPlanInvocationError, type OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { createOpenAiPlanCatalog, getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../../domain/providers/siwc/openai-plan-models.js";
 import { createProviderOAuthVault, type ProviderOAuthCredentialRecord, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
@@ -15,6 +15,8 @@ import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "..
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
 import type { SiwcHeadlessRuntime } from "../../domain/providers/siwc/helper-headless-runtime.js";
 import { createSiwcLocalHelper } from "../../domain/providers/siwc/helper-local-runtime.js";
+import { createSiwcHelperProviderOperations } from "../../domain/providers/siwc/helper-provider-events.js";
+import { createSiwcHelperTransportFetch } from "../../infrastructure/ai/helper-plan-model.js";
 
 /**
  * The SO-24 composition of the ChatGPT-plan sign-in slice: this adapter owns
@@ -114,10 +116,6 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
     countAccountLinks: async (accountId) => (await oauth.listLinks())
       .filter((row) => row.localAccountId === accountId && row.revokedAt === null).length,
   });
-  const helperLocal = createSiwcLocalHelper({
-    dataDir: deps.dataDir, oauth, listAccounts: accountOps.listAccounts,
-    calls: accountOps.calls, runAccountExclusive: tokens.runExclusively,
-  });
 
   // SO-32: this is the ONE process plan transport. The invocation seam keeps
   // credential materialization inside SO-31's private boundary over THIS
@@ -146,6 +144,11 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
     calls: accountOps.calls,
   });
   setActiveOpenAiPlanCatalog(planCatalog);
+  const helperLocal = createSiwcLocalHelper({
+    dataDir: deps.dataDir, oauth, listAccounts: accountOps.listAccounts,
+    calls: accountOps.calls, runAccountExclusive: tokens.runExclusively,
+    operations: createSiwcHelperProviderOperations({ invocation: planInvocation, catalog: planCatalog, fetch: fetchSeam }),
+  });
 
   return {
     helperLocal,
@@ -207,12 +210,22 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
 }
 
 function createHeadlessOAuthAdapter(helper: SiwcHeadlessRuntime): ProviderOAuthAdapterInstance {
+  const invocation: OpenAiPlanInvocation = {
+    transportFetch: () => { throw new OpenAiPlanInvocationError("needs_sign_in"); },
+    helperTransportFetch: (linkId) => createSiwcHelperTransportFetch(linkId, helper.generate),
+  };
+  setActiveOpenAiPlanInvocation(invocation);
+  setActiveOpenAiPlanCatalog(helper.catalog);
   const directUnavailable = (): never => {
     throw conflict("ChatGPT sign-in is not available on a headless Vibe Tavern. Connect an authorized local helper instead.");
   };
   return {
     helperHeadless: helper,
-    dispose: helper.close,
+    dispose: () => {
+      if (getActiveOpenAiPlanInvocation() === invocation) setActiveOpenAiPlanInvocation(undefined);
+      if (getActiveOpenAiPlanCatalog() === helper.catalog) setActiveOpenAiPlanCatalog(undefined);
+      return helper.close();
+    },
     status: async () => ({
       capabilities: { directSignIn: false, localHelper: false, headlessPairing: true },
       accounts: [], links: await helper.listLinks(),

@@ -235,17 +235,18 @@ export function resolveModel(
         assertApiKeyTransportAvailable(profile);
         throw validation("ChatGPT plan execution is not available without an authorized plan transport.", { code: "chatgpt-plan-not-ready" });
       }
-      // The binding names the local account whose tokens the transport
-      // materializes. A helper link has no transport until the wave-4 helper
-      // exists — fail closed rather than improvise a billing path.
       const binding = authorization.planBinding;
-      if (binding.kind !== PROVIDER_PLAN_BINDING_KIND.local) {
-        throw validation("ChatGPT plan execution over a helper link is not available until the wave-4 helper transport.", { code: "chatgpt-plan-helper-not-ready" });
+      if (binding.kind === PROVIDER_PLAN_BINDING_KIND.helper && !invocation.helperTransportFetch) {
+        throw validation("ChatGPT plan execution over a helper link is not available on this runtime.", { code: "chatgpt-plan-helper-not-ready" });
       }
       if (resolvedTransport !== COAUTHOR_TRANSPORT.responses) {
         throw validation("ChatGPT plan authorization requires the Responses transport.", { code: "chatgpt-plan-transport" });
       }
-      return createOpenAiPlanResponsesModel({ model, transportFetch: invocation.transportFetch(binding.accountId, fetch) });
+      const transportFetch = binding.kind === PROVIDER_PLAN_BINDING_KIND.local
+        ? invocation.transportFetch(binding.accountId, fetch)
+        : invocation.helperTransportFetch?.(binding.linkId);
+      if (!transportFetch) throw validation("The authorized ChatGPT helper is unavailable.", { code: "chatgpt-plan-helper-not-ready" });
+      return createOpenAiPlanResponsesModel({ model, transportFetch });
     }
     assertApiKeyTransportAvailable(profile);
     if (resolvedTransport === COAUTHOR_TRANSPORT.responses) {

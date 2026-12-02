@@ -13,6 +13,7 @@ import { logSendDebug } from "../../shared/send-debug-log.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
 import { assertApiKeyTransportAvailable, resolveProfileRoute, type ProviderPlanMetadata } from "./provider-plan-authority.js";
 import { admitOpenAiPlanActivity, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
+import { getActiveOpenAiPlanCatalog, requireReadyPlanBinding } from "./siwc/openai-plan-models.js";
 
 // ─── Public contract (duck-typed — consumers import this as `type`) ──────
 
@@ -297,7 +298,12 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
     activateProviderProfile: (id) => serializeRouteWrite(async () => {
       const target = await providers.getById(id);
       if (!target) throw notFound("ProviderProfile", `Provider profile '${id}' was not found.`);
-      assertApiKeyTransportAvailable(target);
+      const catalog = getActiveOpenAiPlanCatalog();
+      if (catalog && target.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+        await requireReadyPlanBinding(target.authorization.planBinding, catalog);
+      } else {
+        assertApiKeyTransportAvailable(target);
+      }
       try {
         await providers.activate(id);
       } catch (error) {

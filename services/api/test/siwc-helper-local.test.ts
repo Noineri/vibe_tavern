@@ -2,10 +2,12 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SIWC_DIRECT_SCOPE } from "@vibe-tavern/domain";
+import { CHATGPT_PLAN_ENDPOINT, SIWC_DIRECT_SCOPE } from "@vibe-tavern/domain";
 import { SIWC_ISSUER } from "../src/domain/providers/siwc/oidc-discovery.js";
 import { createStoreContainer, ProviderOAuthStore } from "@vibe-tavern/db";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
+import { ProviderAdapter } from "../src/api/adapters/provider-adapter.js";
+import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { startSiwcHeadlessRuntime } from "../src/domain/providers/siwc/helper-headless-runtime.js";
 import { type ProviderOAuthCredentialRecord, type ProviderOAuthVault } from "../src/domain/providers/siwc/provider-oauth-vault.js";
 import { getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../src/domain/providers/siwc/openai-plan-models.js";
@@ -23,7 +25,7 @@ async function disposeFixtures() {
 afterEach(disposeFixtures);
 afterAll(disposeFixtures);
 
-async function setup() {
+async function setup(provider?: (url: string, init?: RequestInit) => Response) {
   const priorInvocation = getActiveOpenAiPlanInvocation();
   const priorCatalog = getActiveOpenAiPlanCatalog();
   disposals.push(() => { setActiveOpenAiPlanInvocation(priorInvocation); setActiveOpenAiPlanCatalog(priorCatalog); });
@@ -57,15 +59,22 @@ async function setup() {
   }
   const calls: string[] = [];
   const localRuntime = () => {
-    const api = createProviderOAuthAdapter({ stores: localData, dataDir: localDir, vault, fetch: testFetch((request) => {
+    const api = createProviderOAuthAdapter({ stores: localData, dataDir: localDir, vault, fetch: testFetch((request, init) => {
       calls.push(String(request));
-      return new Response(null, { status: 500 });
+      return provider?.(String(request), init) ?? new Response(null, { status: 500 });
     }) });
     disposals.push(api.dispose);
     if (!api.helperLocal) throw new Error("Missing sign-in device helper API");
     return { api, local: api.helperLocal };
   };
-  return { localRows, remoteRows, credentials, calls, localRuntime, headlessRuntime };
+  const appHeadless = async () => {
+    const headless = await headlessRuntime();
+    const api = createProviderOAuthAdapter({ stores: remoteData, dataDir: remoteDir, headless });
+    disposals.push(api.dispose);
+    const profiles = createProviderProfileService(remoteData.providers, remoteData.proxies, undefined, remoteRows);
+    return { api, headless, profiles, providers: new ProviderAdapter(remoteData, profiles) };
+  };
+  return { localRows, remoteRows, credentials, calls, localRuntime, headlessRuntime, appHeadless };
 }
 
 function approve(instanceId: string, accountId = ACCOUNT) {
@@ -120,6 +129,37 @@ describe("the helper on the sign-in device", () => {
     expect(f.credentials.has(OTHER_ACCOUNT)).toBe(true);
     expect(f.credentials.has(ACCOUNT)).toBe(false);
     expect(f.calls).toEqual([]);
+  });
+
+  it("uses the approved binding for saved profile activation, model discovery and test chat", async () => {
+    const model = "gpt-5.2";
+    const f = await setup((url, init) => {
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer synthetic_access_${ACCOUNT}`);
+      if (url === `${CHATGPT_PLAN_ENDPOINT}/models`) return Response.json({ models: [{ slug: model, display_name: "Plan model", visibility: "list" }] });
+      expect(url).toBe(`${CHATGPT_PLAN_ENDPOINT}/responses`);
+      const frames = [
+        { type: "response.created", response: { id: "resp_1", model, created_at: 123 } },
+        { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message" } },
+        { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "Via helper" },
+        { type: "response.completed", response: {} },
+      ];
+      return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    });
+    const { local } = f.localRuntime();
+    const { headless, profiles, providers } = await f.appHeadless();
+    const issued = await headless.issuePairing();
+    const offer = await local.connect(OWNER, { accountId: ACCOUNT, code: issued.code, forwardPort: headless.port });
+    await local.approve(OWNER, offer.attemptId, approve(offer.instanceId));
+    const profile = await profiles.saveProviderProfile({ name: "Helper", providerPreset: "openai", defaultModel: model,
+      authorization: { authKind: "chatgpt_plan", planBinding: { kind: "helper", linkId: issued.linkId } } });
+    expect(f.calls).toEqual([]);
+    expect((await profiles.activateProviderProfile(profile.id)).id).toBe(profile.id);
+    expect((await providers.fetchProviderModels(profile.id)).models.map((option) => option.id)).toEqual([model]);
+    expect(await providers.testProviderChatByProfile(profile.id, model)).toEqual({ success: true, reply: "Via helper" });
+    expect(f.calls).toEqual([`${CHATGPT_PLAN_ENDPOINT}/models`, `${CHATGPT_PLAN_ENDPOINT}/responses`]);
+    await headless.revokeLink(issued.linkId);
+    await expect(providers.testProviderChatByProfile(profile.id, model)).rejects.toMatchObject({ details: { reason: "helper_not_ready" } });
+    expect(f.calls).toHaveLength(2);
   });
 
   it("a cancelled offer never authorizes the socket or persists a registration link", async () => {

@@ -281,6 +281,8 @@ export interface OpenAiPlanInvocation {
    * outgoing body. `baseFetch` is the underlying transport (the caller's
    * proxy-aware fetch); it defaults to the ambient fetch when omitted. */
   readonly transportFetch: (accountId: string, baseFetch?: ProviderFetch) => ProviderFetch;
+  /** Only composed on the headless runtime. The local helper, not this process, materializes credentials. */
+  readonly helperTransportFetch?: (linkId: string) => ProviderFetch;
 }
 
 /** The ambient fetch as a `typeof fetch` value: Bun's fetch type requires

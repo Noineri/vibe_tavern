@@ -33,8 +33,8 @@ function helperFailure(reason: SiwcHelperFailure): Error {
 }
 
 /** A virtual fetch boundary for the SAME SDK model. No request URL, header, or HTTP envelope crosses the socket. */
-export function createSiwcHelperPlanModel(model: string, linkId: string, generate: SiwcHelperGenerate) {
-  const transportFetch: ProviderFetch = Object.assign(async (input: Parameters<ProviderFetch>[0], init?: RequestInit) => {
+export function createSiwcHelperTransportFetch(linkId: string, generate: SiwcHelperGenerate): ProviderFetch {
+  return Object.assign(async (input: Parameters<ProviderFetch>[0], init?: RequestInit) => {
     assertSiwcOwnerAdmission();
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url !== `${CHATGPT_PLAN_ENDPOINT}/responses` || init?.method !== "POST" || typeof init.body !== "string") {
@@ -79,5 +79,8 @@ export function createSiwcHelperPlanModel(model: string, linkId: string, generat
     }, { highWaterMark: STREAM_BUFFER_BYTES, size: (chunk) => chunk?.byteLength ?? 0 });
     return new Response(body, { headers: { "content-type": "text/event-stream" } });
   }, { preconnect: (_url: Parameters<ProviderFetch["preconnect"]>[0]) => undefined });
-  return createOpenAiPlanResponsesModel({ model, transportFetch });
+}
+
+export function createSiwcHelperPlanModel(model: string, linkId: string, generate: SiwcHelperGenerate) {
+  return createOpenAiPlanResponsesModel({ model, transportFetch: createSiwcHelperTransportFetch(linkId, generate) });
 }
