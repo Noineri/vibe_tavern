@@ -8,6 +8,7 @@ import {
 } from "../../../lib/provider-plan-presentation.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { ProviderOAuthAccountPicker } from "./provider-oauth-account-picker.js";
+import { ProviderOAuthAccountActions } from "./provider-oauth-account-actions.js";
 
 const hintCls = "min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 [overflow-wrap:anywhere]";
 const actionCls = "flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 py-1.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:opacity-50";
@@ -86,6 +87,17 @@ export function ProviderOAuthConnection(props: {
           {!status && (readError
             ? <div className="flex flex-col gap-1.5"><p role="alert" className={hintCls}>{t("provider_plan_unavailable")}</p><button className={actionCls} type="button" onClick={() => void refresh()}>{t("provider_plan_refresh_status")}</button></div>
             : <p role="status" className={hintCls}>{t("provider_plan_loading")}</p>)}
+          {binding && source && (
+            <ProviderOAuthAccountActions
+              key={providerPlanBindingKey(binding)}
+              binding={binding}
+              source={source}
+              canManage={status?.localAdmin === true && !readError}
+              disabled={busy}
+              refresh={refresh}
+              actionClassName={actionCls}
+            />
+          )}
           {headless && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
           {status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
           {signIn && (

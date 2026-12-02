@@ -162,7 +162,9 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
       const [accounts, links] = await Promise.all([accountOps.listAccounts(), oauth.listLinks()]);
       return {
         capabilities: PROVIDER_OAUTH_CAPABILITIES,
-        accounts,
+        accounts: await Promise.all(accounts.map(async (account) => account.readiness === "needs_sign_in" ? account : {
+          ...account, signOutImpact: await accountOps.describeSignOut(account.accountId),
+        })),
         links: links.map((row) => toLinkSummary(row, helperLocal.isConnected(row.id) &&
           accounts.some((account) => account.accountId === row.localAccountId && account.readiness === "ready"))),
       };
