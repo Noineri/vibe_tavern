@@ -7,6 +7,7 @@
 
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { extractProviderErrorMessage } from "./provider-error-message.js";
+import { classifyProviderError } from "./provider-error-classifier.js";
 import { providerError } from "../../shared/errors.js";
 import { NoOutputGeneratedError, type FinishReason, type TextStreamPart, type ToolSet } from "ai";
 import { isRecord, type ProviderResponseTrace } from "@vibe-tavern/domain";
@@ -50,8 +51,15 @@ export function createMappedStream<TOOLS extends ToolSet>(
 
       if (part.type === "error") {
         const errMsg = extractProviderErrorMessage(part.error);
-        logSendDebug("reasoning.stream-error", { chunkCount, error: errMsg, partTypes: [...partTypes].sort() });
-        throw providerError(errMsg);
+        // This walk is the LAST place the original in-band provider error
+        // exists — record its classification in the DomainError details so
+        // the classifier returns the typed category downstream (SO-37: one
+        // typed code survives the SSE road; the classifier honors a recorded
+        // `details.category`, the same convention the app-factory error body
+        // writes).
+        const category = classifyProviderError(part.error);
+        logSendDebug("reasoning.stream-error", { chunkCount, error: errMsg, category, partTypes: [...partTypes].sort() });
+        throw providerError(errMsg, { category });
       }
       if (part.type === "finish" && part.finishReason === "interrupted") {
         throw providerError("Provider response stream ended before completion");

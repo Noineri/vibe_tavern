@@ -228,7 +228,53 @@ export type ProviderErrorCategory =
 	| "aborted"
 	| "empty_response"
 	| "parse_error"
+	// ── ChatGPT plan route states (SUBSCRIPTION_OAUTH_SIWC wave 3 item 6) ──
+	// Classified by the provider's typed `subscription_sharing_*` codes and by
+	// VT's own typed SIWC failures; one code and status shape survives the
+	// pre-stream JSON, SSE (`response.failed`), and account roads. An ordinary
+	// rate limit stays `rate_limit` — a plan limit is never a transient
+	// "try again later" state.
+	| "plan_usage_limit"
+	| "plan_authorization"
+	| "plan_consent_required"
+	| "plan_ineligible"
+	| "plan_unsupported"
+	| "plan_provider_unavailable"
+	| "plan_helper_unavailable"
 	| "unknown";
+
+/**
+ * The ChatGPT plan route's recovery states, one wire code each:
+ *
+ * - `plan_usage_limit` — the ChatGPT plan usage window is exhausted
+ *   (provider `subscription_sharing_usage_limit_exceeded`, HTTP 429, or the
+ *   same code mid-stream in a `response.failed` frame). Recovery: the official
+ *   **Manage usage** action (`https://chatgpt.com/settings/usage`) — never a
+ *   guessed reset time, never an automatic retry or silent replay. Automatic
+ *   retries treat this state as terminal.
+ * - `plan_authorization` — revoked or expired authorization (provider
+ *   `subscription_sharing_invalid_user`, the token manager's
+ *   `needs_sign_in`/`terminal_grant` outcomes). Recovery: **Sign in again**
+ *   with the saved registration; do not loop OAuth.
+ * - `plan_consent_required` — a permission the user must grant deliberately:
+ *   the plan scope was never granted (identity-only credential) or background
+ *   use is not permitted for the binding. Recovery: an explicit consent
+ *   action, not an automatic re-attempt.
+ * - `plan_ineligible` — the account/workspace cannot use the plan route
+ *   (provider `subscription_sharing_user_not_eligible`). Recovery: explain;
+ *   never loop sign-in.
+ * - `plan_unsupported` — the input, capability, or route is not supported on
+ *   the plan route (provider `subscription_sharing_unsupported_capability` /
+ *   `subscription_sharing_route_not_supported`, VT's pre-request tool
+ *   refusal). Recovery: drop the offending input; never retry the same body.
+ * - `plan_provider_unavailable` — a temporary provider failure (provider
+ *   `subscription_sharing_usage_unavailable` / `subscription_sharing_user_unavailable`,
+ *   transient token outcomes). Recovery: bounded retry allowed — this is the
+ *   ONE plan state that keeps the SDK's bounded retry.
+ * - `plan_helper_unavailable` — the local-helper link is unavailable
+ *   (reserved for the wave-4 helper transport; until then only the pre-helper
+ *   gates route here). Recovery: **Reconnect helper**.
+ */
 
 // ─── Persona ───────────────────────────────────────────────────────────
 

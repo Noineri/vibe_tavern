@@ -28,6 +28,12 @@
  *    event arrives; a `response.failed` event, an incomplete response, or a
  *    stream that ends without completion is a failure — never a silent
  *    partial.
+ * 4. **Terminal plan failures halt automatic retries.** The SDK's retry
+ *    predicate keys on `APICallError.isRetryable`; a terminal plan state (a
+ *    usage limit above all) is re-thrown non-retryable before the retry can
+ *    re-fire the request — no repeated paid provider calls, no silent replay
+ *    (SO-37, wave 3 item 7). The temporary provider-failure state keeps its
+ *    bounded retry.
  *
  * Streaming calls pass through with the same option policy; the route's
  * mandatory `stream:true` is applied by the SDK's streaming path.
@@ -36,11 +42,13 @@
  */
 
 import { createOpenAI } from "@ai-sdk/openai";
+import { APICallError } from "@ai-sdk/provider";
 import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4FunctionTool, LanguageModelV4GenerateResult, LanguageModelV4ProviderTool, LanguageModelV4StreamPart, LanguageModelV4ToolChoice, LanguageModelV4Usage, SharedV4ProviderMetadata, SharedV4Warning } from "@ai-sdk/provider";
 import { CHATGPT_PLAN_ENDPOINT, PROVIDER_TYPE } from "@vibe-tavern/domain";
 import type { LanguageModel } from "ai";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
 import { ProviderExecutionError } from "./provider-execution-types.js";
+import { classifyOpenAiPlanError, OPENAI_PLAN_TERMINAL_RECOVERY_CATEGORIES } from "./provider-error-classifier.js";
 
 /** Fixed placeholder for `createOpenAI`'s required string key: the real
  * credential is materialized per request at the transport boundary, so the
@@ -58,10 +66,43 @@ export class OpenAiPlanResponsesError extends ProviderExecutionError {
   readonly reason: OpenAiPlanResponsesFailureReason;
 
   constructor(reason: OpenAiPlanResponsesFailureReason, message: string, options?: { cause?: unknown }) {
-    super(message, reason === "tool_choice_unsupported" ? "invalid_request" : "empty_response", PROVIDER_TYPE.openaiCompat, options);
+    // The plan route's own states (SO-37): a pre-request unsupported-tool
+    // refusal is the plan route's unsupported-input state; the stream
+    // failures keep their placeholder until the classifier upgrades them
+    // from the kept cause's typed code.
+    super(message, reason === "tool_choice_unsupported" ? "plan_unsupported" : "empty_response", PROVIDER_TYPE.openaiCompat, options);
     this.name = "OpenAiPlanResponsesError";
     this.reason = reason;
   }
+}
+
+/**
+ * Re-throw a failed plan model call with the TERMINAL plan failures marked
+ * non-retryable. The AI SDK's retry predicate keys on
+ * `APICallError.isRetryable === true`, and a `response.failed` frame that
+ * arrives BEFORE any output surfaces as exactly such a retryable APICallError
+ * (the provider derives a 500 for the plan-limit code), so without this mark
+ * the SDK's default two retries would silently re-fire the whole request —
+ * repeated paid provider calls a plan usage limit must never cause. The
+ * original message, status, and payload are preserved so downstream
+ * classification is unchanged; the temporary provider-failure state keeps its
+ * flag, because its prescribed recovery IS a bounded retry.
+ */
+function withoutAutomaticPlanRetry(error: unknown): unknown {
+  const category = classifyOpenAiPlanError(error);
+  if (category === undefined || !OPENAI_PLAN_TERMINAL_RECOVERY_CATEGORIES.has(category)) return error;
+  if (!APICallError.isInstance(error) || error.isRetryable !== true) return error;
+  return new APICallError({
+    message: error.message,
+    url: error.url,
+    requestBodyValues: error.requestBodyValues,
+    statusCode: error.statusCode,
+    responseHeaders: error.responseHeaders,
+    responseBody: error.responseBody,
+    data: error.data,
+    isRetryable: false,
+    cause: error,
+  });
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -266,10 +307,20 @@ export function wrapOpenAiPlanResponsesModel(inner: LanguageModelV4): LanguageMo
     provider: inner.provider,
     modelId: inner.modelId,
     supportedUrls: inner.supportedUrls,
-    doStream: (options) => inner.doStream(sanitizePlanCallOptions(options)),
+    doStream: async (options) => {
+      try {
+        return await inner.doStream(sanitizePlanCallOptions(options));
+      } catch (error) {
+        throw withoutAutomaticPlanRetry(error);
+      }
+    },
     doGenerate: async (options) => {
-      const result = await inner.doStream({ ...sanitizePlanCallOptions(options), includeRawChunks: true });
-      return aggregatePlanStream(result.stream);
+      try {
+        const result = await inner.doStream({ ...sanitizePlanCallOptions(options), includeRawChunks: true });
+        return await aggregatePlanStream(result.stream);
+      } catch (error) {
+        throw withoutAutomaticPlanRetry(error);
+      }
     },
   };
 }

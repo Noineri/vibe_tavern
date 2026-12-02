@@ -24,10 +24,12 @@
  * 7. Setup cost — no DB, no migrations, no listeners; SSE fixtures are
  *    in-memory Response bodies.
  *
- * forks: 2 — services/api/test/openai-plan-executors.test.ts (SO-32's
+ * forks: 3 — services/api/test/openai-plan-executors.test.ts (SO-32's
  * executor-level end-to-end suite forks the fetch/registry/invocation/SSE
- * fixture doubles declared here; a third occurrence must unify),
+ * fixture doubles declared here; a fourth occurrence must unify),
  * services/api/test/openai-plan-catalog.test.ts (SO-35's catalog/test-call
+ * suite reaches the same doubles through fork #1),
+ * services/api/test/openai-plan-provider-errors.test.ts (SO-37's error-road
  * suite reaches the same doubles through fork #1).
  */
 
