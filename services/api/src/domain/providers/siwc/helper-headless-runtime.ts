@@ -12,6 +12,7 @@ import { conflict, notFound } from "../../../shared/errors.js";
 import { createSiwcHelperLinks, type SiwcHelperLease, type SiwcHelperPairingOffer } from "./helper-link.js";
 import type { OpenAiPlanCatalog, OpenAiPlanCatalogFailure } from "./openai-plan-models.js";
 import { MODEL_LIST_TIMEOUT_MS } from "../provider-transport.js";
+import { assertSiwcOwnerAdmission } from "../../mobile-access/mobile-auth.js";
 
 const LISTEN_HOST = "127.0.0.1";
 const MAX_PEERS = 64;
@@ -178,11 +179,13 @@ export async function startSiwcHeadlessRuntime(opts: {
 
   const catalog: OpenAiPlanCatalog = {
     async checkBinding(binding) {
+      assertSiwcOwnerAdmission();
       if (binding.kind !== "helper") return { ready: false, reason: "needs_sign_in" };
       return new Promise((resolve) => dispatch(binding.linkId, { kind: "check" },
         () => resolve({ ready: true }), (reason) => resolve({ ready: false, reason: reason === "needs_sign_in" || reason === "permission_required" ? reason : "helper_not_ready" })));
     },
     async listModels(binding) {
+      assertSiwcOwnerAdmission();
       if (binding.kind !== "helper") return { ok: false, reason: "needs_sign_in" };
       return new Promise((resolve) => dispatch(binding.linkId, { kind: "list_models" },
         (frame) => resolve(frame.kind === "models" ? { ok: true, models: frame.models } : { ok: false, reason: "helper_not_ready" }),

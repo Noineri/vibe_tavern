@@ -48,6 +48,7 @@ import { CHATGPT_PLAN_ENDPOINT, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, 
 import type { ProviderOAuthAccountSummary } from "@vibe-tavern/api-contracts";
 import { validation, providerError } from "../../../shared/errors.js";
 import type { ProviderFetch } from "../provider-fetch-factory.js";
+import { assertSiwcOwnerAdmission } from "../../mobile-access/mobile-auth.js";
 import { MODEL_LIST_TIMEOUT_MS, type ProviderModelOption } from "../provider-transport.js";
 import type { OpenAiPlanTokenOutcome } from "./openai-plan-tokens.js";
 import type { AccountPlanCallRegistry } from "./provider-oauth-account-service.js";
@@ -200,6 +201,7 @@ export function createOpenAiPlanCatalog(deps: OpenAiPlanCatalogDeps): OpenAiPlan
    *  request. Ready resolves the NARROWED local account id; a refusal names
    *  the typed pre-request state (including an unreadable facts source). */
   async function resolveReadyAccount(binding: ProviderPlanBinding): Promise<{ ok: true; accountId: string } | { ok: false; reason: OpenAiPlanCatalogPreRequestFailure }> {
+    assertSiwcOwnerAdmission();
     if (binding.kind !== PROVIDER_PLAN_BINDING_KIND.local) return { ok: false, reason: "helper_not_ready" };
     const accountId = binding.accountId;
     let accounts: readonly ProviderOAuthAccountSummary[];

@@ -33,6 +33,7 @@ import {
   type ProviderAuthorization, type ProviderPlanBinding,
 } from "@vibe-tavern/domain";
 import type { ProviderFetch } from "../provider-fetch-factory.js";
+import { assertSiwcOwnerAdmission } from "../../mobile-access/mobile-auth.js";
 import type { OpenAiPlanTokenOutcome } from "./openai-plan-tokens.js";
 import type { AccountPlanCallRegistry } from "./provider-oauth-account-service.js";
 
@@ -242,6 +243,7 @@ export async function admitOpenAiPlanActivity(
   readConsent?: OpenAiPlanBackgroundConsentReader,
 ): Promise<void> {
   if (authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return;
+  assertSiwcOwnerAdmission();
   if (cause === "activity") return;
   const binding = authorization.planBinding;
   if (readConsent === undefined) throw new OpenAiPlanBackgroundDeniedError(binding);
@@ -357,6 +359,7 @@ export function createOpenAiPlanInvocation(deps: OpenAiPlanInvocationDeps): Open
       const transport = baseFetch ?? globalFetchSeam();
       return Object.assign(
         async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+          assertSiwcOwnerAdmission();
           // One wire policy: exactly the pinned Responses POST, nothing else.
           if (requestUrl(input) !== pinnedUrl || (init?.method ?? "GET") !== "POST") {
             throw new OpenAiPlanInvocationError("unsupported_request");

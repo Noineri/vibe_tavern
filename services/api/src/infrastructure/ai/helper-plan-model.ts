@@ -4,6 +4,7 @@ import {
 } from "@vibe-tavern/api-contracts";
 import { CHATGPT_PLAN_ENDPOINT, normalizeProviderType } from "@vibe-tavern/domain";
 import { cancelled } from "../../shared/errors.js";
+import { assertSiwcOwnerAdmission } from "../../domain/mobile-access/mobile-auth.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
 import { OpenAiPlanInvocationError, sanitizeOpenAiPlanResponsesRequest } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import { ProviderExecutionError } from "./provider-execution-types.js";
@@ -34,6 +35,7 @@ function helperFailure(reason: SiwcHelperFailure): Error {
 /** A virtual fetch boundary for the SAME SDK model. No request URL, header, or HTTP envelope crosses the socket. */
 export function createSiwcHelperPlanModel(model: string, linkId: string, generate: SiwcHelperGenerate) {
   const transportFetch: ProviderFetch = Object.assign(async (input: Parameters<ProviderFetch>[0], init?: RequestInit) => {
+    assertSiwcOwnerAdmission();
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url !== `${CHATGPT_PLAN_ENDPOINT}/responses` || init?.method !== "POST" || typeof init.body !== "string") {
       throw new OpenAiPlanInvocationError("unsupported_request");

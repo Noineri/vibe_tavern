@@ -1,5 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { existsSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { unauthorized } from "../../shared/errors.js";
 
 // ── Auth middleware ──────────────────────────────────────────────────────
 
@@ -33,10 +35,13 @@ function resolveToken(source: MobileAccessTokenSource): string | undefined {
  */
 const TRUST_PRIVATE_IPS = process.env.VIBE_TAVERN_TRUST_PRIVATE === "1";
 
+function isLoopbackPeer(remoteIp: unknown): boolean {
+	return remoteIp === "127.0.0.1" || remoteIp === "::1" || remoteIp === "::ffff:127.0.0.1";
+}
+
 function isTrustedClient(remoteIp: unknown): boolean {
 	if (typeof remoteIp !== "string") return false;
-	// Loopback — always trusted (real local access from the same machine).
-	if (remoteIp === "127.0.0.1" || remoteIp === "::1" || remoteIp === "::ffff:127.0.0.1") return true;
+	if (isLoopbackPeer(remoteIp)) return true;
 
 	if (!TRUST_PRIVATE_IPS) return false;
 
@@ -68,6 +73,15 @@ function extractBearerToken(value: string | undefined): string | undefined {
 	return match?.[1]?.trim();
 }
 
+const siwcOwnerAdmission = new AsyncLocalStorage<() => boolean>();
+
+/** Internal runtime work still goes through binding and background-consent checks.
+ * Request-originated work retains the real owner's admission even across async run dispatch. */
+export function assertSiwcOwnerAdmission(): void {
+	const isOwner = siwcOwnerAdmission.getStore();
+	if (isOwner && !isOwner()) throw unauthorized("ChatGPT plan use requires local access or the current Mobile Access authorization header.");
+}
+
 /** Creates conditional mobile/LAN auth middleware.
  *  Loopback connections are always allowed.
  *  Remote /api/* requests must provide the current Bearer token or ?token= query param.
@@ -75,30 +89,30 @@ function extractBearerToken(value: string | undefined): string | undefined {
  */
 export function createMobileAuthMiddleware(options: MobileAuthOptions): MiddlewareHandler {
 	return async (c, next) => {
-		// Skip auth for loopback connections (real TCP remote IP from Bun)
 		const remoteIp = c.get("remoteIp");
-		if (isTrustedClient(remoteIp)) {
-			return await next();
-		}
-
-		const path = new URL(c.req.url).pathname;
+		const url = new URL(c.req.url);
+		const path = url.pathname;
 		const method = c.req.method.toUpperCase();
+		const headerToken = extractBearerToken(c.req.header("Authorization"));
+		const directLocal = isLoopbackPeer(remoteIp) && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
+			![...c.req.raw.headers.keys()].some((name) => name === "forwarded" || name.startsWith("x-forwarded-"));
+		const nextWithOwner = () => siwcOwnerAdmission.run(() => directLocal ||
+			(headerToken !== undefined && headerToken === resolveToken(options.token)), next);
+		if (isTrustedClient(remoteIp)) return path.startsWith("/api/") ? await nextWithOwner() : await next();
 
 		// Only protect /api/* routes, except public asset reads.
-		if (!path.startsWith("/api/") || isPublicAssetRead(path, method)) {
-			return await next();
-		}
+		if (!path.startsWith("/api/")) return await next();
+		if (isPublicAssetRead(path, method)) return await nextWithOwner();
 
 		const token = resolveToken(options.token);
 		if (!token) {
 			if (options.enforceWhenTokenMissing) {
 				return c.json({ error: { kind: "Unauthorized", message: "Mobile access is disabled" } }, 401);
 			}
-			return await next();
+			return await nextWithOwner();
 		}
 
-		// Check Authorization header first, then ?token= query param.
-		const headerToken = extractBearerToken(c.req.header("Authorization"));
+		// The legacy query token remains available for non-plan features.
 		const queryToken = c.req.query("token");
 		const providedToken = headerToken || queryToken;
 
@@ -106,7 +120,7 @@ export function createMobileAuthMiddleware(options: MobileAuthOptions): Middlewa
 			return c.json({ error: { kind: "Unauthorized", message: "Invalid or missing token" } }, 401);
 		}
 
-		return await next();
+		return await nextWithOwner();
 	};
 }
 
