@@ -10,22 +10,13 @@ import {
 	type ProviderQuotaWindowResetEvent,
 	type StoredProviderProfileRecord,
 } from "@vibe-tavern/domain";
-import { QuotaService } from "../src/domain/quota/quota-service.js";
-import type { ProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
-import { strictTestDouble } from "./strict-test-double.js";
+import { QuotaService, type QuotaServiceDeps } from "../src/domain/quota/quota-service.js";
 import { makeProviderProfileRow } from "./copilot-test-builders.js";
 
 const FIXTURES = join(import.meta.dir, "fixtures", "quota");
 
-/**
- * The service only ever calls `getProviderProfile`. A narrow stub keeps the
- * test honest about that instead of dragging the whole profile service in.
- */
-function profileServiceFor(profiles: Map<string, StoredProviderProfileRecord>): ProviderProfileService {
-	return strictTestDouble<ProviderProfileService>(
-		{ getProviderProfile: async (id: string) => profiles.get(id) ?? null },
-		"ProviderProfileService (quota-service)",
-	);
+function profileServiceFor(profiles: Map<string, StoredProviderProfileRecord>): QuotaServiceDeps["profiles"] {
+	return { getProviderProfileForQuota: async (id) => profiles.get(id) ?? null };
 }
 
 async function zaiBody(usedFraction: number, resetsAtMs: number): Promise<string> {

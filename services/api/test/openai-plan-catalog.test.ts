@@ -55,11 +55,13 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bu
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import type { ProviderOAuthAccountSummary } from "@vibe-tavern/api-contracts";
-import { ProviderOAuthStore, ProviderStore, ProxyStore, createDb, createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
+import { ProviderOAuthStore, ProviderStore, ProxyStore, QuotaStore, createDb, createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import {
   CHATGPT_PLAN_ENDPOINT,
   COAUTHOR_TRANSPORT,
+  EventBus,
   GENERATION_MODE,
   MODEL_FAVORITE_SCOPE,
   PROVIDER_AUTH_KIND,
@@ -71,6 +73,8 @@ import {
 } from "@vibe-tavern/domain";
 import { ProviderAdapter } from "../src/api/adapters/provider-adapter.js";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
+import { createProviderRoutes } from "../src/api/routes/provider.js";
+import { QuotaService } from "../src/domain/quota/quota-service.js";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
 import * as transport from "../src/domain/providers/provider-fetch-factory.js";
@@ -280,13 +284,21 @@ afterAll(() => {
   setActiveOpenAiPlanCatalog(catalogSeamSnapshot);
 });
 
+async function makeProviderWorld() {
+  const db = await createDb(":memory:");
+  const providers = new ProviderStore(db);
+  const oauth = new ProviderOAuthStore(db);
+  const events = new EventBus();
+  const service = createProviderProfileService(providers, new ProxyStore(db), events, oauth);
+  const adapter = new ProviderAdapter(strictTestDouble<StoreContainer>({ providers }, "ProviderAdapter stores (plan catalog)"), service);
+  return { providers, service, adapter, events, oauth, quota: new QuotaStore(db) };
+}
+
 /** A saved plan profile in a real :memory: store with the real service, the
  *  real orchestrator, and the real adapter over it. */
 async function makePlanWorld(profileOver: Partial<StoredProviderProfileRecord> = {}) {
-  const db = await createDb(":memory:");
-  const providers = new ProviderStore(db);
-  const service = createProviderProfileService(providers, new ProxyStore(db));
-  const profile = await providers.create({
+  const world = await makeProviderWorld();
+  const profile = await world.providers.create({
     name: "Plan profile",
     providerPreset: "openai",
     endpoint: CHATGPT_PLAN_ENDPOINT,
@@ -297,9 +309,7 @@ async function makePlanWorld(profileOver: Partial<StoredProviderProfileRecord> =
     ...profileOver,
     authorization: { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding: LOCAL_BINDING },
   });
-  const orchestrator = new ProviderOrchestrator(service);
-  const adapter = new ProviderAdapter(strictTestDouble<StoreContainer>({ providers }, "ProviderAdapter stores (plan catalog)"), service);
-  return { providers, service, orchestrator, adapter, profileId: profile.id };
+  return { ...world, orchestrator: new ProviderOrchestrator(world.service), profileId: profile.id };
 }
 
 /** Build the double catalog AND install it on the process seam. */
@@ -552,10 +562,14 @@ describe("the provider test call on a saved plan profile", () => {
     expect(requests).toEqual([]);
   });
 
-  it("a ready profile's test chat rides the pinned Responses POST of the selected route and reports the reply", async () => {
+  it("saves a plan profile and model with quota running, then returns its Test: Hi reply through pinned Responses", async () => {
     const { fetch, requests } = makeRecordingFetch(() => sseResponse([RESPONSE_CREATED, OUTPUT_ITEM_ADDED, textDelta("Plan hello."), RESPONSE_COMPLETED]));
     resolveTransportWith(fetch);
-    const { adapter, profileId } = await makePlanWorld();
+    const { adapter, service, events, oauth, quota } = await makeProviderWorld();
+    await oauth.saveRegistration({
+      id: ACCOUNT_ID, issuer: "https://issuer.example.test", subject: "catalog_test_subject",
+      clientId: "catalog_test_client", displayLabel: READY_FACT.displayLabel, email: READY_FACT.email,
+    });
     installCatalog(fetch);
     // The test call constructs the model through resolveModel, which reads
     // the SO-31 invocation seam; install a real invocation over the same
@@ -564,14 +578,37 @@ describe("the provider test call on a saved plan profile", () => {
       getAccessToken: async () => ({ ok: true, accessToken: SYNTHETIC_TOKEN }),
     }));
 
-    const result = await adapter.testProviderChatByProfile(profileId, PLAN_MODEL, COAUTHOR_TRANSPORT.responses);
-    expect(result.success).toBe(true);
-    if (!result.success) return;
-    expect(result.reply).toContain("Plan hello.");
-    expect(requests).toHaveLength(1);
-    expect(requests[0].url).toBe(`${CHATGPT_PLAN_ENDPOINT}/responses`);
-    expect(requests[0].method).toBe("POST");
-    expect(requests[0].headers.get("authorization")).toBe(`Bearer ${SYNTHETIC_TOKEN}`);
+    const app = createProviderRoutes(adapter);
+    const quotaService = new QuotaService({ quota, profiles: service, events });
+    const send = (method: "POST" | "PATCH", path: string, body: object) => app.request(path, {
+      method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    try {
+      await quotaService.start();
+      const created = await send("POST", "/api/providers", {
+        name: "Plan profile", providerPreset: "openai", endpoint: CHATGPT_PLAN_ENDPOINT,
+        authorization: { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding: LOCAL_BINDING },
+      });
+      expect(created.status).toBe(200);
+      const { id } = z.object({ id: z.string().min(1) }).parse(await created.json());
+      const path = `/api/providers/${id}`;
+
+      const saved = await send("PATCH", path, { defaultModel: PLAN_MODEL });
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ defaultModel: PLAN_MODEL, hasStoredApiKey: false });
+
+      const tested = await send("POST", `${path}/test-chat`, { model: PLAN_MODEL });
+      expect(tested.status).toBe(200);
+      expect(await tested.json()).toEqual({ success: true, reply: "Plan hello." });
+      expect(quotaService.pendingTimerCount).toBe(0);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].url).toBe(`${CHATGPT_PLAN_ENDPOINT}/responses`);
+      expect(requests[0].method).toBe("POST");
+      expect(requests[0].headers.get("authorization")).toBe(`Bearer ${SYNTHETIC_TOKEN}`);
+      expect(JSON.parse(requests[0].bodyText ?? "null")).toMatchObject({ model: PLAN_MODEL, store: false, stream: true });
+    } finally {
+      quotaService.stop();
+    }
   });
 
   it("the saved-profile connection probe refuses a not-ready binding with the typed state, zero requests", async () => {

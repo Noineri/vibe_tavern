@@ -29,6 +29,8 @@ export interface ProviderProfileService {
     patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
+  /** Key quota does not apply to plan profiles, even with a dormant API key. */
+  getProviderProfileForQuota(id: string): Promise<StoredProviderProfileRecord | null>;
   /** SO-36 (wave 3 item 4): resolve a profile for a caller that names its
    *  activity cause. Identical to `getProviderProfile` for API-key profiles;
    *  a plan profile is resolved without the key-transport guard and admitted
@@ -391,6 +393,11 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       const profile = await providers.getById(id);
       if (profile) assertApiKeyTransportAvailable(profile);
       return profile;
+    },
+
+    getProviderProfileForQuota: async (id) => {
+      const profile = await providers.getById(id);
+      return profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? null : profile;
     },
 
     getProviderProfileForActivity: async (id, cause) => {

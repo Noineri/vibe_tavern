@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
-import { createDb, ProxyStore, QuotaStore, ProviderStore, type AppDb } from "@vibe-tavern/db";
+import { createDb, ProviderOAuthStore, ProxyStore, QuotaStore, ProviderStore, type AppDb } from "@vibe-tavern/db";
 import {
 	EventBus,
+	PROVIDER_AUTH_KIND,
+	PROVIDER_PLAN_BINDING_KIND,
 	PROVIDER_QUOTA_KIND,
 	PROVIDER_QUOTA_WINDOW_KIND,
 	type WindowedProviderQuotaSnapshot,
@@ -34,6 +36,7 @@ describe("quota resync on provider profile lifecycle", () => {
 	let db: AppDb;
 	let quota: QuotaStore;
 	let providers: ProviderStore;
+	let oauth: ProviderOAuthStore;
 	let events: EventBus;
 	let service: QuotaService;
 	let profileService: ReturnType<typeof createProviderProfileService>;
@@ -45,10 +48,11 @@ describe("quota resync on provider profile lifecycle", () => {
 		db = await createDb(":memory:");
 		quota = new QuotaStore(db);
 		providers = new ProviderStore(db);
+		oauth = new ProviderOAuthStore(db);
 		events = new EventBus();
 		fetchCalls = [];
 
-		profileService = createProviderProfileService(providers, new ProxyStore(db), events);
+		profileService = createProviderProfileService(providers, new ProxyStore(db), events, oauth);
 		service = new QuotaService({
 			quota,
 			profiles: profileService,
@@ -179,6 +183,38 @@ describe("quota resync on provider profile lifecycle", () => {
 			kind: PROVIDER_QUOTA_KIND.none,
 		});
 		expect(service.pendingTimerCount).toBe(0);
+	});
+
+	test("switching to ChatGPT plan keeps the previous API-key quota dormant, including after restart", async () => {
+		const accountId = "quota_plan_account";
+		await oauth.saveRegistration({
+			id: accountId, issuer: "https://issuer.example.test", clientId: "quota_plan_client",
+			subject: "quota_plan_subject", displayLabel: "Quota test account", email: null,
+		});
+		expect(service.pendingTimerCount).toBe(1);
+		await profileService.updateProviderProfile(profileId, {
+			providerPreset: "openai",
+			authorization: { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding: { kind: PROVIDER_PLAN_BINDING_KIND.local, accountId } },
+		});
+		await settle();
+
+		expect(service.pendingTimerCount).toBe(0);
+		await expect(service.resyncProfile(profileId)).resolves.toBeUndefined();
+		expect((await quota.getSettings(profileId))?.config).toEqual(WINDOWED_CONFIG);
+		expect((await quota.getSnapshot(profileId))?.snapshot).toEqual(snapshotFor(profileId));
+		expect(await quota.listEvents(profileId)).toHaveLength(1);
+		await expect(profileService.getProviderProfile(profileId)).rejects.toMatchObject({
+			details: { code: "chatgpt-plan-not-ready" },
+		});
+
+		service.stop();
+		await service.start();
+		jest.advanceTimersByTime(0);
+		await settle();
+
+		expect(service.pendingTimerCount).toBe(0);
+		expect(fetchCalls).toEqual([]);
+		expect((await quota.getSnapshot(profileId))?.snapshot).toEqual(snapshotFor(profileId));
 	});
 
 	test("stop() unsubscribes — a later edit does not resurrect polling", async () => {

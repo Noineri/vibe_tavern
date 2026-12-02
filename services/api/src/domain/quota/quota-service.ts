@@ -70,7 +70,7 @@ export interface QuotaProfileChange {
 
 export interface QuotaServiceDeps {
 	readonly quota: QuotaStore;
-	readonly profiles: ProviderProfileService;
+	readonly profiles: Pick<ProviderProfileService, "getProviderProfileForQuota">;
 	readonly events: EventBus;
 	/** Proxy-aware transport resolution. Injectable so tests never touch the network. */
 	readonly resolveFetch?: (profile: StoredProviderProfileRecord) => Promise<ProviderFetch | undefined>;
@@ -93,15 +93,16 @@ export class QuotaService {
 
 		// Profile edits reach us as a domain event, never as a call from the
 		// providers module — that module must not know quota exists.
+		// Return the resync promise so the event bus owns any rejection.
 		this.lifecycle?.();
-		this.lifecycle = this.deps.events.on("provider.profile.changed", (event) => {
-			void this.resyncProfile(event.profileId, {
+		this.lifecycle = this.deps.events.on("provider.profile.changed", (event) =>
+			this.resyncProfile(event.profileId, {
 				presetChanged: event.presetChanged,
 				endpointChanged: event.endpointChanged,
 				apiKeyChanged: event.apiKeyChanged,
 				deleted: event.changeKind === PROVIDER_PROFILE_CHANGE_KIND.delete,
-			});
-		});
+			}),
+		);
 
 		const settings = await this.deps.quota.listSettings();
 		for (const record of settings) {
@@ -138,7 +139,7 @@ export class QuotaService {
 		this.cancel(profileId);
 		if (change.deleted) return;
 
-		const profile = await this.deps.profiles.getProviderProfile(profileId);
+		const profile = await this.deps.profiles.getProviderProfileForQuota(profileId);
 		if (!profile) return;
 
 		const capability = resolveQuotaAdapter(profile.providerPreset, profile.endpoint);
@@ -176,7 +177,7 @@ export class QuotaService {
 			this.timers.delete(profileId);
 			// The .catch is load-bearing: pollProfile's internal try/catch covers
 			// only the fetch/apply phase, and its pre-try store calls
-			// (getProviderProfile / getSettings / the no-capability snapshot
+			// (profile lookup / getSettings / the no-capability snapshot
 			// upsert) can reject too — a transient SQLITE_BUSY escaped exactly
 			// this way on 2026-08-21 and the unhandled rejection killed the whole
 			// server process. A poll failure is logged, never fatal.
@@ -214,7 +215,7 @@ export class QuotaService {
 	private async pollProfile(profileId: string): Promise<void> {
 		if (!this.running) return;
 
-		const profile = await this.deps.profiles.getProviderProfile(profileId);
+		const profile = await this.deps.profiles.getProviderProfileForQuota(profileId);
 		if (!profile) {
 			this.cancel(profileId);
 			return;
