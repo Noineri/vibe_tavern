@@ -22,6 +22,23 @@ export const siwcHeadlessPairingSchema = z.strictObject({
 });
 export type SiwcHeadlessPairing = z.infer<typeof siwcHeadlessPairingSchema>;
 
+export const siwcLocalHelperConnectSchema = z.strictObject({
+  accountId: id, code: siwcHelperCodeSchema, forwardPort: siwcHelperPortSchema, linkId: id.optional(),
+});
+export const siwcHelperAttemptParamsSchema = z.strictObject({ attemptId: id });
+export const siwcLocalHelperOfferSchema = siwcHelperAttemptParamsSchema.extend({
+  linkId: id, instanceId: id, displayLabel: label, expiresAt: until,
+});
+export const siwcLocalHelperApprovalSchema = z.strictObject({
+  accountId: id, instanceId: id, allowPromptTransfer: z.literal(true),
+});
+export const siwcLocalHelperConnectedSchema = z.strictObject({ linkId: id, connected: z.literal(true) });
+export const siwcLocalHelperCancelledSchema = z.strictObject({ cancelled: z.literal(true) });
+export type SiwcLocalHelperConnect = z.infer<typeof siwcLocalHelperConnectSchema>;
+export type SiwcLocalHelperOffer = z.infer<typeof siwcLocalHelperOfferSchema>;
+export type SiwcLocalHelperApproval = z.infer<typeof siwcLocalHelperApprovalSchema>;
+export type SiwcLocalHelperConnected = z.infer<typeof siwcLocalHelperConnectedSchema>;
+
 const text = z.string();
 const jsonObject = z.record(z.string(), z.json());
 const model = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/);

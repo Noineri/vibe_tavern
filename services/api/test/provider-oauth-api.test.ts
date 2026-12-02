@@ -304,7 +304,7 @@ describe("provider oauth routes — sanitized status", () => {
     const accountId = await seedRegistration(h);
     await h.oauth.saveLink({ id: `link_${crypto.randomUUID()}`, alias: "Private VT", remoteInstanceId: "owner_instance", localAccountId: accountId });
     const status = providerOAuthStatusSchema.parse(await (await loopback(h, "/api/providers/oauth/openai/status")).json());
-    expect(status.capabilities).toEqual({ directSignIn: true, localHelper: false, headlessPairing: false });
+    expect(status.capabilities).toEqual({ directSignIn: true, localHelper: true, headlessPairing: false });
     expect(status.accounts).toEqual([{
       accountId, displayLabel: "Private account", email: EMAIL,
       readiness: "needs_sign_in", backgroundConsent: false, welcomeAcknowledged: false,

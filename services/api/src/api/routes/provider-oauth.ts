@@ -134,8 +134,22 @@ export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
       return c.json(await runtime.helperHeadless.issuePairing(c.req.valid("json").linkId));
     })
     .post(`${OAUTH_ROOT}/helper/links/:linkId/revoke`, requirePrivateHelperAdmin, zValidator("param", schemas.siwcHelperLinkParamsSchema), zValidator("json", schemas.providerOAuthEmptyRequestSchema), async (c) => {
-      if (!runtime.helperHeadless) return c.notFound();
-      await runtime.helperHeadless.revokeLink(c.req.valid("param").linkId);
+      const helper = runtime.helperHeadless ?? runtime.helperLocal;
+      if (!helper) return c.notFound();
+      await helper.revokeLink(c.req.valid("param").linkId);
       return c.json(schemas.siwcHelperRevokedSchema.parse({ revoked: true }));
+    })
+    .post(`${OAUTH_ROOT}/helper/connect`, requirePrivateHelperAdmin, zValidator("json", schemas.siwcLocalHelperConnectSchema), async (c) => {
+      if (!runtime.helperLocal) return c.notFound();
+      return c.json(await runtime.helperLocal.connect(requireSessionOwner(c), c.req.valid("json"), c.req.raw.signal));
+    })
+    .post(`${OAUTH_ROOT}/helper/attempts/:attemptId/approve`, requirePrivateHelperAdmin, zValidator("param", schemas.siwcHelperAttemptParamsSchema), zValidator("json", schemas.siwcLocalHelperApprovalSchema), async (c) => {
+      if (!runtime.helperLocal) return c.notFound();
+      return c.json(await runtime.helperLocal.approve(requireSessionOwner(c), c.req.valid("param").attemptId, c.req.valid("json")));
+    })
+    .post(`${OAUTH_ROOT}/helper/attempts/:attemptId/cancel`, requirePrivateHelperAdmin, zValidator("param", schemas.siwcHelperAttemptParamsSchema), zValidator("json", schemas.providerOAuthEmptyRequestSchema), async (c) => {
+      if (!runtime.helperLocal) return c.notFound();
+      await runtime.helperLocal.cancel(requireSessionOwner(c), c.req.valid("param").attemptId);
+      return c.json(schemas.siwcLocalHelperCancelledSchema.parse({ cancelled: true }));
     });
 }

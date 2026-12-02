@@ -14,6 +14,7 @@ import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "..
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
 import type { SiwcHeadlessRuntime } from "../../domain/providers/siwc/helper-headless-runtime.js";
+import { createSiwcLocalHelper } from "../../domain/providers/siwc/helper-local-runtime.js";
 
 /**
  * The SO-24 composition of the ChatGPT-plan sign-in slice: this adapter owns
@@ -31,9 +32,7 @@ import type { SiwcHeadlessRuntime } from "../../domain/providers/siwc/helper-hea
  * signed-in marking, and the display-label/consent summary the terminal
  * status reports) and the store-backed projections for the sanitized status.
  *
- * Fixed capability derivation (one place): direct sign-in ships with this
- * slice; the local-helper and headless-pairing capabilities stay false until
- * wave 4's helper link exists.
+ * The sign-in device and headless role advertise only the capabilities they compose.
  */
 export interface ProviderOAuthAdapterDeps {
   readonly stores: StoreContainer;
@@ -112,10 +111,12 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
         && row.authorization.planBinding.kind === "local"
         && row.authorization.planBinding.accountId === accountId).length;
     },
-    // Helper links do not exist until wave 4; the count reads the same store
-    // the sanitized status projects so the warning number is never invented.
     countAccountLinks: async (accountId) => (await oauth.listLinks())
       .filter((row) => row.localAccountId === accountId && row.revokedAt === null).length,
+  });
+  const helperLocal = createSiwcLocalHelper({
+    dataDir: deps.dataDir, oauth, listAccounts: accountOps.listAccounts,
+    calls: accountOps.calls, runAccountExclusive: tokens.runExclusively,
   });
 
   // SO-32: this is the ONE process plan transport. The invocation seam keeps
@@ -147,7 +148,9 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
   setActiveOpenAiPlanCatalog(planCatalog);
 
   return {
+    helperLocal,
     dispose: () => {
+      helperLocal.close();
       if (getActiveOpenAiPlanInvocation() === planInvocation) setActiveOpenAiPlanInvocation(undefined);
       if (getActiveOpenAiPlanCatalog() === planCatalog) setActiveOpenAiPlanCatalog(undefined);
       return flows.closeAll();
@@ -157,7 +160,8 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
       return {
         capabilities: PROVIDER_OAUTH_CAPABILITIES,
         accounts,
-        links: links.map(toLinkSummary),
+        links: links.map((row) => toLinkSummary(row, helperLocal.isConnected(row.id) &&
+          accounts.some((account) => account.accountId === row.localAccountId && account.readiness === "ready"))),
       };
     },
     startLogin: (owner, accountId) => flows.startSignIn({ owner, accountId }).catch(fail),
@@ -226,7 +230,7 @@ function createHeadlessOAuthAdapter(helper: SiwcHeadlessRuntime): ProviderOAuthA
 /** The capability surface of the sign-in device (adapter-owned). */
 const PROVIDER_OAUTH_CAPABILITIES: ProviderOAuthStatus["capabilities"] = {
   directSignIn: true,
-  localHelper: false,
+  localHelper: true,
   headlessPairing: false,
 };
 
@@ -243,11 +247,11 @@ function globalFetchSeam(): typeof fetch {
 
 /** The sanitized helper-link projection: alias as the display label, the
  * store's revocation marker as readiness, and the consent marker as stored. */
-function toLinkSummary(row: ProviderOAuthLink): ProviderOAuthLinkSummary {
+function toLinkSummary(row: ProviderOAuthLink, connected: boolean): ProviderOAuthLinkSummary {
   return {
     linkId: row.id,
     displayLabel: row.alias,
-    readiness: row.revokedAt === null ? "helper_offline" : "helper_revoked",
+    readiness: row.revokedAt !== null ? "helper_revoked" : connected ? "ready" : "helper_offline",
     backgroundConsent: row.backgroundConsentAt !== null,
   };
 }

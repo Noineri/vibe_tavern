@@ -236,6 +236,9 @@ export {
   decodeSiwcHelperFrame, siwcHelperPortSchema, siwcHelperCodeSchema,
   siwcHeadlessPairingRequestSchema, siwcHeadlessPairingSchema, siwcHelperLinkParamsSchema, siwcHelperRevokedSchema,
   type SiwcHeadlessPairing,
+  siwcLocalHelperConnectSchema, siwcHelperAttemptParamsSchema, siwcLocalHelperOfferSchema,
+  siwcLocalHelperApprovalSchema, siwcLocalHelperConnectedSchema, siwcLocalHelperCancelledSchema,
+  type SiwcLocalHelperConnect, type SiwcLocalHelperOffer, type SiwcLocalHelperApproval, type SiwcLocalHelperConnected,
   siwcHelperCommandSchema, siwcHelperEventSchema, siwcHelperResponsesBodySchema, siwcHelperResponseEventSchema,
   type SiwcHelperCommand, type SiwcHelperEvent, type SiwcHelperResponsesBody, type SiwcHelperFailure, type SiwcHelperResponseEvent,
 } from "./provider-helper-schema.js";

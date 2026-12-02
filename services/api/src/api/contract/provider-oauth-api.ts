@@ -1,6 +1,7 @@
 import type {
   ProviderOAuthBackgroundConsent, ProviderOAuthFlowStatus, ProviderOAuthLoginResponse,
   ProviderOAuthSignOutResponse, ProviderOAuthStatus, ProviderOAuthWelcomeResponse, SiwcHeadlessPairing,
+  SiwcLocalHelperApproval, SiwcLocalHelperConnected, SiwcLocalHelperConnect, SiwcLocalHelperOffer,
 } from "@vibe-tavern/api-contracts";
 
 /**
@@ -39,6 +40,13 @@ export interface ProviderOAuthRuntimeApi {
   /** Only present on a runtime explicitly started with the private headless port. */
   readonly helperHeadless?: {
     issuePairing(linkId?: string): Promise<SiwcHeadlessPairing>;
+    revokeLink(linkId: string): Promise<void>;
+  };
+  /** The sign-in device opens the private forward and asks for separate local consent. */
+  readonly helperLocal?: {
+    connect(owner: string, input: SiwcLocalHelperConnect, signal?: AbortSignal): Promise<SiwcLocalHelperOffer>;
+    approve(owner: string, attemptId: string, input: SiwcLocalHelperApproval): Promise<SiwcLocalHelperConnected>;
+    cancel(owner: string, attemptId: string): Promise<void>;
     revokeLink(linkId: string): Promise<void>;
   };
   /** The sanitized overview: fixed capabilities plus the saved accounts and
