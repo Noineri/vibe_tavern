@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import type { AgentThreadOwner } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, type AgentThreadOwner } from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
 import {
   agentOwnerKey,
@@ -135,8 +135,17 @@ export function useAgentModelBinding(
   // first available model. A dangling model id falls through to the default.
   const savedModelName = saved?.modelName ?? null;
   const hookModelName = hookFallback?.modelName ?? null;
+  const selectedProvider = profiles.find((profile) => profile.id === providerProfileId);
+  const planProvider = selectedProvider?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? selectedProvider : null;
+  // Plan catalog membership is not authority to replace a saved model. The
+  // profile default is itself an explicitly configured model, not row zero.
+  const restoredPlanModel = planProvider ? (
+    providerSourceRef.current === "saved" && savedProviderId === planProvider.id ? savedModelName
+      : providerSourceRef.current === "hook" && hookFallback?.providerProfileId === planProvider.id ? hookModelName
+      : null
+  ) ?? planProvider.defaultModel ?? undefined : undefined;
   useEffect(() => {
-    if (model !== undefined) return;
+    if (model !== undefined || planProvider) return;
     if (
       providerSourceRef.current === "saved" &&
       savedModelName &&
@@ -155,7 +164,7 @@ export function useAgentModelBinding(
     }
     const first = models[0];
     if (first) setModel(first.id);
-  }, [models, model, savedModelName, hookModelName]);
+  }, [models, model, savedModelName, hookModelName, planProvider]);
 
   const handleProviderChange = useCallback(
     (profileId: string, nextModel?: string) => {
@@ -204,6 +213,9 @@ export function useAgentModelBinding(
   const { models: ownProviderModels } = useProviderModels(ownModel?.providerProfileId ?? null);
 
   const ownModelActive = ownModel !== null && ownProfileId !== null;
+  const ownProvider = profiles.find((profile) => profile.id === ownModel?.providerProfileId);
+  const ownDefaultModel = ownProvider?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+    ? ownProvider.defaultModel ?? undefined : ownProviderModels[0]?.id;
 
   // A pill change while an own model is active writes THE PROFILE's model
   // (PUT — P5), never the kind binding: every chat the profile answers in
@@ -240,7 +252,7 @@ export function useAgentModelBinding(
 
   return {
     providerProfileId: ownModelActive ? ownModel.providerProfileId : providerProfileId,
-    model: ownModelActive ? (ownModel.modelName ?? ownProviderModels[0]?.id) : model,
+    model: ownModelActive ? (ownModel.modelName ?? ownDefaultModel) : model ?? restoredPlanModel,
     models: ownModelActive ? ownProviderModels : models,
     handleProviderChange: ownModelActive ? handleOwnProviderChange : handleProviderChange,
     ownModelCaption,

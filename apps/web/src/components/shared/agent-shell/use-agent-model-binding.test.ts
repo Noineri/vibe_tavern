@@ -290,6 +290,20 @@ describe("use-agent-model-binding — saved pair and fallback (SC-0e)", () => {
 	});
 });
 
+it("restores an explicitly saved plan model even when the model cache has only a different model", () => {
+	seedStores({ [DR8_CHAT_KIND]: kindEntry(DR8_CHAT_KIND, "p2", "kept-plan-model") });
+	useProviderDataStore.setState({ profiles: PROFILES.map((profile) => profile.id === "p2" ? {
+		...profile, defaultModel: "profile-default", authorization: {
+			authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: "exact_account" },
+			displayLabel: "Exact account", email: null, readiness: "ready",
+		},
+	} : profile) });
+	const { result } = renderHook(() => useAgentModelBinding(DR8_CHAT_KIND, dr8ChatOwner));
+	expect(result.current.providerProfileId).toBe("p2");
+	expect(result.current.model).toBe("kept-plan-model");
+	expect(capturedCalls).toEqual([]);
+});
+
 describe("use-agent-model-binding — independence (SC-0e)", () => {
 	it("changing one assistant never changes the other", async () => {
 		seedStores({

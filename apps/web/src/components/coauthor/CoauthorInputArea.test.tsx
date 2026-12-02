@@ -31,6 +31,7 @@ import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import { wireCharacter, wireChat, wireProviderProfile, wireUiSettings } from "../../../test/wire-fixtures.js";
 import { brandId, type Attachment, type MessageId, type ChatId, type ChatBranchId, type CharacterId } from "@vibe-tavern/domain";
 import type { AppMessage } from "../../api/types.js";
+import type { DetachedWindowAPI } from "happy-dom";
 
 useDomEnv();
 
@@ -45,6 +46,7 @@ import { useProviderStore } from "../../stores/provider-store.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
+const providerApi = await import("../../api/provider-api.js");
 const assets = await import("../../api/asset-api.js");
 const imageRoutes = await import("../../api/image-route-api.js");
 const voiceMap = await import("../../lib/tts/voice-map-data.js");
@@ -56,9 +58,12 @@ const { default: userEvent } = await import("@testing-library/user-event");
 // no paths, sleeps, real i18n init, network or DB setup in the added cases.
 const initial = { chat: useChatStore.getState(), provider: useProviderStore.getState(), snapshot: useSnapshotStore.getState(), data: useProviderDataStore.getState(), bootstrap: useBootstrapStore.getState() };
 const spies: Array<{ mockRestore(): void }> = [];
+const browser = window as typeof window & { happyDOM: DetachedWindowAPI };
+const initialWidth = window.innerWidth;
 function restore() {
   cleanup?.();
   for (const spy of spies.splice(0)) spy.mockRestore();
+  browser.happyDOM.setWindowSize({ width: initialWidth });
   useChatStore.setState(initial.chat, true);
   useProviderStore.setState(initial.provider, true);
   useSnapshotStore.setState(initial.snapshot, true);
@@ -212,6 +217,36 @@ describe("CoauthorInputArea", () => {
 		await act(async () => { await new Promise((resolve) => setTimeout(resolve)); });
 	});
 });
+
+for (const width of [1280, 320]) {
+  it(`shows the Co-Author binding's plan status, not the RP active profile, at width ${width}`, async () => {
+    seedReady();
+    browser.happyDOM.setWindowSize({ width });
+    const rp = wireProviderProfile({ id: "rp_plan", isActive: true, defaultModel: "rp-model", authorization: {
+      authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: "rp_account" }, displayLabel: "RP account", email: null, readiness: "ready",
+    } });
+    const author = wireProviderProfile({ id: "p1", defaultModel: "author-model", authorization: {
+      authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: "author_account" }, displayLabel: "Author account", email: null, readiness: "ready",
+    } });
+    useProviderDataStore.getState().setProfiles([rp, author]);
+    const read = spyOn(providerApi, "getProviderOAuthStatus").mockResolvedValue({
+      capabilities: { directSignIn: true, localHelper: true, headlessPairing: false }, accounts: [
+        { accountId: "rp_account", displayLabel: "RP account", email: null, readiness: "ready", backgroundConsent: false, welcomeAcknowledged: true },
+        { accountId: "author_account", displayLabel: "Author account", email: null, readiness: "needs_sign_in", backgroundConsent: false, welcomeAcknowledged: true },
+      ], links: [],
+    });
+    spies.push(read);
+    const view = render(<CoauthorInputArea />);
+    expect(await view.findByText("provider_plan_needs_sign_in")).toBeDefined();
+    expect(view.queryByText("provider_plan_using")).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    act(() => useProviderDataStore.getState().setProfiles([rp, {
+      ...author, authorization: { authKind: "api_key" }, cachedModels: { cachedAt: "2026-01-01T00:00:00.000Z", models: [{ id: "author-model", label: "Author model" }] },
+    }]));
+    expect(view.queryByText("provider_plan_needs_sign_in")).toBeNull();
+    expect(view.queryByText("provider_plan_using")).toBeNull();
+  });
+}
 
 const textFile: Attachment = { id: "file", assetId: "asset-file", name: "notes.md", type: "file", mimeType: "text/markdown", sizeBytes: 12, tokenCount: 42 };
 function seedReady() {

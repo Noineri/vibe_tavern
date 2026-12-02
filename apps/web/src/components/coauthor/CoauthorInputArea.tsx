@@ -14,6 +14,7 @@ import { useCoauthorInputArea, useModuleSwitch } from "./use-coauthor-input-area
 import { AttachmentPreview } from "../chat/AttachmentPreview.js";
 import { AttachmentOverflowWarning } from "../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../chat/attachment-vision-warning.js";
+import { PlanUsageStatusForProfile } from "../chat/plan-usage-status.js";
 
 /**
  * Co-Author message box (CS-22). A parallel input surface to the RP
@@ -77,6 +78,7 @@ function DesktopInput({ data }: { data: ReturnType<typeof useCoauthorInputArea> 
 		>
 			{data.attachmentVisionWarning && <AttachmentVisionWarning />}
 			{data.attachmentOverflow?.overflow && <AttachmentOverflowWarning {...data.attachmentOverflow} />}
+			<PlanUsageStatusForProfile profileId={data.activeProfileId} modelId={activeModelId} className="mb-1.5" />
 			<div className="relative rounded-lg border border-border bg-input-bg transition-colors duration-150 focus-within:border-border2">
 				{isDragOver && (
 					<div className="pointer-events-none absolute inset-0 z-[100] flex items-center justify-center rounded-lg border-2 border-dashed border-accent bg-accent/5">

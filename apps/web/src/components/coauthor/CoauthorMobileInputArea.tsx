@@ -20,6 +20,7 @@ import { useModuleSwitch, type CoauthorInputAreaData } from "./use-coauthor-inpu
 import { AttachmentPreview } from "../chat/AttachmentPreview.js";
 import { AttachmentOverflowWarning } from "../chat/attachment-overflow-warning.js";
 import { AttachmentVisionWarning } from "../chat/attachment-vision-warning.js";
+import { PlanUsageStatusForProfile } from "../chat/plan-usage-status.js";
 
 export function CoauthorMobileInputArea({ data }: { data: CoauthorInputAreaData }) {
 	const {
@@ -63,6 +64,7 @@ export function CoauthorMobileInputArea({ data }: { data: CoauthorInputAreaData 
 		>
 			{data.attachmentVisionWarning && <AttachmentVisionWarning />}
 			{data.attachmentOverflow?.overflow && <AttachmentOverflowWarning {...data.attachmentOverflow} />}
+			<PlanUsageStatusForProfile profileId={data.activeProfileId} modelId={activeModelId} stacked className="mx-2 mb-1.5" />
 			<div className="flex flex-col gap-1.5 rounded-xl bg-s2 p-1.5">
 				{/* Toolbar row: module switch + attach + favorites (mobile BottomSheet) */}
 				<div className="flex items-center gap-2">

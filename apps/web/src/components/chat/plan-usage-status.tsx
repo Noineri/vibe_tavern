@@ -3,6 +3,7 @@ import type { ProviderProfileRecord } from "../../api/types.js";
 import { useProviderOAuthStatus } from "../../hooks/use-provider-oauth.js";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
+import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { CHATGPT_PLAN_USAGE_URL, providerPlanBindingKey, providerPlanReadinessText, resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
 
 interface PlanUsageStatusProps {
@@ -11,6 +12,12 @@ interface PlanUsageStatusProps {
   modelId: string | null | undefined;
   stacked?: boolean;
   className?: string;
+}
+
+/** For composers that already own the effective profile ID and model. */
+export function PlanUsageStatusForProfile({ profileId, ...props }: Omit<PlanUsageStatusProps, "profile"> & { profileId: string | null }) {
+  const profile = useProviderDataStore((state) => state.profiles.find(({ id }) => id === profileId) ?? null);
+  return <PlanUsageStatus profile={profile} {...props} />;
 }
 
 export function PlanUsageStatus({ profile, modelId, stacked, className }: PlanUsageStatusProps) {

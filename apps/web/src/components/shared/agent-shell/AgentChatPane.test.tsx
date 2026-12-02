@@ -11,16 +11,18 @@
  * AgentInputArea.test.tsx trio, `...real` spread), so the send click drives
  * the real textarea/send-button wiring and the real routing decision.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import type { ReactElement, ReactNode } from "react";
 import { createInstance } from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { useDomEnv } from "../../../../test/dom-env.js";
+import { wireProviderProfile } from "../../../../test/wire-fixtures.js";
 import type { ExperienceCopilotMessageWire } from "@vibe-tavern/api-contracts";
 import { useAgentTurnStore } from "../../../stores/agent-turn-store.js";
 import { useAgentPendingReviewStore } from "../../../stores/agent-pending-review-store.js";
 import type { AgentController } from "./use-agent-controller.js";
 import type { CopilotContextController } from "../../../hooks/use-copilot-context.js";
+import { SIDECHAT_AGENT_KIND } from "../../../api/agent-kind-served-modes.js";
 
 useDomEnv();
 
@@ -138,6 +140,7 @@ mock.module("../destructive-confirm-modal.js", () => ({
   ),
 }));
 
+let act: typeof import("@testing-library/react").act;
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
@@ -145,7 +148,7 @@ let AgentChatPane: typeof import("./AgentChatPane.js").AgentChatPane;
 let getAgentHost: typeof import("../../../lib/agent-host-registry.js").getAgentHost;
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ act, render, fireEvent, waitFor } = await import("@testing-library/react"));
   // The real experience host registers kind "experience" (same side-effect
   // pattern as the list tests) — the pane reads its descriptor for i18n keys.
   await import("../../build/editors/copilot/experience-agent-host.js");
@@ -238,18 +241,22 @@ function renderPane(over: {
   ctrl?: AgentController;
   messages?: ExperienceCopilotMessageWire[];
   isMobile?: boolean;
+  kind?: "experience" | typeof SIDECHAT_AGENT_KIND;
+  providerProfileId?: string;
+  model?: string;
   copilotContext?: CopilotContextController;
   onStarterPick?: (text: string) => void;
   emptyPresentation?: import("../../../lib/agent-builtin-profiles.js").AgentBuiltinProfilePresentation;
   handoffRow?: import("../../../lib/agent-builtin-profiles.js").AgentBuiltinProfileHandoff & { onActivate: () => void };
 } = {}) {
   const ctrl = over.ctrl ?? makeCtrl();
+  const kind = over.kind ?? "experience";
   const utils = render(
     <I18nextProvider i18n={makeIsolatedI18n()}>
       <AgentChatPane
-        kind="experience"
+        kind={kind}
         isMobile={over.isMobile ?? false}
-        host={getAgentHost("experience")}
+        host={getAgentHost(kind)}
         hostCtx={{
           owner: { kind: "chat", chatId: "chat-1", branchId: "b1", agentKind: "sidechat" },
           threadId: THREAD,
@@ -272,8 +279,8 @@ function renderPane(over: {
         sendWithOptions={(dispatch) => dispatch(EMPTY_OPTIONS)}
         planOwner={undefined}
         inputPrefill={null}
-        providerProfileId={null}
-        model={undefined}
+        providerProfileId={over.providerProfileId ?? null}
+        model={over.model}
         handleProviderChange={() => {}}
         catalog={[]}
         pinnedContext={[]}
@@ -320,6 +327,41 @@ beforeEach(() => {
 // AP-16: the pane seeds the pending-review store in its strip tests — clear
 // after the file so no entry leaks to later files sharing the worker.
 afterAll(() => useAgentPendingReviewStore.setState({ summariesByThread: {} }));
+
+for (const isMobile of [false, true]) {
+  it(`puts the Sidechat dispatch binding's plan source above the ${isMobile ? "phone" : "desktop"} composer`, async () => {
+    await import("../../chat/sidechat/sidechat-host.js");
+    const { useProviderDataStore } = await import("../../../stores/provider-data-store.js");
+    const providerApi = await import("../../../api/provider-api.js");
+    const original = useProviderDataStore.getState();
+    const rp = wireProviderProfile({ id: "rp_key", isActive: true, authorization: { authKind: "api_key" } });
+    const sidechat = wireProviderProfile({ id: "sidechat_plan", defaultModel: "plan-model", cachedModels: {
+      cachedAt: "2026-01-01T00:00:00.000Z", models: [{ id: "plan-model", label: "Plan model", capabilities: { tools: true } }],
+    }, authorization: { authKind: "chatgpt_plan", planBinding: { kind: "helper", linkId: "sidechat_link" }, displayLabel: "Sidechat helper", readiness: "ready" } });
+    useProviderDataStore.setState({ profiles: [rp, sidechat], oauthStatus: null, copilotFavoritesByProfile: { [sidechat.id]: [] } });
+    const read = spyOn(providerApi, "getProviderOAuthStatus").mockResolvedValue({
+      capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, accounts: [],
+      links: [{ linkId: "sidechat_link", displayLabel: "Sidechat helper", readiness: "ready", backgroundConsent: false }],
+    });
+    let cleanupPane: (() => void) | undefined;
+    try {
+      const view = renderPane({ kind: SIDECHAT_AGENT_KIND, isMobile, providerProfileId: sidechat.id, model: "plan-model" });
+      cleanupPane = view.unmount;
+      const usage = await view.findByRole("link", { name: "provider_plan_manage_usage" });
+      expect(usage.getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+      const draft = view.getByTestId("copilot-chat-input") as HTMLTextAreaElement;
+      fireEvent.change(draft, { target: { value: "Kept draft" } });
+      act(() => useProviderDataStore.getState().setProfiles([rp, { ...sidechat, authorization: { authKind: "api_key" } }]));
+      expect(view.queryByRole("link", { name: "provider_plan_manage_usage" })).toBeNull();
+      expect(draft.value).toBe("Kept draft");
+      expect(view.ctrl.handleSend).not.toHaveBeenCalled();
+    } finally {
+      cleanupPane?.();
+      read.mockRestore();
+      useProviderDataStore.setState(original);
+    }
+  });
+}
 
 describe("AgentChatPane — the composer answers the live ask (AP-5)", () => {
   it("a send with no live ask is a normal message (handleSend, never handleAnswer)", () => {
