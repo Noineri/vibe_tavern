@@ -31,7 +31,6 @@
   "packages/db/test/chat-store-fork-dice.test.ts:TS2783:'mode' is specified more than once, so this usage will be overwritten.",
   "packages/db/test/chat-store-fork-traces.test.ts:TS2769:No overload matches this call.",
   "packages/db/test/chat-store.test.ts:TS2769:No overload matches this call.",
-  "packages/db/test/coauthor-connection-settings-store.test.ts:TS2339:Property 'sortOrder' does not exist on type 'StoredProviderProfileRecord'.",
   "packages/db/test/content-store.test.ts:TS2769:No overload matches this call.",
   "packages/db/test/dice-atomic-send.test.ts:TS2783:'mode' is specified more than once, so this usage will be overwritten.",
   "packages/db/test/dice-roll-store.test.ts:TS2783:'mode' is specified more than once, so this usage will be overwritten.",
