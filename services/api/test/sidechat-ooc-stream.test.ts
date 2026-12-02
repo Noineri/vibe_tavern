@@ -651,10 +651,16 @@ function makeCompactionService(
 	execute: (input: ProviderExecutionInput) => Promise<GenerationResult>,
 ): SidechatOocCompactionService {
 	const profile = makeProviderProfile();
+	const getFixtureProfile = async () => profile;
 	const providerProfiles = strictTestDouble<ProviderProfileService>(
 		{
-			getProviderProfile: async () => profile,
+			getProviderProfile: getFixtureProfile,
 			getProviderModelSettings: async () => null,
+			// SO-36 admission members: this fixture's profile is a plain API-key
+			// row, where the activity admission is a no-op — the same row on the
+			// activity member.
+			getProviderProfileForActivity: getFixtureProfile,
+			admitProfileActivity: async (profile) => profile,
 		},
 		"makeCompactionService: providerProfiles (sidechat-ooc-stream)",
 	);

@@ -12,6 +12,7 @@ import { notFound } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
 import { assertApiKeyTransportAvailable, resolveProfileRoute, type ProviderPlanMetadata } from "./provider-plan-authority.js";
+import { admitOpenAiPlanActivity, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
 
 // ─── Public contract (duck-typed — consumers import this as `type`) ──────
 
@@ -27,6 +28,22 @@ export interface ProviderProfileService {
     patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
+  /** SO-36 (wave 3 item 4): resolve a profile for a caller that names its
+   *  activity cause. Identical to `getProviderProfile` for API-key profiles;
+   *  a plan profile is resolved without the key-transport guard and admitted
+   *  per the SO-36 admission — an explicit activity cause, or, for a
+   *  background cause, the binding's CURRENT background consent. A denied
+   *  background cause throws `OpenAiPlanBackgroundDeniedError`; not-found is
+   *  null. The blanket guard STAYS on `getProviderProfile` for every caller
+   *  that does not admission-check (the SO-35 decision). The store projects
+   *  the non-secret authorization at runtime, so the honest return type is
+   *  the SO-11 with-authorization intersection (the SO-32/SO-35 widening). */
+  getProviderProfileForActivity(id: string, cause: OpenAiPlanActivityCause): Promise<StoredProviderProfileWithAuthorization | null>;
+  /** SO-36 admission for an ALREADY-RESOLVED profile (e.g. the active profile
+   *  a `useChatModel` background caller resolved): returns the profile
+   *  unchanged for an API-key row or an admitted cause, and throws
+   *  `OpenAiPlanBackgroundDeniedError` for unconsented background plan use. */
+  admitProfileActivity(profile: StoredProviderProfileWithAuthorization, cause: OpenAiPlanActivityCause): Promise<StoredProviderProfileWithAuthorization>;
   getProviderProfileForClient(id: string): Promise<ClientProviderProfileRecord | null>;
   getCachedProviderModels(providerProfileId: string): Promise<CachedProviderModelsRecord | null>;
   setCachedProviderModels(
@@ -112,6 +129,18 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
     const next = routeWriteTail.then(write);
     routeWriteTail = next.then(() => undefined, () => undefined);
     return next;
+  }
+
+  /** SO-36: the ONE admission path over the injected consent metadata. An
+   *  API-key profile passes untouched; a plan profile needs the caller's
+   *  activity cause or — for a background cause — the binding's CURRENT
+   *  background consent, read fresh from the SO-12 rows (a revocation stops
+   *  the next admission at once). Without the metadata the background cause
+   *  fails closed. */
+  async function admitProfile(profile: StoredProviderProfileWithAuthorization, cause: OpenAiPlanActivityCause): Promise<void> {
+    if (profile.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return;
+    const readConsent = oauth ? readOpenAiPlanBackgroundConsent(oauth) : undefined;
+    await admitOpenAiPlanActivity(profile.authorization, cause, readConsent);
   }
 
   async function projectProfile(profile: StoredProviderProfileWithAuthorization): Promise<ClientProviderProfileRecord> {
@@ -355,6 +384,18 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
     getProviderProfile: async (id) => {
       const profile = await providers.getById(id);
       if (profile) assertApiKeyTransportAvailable(profile);
+      return profile;
+    },
+
+    getProviderProfileForActivity: async (id, cause) => {
+      const profile = await providers.getById(id);
+      if (profile === null) return null;
+      await admitProfile(profile, cause);
+      return profile;
+    },
+
+    admitProfileActivity: async (profile, cause) => {
+      await admitProfile(profile, cause);
       return profile;
     },
 

@@ -302,18 +302,29 @@ export function makeProviderProfilesFixture(
 	over: PartialMembers<ProviderProfileService> = {},
 	label = "ProviderProfileService (compaction)",
 ): ProviderProfileService {
+	const defaults = {
+		getProviderProfile: async () =>
+			makeProviderProfileRow({
+				id: "prov_1",
+				name: "Test",
+				endpoint: "http://localhost",
+				apiKey: "sk-test",
+				defaultModel: "model_1",
+			}),
+		getProviderModelSettings: async () => null,
+	};
+	const effective = { ...defaults, ...over };
 	return strictTestDouble<ProviderProfileService>(
 		{
-			getProviderProfile: async () =>
-				makeProviderProfileRow({
-					id: "prov_1",
-					name: "Test",
-					endpoint: "http://localhost",
-					apiKey: "sk-test",
-					defaultModel: "model_1",
-				}),
-			getProviderModelSettings: async () => null,
-			...over,
+			...effective,
+			// SO-36 admission members: the fixture profiles are plain API-key
+			// rows, where the activity admission is a no-op — the activity
+			// member answers with the SAME row the effective getProviderProfile
+			// provides, and the admission passes the profile through. Suites
+			// that need the real consent reads construct the real
+			// createProviderProfileService instead of this fixture.
+			getProviderProfileForActivity: async (id) => effective.getProviderProfile(id),
+			admitProfileActivity: async (profile) => profile,
 		},
 		label,
 	);

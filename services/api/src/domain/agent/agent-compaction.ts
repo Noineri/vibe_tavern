@@ -44,6 +44,7 @@ import { renderAttachmentsAsText, type AttachmentAssetLoader } from "../../infra
 import { BackgroundTaskLocks } from "../../shared/background-task-locks.js";
 import { notFound, validation, conflict } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
+import { OpenAiPlanBackgroundDeniedError, type OpenAiPlanActivityCause } from "../providers/siwc/openai-plan-invocation.js";
 import {
   resolveEffectiveSummaryProfile,
 } from "../chat/summary-generation-seam.js";
@@ -139,7 +140,8 @@ export interface AgentCompactionSeams<M extends DigestBoundaryMessage> {
   /** Error label for a missing thread (e.g. the store entity name). */
   readonly threadLabel: string;
   /** Debug-log channel prefix (e.g. "api.experience-copilot"); the suffixes
-   *  `.compact.done` / `.auto-compact.error` are appended here. */
+   *  `.compact.done` / `.auto-compact.error` / `.auto-compact.denied` (the
+   *  SO-36 consent denial mark) are appended here. */
   readonly logChannelPrefix: string;
   /** Optional keep-boundary refinement (SC-8c): kind-specific pairing the
    *  shell's tool-pair-safe walk does not know about. Receives the kept
@@ -174,6 +176,11 @@ interface CompactInternalOptions {
   /** Auto-compact: when there is nothing to compact, return null instead of
    *  throwing a 400 (the trigger is best-effort, not user-initiated). */
   readonly skipWhenNothingToCompact?: boolean;
+  /** SO-36: why this run happens — the explicit admission argument. "activity"
+   *  (the compact route: the user asked for this run) admits a plan binding
+   *  outright; "background" (automatic maintenance) needs the binding's
+   *  CURRENT background consent and is marked denied without it. */
+  readonly cause: OpenAiPlanActivityCause;
 }
 
 export class AgentCompactionService<M extends DigestBoundaryMessage> {
@@ -194,7 +201,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
 
     const ran = await this.locks.runExclusive(input.threadId, async () => {
       try {
-        result = await this.compactInternal(input, {});
+        result = await this.compactInternal(input, { cause: "activity" });
       } catch (err) {
         failure = err;
       }
@@ -241,14 +248,26 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     await this.locks.runExclusive(
       threadId,
       async () => {
-        await this.compactInternal(
-          {
-            threadId,
-            providerProfileId,
-            model,
-          },
-          { skipWhenNothingToCompact: true },
-        );
+        try {
+          await this.compactInternal(
+            {
+              threadId,
+              providerProfileId,
+              model,
+            },
+            { skipWhenNothingToCompact: true, cause: "background" },
+          );
+        } catch (error) {
+          // SO-36 (wave 3 item 4): an unconsented plan binding denies the
+          // automatic compaction BEFORE any provider call; mark the denial and
+          // keep the fire-and-forget contract (never re-throw, never fall
+          // back to another billing path).
+          if (error instanceof OpenAiPlanBackgroundDeniedError) {
+            logSendDebug(`${this.seams.logChannelPrefix}.auto-compact.denied`, { threadId, providerProfileId });
+            return;
+          }
+          throw error;
+        }
       },
       (err) =>
         logSendDebug(`${this.seams.logChannelPrefix}.auto-compact.error`, {
@@ -307,7 +326,11 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     if (!providerProfileId) {
       throw validation("Provider profile is required for compaction (no prior turn to inherit).");
     }
-    const profile = await this.providerProfiles.getProviderProfile(providerProfileId);
+    // SO-36 admission (the cause is this run's explicit option): an activity
+    // cause admits a plan binding outright; a background cause re-reads the
+    // binding's CURRENT consent — the denial is caught and marked by
+    // runAutoCompaction before any provider call.
+    const profile = await this.providerProfiles.getProviderProfileForActivity(providerProfileId, opts.cause);
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }

@@ -28,7 +28,10 @@
  * @module providers/siwc/openai-plan-invocation
  */
 
-import { CHATGPT_PLAN_ENDPOINT } from "@vibe-tavern/domain";
+import {
+  CHATGPT_PLAN_ENDPOINT, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND,
+  type ProviderAuthorization, type ProviderPlanBinding,
+} from "@vibe-tavern/domain";
 import type { ProviderFetch } from "../provider-fetch-factory.js";
 import type { OpenAiPlanTokenOutcome } from "./openai-plan-tokens.js";
 import type { AccountPlanCallRegistry } from "./provider-oauth-account-service.js";
@@ -170,6 +173,85 @@ export function sanitizeOpenAiPlanResponsesRequest(body: unknown): string {
   }
 
   return JSON.stringify(sanitized);
+}
+
+// ---------------------------------------------------------------------------
+// Background activity admission (SO-36, wave 3 item 4)
+// ---------------------------------------------------------------------------
+
+/** Why a caller asks to run on a plan binding. An ACTIVITY cause means the
+ * user asked for this run (a manual summary or compaction, an owner-requested
+ * route); BACKGROUND means automatic maintenance (automatic summaries,
+ * automatic compaction). Opening a pane or pairing a server is never consent —
+ * only the stored per-binding record counts. */
+export type OpenAiPlanActivityCause = "activity" | "background";
+
+/** The structural slice of the SO-12 consent store the reader needs
+ * (`ProviderOAuthStore` satisfies it; `ProviderPlanMetadata` in
+ * provider-plan-authority.ts is the same pick). */
+export interface OpenAiPlanConsentMetadata {
+  getRegistration(id: string): Promise<{ backgroundConsentAt: string | null; signedOutAt: string | null } | null>;
+  getLink(id: string): Promise<{ backgroundConsentAt: string | null; revokedAt: string | null } | null>;
+}
+
+/** Whether a plan binding's CURRENT stored record grants background use.
+ * Every call re-reads the rows, so a revocation (or a sign-out, which clears
+ * the marker) stops the next admission at once — never a cached answer. */
+export type OpenAiPlanBackgroundConsentReader = (binding: ProviderPlanBinding) => Promise<boolean>;
+
+/** Compose the consent reader over the SO-12 consent store: a local binding
+ * reads its registration (consent marker AND a signed-in row), a helper
+ * binding reads its link (consent marker AND an unrevoked row). */
+export function readOpenAiPlanBackgroundConsent(metadata: OpenAiPlanConsentMetadata): OpenAiPlanBackgroundConsentReader {
+  return async (binding) => {
+    if (binding.kind === PROVIDER_PLAN_BINDING_KIND.local) {
+      const row = await metadata.getRegistration(binding.accountId);
+      return row !== null && row.signedOutAt === null && row.backgroundConsentAt !== null;
+    }
+    const row = await metadata.getLink(binding.linkId);
+    return row !== null && row.revokedAt === null && row.backgroundConsentAt !== null;
+  };
+}
+
+/** Raised when a background caller asks to run on a plan binding whose stored
+ * record does not grant background use. Fixed, credential-free message; the
+ * automatic callers mark the denial and perform zero provider calls — they
+ * never fall back to another billing path. */
+export class OpenAiPlanBackgroundDeniedError extends Error {
+  constructor(readonly binding: ProviderPlanBinding, options?: ErrorOptions) {
+    super("Automatic background use of this ChatGPT plan binding is not permitted.", options);
+    this.name = "OpenAiPlanBackgroundDeniedError";
+  }
+}
+
+/**
+ * The ONE admission decision for a caller that wants to execute on a plan
+ * binding (SO-36, wave 3 item 4): an activity cause is always admitted — the
+ * user asked for this run; background use is admitted only when the binding's
+ * CURRENT explicit per-binding permission answers true through `readConsent`
+ * at admission time. An absent reader, a `false` answer, or a reader failure
+ * all deny (fail closed); a denial throws
+ * {@link OpenAiPlanBackgroundDeniedError} BEFORE any provider call. An
+ * API-key authorization (or none) is not this route's concern and passes.
+ */
+export async function admitOpenAiPlanActivity(
+  authorization: ProviderAuthorization | undefined,
+  cause: OpenAiPlanActivityCause,
+  readConsent?: OpenAiPlanBackgroundConsentReader,
+): Promise<void> {
+  if (authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return;
+  if (cause === "activity") return;
+  const binding = authorization.planBinding;
+  if (readConsent === undefined) throw new OpenAiPlanBackgroundDeniedError(binding);
+  let granted: boolean;
+  try {
+    granted = await readConsent(binding);
+  } catch (error) {
+    // A consent read that cannot be answered cannot be granted: deny with the
+    // cause preserved for diagnostics, never swallowed silently.
+    throw new OpenAiPlanBackgroundDeniedError(binding, { cause: error });
+  }
+  if (!granted) throw new OpenAiPlanBackgroundDeniedError(binding);
 }
 
 // ---------------------------------------------------------------------------

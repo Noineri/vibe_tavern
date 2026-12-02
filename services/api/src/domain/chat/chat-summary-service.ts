@@ -1,8 +1,9 @@
-import { brandId, type Attachment, type ChatId, type EventBus } from "@vibe-tavern/domain";
+import { brandId, type Attachment, type ChatId, type EventBus, type StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ConfigPatchResponse, SummaryResponse } from "../../api/contract/session-types.js";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
+import { OpenAiPlanBackgroundDeniedError } from "../providers/siwc/openai-plan-invocation.js";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import { cancelled, notFound, validation } from "../../shared/errors.js";
 import type { ManualSummaryRunState, ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
@@ -117,7 +118,9 @@ export class ChatSummaryService {
     }
 
     const maxMessages = normalizeMaxMessages(input.maxMessages);
-    const profile = await this.providerProfiles.getProviderProfile(providerProfileId);
+    // SO-36: this route is an activity cause — the user asked for this run —
+    // so a plan-bound profile is admitted without background consent.
+    const profile = await this.providerProfiles.getProviderProfileForActivity(providerProfileId, "activity");
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }
@@ -202,7 +205,16 @@ export class ChatSummaryService {
     if (!providerProfileId) {
       throw validation("Provider profile is required for summarization.");
     }
-    const profile = await this.providerProfiles.getProviderProfile(providerProfileId);
+    // SO-36 admission at the shared execution seam: `source` is the caller's
+    // explicit activity argument. A manual summary is an activity cause (the
+    // user asked for this run); an automatic summary is background maintenance
+    // and re-reads the binding's CURRENT consent — triggerAutoSummary admits
+    // before its started notification, so this second read only stops a
+    // mid-flight revocation with zero provider calls.
+    const profile = await this.providerProfiles.getProviderProfileForActivity(
+      providerProfileId,
+      input.source === "auto" ? "background" : "activity",
+    );
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }
@@ -298,9 +310,31 @@ export class ChatSummaryService {
         const currentLast = Math.max(1, messages.reduce((max, message) => Math.max(max, message.position + 1), 0) - 1);
         if (currentLast - lastCovered < config.everyN) return;
 
-        const profile = config.useChatModel
-          ? await this.providerProfiles.resolveActiveProviderProfile()
-          : (config.providerProfileId ? await this.providerProfiles.getProviderProfile(config.providerProfileId) : null);
+        // SO-36 (wave 3 item 4): automatic maintenance rides a ChatGPT plan
+        // binding only with the binding's CURRENT background consent. The
+        // admission runs BEFORE the started notification (skip paths stay
+        // silent); a denial is marked and performs zero provider calls — it
+        // never falls back to another billing path.
+        let profile: StoredProviderProfileRecord | null = null;
+        try {
+          if (config.useChatModel) {
+            const active = await this.providerProfiles.resolveActiveProviderProfile();
+            profile = active === null ? null : await this.providerProfiles.admitProfileActivity(active, "background");
+          } else if (config.providerProfileId) {
+            profile = await this.providerProfiles.getProviderProfileForActivity(config.providerProfileId, "background");
+          }
+        } catch (error) {
+          if (error instanceof OpenAiPlanBackgroundDeniedError) {
+            logSendDebug("summary.auto.skip", {
+              chatId: chat.id,
+              reason: "plan_background_not_permitted",
+              providerProfileId: config.providerProfileId ?? null,
+              useChatModel: config.useChatModel,
+            });
+            return;
+          }
+          throw error;
+        }
         if (!profile?.id) {
           logSendDebug("summary.auto.skip", { chatId: chat.id, reason: "no_provider" });
           return;

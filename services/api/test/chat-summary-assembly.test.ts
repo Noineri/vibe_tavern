@@ -388,19 +388,25 @@ function makeSummaryService() {
     },
     "ChatSummaryService stores",
   );
+  const getFixtureProfile = async () =>
+    makeProviderProfileRow({
+      id: "profile_1",
+      providerPreset: "openai",
+      apiKey: "test-key",
+      defaultModel: "summary-model",
+      bindPerModel: false,
+      // SUM-2: profile carries a contextBudget that ranged summary must NOT inherit.
+      contextBudget: 1048576,
+    });
   const profiles = strictTestDouble<ProviderProfileService>(
     {
-      getProviderProfile: async () =>
-        makeProviderProfileRow({
-          id: "profile_1",
-          providerPreset: "openai",
-          apiKey: "test-key",
-          defaultModel: "summary-model",
-          bindPerModel: false,
-          // SUM-2: profile carries a contextBudget that ranged summary must NOT inherit.
-          contextBudget: 1048576,
-        }),
+      getProviderProfile: getFixtureProfile,
       getProviderModelSettings: async () => null,
+      // SO-36 admission members: this fixture's profile is a plain API-key
+      // row, where the activity admission is a no-op — the same row on the
+      // activity member.
+      getProviderProfileForActivity: getFixtureProfile,
+      admitProfileActivity: async (profile) => profile,
     },
     "ChatSummaryService providerProfiles (summary reshape)",
   );
