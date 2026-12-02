@@ -198,7 +198,7 @@ export type ProviderPlanErrorCategory =
   | "plan_provider_unavailable"
   | "plan_helper_unavailable";
 
-/** The provider's typed `subscription_sharing_*` codes (SIWC errors-and-
+/** The provider's typed plan codes (SIWC errors-and-
  * recovery) → the plan state each prescribes. A plan limit must never read
  * as `rate_limit` off its 429, and a before-output `response.failed` frame's
  * SDK-derived 500 must never read as `server_error` — so this mapping runs
@@ -206,6 +206,8 @@ export type ProviderPlanErrorCategory =
 const PLAN_CATEGORY_BY_PROVIDER_CODE: Record<string, ProviderPlanErrorCategory> = {
   subscription_sharing_usage_limit_exceeded: "plan_usage_limit",
   subscription_sharing_invalid_user: "plan_authorization",
+  chatpass_v2_scope_not_authorized: "plan_consent_required",
+  chatpass_v2_invalid_authorization_context: "plan_consent_required",
   subscription_sharing_user_not_eligible: "plan_ineligible",
   subscription_sharing_unsupported_capability: "plan_unsupported",
   subscription_sharing_route_not_supported: "plan_unsupported",
@@ -259,17 +261,17 @@ export const OPENAI_PLAN_TERMINAL_RECOVERY_CATEGORIES: ReadonlySet<ProviderPlanE
   "plan_helper_unavailable",
 ] as const);
 
-const SUBSCRIPTION_SHARING_CODE_RE = /^subscription_sharing_/;
+const PLAN_PROVIDER_CODE_RE = /^(?:subscription_sharing_|chatpass_v2_)/;
 
 /** Walk a parsed body/data envelope for the typed code — the carrier chain
  * the SDK produces (`error.code`, `data.error.code`, the `response.failed`
  * frame's `data.response.error.code`). Depth-bounded to the frame's shape. */
-function firstSubscriptionSharingCode(value: unknown, depth: number): string | null {
+function firstPlanProviderCode(value: unknown, depth: number): string | null {
   if (depth > 3 || !isRecord(value)) return null;
   const code = value.code;
-  if (typeof code === "string" && SUBSCRIPTION_SHARING_CODE_RE.test(code)) return code;
+  if (typeof code === "string" && PLAN_PROVIDER_CODE_RE.test(code)) return code;
   for (const key of ["error", "response"] as const) {
-    const found = firstSubscriptionSharingCode(value[key], depth + 1);
+    const found = firstPlanProviderCode(value[key], depth + 1);
     if (found !== null) return found;
   }
   return null;
@@ -280,13 +282,13 @@ function firstSubscriptionSharingCode(value: unknown, depth: number): string | n
  * JSON body). The message text is NEVER scanned: a code quoted inside a
  * message is not a typed signal, and message scanning is how unsanitized
  * provider text leaks into decisions. */
-function extractSubscriptionSharingCode(error: unknown): string | null {
+function extractPlanProviderCode(error: unknown): string | null {
   if (!isRecord(error)) return null;
-  if (typeof error.code === "string" && SUBSCRIPTION_SHARING_CODE_RE.test(error.code)) return error.code;
-  const fromData = firstSubscriptionSharingCode(error.data, 1);
+  if (typeof error.code === "string" && PLAN_PROVIDER_CODE_RE.test(error.code)) return error.code;
+  const fromData = firstPlanProviderCode(error.data, 1);
   if (fromData !== null) return fromData;
   if (typeof error.responseBody === "string") {
-    const fromBody = firstSubscriptionSharingCode(tryParseJson(error.responseBody), 1);
+    const fromBody = firstPlanProviderCode(tryParseJson(error.responseBody), 1);
     if (fromBody !== null) return fromBody;
   }
   return null;
@@ -334,12 +336,10 @@ function isProviderErrorCategory(value: unknown): value is ProviderErrorCategory
 export function classifyOpenAiPlanError(error: unknown): ProviderPlanErrorCategory | undefined {
   if (error instanceof OpenAiPlanBackgroundDeniedError) return "plan_consent_required";
   if (error instanceof OpenAiPlanInvocationError) return PLAN_CATEGORY_BY_INVOCATION_REASON[error.reason];
-  const code = extractSubscriptionSharingCode(error);
+  const code = extractPlanProviderCode(error);
   if (code === null) return undefined;
-  // Only the seven documented codes map; an unknown subscription_sharing_*
-  // variant stays untyped (today's status/message behavior) so a preview
-  // change surfaces for the wave-7 re-verification instead of silently
-  // masquerading as a state we guessed.
+  // Unknown codes keep their ordinary HTTP handling; never guess a recovery
+  // or treat a diagnostic message as permission for retry or reauthorization.
   return PLAN_CATEGORY_BY_PROVIDER_CODE[code];
 }
 

@@ -374,6 +374,22 @@ describe("pre-stream plan-limit 429 through the real pipeline", () => {
     expect(wrapped.message.includes(SYNTHETIC_TOKEN)).toBe(false);
   });
 
+  for (const code of ["chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context"]) {
+    it(`a signed-permission 403 (${code}) keeps its status and asks for grant recovery without retries`, async () => {
+      const { fetch, requests } = makeRecordingFetch(() => Response.json({
+        error: { code, message: "The signed permission context does not allow this operation." },
+      }, { status: 403 }));
+      let failure: unknown;
+      try {
+        await generateText({ model: makePlanModel(fetch), prompt: SDK_PROMPT });
+      } catch (error) {
+        failure = error;
+      }
+      expect(wrapProviderExecutionError(failure, "openai")).toMatchObject({ category: "plan_consent_required", statusCode: 403 });
+      expect(requests).toHaveLength(1);
+    });
+  }
+
   it("an ineligible 403 keeps its status and never reads as authentication", async () => {
     const { fetch, requests } = makeRecordingFetch(() => new Response(
       JSON.stringify({ error: { code: "subscription_sharing_user_not_eligible", message: "workspace not eligible" } }),

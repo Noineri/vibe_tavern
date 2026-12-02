@@ -30,7 +30,8 @@ bun run test-instance stop               # kill by recorded PID, delete the temp
 2. **Snapshots the data** into `<VIBE_TAVERN_TEST_TEMP_BASE ?? %TEMP%>/vibe-tavern-test-instance-<port>/data/`:
    - the DB through a read-only `bun:sqlite` handle and `VACUUM INTO` — a transactionally consistent copy including committed WAL frames (a plain copy of a WAL-mode DB can be torn);
    - every other entry of the source dir by recursive copy — the file-store folders (`characters/`, `personas/`, `lorebooks/`, `assets/`, …) are the source of truth for card content, so a DB-only copy is a broken instance;
-   - except the `*-model-cache` dirs (hundreds of MB; TTS/STT re-download on demand).
+   - excluding the `*-model-cache` directories (TTS/STT re-download on demand) and the private `local-provider-auth/` vault.
+   ChatGPT plan profiles may be present in the copied database, but their local sign-in credentials and OAuth host identity are never copied.
    The folder copy is not atomic with the DB copy; a write the owner makes mid-snapshot can be half-reflected. That is acceptable for a test instance.
 3. **Builds the frontend** (`bun run --filter @vibe-tavern/web build`) when stale.
 4. **Spawns the prod entry** `services/api/src/server/prod-server.ts` with `--no-env-file`, detached, stdout+stderr into `server.log`, and a scrubbed environment: every inherited `VIBE_TAVERN_*` variable is dropped (a stray `VIBE_TAVERN_DB_PATH` would point the instance back at the live DB), then `ROOT_DIR`, `DATA_DIR`, `PORT`, `HOST=127.0.0.1` (the snapshot carries the owner's provider keys — never expose it on the LAN), `OPEN_BROWSER=0` and `QUOTA_POLLING=0` are set.

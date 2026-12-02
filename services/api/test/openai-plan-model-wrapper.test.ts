@@ -410,7 +410,7 @@ describe("ChatGPT plan Responses transport — strict wire policy", () => {
     expect(body.stream).toBe(true);
   });
 
-  it("keeps function tools and strips every other tool type from the wire", async () => {
+  it("declares SDK function tools in a developer item and strips hosted tool types from the wire", async () => {
     const { fetch, requests } = makeRecordingFetch(({ url }) => sseResponse([RESPONSE_CREATED, textDelta("Ok."), RESPONSE_COMPLETED]));
     const { invocation } = makeInvocation({});
     const model = resolvePlanModel({ invocation, fetch });
@@ -422,15 +422,18 @@ describe("ChatGPT plan Responses transport — strict wire policy", () => {
     });
 
     const body = parseCapturedBody(requests[0]);
-    expect(body.tools).toEqual([
-      {
+    expect(body).not.toHaveProperty("tools");
+    expect(Array.isArray(body.input) ? body.input[0] : undefined).toEqual({
+      type: "additional_tools",
+      role: "developer",
+      tools: [{
         type: "function",
         name: "roll_dice",
         description: "Roll a die.",
         parameters: { type: "object", properties: { sides: { type: "number" } }, required: ["sides"], additionalProperties: false },
         strict: false,
-      },
-    ]);
+      }],
+    });
     expect(body.tool_choice).toBe("auto");
   });
 
@@ -610,6 +613,10 @@ describe("sanitizeOpenAiPlanResponsesRequest", () => {
     expect(sanitized.stream).toBe(true);
     expect(sanitized.previous_response_id).toBeUndefined();
     expect(sanitized.input).toEqual([
+      { type: "additional_tools", role: "developer", tools: [
+        { type: "function", name: "fn_tool", parameters: {} },
+        { type: "custom", name: "notes_tool", format: { type: "text" } },
+      ] },
       { role: "developer", content: "System item." },
       { role: "developer", content: "Developer item." },
     ]);
@@ -618,14 +625,24 @@ describe("sanitizeOpenAiPlanResponsesRequest", () => {
     }
   });
 
-  it("keeps only the supported function and custom tool subset and drops a dangling tool choice", () => {
+  it("sanitizes developer tool items once across a repeated transport pass and drops a dangling tool choice", () => {
     const sanitized = parseSanitized(JSON.stringify(UNSAFE_BODY));
-
-    expect(sanitized.tools).toEqual([
-      { type: "function", name: "fn_tool", parameters: {} },
-      { type: "custom", name: "notes_tool", format: { type: "text" } },
-    ]);
+    expect(sanitized).not.toHaveProperty("tools");
     expect(sanitized.tool_choice).toBeUndefined();
+    expect(parseSanitized(JSON.stringify(sanitized))).toEqual(sanitized);
+
+    const fn = { type: "function", name: "fn_tool", parameters: {} };
+    const toolItem = { type: "additional_tools", role: "developer", tools: [fn] };
+    const toolChoice = { type: "function", name: fn.name };
+    const nested = parseSanitized(JSON.stringify({
+      input: [{ ...toolItem, tools: [fn, { type: "web_search" }] }],
+      tool_choice: toolChoice,
+    }));
+    expect(nested.input).toEqual([toolItem]);
+    expect(nested.tool_choice).toEqual(toolChoice);
+    expect(() => parseSanitized(JSON.stringify({
+      input: [{ ...toolItem, role: "user" }],
+    }))).toThrow(OpenAiPlanInvocationError);
   });
 
   it("keeps a tool choice that names a surviving tool", () => {

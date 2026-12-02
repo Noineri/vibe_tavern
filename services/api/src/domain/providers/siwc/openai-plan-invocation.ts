@@ -100,8 +100,8 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 
 /** The supported tool subset on the plan route: function tools and custom
  * tools only — every hosted/provider tool type is stripped. */
-function isSupportedPlanToolEntry(entry: unknown): boolean {
-  return isJsonObject(entry) && (entry.type === "function" || entry.type === "custom");
+function isSupportedPlanToolEntry(entry: unknown): entry is Record<string, unknown> & { name: string } {
+  return isJsonObject(entry) && typeof entry.name === "string" && (entry.type === "function" || entry.type === "custom");
 }
 
 /** Normalize one Responses input item: an explicit `role: "system"` item is
@@ -118,7 +118,7 @@ function normalizeInputItem(item: unknown): unknown {
  * filtered to the surviving names (dropped entirely when none survive). */
 function sanitizeToolChoice(toolChoice: unknown, keptToolNames: ReadonlySet<string>): unknown {
   if (!isJsonObject(toolChoice)) return toolChoice;
-  if (toolChoice.type === "tool") {
+  if (toolChoice.type === "tool" || toolChoice.type === "function" || toolChoice.type === "custom") {
     return typeof toolChoice.name === "string" && keptToolNames.has(toolChoice.name) ? toolChoice : undefined;
   }
   if (toolChoice.type === "allowed_tools" && Array.isArray(toolChoice.tools)) {
@@ -137,9 +137,10 @@ function sanitizeToolChoice(toolChoice: unknown, keptToolNames: ReadonlySet<stri
  * `stream:true` are mandatory; `input` must be an array of context items;
  * explicit system items ride as developer items; `previous_response_id` and
  * the full {@link OPENAI_PLAN_RESPONSES_OMITTED_FIELDS} omit list are deleted;
- * `tools` keeps only the supported function/custom subset; `tool_choice` is
- * dropped when it names a tool that did not survive. Anything that cannot be
- * brought onto the approved shape fails closed.
+ * supported function/custom tools ride in developer `additional_tools` input
+ * items, not flat SDK top-level declarations. Keep a named `tool_choice` only
+ * if that tool survived. A helper hop can apply the same policy again without
+ * adding a second declaration.
  */
 export function sanitizeOpenAiPlanResponsesRequest(body: unknown): string {
   let parsed: unknown = body;
@@ -157,23 +158,29 @@ export function sanitizeOpenAiPlanResponsesRequest(body: unknown): string {
   sanitized.stream = true;
 
   if (!Array.isArray(sanitized.input)) throw new OpenAiPlanInvocationError("invalid_request_body");
-  sanitized.input = sanitized.input.map(normalizeInputItem);
+  const keptToolNames = new Set<string>();
+  const declareTools = (value: unknown) => {
+    if (!Array.isArray(value)) return [];
+    const tools = value.filter(isSupportedPlanToolEntry);
+    for (const tool of tools) keptToolNames.add(tool.name);
+    return tools.length > 0 ? [{ type: "additional_tools", role: "developer", tools }] : [];
+  };
+  sanitized.input = [
+    ...declareTools(sanitized.tools),
+    ...sanitized.input.flatMap((item: unknown): unknown[] => {
+      if (!isJsonObject(item) || item.type !== "additional_tools") return [normalizeInputItem(item)];
+      if (item.role !== "developer" || !Array.isArray(item.tools)) throw new OpenAiPlanInvocationError("invalid_request_body");
+      return declareTools(item.tools);
+    }),
+  ];
+  delete sanitized.tools;
 
   // Stateless route: the full history travels in `input` every time.
   delete sanitized.previous_response_id;
   for (const field of OPENAI_PLAN_RESPONSES_OMITTED_FIELDS) delete sanitized[field];
-
-  if (Array.isArray(sanitized.tools)) {
-    const kept = sanitized.tools.filter(isSupportedPlanToolEntry);
-    const keptToolNames = new Set(kept.filter(isJsonObject).map((entry) => entry.name).filter((name): name is string => typeof name === "string"));
-    if (kept.length === 0) delete sanitized.tools;
-    else sanitized.tools = kept;
-    if (sanitized.tool_choice !== undefined) {
-      const choice = sanitizeToolChoice(sanitized.tool_choice, keptToolNames);
-      if (choice === undefined) delete sanitized.tool_choice;
-      else sanitized.tool_choice = choice;
-    }
-  }
+  const choice = sanitizeToolChoice(sanitized.tool_choice, keptToolNames);
+  if (choice === undefined) delete sanitized.tool_choice;
+  else sanitized.tool_choice = choice;
 
   return JSON.stringify(sanitized);
 }

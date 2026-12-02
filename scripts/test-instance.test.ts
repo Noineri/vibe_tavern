@@ -111,7 +111,7 @@ test("isSnapshotExcluded / isWebSourceFile: DB triplet + model caches; test file
 	expect(isWebSourceFile("store.test.ts")).toBe(false);
 });
 
-test("snapshotData: captures uncheckpointed WAL rows and the file-store folders, skips caches", async () => {
+test("snapshotData: captures WAL and content without caches or the local OAuth vault", async () => {
 	const source = await tempDir();
 	const target = join(await tempDir(), "data");
 	const writer = new Database(join(source, "vibe-tavern.db"));
@@ -122,6 +122,9 @@ test("snapshotData: captures uncheckpointed WAL rows and the file-store folders,
 		await Bun.write(join(source, "characters", "adam", "profile.md"), "# Adam\n");
 		await mkdir(join(source, "kokoro-model-cache"));
 		await Bun.write(join(source, "kokoro-model-cache", "model.bin"), "x");
+		await mkdir(join(source, "local-provider-auth"));
+		await Bun.write(join(source, "local-provider-auth", "host-id"), "not-an-install-id");
+		await Bun.write(join(source, "local-provider-auth", "registration-fixture.json"), "not-a-credential");
 
 		// The writer stays open: the row lives only in the WAL, as with a running server.
 		await snapshotData(source, target);
@@ -137,6 +140,7 @@ test("snapshotData: captures uncheckpointed WAL rows and the file-store folders,
 	}
 	expect(await Bun.file(join(target, "characters", "adam", "profile.md")).text()).toBe("# Adam\n");
 	expect((await readdir(target)).sort()).toEqual(["characters", "vibe-tavern.db"]);
+	expect(await Bun.file(join(source, "local-provider-auth", "registration-fixture.json")).text()).toBe("not-a-credential");
 });
 
 test("snapshotData: a source without a DB is an error, not an empty instance", async () => {

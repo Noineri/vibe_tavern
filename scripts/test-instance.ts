@@ -12,7 +12,8 @@
  *              a READ-ONLY `VACUUM INTO` (WAL mode: a plain file copy can be
  *              torn), the file-store folders (characters/, personas/, assets/, …
  *              — the source of truth for card content, not the DB) via a copy
- *              that skips the model caches; `--fresh` starts from an empty dir;
+ *              that skips model caches and the private provider OAuth vault;
+ *              `--fresh` starts from an empty dir;
  *           2. build the frontend when out/apps/web is older than its sources;
  *           3. spawn the PROD entry (never the dev server) detached, bound to
  *              127.0.0.1, with every inherited VIBE_TAVERN_* var dropped so a
@@ -37,6 +38,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Database } from "bun:sqlite";
+import { PROVIDER_OAUTH_VAULT_DIRECTORY } from "../services/api/src/domain/providers/siwc/provider-oauth-vault.js";
 
 const ROOT = resolve(import.meta.dir, "..");
 const DEFAULT_PORT = 8787;
@@ -47,10 +49,11 @@ const DB_FILE = "vibe-tavern.db";
 const READY_MARKER = "[prod] Application ready.";
 const READY_TIMEOUT_MS = 180_000;
 
-/** Snapshot-copy exclusions: the DB triplet (taken via VACUUM INTO instead) and
- *  multi-hundred-MB model caches the server re-downloads on demand. */
+/** The DB triplet goes through VACUUM INTO; caches and install-local OAuth
+ * credentials must never be copied to the test instance. */
 export function isSnapshotExcluded(entryName: string): boolean {
 	if (entryName === DB_FILE || entryName.startsWith(`${DB_FILE}-`)) return true;
+	if (entryName.toLowerCase() === PROVIDER_OAUTH_VAULT_DIRECTORY) return true;
 	return entryName.endsWith("-model-cache");
 }
 

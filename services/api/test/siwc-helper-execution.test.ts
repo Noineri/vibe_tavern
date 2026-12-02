@@ -140,7 +140,13 @@ it("routes catalog and streamed Responses through the exact approved device and 
     expect(r.header).toBe(`Bearer ${marker}`);
     expect(r.body).not.toContain(marker);
   }
-  expect(JSON.parse(requests[1]?.body ?? "{}")).toMatchObject({ model, store: false, stream: true, tools: [{ name: "roll", type: "function" }] });
+  for (const request of requests.slice(1)) {
+    const body: { input: unknown[] } = JSON.parse(request.body);
+    expect(body).toMatchObject({ model, store: false, stream: true });
+    expect(body).not.toHaveProperty("tools");
+    expect(body.input[0]).toMatchObject({ type: "additional_tools", role: "developer", tools: [{ name: "roll", type: "function" }] });
+    expect(body.input.slice(1)).toMatchObject([{ role: "user" }]);
+  }
   expect(JSON.stringify(await remoteOauth.listLinks())).not.toContain(marker);
   expect(await remoteOauth.listRegistrations()).toEqual([]);
   expect(await readdir(headlessDir)).not.toContain("local-provider-auth");
