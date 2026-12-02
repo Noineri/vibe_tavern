@@ -8,6 +8,7 @@ import { DomainError, conflict, internal, notFound, validation } from "../../sha
 import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../domain/providers/siwc/openai-plan-oauth.js";
 import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
 import { createOpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
+import { createOpenAiPlanCatalog, getActiveOpenAiPlanCatalog, setActiveOpenAiPlanCatalog } from "../../domain/providers/siwc/openai-plan-models.js";
 import { createProviderOAuthVault, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
 import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
@@ -123,9 +124,24 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
   });
   setActiveOpenAiPlanInvocation(planInvocation);
 
+  // SO-35: the ONE process plan catalog, composed over the same token
+  // manager, account-service readiness facts (the ONE readiness derivation),
+  // cancel registry, and fetch seam — the authorized `/models` surface for
+  // the provider orchestrator/adapter. Refusals happen inside the catalog
+  // before any request, so an unopened or identity-only binding never
+  // reaches OpenAI.
+  const planCatalog = createOpenAiPlanCatalog({
+    listAccounts: () => accountOps.listAccounts(),
+    getAccessToken: (accountId) => tokens.getAccessToken(accountId),
+    baseFetch: fetchSeam,
+    calls: accountOps.calls,
+  });
+  setActiveOpenAiPlanCatalog(planCatalog);
+
   return {
     dispose: () => {
       if (getActiveOpenAiPlanInvocation() === planInvocation) setActiveOpenAiPlanInvocation(undefined);
+      if (getActiveOpenAiPlanCatalog() === planCatalog) setActiveOpenAiPlanCatalog(undefined);
       return flows.closeAll();
     },
     status: async () => {

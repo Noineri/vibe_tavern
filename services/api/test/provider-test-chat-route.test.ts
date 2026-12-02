@@ -199,25 +199,29 @@ describe("novelai_oa keyless model-list auth (NAI-2b)", () => {
     const calls: string[] = [];
     setProviderFetchFactory({ resolveFetch: async () => recordingFetch(calls) });
 
+    // SO-35 moved the profile source of fetchProviderModels to the stored
+    // record (the service's getProviderProfile keeps SO-14's blanket plan
+    // guard for every caller that must not execute a plan profile), so the
+    // row arrives through the store member — the SAME boundary under test:
+    // the keyless novelai_oa refusal fires before any fetch.
     const stores = strictTestDouble<StoreContainer>(
-      { proxies: {} },
+      {
+        proxies: {},
+        providers: {
+          getById: async () =>
+            makeProviderProfileRow({
+              id: "p1",
+              endpoint: "https://text.novelai.net/oa/v1",
+              apiKey: null,
+              providerPreset: "novelai_oa",
+              proxyMode: "direct",
+              proxyId: null,
+            }),
+        },
+      },
       "provider adapter stores (novelai keyless profile)",
     );
-    const providerProfileService = strictTestDouble<ProviderProfileService>(
-      {
-        getProviderProfile: async () =>
-          makeProviderProfileRow({
-            id: "p1",
-            endpoint: "https://text.novelai.net/oa/v1",
-            apiKey: null,
-            providerPreset: "novelai_oa",
-            proxyMode: "direct",
-            proxyId: null,
-          }),
-      },
-      "provider profile service (novelai keyless profile)",
-    );
-    const adapter = new ProviderAdapter(stores, providerProfileService);
+    const adapter = new ProviderAdapter(stores, strictTestDouble<ProviderProfileService>({}, "provider profile service (novelai keyless profile)"));
 
     await expect(adapter.fetchProviderModels("p1")).rejects.toThrow(/API key required/);
     expect(calls).toEqual([]);

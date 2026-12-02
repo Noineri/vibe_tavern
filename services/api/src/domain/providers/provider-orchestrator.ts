@@ -1,9 +1,10 @@
-import type { ModelCapabilities, StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import type { ModelCapabilities, StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, normalizeProviderType, resolveProviderAuthorization } from "@vibe-tavern/domain";
 import type { ProviderProfileService } from "./provider-profile-service.js";
 import { listProviderModels } from "./provider-gateway.js";
 import { resolveProviderFetchForProfile } from "./provider-fetch-factory.js";
 import { enrichModelRecords } from "./model-enrichment-service.js";
-import { normalizeProviderType } from "@vibe-tavern/domain";
+import { getActiveOpenAiPlanCatalog, listSavedProfilePlanModels } from "./siwc/openai-plan-models.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 
 /** Provider types whose model-list API requires authentication. */
@@ -17,8 +18,22 @@ export class ProviderOrchestrator {
   /**
    * Fetches models from the provider API, caches them in the DB.
    * Falls back to cached models or the profile's defaultModel on error.
+   *
+   * A ChatGPT-plan profile (SO-35) takes the authorized catalog path: the
+   * composed plan transport lists the authenticated `models[]` catalog, and
+   * a refused state THROWS the typed refusal instead of falling back — a
+   * not-ready binding must never masquerade as a one-row catalog or a
+   * `defaultModel` guess, and the existing cache stays untouched.
    */
-  async refreshProfileModels(profile: StoredProviderProfileRecord): Promise<Array<{ id: string; label: string; contextLength?: number; capabilities?: ModelCapabilities }>> {
+  async refreshProfileModels(profile: StoredProviderProfileWithAuthorization): Promise<Array<{ id: string; label: string; contextLength?: number; capabilities?: ModelCapabilities }>> {
+    const authorization = resolveProviderAuthorization(profile.authorization);
+    if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+      const fetch = await resolveProviderFetchForProfile(profile);
+      const models = await listSavedProfilePlanModels(profile, getActiveOpenAiPlanCatalog(), fetch);
+      const normalized = enrichModelRecords(models, profile.providerPreset);
+      await this.providerProfileService.setCachedProviderModels(profile.id, normalized);
+      return normalized;
+    }
     const providerType = normalizeProviderType(profile.providerPreset);
     try {
       const fetch = await resolveProviderFetchForProfile(profile);

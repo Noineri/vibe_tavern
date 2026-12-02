@@ -520,19 +520,28 @@ describe("model-cache-service discovery boundary", () => {
 describe("provider-adapter discovery boundary", () => {
 	function makeAdapterFixture(cachedModelsRecorder: { saved: CachedProviderModelsRecord["models"] }, profilePreset: string, endpoint: string) {
 		const providerProfileService = strictTestDouble<ProviderProfileService>({
-			getProviderProfile: async () => makeProviderProfileRow({
-				id: "p1",
-				endpoint,
-				providerPreset: profilePreset,
-				apiKey: "sk-test",
-			}),
 			setCachedProviderModels: async (_providerProfileId, models) => {
 				cachedModelsRecorder.saved = models;
 				return { models, cachedAt: FIXED_ISO };
 			},
 		}, "provider profile service (adapter enrichment)");
+		// SO-35 moved the profile source of fetchProviderModels to the stored
+		// record (the service's getProviderProfile keeps SO-14's blanket plan
+		// guard for callers that must not execute a plan profile), so the row
+		// arrives through the store member; the SAME enrichment boundary under
+		// test is unchanged.
 		const stores = strictTestDouble<StoreContainer>(
-			{ proxies: { getDefaultProxyId: async () => null } },
+			{
+				proxies: { getDefaultProxyId: async () => null },
+				providers: {
+					getById: async () => makeProviderProfileRow({
+						id: "p1",
+						endpoint,
+						providerPreset: profilePreset,
+						apiKey: "sk-test",
+					}),
+				},
+			},
 			"provider adapter stores (adapter enrichment)",
 		);
 		return { adapter: new ProviderAdapter(stores, providerProfileService) };

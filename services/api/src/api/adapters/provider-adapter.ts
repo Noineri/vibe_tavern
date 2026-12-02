@@ -2,10 +2,12 @@ import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
 import type { ClientProviderProfileRecord } from "../../runtime/session/session-runtime-dto.js";
 import { notFound } from "../../shared/errors.js";
 import type { StoreContainer } from "@vibe-tavern/db";
-import { COAUTHOR_TRANSPORT, PROXY_MODE, type CoauthorTransport, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderProxyMode } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, PROXY_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type CoauthorTransport, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderProxyMode } from "@vibe-tavern/domain";
 import type { UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
 import { generateText } from "ai";
 import { resolveModel } from "../../infrastructure/ai/provider-executor-utils.js";
+import { getActiveOpenAiPlanInvocation } from "../../infrastructure/ai/provider-execution-types.js";
+import { describeOpenAiPlanCatalogFailure, getActiveOpenAiPlanCatalog, listSavedProfilePlanModels, requireReadyPlanBinding } from "../../domain/providers/siwc/openai-plan-models.js";
 import type { ProviderProfileService } from "../../domain/providers/provider-profile-service.js";
 import {
 	probeProviderConnection,
@@ -111,7 +113,19 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	};
 
 	testProviderProfile = async (providerProfileId: string) => {
-		const profile = await this.getRequiredProviderProfile(providerProfileId);
+		const profile = await this.getRequiredStoredProfile(providerProfileId);
+		const authorization = resolveProviderAuthorization(profile.authorization);
+		if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+			// SO-35: the plan route has no anonymous probe — a not-ready binding
+			// is refused with the typed state before any request; a ready one is
+			// probed through the authorized models listing (the plan twin of the
+			// keyless /models probe), never an unauthenticated OpenAI call.
+			const catalog = await requireReadyPlanBinding(authorization.planBinding, getActiveOpenAiPlanCatalog());
+			const fetch = await resolveProviderFetchForProfile(profile);
+			const outcome = await catalog.listModels(authorization.planBinding, fetch);
+			if (!outcome.ok) return { success: false, error: describeOpenAiPlanCatalogFailure(outcome.reason) };
+			return { success: true, modelCount: outcome.models.length };
+		}
 		const fetch = await resolveProviderFetchForProfile(profile);
 		return probeProviderConnection({
 			baseUrl: profile.endpoint,
@@ -125,7 +139,20 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 		this.providerProfileService.deleteProviderProfile(providerProfileId);
 
 	fetchProviderModels = async (providerProfileId: string) => {
-		const profile = await this.getRequiredProviderProfile(providerProfileId);
+		const profile = await this.getRequiredStoredProfile(providerProfileId);
+		const authorization = resolveProviderAuthorization(profile.authorization);
+		if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+			// SO-35: a plan profile's Fetch Models is the authorized catalog
+			// through the actual selected route — the readiness refusal (typed,
+			// zero requests) or the `models[]` listing mapped into the SAME
+			// enrichment merge and cache write; favorites and the selected
+			// model are never touched, and no model is picked automatically.
+			const fetch = await resolveProviderFetchForProfile(profile);
+			const planModels = await listSavedProfilePlanModels(profile, getActiveOpenAiPlanCatalog(), fetch);
+			const planNormalized = enrichModelRecords(planModels, profile.providerPreset);
+			await this.providerProfileService.setCachedProviderModels(providerProfileId, planNormalized);
+			return { models: withDisplayOnlyVendorFacts(planNormalized, planModels) };
+		}
 		const fetch = await resolveProviderFetchForProfile(profile);
 		const models = await listProviderModels({
 			baseUrl: profile.endpoint,
@@ -242,8 +269,27 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	};
 
 	testProviderChatByProfile = async (providerProfileId: string, model: string, transport?: CoauthorTransport) => {
-		const profile = await this.getRequiredProviderProfile(providerProfileId);
+		const profile = await this.getRequiredStoredProfile(providerProfileId);
 		const fetch = await resolveProviderFetchForProfile(profile);
+		const authorization = resolveProviderAuthorization(profile.authorization);
+		if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
+			// SO-35: the provider test chat runs through the actual selected
+			// route — gated by the typed readiness refusal (zero requests when
+			// refused), then the SO-31 plan transport. The thread options carry
+			// the process invocation explicitly so the test seam shows its
+			// custody; resolveModel's SO-14 guard stays the fail-closed backstop.
+			await requireReadyPlanBinding(authorization.planBinding, getActiveOpenAiPlanCatalog());
+			try {
+				const result = await generateText({
+					model: resolveModel(profile, model, COAUTHOR_TRANSPORT.responses, fetch, undefined, { plan: getActiveOpenAiPlanInvocation() }),
+					prompt: "Hi",
+					maxOutputTokens: 64,
+				});
+				return { success: true, reply: result.text || "(empty response)" };
+			} catch (error) {
+				return { success: false, error: error instanceof Error ? error.message : String(error) };
+			}
+		}
 		if (transport !== COAUTHOR_TRANSPORT.responses) {
 			return testProviderChat({
 				baseUrl: profile.endpoint,
@@ -267,6 +313,23 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 
 	private async getRequiredProviderProfile(providerProfileId: string) {
 		const profile = await this.providerProfileService.getProviderProfile(providerProfileId);
+		if (!profile) {
+			throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
+		}
+		return profile;
+	}
+
+	/**
+	 * The stored record for the SO-35 plan-aware seams. The service's
+	 * `getProviderProfile` keeps SO-14's blanket not-ready guard for every
+	 * caller that must not execute a plan profile; these seams ARE the
+	 * authorized plan surfaces and enforce readiness themselves through the
+	 * catalog's typed gate (the SO-33 execution seams read the store the same
+	 * way). For an API-key profile the two reads are behavior-identical — the
+	 * guard is a no-op there.
+	 */
+	private async getRequiredStoredProfile(providerProfileId: string) {
+		const profile = await this.stores.providers.getById(providerProfileId);
 		if (!profile) {
 			throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
 		}
