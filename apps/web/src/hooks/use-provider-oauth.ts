@@ -47,7 +47,7 @@ function cancelInBackground(flowId: string): Promise<void> {
 
 /** A separate lease for each draft/profile/preset/auth-kind identity. A stale
  * browser response can neither launch a tab nor edit the newly active draft. */
-export function useProviderOAuth(scope: string | null, onSignedIn: (account: ProviderOAuthAccountSummary) => void) {
+export function useProviderOAuth(scope: string | null, onSignedIn: (account: ProviderOAuthAccountSummary, newRegistration: boolean) => void) {
   const lease = useMemo<EditorLease>(() => ({ mounted: false }), [scope]);
   const callback = useRef(onSignedIn);
   const cancelling = useRef<EditorLease | null>(null);
@@ -106,7 +106,7 @@ export function useProviderOAuth(scope: string | null, onSignedIn: (account: Pro
           }
           abandon(lease, attempt);
           show({ kind: "terminal", result: result.status === "waiting" ? { flowId: login.flowId, status: "expired" } : result });
-          if (result.status === "signed_in") callback.current(result.account);
+          if (result.status === "signed_in") callback.current(result.account, accountId === undefined);
         } catch (error) {
           if (!current()) return;
           abandon(lease, attempt);

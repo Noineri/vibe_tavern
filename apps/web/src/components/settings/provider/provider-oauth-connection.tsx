@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { PROVIDER_AUTH_KIND, type ProviderAuthKind, type ProviderPlanBinding } from "@vibe-tavern/domain";
 import { useProviderOAuth, useProviderOAuthStatus, type ProviderOAuthEditorState } from "../../../hooks/use-provider-oauth.js";
 import { useT } from "../../../i18n/context.js";
@@ -10,6 +10,7 @@ import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { ProviderOAuthAccountPicker } from "./provider-oauth-account-picker.js";
 import { ProviderOAuthAccountActions } from "./provider-oauth-account-actions.js";
 import { ProviderHelperSetup } from "./provider-helper-setup.js";
+import { ProviderPlanWelcome } from "./provider-plan-welcome.js";
 
 const hintCls = "min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 [overflow-wrap:anywhere]";
 const actionCls = "flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 py-1.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:opacity-50";
@@ -43,10 +44,32 @@ export function ProviderOAuthConnection(props: {
   const labelId = useId();
   const plan = authKind === PROVIDER_AUTH_KIND.chatgptPlan;
   const { status, readError, refresh } = useProviderOAuthStatus(plan);
-  const oauth = useProviderOAuth(plan ? JSON.stringify([scope, authKind, providerPlanBindingKey(binding)]) : null, (account) => {
+  const [welcome, setWelcome] = useState<{ scope: string; accountId: string } | null>(null);
+  const signInButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
+  const oauth = useProviderOAuth(plan ? JSON.stringify([scope, authKind, providerPlanBindingKey(binding)]) : null, (account, newRegistration) => {
     onBindingChange({ kind: "local", accountId: account.accountId });
+    setWelcome(newRegistration && account.readiness === "ready" && !account.welcomeAcknowledged
+      ? { scope, accountId: account.accountId } : null);
     void refresh();
   });
+  const welcomeInScope = plan && welcome?.scope === scope && binding?.kind === "local" && binding.accountId === welcome.accountId ? welcome : null;
+  useEffect(() => {
+    if (welcome && !welcomeInScope) setWelcome((current) => current === welcome ? null : current);
+  }, [welcome, welcomeInScope]);
+  useEffect(() => {
+    const target = returnFocus.current;
+    if (!target || welcome) return;
+    returnFocus.current = null;
+    const frame = requestAnimationFrame(() => {
+      if (target === signInButton.current) target.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [welcome, scope]);
+  const start = (accountId?: string) => {
+    setWelcome(null);
+    void oauth.start(accountId);
+  };
   const busy = oauth.state.kind === "starting" || oauth.state.kind === "waiting" || oauth.state.kind === "cancelling";
   const text = attemptText(t, oauth.state);
   const error = oauth.state.kind === "error" || (oauth.state.kind === "terminal" && oauth.state.result.status === "failed");
@@ -111,13 +134,14 @@ export function ProviderOAuthConnection(props: {
           {status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
           {signIn && (
             <div className="flex min-w-0 flex-col gap-2">
-              {accountId && <button type="button" className={actionCls} disabled={busy} onClick={() => void oauth.start(accountId)}>
+              {accountId && <button type="button" className={actionCls} disabled={busy} onClick={() => start(accountId)}>
                 {source?.readiness === "permission_required" ? t("provider_plan_enable") : t("provider_plan_sign_in_again")}
               </button>}
               <button
+                ref={signInButton}
                 type="button"
                 data-oai-siwc-button=""
-                onClick={() => void oauth.start()}
+                onClick={() => start()}
                 disabled={busy}
                 className="flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-2 rounded-full border border-white/30 bg-black px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-white transition hover:brightness-125 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50"
               >
@@ -134,6 +158,13 @@ export function ProviderOAuthConnection(props: {
           )}
           {(oauth.state.kind === "waiting" || oauth.state.kind === "starting") && (
             <button type="button" className={actionCls} onClick={() => void oauth.cancel()}>{t("cancel")}</button>
+          )}
+          {welcomeInScope && signIn && !readError && source?.readiness === "ready" && "accountId" in source && !source.welcomeAcknowledged && (
+            <ProviderPlanWelcome key={welcomeInScope.accountId} accountId={welcomeInScope.accountId} onClose={(acknowledged) => {
+              returnFocus.current = signInButton.current;
+              setWelcome((current) => current === welcomeInScope ? null : current);
+              if (acknowledged) void refresh();
+            }} />
           )}
         </div>
       )}
