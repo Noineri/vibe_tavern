@@ -11,6 +11,9 @@ const originalUrl = window.location.href;
 const originalWidth = window.innerWidth;
 browser.happyDOM.setURL("http://localhost");
 const { act, cleanup, fireEvent, render, within } = await import("@testing-library/react");
+const { useState } = await import("react");
+const { ProviderModal } = await import("../modals/ProviderModal.js");
+const { useModalStore } = await import("../../stores/modal-store.js");
 const { MobileModelSheet } = await import("./mobile-model-sheet.js");
 const { PlanUsageStatus } = await import("./plan-usage-status.js");
 const { TooltipProvider } = await import("../shared/Tooltip.js");
@@ -19,17 +22,19 @@ const { useQuotaStore } = await import("../../stores/quota-store.js");
 const originalFetch = globalThis.fetch;
 const originalProviders = useProviderDataStore.getState();
 const originalQuotas = useQuotaStore.getState();
+const originalModals = useModalStore.getState();
 function restore() {
   cleanup();
   globalThis.fetch = originalFetch;
   useProviderDataStore.setState(originalProviders);
   useQuotaStore.setState(originalQuotas);
+  useModalStore.setState(originalModals);
   browser.happyDOM.setWindowSize({ width: originalWidth });
 }
 afterEach(restore);
 afterAll(() => { restore(); browser.happyDOM.setURL(originalUrl); });
 
-const prepare = () => {
+const prepare = (editor = false) => {
   const requests: string[] = [];
   const status: ProviderOAuthStatus = {
     localAdmin: true,
@@ -48,16 +53,69 @@ const prepare = () => {
     const operation = `${method} ${path}`;
     requests.push(operation);
     if (operation === "GET /api/providers/oauth/openai/status") return Promise.resolve(Response.json(status));
+    if (editor && (operation === "GET /api/providers" || /^GET \/api\/(tts|stt|image-gen)\/profiles\/all$/.test(operation))) {
+      return Promise.resolve(Response.json([]));
+    }
     return Promise.reject(new Error(`Unexpected usage request: ${operation}`));
   });
   return { status, requests };
 };
 
-const profile = wireProviderProfile({ id: "effective_plan", defaultModel: "effective-model", authorization: {
+const profile = wireProviderProfile({ id: "effective_plan", name: "Exact plan profile", providerPreset: "openai", defaultModel: "effective-model", authorization: {
   authKind: "chatgpt_plan", planBinding: { kind: "helper", linkId: "current_link" }, displayLabel: "Exact helper", readiness: "ready",
 } });
 
 const usageHref = "https://chatgpt.com/settings/usage";
+
+function RecoveryFixture({ phone }: { phone: boolean }) {
+  const profiles = useProviderDataStore((state) => state.profiles);
+  const [sheetOpen, setSheetOpen] = useState(true);
+  return <TooltipProvider>
+    {phone
+      ? <MobileModelSheet open={sheetOpen} onClose={() => setSheetOpen(false)} providerProfile={profile} activeModelId={profile.defaultModel}
+          favoriteModels={[]} onSelectModel={() => { throw new Error("Unexpected model selection"); }}
+          context={{ permanent: 2, history: 3, inputTokens: 1, availableBudget: 12, maxTokens: 0, tokenState: "ok", permanentItems: [] }} />
+      : <PlanUsageStatus profile={profile} modelId={profile.defaultModel} />}
+    <ProviderModal providerProfiles={profiles} activeProviderProfileId="active_key"
+      onCreateProfile={unexpectedWrite} onDuplicateProfile={unexpectedWrite} onDeleteProfile={unexpectedWrite} onActivateProfile={unexpectedWrite}
+      onSaveProfile={unexpectedWrite} onTestDraft={unexpectedWrite} onTestProfile={unexpectedWrite} onTestChat={unexpectedWrite}
+      onFetchModels={unexpectedWrite} onFetchModelsForProfile={unexpectedWrite} favoriteModelsByProfile={{}}
+      onToggleFavoriteModel={unexpectedWrite} onRefreshProfiles={unexpectedWrite} proxies={[]} defaultProxyId={null} onSetDefaultProxy={unexpectedWrite} />
+  </TooltipProvider>;
+}
+
+async function unexpectedWrite(): Promise<never> { throw new Error("Unexpected provider mutation or probe"); }
+
+for (const width of [1280, 320]) {
+  test(`recovery opens the independent profile's authorization without launching or binding anything at width ${width}`, async () => {
+    browser.happyDOM.setWindowSize({ width });
+    const { requests } = prepare(true);
+    const active = wireProviderProfile({ id: "active_key", name: "RP key", isActive: true, authorization: { authKind: "api_key" } });
+    useProviderDataStore.getState().setProfiles([active, profile]);
+    const view = render(<RecoveryFixture phone={width === 320} />);
+    const sourceAction = await view.findByRole("button", { name: "provider_helper_reconnect" });
+    fireEvent.click(sourceAction);
+    const form = await view.findByDisplayValue("Exact plan profile");
+    expect(form).toBeDefined();
+    expect(view.queryByDisplayValue("RP key")).toBeNull();
+    expect(await view.findByRole("button", { name: "provider_helper_reconnect" })).toBeDefined();
+    expect(view.queryByRole("dialog", { name: "model_label" })).toBeNull();
+    expect(requests.every((request) => request.startsWith("GET "))).toBe(true);
+    expect(useProviderDataStore.getState().profiles).toEqual([active, profile]);
+  });
+}
+
+test("a stale recovery action cannot open a profile rebound to a different helper", async () => {
+  prepare();
+  useProviderDataStore.getState().setProfiles([profile]);
+  const view = render(<PlanUsageStatus profile={profile} modelId={profile.defaultModel} />);
+  const action = await view.findByRole("button", { name: "provider_helper_reconnect" });
+  act(() => useProviderDataStore.getState().setProfiles([wireProviderProfile({ ...profile, authorization: {
+    authKind: "chatgpt_plan", planBinding: { kind: "helper", linkId: "other_link" }, displayLabel: "Other helper", readiness: "ready",
+  } })]));
+  fireEvent.click(action);
+  expect(useModalStore.getState().isProviderModalOpen).toBe(false);
+});
 
 test("the desktop status follows the selected credential and does not appear for a key or empty model", async () => {
   const { requests } = prepare();

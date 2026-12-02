@@ -45,7 +45,7 @@ import { useImageProfiles } from "../../hooks/use-image-profiles.js";
 import { profileToForm, type FormState } from "./provider-profile-to-form.js";
 import { useProviderBindingFollow } from "./provider-modal-follow.js";
 import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
-import { resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
+import { findPlanRecoveryProfile, resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 
 export type { FormState } from "./provider-profile-to-form.js";
@@ -114,6 +114,8 @@ export function ProviderModal({
 }: ProviderModalProps) {
   const isOpen = useModalStore((s) => s.isProviderModalOpen);
   const providerModalOrigin = useModalStore((s) => s.providerModalOrigin);
+  const recoveryTarget = useModalStore((s) => s.providerPlanRecoveryTarget);
+  const recoveryProfile = recoveryTarget ? findPlanRecoveryProfile(providerProfiles, recoveryTarget) : undefined;
   const closeProviderModalOrigin = useModalStore((s) => s.closeProviderModalOrigin);
   const returnToCoauthorProviderModal = useModalStore((s) => s.returnToCoauthorProviderModal);
   const isArmServer = useBootstrapStore((s) => s.data?.isArmServer ?? false);
@@ -193,12 +195,10 @@ export function ProviderModal({
   // ── Init on open ──
   useEffect(() => {
     if (!isOpen) return;
-    const target = activeProviderProfileId ?? providerProfiles[0]?.id ?? null;
-    if (target) {
-      const p = providerProfiles.find((pr) => pr.id === target);
-      if (p) { setEditingId(p.id); setForm(profileToForm(p)); loadSelectionModels(p); }
-    }
-    setTestOk(null); setHeaderMode("view"); setIsNew(false); setDirty(false); setConfirmClose(false); setConfirmDelete(false);
+    const p = recoveryTarget ? recoveryProfile : providerProfiles.find(({ id }) => id === (activeProviderProfileId ?? providerProfiles[0]?.id));
+    if (p) { setEditingId(p.id); setForm(profileToForm(p)); loadSelectionModels(p); }
+    else if (recoveryTarget) { setEditingId(null); setForm(null); }
+    setTestOk(null); setHeaderMode(recoveryProfile ? "edit" : "view"); setIsNew(false); setDirty(false); setConfirmClose(false); setConfirmDelete(false);
     // Form was (re)built from the profile — editingModelId reset to null — so
     // the follow MUST re-hydrate even if this followKey was already visited
     // this mount (owner bug 2026-11-01: a stale ref suppressed the hydrate
@@ -509,6 +509,7 @@ export function ProviderModal({
 
       <MasterDetailModal
         isOpen={true}
+        openInDetail={!!recoveryProfile}
         onClose={handleClose}
         title={t("provider_settings_title")}
         subtitle={t("provider_settings_desc")}

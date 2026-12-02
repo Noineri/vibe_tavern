@@ -1,5 +1,6 @@
 import type { ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
-import type { ProviderPlanBinding } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, type ProviderPlanBinding } from "@vibe-tavern/domain";
+import type { ProviderProfileRecord } from "../api/types.js";
 import type { useT } from "../i18n/context.js";
 
 export const CHATGPT_PLAN_USAGE_URL = "https://chatgpt.com/settings/usage";
@@ -9,6 +10,31 @@ export const CHATGPT_PLAN_PRIVACY_URL = "https://openai.com/policies/privacy-pol
 export function providerPlanBindingKey(binding?: ProviderPlanBinding | null): string {
   if (!binding) return "";
   return binding.kind === "local" ? `local:${binding.accountId}` : `helper:${binding.linkId}`;
+}
+
+/** A recovery request names the profile AND the source it had when captured. */
+export interface ProviderPlanRecoveryTarget {
+  profileId: string;
+  binding: ProviderPlanBinding;
+}
+
+type PlanProfile = Pick<ProviderProfileRecord, "id" | "authorization">;
+
+export function capturePlanRecoveryTarget(profile?: PlanProfile | null): ProviderPlanRecoveryTarget | undefined {
+  const auth = profile?.authorization;
+  return profile && auth?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+    ? { profileId: profile.id, binding: auth.planBinding }
+    : undefined;
+}
+
+export function findPlanRecoveryProfile<T extends PlanProfile>(
+  profiles: readonly T[], target: ProviderPlanRecoveryTarget,
+): T | undefined {
+  return profiles.find((profile) => {
+    if (profile.id !== target.profileId) return false;
+    const current = capturePlanRecoveryTarget(profile);
+    return !!current && providerPlanBindingKey(current.binding) === providerPlanBindingKey(target.binding);
+  });
 }
 
 /** The live overview, not the provider-profile's stored metadata, owns readiness. */

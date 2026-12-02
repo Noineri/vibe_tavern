@@ -1,11 +1,14 @@
 import { create } from "zustand";
 import type { SettingsSectionId } from "../lib/settings-section-registry.js";
+import { findPlanRecoveryProfile, type ProviderPlanRecoveryTarget } from "../lib/provider-plan-presentation.js";
+import { useProviderDataStore } from "./provider-data-store.js";
 
 export interface ModalState {
   isProviderModalOpen: boolean;
   isCoauthorProviderModalOpen: boolean;
   /** Origin is set only by the atomic Co-Author → connections transition. */
   providerModalOrigin: "coauthor" | null;
+  providerPlanRecoveryTarget: ProviderPlanRecoveryTarget | null;
   coauthorResumeProfileId: string | null;
   isPromptManagerOpen: boolean;
   isPersonaModalOpen: boolean;
@@ -26,6 +29,7 @@ export interface ModalActions {
   setIsProviderModalOpen: (open: boolean) => void;
   setCoauthorProviderModalOpen: (open: boolean) => void;
   openProviderModalFromCoauthor: () => void;
+  openProviderPlanRecovery: (target: ProviderPlanRecoveryTarget) => boolean;
   returnToCoauthorProviderModal: (profileId?: string | null) => void;
   closeProviderModalOrigin: () => void;
   consumeCoauthorResumeProfileId: () => string | null;
@@ -48,6 +52,7 @@ export const useModalStore = create<ModalStore>()((set, get) => ({
   isProviderModalOpen: false,
   isCoauthorProviderModalOpen: false,
   providerModalOrigin: null,
+  providerPlanRecoveryTarget: null,
   coauthorResumeProfileId: null,
   isPromptManagerOpen: false,
   isPersonaModalOpen: false,
@@ -61,11 +66,18 @@ export const useModalStore = create<ModalStore>()((set, get) => ({
   isSettingsOpen: false,
   settingsSection: null,
   settingsOpenRequest: 0,
-  setIsProviderModalOpen: (open) => set(open ? { isProviderModalOpen: true, providerModalOrigin: null } : { isProviderModalOpen: false, providerModalOrigin: null }),
+  setIsProviderModalOpen: (open) => set({ isProviderModalOpen: open, providerModalOrigin: null, providerPlanRecoveryTarget: null }),
   setCoauthorProviderModalOpen: (open) => set({ isCoauthorProviderModalOpen: open }),
-  openProviderModalFromCoauthor: () => set({ isCoauthorProviderModalOpen: false, isProviderModalOpen: true, providerModalOrigin: "coauthor" }),
-  returnToCoauthorProviderModal: (profileId = null) => set({ isProviderModalOpen: false, isCoauthorProviderModalOpen: true, providerModalOrigin: null, coauthorResumeProfileId: profileId }),
-  closeProviderModalOrigin: () => set({ isProviderModalOpen: false, providerModalOrigin: null, coauthorResumeProfileId: null }),
+  openProviderModalFromCoauthor: () => set({ isCoauthorProviderModalOpen: false, isProviderModalOpen: true, providerModalOrigin: "coauthor", providerPlanRecoveryTarget: null }),
+  openProviderPlanRecovery: (target) => {
+    // Never replace an open editor's draft, or resolve a stale action to
+    // whichever other source is active now.
+    if (get().isProviderModalOpen || !findPlanRecoveryProfile(useProviderDataStore.getState().profiles, target)) return false;
+    set({ isProviderModalOpen: true, providerModalOrigin: null, providerPlanRecoveryTarget: target });
+    return true;
+  },
+  returnToCoauthorProviderModal: (profileId = null) => set({ isProviderModalOpen: false, isCoauthorProviderModalOpen: true, providerModalOrigin: null, providerPlanRecoveryTarget: null, coauthorResumeProfileId: profileId }),
+  closeProviderModalOrigin: () => set({ isProviderModalOpen: false, providerModalOrigin: null, providerPlanRecoveryTarget: null, coauthorResumeProfileId: null }),
   consumeCoauthorResumeProfileId: () => {
     const profileId = get().coauthorResumeProfileId;
     set({ coauthorResumeProfileId: null });

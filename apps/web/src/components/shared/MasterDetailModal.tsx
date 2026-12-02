@@ -193,6 +193,8 @@ export interface MasterDetailModalProps<T extends string = string> {
 
   /** Content for the left column (list). Can be a render prop to access openDetail. */
   masterContent: ReactNode | ((ctx: { openDetail: () => void }) => ReactNode);
+  /** Open a deep-linked item directly in the mobile detail pane. */
+  openInDetail?: boolean;
   /** Content for the right column (editor). */
   detailContent: ReactNode | ((ctx: { closeDetail: () => void }) => ReactNode);
 
@@ -234,6 +236,7 @@ export function MasterDetailModal<T extends string = string>({
   tabs,
   dirty,
   masterContent,
+  openInDetail = false,
   detailContent,
   footer,
   onBack,
@@ -249,14 +252,11 @@ export function MasterDetailModal<T extends string = string>({
 }: MasterDetailModalProps<T>) {
   const isMobile = useIsMobile();
   const { t } = useT();
-  const [isDetailOpen, setIsDetailOpen] = useState(false);
+  const [isDetailOpen, setIsDetailOpen] = useState(isOpen && openInDetail);
 
-  // Reset drill-down state when modal closes
   useEffect(() => {
-    if (!isOpen) {
-      setIsDetailOpen(false);
-    }
-  }, [isOpen]);
+    setIsDetailOpen(isOpen && openInDetail);
+  }, [isOpen, openInDetail]);
 
   if (!isOpen) return null;
 
