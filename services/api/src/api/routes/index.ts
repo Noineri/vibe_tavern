@@ -14,6 +14,7 @@ import { createImageGenRoutes } from "./image-gen.js";
 import { createServicePromptRoutes } from "./service-prompts.js";
 import { createImagePromptProfileRoutes } from "./image-prompt-profiles.js";
 import { createProviderRoutes } from "./provider.js";
+import { createProviderOAuthRoutes } from "./provider-oauth.js";
 import { createProxyRoutes } from "./proxy.js";
 import { createPresetRoutes } from "./preset.js";
 import { createImportRoutes } from "./import.js";
@@ -63,6 +64,7 @@ export function createApiRouter(runtime: RuntimeApi) {
     .route("/", createSttRoutes(runtime.stt))
     .route("/", createImageGenRoutes(runtime.imageGen))
     .route("/", createProviderRoutes(runtime.provider))
+    .route("/", createProviderOAuthRoutes(runtime.providerOAuth))
     .route("/", createProxyRoutes(runtime.proxy))
     .route("/", createPresetRoutes(runtime.preset))
     .route("/", createImportRoutes(runtime.importExport))

@@ -24,6 +24,8 @@ import { NarrationLibraryService } from "../../domain/tts/narration-library.js";
 import { SttAdapter } from "./stt-adapter.js";
 import { ImageGenAdapter } from "./image-gen-adapter.js";
 import { ProviderAdapter } from "./provider-adapter.js";
+import { createUnavailableProviderOAuthApi, type ProviderOAuthAdapterInstance } from "./provider-oauth-adapter.js";
+import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
 import { ProxyAdapter } from "./proxy-adapter.js";
 import { PresetAdapter } from "./preset-adapter.js";
 import { ImportExportAdapter } from "./import-export-adapter.js";
@@ -93,6 +95,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 	readonly stt: SttAdapter;
 	readonly imageGen: ImageGenAdapter;
 	readonly provider: ProviderAdapter;
+	readonly providerOAuth: ProviderOAuthRuntimeApi;
 	readonly proxy: ProxyAdapter;
 	readonly preset: PresetAdapter;
 	readonly importExport: ImportExportAdapter;
@@ -161,6 +164,12 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		 * open-in-file-manager action. Optional so harnesses can omit it — the
 		 * adapter then answers `{ available: false }`. */
 		dataDir?: string,
+		/** SO-24: the composed ChatGPT-plan sign-in slice. Optional so
+		 * lifecycle-only harnesses can omit it — the member then fails closed
+		 * on every call instead of silently misbehaving. Production
+		 * (server-runtime) always injects the real adapter, whose `dispose`
+		 * closes the flow manager's loopback listeners at shutdown. */
+		providerOAuthApi?: ProviderOAuthAdapterInstance,
 	) {
 		const bootstrapAdapter = new BootstrapAdapter(sessionRuntime);
 		this.bootstrap = bootstrapAdapter.bootstrap;
@@ -193,6 +202,9 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		});
 		this.tts = new TtsAdapter(stores, narrationLibrary);
 		this.provider = new ProviderAdapter(stores, providerProfileService);
+		// SO-24: fail-closed when unwired (see the constructor param comment);
+		// the real adapter owns the flow manager and its listener teardown.
+		this.providerOAuth = providerOAuthApi ?? createUnavailableProviderOAuthApi("no provider OAuth runtime was wired");
 		this.proxy = new ProxyAdapter(proxyService);
 		this.preset = new PresetAdapter(promptPresetService);
 		this.importExport = new ImportExportAdapter(sessionRuntime);

@@ -16,6 +16,7 @@ import type { SidechatSearchRuntimeApi } from "./sidechat-search-api.js";
 import type { UserThemeRuntimeApi } from "./user-theme-api.js";
 import type { SystemRuntimeApi } from "./system-api.js";
 import type { DiagnosticsRuntimeApi } from "./diagnostics-api.js";
+import type { ProviderOAuthRuntimeApi } from "./provider-oauth-api.js";
 
 /** Composition only; feature contracts remain independently importable. */
 export interface RuntimeApi extends TrackerTemplateApi {
@@ -35,6 +36,9 @@ export interface RuntimeApi extends TrackerTemplateApi {
   stt: SttRuntimeApi;
   imageGen: ImageGenRuntimeApi;
   provider: ProviderRuntimeApi;
+  /** The ChatGPT-plan sign-in slice (SO-24) — sanitized status plus
+   * local-admin-gated login/launch/cancel and account operations. */
+  providerOAuth: ProviderOAuthRuntimeApi;
   proxy: ProxyRuntimeApi;
   preset: PresetRuntimeApi;
   importExport: ImportExportRuntimeApi;

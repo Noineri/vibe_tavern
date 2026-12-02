@@ -44,6 +44,7 @@ export function makeRuntimeApi(
 			stt: uncalled("stt"),
 			imageGen: uncalled("imageGen"),
 			provider: uncalled("provider"),
+			providerOAuth: uncalled("providerOAuth"),
 			proxy: uncalled("proxy"),
 			preset: uncalled("preset"),
 			importExport: uncalled("importExport"),

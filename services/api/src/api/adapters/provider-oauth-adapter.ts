@@ -1,0 +1,236 @@
+import {
+  ProviderOAuthStore,
+  type ProviderOAuthLink, type StoreContainer,
+} from "@vibe-tavern/db";
+import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import { type ProviderOAuthLinkSummary, type ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
+import { DomainError, conflict, internal, notFound, validation } from "../../shared/errors.js";
+import { OpenAiPlanOAuthError, createOpenAiPlanOAuthFlowManager } from "../../domain/providers/siwc/openai-plan-oauth.js";
+import { createOpenAiPlanTokenManager, timerDelay } from "../../domain/providers/siwc/openai-plan-tokens.js";
+import { createProviderOAuthVault, type ProviderOAuthVault } from "../../domain/providers/siwc/provider-oauth-vault.js";
+import { ProviderOAuthAccountError, createProviderOAuthAccountService } from "../../domain/providers/siwc/provider-oauth-account-service.js";
+import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
+
+/**
+ * The SO-24 composition of the ChatGPT-plan sign-in slice: this adapter owns
+ * the ONLY construction of the SO-21 vault, SO-22 flow manager, and SO-23
+ * account service in the runtime, binds them to the real stores, and exposes
+ * the typed `providerOAuth` members the routes consume.
+ *
+ * Layering: the flow manager already owns flow custody (owner identity,
+ * server-owned expiry, one terminal result, listener cleanup, final
+ * ownership check before any credential write); the account service already
+ * owns serialized sign-out with bounded revocation; the vault already owns
+ * protected install-local storage. What this adapter adds is exactly the
+ * composition-root duty SO-22 left to SO-24 — the token-free registration
+ * persistence around the commit seam (`commitRegistration`: metadata write,
+ * signed-in marking, and the display-label/consent summary the terminal
+ * status reports) and the store-backed projections for the sanitized status.
+ *
+ * Fixed capability derivation (one place): direct sign-in ships with this
+ * slice; the local-helper and headless-pairing capabilities stay false until
+ * wave 4's helper link exists.
+ */
+export interface ProviderOAuthAdapterDeps {
+  readonly stores: StoreContainer;
+  /** The server's data directory; the vault owns `<dataDir>/local-provider-auth`. */
+  readonly dataDir: string;
+  /** Epoch-millisecond clock; injectable for tests, wall clock in production. */
+  readonly clock?: () => number;
+  /** All OpenAI discovery/JWKS/token traffic goes through here; injectable
+   * for tests (the no-network rule), global fetch in production. */
+  readonly fetch?: typeof fetch;
+  /** Protected credential storage; injectable for tests, the real
+   * owner-only install-local vault in production. */
+  readonly vault?: ProviderOAuthVault;
+}
+
+/** The composed slice plus the runtime-lifecycle teardown the composition
+ * root registers (the flow manager's loopback listeners must not outlive the
+ * process). The RuntimeApi member itself stays the narrow contract. */
+export type ProviderOAuthAdapterInstance = ProviderOAuthRuntimeApi & { readonly dispose: () => Promise<void> };
+
+export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): ProviderOAuthAdapterInstance {
+  const oauth = new ProviderOAuthStore(deps.stores.db);
+  const vault = deps.vault ?? createProviderOAuthVault(deps.dataDir);
+  const clock = deps.clock ?? (() => Date.now());
+  const fetchSeam = deps.fetch ?? globalFetchSeam();
+  const tokens = createOpenAiPlanTokenManager({ vault, clock, fetch: fetchSeam, delay: timerDelay });
+  const flows = createOpenAiPlanOAuthFlowManager({
+    vault, clock, fetch: fetchSeam,
+    // Re-login facts: the retained issued client ID and subject, regardless
+    // of signed-out state — the registration is retained precisely so a
+    // future sign-in can reuse it (never another client's token set).
+    findRegistration: async (accountId) => {
+      const row = await oauth.getRegistration(accountId);
+      return row === null ? null : { clientId: row.clientId, subject: row.subject, email: row.email };
+    },
+    commitRegistration: async (write) => {
+      // Metadata first (token-free), then the SO-22 flow saves the credential.
+      // A successful sign-in un-signs-out the registration; consent is NOT
+      // restored (sign-out cleared it deliberately) and the welcome stays
+      // acknowledged once per account.
+      await oauth.saveRegistration({
+        id: write.accountId, issuer: write.issuer, subject: write.subject,
+        clientId: write.clientId, email: write.email,
+        displayLabel: write.email ?? "ChatGPT account",
+      });
+      await oauth.markRegistrationSignedIn(write.accountId);
+      const row = await oauth.getRegistration(write.accountId);
+      return {
+        displayLabel: row?.displayLabel ?? write.email ?? "ChatGPT account",
+        backgroundConsent: row !== null && row.backgroundConsentAt !== null,
+        welcomeAcknowledged: row !== null && row.welcomeAcknowledgedAt !== null,
+      };
+    },
+  });
+  const accountOps = createProviderOAuthAccountService({
+    vault, tokens,
+    listRegistrations: async () => (await oauth.listRegistrations()).map((row) => ({
+      accountId: row.id,
+      email: row.email,
+      displayLabel: row.displayLabel,
+      signedOut: row.signedOutAt !== null,
+      backgroundConsent: row.backgroundConsentAt !== null,
+      welcomeAcknowledged: row.welcomeAcknowledgedAt !== null,
+    })),
+    markRegistrationSignedOut: (accountId) => oauth.markRegistrationSignedOut(accountId),
+    countAccountProfiles: async (accountId) => {
+      const profiles = await deps.stores.providers.listAll();
+      return profiles.filter((row) => row.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+        && row.authorization.planBinding.kind === "local"
+        && row.authorization.planBinding.accountId === accountId).length;
+    },
+    // Helper links do not exist until wave 4; the count reads the same store
+    // the sanitized status projects so the warning number is never invented.
+    countAccountLinks: async (accountId) => (await oauth.listLinks())
+      .filter((row) => row.localAccountId === accountId && row.revokedAt === null).length,
+  });
+
+  return {
+    dispose: () => flows.closeAll(),
+    status: async () => {
+      const [accounts, links] = await Promise.all([accountOps.listAccounts(), oauth.listLinks()]);
+      return {
+        capabilities: PROVIDER_OAUTH_CAPABILITIES,
+        accounts,
+        links: links.map(toLinkSummary),
+      };
+    },
+    startLogin: (owner, accountId) => flows.startSignIn({ owner, accountId }).catch(fail),
+    flowStatus: (flowId, owner) => flows.getStatus(flowId, owner).catch(fail),
+    cancelLogin: (flowId, owner) => flows.cancel(flowId, owner).catch(fail),
+    launchTarget: (flowId, owner) => flows.launchSignIn(flowId, owner).catch(fail),
+    signOut: (accountId) => accountOps.signOut(accountId).catch(fail),
+    acknowledgeWelcome: async (accountId) => {
+      await requireRegistration(oauth, accountId);
+      await oauth.acknowledgeRegistrationWelcome(accountId);
+      const row = await oauth.getRegistration(accountId);
+      // The store only acknowledges signed-in registrations; a signed-out or
+      // concurrently signed-out account must not read as acknowledged.
+      if (row === null || row.welcomeAcknowledgedAt === null) {
+        throw conflict("The welcome acknowledgment requires a signed-in account.");
+      }
+      return { acknowledged: true };
+    },
+    setBackgroundConsent: async (binding, allowed) => {
+      if (binding.kind === "local") {
+        const existing = await oauth.getRegistration(binding.accountId);
+        if (existing === null) throw unknownAccount();
+        // Enabling requires a signed-in registration (store-verified); clearing
+        // always works, so a stale consent never survives a sign-out.
+        if (allowed && (await oauth.setRegistrationBackgroundConsent(binding.accountId, true)) === null) {
+          throw conflict("Background use requires a signed-in account.");
+        }
+        if (!allowed) await oauth.setRegistrationBackgroundConsent(binding.accountId, false);
+      } else {
+        const existing = await oauth.getLink(binding.linkId);
+        if (existing === null) throw unknownLink();
+        if (allowed && (await oauth.setLinkBackgroundConsent(binding.linkId, true)) === null) {
+          throw conflict("Background use requires an unrevoked helper link.");
+        }
+        if (!allowed) await oauth.setLinkBackgroundConsent(binding.linkId, false);
+      }
+      return { planBinding: binding, allowed };
+    },
+  };
+}
+
+/** The capability surface this wave ships (one derivation, adapter-owned). */
+const PROVIDER_OAUTH_CAPABILITIES: ProviderOAuthStatus["capabilities"] = {
+  directSignIn: true,
+  localHelper: false,
+  headlessPairing: false,
+};
+
+/** The late-bound global fetch as a `typeof fetch` value: Bun's fetch type
+ * carries the `preconnect` namespace member, which a bare delegation arrow
+ * loses — carry it explicitly (the test-fetch-seam / completion-model
+ * pattern, cast-free). Late-bound so a later seam install is honored. */
+function globalFetchSeam(): typeof fetch {
+  return Object.assign(
+    (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => globalThis.fetch(input, init),
+    { preconnect: globalThis.fetch.preconnect },
+  );
+}
+
+/** The sanitized helper-link projection: alias as the display label, the
+ * store's revocation marker as readiness, and the consent marker as stored. */
+function toLinkSummary(row: ProviderOAuthLink): ProviderOAuthLinkSummary {
+  return {
+    linkId: row.id,
+    displayLabel: row.alias,
+    readiness: row.revokedAt === null ? "helper_offline" : "helper_revoked",
+    backgroundConsent: row.backgroundConsentAt !== null,
+  };
+}
+
+async function requireRegistration(oauth: ProviderOAuthStore, accountId: string): Promise<void> {
+  if ((await oauth.getRegistration(accountId)) === null) throw unknownAccount();
+}
+
+function unknownAccount(): DomainError {
+  return notFound("Provider OAuth account", "No saved OpenAI plan account matches this identifier.");
+}
+
+function unknownLink(): DomainError {
+  return notFound("Provider OAuth helper link", "No saved helper link matches this identifier.");
+}
+
+/** Domain custody errors become the app-level DomainError vocabulary; an
+ * unknown error propagates unchanged to the generic handler. The messages
+ * are the domain modules' own fixed, credential-free wording — one source. */
+function fail(error: unknown): never {
+  if (error instanceof OpenAiPlanOAuthError) {
+    if (error.code === "flow_not_found") throw notFound("Provider OAuth flow", error.message);
+    if (error.code === "account_not_found") throw unknownAccount();
+    if (error.code === "invalid_request") throw validation(error.message);
+    throw internal(error.message);
+  }
+  if (error instanceof ProviderOAuthAccountError) {
+    if (error.code === "account_not_found") throw unknownAccount();
+    throw internal(error.message);
+  }
+  throw error;
+}
+
+/**
+ * The fail-closed slice for processes that compose `RuntimeApiAdapter`
+ * without the sign-in runtime (lifecycle-only test harnesses): every member
+ * refuses with a 500-shaped DomainError instead of silently misbehaving.
+ */
+export function createUnavailableProviderOAuthApi(reason: string): ProviderOAuthRuntimeApi {
+  const refuse = (): never => {
+    throw internal(`The provider OAuth slice is not available in this process: ${reason}`);
+  };
+  return {
+    status: () => refuse(),
+    startLogin: () => refuse(),
+    flowStatus: () => refuse(),
+    cancelLogin: () => refuse(),
+    launchTarget: () => refuse(),
+    signOut: () => refuse(),
+    acknowledgeWelcome: () => refuse(),
+    setBackgroundConsent: () => refuse(),
+  };
+}
