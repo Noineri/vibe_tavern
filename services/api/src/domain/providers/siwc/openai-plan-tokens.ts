@@ -187,6 +187,7 @@ export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiP
     try {
       response = await deps.fetch(SIWC_TOKEN_ENDPOINT, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: body.toString(),
         signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
@@ -294,6 +295,7 @@ export function createOpenAiPlanTokenManager(deps: OpenAiPlanTokenDeps): OpenAiP
         try {
           response = await deps.fetch(discovery.revocationEndpoint, {
             method: "POST",
+            redirect: "error",
             headers: { "content-type": "application/x-www-form-urlencoded" },
             body: body.toString(),
             signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),

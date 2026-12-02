@@ -152,6 +152,9 @@ export interface OpenAiPlanOAuthDeps {
   readonly findRegistration: (accountId: string) => Promise<OpenAiPlanRegistrationLookup | null>;
   /** Token-free registration write; runs before the credential enters the vault. */
   readonly commitRegistration: (registration: OpenAiPlanRegistrationWrite) => Promise<OpenAiPlanCommitSummary>;
+  /** The live runtime shares this queue with rotation and sign-out. */
+  readonly runAccountExclusive?: <T>(accountId: string, work: () => Promise<T>) => Promise<T>;
+  readonly markSignedIn?: (accountId: string) => Promise<unknown>;
 }
 
 export interface OpenAiPlanOAuthFlowManager {
@@ -160,12 +163,13 @@ export interface OpenAiPlanOAuthFlowManager {
   launchSignIn(flowId: string, owner: string): Promise<string>;
   getStatus(flowId: string, owner: string): Promise<ProviderOAuthFlowStatus>;
   cancel(flowId: string, owner: string): Promise<ProviderOAuthFlowStatus>;
+  cancelForAccount(accountId: string): Promise<void>;
   /** Stop every live listener; wired into the server shutdown lifecycle. */
   closeAll(): Promise<void>;
 }
 
 type FlowFailureReason = Extract<ProviderOAuthFlowStatus, { status: "failed" }>["reason"];
-type AttemptState = "awaiting_callback" | "completing" | "settled";
+type AttemptState = "awaiting_callback" | "exchanging" | "committing" | "settled";
 
 interface SignInAttempt {
   readonly flowId: string;
@@ -182,6 +186,8 @@ interface SignInAttempt {
   readonly nonce: string;
   readonly expectedState: string;
   readonly launchTicket: string;
+  readonly exchangeAbort: AbortController;
+  deadline?: ReturnType<typeof setTimeout>;
   /** Set after the listener binds; the redirect URI depends on the port. */
   port: number;
   redirectUri: string;
@@ -262,6 +268,7 @@ function notFoundResponse(): Response {
 
 export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): OpenAiPlanOAuthFlowManager {
   const attempts = new Map<string, SignInAttempt>();
+  let closed = false;
 
   function failedStatus(flowId: string, reason: FlowFailureReason): ProviderOAuthFlowStatus {
     return { status: "failed", flowId, reason };
@@ -284,6 +291,8 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     attempt.terminal = status;
     attempt.state = "settled";
     attempt.settledAtMs = deps.clock();
+    if (attempt.deadline) clearTimeout(attempt.deadline);
+    attempt.exchangeAbort.abort();
     stopListener(attempt);
     for (const waiter of attempt.terminalWaiters.splice(0)) waiter(status);
   }
@@ -299,10 +308,9 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     return attempt;
   }
 
-  /** Server-owned expiry settles only while the attempt is still waiting. */
-  function settleExpiredIfWaiting(attempt: SignInAttempt): ProviderOAuthFlowStatus | null {
-    if (attempt.terminal !== null || attempt.state !== "awaiting_callback") return null;
-    if (deps.clock() < attempt.expiresAtMs) return null;
+  /** The server-owned deadline includes the exchange, but not a write already admitted. */
+  function settleExpired(attempt: SignInAttempt, deadlineReached = deps.clock() >= attempt.expiresAtMs): ProviderOAuthFlowStatus | null {
+    if (attempt.terminal !== null || attempt.state === "committing" || !deadlineReached) return null;
     const expired: ProviderOAuthFlowStatus = { status: "expired", flowId: attempt.flowId };
     settle(attempt, expired);
     return expired;
@@ -345,7 +353,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
       || ticket === null || ticket !== attempt.launchTicket) {
       return htmlResponse(RETRY_HTML);
     }
-    if (settleExpiredIfWaiting(attempt) !== null) return htmlResponse(RETRY_HTML);
+    if (settleExpired(attempt) !== null) return htmlResponse(RETRY_HTML);
     attempt.launchTicketUsed = true;
     // The authorize URL leaves only as a top-level redirect, never as JSON.
     return redirectResponse(attempt.authorizeUrl);
@@ -371,8 +379,8 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
    * attempt that expired while the browser was away. */
   function claimCompletion(attempt: SignInAttempt): boolean {
     if (attempt.state !== "awaiting_callback" || attempt.terminal !== null) return false;
-    if (settleExpiredIfWaiting(attempt) !== null) return false;
-    attempt.state = "completing";
+    if (settleExpired(attempt) !== null) return false;
+    attempt.state = "exchanging";
     return true;
   }
 
@@ -389,9 +397,10 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     try {
       response = await deps.fetch(tokenEndpoint, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/x-www-form-urlencoded" },
         body: body.toString(),
-        signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
+        signal: AbortSignal.any([attempt.exchangeAbort.signal, AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS)]),
       });
     } catch {
       throw new TokenExchangeError("unusable");
@@ -425,13 +434,15 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     };
     let discovery: OpenIdConfiguration;
     try {
-      discovery = await fetchOpenIdConfiguration(deps.fetch);
+      discovery = await fetchOpenIdConfiguration(deps.fetch, attempt.exchangeAbort.signal);
+      attempt.exchangeAbort.signal.throwIfAborted();
     } catch {
       return failWith("provider_unavailable");
     }
     let keys: JsonWebKeyRecord[];
     try {
-      keys = await fetchJsonWebKeySet(deps.fetch, discovery.jwksUri);
+      keys = await fetchJsonWebKeySet(deps.fetch, discovery.jwksUri, attempt.exchangeAbort.signal);
+      attempt.exchangeAbort.signal.throwIfAborted();
     } catch {
       return failWith("provider_unavailable");
     }
@@ -455,60 +466,43 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     });
     if (!identity.ok) return failWith(identity.reason);
 
-    // Final ownership check before committing credentials. Single-threaded JS
-    // makes this check and the first credential write atomic with respect to
-    // cancel (cancel awaits the terminal result while the flow is completing)
-    // and expiry (which settles only while the flow is still waiting).
-    if (attempt.terminal !== null || attempt.state !== "completing") return htmlResponse(RETRY_HTML);
-    if (deps.clock() >= attempt.expiresAtMs) {
-      settle(attempt, { status: "expired", flowId: attempt.flowId });
-      return htmlResponse(RETRY_HTML);
-    }
-
-    let commit: OpenAiPlanCommitSummary;
-    try {
-      commit = await deps.commitRegistration({
-        accountId: attempt.accountId,
-        issuer: SIWC_ISSUER,
-        subject: identity.subject,
-        clientId: issuedClientId,
-        email: identity.email,
+    // The final ownership fence is inside the write queue, not before waiting
+    // for it. Cancellation/expiry can settle the exchange without writing.
+    const persist = async (): Promise<Response> => {
+      if (attempt.terminal !== null || attempt.state !== "exchanging" || settleExpired(attempt) !== null) {
+        return htmlResponse(RETRY_HTML);
+      }
+      attempt.state = "committing";
+      const commit = await deps.commitRegistration({
+        accountId: attempt.accountId, issuer: SIWC_ISSUER, subject: identity.subject,
+        clientId: issuedClientId, email: identity.email,
       });
-    } catch {
-      return failWith("vault_unavailable");
-    }
-    const credential: ProviderOAuthCredentialRecord = {
-      registrationId: attempt.accountId,
-      issuer: SIWC_ISSUER,
-      subject: identity.subject,
-      clientId: issuedClientId,
-      accessToken: token.access_token,
-      refreshToken: token.refresh_token ?? null,
-      idToken: token.id_token,
-      expiresAt: new Date(deps.clock() + token.expires_in * 1000).toISOString(),
-      scopes: grantedScopes,
+      const credential: ProviderOAuthCredentialRecord = {
+        registrationId: attempt.accountId, issuer: SIWC_ISSUER, subject: identity.subject, clientId: issuedClientId,
+        accessToken: token.access_token, refreshToken: token.refresh_token ?? null, idToken: token.id_token,
+        expiresAt: new Date(deps.clock() + token.expires_in * 1000).toISOString(), scopes: grantedScopes,
+      };
+      await deps.vault.save(credential);
+      await deps.markSignedIn?.(attempt.accountId);
+      settle(attempt, {
+        status: "signed_in",
+        flowId: attempt.flowId,
+        account: {
+          accountId: attempt.accountId,
+          displayLabel: commit.displayLabel,
+          email: identity.email,
+          readiness: grantedScopes.includes(SIWC_DIRECT_SCOPE) ? "ready" : "permission_required",
+          backgroundConsent: commit.backgroundConsent,
+          welcomeAcknowledged: commit.welcomeAcknowledged,
+        },
+      });
+      return htmlResponse(FINISH_HTML);
     };
     try {
-      await deps.vault.save(credential);
+      return await (deps.runAccountExclusive ? deps.runAccountExclusive(attempt.accountId, persist) : persist());
     } catch {
       return failWith("vault_unavailable");
     }
-
-    // A verified identity is authorization only when the provider actually
-    // granted the direct plan scope; otherwise the flow ends identity-only.
-    settle(attempt, {
-      status: "signed_in",
-      flowId: attempt.flowId,
-      account: {
-        accountId: attempt.accountId,
-        displayLabel: commit.displayLabel,
-        email: identity.email,
-        readiness: grantedScopes.includes(SIWC_DIRECT_SCOPE) ? "ready" : "permission_required",
-        backgroundConsent: commit.backgroundConsent,
-        welcomeAcknowledged: commit.welcomeAcknowledged,
-      },
-    });
-    return htmlResponse(FINISH_HTML);
   }
 
   async function handleCallback(attempt: SignInAttempt, query: URLSearchParams): Promise<Response> {
@@ -516,7 +510,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     // entirely: it consumes nothing and settles nothing.
     if (query.get("state") !== attempt.expectedState) return htmlResponse(RETRY_HTML);
     if (attempt.state !== "awaiting_callback") return htmlResponse(RETRY_HTML);
-    if (settleExpiredIfWaiting(attempt) !== null) return htmlResponse(RETRY_HTML);
+    if (settleExpired(attempt) !== null) return htmlResponse(RETRY_HTML);
     const oauthError = query.get("error");
     if (oauthError !== null) {
       settle(attempt, oauthError === "access_denied"
@@ -555,6 +549,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
   }
 
   async function startSignIn(request: OpenAiPlanSignInRequest): Promise<ProviderOAuthLoginResponse> {
+    if (closed) throw new OpenAiPlanOAuthError("listener_unavailable");
     if (typeof request.owner !== "string" || !isOpaqueValue(request.owner, 256)) {
       throw new OpenAiPlanOAuthError("invalid_request");
     }
@@ -568,7 +563,8 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
         const retained = await deps.vault.read(request.accountId);
         // The hint may be expired; it identifies the account. Omitted after a
         // sign-out cleared the retained token.
-        idTokenHint = retained?.idToken ?? null;
+        idTokenHint = retained?.issuer === SIWC_ISSUER && retained.clientId === lookup.clientId
+          && retained.subject === lookup.subject ? retained.idToken : null;
       } catch (error) {
         if (error instanceof ProviderOAuthVaultError) throw new OpenAiPlanOAuthError("vault_unavailable");
         throw error;
@@ -582,6 +578,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
       throw error;
     }
 
+    if (closed) throw new OpenAiPlanOAuthError("listener_unavailable");
     pruneSettledAttempts();
 
     const flowId = `flow_${crypto.randomUUID()}`;
@@ -603,6 +600,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
       nonce: randomToken(),
       expectedState: randomToken(),
       launchTicket: randomToken(),
+      exchangeAbort: new AbortController(),
       port: 0,
       redirectUri: "",
       authorizeUrl: "",
@@ -635,7 +633,18 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     attempt.redirectUri = `http://127.0.0.1:${attempt.port}${CALLBACK_PATH}`;
     attempt.authorizeUrl = buildAuthorizeUrl(attempt, hostId, idTokenHint, lookup?.email ?? null);
     attempts.set(flowId, attempt);
+    attempt.deadline = setTimeout(() => { settleExpired(attempt, true); }, FLOW_TTL_MS);
+    attempt.deadline.unref();
     return attempt.login;
+  }
+
+  async function cancelAttempt(attempt: SignInAttempt): Promise<ProviderOAuthFlowStatus> {
+    if (attempt.terminal !== null) return attempt.terminal;
+    // Once a write starts it owns the outcome. A parked exchange does not.
+    if (attempt.state === "committing") return waitForTerminal(attempt);
+    const cancelled: ProviderOAuthFlowStatus = { status: "cancelled", flowId: attempt.flowId };
+    settle(attempt, cancelled);
+    return cancelled;
   }
 
   return {
@@ -643,7 +652,7 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     launchSignIn: async (flowId, owner) => {
       const attempt = requireAttempt(flowId, owner);
       if (attempt.terminal !== null || attempt.state !== "awaiting_callback"
-        || settleExpiredIfWaiting(attempt) !== null) {
+        || settleExpired(attempt) !== null) {
         throw new OpenAiPlanOAuthError("flow_not_found");
       }
       return `http://127.0.0.1:${attempt.port}${LAUNCH_PATH}?ticket=${attempt.launchTicket}`;
@@ -651,23 +660,17 @@ export function createOpenAiPlanOAuthFlowManager(deps: OpenAiPlanOAuthDeps): Ope
     getStatus: async (flowId, owner) => {
       const attempt = requireAttempt(flowId, owner);
       if (attempt.terminal !== null) return attempt.terminal;
-      const expired = settleExpiredIfWaiting(attempt);
+      const expired = settleExpired(attempt);
       return expired ?? { status: "waiting", flowId: attempt.flowId };
     },
-    cancel: async (flowId, owner) => {
-      const attempt = requireAttempt(flowId, owner);
-      if (attempt.terminal !== null) return attempt.terminal;
-      // A completion in flight owns the outcome (it already passed the final
-      // ownership check that gates the credential writes); waiting for its
-      // terminal result keeps exactly one terminal per flow and never reports
-      // a half-committed sign-in as cancelled.
-      if (attempt.state === "completing") return waitForTerminal(attempt);
-      const cancelled: ProviderOAuthFlowStatus = { status: "cancelled", flowId: attempt.flowId };
-      settle(attempt, cancelled);
-      return cancelled;
+    cancel: async (flowId, owner) => cancelAttempt(requireAttempt(flowId, owner)),
+    cancelForAccount: async (accountId) => {
+      await Promise.all([...attempts.values()].filter((attempt) => attempt.accountId === accountId).map(cancelAttempt));
     },
     closeAll: async () => {
-      for (const attempt of attempts.values()) stopListener(attempt);
+      closed = true;
+      await Promise.all([...attempts.values()].map(cancelAttempt));
+      attempts.clear();
     },
   };
 }

@@ -66,6 +66,8 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
   const tokens = createOpenAiPlanTokenManager({ vault, authorizeCredential, clock, fetch: fetchSeam, delay: timerDelay });
   const flows = createOpenAiPlanOAuthFlowManager({
     vault, clock, fetch: fetchSeam,
+    runAccountExclusive: tokens.runExclusively,
+    markSignedIn: (accountId) => oauth.markRegistrationSignedIn(accountId),
     // Re-login facts: the retained issued client ID and subject, regardless
     // of signed-out state — the registration is retained precisely so a
     // future sign-in can reuse it (never another client's token set).
@@ -74,16 +76,13 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
       return row === null ? null : { clientId: row.clientId, subject: row.subject, email: row.email };
     },
     commitRegistration: async (write) => {
-      // Metadata first (token-free), then the SO-22 flow saves the credential.
-      // A successful sign-in un-signs-out the registration; consent is NOT
-      // restored (sign-out cleared it deliberately) and the welcome stays
-      // acknowledged once per account.
+      // The flow owns the token write and only marks the registration signed
+      // in after the credential is committed inside the same account queue.
       await oauth.saveRegistration({
         id: write.accountId, issuer: write.issuer, subject: write.subject,
         clientId: write.clientId, email: write.email,
         displayLabel: write.email ?? "ChatGPT account",
       });
-      await oauth.markRegistrationSignedIn(write.accountId);
       const row = await oauth.getRegistration(write.accountId);
       return {
         displayLabel: row?.displayLabel ?? write.email ?? "ChatGPT account",
@@ -161,7 +160,10 @@ export function createProviderOAuthAdapter(deps: ProviderOAuthAdapterDeps): Prov
     flowStatus: (flowId, owner) => flows.getStatus(flowId, owner).catch(fail),
     cancelLogin: (flowId, owner) => flows.cancel(flowId, owner).catch(fail),
     launchTarget: (flowId, owner) => flows.launchSignIn(flowId, owner).catch(fail),
-    signOut: (accountId) => accountOps.signOut(accountId).catch(fail),
+    signOut: async (accountId) => {
+      await flows.cancelForAccount(accountId);
+      return accountOps.signOut(accountId).catch(fail);
+    },
     acknowledgeWelcome: async (accountId) => {
       await requireRegistration(oauth, accountId);
       await oauth.acknowledgeRegistrationWelcome(accountId);

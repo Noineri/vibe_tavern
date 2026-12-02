@@ -228,21 +228,20 @@ export function createOpenAiPlanCatalog(deps: OpenAiPlanCatalogDeps): OpenAiPlan
       if (!resolved.ok) return { ok: false, reason: resolved.reason };
       const accountId = resolved.accountId;
 
-      // 2. The token — resolved (or refused) before anything is sent.
-      const outcome = await deps.getAccessToken(accountId);
-      if (!outcome.ok) return { ok: false, reason: outcome.reason };
-
-      // 3. Exactly one pinned models GET with the materialized Bearer token,
-      //    tracked for account cancellation for its lifetime.
+      // Own the request through bearer acquisition and response consumption.
       const transport = baseFetch ?? deps.baseFetch;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), MODEL_LIST_TIMEOUT_MS);
       const handle = deps.calls?.track(accountId, () => controller.abort());
       try {
+        const outcome = await deps.getAccessToken(accountId);
+        if (controller.signal.aborted) return { ok: false, reason: "transient" };
+        if (!outcome.ok) return { ok: false, reason: outcome.reason };
         let response: Response;
         try {
           response = await transport(pinnedUrl, {
             method: "GET",
+            redirect: "error",
             headers: { authorization: `Bearer ${outcome.accessToken}` },
             signal: controller.signal,
           });
@@ -258,6 +257,7 @@ export function createOpenAiPlanCatalog(deps: OpenAiPlanCatalogDeps): OpenAiPlan
         } catch {
           return { ok: false, reason: "provider_error" };
         }
+        if (controller.signal.aborted) return { ok: false, reason: "transient" };
         const parsed = parseOpenAiPlanModelsResponse(body);
         return parsed.ok ? { ok: true, models: parsed.models } : { ok: false, reason: "provider_error" };
       } finally {

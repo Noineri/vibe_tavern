@@ -442,7 +442,7 @@ describe("OpenAI ChatGPT-plan browser sign-in flow", () => {
     await expectVaultUnwritten(harness);
   });
 
-  test("cancel during an in-flight completion awaits the single terminal result", async () => {
+  test("cancel while the token exchange is parked wins before credential commit", async () => {
     const gate = createDeferred();
     const harness = await createHarness({ tokenGate: gate.promise });
     const drive = await driveToAuthorize(harness);
@@ -451,10 +451,11 @@ describe("OpenAI ChatGPT-plan browser sign-in flow", () => {
     await harness.provider.tokenStarted.promise;
     const cancelPromise = harness.manager.cancel(drive.flowId, OWNER);
     gate.resolve();
-    await expectListenerPage(await page, FINISH_TEXT, [ACCESS_TOKEN, AUTH_CODE, idToken]);
-    expect((await cancelPromise).status).toBe("signed_in");
-    expectSignedIn(await harness.manager.getStatus(drive.flowId, OWNER));
-    expect(harness.commits).toHaveLength(1);
+    await expectListenerPage(await page, RETRY_TEXT, [ACCESS_TOKEN, AUTH_CODE, idToken]);
+    expect(await cancelPromise).toEqual({ status: "cancelled", flowId: drive.flowId });
+    expect(await harness.manager.getStatus(drive.flowId, OWNER)).toEqual({ status: "cancelled", flowId: drive.flowId });
+    expect(harness.commits).toHaveLength(0);
+    await expectVaultUnwritten(harness);
     await expect(fetch(`http://127.0.0.1:${drive.port}/auth/launch`)).rejects.toThrow();
   });
 

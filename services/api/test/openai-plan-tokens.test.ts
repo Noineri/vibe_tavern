@@ -117,6 +117,7 @@ function defaultDiscovery(): Record<string, string> {
 function createProviderDouble() {
   const refreshCalls: URLSearchParams[] = [];
   const revocationCalls: URLSearchParams[] = [];
+  const destinations: { url: string; redirect: RequestInit["redirect"] }[] = [];
   let discoveryBody: unknown = defaultDiscovery();
   let rotation = 0;
   let pendingRefresh: (() => Response) | null = null;
@@ -126,6 +127,7 @@ function createProviderDouble() {
   const refreshStarted = createDeferred();
   const fetchFn = testFetch(async (input, init) => {
     const url = String(input);
+    destinations.push({ url, redirect: init?.redirect });
     const form = init?.method === "POST" && typeof init?.body === "string"
       ? new URLSearchParams(init.body)
       : new URLSearchParams();
@@ -158,7 +160,7 @@ function createProviderDouble() {
     throw new Error(`unexpected provider URL: ${url}`);
   });
   return {
-    fetchFn, refreshCalls, revocationCalls, refreshStarted: refreshStarted.promise,
+    fetchFn, refreshCalls, revocationCalls, destinations, refreshStarted: refreshStarted.promise,
     setDiscovery: (body: unknown) => { discoveryBody = body; },
     onRefresh: (build: () => Response) => { pendingRefresh = build; },
     holdNextRefresh: (gate: Promise<void>) => { holdRefresh = gate; },
@@ -255,6 +257,7 @@ describe("OpenAI ChatGPT-plan token lifecycle", () => {
     expect(form.get("resource")).toBe(RESOURCE);
     expect(form.get("scope")).toBeNull();
     expect(form.get("client_secret")).toBeNull();
+    expect(h.provider.destinations).toEqual([{ url: TOKEN_ENDPOINT, redirect: "error" }]);
     const stored = await h.vault.read(ACCOUNT);
     if (!stored) throw new Error("Expected the rotated credential in the vault");
     expect(stored.accessToken).toBe("access-rotated-1");
@@ -421,6 +424,9 @@ describe("OpenAI ChatGPT-plan revocation", () => {
     expect(form.get("token")).toBe("refresh-alpha-revoked");
     expect(form.get("token_type_hint")).toBe("refresh_token");
     expect(form.get("client_id")).toBe("oaiapp_client-alpha");
+    expect(h.provider.destinations).toEqual([
+      { url: DISCOVERY_URL, redirect: "error" }, { url: REVOCATION_ENDPOINT, redirect: "error" },
+    ]);
     expect(form.get("client_secret")).toBeNull();
     expect(h.delays).toEqual([]);
   });
@@ -448,17 +454,14 @@ describe("OpenAI ChatGPT-plan revocation", () => {
     expect(h2.delays).toEqual([REVOCATION_BACKOFF_MS, REVOCATION_BACKOFF_MS]);
   });
 
-  test("reports unconfirmed and posts nothing when the endpoint is absent or not https", async () => {
-    const h = await createHarness();
-    h.provider.setDiscovery({ ...defaultDiscovery(), revocation_endpoint: undefined });
-    expect(await h.tokens.revoke(credential())).toBe("unconfirmed");
-    expect(h.provider.revocationCalls).toHaveLength(0);
-
-    const h2 = await createHarness();
-    h2.provider.setDiscovery({ ...defaultDiscovery(), revocation_endpoint: "http://auth.openai.com/api/accounts/oauth/revoke" });
-    expect(await h2.tokens.revoke(credential())).toBe("unconfirmed");
-    expect(h2.provider.revocationCalls).toHaveLength(0);
-  });
+  test.each([undefined, "http://auth.openai.com/api/accounts/oauth/revoke", "https://elsewhere.example.test/revoke"])(
+    "reports unconfirmed without posting when discovery has no trusted revocation endpoint (%j)", async (endpoint) => {
+      const h = await createHarness();
+      h.provider.setDiscovery({ ...defaultDiscovery(), revocation_endpoint: endpoint });
+      expect(await h.tokens.revoke(credential())).toBe("unconfirmed");
+      expect(h.provider.destinations.map(({ url }) => url)).toEqual([DISCOVERY_URL]);
+    },
+  );
 });
 
 describe("provider-oauth-account-service", () => {

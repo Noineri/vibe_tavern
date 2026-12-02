@@ -49,7 +49,7 @@ export interface OpenIdConfiguration {
   readonly tokenEndpoint: string;
   readonly jwksUri: string;
   /** Taken live from the document (SO-23): the revocation target for
-   * sign-out. Absent, unparsable, or non-https values yield `null` — sign-in
+   * sign-out. Absent or non-issuer values yield `null` — sign-in
    * must not break over non-authentication metadata, and revocation then
    * reports unconfirmed instead of aiming tokens anywhere unpinned. */
   readonly revocationEndpoint: string | null;
@@ -96,12 +96,14 @@ const jsonWebKeySetSchema = z.object({ keys: z.array(jsonWebKeySchema) });
 /** Only algorithms this module can verify (see openai-plan-identity.ts). */
 const SIGNING_KEY_ALGORITHMS = new Set(["ES256", "RS256"]);
 
-async function fetchJsonDocument(fetchFn: typeof fetch, url: string): Promise<unknown> {
+async function fetchJsonDocument(fetchFn: typeof fetch, url: string, ownerSignal?: AbortSignal): Promise<unknown> {
+  const timeout = AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS);
   let response: Response;
   try {
     response = await fetchFn(url, {
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(PROVIDER_FETCH_TIMEOUT_MS),
+      redirect: "error",
+      signal: ownerSignal ? AbortSignal.any([ownerSignal, timeout]) : timeout,
     });
   } catch {
     // Network/timeout failures carry no provider content worth surfacing.
@@ -116,8 +118,8 @@ async function fetchJsonDocument(fetchFn: typeof fetch, url: string): Promise<un
 }
 
 /** Fetch discovery and validate the pinned SIWC endpoints against it. */
-export async function fetchOpenIdConfiguration(fetchFn: typeof fetch): Promise<OpenIdConfiguration> {
-  const document = await fetchJsonDocument(fetchFn, SIWC_ISSUER + SIWC_DISCOVERY_PATH);
+export async function fetchOpenIdConfiguration(fetchFn: typeof fetch, signal?: AbortSignal): Promise<OpenIdConfiguration> {
+  const document = await fetchJsonDocument(fetchFn, SIWC_ISSUER + SIWC_DISCOVERY_PATH, signal);
   const parsed = openIdConfigurationSchema.safeParse(document);
   if (!parsed.success
     || parsed.data.issuer !== SIWC_ISSUER
@@ -125,22 +127,23 @@ export async function fetchOpenIdConfiguration(fetchFn: typeof fetch): Promise<O
     || parsed.data.token_endpoint !== SIWC_TOKEN_ENDPOINT) {
     throw new OidcDiscoveryError("incompatible");
   }
+  const jwksUri = issuerEndpoint(parsed.data.jwks_uri);
+  if (jwksUri === null) throw new OidcDiscoveryError("incompatible");
   return {
     issuer: parsed.data.issuer,
     authorizationEndpoint: parsed.data.authorization_endpoint,
     tokenEndpoint: parsed.data.token_endpoint,
-    jwksUri: parsed.data.jwks_uri,
-    revocationEndpoint: usableRevocationEndpoint(parsed.data.revocation_endpoint),
+    jwksUri,
+    revocationEndpoint: issuerEndpoint(parsed.data.revocation_endpoint),
   };
 }
 
-/** The revocation endpoint is taken live, not pinned: it is only ever aimed
- * at an absolute https URL, and anything else is unusable rather than fatal. */
-function usableRevocationEndpoint(value: string | undefined): string | null {
+/** Discovery chooses paths within the pinned HTTPS issuer, not new trust roots. */
+function issuerEndpoint(value: string | undefined): string | null {
   if (value === undefined) return null;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" ? url.toString() : null;
+    return url.origin === SIWC_ISSUER && !url.username && !url.password && !url.hash ? url.toString() : null;
   } catch {
     return null;
   }
@@ -148,8 +151,10 @@ function usableRevocationEndpoint(value: string | undefined): string | null {
 
 /** Fetch the JWKS from the discovery-validated `jwks_uri` and keep only the
  * signing keys the identity module can verify. */
-export async function fetchJsonWebKeySet(fetchFn: typeof fetch, jwksUri: string): Promise<JsonWebKeyRecord[]> {
-  const document = await fetchJsonDocument(fetchFn, jwksUri);
+export async function fetchJsonWebKeySet(fetchFn: typeof fetch, jwksUri: string, signal?: AbortSignal): Promise<JsonWebKeyRecord[]> {
+  const trustedUrl = issuerEndpoint(jwksUri);
+  if (trustedUrl === null) throw new OidcDiscoveryError("incompatible");
+  const document = await fetchJsonDocument(fetchFn, trustedUrl, signal);
   const parsed = jsonWebKeySetSchema.safeParse(document);
   if (!parsed.success) throw new OidcDiscoveryError("unavailable");
   const keys: JsonWebKeyRecord[] = [];
