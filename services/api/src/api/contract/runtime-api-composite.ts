@@ -16,6 +16,7 @@ import type { SidechatSearchRuntimeApi } from "./sidechat-search-api.js";
 import type { UserThemeRuntimeApi } from "./user-theme-api.js";
 import type { SystemRuntimeApi } from "./system-api.js";
 import type { DiagnosticsRuntimeApi } from "./diagnostics-api.js";
+import type { BackupRuntimeApi } from "./backup-api.js";
 import type { ProviderOAuthRuntimeApi } from "./provider-oauth-api.js";
 
 /** Composition only; feature contracts remain independently importable. */
@@ -23,6 +24,9 @@ export interface RuntimeApi extends TrackerTemplateApi {
   userThemes: UserThemeRuntimeApi;
   system: SystemRuntimeApi;
   diagnostics: DiagnosticsRuntimeApi;
+  /** The whole-install .vtbackup download (BR-3); the restore flow arrives
+   * with BR-4/BR-5 on its own slice. */
+  backup: BackupRuntimeApi;
   bootstrap: BootstrapRuntimeApi["bootstrap"];
   servicePrompts: ServicePromptRuntimeApi;
   imagePromptProfiles: ImagePromptProfileRuntimeApi;
