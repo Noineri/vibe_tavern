@@ -1,0 +1,192 @@
+/**
+ * BR-2 guard tests: the backup inventory must cover the LIVE schema exactly.
+ *
+ * The green path builds a freshly migrated DB (template-backed, per the
+ * testing skill's «Test databases»), reads sqlite_master + PRAGMA facts
+ * read-only, and asserts zero violations — a schema change without an
+ * inventory update turns this red.
+ *
+ * Each red path feeds SYNTHETIC facts (a fake table, a fake column, a moved
+ * secret) and asserts the specific rule fires — proving the guard is armed,
+ * not vacuously green. The fixtures never touch the owner's data dir.
+ */
+import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { createStoreContainer } from "@vibe-tavern/db";
+import {
+	DATA_DIR_EXCLUSIONS,
+	SECRET_COLUMNS,
+	BACKUP_TABLE_CLASSES,
+	findBackupInventoryViolations,
+	findDataDirExclusionViolations,
+	type DataDirExclusion,
+	type SchemaTableFacts,
+} from "../src/domain/backup/backup-inventory.js";
+
+let dataRoot = "";
+let dbPath = "";
+let facts: readonly SchemaTableFacts[] = [];
+
+/** Read-only schema facts from the freshly migrated DB. */
+async function readSchemaFacts(path: string): Promise<SchemaTableFacts[]> {
+	const sqlite = new Database(path, { readonly: true });
+	try {
+		const tables = (sqlite
+			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+			.all()) as { name: string }[];
+		return tables.map((t) => {
+			const columns = (sqlite.query(`PRAGMA table_info('${t.name}')`).all()) as { name: string }[];
+			const foreignKeys = (sqlite.query(`PRAGMA foreign_key_list('${t.name}')`).all()) as {
+				from: string;
+				table: string;
+			}[];
+			return {
+				table: t.name,
+				columns: columns.map((c) => c.name),
+				foreignKeys: foreignKeys.map((fk) => ({ column: fk.from, targetTable: fk.table })),
+			};
+		});
+	} finally {
+		sqlite.close();
+	}
+}
+
+beforeAll(async () => {
+	dataRoot = await mkdtemp(join(tmpdir(), "vt-backup-inventory-"));
+	dbPath = join(dataRoot, "vibe-tavern.db");
+	await createStoreContainer(dbPath, dataRoot);
+	facts = await readSchemaFacts(dbPath);
+});
+
+afterAll(async () => {
+	// No manual rm here: the template-backed store connection holds the file
+	// open on Windows (EBUSY), and the test:file wrapper's private TEMP root is
+	// swept on exit; the preload's closeAllDbs sweep owns `vt-`-prefixed roots.
+});
+
+describe("backup inventory guard — live schema", () => {
+	it("covers every table, id column, and secret with zero violations", () => {
+		expect(facts.length).toBeGreaterThanOrEqual(90);
+		const violations = findBackupInventoryViolations(facts);
+		// Message first (the update-preflight lesson): a bare count hides which
+		// table/column drifted. Format all of them into the assertion output.
+		expect(
+			violations.map((v) => `${v.rule}: ${v.detail}`).join("\n"),
+		).toBe("");
+		expect(violations).toHaveLength(0);
+	});
+
+	it("classifies the whole schema — no unknown table slips past the map", () => {
+		const classified = new Set(Object.keys(BACKUP_TABLE_CLASSES));
+		const unclassified = facts.map((f) => f.table).filter((t) => !classified.has(t));
+		expect(unclassified.join(", ")).toBe("");
+		// And the reverse: the map names no table the schema dropped.
+		const schemaTables = new Set(facts.map((f) => f.table));
+		const dropped = [...classified].filter((t) => !schemaTables.has(t));
+		expect(dropped.join(", ")).toBe("");
+	});
+
+	it("declares exactly the five known secret columns, all present", () => {
+		expect(SECRET_COLUMNS).toHaveLength(5);
+		const found = SECRET_COLUMNS.map((s) => {
+			const table = facts.find((f) => f.table === s.table);
+			return table?.columns.includes(s.column) ?? false;
+		});
+		expect(found.every(Boolean)).toBe(true);
+	});
+
+	it("keeps every exclusion entry a single relative data-dir segment", () => {
+		expect(DATA_DIR_EXCLUSIONS.length).toBeGreaterThanOrEqual(10);
+		for (const exclusion of DATA_DIR_EXCLUSIONS) {
+			expect(exclusion.entry).not.toMatch(/[\\/]/);
+			expect(exclusion.entry).not.toContain("..");
+			expect(exclusion.reason.length).toBeGreaterThan(0);
+		}
+	});
+});
+
+describe("backup inventory guard — synthetic facts prove each rule fires", () => {
+	const greenBase = () => facts.map((f) => ({ ...f, columns: [...f.columns], foreignKeys: [...f.foreignKeys] }));
+
+	it("flags a table without a classification", () => {
+		const synthetic = [...greenBase(), { table: "brand_new_widget", columns: ["id"], foreignKeys: [] }];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(violations.some((v) => v.rule === "unclassified-table" && v.detail.includes("brand_new_widget"))).toBe(true);
+	});
+
+	it("flags an id column that is neither a site nor non-entity", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "characters");
+		if (!target) throw new Error("characters table missing from schema facts");
+		target.columns = [...target.columns, "mystery_id"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "id-column-unresolved" && v.detail.includes("characters.mystery_id")),
+		).toBe(true);
+	});
+
+	it("flags a cross-family FK without a site", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "personas");
+		if (!target) throw new Error("personas table missing from schema facts");
+		// personas has no FKs today; add a fake one pointing at the chats family.
+		target.foreignKeys = [...target.foreignKeys, { column: "active_chat_id", targetTable: "chats" }];
+		target.columns = [...target.columns, "active_chat_id"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some(
+				(v) => v.rule === "cross-family-fk-without-site" && v.detail.includes("personas.active_chat_id"),
+			),
+		).toBe(true);
+	});
+
+	it("flags a moved secret column", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "proxy_profiles");
+		if (!target) throw new Error("proxy_profiles table missing from schema facts");
+		target.columns = target.columns.filter((c) => c !== "password");
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(violations.some((v) => v.rule === "secret-column-missing" && v.detail.includes("proxy_profiles.password"))).toBe(true);
+	});
+
+	it("flags a content table that is classified but owned by no root", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "message_story_cards");
+		if (!target) throw new Error("message_story_cards table missing from schema facts");
+		// Simulate the real drift: a new table that the next agent classified as
+		// content but forgot to attach to a root rule (via the override seam —
+		// production never passes overrides).
+		const renamed = { ...target, table: "message_story_cards_v2" };
+		const idx = synthetic.indexOf(target);
+		synthetic[idx] = renamed;
+		const violations = findBackupInventoryViolations(synthetic, {
+			extraTableClasses: { message_story_cards_v2: "content" },
+		});
+		expect(
+			violations.some(
+				(v) => v.rule === "content-table-without-root" && v.detail.includes("message_story_cards_v2"),
+			),
+		).toBe(true);
+		// And it is NOT an unclassified-table violation — the class was added.
+		expect(
+			violations.some(
+				(v) => v.rule === "unclassified-table" && v.detail.includes("message_story_cards_v2"),
+			),
+		).toBe(false);
+	});
+
+	it("flags an unsafe exclusion entry", () => {
+		const bad: DataDirExclusion[] = [
+			{ entry: "../outside", kind: "exact", reason: "escape attempt" },
+		];
+		const violations = findDataDirExclusionViolations(bad);
+		expect(violations).toHaveLength(1);
+		expect(violations[0]?.rule).toBe("exclusion-entry-unsafe");
+		expect(violations[0]?.detail).toContain("../outside");
+		// The real list stays clean.
+		expect(findDataDirExclusionViolations(DATA_DIR_EXCLUSIONS)).toHaveLength(0);
+	});
+});
