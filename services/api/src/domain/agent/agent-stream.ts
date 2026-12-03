@@ -773,7 +773,9 @@ export async function* streamAgentTurn<
   const completed = metricsSaved && !signal?.aborted
     && (finishReason === "stop" || finishReason === "length" || finishReason === "tool-calls");
   const plan = planBinding && { binding: planBinding, stillSelected };
-  void deps.autoCompact?.(request.threadId, completed ? { providerProfileId, model: modelName, plan } : undefined);
+  if (!plan || completed) {
+    void deps.autoCompact?.(request.threadId, completed ? { providerProfileId, model: modelName, plan } : undefined);
+  }
 
   yield {
     event: "finish",

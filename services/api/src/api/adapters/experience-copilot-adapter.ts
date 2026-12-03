@@ -504,7 +504,7 @@ export class ExperienceCopilotAdapter extends ExperienceCopilotRunAdapter implem
       // CM-6: fire-and-forget auto-compaction trigger (absent when the adapter
       // has no provider profile service — legacy/lifecycle-only harnesses).
       ...(this.compaction !== null
-        ? { autoCompact: (threadId: string) => this.compaction!.autoCompactAfterTurn(threadId) }
+        ? { autoCompact: this.compaction.autoCompactAfterTurn.bind(this.compaction) }
         : {}),
       // AP-9 regenerate row-deletion seam (the shared AP-8 store sibling).
       deleteTurn: this.deleteTurnForRegenerate,

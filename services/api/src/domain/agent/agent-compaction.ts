@@ -37,7 +37,7 @@ import {
   estimateTokens,
   setModelHint,
 } from "@vibe-tavern/prompt-pipeline";
-import type { AssemblePromptResponse } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, type AssemblePromptResponse } from "@vibe-tavern/domain";
 import type { CopilotContextMetrics } from "@vibe-tavern/db";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import { renderAttachmentsAsText, type AttachmentAssetLoader } from "../../infrastructure/ai/vision-gate.js";
@@ -45,10 +45,12 @@ import { BackgroundTaskLocks } from "../../shared/background-task-locks.js";
 import { notFound, validation, conflict } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { OpenAiPlanBackgroundDeniedError, type OpenAiPlanActivityCause } from "../providers/siwc/openai-plan-invocation.js";
+import { samePlanBinding } from "../providers/provider-plan-authority.js";
 import {
   resolveEffectiveSummaryProfile,
 } from "../chat/summary-generation-seam.js";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
+import type { CompletedAgentTurn } from "./agent-own-model.js";
 import {
   resolveDigestBoundary,
   renderDigestSection,
@@ -181,6 +183,7 @@ interface CompactInternalOptions {
    *  outright; "background" (automatic maintenance) needs the binding's
    *  CURRENT background consent and is marked denied without it. */
   readonly cause: OpenAiPlanActivityCause;
+  readonly completedAutoTurn?: { readonly turn: CompletedAgentTurn | undefined };
 }
 
 export class AgentCompactionService<M extends DigestBoundaryMessage> {
@@ -220,7 +223,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
    *  threshold/toggle checks; the actual compaction runs under the per-thread
    *  lock and is skipped (never awaited) if a manual/auto compaction is already
    *  in-flight. Errors are logged, never re-thrown. */
-  async autoCompactAfterTurn(threadId: string): Promise<void> {
+  async autoCompactAfterTurn(threadId: string, completedTurn?: CompletedAgentTurn): Promise<void> {
     const thread = await this.store.getById(threadId);
     if (!thread) return;
 
@@ -232,7 +235,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     // No last-used pair → the service cannot resolve a provider/model → skip.
     if (!thread.lastProviderProfileId || !thread.lastModel) return;
 
-    await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel);
+    await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel, { turn: completedTurn });
   }
 
   /** The locked, fire-and-forget compaction run behind EVERY auto gate (the
@@ -244,6 +247,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     threadId: string,
     providerProfileId: string,
     model: string,
+    completedAutoTurn?: CompactInternalOptions["completedAutoTurn"],
   ): Promise<void> {
     await this.locks.runExclusive(
       threadId,
@@ -255,7 +259,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
               providerProfileId,
               model,
             },
-            { skipWhenNothingToCompact: true, cause: "background" },
+            { skipWhenNothingToCompact: true, cause: completedAutoTurn ? "activity" : "background", completedAutoTurn },
           );
         } catch (error) {
           // SO-36 (wave 3 item 4): an unconsented plan binding denies the
@@ -338,6 +342,14 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     if (!model) {
       throw validation("Select a model for compaction.");
     }
+    const turn = opts.completedAutoTurn?.turn;
+    const plan = turn?.plan;
+    const needsPlanProof = opts.completedAutoTurn && (plan || profile.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan);
+    if (needsPlanProof && (!plan?.stillSelected || turn?.providerProfileId !== providerProfileId || turn.model !== model
+      || profile.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan || !samePlanBinding(profile.authorization.planBinding, plan.binding))) {
+      logSendDebug(`${this.seams.logChannelPrefix}.auto-compact.denied`, { threadId: input.threadId, providerProfileId });
+      return null;
+    }
     const effectiveProfile = await resolveEffectiveSummaryProfile(profile, model, this.providerProfiles);
 
     // ── Summarize (injectable executor; provider errors → 502 via wrapper) ──
@@ -365,6 +377,17 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
         );
     const systemPrompt = await this.seams.resolveSystemPrompt();
     const prompt = await buildCompactionPrompt(systemPrompt, priorDigestText, toSummarizeFlow, this.seams.attachmentAssetLoader);
+    if (needsPlanProof && plan) {
+      // Recheck after async prompt work. A completed plan turn must never compact using another billing route.
+      if (!(await plan.stillSelected?.())) throw new OpenAiPlanBackgroundDeniedError(plan.binding);
+      const currentThread = await this.store.getById(input.threadId);
+      if (!currentThread?.autoCompact || currentThread.lastProviderProfileId !== providerProfileId || currentThread.lastModel !== model) {
+        throw new OpenAiPlanBackgroundDeniedError(plan.binding);
+      }
+      const current = await this.providerProfiles.getProviderProfileForActivity(providerProfileId, "activity");
+      if (!current) throw new OpenAiPlanBackgroundDeniedError(plan.binding);
+      await this.providerProfiles.admitProfileActivity(current, { selectedPlanBinding: plan.binding });
+    }
     const generation = await this.execute({
       profile: effectiveProfile,
       model,

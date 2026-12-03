@@ -120,7 +120,7 @@ export interface ScriptAgentStreamDeps {
   /** CM-6 fire-and-forget auto-compaction trigger, called after a completed
    *  turn once metrics are persisted (the adapter wires the script kind's
    *  `ScriptAgentCompactionService`). Absent → the thread never auto-compacts. */
-  readonly autoCompact?: (threadId: string) => Promise<void>;
+  readonly autoCompact?: AgentStreamDeps["autoCompact"];
   /** Injectable streamText (tests substitute a fake without `mock.module("ai")`). */
   readonly streamText?: typeof streamText;
   /** AP-9: the thread's row-deletion seam for regenerate mode (the AP-8 store

@@ -170,12 +170,12 @@ function makeCompactionMessage(id: string, role: string): ExperienceCopilotMessa
   };
 }
 
-function compactionStore(profileId: string) {
+function compactionStore(profileId: string, autoCompact = true) {
   const messages: ExperienceCopilotMessage[] = Array.from({ length: 20 }, (_, index) =>
     makeCompactionMessage(`m${index + 1}`, index % 2 === 0 ? "user" : "assistant"));
   const appended: ExperienceCopilotMessage[] = [];
   const store = makeExperienceCopilotStore({
-    async getById() { return makeCompactionThread(profileId); },
+    async getById() { return { ...makeCompactionThread(profileId), autoCompact }; },
     async listMessages() { return [...messages]; },
     async appendMessage(_threadId, input) {
       const m = makeCompactionMessage(`digest_${appended.length + 1}`, input.role);
@@ -188,8 +188,8 @@ function compactionStore(profileId: string) {
   return { store, appended };
 }
 
-async function makeCompactionEnv(oauth: ProviderOAuthStore, profiles: ReturnType<typeof createProviderProfileService>, planProfileId: string) {
-  const { store, appended } = compactionStore(planProfileId);
+async function makeCompactionEnv(oauth: ProviderOAuthStore, profiles: ReturnType<typeof createProviderProfileService>, planProfileId: string, autoCompact = true) {
+  const { store, appended } = compactionStore(planProfileId, autoCompact);
   const { execute, calls } = executeDouble("Compacted digest.");
   const service = new ExperienceCopilotCompactionService(store, profiles, execute);
   return { service, appended, calls };
@@ -334,6 +334,10 @@ describe("background consent admission — summaries", () => {
 });
 
 describe("background consent admission — compaction", () => {
+  const selected = (providerProfileId: string, stillSelected: (() => Promise<boolean>) | null = async () => true) => ({
+    providerProfileId, model: PLAN_MODEL, plan: { binding: LOCAL.planBinding, stillSelected },
+  });
+
   test("a manual compaction on a plan binding is admitted as an activity cause", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
@@ -344,38 +348,60 @@ describe("background consent admission — compaction", () => {
     expect(compaction.appended).toHaveLength(1);
   });
 
-  test("an approved automatic compaction is admitted", async () => {
+  test("a completed, explicitly selected plan turn admits automatic compaction without a second switch", async () => {
+    await captureDebugLog();
+    const env = await makeSummaryEnv();
+    const compaction = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId);
+    await compaction.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId));
+    expect(compaction.calls).toHaveLength(1);
+    expect(compaction.calls[0]?.profile).toMatchObject({ id: env.planProfileId, authorization: LOCAL });
+    expect(compaction.appended).toHaveLength(1);
+  });
+
+  test("a stale last-used plan ID or inferred choice is not consent, even with a legacy flag", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
     await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
     const compaction = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId);
     await compaction.service.autoCompactAfterTurn("thread_1");
-    expect(compaction.calls).toHaveLength(1);
-    expect(compaction.appended).toHaveLength(1);
-  });
-
-  test("an automatic compaction without consent performs zero provider calls and is marked denied", async () => {
-    await captureDebugLog();
-    const env = await makeSummaryEnv();
-    const compaction = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId);
-    await compaction.service.autoCompactAfterTurn("thread_1");
+    await compaction.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId, null));
     expect(compaction.calls).toHaveLength(0);
     expect(compaction.appended).toHaveLength(0);
     await waitForLogMarker("auto-compact.denied");
   });
 
-  test("a revoked permission stops the next automatic compaction at once", async () => {
+  test("sign-out during the selection recheck stops compaction before execution", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
     const compaction = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId);
-    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
-    await compaction.service.autoCompactAfterTurn("thread_1");
-    expect(compaction.calls).toHaveLength(1);
-    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, false);
-    await compaction.service.autoCompactAfterTurn("thread_1");
-    expect(compaction.calls).toHaveLength(1);
-    expect(compaction.appended).toHaveLength(1);
+    await compaction.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId, async () => {
+      await env.oauth.markRegistrationSignedOut(ACCOUNT.id);
+      return true;
+    }));
+    expect(compaction.calls).toHaveLength(0);
+    expect(compaction.appended).toHaveLength(0);
     await waitForLogMarker("auto-compact.denied");
+  });
+
+  test("disabled, superseded and rebound choices never dispatch a digest", async () => {
+    await captureDebugLog();
+    const env = await makeSummaryEnv();
+    const disabled = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId, false);
+    const compaction = await makeCompactionEnv(env.oauth, env.profiles, env.planProfileId);
+    await disabled.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId));
+    await compaction.service.autoCompactAfterTurn("thread_1", selected("other-profile"));
+    await compaction.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId, async () => false));
+    await compaction.service.autoCompactAfterTurn("thread_1", selected(env.planProfileId, async () => {
+      const account = { ...ACCOUNT, id: "reg_2", subject: "rebound-compaction-account" };
+      await env.oauth.saveRegistration(account);
+      await env.oauth.markRegistrationSignedIn(account.id);
+      await env.profiles.updateProviderProfile(env.planProfileId, {
+        authorization: { authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: account.id } },
+      });
+      return true;
+    }));
+    expect(disabled.calls).toHaveLength(0);
+    expect(compaction.calls).toHaveLength(0);
   });
 });
 

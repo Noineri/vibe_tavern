@@ -79,7 +79,7 @@ export function buildScriptAgentStreamDeps(seams: ScriptStreamDepsSeams): Script
 		// CM-6: fire-and-forget auto-compaction through the SCRIPT service
 		// (absent when the adapter has no provider profile service).
 		...(seams.scriptCompaction != null
-			? { autoCompact: (threadId: string) => seams.scriptCompaction!.autoCompactAfterTurn(threadId) }
+			? { autoCompact: seams.scriptCompaction.autoCompactAfterTurn.bind(seams.scriptCompaction) }
 			: {}),
 		// AP-9 regenerate row-deletion seam (the shared AP-8 store sibling).
 		deleteTurn: seams.deleteTurn,

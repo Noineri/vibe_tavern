@@ -145,7 +145,7 @@ export interface ExperienceCopilotStreamDeps {
    *  / `lastModel` + `contextMetrics`). The stream does NOT await it — the
    *  compaction runs under its own per-thread background lock and must never
    *  block or fail the stream. Absent → no auto-compaction (tests, legacy). */
-  readonly autoCompact?: (threadId: string) => Promise<void>;
+  readonly autoCompact?: AgentStreamDeps["autoCompact"];
   /** AP-9: the thread's row-deletion seam for regenerate mode (the AP-8 store
    *  sibling over the real db — the adapter supplies it). Absent (tests,
    *  legacy harnesses) → regenerate turns are refused, never trimmed. */
