@@ -115,7 +115,7 @@ interface SummaryEnv {
 /** The summary fixture: a real store + real profile service over a real
  *  consent store, the provider doubled at the execute seam. Creates a signed-in
  *  registration and a plan-bound profile; callers arrange consent and config. */
-async function makeSummaryEnv(): Promise<SummaryEnv> {
+async function makeSummaryEnv(): Promise<SummaryEnv & { runtime: SessionRuntime }> {
   const root = await mkdtemp(join(tmpdir(), "vt-plan-consent-summary-"));
   scratch.push(root);
   const stores = await createStoreContainer(":memory:", root);
@@ -140,7 +140,7 @@ async function makeSummaryEnv(): Promise<SummaryEnv> {
   const profiles = createProviderProfileService(stores.providers, stores.proxies, undefined, oauth);
   const { execute, calls } = executeDouble();
   const service = new ChatSummaryService(stores, runtime, profiles, events, execute);
-  return { stores, oauth, profiles, service, chat, planProfileId: plan.id, notifications, calls };
+  return { stores, oauth, profiles, runtime, service, chat, planProfileId: plan.id, notifications, calls };
 }
 
 // ─── Compaction fixtures (minimal inline literals; the store rides the shared
@@ -210,72 +210,79 @@ describe("background consent admission — summaries", () => {
     expect(env.notifications.map((n) => n.kind)).toEqual(["summary.started", "summary.generated"]);
   });
 
-  test("an approved automatic summary is admitted", async () => {
+  test("an enabled automatic summary can follow an explicitly activated plan profile without a second switch", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
-    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
     await env.stores.chats.updateMemorySettings(env.chat.id, {
       autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: true },
     });
     await env.stores.providers.activate(env.planProfileId);
     await env.service.triggerAutoSummary(env.chat.id);
     expect(env.calls).toHaveLength(1);
+    expect(env.calls[0]?.profile).toMatchObject({ id: env.planProfileId, authorization: LOCAL });
     const saved = await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId);
     expect(saved).toHaveLength(1);
     expect(env.notifications.map((n) => n.kind)).toEqual(["summary.started", "summary.generated"]);
   });
 
-  test("an automatic summary without consent performs zero provider calls, never starts, and is marked denied", async () => {
+  test("an enabled automatic summary does not infer a profile from the account or the first saved row", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
+    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
     await env.stores.chats.updateMemorySettings(env.chat.id, {
       autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: true },
     });
-    await env.stores.providers.activate(env.planProfileId);
     await env.service.triggerAutoSummary(env.chat.id);
     expect(env.calls).toHaveLength(0);
     expect(await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId)).toEqual([]);
     expect(env.notifications).toEqual([]);
-    await waitForLogMarker("plan_background_not_permitted");
   });
 
-  test("an explicit-plan-profile automatic summary without consent is denied the same way", async () => {
+  test("selecting a plan profile does not enable the automatic summary", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
+    await env.stores.providers.activate(env.planProfileId);
+    await env.service.triggerAutoSummary(env.chat.id);
+    expect(env.calls).toHaveLength(0);
+    expect(env.notifications).toEqual([]);
+  });
+
+  test("a pinned automatic summary uses only the profile saved for that feature", async () => {
+    await captureDebugLog();
+    const env = await makeSummaryEnv();
+    const sibling = await env.stores.providers.duplicate(env.planProfileId);
+    await env.stores.providers.activate(sibling.id);
     await env.stores.chats.updateMemorySettings(env.chat.id, {
       autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: false, providerProfileId: env.planProfileId },
     });
     await env.service.triggerAutoSummary(env.chat.id);
-    expect(env.calls).toHaveLength(0);
-    expect(env.notifications).toEqual([]);
-    await waitForLogMarker("plan_background_not_permitted");
+    expect(env.calls).toHaveLength(1);
+    expect(env.calls[0]?.profile).toMatchObject({ id: env.planProfileId, authorization: LOCAL });
   });
 
-  test("a revoked permission stops the next automatic run at once", async () => {
+  test("sign-out stops the next automatic run without falling back to the active key profile", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
+    const key = await env.stores.providers.create({ name: "Key", providerPreset: "openai", endpoint: "https://provider.example.test/v1", defaultModel: "key-model" });
+    await env.stores.providers.activate(key.id);
     await env.stores.chats.updateMemorySettings(env.chat.id, {
-      autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: true },
+      autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: false, providerProfileId: env.planProfileId },
     });
-    await env.stores.providers.activate(env.planProfileId);
-    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
     await env.service.triggerAutoSummary(env.chat.id);
     expect(env.calls).toHaveLength(1);
-    // The binding's consent is cleared (revocation): the NEXT admission reads
-    // the current record and denies with zero provider calls.
     const first = await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId);
-    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, false);
+    await env.oauth.markRegistrationSignedOut(ACCOUNT.id);
     await env.stores.chatSummaries.delete(first[0]!.id);
     await env.service.triggerAutoSummary(env.chat.id);
     expect(env.calls).toHaveLength(1);
+    expect(env.notifications.map((n) => n.kind)).toEqual(["summary.started", "summary.generated"]);
     await waitForLogMarker("plan_background_not_permitted");
   });
 
-  test("a helper-bound automatic summary without link consent is denied before any call", async () => {
+  test("an enabled automatic summary can use its exact incoming helper without a link-wide permission", async () => {
     await captureDebugLog();
     const env = await makeSummaryEnv();
     await env.oauth.saveLink({ id: "link_1", alias: "Private VT", remoteInstanceId: "owner_instance", localAccountId: null });
-    await env.oauth.setLinkBackgroundConsent("link_1", false);
     const helper = await env.stores.providers.create({
       name: "Helper profile", providerPreset: "openai", endpoint: CHATGPT_PLAN_ENDPOINT,
       authorization: HELPER, coauthorTransport: "responses", defaultModel: PLAN_MODEL,
@@ -284,10 +291,46 @@ describe("background consent admission — summaries", () => {
       autoSummaryConfig: { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: false, providerProfileId: helper.id },
     });
     await env.service.triggerAutoSummary(env.chat.id);
-    expect(env.calls).toHaveLength(0);
-    expect(env.notifications).toEqual([]);
-    await waitForLogMarker("plan_background_not_permitted");
+    expect(env.calls).toHaveLength(1);
+    expect(env.calls[0]?.profile).toMatchObject({ id: helper.id, authorization: HELPER });
   });
+
+  for (const change of ["disabled", "deactivated", "removed", "rebound", "signed out"] as const) {
+    test(`a ${change} plan route cannot dispatch after prompt assembly starts`, async () => {
+      await captureDebugLog();
+      const env = await makeSummaryEnv();
+      const config = { ...env.chat.autoSummaryConfig, enabled: true, everyN: 1, useChatModel: true };
+      await env.stores.chats.updateMemorySettings(env.chat.id, { autoSummaryConfig: config });
+      await env.stores.providers.activate(env.planProfileId);
+      const lifecycle = env.runtime.chatLifecycle;
+      const assemble = lifecycle.assembleRangedSummaryPrompt.bind(lifecycle);
+      lifecycle.assembleRangedSummaryPrompt = async (input) => {
+        const result = await assemble(input);
+        if (change === "disabled") {
+          await env.stores.chats.updateMemorySettings(env.chat.id, { autoSummaryConfig: { ...config, enabled: false } });
+        } else if (change === "deactivated") {
+          const sibling = await env.stores.providers.duplicate(env.planProfileId);
+          await env.stores.providers.activate(sibling.id);
+        } else if (change === "removed") {
+          await env.stores.providers.delete(env.planProfileId);
+        } else if (change === "rebound") {
+          const account = { ...ACCOUNT, id: "reg_2", subject: "replacement-account-subject" };
+          await env.oauth.saveRegistration(account);
+          await env.oauth.markRegistrationSignedIn(account.id);
+          await env.profiles.updateProviderProfile(env.planProfileId, {
+            authorization: { authKind: "chatgpt_plan", planBinding: { kind: "local", accountId: account.id } },
+          });
+        } else {
+          await env.oauth.markRegistrationSignedOut(ACCOUNT.id);
+        }
+        return result;
+      };
+      await env.service.triggerAutoSummary(env.chat.id);
+      expect(env.calls).toHaveLength(0);
+      expect(env.notifications.map((n) => n.kind)).toEqual(["summary.started", "summary.failed"]);
+      expect(await env.stores.chatSummaries.listByChatBranch(env.chat.id, env.chat.activeBranchId)).toEqual([]);
+    });
+  }
 });
 
 describe("background consent admission — compaction", () => {

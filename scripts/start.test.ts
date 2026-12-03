@@ -33,7 +33,8 @@ import {
 const temporaryDirectories: string[] = [];
 
 afterAll(async () => {
-	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+	// Like the suite runner, tolerate a transient Windows handle on a finished probe's scratch directory.
+	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })));
 });
 
 async function tempDir(prefix: string): Promise<string> {

@@ -1,4 +1,4 @@
-import { brandId, type Attachment, type ChatId, type EventBus, type StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import { brandId, PROVIDER_AUTH_KIND, type Attachment, type ChatId, type EventBus, type ProviderPlanBinding, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ConfigPatchResponse, SummaryResponse } from "../../api/contract/session-types.js";
@@ -63,6 +63,8 @@ export interface GenerateChatSummaryResult {
 }
 
 type ManualSummaryOwner = { chatId: string; from: number; to: number; label: string };
+type AutoSummaryConfig = NonNullable<Awaited<ReturnType<StoreContainer["chats"]["getById"]>>>["autoSummaryConfig"];
+type AutoSummaryPlanSelection = { profile: StoredProviderProfileWithAuthorization; binding: ProviderPlanBinding; useChatModel: boolean };
 const manualSummaryKey = (chatId: string) => `summary:${chatId}`;
 
 export class ChatSummaryService {
@@ -199,22 +201,15 @@ export class ChatSummaryService {
     }
   }
 
-  private async generateRangedSummary(input: GenerateChatSummaryInput): Promise<GenerateChatSummaryResult> {
+  private async generateRangedSummary(input: GenerateChatSummaryInput, planSelection?: AutoSummaryPlanSelection): Promise<GenerateChatSummaryResult> {
     input.signal?.throwIfAborted();
     const providerProfileId = input.providerProfileId.trim();
     if (!providerProfileId) {
       throw validation("Provider profile is required for summarization.");
     }
-    // SO-36 admission at the shared execution seam: `source` is the caller's
-    // explicit activity argument. A manual summary is an activity cause (the
-    // user asked for this run); an automatic summary is background maintenance
-    // and re-reads the binding's CURRENT consent — triggerAutoSummary admits
-    // before its started notification, so this second read only stops a
-    // mid-flight revocation with zero provider calls.
-    const profile = await this.providerProfiles.getProviderProfileForActivity(
-      providerProfileId,
-      input.source === "auto" ? "background" : "activity",
-    );
+    const profile = planSelection?.profile ?? (input.source === "auto"
+      ? await this.providerProfiles.getProviderProfile(providerProfileId)
+      : await this.providerProfiles.getProviderProfileForActivity(providerProfileId, "activity"));
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }
@@ -238,6 +233,7 @@ export class ChatSummaryService {
       maxPriorSummaries: input.maxPriorSummaries,
     });
     const prompt = await withSummaryAttachmentsAsText(withSummaryPromptAsFinalUserMessage(assembled.prompt), this.assetLoader);
+    if (planSelection) await this.recheckAutoSummaryPlanSelection(chatId, planSelection);
     const startedAt = Date.now();
     const result = await this.execute({
       profile: effectiveProfile,
@@ -294,6 +290,22 @@ export class ChatSummaryService {
     return { summary, chatSummary, snapshot };
   }
 
+  private async resolveAutoSummaryProfile(config: AutoSummaryConfig): Promise<StoredProviderProfileWithAuthorization | null> {
+    if (config.useChatModel) return this.providerProfiles.resolveActiveProviderProfile();
+    return config.providerProfileId
+      ? this.providerProfiles.getProviderProfileForActivity(config.providerProfileId, "activity")
+      : null;
+  }
+
+  private async recheckAutoSummaryPlanSelection(chatId: string, selection: AutoSummaryPlanSelection): Promise<void> {
+    const config = (await this.stores.chats.getById(chatId))?.autoSummaryConfig;
+    const current = config?.enabled && config.useChatModel === selection.useChatModel
+      ? await this.resolveAutoSummaryProfile(config)
+      : null;
+    if (current?.id !== selection.profile.id) throw new OpenAiPlanBackgroundDeniedError(selection.binding);
+    await this.providerProfiles.admitProfileActivity(current, { selectedPlanBinding: selection.binding });
+  }
+
   async triggerAutoSummary(chatIdValue: string): Promise<void> {
     const chat = await this.stores.chats.getById(chatIdValue);
     if (!chat) return;
@@ -310,19 +322,13 @@ export class ChatSummaryService {
         const currentLast = Math.max(1, messages.reduce((max, message) => Math.max(max, message.position + 1), 0) - 1);
         if (currentLast - lastCovered < config.everyN) return;
 
-        // SO-36 (wave 3 item 4): automatic maintenance rides a ChatGPT plan
-        // binding only with the binding's CURRENT background consent. The
-        // admission runs BEFORE the started notification (skip paths stay
-        // silent); a denial is marked and performs zero provider calls — it
-        // never falls back to another billing path.
-        let profile: StoredProviderProfileRecord | null = null;
+        const profile = await this.resolveAutoSummaryProfile(config);
+        const planSelection = profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+          ? { profile, binding: profile.authorization.planBinding, useChatModel: config.useChatModel }
+          : undefined;
+        // Skip unavailable plan routes before showing a spinner and recheck after prompt assembly.
         try {
-          if (config.useChatModel) {
-            const active = await this.providerProfiles.resolveActiveProviderProfile();
-            profile = active === null ? null : await this.providerProfiles.admitProfileActivity(active, "background");
-          } else if (config.providerProfileId) {
-            profile = await this.providerProfiles.getProviderProfileForActivity(config.providerProfileId, "background");
-          }
+          if (planSelection) await this.recheckAutoSummaryPlanSelection(chat.id, planSelection);
         } catch (error) {
           if (error instanceof OpenAiPlanBackgroundDeniedError) {
             logSendDebug("summary.auto.skip", {
@@ -351,7 +357,7 @@ export class ChatSummaryService {
         this.events?.emit("chat.notification", { chatId: chat.id, kind: "summary.started" });
         const label = `T${lastCovered + 1}–T${currentLast}`;
         try {
-          const result = await this.generateChatSummary({
+          const result = await this.generateRangedSummary({
             chatId: chat.id,
             providerProfileId: profile.id,
             model,
@@ -363,7 +369,7 @@ export class ChatSummaryService {
             source: 'auto',
             includePriorSummaries: config.includePriorSummaries,
             maxPriorSummaries: config.maxPriorSummaries,
-          });
+          }, planSelection);
           // W7: notify any open per-chat SSE channel that a background summary landed.
           // `chatSummary` is the just-created record; the null guard is for the type only.
           if (result.chatSummary) {

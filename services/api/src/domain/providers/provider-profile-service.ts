@@ -1,5 +1,5 @@
 import type { ProviderStore, ProxyStore } from "@vibe-tavern/db";
-import { PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type ProviderPlanBinding, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
 import {
   toClientProviderProfile,
   resolveStoredApiKey,
@@ -11,9 +11,12 @@ import {
 import { notFound } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
-import { assertApiKeyTransportAvailable, resolveProfileRoute, type ProviderPlanMetadata } from "./provider-plan-authority.js";
-import { admitOpenAiPlanActivity, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
+import { assertApiKeyTransportAvailable, maySelectPlanBinding, resolveProfileRoute, samePlanBinding, type ProviderPlanMetadata } from "./provider-plan-authority.js";
+import { admitOpenAiPlanActivity, OpenAiPlanBackgroundDeniedError, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
 import { getActiveOpenAiPlanCatalog, requireReadyPlanBinding } from "./siwc/openai-plan-models.js";
+
+/** The caller must re-read its enabled feature and exact saved profile selection. */
+type ProfileActivityCause = OpenAiPlanActivityCause | { selectedPlanBinding: ProviderPlanBinding };
 
 // ─── Public contract (duck-typed — consumers import this as `type`) ──────
 
@@ -46,7 +49,7 @@ export interface ProviderProfileService {
    *  a `useChatModel` background caller resolved): returns the profile
    *  unchanged for an API-key row or an admitted cause, and throws
    *  `OpenAiPlanBackgroundDeniedError` for unconsented background plan use. */
-  admitProfileActivity(profile: StoredProviderProfileWithAuthorization, cause: OpenAiPlanActivityCause): Promise<StoredProviderProfileWithAuthorization>;
+  admitProfileActivity(profile: StoredProviderProfileWithAuthorization, cause: ProfileActivityCause): Promise<StoredProviderProfileWithAuthorization>;
   getProviderProfileForClient(id: string): Promise<ClientProviderProfileRecord | null>;
   getCachedProviderModels(providerProfileId: string): Promise<CachedProviderModelsRecord | null>;
   setCachedProviderModels(
@@ -140,7 +143,18 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
    *  background consent, read fresh from the SO-12 rows (a revocation stops
    *  the next admission at once). Without the metadata the background cause
    *  fails closed. */
-  async function admitProfile(profile: StoredProviderProfileWithAuthorization, cause: OpenAiPlanActivityCause): Promise<void> {
+  async function admitProfile(profile: StoredProviderProfileWithAuthorization, cause: ProfileActivityCause): Promise<void> {
+    if (typeof cause !== "string") {
+      const expected = cause.selectedPlanBinding;
+      const auth = profile.authorization;
+      if (auth?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan || !samePlanBinding(auth.planBinding, expected)
+        || !(await maySelectPlanBinding(expected, oauth))) {
+        throw new OpenAiPlanBackgroundDeniedError(expected);
+      }
+      // Preserve owner admission. Live vault/link readiness stays at transport dispatch.
+      await admitOpenAiPlanActivity(auth, "activity");
+      return;
+    }
     if (profile.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return;
     const readConsent = oauth ? readOpenAiPlanBackgroundConsent(oauth) : undefined;
     await admitOpenAiPlanActivity(profile.authorization, cause, readConsent);

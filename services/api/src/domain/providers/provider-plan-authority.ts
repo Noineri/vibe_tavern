@@ -12,11 +12,11 @@ export type ProviderPlanMetadata = Pick<ProviderOAuthStore, "getRegistration" | 
 type ProfileRouteFields = Pick<StoredProviderProfileWithAuthorization,
   "authorization" | "providerPreset" | "coauthorTransport" | "generationMode" | "endpoint" | "apiKey">;
 
-function sameBinding(a: ProviderPlanBinding, b: ProviderPlanBinding): boolean {
+export function samePlanBinding(a: ProviderPlanBinding, b: ProviderPlanBinding): boolean {
   return a.kind === b.kind && (a.kind === PROVIDER_PLAN_BINDING_KIND.local ? a.accountId === b.accountId : a.linkId === b.linkId);
 }
 
-async function maySelectBinding(binding: ProviderPlanBinding, metadata?: ProviderPlanMetadata): Promise<boolean> {
+export async function maySelectPlanBinding(binding: ProviderPlanBinding, metadata?: ProviderPlanMetadata): Promise<boolean> {
   if (binding.kind === PROVIDER_PLAN_BINDING_KIND.local) {
     const account = await metadata?.getRegistration(binding.accountId);
     return account?.id === binding.accountId && account.signedOutAt === null;
@@ -45,8 +45,8 @@ export async function resolveProfileRoute(current: ProfileRouteFields | null, in
     }
     if (input.apiKey != null) throw validation("ChatGPT plan authorization cannot include an API key.");
     // A restored/detached profile can be edited without pretending its source is ready.
-    const keepsBinding = previous.authKind === PROVIDER_AUTH_KIND.chatgptPlan && sameBinding(previous.planBinding, authorization.planBinding);
-    if (!keepsBinding && !(await maySelectBinding(authorization.planBinding, metadata))) {
+    const keepsBinding = previous.authKind === PROVIDER_AUTH_KIND.chatgptPlan && samePlanBinding(previous.planBinding, authorization.planBinding);
+    if (!keepsBinding && !(await maySelectPlanBinding(authorization.planBinding, metadata))) {
       throw validation("The selected ChatGPT plan account or helper link is unavailable.");
     }
   } else if (coauthorTransport === COAUTHOR_TRANSPORT.responses && !canUseCoauthorResponsesTransport(providerPreset)) {
