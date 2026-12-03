@@ -86,3 +86,31 @@ export function scheduleAutomaticStartupBackup(deps: {
 			console.error("[backup] automatic startup backup crashed:", error);
 		});
 }
+
+/**
+ * The staging sweep's boot wiring (DATA_BACKUP_RESTORE_PLAN BR-4): abandoned
+ * restore uploads never survive a restart — every direct child of
+ * `<dataDir>/backups/staging/` is removed once per boot. Like the automatic
+ * backup above, it starts only AFTER the passed conversion promise resolves
+ * (no backup-area work while the trace-storage converter is running), is
+ * fire-and-forget with the never-fail-boot contract — a rejection is caught
+ * and logged with the stable prefix, never surfaced into startup — and is
+ * silent on success (boot maintenance, like the boot chunk sweep). The
+ * sweep's deletion contract itself (every direct child of staging/, nothing
+ * else) lives in the staging module and is pinned in upload-staging.test.ts.
+ * Structural deps on purpose: the real caller passes the domain function,
+ * the wiring test passes fakes.
+ */
+export function scheduleStagingSweep(deps: {
+	/** The trace-storage conversion's completion — the sweep waits for it. */
+	readonly conversion: Promise<unknown>;
+	readonly dataDir: string;
+	/** The unit function — injectable so the wiring test can record or reject. */
+	readonly sweepStagedUploads: (dataDir: string) => Promise<{ readonly removedUploadIds: readonly string[] }>;
+}): void {
+	void deps.conversion
+		.then(() => deps.sweepStagedUploads(deps.dataDir))
+		.catch((error: unknown) => {
+			console.error("[backup] startup staging sweep crashed:", error);
+		});
+}

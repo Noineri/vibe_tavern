@@ -1,10 +1,17 @@
 import { Hono } from "hono";
-import { backupCreateRequestSchema } from "@vibe-tavern/api-contracts";
+import {
+  backupCreateRequestSchema,
+  backupUploadChunkRequestSchema,
+  backupUploadCompleteRequestSchema,
+  backupUploadStartRequestSchema,
+} from "@vibe-tavern/api-contracts";
 import type { BackupCreateRequest } from "@vibe-tavern/api-contracts";
 import type { BackupRuntimeApi } from "../contract/backup-api.js";
 import { validation } from "../../shared/errors.js";
 
 /**
+ * The backup routes (DATA_BACKUP_RESTORE_PLAN).
+ *
  * POST /api/backup (BR-3): the whole-install `.vtbackup` download, streamed.
  *
  * Options live in the JSON body; the SAME idiom as the diagnostics zip route
@@ -19,27 +26,125 @@ import { validation } from "../../shared/errors.js";
  * `Uint8Array` of the whole file. The production compression middleware
  * leaves this response alone: `application/zip` is not a compressible
  * content type, so the already-deflated entries are never re-deflated.
+ *
+ * POST /api/backup/upload, …/:uploadId/chunk, …/:uploadId/complete (BR-4):
+ * the chunked restore upload. A restore archive is bigger than one request
+ * may carry — Bun's `maxRequestBodySize` (default 128 MB, server-wide) also
+ * caps streamed bodies and VT deliberately sets no override — so the client
+ * slices the file; the server appends into
+ * `<dataDir>/backups/staging/<uploadId>/` and completes with a size +
+ * SHA-256 verification. The wire contract:
+ *   - start returns ONLY the server-issued upload id — staging paths stay
+ *     server-side, and the id is generated here, so a request never supplies
+ *     a path fragment (the route hands whatever id arrived straight to the
+ *     adapter; the staging module is the ONE gate that validates the id
+ *     shape before any path is built);
+ *   - a chunk's metadata (index + offset) is parsed from the query string
+ *     and validated BEFORE the body is read, then the body is read ONCE as
+ *     raw bytes — one copy at chunk size, never the whole upload (a body
+ *     larger than one chunk is refused by our ceiling; larger than the
+ *     runtime's 128 MB cap never reaches the route at all — the limit is
+ *     NOT raised, which is why the upload is chunked);
+ *   - complete's declared size and SHA-256 are verified by the staging
+ *     module; any mismatch removes the staged upload and surfaces as a named
+ *     422, a stale offset as a named 409 carrying the current size (the
+ *     client's resume point);
+ *   - every response carries `Cache-Control: no-store` — staged archives can
+ *     hold API keys, exactly like the download above.
  */
 export function createBackupRoutes(runtime: BackupRuntimeApi) {
-  return new Hono().post("/api/backup", async (c) => {
-    let input: BackupCreateRequest = { secretsIncluded: false, tracesIncluded: false };
-    const raw = await c.req.text().catch(() => "");
-    if (raw.trim() !== "") {
+  return new Hono()
+    .post("/api/backup", async (c) => {
+      let input: BackupCreateRequest = { secretsIncluded: false, tracesIncluded: false };
+      const raw = await c.req.text().catch(() => "");
+      if (raw.trim() !== "") {
+        let json: unknown;
+        try {
+          json = JSON.parse(raw);
+        } catch {
+          throw validation("Backup request body must be JSON.");
+        }
+        const parsed = backupCreateRequestSchema.safeParse(json);
+        if (!parsed.success) throw validation("Invalid backup request.", { issues: parsed.error.issues });
+        input = parsed.data;
+      }
+      const created = await runtime.createBackup(input);
+      return c.body(created.archive, 200, {
+        "Cache-Control": "no-store",
+        "Content-Type": created.contentType,
+        "Content-Disposition": `attachment; filename="${created.suggestedFilename}"`,
+      });
+    })
+    .post("/api/backup/upload", async (c) => {
+      const raw = await c.req.text().catch(() => "");
+      if (raw.trim() !== "") {
+        let json: unknown;
+        try {
+          json = JSON.parse(raw);
+        } catch {
+          throw validation("Backup upload start body must be JSON.");
+        }
+        const parsed = backupUploadStartRequestSchema.safeParse(json);
+        if (!parsed.success) throw validation("Invalid backup upload start.", { issues: parsed.error.issues });
+      }
+      const started = await runtime.startBackupUpload();
+      return c.json({ uploadId: started.uploadId }, 200, { "Cache-Control": "no-store" });
+    })
+    .post("/api/backup/upload/:uploadId/chunk", async (c) => {
+      const uploadId = c.req.param("uploadId");
+      const rawIndex = c.req.query("index");
+      const rawOffset = c.req.query("offset");
+      // Metadata first — a malformed request is refused before a byte of body
+      // is read. Missing, empty, or non-numeric query values fail the schema.
+      const parsed = backupUploadChunkRequestSchema.safeParse({
+        index: rawIndex !== undefined && rawIndex.trim() !== "" ? Number(rawIndex) : Number.NaN,
+        offset: rawOffset !== undefined && rawOffset.trim() !== "" ? Number(rawOffset) : Number.NaN,
+      });
+      if (!parsed.success) throw validation("Invalid backup upload chunk metadata.", { issues: parsed.error.issues });
+      // Raw bytes, read once — one copy of ONE chunk, never the whole upload.
+      // The read itself can reject: a body beyond the runtime's 128 MB cap is
+      // refused by Bun (the client gets the transport's empty 413 whatever we
+      // answer here — probed on the installed Bun 1.4.4), and a client can
+      // disconnect mid-body. Observing the rejection keeps it out of the
+      // unhandled-rejection log; the named ceiling rejection below is the one
+      // our API clients can ever see.
+      let body: ArrayBuffer;
+      try {
+        body = await c.req.arrayBuffer();
+      } catch {
+        // The runtime or the client already killed the body — answer the
+        // named rejection for whatever connection is still listening.
+        throw validation("Upload chunk body could not be read.");
+      }
+      const data = new Uint8Array(body);
+      const progress = await runtime.appendBackupUploadChunk({
+        uploadId,
+        index: parsed.data.index,
+        offset: parsed.data.offset,
+        data,
+      });
+      return c.json({ stagedBytes: progress.stagedBytes }, 200, { "Cache-Control": "no-store" });
+    })
+    .post("/api/backup/upload/:uploadId/complete", async (c) => {
+      const uploadId = c.req.param("uploadId");
+      const raw = await c.req.text().catch(() => "");
       let json: unknown;
       try {
         json = JSON.parse(raw);
       } catch {
-        throw validation("Backup request body must be JSON.");
+        throw validation("Backup upload completion body must be JSON.");
       }
-      const parsed = backupCreateRequestSchema.safeParse(json);
-      if (!parsed.success) throw validation("Invalid backup request.", { issues: parsed.error.issues });
-      input = parsed.data;
-    }
-    const created = await runtime.createBackup(input);
-    return c.body(created.archive, 200, {
-      "Cache-Control": "no-store",
-      "Content-Type": created.contentType,
-      "Content-Disposition": `attachment; filename="${created.suggestedFilename}"`,
+      const parsed = backupUploadCompleteRequestSchema.safeParse(json);
+      if (!parsed.success) throw validation("Invalid backup upload completion.", { issues: parsed.error.issues });
+      const completed = await runtime.completeBackupUpload({
+        uploadId,
+        size: parsed.data.size,
+        sha256: parsed.data.sha256,
+      });
+      return c.json(
+        { uploadId: completed.uploadId, size: completed.size, sha256: completed.sha256 },
+        200,
+        { "Cache-Control": "no-store" },
+      );
     });
-  });
 }
