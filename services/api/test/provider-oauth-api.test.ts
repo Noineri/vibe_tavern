@@ -29,7 +29,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  providerOAuthBackgroundConsentSchema, providerOAuthFlowStatusSchema,
+  providerOAuthFlowStatusSchema,
   providerOAuthLaunchPath, providerOAuthLoginResponseSchema,
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema,
   providerOAuthWelcomeResponseSchema,
@@ -344,7 +344,6 @@ describe("provider oauth routes — local-admin gate", () => {
     ["/api/providers/oauth/openai/login/flow_x/launch", { method: "GET" }],
     ["/api/providers/oauth/openai/accounts/reg_x/sign-out", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }],
     ["/api/providers/oauth/openai/accounts/reg_x/acknowledge-welcome", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }],
-    ["/api/providers/oauth/openai/background-consent", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ planBinding: { kind: "local", accountId: "reg_x" }, allowed: true }) }],
   ];
 
   test("credential operations refuse LAN admin sessions even with a valid token", async () => {
@@ -583,7 +582,7 @@ describe("provider oauth routes — account operations", () => {
     expect(unknown.status).toBe(404);
   });
 
-  test("background consent writes through the exact local or helper binding and refuses dead bindings", async () => {
+  test("the retired background-consent URL cannot change an account or helper link", async () => {
     const h = await makeHarness();
     const accountId = await seedRegistration(h);
     const linkId = `link_${crypto.randomUUID()}`;
@@ -594,25 +593,10 @@ describe("provider oauth routes — account operations", () => {
         method: "POST", headers: { "Content-Type": "application/json", ...asSession(cookie) },
         body: JSON.stringify({ planBinding: binding, allowed }),
       });
-    expect((await consent({ kind: "local", accountId }, true)).status).toBe(200);
-    let overview = providerOAuthStatusSchema.parse(await (await loopback(h, "/api/providers/oauth/openai/status")).json());
-    expect(overview.accounts[0]?.backgroundConsent).toBe(true);
-    expect((await consent({ kind: "local", accountId }, false)).status).toBe(200);
-    overview = providerOAuthStatusSchema.parse(await (await loopback(h, "/api/providers/oauth/openai/status")).json());
-    expect(overview.accounts[0]?.backgroundConsent).toBe(false);
-    expect((await consent({ kind: "helper", linkId }, true)).status).toBe(200);
-    overview = providerOAuthStatusSchema.parse(await (await loopback(h, "/api/providers/oauth/openai/status")).json());
-    expect(overview.links[0]?.backgroundConsent).toBe(true);
-    await h.oauth.markRegistrationSignedOut(accountId);
-    expect((await consent({ kind: "local", accountId }, true)).status).toBe(409);
-    await h.oauth.revokeLink(linkId);
-    expect((await consent({ kind: "helper", linkId }, true)).status).toBe(409);
-    expect((await consent({ kind: "local", accountId: `reg_${crypto.randomUUID()}` }, true)).status).toBe(404);
-    // The echo is the contract shape.
-    const echoed = providerOAuthBackgroundConsentSchema.parse(
-      await (await consent({ kind: "helper", linkId }, false)).json(),
-    );
-    expect(echoed).toEqual({ planBinding: { kind: "helper", linkId }, allowed: false });
+    const before = await Promise.all([h.oauth.getRegistration(accountId), h.oauth.getLink(linkId)]);
+    expect((await consent({ kind: "local", accountId }, true)).status).toBe(404);
+    expect((await consent({ kind: "helper", linkId }, true)).status).toBe(404);
+    expect(await Promise.all([h.oauth.getRegistration(accountId), h.oauth.getLink(linkId)])).toEqual(before);
   });
 });
 

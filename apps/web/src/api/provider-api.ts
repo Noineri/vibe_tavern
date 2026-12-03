@@ -1,10 +1,10 @@
 import type { ProviderProfileRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderModelOption, TestChatResponse, CoauthorConnectionSettingsRecord } from "./types.js";
 import {
-  providerOAuthBackgroundConsentSchema, providerOAuthFlowStatusSchema, providerOAuthLoginResponseSchema,
+  providerOAuthFlowStatusSchema, providerOAuthLoginResponseSchema,
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
   siwcHeadlessPairingSchema, siwcHelperRevokedSchema, siwcLocalHelperApprovalSchema, siwcLocalHelperCancelledSchema,
   siwcLocalHelperConnectedSchema, siwcLocalHelperConnectSchema, siwcLocalHelperOfferSchema,
-  type ProviderOAuthBackgroundConsent, type ProviderOAuthLoginResponse, type SiwcLocalHelperApproval,
+  type ProviderOAuthLoginResponse, type SiwcLocalHelperApproval,
   type SiwcLocalHelperConnect, type UpsertCoauthorConnectionSettingsValue,
 } from "@vibe-tavern/api-contracts";
 import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
@@ -63,10 +63,6 @@ export async function acknowledgeProviderOAuthWelcome(accountId: string) {
   return providerOAuthWelcomeResponseSchema.parse(await unwrapRpc(await planOAuth.accounts[":accountId"]["acknowledge-welcome"].$post({
     param: { accountId }, json: {},
   }, { init: cookieInit })));
-}
-
-export async function setProviderOAuthBackgroundConsent(input: ProviderOAuthBackgroundConsent) {
-  return providerOAuthBackgroundConsentSchema.parse(await unwrapRpc(await planOAuth["background-consent"].$post({ json: input }, { init: cookieInit })));
 }
 
 export async function issueProviderHelperCode(linkId?: string) {

@@ -156,33 +156,22 @@ test("confirms sign-out for the selected account and reports unconfirmed provide
   expect(useProviderDataStore.getState().oauthStatus?.accounts[0]).toEqual(peer);
 });
 
-test("background permission writes the exact binding and displays a denial without enabling it", async () => {
-  let accepted = false;
-  let enabled = false;
-  const writes: unknown[] = [];
-  const binding = { kind: "local", accountId: account.accountId } as const;
+test.each(["local", "helper"] as const)("a ready %s has no background-use control or write", async (kind) => {
+  const writes: string[] = [];
+  const helper = { linkId: "fixture_helper", displayLabel: "Private VT", readiness: "ready", backgroundConsent: true };
+  const binding = kind === "local" ? { kind, accountId: account.accountId } : { kind, linkId: helper.linkId };
   globalThis.fetch = testFetch(async (input, init) => {
     const request = input instanceof Request ? input : undefined;
     const path = new URL(request?.url ?? String(input)).pathname;
     const method = init?.method ?? request?.method ?? "GET";
-    if (method === "GET" && path.endsWith("/status")) return Response.json({ ...overview(true), accounts: [{ ...account, backgroundConsent: enabled }] });
-    if (method === "POST" && path.endsWith("/background-consent")) {
-      writes.push(JSON.parse(request ? await request.clone().text() : String(init?.body)));
-      if (!accepted) return Response.json({ error: { kind: "Conflict", message: "Fixture denied" } }, { status: 409 });
-      enabled = true;
-      return Response.json({ planBinding: binding, allowed: true });
-    }
+    if (method === "GET" && path.endsWith("/status")) return Response.json(kind === "local"
+      ? { ...overview(true), accounts: [{ ...account, backgroundConsent: true }] }
+      : { ...overview(true), capabilities: { directSignIn: false, localHelper: false, headlessPairing: true }, accounts: [], links: [helper] });
+    if (method !== "GET") writes.push(path);
     throw new Error(`Unexpected provider request: ${method} ${path}`);
   });
   const view = render(<ProviderOAuthConnection {...common} settingsAppearance authKind="chatgpt_plan" binding={binding} />);
-  const toggle = await view.findByRole("switch", { name: "provider_plan_background_consent" });
-  expect(toggle.getAttribute("aria-checked")).toBe("false");
-  fireEvent.click(toggle);
-  expect(await view.findByText("provider_plan_account_action_failed")).toBeDefined();
-  expect(toggle.getAttribute("aria-checked")).toBe("false");
-  accepted = true;
-  await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
-  fireEvent.click(toggle);
-  await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
-  expect(writes).toEqual([{ planBinding: binding, allowed: true }, { planBinding: binding, allowed: true }]);
+  expect(await view.findByText("provider_plan_connected")).toBeDefined();
+  expect(view.queryByRole("switch", { name: "provider_plan_background_consent" })).toBeNull();
+  expect(writes).toEqual([]);
 });

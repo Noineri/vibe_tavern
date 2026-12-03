@@ -105,8 +105,6 @@
 	"provider_plan_request_unsupported": "Этот запрос не поддерживается при использовании плана ChatGPT.",
 	"provider_plan_provider_unavailable": "ChatGPT не завершил запрос. Попробуйте позже.",
 	"provider_plan_recover_on_helper": "Чтобы восстановить доступ к аккаунту ChatGPT, откройте Vibe Tavern на устройстве, где работает помощник.",
-	"provider_plan_background_consent": "Разрешить фоновое использование",
-	"provider_plan_background_consent_hint": "Функции смогут отправлять подходящие запросы без нового действия с вашей стороны. Разрешение действует для всех профилей, привязанных к этому аккаунту или помощнику.",
 	"provider_plan_account_action_failed": "Не удалось изменить авторизацию ChatGPT. Проверьте подключение и попробуйте снова.",
 	"sidechat_quote_selection": "Цитировать в сайдчат",
 	"sidechat_quote_drafts": "Цитаты",

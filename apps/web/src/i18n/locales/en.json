@@ -105,8 +105,6 @@
 	"provider_plan_request_unsupported": "This request is not supported through the ChatGPT plan.",
 	"provider_plan_provider_unavailable": "ChatGPT did not finish the request. Try again later.",
 	"provider_plan_recover_on_helper": "Open Vibe Tavern on the device running the helper to restore the ChatGPT account’s access.",
-	"provider_plan_background_consent": "Allow background use",
-	"provider_plan_background_consent_hint": "Let features using this account or helper send eligible requests without a new action from you. This applies to every profile bound to this source.",
 	"provider_plan_account_action_failed": "Could not update this ChatGPT authorization. Check the connection status before trying again.",
 	"sidechat_quote_selection": "Quote in sidechat",
 	"sidechat_quote_drafts": "Quotes",

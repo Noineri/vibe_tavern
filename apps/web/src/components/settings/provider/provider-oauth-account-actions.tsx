@@ -1,12 +1,11 @@
 import { useRef, useState, type ReactNode } from "react";
 import type { ProviderPlanBinding } from "@vibe-tavern/domain";
-import { setProviderOAuthBackgroundConsent, signOutProviderOAuthAccount } from "../../../api/provider-api.js";
+import { signOutProviderOAuthAccount } from "../../../api/provider-api.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { useT } from "../../../i18n/context.js";
-import { CHATGPT_PLAN_USAGE_URL, providerPlanBindingKey, type resolveProviderPlanSource } from "../../../lib/provider-plan-presentation.js";
+import { CHATGPT_PLAN_USAGE_URL, type resolveProviderPlanSource } from "../../../lib/provider-plan-presentation.js";
 import { BottomSheet } from "../../shared/BottomSheet.js";
 import { DestructiveConfirmModal, SECONDARY_OUTLINE_CORE } from "../../shared/destructive-confirm-modal.js";
-import { Toggle } from "../../shared/Toggle.js";
 
 type SignOutImpact = { profiles: number; links: number; label: string };
 
@@ -44,13 +43,6 @@ export function ProviderOAuthAccountActions({ binding, source, canManage, disabl
     pending.current = false;
     setResult(next);
   };
-  const changeConsent = (allowed: boolean) => void submit(async () => {
-    const response = await setProviderOAuthBackgroundConsent({ planBinding: binding, allowed });
-    if (response.allowed !== allowed || providerPlanBindingKey(response.planBinding) !== providerPlanBindingKey(binding)) {
-      throw new Error("Unexpected ChatGPT plan consent response.");
-    }
-    return null;
-  });
   const hideConfirm = () => setConfirm(null);
   const signOut = () => {
     if (!confirm || binding.kind !== "local" || !impact) return;
@@ -86,17 +78,6 @@ export function ProviderOAuthAccountActions({ binding, source, canManage, disabl
       {showProfileUsage && result !== "unconfirmed" && (
         <a className="flex min-h-11 w-fit max-w-full items-center text-accent-t underline underline-offset-2 sm:min-h-0"
           href={CHATGPT_PLAN_USAGE_URL} target="_blank" rel="noopener noreferrer">{t("provider_plan_profile_usage")}</a>
-      )}
-      {/* 36px switch + 12px gap; the remaining mobile lane wraps the whole label. */}
-      {(!settingsAppearance || canManage) && (
-        <div className="flex min-w-0 items-start gap-3">
-          <Toggle checked={source.backgroundConsent} aria-label={t("provider_plan_background_consent")}
-            onChange={changeConsent} disabled={blocked || Boolean(confirm) || (!source.backgroundConsent && source.readiness !== "ready")} />
-          <div className="min-w-0">
-            <div className="font-medium text-t1">{t("provider_plan_background_consent")}</div>
-            <p>{t("provider_plan_background_consent_hint")}</p>
-          </div>
-        </div>
       )}
       {!settingsAppearance && signOutAction}
       {result === "working" && <p role="status">{t("provider_plan_working")}</p>}

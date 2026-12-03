@@ -2811,8 +2811,6 @@ export default interface Resources {
     "provider_plan_api_key": "API key",
     "provider_plan_attempt_failed": "Could not complete sign-in. Try again.",
     "provider_plan_authorization": "Authorization",
-    "provider_plan_background_consent": "Allow background use",
-    "provider_plan_background_consent_hint": "Let features using this account or helper send eligible requests without a new action from you. This applies to every profile bound to this source.",
     "provider_plan_cancelled": "Sign-in cancelled.",
     "provider_plan_chatgpt": "ChatGPT plan",
     "provider_plan_choose": "Select",

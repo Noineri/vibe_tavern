@@ -99,8 +99,6 @@ const noStore: MiddlewareHandler = async (c, next) => {
 };
 
 export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
-  const requireConsentAdmin: MiddlewareHandler = (c, next) =>
-    (runtime.helperHeadless ? requirePrivateHelperAdmin : requireLocalAdmin)(c, next);
   return new Hono()
     .use(`${OAUTH_ROOT}/*`, noStore)
     // ── Safe status reads: ordinary VT auth/origin policy only ──
@@ -133,10 +131,6 @@ export function createProviderOAuthRoutes(runtime: ProviderOAuthRuntimeApi) {
     })
     .post(`${OAUTH_ROOT}/accounts/:accountId/acknowledge-welcome`, requireLocalAdmin, zValidator("param", schemas.providerOAuthAccountParamsSchema), zValidator("json", schemas.providerOAuthEmptyRequestSchema), async (c) => {
       return c.json(await runtime.acknowledgeWelcome(c.req.valid("param").accountId));
-    })
-    .post(`${OAUTH_ROOT}/background-consent`, requireConsentAdmin, zValidator("json", schemas.providerOAuthBackgroundConsentSchema), async (c) => {
-      const body = c.req.valid("json");
-      return c.json(await runtime.setBackgroundConsent(body.planBinding, body.allowed));
     })
     .post(`${OAUTH_ROOT}/helper/pairing`, requirePrivateHelperAdmin, zValidator("json", schemas.siwcHeadlessPairingRequestSchema), async (c) => {
       if (!runtime.helperHeadless) return c.notFound();
