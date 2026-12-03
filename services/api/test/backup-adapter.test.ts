@@ -19,7 +19,7 @@
  * afterAll (R9).
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -28,6 +28,7 @@ import { getCurrentVersion } from "../src/server/updater.js";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
+import { DomainError, isDomainError } from "../src/shared/errors.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 
 const API_KEY = "sk-vt-adapter-seed-KEY";
@@ -158,5 +159,120 @@ describe("backup adapter slice", () => {
 		expect(manifest.secretsIncluded).toBe(true);
 		expect(manifest.tracesIncluded).toBe(true);
 		expect(snapshotKey(extractDir)).toBe(API_KEY);
+	});
+});
+
+/** Unwrap a caught rejection into its DomainError or fail the test. */
+function expectDomainError(caught: unknown): DomainError {
+	expect(caught).not.toBeNull();
+	if (!isDomainError(caught)) throw new Error(`expected a DomainError, got: ${String(caught)}`);
+	return caught;
+}
+
+/** Run an async call, resolve it into either its rejection or null. */
+async function caughtRejection(run: () => Promise<unknown>): Promise<unknown> {
+	try {
+		await run();
+	} catch (error) {
+		return error;
+	}
+	return null;
+}
+
+describe("backup adapter upload slice (BR-4)", () => {
+	it("starts an upload under the data dir's staging tree with a server-issued id", async () => {
+		const started = await adapter.startBackupUpload();
+		expect(started.uploadId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+		expect(started.stagingDir).toBe(join(dataDir, "backups", "staging", started.uploadId));
+		expect(started.archivePath).toBe(join(started.stagingDir, "archive.vtbackup"));
+		// The staging directory exists; no chunk has arrived, so no archive file.
+		expect(await stat(started.stagingDir).then(
+			(s) => s.isDirectory(),
+			() => false,
+		)).toBe(true);
+		expect(await stat(started.archivePath).then(() => true, () => false)).toBe(false);
+	});
+
+	it("appends chunk bytes at the declared offset — the index is progress metadata only", async () => {
+		const started = await adapter.startBackupUpload();
+		const first = new TextEncoder().encode("chunk-one-bytes");
+		const progress = await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 0, offset: 0, data: first });
+		expect(progress.stagedBytes).toBe(first.byteLength);
+		const second = new TextEncoder().encode("chunk-two-bytes");
+		// A wrong (stale) INDEX with the RIGHT offset still lands — the offset
+		// is the single position truth (the stage-A module's named decision).
+		const afterSecond = await adapter.appendBackupUploadChunk({
+			uploadId: started.uploadId,
+			index: 99,
+			offset: first.byteLength,
+			data: second,
+		});
+		expect(afterSecond.stagedBytes).toBe(first.byteLength + second.byteLength);
+		const onDisk = new Uint8Array(await readFile(started.archivePath));
+		expect(onDisk.byteLength).toBe(first.byteLength + second.byteLength);
+		expect(onDisk.slice(0, first.byteLength)).toEqual(first);
+		expect(onDisk.slice(first.byteLength)).toEqual(second);
+	});
+
+	it("propagates the offset-mismatch rejection carrying the current size", async () => {
+		const started = await adapter.startBackupUpload();
+		const first = new TextEncoder().encode("only-chunk-so-far");
+		await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 0, offset: 0, data: first });
+		const late = new TextEncoder().encode("late-chunk");
+		const caught = expectDomainError(
+			await caughtRejection(() =>
+				adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 1, offset: first.byteLength + 50, data: late }),
+			),
+		);
+		expect(caught.kind).toBe("Conflict");
+		expect(caught.details?.reason).toBe("offset_mismatch");
+		expect(caught.details?.currentSize).toBe(first.byteLength);
+		expect(caught.details?.declaredOffset).toBe(first.byteLength + 50);
+		// Nothing was appended.
+		expect(new Uint8Array(await readFile(started.archivePath))).toEqual(first);
+	});
+
+	it("completes on matching size and SHA-256 and leaves the verified archive", async () => {
+		const started = await adapter.startBackupUpload();
+		const first = new TextEncoder().encode("complete-part-a-");
+		const second = new TextEncoder().encode("complete-part-b");
+		const bytes = new Uint8Array(first.byteLength + second.byteLength);
+		bytes.set(first, 0);
+		bytes.set(second, first.byteLength);
+		await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 0, offset: 0, data: first });
+		await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 1, offset: first.byteLength, data: second });
+		const completed = await adapter.completeBackupUpload({
+			uploadId: started.uploadId,
+			size: bytes.byteLength,
+			sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+		});
+		expect(completed.uploadId).toBe(started.uploadId);
+		expect(completed.archivePath).toBe(started.archivePath);
+		expect(completed.size).toBe(bytes.byteLength);
+		expect(completed.sha256).toBe(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"));
+		// The verified archive stays for validation (BR-5).
+		expect(new Uint8Array(await readFile(completed.archivePath))).toEqual(bytes);
+	});
+
+	it("propagates the checksum-mismatch rejection and removes the staged upload", async () => {
+		const started = await adapter.startBackupUpload();
+		const data = new TextEncoder().encode("will-fail-verification");
+		await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 0, offset: 0, data });
+		const wrongBytes = new TextEncoder().encode("different-bytes-entirely!!");
+		const caught = expectDomainError(
+			await caughtRejection(() =>
+				adapter.completeBackupUpload({
+					uploadId: started.uploadId,
+					size: data.byteLength,
+					sha256: new Bun.CryptoHasher("sha256").update(wrongBytes).digest("hex"),
+				}),
+			),
+		);
+		expect(caught.kind).toBe("Unprocessable");
+		expect(caught.details?.reason).toBe("checksum_mismatch");
+		// A failed verification never leaves THIS staged upload behind (other
+		// tests' completed uploads share this fixture's staging root by
+		// design — the sweep contract is pinned in upload-staging.test.ts).
+		expect(await stat(join(dataDir, "backups", "staging", started.uploadId)).then(() => true, () => false)).toBe(false);
 	});
 });
