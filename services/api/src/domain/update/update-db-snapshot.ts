@@ -16,6 +16,11 @@
  * Deliberately NOT `createDb()` from @vibe-tavern/db: that runs the entire
  * migration stack, which is both wasteful here and actively wrong — it would
  * write to the database we are trying to photograph.
+ *
+ * The retrying `VACUUM INTO` core itself is exported as `vacuumIntoWithRetry`
+ * so later consumers (the backup service, DATA_BACKUP_RESTORE_PLAN BR-3) share
+ * it instead of forking the loop; `snapshotDatabase` below is the first
+ * consumer and keeps its exact behavior.
  */
 
 import { Database, SQLiteError } from "bun:sqlite";
@@ -42,10 +47,11 @@ export const SNAPSHOT_ATTEMPTS = 4;
  *  in under two seconds. */
 const SNAPSHOT_RETRY_DELAY_MS = 250;
 
-/** Injection points. Both default to the real thing; they exist because the
- *  retry cannot be provoked through the filesystem on every platform (Windows
- *  ignores POSIX mode bits, so a chmod-based injection would silently no-op and
- *  the test would pass without ever exercising the retry). */
+/** Injection points for the snapshot core. Both default to the real thing; they
+ *  exist because the retry cannot be provoked through the filesystem on every
+ *  platform (Windows ignores POSIX mode bits, so a chmod-based injection would
+ *  silently no-op and the test would pass without ever exercising the retry).
+ *  Shared by every `vacuumIntoWithRetry` consumer — `snapshotDatabase` included. */
 export interface SnapshotOptions {
 	/** How the source connection is opened. */
 	readonly openSource?: (path: string) => Database;
@@ -82,13 +88,19 @@ function isTransientOpenFailure(err: Error): boolean {
 }
 
 /** Open the source read-only and vacuum it into `destination`, retrying while
- *  the failure looks transient. Throws the last error once the budget is out. */
-async function vacuumWithRetry(
+ *  the failure looks transient. Throws the last error once the budget is out.
+ *
+ *  The shared snapshot core: any consumer that needs a consistent single-file
+ *  copy of a (possibly WAL-live) database calls this — not a forked loop. A
+ *  consumer that must not overwrite an existing `destination` checks that
+ *  itself first (VACUUM INTO refuses to write over an existing file). */
+export async function vacuumIntoWithRetry(
 	dbPath: string,
 	destination: string,
-	openSource: (path: string) => Database,
-	retryDelayMs: number,
+	options: SnapshotOptions = {},
 ): Promise<void> {
+	const openSource = options.openSource ?? ((path: string) => new Database(path, { readonly: true }));
+	const retryDelayMs = options.retryDelayMs ?? SNAPSHOT_RETRY_DELAY_MS;
 	for (let attempt = 1; ; attempt++) {
 		try {
 			const source = openSource(dbPath);
@@ -131,8 +143,6 @@ export async function snapshotDatabase(
 	options: SnapshotOptions = {},
 ): Promise<SnapshotResult> {
 	const destination = snapshotPathFor(dataDir, version);
-	const openSource = options.openSource ?? ((path: string) => new Database(path, { readonly: true }));
-	const retryDelayMs = options.retryDelayMs ?? SNAPSHOT_RETRY_DELAY_MS;
 
 	try {
 		if (!(await stat(dbPath).then(() => true, () => false))) {
@@ -154,7 +164,7 @@ export async function snapshotDatabase(
 			return { ok: true, path: destination, bytes: existing.size, message: null };
 		}
 
-		await vacuumWithRetry(dbPath, destination, openSource, retryDelayMs);
+		await vacuumIntoWithRetry(dbPath, destination, options);
 
 		const written = await stat(destination);
 		return { ok: true, path: destination, bytes: written.size, message: null };
