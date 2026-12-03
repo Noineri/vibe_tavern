@@ -1,0 +1,313 @@
+/**
+ * Automatic DB-only backup (DATA_BACKUP_RESTORE_PLAN BR-3b, wave 2).
+ *
+ * The plan's constraint, verbatim in behavior: at server start, when the
+ * newest automatic backup is older than 24 hours, write a db-only snapshot
+ * to `<dataDir>/backups/auto-<timestamp>.vtbackup` — the DB alone, with API
+ * keys INCLUDED (the file sits on the same disk as the DB that already holds
+ * them) and traces excluded — then run count-based retention. This code runs
+ * BY ITSELF at every server start against the user's real data directory,
+ * with nobody watching, so three properties are hard:
+ *   1. the live DB is opened read-only at most; every modifying statement
+ *      runs on the snapshot copy — the shared BR-3 pipeline guarantees that;
+ *   2. the only files this unit ever deletes are automatic backups it can
+ *      name exactly — files DIRECTLY in `<dataDir>/backups/` whose WHOLE
+ *      name matches this module's `auto-<timestamp>.vtbackup` pattern;
+ *   3. no failure reaches the caller — every outcome, including a failure,
+ *      is returned (and logged through the injected logger), never thrown.
+ *
+ * Order, exactly: a disabled toggle does nothing at all — no write and no
+ * delete. Enabled: the archive is written first (write-then-rename — the
+ * temp name is `.tmp-auto-…`, so a crashed run can never leave a half-
+ * written file that looks like a valid backup), and only after it is
+ * complete does retention run, oldest first, until `keepCount` remain — a
+ * failed write never costs the user a backup.
+ *
+ * Reuse, never fork: the snapshot core (`vacuumIntoWithRetry`), the scrub
+ * (`scrubSnapshotCopy` with the fixed automatic posture — secrets included,
+ * traces emptied + VACUUMed), the pack pump (`BackupArchivePump`) and the
+ * temp-snapshot discipline (`freeTempSnapshotPath`) all come from the BR-3
+ * create-backup service. The db-only archive packs a ONE-entry list — the
+ * snapshot as `vibe-tavern.db` — so it never walks the data dir.
+ *
+ * One automatic backup at a time: a second call while one runs is a no-op
+ * that is logged. It does not coordinate with a user-started full backup —
+ * they use separate temp paths (the full path carries a random suffix, this
+ * one is deterministic under the single-flight lock). Retention also never
+ * touches a `.tmp-` file, the updater's `pre-update-*.db` snapshots, a
+ * future `pre-restore-*` archive (BR-6's), a subdirectory, or anything
+ * outside `backups/`.
+ */
+
+import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { join } from "node:path";
+import {
+	BackupArchivePump,
+	SNAPSHOT_ARCHIVE_NAME,
+	freeTempSnapshotPath,
+	scrubSnapshotCopy,
+	type ManifestMeta,
+	type PackedEntry,
+} from "./backup-service.js";
+import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
+
+/** One automatic backup per this interval: newer than this means skip. */
+const AUTO_BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The whole-name pattern of THIS unit's own files — the only names retention
+ * may ever delete. The timestamp is ISO UTC with BR-3's separators
+ * (`:` and `.` → `-`), so the names sort chronologically.
+ */
+const AUTO_BACKUP_NAME_PATTERN = /^auto-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.vtbackup$/;
+
+/** The injected logger — the start-up wrapper owns the console. */
+export type AutoBackupLog = (message: string, error?: unknown) => void;
+
+export interface AutoBackupInput {
+	/** The install's data directory; the archive lands in `<dataDir>/backups/`. */
+	readonly dataDir: string;
+	/**
+	 * The live SQLite database file path, resolved by the caller from the
+	 * runtime seam that opened the store (`VIBE_TAVERN_DB_PATH` honoured
+	 * there) — never recomputed here.
+	 */
+	readonly dbPath: string;
+	/** The automatic-backups toggle. False → nothing at all happens. */
+	readonly enabled: boolean;
+	/** How many automatic backups retention keeps (a validated ≥ 1 setting). */
+	readonly keepCount: number;
+	/** The running VT version for the manifest (the updater seam's value). */
+	readonly vtVersion: string;
+	/** Clock, injectable for tests; defaults to the wall clock. */
+	readonly now?: () => Date;
+	/** Injected logger — a failure is logged here, never thrown. */
+	readonly log: AutoBackupLog;
+}
+
+export type AutoBackupOutcome =
+	| { readonly status: "disabled" }
+	| { readonly status: "fresh" }
+	| { readonly status: "busy" }
+	| {
+			readonly status: "written";
+			/** The complete archive's path (`<dataDir>/backups/auto-<ts>.vtbackup`). */
+			readonly archivePath: string;
+			readonly createdAt: string;
+			/** Automatic backup names retention removed, oldest first. */
+			readonly removedByRetention: readonly string[];
+	  }
+	| { readonly status: "failed"; readonly error: unknown };
+
+/**
+ * The single-flight marker — one automatic backup at a time. Module-scoped
+ * on purpose: the unit has exactly one caller per process, and the check-
+ * and-set below must run synchronously before the first await so a second
+ * call in the same tick deterministically sees it.
+ */
+let inFlight = false;
+
+function backupTimestamp(date: Date): string {
+	return date.toISOString().replace(/[:.]/g, "-");
+}
+
+/** Parse THIS unit's own name pattern; null for anything else. */
+function parseAutoBackupTimestamp(name: string): number | null {
+	const match = AUTO_BACKUP_NAME_PATTERN.exec(name);
+	if (match === null) return null;
+	const [, year, month, day, hour, minute, second, ms] = match;
+	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+}
+
+/**
+ * Run one automatic-backup check. Never throws: every outcome — skipped
+ * (disabled / fresh / busy), written, or failed — comes back as a value,
+ * and a failure is logged through the injected logger. See the module doc
+ * for the fixed order and the deletion contract.
+ */
+export async function runAutomaticBackup(input: AutoBackupInput): Promise<AutoBackupOutcome> {
+	// Disabled does NOTHING at all — no write, no delete, not even the lock.
+	if (!input.enabled) return { status: "disabled" };
+	// Check-and-set before the first await (see the marker's doc).
+	if (inFlight) {
+		input.log("[backup] automatic DB-only backup already in progress — skipped");
+		return { status: "busy" };
+	}
+	inFlight = true;
+	try {
+		return await runChecked(input);
+	} catch (error) {
+		input.log("[backup] automatic DB-only backup failed", error);
+		return { status: "failed", error };
+	} finally {
+		inFlight = false;
+	}
+}
+
+async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
+	const now = input.now ?? (() => new Date());
+	const createdAt = now();
+	const backupsDir = join(input.dataDir, "backups");
+	await mkdir(backupsDir, { recursive: true });
+
+	// Freshness: a newest existing automatic backup younger than 24 h means
+	// skip — no snapshot, no temp file, nothing written.
+	const newest = await newestAutomaticBackupTimestamp(backupsDir);
+	if (newest !== null && createdAt.getTime() - newest < AUTO_BACKUP_MIN_INTERVAL_MS) {
+		return { status: "fresh" };
+	}
+
+	const stamp = backupTimestamp(createdAt);
+	const finalPath = join(backupsDir, `auto-${stamp}.vtbackup`);
+	if (await stat(finalPath).then(() => true, () => false)) {
+		// Unreachable in production (freshness forces 24 h between writes and
+		// the lock serializes runs), but an existing file is never overwritten.
+		throw new Error(`an automatic backup named auto-${stamp}.vtbackup already exists`);
+	}
+	// The temp ARCHIVE name is deterministic (the single-flight lock owns the
+	// window) and carries the unit's `.tmp-` prefix: a crashed run can never
+	// leave a half-written file that looks like a valid backup — the name is
+	// excluded from every backup listing on its own.
+	const tempArchivePath = join(backupsDir, `.tmp-auto-${stamp}.vtbackup`);
+
+	// 1. Snapshot the live DB (read-only open inside the shared core)…
+	const tempSnapshotPath = await freeTempSnapshotPath(backupsDir, createdAt);
+	try {
+		await vacuumIntoWithRetry(input.dbPath, tempSnapshotPath);
+		// 2. …scrub the COPY with the automatic posture: keys stay, traces go
+		// (and the copy is VACUUMed, which releases their pages).
+		const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
+		// 3. …pack the one-entry archive through the shared pump, writing it
+		// to the temp file; the pump removes the temp snapshot on its own
+		// exit paths (complete, error, cancel).
+		const packed: readonly PackedEntry[] = [
+			{ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false },
+		];
+		const meta: ManifestMeta = {
+			kind: "db-only",
+			vtVersion: input.vtVersion,
+			createdAt: createdAt.toISOString(),
+			sourcePlatform: process.platform,
+			secretsIncluded: true,
+			tracesIncluded: false,
+			migration,
+		};
+		const pump = new BackupArchivePump(packed, [], tempSnapshotPath, meta);
+		await writeArchiveToFile(pump.stream(), tempArchivePath);
+		// The write is complete — only now does the archive get its real name.
+		await rename(tempArchivePath, finalPath);
+	} catch (error) {
+		// The failed run's leftovers are the unit's alone. The temp archive is
+		// removed best-effort (it may never have been created, or a test may
+		// have seeded the path with a directory); the temp snapshot is the
+		// same cleanup createVtBackup performs on its own pre-phase failure.
+		try {
+			await rm(tempArchivePath, { force: true });
+		} catch {
+			// The temp path was never a file of this run (or is already gone).
+		}
+		try {
+			await rm(tempSnapshotPath, { force: true });
+		} catch {
+			// Already removed by the pump's own exit path.
+		}
+		throw error;
+	}
+
+	// 4. Retention — only after a COMPLETE write, oldest first, until
+	// keepCount remain; a failed write above never reaches this.
+	let removedByRetention: readonly string[] = [];
+	try {
+		removedByRetention = await retainAutomaticBackups(backupsDir, input.keepCount, input.log);
+	} catch (error) {
+		input.log("[backup] automatic backup retention failed", error);
+	}
+	input.log(`[backup] automatic DB-only backup written: auto-${stamp}.vtbackup (retention removed ${removedByRetention.length})`);
+	return { status: "written", archivePath: finalPath, createdAt: createdAt.toISOString(), removedByRetention };
+}
+
+/**
+ * Consume the pack stream into the temp archive file. On any failure the
+ * half-open file is closed and the reader cancelled (the pump's cancel is
+ * its cleanup — it removes the temp snapshot whether or not the stream ever
+ * pulled) before the error propagates to the caller's cleanup.
+ */
+async function writeArchiveToFile(archive: ReadableStream<Uint8Array>, destination: string): Promise<void> {
+	const reader = archive.getReader();
+	let handle: FileHandle | null = null;
+	try {
+		handle = await open(destination, "w");
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value) await handle.writeFile(value);
+		}
+		await handle.close();
+	} catch (error) {
+		if (handle !== null) {
+			try {
+				await handle.close();
+			} catch {
+				// Best-effort: the half-written file loses its handle; the temp
+				// archive itself is removed by the caller.
+			}
+		}
+		try {
+			await reader.cancel();
+		} catch {
+			// Best-effort: the pump may have errored out already — its cleanup
+			// has then removed the temp snapshot on its own.
+		}
+		throw error;
+	}
+}
+
+/** The newest `auto-<timestamp>.vtbackup` FILE directly in backups/, as a
+ *  ms-epoch; null when none exists. Directories matching the pattern are not
+ *  backups and never count. */
+async function newestAutomaticBackupTimestamp(backupsDir: string): Promise<number | null> {
+	const dirents = await readdir(backupsDir, { withFileTypes: true });
+	let newest: number | null = null;
+	for (const dirent of dirents) {
+		if (!dirent.isFile()) continue;
+		const timestamp = parseAutoBackupTimestamp(dirent.name);
+		if (timestamp !== null && (newest === null || timestamp > newest)) newest = timestamp;
+	}
+	return newest;
+}
+
+/**
+ * Delete automatic backups, oldest first, until keepCount remain. Only
+ * files DIRECTLY in backups/ whose WHOLE name matches this unit's own
+ * pattern are ever considered — never a subdirectory, never a `.tmp-` file,
+ * never the updater's `pre-update-*.db`, never a `pre-restore-*` archive
+ * (BR-6's), never anything outside backups/. A per-file delete failure is
+ * logged and the walk continues — retention is best-effort after a complete
+ * write.
+ */
+async function retainAutomaticBackups(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
+	const dirents = await readdir(backupsDir, { withFileTypes: true });
+	const backups: Array<{ name: string; timestamp: number }> = [];
+	for (const dirent of dirents) {
+		if (!dirent.isFile()) continue;
+		const timestamp = parseAutoBackupTimestamp(dirent.name);
+		if (timestamp !== null) backups.push({ name: dirent.name, timestamp });
+	}
+	// Timestamps are unique within the pattern (same stamp = same name), so
+	// ordering by them is total; the name pattern's fixed width also makes
+	// the lexical order the chronological one.
+	backups.sort((a, b) => a.timestamp - b.timestamp);
+	const removed: string[] = [];
+	let excess = backups.length - keepCount;
+	for (const backup of backups) {
+		if (excess <= 0) break;
+		excess -= 1;
+		try {
+			await rm(join(backupsDir, backup.name), { force: true });
+			removed.push(backup.name);
+		} catch (error) {
+			log(`[backup] automatic backup retention could not remove ${backup.name}`, error);
+		}
+	}
+	return removed;
+}

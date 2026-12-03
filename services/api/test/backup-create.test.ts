@@ -4,6 +4,9 @@
  * store connection holds the DB file open on Windows, and the test:file
  * wrapper's private TEMP root is swept on exit).
  *
+ * forks: 1 — services/api/test/auto-backup.test.ts (sha256Hex, hashDataDir,
+ * readZipCentralDirectory, countRows)
+ *
  * Fixture: a FILE-backed DB (a path that does not exist yet is
  * template-eligible; `:memory:` cannot be `VACUUM INTO`-snapshot) seeded with
  * a recognizable API key, a proxy password, a trace with its v2 chunks, and a
@@ -311,6 +314,25 @@ beforeAll(async () => {
 	await mkdir(join(dataDir, "whisper-model-cache"), { recursive: true });
 	await writeFile(join(dataDir, "whisper-model-cache", "model.bin"), "re-downloadable STT cache", "utf-8");
 
+	// BR-3b rework (supervisor finding, 2026-12-03 acceptance): multi-chunk
+	// fixtures — the streaming path nearly every real file takes. A
+	// pseudo-random binary (deterministic LCG, no Math.random) of at least
+	// 1 MB rides STORED (already-compressed media extension), a long text of
+	// at least 1 MB rides DEFLATED; both exceed four 256 KB pack chunks, so
+	// the existing size and SHA-256 checks run over multi-chunk entries.
+	const multiChunkBinary = new Uint8Array(1_048_576 + 17);
+	let lcgState = 0x2b992ddf;
+	for (let i = 0; i < multiChunkBinary.length; i++) {
+		lcgState = (Math.imul(lcgState, 1664525) + 1013904223) >>> 0;
+		multiChunkBinary[i] = lcgState >>> 24;
+	}
+	await writeFile(join(dataDir, "assets", "random-media.png"), multiChunkBinary);
+	const multiChunkText = `{"note":"backup-seed-big-text","pad":"${"multi-chunk-lore-text ".repeat(48_000)}"}\n`;
+	await writeFile(join(dataDir, "characters", "huge-lore.json"), multiChunkText, "utf-8");
+	// BR-3b rework (data auditor finding, 2026-12-03 acceptance): a user file
+	// called manifest.json at the DATA-DIR ROOT — the reserved archive name.
+	await writeFile(join(dataDir, "manifest.json"), '{"user":"data — not the backup manifest"}', "utf-8");
+
 	// Symbolic link — recorded as skipped, never followed or archived. Windows
 	// may refuse to create one without the privilege; the assertions guard on
 	// whether the fixture exists at all.
@@ -455,6 +477,13 @@ describe("backup with both checkboxes off", () => {
 		expect(byName.get("summaries/chat-1.jsonl")?.method).toBe(8);
 		expect(byName.get("assets/avatar.png")?.method).toBe(0);
 		expect(byName.get("assets/voice-clip.mp3")?.method).toBe(0);
+		// BR-3b rework: the multi-chunk fixtures ride the same paths their real
+		// counterparts take — stored media pass-through, deflated text — and
+		// both exceed four 256 KB pack chunks.
+		expect(byName.get("assets/random-media.png")?.method).toBe(0);
+		expect(byName.get("characters/huge-lore.json")?.method).toBe(8);
+		expect(byName.get("assets/random-media.png")?.uncompressedSize ?? 0).toBeGreaterThanOrEqual(1_048_576);
+		expect(byName.get("characters/huge-lore.json")?.uncompressedSize ?? 0).toBeGreaterThanOrEqual(1_048_576);
 	});
 
 	it("records the skipped symbolic link in the manifest instead of archiving it", () => {
@@ -463,6 +492,18 @@ describe("backup with both checkboxes off", () => {
 		expect(names.has("characters/alias.json")).toBe(false);
 		const recorded = runOff.manifest.skippedEntries.some((e) => e.path === "characters/alias.json" && e.reason.length > 0);
 		expect(recorded).toBe(true);
+	});
+
+	it("keeps exactly one manifest.json record — the user's root file is skipped and recorded", () => {
+		// BR-3b rework (data auditor finding): a user file called manifest.json
+		// at the data-dir root must never enter the archive under the reserved
+		// name — an extraction would silently overwrite it with the manifest.
+		const manifestRecords = runOff.entries.filter((e) => e.name === "manifest.json");
+		expect(manifestRecords).toHaveLength(1);
+		const recorded = runOff.manifest.skippedEntries.find((e) => e.path === "manifest.json");
+		expect(recorded?.reason.length).toBeGreaterThan(0);
+		// The extracted manifest.json is the service's own manifest, not the user's bytes.
+		expect(runOff.manifest.kind).toBe("full");
 	});
 
 	it("suggests a .vtbackup filename", () => {
@@ -534,11 +575,13 @@ describe("exclusion matching", () => {
 	it("matches exact entries only at the data-dir root", () => {
 		expect(isExcludedDataDirPath("vibe-tavern.db")).toBe(true);
 		expect(isExcludedDataDirPath("mobile-access.json")).toBe(true);
+		expect(isExcludedDataDirPath("manifest.json")).toBe(true);
 		expect(isExcludedDataDirPath("logs")).toBe(true);
 		expect(isExcludedDataDirPath("logs/send-debug.log")).toBe(true);
 		expect(isExcludedDataDirPath("backups/pre-update-1.5.0.db")).toBe(true);
 		expect(isExcludedDataDirPath("characters/vibe-tavern.db")).toBe(false);
 		expect(isExcludedDataDirPath("characters/mobile-access.json")).toBe(false);
+		expect(isExcludedDataDirPath("characters/manifest.json")).toBe(false);
 		expect(isExcludedDataDirPath("characters/logs")).toBe(false);
 	});
 

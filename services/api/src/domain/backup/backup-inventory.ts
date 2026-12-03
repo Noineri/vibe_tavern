@@ -56,6 +56,7 @@ export const DATA_DIR_EXCLUSIONS: readonly DataDirExclusion[] = [
 	{ entry: "backups", kind: "exact", reason: "backup outputs and updater pre-update snapshots — never re-enter a backup" },
 	{ entry: "local-provider-auth", kind: "exact", reason: "SIWC OAuth vault — install-local credentials never cross installs (SIWC plan constraint)" },
 	{ entry: "mobile-access.json", kind: "exact", reason: "install-local mobile access tokens" },
+	{ entry: "manifest.json", kind: "exact", reason: "reserved archive name — the service's own manifest travels here; a user file of this name is skipped and recorded" },
 	{ entry: "logs", kind: "exact", reason: "install-local logs" },
 	{ entry: "kokoro-model-cache", kind: "exact", reason: "re-downloadable TTS model cache" },
 	{ entry: "whisper-model-cache", kind: "exact", reason: "re-downloadable STT model cache" },

@@ -80,7 +80,7 @@ const STORED_MEDIA_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** The archive name the DB snapshot always travels under (cross-unit contract). */
-const SNAPSHOT_ARCHIVE_NAME = "vibe-tavern.db";
+export const SNAPSHOT_ARCHIVE_NAME = "vibe-tavern.db";
 
 // ─── Exclusion matching ──────────────────────────────────────────────────────
 
@@ -133,7 +133,18 @@ async function walkDataDir(dataDir: string): Promise<WalkedDataDir> {
 		for (const dirent of sorted) {
 			const childSegments = [...relativeSegments, dirent.name];
 			const relativePath = childSegments.join("/");
-			if (isExcludedDataDirPath(relativePath)) continue;
+			if (isExcludedDataDirPath(relativePath)) {
+				// The reserved archive name is recorded like a skipped link: a user
+				// file called manifest.json at the DATA-DIR ROOT would otherwise
+				// collide with the service's own manifest entry and an extraction
+				// would silently overwrite it (BR-3b data-audit finding). Deeper
+				// manifest.json files are ordinary content — only the root is
+				// the reserved name.
+				if (relativePath === "manifest.json") {
+					skippedEntries.push({ path: relativePath, reason: "reserved archive name — the backup's own manifest travels here" });
+				}
+				continue;
+			}
 			if (dirent.isSymbolicLink()) {
 				skippedEntries.push({ path: relativePath, reason: "symbolic link — not followed, not archived" });
 				continue;
@@ -167,8 +178,11 @@ interface SnapshotMigrationFacts {
  * journal. Runs through a raw connection on the copy's own path — never
  * `createDb` (that would run the whole migration stack against the copy, and
  * every statement here must stay on the copy, not the live DB).
+ *
+ * Exported for the automatic db-only backup (BR-3b), which scrubs the same
+ * copy with the fixed posture secretsIncluded=true, tracesIncluded=false.
  */
-async function scrubSnapshotCopy(
+export async function scrubSnapshotCopy(
 	snapshotPath: string,
 	secretsIncluded: boolean,
 	tracesIncluded: boolean,
@@ -216,7 +230,11 @@ async function scrubSnapshotCopy(
 
 // ─── The pack pump ───────────────────────────────────────────────────────────
 
-interface PackedEntry {
+/**
+ * One entry the pack streams. Exported with the pump for the automatic
+ * db-only backup (BR-3b), whose list carries only the DB snapshot.
+ */
+export interface PackedEntry {
 	/** Archive name — data-dir-relative, forward slashes. */
 	readonly path: string;
 	readonly absolutePath: string;
@@ -224,7 +242,7 @@ interface PackedEntry {
 	readonly stored: boolean;
 }
 
-interface ManifestMeta {
+export interface ManifestMeta {
 	readonly kind: BackupManifestKind;
 	readonly vtVersion: string;
 	readonly createdAt: string;
@@ -240,8 +258,11 @@ interface ManifestMeta {
  * enqueues whatever compressed bytes fflate emitted synchronously. One
  * fresh buffer per read step, so pass-through chunks enqueued into the
  * stream are never backed by reused memory.
+ *
+ * Exported for the automatic db-only backup (BR-3b), which packs the same
+ * pump with a one-entry list and writes the stream to a file.
  */
-class BackupArchivePump {
+export class BackupArchivePump {
 	private readonly packed: readonly PackedEntry[];
 	private readonly skippedEntries: readonly BackupManifestSkippedEntry[];
 	private readonly tempSnapshotPath: string;
@@ -471,8 +492,10 @@ export interface CreatedVtBackup {
 	readonly suggestedFilename: string;
 }
 
-/** Reserve a unique temp snapshot path; an existing file is never overwritten. */
-async function freeTempSnapshotPath(backupsDir: string, createdAt: Date): Promise<string> {
+/** Reserve a unique temp snapshot path; an existing file is never overwritten.
+ *  Exported for the automatic db-only backup (BR-3b), which snapshots through
+ *  the same reserved, double-excluded temp path discipline. */
+export async function freeTempSnapshotPath(backupsDir: string, createdAt: Date): Promise<string> {
 	const stamp = createdAt.toISOString().replace(/[:.]/g, "-");
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const candidate = join(backupsDir, `.tmp-vtbackup-${stamp}-${crypto.randomUUID().slice(0, 8)}.db`);

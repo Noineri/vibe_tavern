@@ -24,10 +24,10 @@ export const BACKUP_FORMAT_VERSION = 1;
 
 /**
  * What a backup carries. `"full"` is the whole-install backup the Data
- * settings section creates; BR-3b adds `"db-only"` (the automatic startup
- * backups) as an additive widening of this union.
+ * settings section creates; `"db-only"` is the automatic startup backup
+ * (BR-3b): the DB snapshot alone, written to a file instead of streamed.
  */
-export type BackupManifestKind = "full";
+export type BackupManifestKind = "full" | "db-only";
 
 /** One packed archive entry, as described by the manifest. */
 export interface BackupManifestEntry {
