@@ -27,6 +27,47 @@ describe("SettingsAdapter — chat impersonation draft enhancement", () => {
 	});
 });
 
+describe("SettingsAdapter — automatic backup settings (BR-3b)", () => {
+	test("persists the toggle and the keep count through the settings API", async () => {
+		const { adapter } = await setup();
+		const patched = await adapter.updateUiSettings({ autoBackupsEnabled: false, autoBackupKeepCount: 3 });
+		expect(patched.autoBackupsEnabled).toBe(false);
+		expect(patched.autoBackupKeepCount).toBe(3);
+		// The whole record rides GET too — BR-10 reads the fields with no further plumbing.
+		const got = await adapter.getUiSettings();
+		expect(got.autoBackupsEnabled).toBe(false);
+		expect(got.autoBackupKeepCount).toBe(3);
+	});
+
+	test("a partial patch carries one field and preserves the other and legacy fields", async () => {
+		const { adapter } = await setup();
+		await adapter.updateUiSettings({ autoBackupKeepCount: 4, theme: "light" });
+		const after = await adapter.updateUiSettings({ autoBackupsEnabled: false });
+		expect(after.autoBackupsEnabled).toBe(false);
+		expect(after.autoBackupKeepCount).toBe(4);
+		expect(after.theme).toBe("light");
+	});
+
+	test("rejects invalid values the way every scalar setting is gated — never coerced", async () => {
+		const { adapter } = await setup();
+		// A valid patch first, so "unchanged" has a distinctive value to pin.
+		const valid = await adapter.updateUiSettings({ autoBackupKeepCount: 4 });
+		expect(valid.autoBackupKeepCount).toBe(4);
+		// Hostile wire values ride updateUiSettings's own Record<string, unknown>
+		// input — no cast needed. Non-integer, below 1, and wrong-typed values
+		// are filtered (the field is not applied), never silently coerced.
+		const fractional = await adapter.updateUiSettings({ autoBackupKeepCount: 2.5 });
+		expect(fractional.autoBackupKeepCount).toBe(4);
+		const belowOne = await adapter.updateUiSettings({ autoBackupKeepCount: 0 });
+		expect(belowOne.autoBackupKeepCount).toBe(4);
+		const stringCount = await adapter.updateUiSettings({ autoBackupKeepCount: "3" });
+		expect(stringCount.autoBackupKeepCount).toBe(4);
+		const stringToggle = await adapter.updateUiSettings({ autoBackupsEnabled: "yes" });
+		expect(stringToggle.autoBackupsEnabled).toBe(true);
+		expect(stringToggle.autoBackupKeepCount).toBe(4);
+	});
+});
+
 describe("SettingsAdapter — per-context secondary-model pairs (SUM-5)", () => {
 	test("persists the summary and message-editor pairs, gated string|null", async () => {
 		const { adapter } = await setup();

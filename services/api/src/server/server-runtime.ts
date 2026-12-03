@@ -44,7 +44,7 @@ import { ModelOracleAdapter } from "../api/adapters/model-oracle-adapter.js";
 import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
 import { createAiAssistantFeature } from "../domain/ai-assistant/ai-assistant-feature.js";
-import { createRuntimeStore } from "../runtime/session/session-runtime-store.js";
+import { createRuntimeStore, resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
 import { SkillLibraryService } from "../domain/coauthor/skills/skill-library.js";
 import { createCopilotSkillService } from "../domain/interactive/copilot/copilot-skill-service.js";
 import { resolveCopilotUserSkillsRoot, resolveExperienceCopilotSkillsRoot } from "../domain/interactive/copilot/experience-copilot-module.js";
@@ -89,6 +89,10 @@ import { closeAllSocksBridges } from "../domain/providers/socks-bridge.js";
 import { serveErrorResponse } from "./serve-error.js";
 import { serveAssetFile } from "./static-conditional.js";
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
+// Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
+import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep } from "./startup-maintenance.js";
+import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
+import { getCurrentVersion } from "./updater.js";
 // Port pre-check cluster — extracted when TC-6's wiring pushed this file over
 // the 800-line arch-gate cap (extraction, never compression — see server-port.ts).
 import { ensurePortAvailable } from "./server-port.js";
@@ -517,29 +521,29 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		if (stats?.skippedByMarker) scheduleBootChunkSweep(stores);
 	});
 
+	// DATA_BACKUP_RESTORE_PLAN BR-3b: the automatic DB-only backup — started
+	// only AFTER the trace-storage conversion completed (never a half-converted
+	// snapshot), fire-and-forget with the never-fail-boot contract; the DB path
+	// comes from the same seam that opened the store (VIBE_TAVERN_DB_PATH).
+	scheduleAutomaticStartupBackup({
+		conversion: traceConversion.completed,
+		dataDir: config.dataDir,
+		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		settings: stores.uiSettings,
+		vtVersion: getCurrentVersion(),
+		runAutomaticBackup,
+	});
+
 	// Start optional catalog automation only after successful composition;
 	// the bound reader was already available to every consumer above.
 	modelOracle.start();
 	return app;
 }
 
-/**
- * Fire-and-forget wrapper for the boot-time orphan-chunk sweep (called from
- * createRuntimeApp right after «Application ready», next to the avatar and
- * token-count backfills): the store method itself is best-effort (it catches
- * and logs its own failures), and this wrapper adds the same never-fail-
- * startup contract the other boot passes carry — a rejection here is caught
- * and logged, never surfaced into the boot sequence. Structural `stores` on
- * purpose (the TokenCountBackfillDeps discipline): the real StoreContainer
- * satisfies it; the wiring test passes a fake.
- */
-export function scheduleBootChunkSweep(stores: {
-	readonly traces: { sweepOrphanedChunks(): Promise<void> };
-}): void {
-	void stores.traces.sweepOrphanedChunks().catch((error: unknown) => {
-		console.error("[db] boot orphan-chunk sweep crashed:", error);
-	});
-}
+// Re-exported from startup-maintenance.ts (BR-3b): the fire-and-forget boot
+// passes live there since the automatic-backup wiring; importers keep their
+// path.
+export { scheduleBootChunkSweep } from "./startup-maintenance.js";
 
 /**
  * Where this process gets the frontend from, and whether it has one at all.

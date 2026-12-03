@@ -1,0 +1,88 @@
+/**
+ * The fire-and-forget boot-maintenance passes that run AFTER «Application
+ * ready» (DATA_BACKUP_RESTORE_PLAN BR-3b): each one is started from
+ * createRuntimeApp, never delays readiness, never throws into the boot
+ * sequence, and takes its dependencies structurally so the wiring test
+ * passes fakes (the TokenCountBackfillDeps discipline). Extracted from
+ * server-runtime.ts when the automatic-backup wiring pushed the file past
+ * its 800-line cap — the boot passes are one cohesive concern.
+ */
+
+import type { AutoBackupLog, AutoBackupOutcome } from "../domain/backup/auto-backup-service.js";
+
+/**
+ * Fire-and-forget wrapper for the boot-time orphan-chunk sweep (called from
+ * createRuntimeApp right after «Application ready», next to the avatar and
+ * token-count backfills): the store method itself is best-effort (it catches
+ * and logs its own failures), and this wrapper adds the same never-fail-
+ * startup contract the other boot passes carry — a rejection here is caught
+ * and logged, never surfaced into the boot sequence. Structural `stores` on
+ * purpose (the TokenCountBackfillDeps discipline): the real StoreContainer
+ * satisfies it; the wiring test passes a fake.
+ */
+export function scheduleBootChunkSweep(stores: {
+	readonly traces: { sweepOrphanedChunks(): Promise<void> };
+}): void {
+	void stores.traces.sweepOrphanedChunks().catch((error: unknown) => {
+		console.error("[db] boot orphan-chunk sweep crashed:", error);
+	});
+}
+
+/**
+ * The automatic DB-only backup's boot wiring (DATA_BACKUP_RESTORE_PLAN
+ * BR-3b): read the toggle and the keep count from the live settings store
+ * and start the unit — but only AFTER the passed conversion promise resolves
+ * (the trace-storage converter runs at the very boot on which a user
+ * upgrading from an older version gets the first automatic backup, and the
+ * snapshot must never capture a half-converted trace storage). Fire-and-
+ * forget with the never-fail-boot contract: nothing here is awaited by the
+ * boot sequence, and a rejection anywhere in the chain — the settings read
+ * or the injected unit — is caught and logged with the stable prefix, never
+ * surfaced into startup. The unit itself reports its failures as outcomes
+ * through the log argument (a rejection of it is still guarded here, so a
+ * test can inject a rejecting fake). Every dependency is structural: the
+ * real runtime satisfies the shape, the wiring test passes fakes.
+ */
+export function scheduleAutomaticStartupBackup(deps: {
+	/** The trace-storage conversion's completion — the backup waits for it. */
+	readonly conversion: Promise<unknown>;
+	readonly dataDir: string;
+	/** The DB file path from resolveRuntimeStorePaths — never recomputed. */
+	readonly dbPath: string;
+	/** The live settings store, read structurally so tests pass fakes. */
+	readonly settings: {
+		get(): Promise<{ autoBackupsEnabled: boolean; autoBackupKeepCount: number }>;
+	};
+	/** The running VT version for the archive's manifest (updater seam). */
+	readonly vtVersion: string;
+	/** The unit function — injectable so the wiring test can drive rejects. */
+	readonly runAutomaticBackup: (input: {
+		readonly dataDir: string;
+		readonly dbPath: string;
+		readonly enabled: boolean;
+		readonly keepCount: number;
+		readonly vtVersion: string;
+		readonly log: AutoBackupLog;
+	}) => Promise<AutoBackupOutcome>;
+}): void {
+	void deps.conversion
+		.then(() => deps.settings.get())
+		.then((settings) =>
+			deps.runAutomaticBackup({
+				dataDir: deps.dataDir,
+				dbPath: deps.dbPath,
+				enabled: settings.autoBackupsEnabled,
+				keepCount: settings.autoBackupKeepCount,
+				vtVersion: deps.vtVersion,
+				// The unit's own outcome lines: failures (with an error) belong on
+				// the error stream, the daily written line on the plain log.
+				log: (message, error) => {
+					if (error !== undefined) console.error(message, error);
+					else console.log(message);
+				},
+			}),
+		)
+		.catch((error: unknown) => {
+			console.error("[backup] automatic startup backup crashed:", error);
+		});
+}

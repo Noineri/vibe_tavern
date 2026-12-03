@@ -52,6 +52,12 @@ export class SettingsAdapter implements SettingsRuntimeApi {
 			...(typeof body.copilotModelName === "string" || body.copilotModelName === null ? { copilotModelName: body.copilotModelName } : {}),
 			...(typeof body.modelCatalogAutoRefresh === "boolean" ? { modelCatalogAutoRefresh: body.modelCatalogAutoRefresh } : {}),
 			...(typeof body.modelCatalogUseProxy === "boolean" ? { modelCatalogUseProxy: body.modelCatalogUseProxy } : {}),
+			// Automatic DB-only backups (BR-3b): the toggle is a plain boolean
+			// gate; the keep count must arrive as an integer of 1 or more —
+			// anything else is filtered (not applied), never silently coerced.
+			// No upper bound: the list the UI offers is BR-10's and the owner's.
+			...(typeof body.autoBackupsEnabled === "boolean" ? { autoBackupsEnabled: body.autoBackupsEnabled } : {}),
+			...(isPositiveInteger(body.autoBackupKeepCount) ? { autoBackupKeepCount: body.autoBackupKeepCount } : {}),
 			...(isFallbackDirection(body.reasoningEffortFallbackDirection) ? { reasoningEffortFallbackDirection: body.reasoningEffortFallbackDirection } : {}),
 			...(imageDescriptionSetting !== undefined ? { imageDescriptionSetting } : {}),
 		});
@@ -69,6 +75,13 @@ export class SettingsAdapter implements SettingsRuntimeApi {
 
 function isNonNegativeInteger(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/** The automatic-backup keep count's wire gate: an integer of 1 or more
+ *  (DATA_BACKUP_RESTORE_PLAN BR-3b); the same discipline as
+ *  `isNonNegativeInteger` above, with the unit's lower bound. */
+function isPositiveInteger(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }
 
 function isFallbackDirection(value: unknown): value is ReasoningEffortFallbackDirection {
