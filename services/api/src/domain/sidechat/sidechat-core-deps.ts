@@ -19,10 +19,10 @@ export function buildSidechatCoreDeps(deps: SidechatStreamDeps, getPressure: () 
     // auto-compacts (the manual route still serves the kind).
     ...(deps.compaction !== undefined
       ? {
-          autoCompact: (threadId: string) => {
+          autoCompact: (threadId: string, completedTurn) => {
             const pressure = getPressure();
             if (pressure === null) return Promise.resolve();
-            return deps.compaction!.autoCompactAfterSidechatTurn(threadId, pressure);
+            return deps.compaction!.autoCompactAfterSidechatTurn(threadId, pressure, completedTurn);
           },
         }
       : {}),

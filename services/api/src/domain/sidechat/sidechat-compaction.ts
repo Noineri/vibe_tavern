@@ -49,6 +49,7 @@ import {
 	AUTO_COMPACT_THRESHOLD,
 	type AgentCompactionStore,
 } from "../agent/agent-compaction.js";
+import type { CompletedAgentTurn } from "../agent/agent-own-model.js";
 import { storeMessagesToHistory } from "../agent/agent-stream.js";
 import { renderSidechatPromptAttachments } from "./sidechat-prompt-attachments.js";
 import {
@@ -223,6 +224,7 @@ export class SidechatOocCompactionService extends AgentCompactionService<Experie
 	async autoCompactAfterSidechatTurn(
 		threadId: string,
 		pressure: SidechatAutoCompactPressure,
+		completedTurn?: CompletedAgentTurn,
 	): Promise<void> {
 		const thread = await this.sidechatStore.getById(threadId);
 		if (!thread) return;
@@ -234,6 +236,6 @@ export class SidechatOocCompactionService extends AgentCompactionService<Experie
 		if (!(pressure.roomTokens > 0)) return;
 		if (!(pressure.discussionTokens >= AUTO_COMPACT_THRESHOLD * pressure.roomTokens)) return;
 
-		await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel);
+		await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel, completedTurn);
 	}
 }

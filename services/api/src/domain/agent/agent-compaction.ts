@@ -44,7 +44,7 @@ import { renderAttachmentsAsText, type AttachmentAssetLoader } from "../../infra
 import { BackgroundTaskLocks } from "../../shared/background-task-locks.js";
 import { notFound, validation, conflict } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
-import { OpenAiPlanBackgroundDeniedError, type OpenAiPlanActivityCause } from "../providers/siwc/openai-plan-invocation.js";
+import { OpenAiPlanBackgroundDeniedError } from "../providers/siwc/openai-plan-invocation.js";
 import { samePlanBinding } from "../providers/provider-plan-authority.js";
 import {
   resolveEffectiveSummaryProfile,
@@ -178,11 +178,6 @@ interface CompactInternalOptions {
   /** Auto-compact: when there is nothing to compact, return null instead of
    *  throwing a 400 (the trigger is best-effort, not user-initiated). */
   readonly skipWhenNothingToCompact?: boolean;
-  /** SO-36: why this run happens — the explicit admission argument. "activity"
-   *  (the compact route: the user asked for this run) admits a plan binding
-   *  outright; "background" (automatic maintenance) needs the binding's
-   *  CURRENT background consent and is marked denied without it. */
-  readonly cause: OpenAiPlanActivityCause;
   readonly completedAutoTurn?: { readonly turn: CompletedAgentTurn | undefined };
 }
 
@@ -204,7 +199,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
 
     const ran = await this.locks.runExclusive(input.threadId, async () => {
       try {
-        result = await this.compactInternal(input, { cause: "activity" });
+        result = await this.compactInternal(input, {});
       } catch (err) {
         failure = err;
       }
@@ -235,7 +230,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     // No last-used pair → the service cannot resolve a provider/model → skip.
     if (!thread.lastProviderProfileId || !thread.lastModel) return;
 
-    await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel, { turn: completedTurn });
+    await this.runAutoCompaction(threadId, thread.lastProviderProfileId, thread.lastModel, completedTurn);
   }
 
   /** The locked, fire-and-forget compaction run behind EVERY auto gate (the
@@ -247,7 +242,7 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     threadId: string,
     providerProfileId: string,
     model: string,
-    completedAutoTurn?: CompactInternalOptions["completedAutoTurn"],
+    completedTurn: CompletedAgentTurn | undefined,
   ): Promise<void> {
     await this.locks.runExclusive(
       threadId,
@@ -259,11 +254,10 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
               providerProfileId,
               model,
             },
-            { skipWhenNothingToCompact: true, cause: completedAutoTurn ? "activity" : "background", completedAutoTurn },
+            { skipWhenNothingToCompact: true, completedAutoTurn: { turn: completedTurn } },
           );
         } catch (error) {
-          // SO-36 (wave 3 item 4): an unconsented plan binding denies the
-          // automatic compaction BEFORE any provider call; mark the denial and
+          // A stale plan selection denies compaction before any provider call;
           // keep the fire-and-forget contract (never re-throw, never fall
           // back to another billing path).
           if (error instanceof OpenAiPlanBackgroundDeniedError) {
@@ -330,11 +324,8 @@ export class AgentCompactionService<M extends DigestBoundaryMessage> {
     if (!providerProfileId) {
       throw validation("Provider profile is required for compaction (no prior turn to inherit).");
     }
-    // SO-36 admission (the cause is this run's explicit option): an activity
-    // cause admits a plan binding outright; a background cause re-reads the
-    // binding's CURRENT consent — the denial is caught and marked by
-    // runAutoCompaction before any provider call.
-    const profile = await this.providerProfiles.getProviderProfileForActivity(providerProfileId, opts.cause);
+    // Resolve under owner admission; the completed-turn proof below gates automatic plan work.
+    const profile = await this.providerProfiles.getProviderProfileForActivity(providerProfileId, "activity");
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }

@@ -839,12 +839,13 @@ describe("streamSidechatTurn after a compaction (SC-8c)", () => {
 			executed += 1;
 			return { text: "should not run", providerResponse: { mode: "nonstream", steps: [] } };
 		});
-		const fired: Array<{ threadId: string; discussionTokens: number; roomTokens: number }> = [];
-		service.autoCompactAfterSidechatTurn = async (firedThreadId, pressure) => {
+		const fired: Array<{ threadId: string; discussionTokens: number; roomTokens: number; completedProfileId?: string }> = [];
+		service.autoCompactAfterSidechatTurn = async (firedThreadId, pressure, completedTurn) => {
 			fired.push({
 				threadId: firedThreadId,
 				discussionTokens: pressure.discussionTokens,
 				roomTokens: pressure.roomTokens,
+				completedProfileId: completedTurn?.providerProfileId,
 			});
 		};
 		const events = (await drainTurn(threadId, "auto wiring turn", { ...deps, compaction: service })).map(
@@ -857,6 +858,7 @@ describe("streamSidechatTurn after a compaction (SC-8c)", () => {
 		// (the fired numbers are the wiring's proof, not a gate fixture).
 		expect(fired).toHaveLength(1);
 		expect(fired[0]!.threadId).toBe(threadId);
+		expect(fired[0]!.completedProfileId).toBeTruthy();
 		expect(fired[0]!.discussionTokens).toBeGreaterThan(0);
 		// The room is the budget minus the static context (base prompt +
 		// package, both non-empty here) minus the RP layer (the seed's sync

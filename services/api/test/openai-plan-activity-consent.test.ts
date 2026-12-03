@@ -31,6 +31,7 @@ import type { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonst
 import type { ProviderExecutionInput } from "../src/infrastructure/ai/provider-execution-types.js";
 import { configureLogDir, getSendDebugLogDir } from "../src/shared/send-debug-log.js";
 import { ExperienceCopilotCompactionService } from "../src/domain/interactive/copilot/experience-copilot-compaction.js";
+import { SidechatOocCompactionService } from "../src/domain/sidechat/sidechat-compaction.js";
 import { admitOpenAiPlanActivity, readOpenAiPlanBackgroundConsent, OpenAiPlanBackgroundDeniedError, type OpenAiPlanBackgroundConsentReader } from "../src/domain/providers/siwc/openai-plan-invocation.js";
 import { makeExperienceCopilotStore } from "./copilot-test-builders.js";
 import { setTokenCountFn } from "@vibe-tavern/prompt-pipeline";
@@ -177,6 +178,7 @@ function compactionStore(profileId: string, autoCompact = true) {
   const store = makeExperienceCopilotStore({
     async getById() { return { ...makeCompactionThread(profileId), autoCompact }; },
     async listMessages() { return [...messages]; },
+    async listTimeline() { return []; },
     async appendMessage(_threadId, input) {
       const m = makeCompactionMessage(`digest_${appended.length + 1}`, input.role);
       const row = { ...m, content: input.content ?? "", toolCallId: input.toolCallId ?? null };
@@ -402,6 +404,25 @@ describe("background consent admission — compaction", () => {
     }));
     expect(disabled.calls).toHaveLength(0);
     expect(compaction.calls).toHaveLength(0);
+  });
+
+  test("Sidechat requires the saved completed route as well as sufficient discussion pressure", async () => {
+    await captureDebugLog();
+    const env = await makeSummaryEnv();
+    const { store, appended } = compactionStore(env.planProfileId);
+    const { execute, calls } = executeDouble();
+    const service = new SidechatOocCompactionService(store, env.profiles, execute);
+    const above = { discussionTokens: 80, roomTokens: 100 };
+    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, true);
+    await service.autoCompactAfterSidechatTurn("thread_1", above);
+    await service.autoCompactAfterSidechatTurn("thread_1", above, selected(env.planProfileId, async () => false));
+    await service.autoCompactAfterSidechatTurn("thread_1", { ...above, discussionTokens: 79 }, selected(env.planProfileId));
+    expect(calls).toHaveLength(0);
+    await env.oauth.setRegistrationBackgroundConsent(ACCOUNT.id, false);
+    await service.autoCompactAfterSidechatTurn("thread_1", above, selected(env.planProfileId));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.profile).toMatchObject({ id: env.planProfileId, authorization: LOCAL });
+    expect(appended).toHaveLength(1);
   });
 });
 
