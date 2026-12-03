@@ -152,11 +152,11 @@ export function ProviderOAuthConnection({ scope, authKind, binding, onAuthKindCh
         <div className="mt-3 flex min-w-0 flex-col gap-3">
           <PlanDataNotice key={scope} settingsAppearance={settingsAppearance} connected={connected} />
           {status && <ProviderOAuthAccountPicker status={status} binding={binding} disabled={oauth.state.kind === "cancelling"} onChange={onBindingChange} />}
-          {binding && status && (
+          {status && (binding || (settingsAppearance && headless)) && (
             <div role="status" className={cn(hintCls, settingsAppearance && "flex flex-wrap items-baseline gap-x-3 gap-y-1")}>
               {source && <div className="text-t1">{source.displayLabel}</div>}
               {source && "email" in source && source.email && source.email !== source.displayLabel && <div>{source.email}</div>}
-              <div className={settingsAppearance && connected ? "text-success-text" : undefined}>{providerPlanReadinessText(t, source?.readiness)}</div>
+              <div className={settingsAppearance && connected ? "text-success-text" : undefined}>{binding ? providerPlanReadinessText(t, source?.readiness) : t("provider_helper_not_connected")}</div>
             </div>
           )}
           {!status && (readError
@@ -176,10 +176,11 @@ export function ProviderOAuthConnection({ scope, authKind, binding, onAuthKindCh
               signInActions={readyActions ? signInActions : null}
             />
           )}
-          {headless && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
-          {headless && status?.localAdmin === false && <p className={hintCls}>{t("provider_helper_admin_only")}</p>}
+          {headless && !settingsAppearance && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
+          {headless && status?.localAdmin === false && !clientConnected && <p className={hintCls}>{t("provider_helper_admin_only")}</p>}
           {status && helperTarget && <ProviderHelperSetup key={JSON.stringify([scope, providerPlanBindingKey(binding)])}
-            target={helperTarget} status={status} refresh={refresh} disabled={busy} actionClassName={actionCls}
+            target={helperTarget} status={status} refresh={refresh} disabled={busy} settingsAppearance={settingsAppearance}
+            actionClassName={settingsAppearance ? settingsActionCls : actionCls}
             useLink={(linkId) => onBindingChange({ kind: "helper", linkId })} />}
           {clientConnected ? <p className={hintCls}>{t("provider_plan_client_connected")}</p>
             : status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
