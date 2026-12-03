@@ -7,7 +7,7 @@ import { createDb } from "../src/db-connection.js";
 import { eq } from "drizzle-orm";
 import { IMAGE_DESCRIPTION_MODE } from "@vibe-tavern/domain";
 import { promptPresets } from "../src/db-schema.js";
-import { UiSettingsStore } from "../src/stores/ui-settings-store.js";
+import { UiSettingsStore, type UiSettingsUpdate } from "../src/stores/ui-settings-store.js";
 import { ProviderStore, type CreateProviderData } from "../src/stores/provider-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
 
@@ -436,4 +436,95 @@ describe("UiSettingsStore — image description setting (NI-22)", () => {
 	});
 });
 
+});
+
+describe("UiSettingsStore — automatic backups (BR-3b)", () => {
+	test("defaults on a fresh store: the toggle reads on and the keep count reads 5", async () => {
+		const { settings } = await mkSettingsStore();
+		expect(await settings.get()).toMatchObject({ autoBackupsEnabled: true, autoBackupKeepCount: 5 });
+		expect(await settings.ensureDefaults()).toMatchObject({ autoBackupsEnabled: true, autoBackupKeepCount: 5 });
+	});
+
+	test("update and a real close/reopen persist both fields", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-autobackup-reopen-"));
+		const path = join(dir, "test.db");
+		const db = await createDb(path);
+		try {
+			const settings = new UiSettingsStore(db, { clock: testClock });
+			expect(await settings.update({ autoBackupsEnabled: false, autoBackupKeepCount: 3 })).toMatchObject({
+				autoBackupsEnabled: false,
+				autoBackupKeepCount: 3,
+			});
+		} finally {
+			db.$client.close();
+		}
+		const reopened = new UiSettingsStore(await createDb(path));
+		expect(await reopened.get()).toMatchObject({ autoBackupsEnabled: false, autoBackupKeepCount: 3 });
+	});
+
+	test("a partial update of one field preserves the other and legacy fields", async () => {
+		const { settings } = await mkSettingsStore();
+		await settings.update({ autoBackupKeepCount: 2, theme: "light" });
+		const after = await settings.update({ autoBackupsEnabled: false });
+		expect(after).toMatchObject({ autoBackupsEnabled: false, autoBackupKeepCount: 2, theme: "light" });
+	});
+
+	test("a fractional keep count is rejected and mutates no state", async () => {
+		const { settings } = await mkSettingsStore();
+		await settings.update({ autoBackupKeepCount: 3 });
+		await expect(settings.update({ autoBackupKeepCount: 1.5 })).rejects.toThrow(RangeError);
+		expect((await settings.get()).autoBackupKeepCount).toBe(3);
+	});
+
+	test("a keep count below 1 is rejected and mutates no state", async () => {
+		const { settings } = await mkSettingsStore();
+		await settings.update({ autoBackupKeepCount: 3 });
+		await expect(settings.update({ autoBackupKeepCount: 0 })).rejects.toThrow(RangeError);
+		expect((await settings.get()).autoBackupKeepCount).toBe(3);
+	});
+
+	test("a non-boolean toggle is rejected, never coerced through the driver", async () => {
+		const { settings } = await mkSettingsStore();
+		await settings.update({ autoBackupsEnabled: true });
+		// A PATCH body is parsed JSON — the store defends its own invariant
+		// against any payload that reaches it (NI-23: an invalid save throws
+		// and mutates no state). drizzle's boolean mode maps any truthy value
+		// to 1, so a string would silently coerce to true without this gate.
+		const wireBody = JSON.parse('{"autoBackupsEnabled": "yes"}') as { autoBackupsEnabled?: unknown };
+		await expect(settings.update(wireBody as UiSettingsUpdate)).rejects.toThrow();
+		expect((await settings.get()).autoBackupsEnabled).toBe(true);
+	});
+
+	test("the auto-backup upgrade adds both columns with their defaults to an existing install", async () => {
+		// Real migration path (L1): a pre-existing file + an override folder cut
+		// at the last pre-BR-3b tag — the reopen then replays the new migration
+		// against the legacy DB, exactly as an upgraded install does.
+		const source = join(import.meta.dir, "..", "drizzle");
+		const dir = await mkdtemp(join(tmpdir(), "vt-ui-autobackup-upgrade-"));
+		const old = join(dir, "pre-auto-backup");
+		await mkdir(join(old, "meta"), { recursive: true });
+		const journal = await Bun.file(join(source, "meta", "_journal.json")).json() as { entries: Array<{ tag: string }> };
+		const lastLegacyIndex = journal.entries.findIndex(({ tag }) => tag === "0144_perpetual_hercules");
+		expect(lastLegacyIndex).toBeGreaterThanOrEqual(0);
+		const entries = journal.entries.slice(0, lastLegacyIndex + 1);
+		await Promise.all(entries.map(({ tag }) => copyFile(join(source, `${tag}.sql`), join(old, `${tag}.sql`))));
+		await Bun.write(join(old, "meta", "_journal.json"), JSON.stringify({ ...journal, entries }));
+
+		const path = join(dir, "legacy.db");
+		const legacy = await createDb(path, old);
+		try {
+			legacy.$client.run("INSERT INTO ui_settings (id, theme, language, updated_at) VALUES (?, ?, ?, ?)", ["default", "light", "ru", "legacy"]);
+		} finally {
+			legacy.$client.close();
+		}
+		const upgraded = new UiSettingsStore(await createDb(path));
+		// The ADD COLUMN defaults backfill the existing row; the row's own fields survive.
+		expect(await upgraded.get()).toMatchObject({
+			autoBackupsEnabled: true,
+			autoBackupKeepCount: 5,
+			theme: "light",
+			language: "ru",
+			updatedAt: "legacy",
+		});
+	});
 });

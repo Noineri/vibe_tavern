@@ -1477,6 +1477,13 @@ export const uiSettings = sqliteTable('ui_settings', {
   ...uiSettingsStarPromptColumns,
   ...uiSettingsFeatureColumns,
 
+  // Automatic start-up DB-only backups (DATA_BACKUP_RESTORE_PLAN BR-3b):
+  // the toggle switching the per-24h snapshot at server start on or off, and
+  // how many of those automatic archives retention keeps. Both defaults are
+  // the plan's agent proposals awaiting the owner's user verification.
+  autoBackupsEnabled: integer('auto_backups_enabled', { mode: 'boolean' }).notNull().default(true),
+  autoBackupKeepCount: integer('auto_backup_keep_count').notNull().default(5),
+
   updatedAt: text('updated_at').notNull(),
 });
 

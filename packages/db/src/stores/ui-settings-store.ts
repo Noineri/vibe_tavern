@@ -78,6 +78,12 @@ export interface UiSettings extends OracleSettings {
    *  with `target: null` is an explicit clear that never re-enables legacy
    *  assignments. */
   imageDescriptionSetting: ImageDescriptionSetting;
+  /** Automatic start-up DB-only backups (BR-3b): the Data-section toggle
+   *  (default on). The default is the plan's agent proposal — confirm at
+   *  user verification. */
+  autoBackupsEnabled: boolean;
+  /** How many automatic backups retention keeps after each run (default 5). */
+  autoBackupKeepCount: number;
   updatedAt: string;
 }
 
@@ -117,6 +123,8 @@ export interface UiSettingsUpdate extends Partial<OracleSettings> {
   stockImageGenSetWorkflowFamiliesBackfilled?: boolean;
   activeDictationProfileId?: string | null;
   activeVoiceMessageProfileId?: string | null;
+  autoBackupsEnabled?: boolean;
+  autoBackupKeepCount?: number;
   /** The whole atomic image-description value (NI-22). Omitted or null → the
    *  legacy NULL sentinel; a record adopts the mode and exact pair (or the
    *  explicit cleared target). */
@@ -158,6 +166,8 @@ const UI_SETTINGS_DEFAULTS: Omit<UiSettings, 'updatedAt'> = {
   stockImageGenSetWorkflowFamiliesBackfilled: false,
   activeDictationProfileId: null,
   activeVoiceMessageProfileId: null,
+  autoBackupsEnabled: true,
+  autoBackupKeepCount: 5,
   // The legacy NULL sentinel: a fresh install invents no model (NI-22).
   imageDescriptionSetting: null,
   ...MODEL_ORACLE_DEFAULTS,
@@ -202,6 +212,27 @@ function decodeImageDescriptionSetting(stored: string | null): ImageDescriptionS
   if (target === null) return { mode, target: null };
   if (!isImageDescriptionTarget(target)) return null;
   return { mode, target };
+}
+
+// ─── Automatic-backup fields (BR-3b) ─────────────────────────────────────────
+
+/**
+ * The two automatic-backup fields carry invariants their column types alone
+ * cannot enforce: SQLite's type affinity would silently store a fractional
+ * or non-numeric count, and drizzle's boolean mode maps ANY truthy value to
+ * 1, so a wrong payload would silently corrupt both fields instead of
+ * failing. Following the NI-23 rule for strict settings values: an invalid
+ * value throws BEFORE anything is written, so a rejected save mutates no
+ * state — not even the valid unrelated fields riding in the same partial.
+ */
+function assertAutoBackupFields(partial: UiSettingsUpdate): void {
+  const { autoBackupsEnabled, autoBackupKeepCount } = partial;
+  if (autoBackupsEnabled !== undefined && typeof autoBackupsEnabled !== 'boolean') {
+    throw new Error('autoBackupsEnabled must be a boolean');
+  }
+  if (autoBackupKeepCount !== undefined && (!Number.isSafeInteger(autoBackupKeepCount) || autoBackupKeepCount < 1)) {
+    throw new RangeError('autoBackupKeepCount must be an integer of 1 or more');
+  }
 }
 
 // ─── Store ────────────────────────────────────────────────────────────────────
@@ -250,6 +281,7 @@ export class UiSettingsStore {
   // ─── Write operations ──────────────────────────────────────────────────────
 
   async update(partial: UiSettingsUpdate): Promise<UiSettings> {
+    assertAutoBackupFields(partial);
     const existing = await this.db.select().from(uiSettings).where(eq(uiSettings.id, 'default')).get();
     if (existing) {
       // The setting travels as its encoded whole; the plain-field spread must
@@ -295,6 +327,8 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: partial.stockImageGenSetWorkflowFamiliesBackfilled ?? UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: partial.activeDictationProfileId ?? UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: partial.activeVoiceMessageProfileId ?? UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      autoBackupsEnabled: partial.autoBackupsEnabled ?? UI_SETTINGS_DEFAULTS.autoBackupsEnabled,
+      autoBackupKeepCount: partial.autoBackupKeepCount ?? UI_SETTINGS_DEFAULTS.autoBackupKeepCount,
       imageDescriptionSetting: encodeImageDescriptionSetting(partial.imageDescriptionSetting ?? UI_SETTINGS_DEFAULTS.imageDescriptionSetting),
       modelCatalogAutoRefresh: partial.modelCatalogAutoRefresh ?? UI_SETTINGS_DEFAULTS.modelCatalogAutoRefresh,
       modelCatalogUseProxy: partial.modelCatalogUseProxy ?? UI_SETTINGS_DEFAULTS.modelCatalogUseProxy,
@@ -343,6 +377,8 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: UI_SETTINGS_DEFAULTS.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: UI_SETTINGS_DEFAULTS.activeDictationProfileId,
       activeVoiceMessageProfileId: UI_SETTINGS_DEFAULTS.activeVoiceMessageProfileId,
+      autoBackupsEnabled: UI_SETTINGS_DEFAULTS.autoBackupsEnabled,
+      autoBackupKeepCount: UI_SETTINGS_DEFAULTS.autoBackupKeepCount,
       imageDescriptionSetting: encodeImageDescriptionSetting(UI_SETTINGS_DEFAULTS.imageDescriptionSetting),
       ...MODEL_ORACLE_DEFAULTS,
       updatedAt: this.clock.now(),
@@ -387,6 +423,8 @@ export class UiSettingsStore {
       stockImageGenSetWorkflowFamiliesBackfilled: row.stockImageGenSetWorkflowFamiliesBackfilled,
       activeDictationProfileId: row.activeDictationProfileId ?? null,
       activeVoiceMessageProfileId: row.activeVoiceMessageProfileId ?? null,
+      autoBackupsEnabled: row.autoBackupsEnabled,
+      autoBackupKeepCount: row.autoBackupKeepCount,
       imageDescriptionSetting: decodeImageDescriptionSetting(row.imageDescriptionSetting),
       modelCatalogAutoRefresh: row.modelCatalogAutoRefresh,
       modelCatalogUseProxy: row.modelCatalogUseProxy,

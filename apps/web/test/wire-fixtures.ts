@@ -100,6 +100,9 @@ export function wireUiSettings(): UiSettingsRecord {
 		stockImageGenSetWorkflowFamiliesBackfilled: false,
 		activeDictationProfileId: null,
 		activeVoiceMessageProfileId: null,
+		// Automatic start-up DB-only backups (BR-3b): the plan's defaults.
+		autoBackupsEnabled: true,
+		autoBackupKeepCount: 5,
 		// Legacy-unset sentinel (NI-22): the pre-adoption state — no invented model.
 		imageDescriptionSetting: null,
 		...MODEL_ORACLE_DEFAULTS,
