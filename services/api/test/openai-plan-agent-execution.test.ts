@@ -62,6 +62,8 @@ import * as transport from "../src/domain/providers/provider-fetch-factory.js";
 import type { ProviderFetch } from "../src/domain/providers/provider-fetch-factory.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation } from "../src/infrastructure/ai/provider-execution-types.js";
 import { buildAgentProviderDeps } from "../src/api/adapters/experience-copilot-provider-deps.js";
+import { resolveBuiltinCopilotProfile } from "../src/domain/interactive/copilot/experience-copilot-module.js";
+import type { CompletedAgentTurn } from "../src/domain/agent/agent-own-model.js";
 import {
   streamAgentTurn,
   type AgentStreamDeps,
@@ -243,8 +245,11 @@ const SEAMS: AgentStreamSeams = {
  *  (`drainAll`) or abort mid-drain. */
 function buildTurn(stores: StoreContainer, request: { providerProfileId: string }, signal?: AbortSignal) {
   const rows: Array<Record<string, unknown>> = [];
+  const completedTurns: Array<CompletedAgentTurn | undefined> = [];
+  const providerDeps = buildAgentProviderDeps({ stores });
   const deps: AgentStreamDeps = {
-    ...buildAgentProviderDeps({ stores }),
+    ...providerDeps,
+    autoCompact: async (_threadId, completed) => { completedTurns.push(completed); },
     store: {
       getById: async () => ({ id: "thread", scriptId: null, contextLinks: [] }),
       listMessages: async () => [],
@@ -260,7 +265,12 @@ function buildTurn(stores: StoreContainer, request: { providerProfileId: string 
   const turn = streamAgentTurn(
     { threadId: "thread", content: USER_TEXT, providerProfileId: request.providerProfileId },
     deps,
-    SEAMS,
+    {
+      ...SEAMS,
+      resolveProfile: async () => resolveBuiltinCopilotProfile(),
+      resolveOwnModel: providerDeps.getAgentOwnModel,
+      readStoredKindModel: providerDeps.readStoredKindModel,
+    },
     signal,
   );
   const drainAll = async (): Promise<AgentStreamEvent[]> => {
@@ -268,7 +278,7 @@ function buildTurn(stores: StoreContainer, request: { providerProfileId: string 
     for await (const event of turn) events.push(event);
     return events;
   };
-  return { turn, rows, drainAll };
+  return { turn, rows, drainAll, completedTurns };
 }
 
 // ─── Restores (shared api process hygiene) ───────────────────────────────────
@@ -312,7 +322,7 @@ it("an agent turn runs its plan-bound effective profile through the pinned Respo
   resolveTransportWith(fetch);
   setActiveOpenAiPlanInvocation(invocation);
 
-  const { rows, drainAll } = buildTurn(stores, { providerProfileId: profile.id });
+  const { rows, drainAll, completedTurns } = buildTurn(stores, { providerProfileId: profile.id });
   const events = await drainAll();
 
   expect(requestedAccounts).toEqual([ACCOUNT_ID]);
@@ -332,10 +342,32 @@ it("an agent turn runs its plan-bound effective profile through the pinned Respo
     { role: "user", content: [{ type: "input_text", text: USER_TEXT }] },
   ]);
   expect(events.map((event) => event.event)).toEqual(["user-message-saved", "text-delta", "finish"]);
+  expect(completedTurns).toEqual([{ providerProfileId: profile.id, model: PLAN_MODEL,
+    plan: { binding: { kind: "local", accountId: ACCOUNT_ID }, stillSelected: null } }]);
   expect(rows.filter((row) => row.role === "user")).toHaveLength(1);
   const assistantRows = rows.filter((row) => row.role === "assistant");
   expect(assistantRows).toHaveLength(1);
   expect(assistantRows[0]?.content).toBe("Planned.");
+});
+
+it("a completed turn carries its exact saved choice and rejects that choice after it is cleared", async () => {
+  const stores = await createStoreContainer(":memory:", await mkdtemp(join(tmpdir(), "vt-plan-agent-store-")));
+  const profile = await savePlanProfile(stores, { accountId: ACCOUNT_ID });
+  const agent = await resolveBuiltinCopilotProfile();
+  await stores.agentKindSettings.patch(agent.agentKind, { providerProfileId: profile.id, modelName: PLAN_MODEL });
+  const { fetch } = makeRecordingFetch(() => sseResponse([RESPONSE_CREATED, OUTPUT_ITEM_ADDED, textDelta("Planned."), RESPONSE_COMPLETED]));
+  resolveTransportWith(fetch);
+  setActiveOpenAiPlanInvocation(makeRoutedInvocation().invocation);
+
+  const { completedTurns, drainAll } = buildTurn(stores, { providerProfileId: profile.id });
+  await drainAll();
+  expect(completedTurns).toHaveLength(1);
+  const completed = completedTurns[0];
+  expect(completed).toMatchObject({ providerProfileId: profile.id, model: PLAN_MODEL,
+    plan: { binding: { kind: "local", accountId: ACCOUNT_ID } } });
+  expect(await completed?.plan?.stillSelected?.()).toBe(true);
+  await stores.agentKindSettings.patch(agent.agentKind, { providerProfileId: null });
+  expect(await completed?.plan?.stillSelected?.()).toBe(false);
 });
 
 it("each host turn materializes ITS effective profile's binding account, never another plan account or the active key", async () => {
@@ -379,7 +411,7 @@ it("the turn's own abort signal reaches the plan transport mid-flight and ends t
   setActiveOpenAiPlanInvocation(invocation);
   const controller = new AbortController();
 
-  const { rows, drainAll } = buildTurn(stores, { providerProfileId: profile.id }, controller.signal);
+  const { rows, drainAll, completedTurns } = buildTurn(stores, { providerProfileId: profile.id }, controller.signal);
   const drained = drainAll();
   // The race keeps the red state honest: when the dep cannot resolve the plan
   // model at all, the drain rejects with the typed transport error instead of
@@ -394,6 +426,7 @@ it("the turn's own abort signal reaches the plan transport mid-flight and ends t
   expect(JSON.parse(events.at(-1)?.data ?? "{}")).toEqual({ partialLength: 0 });
   expect(rows.filter((row) => row.role === "assistant")).toHaveLength(0);
   expect(rows.filter((row) => row.role === "user")).toHaveLength(1);
+  expect(completedTurns).toHaveLength(0);
 });
 
 it("an abort mid-drain persists the coherent partial turn and the trace records the actual plan request", async () => {

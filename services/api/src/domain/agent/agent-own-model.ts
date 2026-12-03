@@ -20,6 +20,7 @@
  */
 
 import type { AgentStreamDeps } from "./agent-stream.js";
+import { PROVIDER_AUTH_KIND, type ProviderPlanBinding } from "@vibe-tavern/domain";
 
 /** A profile's own model choice: the provider profile the profile's turns run
  *  on + the model (null = the provider's default model, resolved at turn
@@ -28,6 +29,39 @@ import type { AgentStreamDeps } from "./agent-stream.js";
 export interface AgentOwnModelBinding {
   readonly providerProfileId: string;
   readonly modelName: string | null;
+}
+
+/** Internal completion receipt: never built from a request's claim of consent. */
+export interface CompletedAgentTurn {
+  readonly providerProfileId: string;
+  readonly model: string;
+  readonly plan: { readonly binding: ProviderPlanBinding; readonly stillSelected: (() => Promise<boolean>) | null } | null;
+}
+
+export async function captureAgentPlanSelection<Profile>(input: {
+  own: AgentOwnModelBinding | null;
+  profile: Profile;
+  providerProfileId: string;
+  model: string;
+  getAgentProfile: () => Promise<Profile | null>;
+  deps: Pick<AgentStreamDeps, "getProviderProfile">;
+  readOwn?: (profile: Profile) => Promise<AgentOwnModelBinding | null>;
+  readKind?: (profile: Profile) => Promise<AgentOwnModelBinding | null>;
+}): Promise<(() => Promise<boolean>) | null> {
+  const matches = async (choice: AgentOwnModelBinding | null) => {
+    if (choice?.providerProfileId !== input.providerProfileId) return false;
+    const provider = await input.deps.getProviderProfile(choice.providerProfileId);
+    return provider?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
+      && (choice.modelName ?? provider.defaultModel) === input.model;
+  };
+  if (!(await matches(input.own ?? await input.readKind?.(input.profile) ?? null))) return null;
+  return async () => {
+    const profile = await input.getAgentProfile();
+    if (!profile) return false;
+    const own = await resolveTurnOwnModel(profile, input.deps, input.readOwn);
+    if ((own === null) !== (input.own === null)) return false;
+    return matches(own ?? await input.readKind?.(profile) ?? null);
+  };
 }
 
 /**

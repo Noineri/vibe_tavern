@@ -237,6 +237,7 @@ export interface SidechatStreamDeps {
    *  source for every kind). Absent (tests, legacy harnesses) → the turn
    *  keeps the request's pair, exactly as before this seam existed. */
   readonly getAgentOwnModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
+  readonly readStoredKindModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
   /** CX-3: resolve the thread's pinned-context links into rendered-block
    *  input (the same kind-agnostic loader the other kinds' streams use).
    *  Absent (tests, legacy harnesses) → no attached context. */
@@ -434,6 +435,7 @@ export async function* streamSidechatTurn(
     // BEFORE the provider resolution so it can take precedence over the
     // request's pair (a dangling provider falls through inside the loop).
     ...(deps.getAgentOwnModel !== undefined ? { resolveOwnModel: deps.getAgentOwnModel } : {}),
+    readStoredKindModel: deps.readStoredKindModel,
 
     // ── SC-4b/SC-4d assembly (digest-aware since SC-8c): base prompt +
     //  STATIC package in the system message, frozen events interleaved into

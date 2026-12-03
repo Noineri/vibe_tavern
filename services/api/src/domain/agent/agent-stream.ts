@@ -34,9 +34,9 @@ import { extractProviderErrorMessage } from "../../infrastructure/ai/provider-er
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { createAgentTransportTrace } from "../../shared/agent-transport-trace.js";
 import { notFound, validation } from "../../shared/errors.js";
-import { promptVisibleAttachments, type Attachment, type AttachmentPatch, type PromptAttachment, type ProviderAuthorization } from "@vibe-tavern/domain";
+import { promptVisibleAttachments, PROVIDER_AUTH_KIND, type Attachment, type AttachmentPatch, type PromptAttachment, type ProviderAuthorization } from "@vibe-tavern/domain";
 import { prepareAgentModelMessages, type AgentVisionAssets } from "./agent-attachments.js";
-import { resolveTurnOwnModel, type AgentOwnModelBinding } from "./agent-own-model.js";
+import { captureAgentPlanSelection, resolveTurnOwnModel, type AgentOwnModelBinding, type CompletedAgentTurn } from "./agent-own-model.js";
 import { resolveDigestBoundary, type AgentHistoryMessage } from "./agent-prompt.js";
 import { storeMessagesToHistory } from "./agent-history-conversion.js";
 export { storeMessagesToHistory } from "./agent-history-conversion.js";
@@ -176,7 +176,7 @@ export interface AgentStreamDeps<THREAD extends AgentStreamThread = AgentStreamT
   readonly nowMs?: () => number;
   /** CM-6 fire-and-forget auto-compaction trigger, called AFTER the turn's
    *  metrics are persisted. Never awaited; absent → no auto-compaction. */
-  readonly autoCompact?: (threadId: string) => Promise<void>;
+  readonly autoCompact?: (threadId: string, completedTurn?: CompletedAgentTurn) => Promise<void>;
   /** AP-9: the thread's row-deletion seam — the AP-8 store sibling
    *  (`deleteCopilotTurn`) over the real db, supplied by each kind's wiring
    *  (the ONE row-deletion path; the regenerate mechanism never deletes rows
@@ -277,6 +277,7 @@ export interface AgentStreamSeams<
    *  inside the loop, never errors. Absent (tests, legacy harnesses) →
    *  every kind resolves exactly as before this seam existed. */
   readonly resolveOwnModel?: (profile: PROFILE) => Promise<AgentOwnModelBinding | null>;
+  readonly readStoredKindModel?: (profile: PROFILE) => Promise<AgentOwnModelBinding | null>;
   /** Assemble the prompt (kind-owned; loads its own plans/attached context). */
   readonly assemble: (
     input: AgentAssembleSeamInput<REQ, THREAD, CTX, PROFILE>,
@@ -406,6 +407,21 @@ export async function* streamAgentTurn<
       ? ownModel.modelName ?? profile.defaultModel ?? "gpt-4o-mini"
       : request.model ?? profile.defaultModel ?? "gpt-4o-mini";
   const effectiveProfile = await deps.getEffectiveProviderProfile(providerProfileId, modelName);
+  const auth = effectiveProfile.authorization;
+  const planBinding = auth?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? auth.planBinding : null;
+  const stillSelected = planBinding && deps.autoCompact
+    ? await captureAgentPlanSelection({
+      own: ownModel, profile: agentProfile, providerProfileId, model: modelName, deps,
+      readOwn: seams.resolveOwnModel, readKind: seams.readStoredKindModel,
+      getAgentProfile: async () => {
+        const current = await deps.store.getById(request.threadId);
+        return current ? seams.resolveProfile(current) : null;
+      },
+    }).catch(() => {
+      debug("auto-compact.selection-unavailable", { providerProfileId });
+      return null;
+    })
+    : null;
 
   // ── 3. AP-9 regenerate: trim the replaced turn BEFORE the loads ──
   // The regenerated turn's input is the thread state as-is: the rows after
@@ -734,6 +750,7 @@ export async function* streamAgentTurn<
     tokenAccounting: assembled.tokenAccounting,
     limits: seams.limits,
   });
+  let metricsSaved = false;
   try {
     await deps.store.updateContextMetrics(
       request.threadId,
@@ -741,6 +758,7 @@ export async function* streamAgentTurn<
       providerProfileId,
       modelName,
     );
+    metricsSaved = true;
   } catch (err) {
     debug("metrics-persist-failed", {
       threadId: request.threadId,
@@ -752,7 +770,10 @@ export async function* streamAgentTurn<
   // Trigger AFTER the metrics (and thus lastProviderProfileId/lastModel) are
   // persisted. Deliberately NOT awaited — the compaction service runs under
   // its own per-thread lock and must never block or fail the stream.
-  void deps.autoCompact?.(request.threadId);
+  const completed = metricsSaved && !signal?.aborted
+    && (finishReason === "stop" || finishReason === "length" || finishReason === "tool-calls");
+  const plan = planBinding && { binding: planBinding, stillSelected };
+  void deps.autoCompact?.(request.threadId, completed ? { providerProfileId, model: modelName, plan } : undefined);
 
   yield {
     event: "finish",

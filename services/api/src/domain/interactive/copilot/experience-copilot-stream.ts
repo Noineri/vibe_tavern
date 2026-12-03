@@ -119,6 +119,7 @@ export interface ExperienceCopilotStreamDeps {
    *  source for every kind). Absent (tests, legacy harnesses) → the turn
    *  keeps the request's pair, exactly as before this seam existed. */
   readonly getAgentOwnModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
+  readonly readStoredKindModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
   /** Optional copilot user-skill root for the two-root catalog (CP-4). Absent →
    *  built-in root only. */
   readonly skillUserRoot?: string;
@@ -273,6 +274,7 @@ export async function* streamExperienceCopilot(
     // BEFORE the provider resolution so it can take precedence over the
     // request's pair (a dangling provider falls through inside the loop).
     ...(deps.getAgentOwnModel !== undefined ? { resolveOwnModel: deps.getAgentOwnModel } : {}),
+    readStoredKindModel: deps.readStoredKindModel,
 
     // ── ER-5 assembly: live drafts + attached context + plan → prompt ──
     assemble: async ({ thread, request, kindContext: context, agentProfile: copilotProfile, history, model: modelName }) => {

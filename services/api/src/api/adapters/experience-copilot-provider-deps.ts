@@ -17,6 +17,7 @@ export function buildAgentProviderDeps({ stores, attachmentAssetLoader }: {
   attachmentAssetLoader?: AttachmentAssetLoader;
 }): Required<Pick<AgentStreamDeps, 'getProviderProfile' | 'getEffectiveProviderProfile' | 'resolveModel' | 'resolveVisionAssets'>> & {
   getAgentOwnModel: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
+  readStoredKindModel: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
 } {
   return {
     getProviderProfile: (id: string) => stores.providers.getById(id),
@@ -68,5 +69,10 @@ export function buildAgentProviderDeps({ stores, attachmentAssetLoader }: {
     // dangling-provider fall-through is applied by the generic loop, together
     // with the rest of the model chain.
     getAgentOwnModel: (profile) => stores.agentProfileModels.get(profile.agentKind, profile.id),
+    readStoredKindModel: async (profile) => {
+      // No legacy pair, host suggestion or first-profile fallback is evidence for plan maintenance.
+      const { providerProfileId, modelName } = await stores.agentKindSettings.get(profile.agentKind);
+      return providerProfileId ? { providerProfileId, modelName } : null;
+    },
   };
 }

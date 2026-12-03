@@ -102,6 +102,7 @@ export interface ScriptAgentStreamDeps {
    *  source for every kind). Absent (tests, legacy harnesses) → the turn
    *  keeps the request's pair, exactly as before this seam existed. */
   readonly getAgentOwnModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
+  readonly readStoredKindModel?: (profile: CopilotProfile) => Promise<AgentOwnModelBinding | null>;
   /** Optional user-skill root for the two-root catalog scan. */
   readonly skillUserRoot?: string;
   /** Optional DB handle for service-prompt overrides (script/dice_script API
@@ -254,6 +255,7 @@ export async function* streamScriptAgentTurn(
     // BEFORE the provider resolution so it can take precedence over the
     // request's pair (a dangling provider falls through inside the loop).
     ...(deps.getAgentOwnModel !== undefined ? { resolveOwnModel: deps.getAgentOwnModel } : {}),
+    readStoredKindModel: deps.readStoredKindModel,
 
     // ── AS-7 assembly: live code + attached context + plan → prompt ──
     assemble: async ({ thread, request, kindContext: context, agentProfile, history, model: modelName }) => {
