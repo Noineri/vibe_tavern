@@ -2,10 +2,12 @@ import { useEffect, useId, useRef, useState } from "react";
 import { PROVIDER_AUTH_KIND, type ProviderAuthKind, type ProviderPlanBinding } from "@vibe-tavern/domain";
 import { useProviderOAuth, useProviderOAuthStatus, type ProviderOAuthEditorState } from "../../../hooks/use-provider-oauth.js";
 import { useT } from "../../../i18n/context.js";
+import { cn } from "../../../lib/cn.js";
 import { lblCls } from "../../../lib/field-tokens.js";
 import {
   CHATGPT_PLAN_PRIVACY_URL, CHATGPT_PLAN_TERMS_URL, providerPlanBindingKey, providerPlanReadinessText, resolveProviderPlanSource,
 } from "../../../lib/provider-plan-presentation.js";
+import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { ProviderOAuthAccountPicker } from "./provider-oauth-account-picker.js";
 import { ProviderOAuthAccountActions } from "./provider-oauth-account-actions.js";
@@ -14,7 +16,39 @@ import { ProviderPlanWelcome } from "./provider-plan-welcome.js";
 
 const hintCls = "min-w-0 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 [overflow-wrap:anywhere]";
 const actionCls = "flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 py-1.5 text-left font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:opacity-50";
+const settingsActionCls = "min-h-11 max-w-full cursor-pointer rounded-md border border-border bg-s2 px-2.5 py-1.5 font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-t2 transition-colors hover:border-border2 hover:text-t1 disabled:opacity-50 sm:min-h-8 [overflow-wrap:anywhere]";
+const brandCls = "flex min-h-11 max-w-full cursor-pointer items-center gap-2 rounded-full border px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] leading-snug transition focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50";
 const linkCls = "w-fit max-w-full text-accent-t underline underline-offset-2";
+
+function PlanDataNotice({ settingsAppearance, connected }: { settingsAppearance: boolean; connected: boolean }) {
+  const { t } = useT();
+  const detailId = useId();
+  const [open, setOpen] = useState(false);
+  const links = (
+    <div className={`flex flex-col gap-1 ${hintCls}`}>
+      <a href={CHATGPT_PLAN_TERMS_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_terms")}</a>
+      <a href={CHATGPT_PLAN_PRIVACY_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_privacy")}</a>
+    </div>
+  );
+  if (!settingsAppearance) return <><p className={hintCls}>{t("provider_plan_disclosure")}</p>{links}</>;
+  return (
+    <div className={cn(hintCls, "flex flex-col gap-1")}>
+      <p className="text-t1">{t("provider_plan_profile_note")}</p>
+      {!connected && <p>{t("provider_plan_data_brief")}</p>}
+      <button type="button" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(!open)}
+        className={cn(linkCls, "min-h-11 cursor-pointer text-left sm:min-h-0")}>{t("provider_plan_data_title")}</button>
+      <div id={detailId}>
+        <AnimatedDisclosure open={open} keepMounted>
+          <div className="flex min-w-0 flex-col gap-2 pt-1">
+            {connected && <p>{t("provider_plan_data_brief")}</p>}
+            <p>{t("provider_plan_data_detail")}</p>
+            {links}
+          </div>
+        </AnimatedDisclosure>
+      </div>
+    </div>
+  );
+}
 
 function attemptText(t: ReturnType<typeof useT>["t"], state: ProviderOAuthEditorState): string | null {
   if (state.kind === "starting" || state.kind === "cancelling") return t("provider_plan_working");
@@ -32,14 +66,14 @@ function attemptText(t: ReturnType<typeof useT>["t"], state: ProviderOAuthEditor
 }
 
 /** Both the saved-profile editor and onboarding own their draft and explicit save. */
-export function ProviderOAuthConnection(props: {
+export function ProviderOAuthConnection({ scope, authKind, binding, onAuthKindChange, onBindingChange, settingsAppearance = false }: {
   scope: string;
   authKind: ProviderAuthKind;
   binding: ProviderPlanBinding | null;
   onAuthKindChange: (authKind: ProviderAuthKind) => void;
   onBindingChange: (binding: ProviderPlanBinding) => void;
+  settingsAppearance?: boolean;
 }) {
-  const { scope, authKind, binding, onAuthKindChange, onBindingChange } = props;
   const { t } = useT();
   const labelId = useId();
   const plan = authKind === PROVIDER_AUTH_KIND.chatgptPlan;
@@ -77,6 +111,23 @@ export function ProviderOAuthConnection(props: {
   const accountId = binding?.kind === "local" && source ? binding.accountId : undefined;
   const signIn = status?.capabilities.directSignIn && status.localAdmin === true;
   const headless = status?.capabilities.headlessPairing;
+  const connected = source?.readiness === "ready" && !readError;
+  const readyActions = settingsAppearance && connected && signIn && accountId !== undefined;
+  const clientConnected = settingsAppearance && connected && status?.localAdmin === false;
+  const signInActions = signIn && (
+    <>
+      {accountId && <button type="button" className={settingsAppearance ? settingsActionCls : actionCls} disabled={busy} onClick={() => start(accountId)}>
+        {source?.readiness === "permission_required" ? t("provider_plan_enable") : t("provider_plan_sign_in_again")}
+      </button>}
+      <button ref={signInButton} type="button" data-oai-siwc-button="" onClick={() => start()} disabled={busy}
+        className={readyActions ? settingsActionCls : cn(brandCls, settingsAppearance
+          ? "siwc-settings-sign-in w-full justify-center border-border2 font-medium hover:border-t3 sm:w-fit"
+          : "w-fit border-white/30 bg-black text-white hover:brightness-125")}>
+        {!readyActions && <img src="/chatgpt-siwc-mark.svg" width={21} height={21} alt="" className="shrink-0" />}
+        <span className="min-w-0 [overflow-wrap:anywhere]">{t(readyActions ? "provider_plan_add_account" : "provider_plan_continue")}</span>
+      </button>
+    </>
+  );
   const helperTarget = !status?.localAdmin || readError ? null : headless
     ? { kind: "headless" as const, linkId: binding?.kind === "helper" ? binding.linkId : null }
     : status.capabilities.localHelper && source?.readiness === "ready" && "accountId" in source
@@ -99,17 +150,13 @@ export function ProviderOAuthConnection(props: {
       />
       {plan && (
         <div className="mt-3 flex min-w-0 flex-col gap-3">
-          <p className={hintCls}>{t("provider_plan_disclosure")}</p>
-          <div className={`flex flex-col gap-1 ${hintCls}`}>
-            <a href={CHATGPT_PLAN_TERMS_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_terms")}</a>
-            <a href={CHATGPT_PLAN_PRIVACY_URL} target="_blank" rel="noopener noreferrer" className={linkCls}>{t("provider_plan_privacy")}</a>
-          </div>
+          <PlanDataNotice key={scope} settingsAppearance={settingsAppearance} connected={connected} />
           {status && <ProviderOAuthAccountPicker status={status} binding={binding} disabled={oauth.state.kind === "cancelling"} onChange={onBindingChange} />}
           {binding && status && (
-            <div role="status" className={hintCls}>
+            <div role="status" className={cn(hintCls, settingsAppearance && "flex flex-wrap items-baseline gap-x-3 gap-y-1")}>
               {source && <div className="text-t1">{source.displayLabel}</div>}
               {source && "email" in source && source.email && source.email !== source.displayLabel && <div>{source.email}</div>}
-              <div>{providerPlanReadinessText(t, source?.readiness)}</div>
+              <div className={settingsAppearance && connected ? "text-success-text" : undefined}>{providerPlanReadinessText(t, source?.readiness)}</div>
             </div>
           )}
           {!status && (readError
@@ -124,6 +171,9 @@ export function ProviderOAuthConnection(props: {
               disabled={busy}
               refresh={refresh}
               actionClassName={actionCls}
+              settingsAppearance={settingsAppearance}
+              showProfileUsage={settingsAppearance && connected}
+              signInActions={readyActions ? signInActions : null}
             />
           )}
           {headless && <p className={hintCls}>{t("provider_plan_headless_hint")}</p>}
@@ -131,25 +181,9 @@ export function ProviderOAuthConnection(props: {
           {status && helperTarget && <ProviderHelperSetup key={JSON.stringify([scope, providerPlanBindingKey(binding)])}
             target={helperTarget} status={status} refresh={refresh} disabled={busy} actionClassName={actionCls}
             useLink={(linkId) => onBindingChange({ kind: "helper", linkId })} />}
-          {status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
-          {signIn && (
-            <div className="flex min-w-0 flex-col gap-2">
-              {accountId && <button type="button" className={actionCls} disabled={busy} onClick={() => start(accountId)}>
-                {source?.readiness === "permission_required" ? t("provider_plan_enable") : t("provider_plan_sign_in_again")}
-              </button>}
-              <button
-                ref={signInButton}
-                type="button"
-                data-oai-siwc-button=""
-                onClick={() => start()}
-                disabled={busy}
-                className="flex min-h-11 w-fit max-w-full cursor-pointer items-center gap-2 rounded-full border border-white/30 bg-black px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-2px)] leading-snug text-white transition hover:brightness-125 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50"
-              >
-                <img src="/chatgpt-siwc-mark.svg" width={21} height={21} alt="" className="shrink-0" />
-                <span className="min-w-0">{t("provider_plan_continue")}</span>
-              </button>
-            </div>
-          )}
+          {clientConnected ? <p className={hintCls}>{t("provider_plan_client_connected")}</p>
+            : status && !headless && !signIn && <p className={hintCls}>{t("provider_plan_local_only")}</p>}
+          {signIn && !readyActions && <div className="flex min-w-0 flex-col gap-2">{signInActions}</div>}
           {text && <p className={hintCls} role={error ? "alert" : "status"}>{text}</p>}
           {oauth.state.kind === "waiting" && (
             <a href={oauth.state.launchUrl} target="_blank" rel="noopener noreferrer" data-oai-siwc-button="" className={`${hintCls} ${linkCls}`}>

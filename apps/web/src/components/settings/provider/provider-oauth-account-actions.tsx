@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { ProviderPlanBinding } from "@vibe-tavern/domain";
 import { setProviderOAuthBackgroundConsent, signOutProviderOAuthAccount } from "../../../api/provider-api.js";
 import { useIsMobile } from "../../../hooks/use-mobile.js";
@@ -11,13 +11,16 @@ import { Toggle } from "../../shared/Toggle.js";
 type SignOutImpact = { profiles: number; links: number; label: string };
 
 /** The parent keys this control by the exact binding, not by email or label. */
-export function ProviderOAuthAccountActions({ binding, source, canManage, disabled, refresh, actionClassName }: {
+export function ProviderOAuthAccountActions({ binding, source, canManage, disabled, refresh, actionClassName, settingsAppearance, signInActions, showProfileUsage }: {
   binding: ProviderPlanBinding;
   source: NonNullable<ReturnType<typeof resolveProviderPlanSource>>;
   canManage: boolean;
   disabled: boolean;
   refresh: () => Promise<void>;
   actionClassName: string;
+  settingsAppearance: boolean;
+  signInActions: ReactNode;
+  showProfileUsage: boolean;
 }) {
   const { t } = useT();
   const mobile = useIsMobile();
@@ -66,21 +69,36 @@ export function ProviderOAuthAccountActions({ binding, source, canManage, disabl
     </div>
   );
 
+  const signOutAction = canManage && impact && (
+    <button type="button" className={settingsAppearance
+      ? "min-h-11 max-w-full cursor-pointer rounded-md px-2.5 py-1.5 font-ui leading-snug text-danger-text transition-colors hover:bg-danger-dim disabled:opacity-50 sm:min-h-8"
+      : actionClassName} disabled={blocked}
+      onClick={() => setConfirm({ ...impact, label: source.displayLabel })}>{t("provider_plan_sign_out")}</button>
+  );
   return (
     <div className="flex min-w-0 flex-col gap-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t2 [overflow-wrap:anywhere]">
-      {/* 36px switch + 12px gap; the remaining mobile lane wraps the whole label. */}
-      <div className="flex min-w-0 items-start gap-3">
-        <Toggle checked={source.backgroundConsent} aria-label={t("provider_plan_background_consent")}
-          onChange={changeConsent} disabled={blocked || Boolean(confirm) || (!source.backgroundConsent && source.readiness !== "ready")} />
-        <div className="min-w-0">
-          <div className="font-medium text-t1">{t("provider_plan_background_consent")}</div>
-          <p>{t("provider_plan_background_consent_hint")}</p>
+      {settingsAppearance && (signInActions || signOutAction) && (
+        <div role="group" aria-label={t("provider_plan_account")} className="flex min-w-0 flex-wrap items-center gap-2">
+          {signInActions}
+          {signOutAction}
         </div>
-      </div>
-      {canManage && impact && (
-        <button type="button" className={actionClassName} disabled={blocked}
-          onClick={() => setConfirm({ ...impact, label: source.displayLabel })}>{t("provider_plan_sign_out")}</button>
       )}
+      {showProfileUsage && result !== "unconfirmed" && (
+        <a className="flex min-h-11 w-fit max-w-full items-center text-accent-t underline underline-offset-2 sm:min-h-0"
+          href={CHATGPT_PLAN_USAGE_URL} target="_blank" rel="noopener noreferrer">{t("provider_plan_profile_usage")}</a>
+      )}
+      {/* 36px switch + 12px gap; the remaining mobile lane wraps the whole label. */}
+      {(!settingsAppearance || canManage) && (
+        <div className="flex min-w-0 items-start gap-3">
+          <Toggle checked={source.backgroundConsent} aria-label={t("provider_plan_background_consent")}
+            onChange={changeConsent} disabled={blocked || Boolean(confirm) || (!source.backgroundConsent && source.readiness !== "ready")} />
+          <div className="min-w-0">
+            <div className="font-medium text-t1">{t("provider_plan_background_consent")}</div>
+            <p>{t("provider_plan_background_consent_hint")}</p>
+          </div>
+        </div>
+      )}
+      {!settingsAppearance && signOutAction}
       {result === "working" && <p role="status">{t("provider_plan_working")}</p>}
       {result === "failed" && <p role="alert">{t("provider_plan_account_action_failed")}</p>}
       {result === "unconfirmed" && (

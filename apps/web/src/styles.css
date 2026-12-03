@@ -170,6 +170,17 @@
 :root.light-lava { --img-outline: rgba(0, 0, 0, 0.1); }
 img { outline: 1px solid var(--img-outline); outline-offset: -1px; }
 
+/* Keep the official two-color sign-in mark. Snap the theme's own background
+   lightness to black or white rather than maintaining a second theme list. */
+.siwc-settings-sign-in { background-color: black; color: white; isolation: isolate; }
+.siwc-settings-sign-in img { outline: none; mix-blend-mode: difference; }
+@supports (color: oklch(from white l c h)) and (width: round(1px, 1px)) {
+  .siwc-settings-sign-in {
+    background-color: oklch(from var(--bg) round(l, 1) 0 0);
+    color: oklch(from var(--bg) calc(1 - round(l, 1)) 0 0);
+  }
+}
+
 /* Avoid Chromium's aliased downscaling of non-square object-fit: cover images.
    Parent overflow-hidden still owns avatar clipping.
    https://issues.chromium.org/issues/572863043 */

@@ -131,6 +131,7 @@ export function ProviderEditHeader({
       {canUseChatgptPlanAuth(form.providerPreset) && (
         <div className="mb-4">
           <ProviderOAuthConnection
+            settingsAppearance
             scope={JSON.stringify([form.id, form.providerPreset])}
             authKind={authKind}
             binding={binding}
