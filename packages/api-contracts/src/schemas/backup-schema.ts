@@ -74,11 +74,13 @@ export type BackupUploadCompleteRequest = z.infer<typeof backupUploadCompleteReq
 // else happens to it, and returns the restore preview.
 
 /**
- * POST the validation of one completed staged upload. There is NO client
- * input here — the uploadId travels in the path (a server-issued UUID), and
- * everything else the checks need (the staging layout, the running install's
+ * POST the validation of one completed staged upload: the body names WHICH
+ * upload (the server-issued id from start — never a client-chosen path
+ * fragment; the id is handed to the validator as-is, whose staging-layout
+ * guard is the gate that refuses a hostile value with a named rejection).
+ * Everything else the checks need (the staging layout, the running install's
  * migration journal) is server-side. Strict per the api-contracts norm: any
- * body key is a client bug.
+ * body key beyond `uploadId` is a client bug.
  *
  * The RESULT is the restore preview — VT version and date (null for a legacy
  * data-dir zip, which carries no manifest), counts per ROOT_ENTITIES root
@@ -87,7 +89,11 @@ export type BackupUploadCompleteRequest = z.infer<typeof backupUploadCompleteReq
  * `details.reason` is one of the stable codes documented on the contract
  * slice's validate operation (BR-10's i18n keys).
  */
-export const backupValidateRequestSchema = z.object({}).strict();
+export const backupValidateRequestSchema = z
+  .object({
+    uploadId: z.string(),
+  })
+  .strict();
 
-/** Parsed validate body: empty — the uploadId comes from the path. */
+/** Parsed validate body: the upload id as sent. */
 export type BackupValidateRequest = z.infer<typeof backupValidateRequestSchema>;

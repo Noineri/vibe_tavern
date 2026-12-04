@@ -396,18 +396,31 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 	const extractionDir = join(uploadDir, "extracted");
 	try {
 		await mkdir(extractionDir, { recursive: true });
-		await extractArchive(archiveResolved, extractionDir);
+		try {
+			await extractArchive(archiveResolved, extractionDir);
+		} catch (error) {
+			// EVERY extraction failure is the archive's fault, whatever shape it
+			// surfaces in: ArchiveExtractError carries the coded refusals (path
+			// safety, duplicates), and fflate's mid-stream inflate errors — a
+			// truncated or corrupted entry — surface as RAW errors, not that
+			// class. A hostile archive must never become a 500: both shapes map
+			// to the named corrupt_archive refusal (the coded one when known).
+			if (error instanceof ArchiveExtractError) {
+				throw unprocessable("The uploaded archive could not be extracted safely.", {
+					reason: error.code ?? "corrupt_archive",
+					detail: error.message,
+				});
+			}
+			throw unprocessable("The uploaded archive could not be extracted safely.", {
+				reason: "corrupt_archive",
+				detail: error instanceof Error ? error.message : String(error),
+			});
+		}
 		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal);
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
 		await rm(extractionDir, { recursive: true, force: true });
-		if (error instanceof ArchiveExtractError) {
-			throw unprocessable("The uploaded archive could not be extracted safely.", {
-				reason: error.code ?? "corrupt_archive",
-				detail: error.message,
-			});
-		}
 		throw error;
 	}
 }

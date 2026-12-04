@@ -2,6 +2,7 @@ import type {
   BackupCreateRequest,
   BackupUploadChunkRequest,
   BackupUploadCompleteRequest,
+  BackupValidateRequest,
 } from "@vibe-tavern/api-contracts";
 import type { CreatedVtBackup } from "../../domain/backup/backup-service.js";
 import type { CompletedStagedUpload, StagedUploadProgress, StagedUploadStart } from "../../domain/backup/upload-staging.js";
@@ -68,16 +69,14 @@ export type BackupUploadCompleteInput = BackupUploadCompleteRequest & {
 export type BackupValidated = ValidatedBackup;
 
 /**
- * The validate call: WHICH completed upload to validate. The wire body is the
- * empty strict `backupValidateRequestSchema` (any body key is a client bug),
- * so — unlike the chunk/complete inputs — there is nothing to intersect: the
- * runtime input carries only the path's `uploadId`. (Intersecting the empty
- * request type here would make every property `never`: zod infers the strict
- * empty object as `Record<string, never>`.)
+ * The validate call: WHICH completed upload to validate. The wire body IS the
+ * input — `backupValidateRequestSchema` carries the upload id (`uploadId` in
+ * the JSON body, per the route's contract; the id is handed to the validator
+ * as-is and the validator's staging-layout guard is what refuses a hostile
+ * value with a named rejection) — so the runtime input aliases the parsed
+ * body type.
  */
-export type BackupValidateInput = {
-  readonly uploadId: string;
-};
+export type BackupValidateInput = BackupValidateRequest;
 
 export interface BackupRuntimeApi {
   createBackup: (input: BackupCreateRequest) => Promise<BackupDownload>;

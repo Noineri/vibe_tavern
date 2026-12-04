@@ -4,6 +4,7 @@ import {
   backupUploadChunkRequestSchema,
   backupUploadCompleteRequestSchema,
   backupUploadStartRequestSchema,
+  backupValidateRequestSchema,
 } from "@vibe-tavern/api-contracts";
 import type { BackupCreateRequest } from "@vibe-tavern/api-contracts";
 import type { BackupRuntimeApi } from "../contract/backup-api.js";
@@ -51,6 +52,23 @@ import { validation } from "../../shared/errors.js";
  *     client's resume point);
  *   - every response carries `Cache-Control: no-store` — staged archives can
  *     hold API keys, exactly like the download above.
+ *
+ * POST /api/backup/upload/validate (BR-5, wave 3.2): validate one completed
+ * staged upload and return the restore preview. The upload id travels in the
+ * JSON body (`uploadId`); a body that does not parse or carry exactly that is
+ * a named 400. Validation runs the wave's checks IN FULL before anything
+ * else happens to the archive and answers 200 with the preview as JSON —
+ * VT version and date (null for a legacy data-dir zip), counts per entity,
+ * `secretsIncluded`, `tracesIncluded`, and the dropped-entries list the
+ * exclusion rule reports. The server-side staging facts (the extraction
+ * directory, the DB file, the legacy root, the parsed manifest) stay OFF the
+ * wire — they are BR-6's to read from the staged tree, not the client's.
+ * Every refusal — a hostile body id (the validator's staging-layout guard),
+ * an unknown upload, a traversal or duplicate entry, a corrupt or newer
+ * archive or database — surfaces as its named `DomainError` through the
+ * shared error mapping, with the stable reason codes documented on the
+ * contract slice's validate operation (BR-10's i18n keys). No-store here too:
+ * a preview of an archive that may hold API keys is no cache content.
  */
 export function createBackupRoutes(runtime: BackupRuntimeApi) {
   return new Hono()
@@ -143,6 +161,30 @@ export function createBackupRoutes(runtime: BackupRuntimeApi) {
       });
       return c.json(
         { uploadId: completed.uploadId, size: completed.size, sha256: completed.sha256 },
+        200,
+        { "Cache-Control": "no-store" },
+      );
+    })
+    .post("/api/backup/upload/validate", async (c) => {
+      const raw = await c.req.text().catch(() => "");
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw validation("Backup validation body must be JSON.");
+      }
+      const parsed = backupValidateRequestSchema.safeParse(json);
+      if (!parsed.success) throw validation("Invalid backup validation request.", { issues: parsed.error.issues });
+      const validated = await runtime.validateBackupUpload({ uploadId: parsed.data.uploadId });
+      return c.json(
+        {
+          vtVersion: validated.preview.vtVersion,
+          createdAt: validated.preview.createdAt,
+          entityCounts: validated.preview.entityCounts,
+          secretsIncluded: validated.preview.secretsIncluded,
+          tracesIncluded: validated.preview.tracesIncluded,
+          droppedEntries: validated.droppedEntries,
+        },
         200,
         { "Cache-Control": "no-store" },
       );
