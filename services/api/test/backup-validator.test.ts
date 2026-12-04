@@ -994,3 +994,154 @@ describe("staging layout guards", () => {
 		expect(await exists(join(uploadDir, "extracted"))).toBe(false);
 	});
 });
+
+describe("the migration journal of the staged snapshot (BR-6b/C)", () => {
+	it("refuses a journal without a created_at column as corrupt_db, never a raw error", async () => {
+		// A journal table whose created_at column is gone makes the schema
+		// comparison's query throw a raw SQLiteError — that must surface as the
+		// validator's named corrupt_db refusal, never as an unnamed 500.
+		const brokenDbPath = join(dataRoot, "fixture-realdbs", "journal-no-createdat.db");
+		await writeFile(brokenDbPath, realDbBytes);
+		const writeDb = new Database(brokenDbPath);
+		try {
+			writeDb.run("ALTER TABLE __drizzle_migrations DROP COLUMN created_at");
+		} finally {
+			writeDb.close();
+		}
+		const brokenBytes = new Uint8Array(await readFile(brokenDbPath));
+		const manifest = manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: brokenBytes }] });
+		const archive = zipSync({ "vibe-tavern.db": brokenBytes, "manifest.json": manifest });
+		const staged = await stageArchive(randomUUID(), archive);
+
+		const reason = await refuseReason(() => validate(staged.archivePath));
+
+		expect(reason).toBe("corrupt_db");
+		expect(await exists(staged.extractedDir)).toBe(false);
+	});
+
+	it("accepts an EMPTY journal table exactly like an absent one", async () => {
+		// bun:sqlite answers null (not undefined) for a missing row, so an empty
+		// journal table reached row.created_at and threw a TypeError — an empty
+		// journal carries no comparable version, exactly like an absent table,
+		// and is accepted the same way: the plan refuses only a NEWER schema.
+		const emptyDbPath = join(dataRoot, "fixture-realdbs", "empty-journal.db");
+		await writeFile(emptyDbPath, realDbBytes);
+		const writeDb = new Database(emptyDbPath);
+		try {
+			writeDb.run("DELETE FROM __drizzle_migrations");
+		} finally {
+			writeDb.close();
+		}
+		const emptyBytes = new Uint8Array(await readFile(emptyDbPath));
+		const manifest = manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: emptyBytes }] });
+		const archive = zipSync({ "vibe-tavern.db": emptyBytes, "manifest.json": manifest });
+		const staged = await stageArchive(randomUUID(), archive);
+
+		// The observable of "accepted like absent": the running install's
+		// journal is never consulted — there is nothing to compare.
+		let readerCalls = 0;
+		const result = await validateStagedBackup({
+			archivePath: staged.archivePath,
+			stagingRoot,
+			dataDir,
+			readRunningMigrationJournal: async () => {
+				readerCalls += 1;
+				return readRunningMigrationJournal();
+			},
+		});
+
+		expect(readerCalls).toBe(0);
+		expectSeededCounts(result.preview.entityCounts);
+		expect(await exists(staged.extractedDir)).toBe(true);
+	});
+
+	it("accepts a strictly OLDER and an EQUAL journal — the plan's normal case", async () => {
+		// A backup from an older VT restores into a newer one: the snapshot's
+		// own highest created_at below the running install's must validate (the
+		// normal migration run upgrades it at restore), and so must one EQUAL
+		// to the running install's — the plan's acceptance is "older or
+		// equal", and only a NEWER schema is refused.
+		const stagedArchives: Array<{ name: string; at: number }> = [
+			{ name: "older-journal", at: runningLastMigrationCreatedAt - 3_600_000 },
+			{ name: "equal-journal", at: runningLastMigrationCreatedAt },
+		];
+		for (const { name, at } of stagedArchives) {
+			const journalDbPath = join(dataRoot, "fixture-realdbs", `${name}.db`);
+			await writeFile(journalDbPath, realDbBytes);
+			const writeDb = new Database(journalDbPath);
+			try {
+				writeDb.run("UPDATE __drizzle_migrations SET created_at = ?", [at]);
+			} finally {
+				writeDb.close();
+			}
+			const journalBytes = new Uint8Array(await readFile(journalDbPath));
+			const manifest = manifestJson({
+				entries: [{ path: "vibe-tavern.db", bytes: journalBytes }],
+				lastMigrationCreatedAt: at,
+			});
+			const archive = zipSync({ "vibe-tavern.db": journalBytes, "manifest.json": manifest });
+			const staged = await stageArchive(randomUUID(), archive);
+
+			const result = await validate(staged.archivePath);
+
+			expectSeededCounts(result.preview.entityCounts);
+			expect(result.preview.vtVersion).toBe(VT_VERSION);
+			expect(await exists(staged.extractedDir)).toBe(true);
+		}
+	});
+
+	it("a legacy zip with the DB at the extraction root validates with an empty rootPrefix", async () => {
+		// The plan's legacy input: a plain zip of the data folder with the DB at
+		// its root and no manifest (the old Termux APK's migration command
+		// produced exactly such an archive) — no top-level folder at all.
+		const archive = zipSync({
+			"vibe-tavern.db": realDbBytes,
+			"characters/mira.json": encode(JSON.stringify({ name: "Mira" })),
+		});
+		const staged = await stageArchive(randomUUID(), archive);
+
+		const result = await validate(staged.archivePath);
+
+		expect(result.rootPrefix).toBe("");
+		expect(result.manifest).toBeNull();
+		expect(result.dbFile).toBe(join(staged.extractedDir, "vibe-tavern.db"));
+		expectSeededCounts(result.preview.entityCounts);
+		expect(result.preview.vtVersion).toBeNull();
+		expect(await exists(staged.extractedDir)).toBe(true);
+	});
+
+	it("leaves the upload dir with only the staged archive and extracted/ — after success and refusal alike", async () => {
+		// The inspection copy of the backup DB (keys possible) lives only for
+		// the inspection: after a successful validation AND after a refusal
+		// that fired while the copy existed, no `.tmp-db-inspect-*` file and no
+		// sidecar lingers. (The refusal phase holds the staged archive ALONE —
+		// the refusal contract also removes the extraction dir.)
+		const successManifest = manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] });
+		const successStaged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": successManifest }));
+		const result = await validate(successStaged.archivePath);
+		expectSeededCounts(result.preview.entityCounts);
+		expect((await readdir(successStaged.uploadDir)).sort()).toEqual([STAGED_ARCHIVE_NAME, "extracted"]);
+
+		// The refusal fires INSIDE the inspection block (checksums passed, the
+		// copy was made): a fabricated newer schema.
+		const fabricatedAt = runningLastMigrationCreatedAt + 3_600_000;
+		const fabricatedDbPath = join(dataRoot, "fixture-realdbs", "inspect-cleanup-newer.db");
+		await writeFile(fabricatedDbPath, realDbBytes);
+		const writeDb = new Database(fabricatedDbPath);
+		try {
+			writeDb.run("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)", ["inspect-cleanup-newer", fabricatedAt]);
+		} finally {
+			writeDb.close();
+		}
+		const fabricatedBytes = new Uint8Array(await readFile(fabricatedDbPath));
+		const refusalManifest = manifestJson({
+			entries: [{ path: "vibe-tavern.db", bytes: fabricatedBytes }],
+			lastMigrationCreatedAt: fabricatedAt,
+		});
+		const refusalStaged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": fabricatedBytes, "manifest.json": refusalManifest }));
+
+		const reason = await refuseReason(() => validate(refusalStaged.archivePath));
+		expect(reason).toBe("schema_newer");
+		expect(await readdir(refusalStaged.uploadDir)).toEqual([STAGED_ARCHIVE_NAME]);
+	});
+});

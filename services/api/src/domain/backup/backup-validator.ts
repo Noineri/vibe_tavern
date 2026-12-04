@@ -54,13 +54,16 @@
  *      the migration repair reads it — `ORDER BY created_at DESC LIMIT 1`,
  *      not merely the last-inserted row) against the running install's
  *      journal: newer → refused (update Vibe Tavern); older or equal →
- *      accepted, the normal migration run upgrades it at restore. A journal
- *      whose comparable value is missing or not a number is a corrupt
- *      journal and is refused (a `Number()` coercion would turn it into
- *      NaN, and NaN comparisons silently bypass the guard). No journal at
- *      all (a pre-drizzle legacy DB) is the oldest case and is accepted.
- *      The running reader is consulted only when the backup carries a
- *      journal version to compare.
+ *      accepted, the normal migration run upgrades it at restore. A broken
+ *      journal — the read itself throws (a `__drizzle_migrations` table
+ *      without the `created_at` column), or the comparable value is missing
+ *      or not a number — is a corrupt journal and is refused (a `Number()`
+ *      coercion would turn it into NaN, and NaN comparisons silently bypass
+ *      the guard). No journal at all (a pre-drizzle legacy DB) and an EMPTY
+ *      journal table (bun:sqlite answers null for a missing row) are the
+ *      oldest cases and are accepted — the plan refuses only a NEWER
+ *      schema. The running reader is consulted only when the backup
+ *      carries a journal version to compare.
  *
  * The preview: VT version of the backup, date, counts per entity (one count
  * per ROOT_ENTITIES root — the one entity list; a missing table counts 0),
@@ -559,11 +562,25 @@ async function checkExtractedArchive(
 				// merely the last-inserted row. SQLite's type ordering puts text
 				// above numbers, so a junk text row IS the max and is caught by
 				// the numeric gate below; a Number() coercion would turn it into
-				// NaN, and NaN comparisons silently bypass this guard.
-				const row = db
-					.query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1")
-					.get() as { created_at: unknown } | undefined;
-				const value = row === undefined ? undefined : row.created_at;
+				// NaN, and NaN comparisons silently bypass this guard. The read
+				// has its own refusal: a journal table WITHOUT the created_at
+				// column makes the query throw a raw SQLiteError, and a broken
+				// journal is this validator's named corrupt_db refusal
+				// (BR-6b/C) — never an unnamed 500.
+				let row: unknown;
+				try {
+					row = db.query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").get();
+				} catch (error) {
+					throw unprocessable("The backup's database migration journal is corrupt.", {
+						reason: "corrupt_db",
+						detail: error instanceof Error ? error.message : String(error),
+					});
+				}
+				// bun:sqlite answers null (not undefined) for a missing row: an
+				// EMPTY journal table carries no comparable version, exactly like
+				// an absent table, and is accepted the same way — the plan refuses
+				// only a NEWER schema.
+				const value = row !== null && typeof row === "object" ? (row as Record<string, unknown>)["created_at"] : undefined;
 				if (value !== undefined) {
 					if (typeof value !== "number" || !Number.isFinite(value)) {
 						throw unprocessable("The backup's database migration journal is corrupt.", {

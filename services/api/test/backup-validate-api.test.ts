@@ -460,6 +460,29 @@ describe("POST /api/backup/upload/validate — every refusal reason", () => {
 		await expectRefusal(bytes, 422, "corrupt_db");
 	});
 
+	it("refuses a migration journal without a created_at column as corrupt_db, never a 500 (BR-6b/C)", async () => {
+		// The schema comparison's query has its own refusal: a journal table
+		// whose created_at column is gone makes the query throw a raw
+		// SQLiteError, and that must surface through the route as the named
+		// corrupt_db envelope — the named 422, never an unnamed 500.
+		const dbBytes = new Uint8Array(await readFile(join(await extractInto(await createBackupBytes()), "vibe-tavern.db")));
+		const brokenPath = join(dataRoot, "artifacts", "journal-no-createdat-route.db");
+		await writeFile(brokenPath, dbBytes);
+		const writeDb = new Database(brokenPath);
+		try {
+			writeDb.run("ALTER TABLE __drizzle_migrations DROP COLUMN created_at");
+		} finally {
+			writeDb.close();
+		}
+		const brokenBytes = new Uint8Array(await readFile(brokenPath));
+		const bytes = zipSync({
+			"vibe-tavern.db": brokenBytes,
+			"manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: brokenBytes }] }),
+		});
+		const payload = await expectRefusal(bytes, 422, "corrupt_db");
+		expect(typeof payload.error.details?.detail).toBe("string");
+	});
+
 	it("refuses a schema newer than the running install (schema_newer) with both sides of the comparison", async () => {
 		const dbBytes = new Uint8Array(await readFile(join(await extractInto(await createBackupBytes()), "vibe-tavern.db")));
 		const runningLast = (stores.db.$client
