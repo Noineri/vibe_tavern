@@ -270,6 +270,46 @@ describe("storage divergence audit (SU-1)", () => {
 		expect(bound.entities.characters.samples.equal).toEqual([...bound.entities.characters.samples.equal].sort());
 	}, 60_000);
 
+	test("an empty string in the row and null from the folder reader are the same content; one empty side against text on the other is a divergence", async () => {
+		// The app's own write paths leave '' in a row for an unused text field, while
+		// the VTF reader answers null for an absent section or key. On the owner's
+		// data (2026-12-04) 30 of 71 characters differed on that alone — the audit
+		// must read it as `equal`, and keep reading a real one-sided text as `differs`.
+		const root = await mkdtemp(join(tmpdir(), "vt-sdua-empty-"));
+		const db = await createDb(join(root, "vibe-tavern.db"));
+		const content = new ContentStore({ fileStore: createFileStore(root) });
+		const store = new CharacterStore(db, { folder: new CharacterFolder(content), clock: fixedClock, idGenerator: idGen });
+		const blankBoth = await store.create({ name: "Blank Both", description: "text", firstMessage: "hi" });
+		const folderOnly = await store.create({
+			name: "Folder Only",
+			description: "text",
+			firstMessage: "hi",
+			personalitySummary: "the folder keeps this",
+		});
+		const rowOnly = await store.create({ name: "Row Only", description: "text", firstMessage: "hi" });
+		const blank = {
+			personalitySummary: "",
+			defaultScenario: "",
+			mesExample: "",
+			postHistoryInstructions: "",
+			creatorNotes: "",
+			depthPrompt: "",
+			systemPrompt: "",
+		};
+		await db.update(charactersTable).set(blank).where(eq(charactersTable.id, blankBoth.id));
+		await db.update(charactersTable).set({ personalitySummary: "" }).where(eq(charactersTable.id, folderOnly.id));
+		await db.update(charactersTable).set({ personalitySummary: "only the row holds this" }).where(eq(charactersTable.id, rowOnly.id));
+		db.$client.close();
+
+		const audited = await auditStorageDivergence({ dataDir: root, dbPath: join(root, "vibe-tavern.db") });
+		expect(audited.entities.characters.total).toBe(3);
+		expect(audited.entities.characters.counts).toEqual({ equal: 1, differs: 2, "file-missing": 0, malformed: 0, degenerate: 0 });
+		expect(audited.entities.characters.samples.equal).toEqual([`characters/${blankBoth.id}`]);
+		expect(audited.entities.characters.samples.differs).toEqual(
+			[`characters/${folderOnly.id}`, `characters/${rowOnly.id}`].sort(),
+		);
+	}, 60_000);
+
 	test("the audit is read-only: the DB file and every file of the data dir are byte-identical before and after", async () => {
 		const before = await hashTree(fixture.dataRoot);
 		await auditStorageDivergence({ dataDir: fixture.dataRoot, dbPath: fixture.dbPath });

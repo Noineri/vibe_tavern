@@ -12,6 +12,8 @@
  * Classes (uniform across entities):
  *   `equal`        — the two copies agree (for versions: the folder parses to
  *                    non-degenerate content; there is no DB copy to compare).
+ *                    For characters, null and the empty string are the same
+ *                    content: the row stores '' where the reader answers null.
  *   `differs`      — both sides present, content disagrees.
  *   `file-missing` — the row exists, the file copy does not.
  *   `malformed`    — the file copy is present but the app's own reader fails
@@ -152,10 +154,22 @@ function isDegenerateContent(content: Pick<VtfCharacterContent, 'name' | 'firstM
 	return content.name.trim() === '' && content.firstMessage.trim() === '';
 }
 
+/**
+ * `equal` on a field means the same content. The app's own write paths leave '' in a
+ * row for an unused text field, while the VTF reader answers null for an absent
+ * section or key — both are «nothing here», not a divergence (on the owner's data,
+ * 2026-12-04, 30 of 71 characters differed on that alone). Nothing else is
+ * normalized: an empty side against text on the other stays a divergence.
+ */
+function sameFieldContent(rowValue: unknown, shownValue: unknown): boolean {
+	const empty = (value: unknown) => value === null || value === undefined || value === '';
+	return (empty(rowValue) && empty(shownValue)) || canonicalJsonString(rowValue) === canonicalJsonString(shownValue);
+}
+
 /** True when the app shows the same values the row holds, over exactly the fields the VTF overlay overrides. */
 function vtfContentMatchesRow(base: Character, shown: Character): boolean {
 	for (const field of VTF_CONTENT_OVERRIDE_FIELDS) {
-		if (canonicalJsonString(base[field]) !== canonicalJsonString(shown[field])) return false;
+		if (!sameFieldContent(base[field], shown[field])) return false;
 	}
 	return true;
 }
