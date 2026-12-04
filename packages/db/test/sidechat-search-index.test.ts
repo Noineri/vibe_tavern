@@ -25,30 +25,32 @@ const INDEX_TAG = "0141_sidechat-search";
 const ruHouse = "\u0434\u043e\u043c";
 const ruHouseUpper = "\u0414\u041e\u041c";
 
+// Owner rows are seeded with raw SQL, never typed `db.insert()`: drizzle's
+// insert builder enumerates EVERY column of the CURRENT schema (omitted keys
+// become NULL literals in the statement), so a typed insert cannot write into
+// a journal-cut database whose schema predates later columns (see
+// migration-journal-cut.ts's contract: seed legacy rows with raw SQL). The
+// statements name exactly the columns a historical database already has and
+// produce the same rows the previous typed seed wrote — next_seq is 0 only on
+// t1/t2, NULL elsewhere; omitted defaulted columns take their DB defaults.
 function seedOwners(db: Db) {
-  db.insert(schema.characters).values({
-    id: "character", name: "Fixture", description: "", alternateGreetingsJson: "[]",
-    extensionsJson: "{}", tagsJson: "[]", status: "active", createdAt: NOW, updatedAt: NOW,
-  }).run();
-  for (const id of ["chat-1", "chat-2"]) {
-    db.insert(schema.chats).values({
-      id, characterId: "character", personaId: null, activeBranchId: id === "chat-1" ? "branch-1" : "branch-other", promptPresetId: null,
-      title: "Fixture", summary: "", messageHistoryLimit: 0, status: "active", createdAt: NOW, updatedAt: NOW,
-    }).run();
-  }
-  for (const [id, chatId] of [["branch-1", "chat-1"], ["branch-2", "chat-1"], ["branch-fork", "chat-1"], ["branch-other", "chat-2"]]) {
-    db.insert(schema.chatBranches).values({
-      id, chatId, parentBranchId: null, forkedFromMessageId: null, label: id, createdAt: NOW,
-    }).run();
-  }
-  db.insert(schema.experienceCopilotThreads).values([
-    { id: "t1", chatId: "chat-1", branchId: "branch-1", agentKind: "sidechat-ooc", nextSeq: 0, createdAt: NOW, updatedAt: NOW },
-    { id: "t2", chatId: "chat-1", branchId: "branch-2", agentKind: "sidechat-ooc", nextSeq: 0, createdAt: NOW, updatedAt: NOW },
-    { id: "archived", chatId: "chat-1", branchId: "branch-1", agentKind: "sidechat-ooc", archivedAt: NOW, createdAt: NOW, updatedAt: NOW },
-    { id: "director", chatId: "chat-1", branchId: "branch-1", agentKind: "director", createdAt: NOW, updatedAt: NOW },
-    { id: "other", chatId: "chat-2", branchId: "branch-other", agentKind: "sidechat-ooc", createdAt: NOW, updatedAt: NOW },
-    { id: "draft", draftSessionId: "draft-session", createdAt: NOW, updatedAt: NOW },
-  ]).run();
+  db.$client.run(`INSERT INTO characters (id, name, description, alternate_greetings_json, extensions_json, tags_json, status, created_at, updated_at)
+    VALUES ('character', 'Fixture', '', '[]', '{}', '[]', 'active', '${NOW}', '${NOW}')`);
+  db.$client.run(`INSERT INTO chats (id, character_id, persona_id, active_branch_id, prompt_preset_id, title, summary, message_history_limit, status, created_at, updated_at)
+    VALUES ('chat-1', 'character', NULL, 'branch-1', NULL, 'Fixture', '', 0, 'active', '${NOW}', '${NOW}'),
+           ('chat-2', 'character', NULL, 'branch-other', NULL, 'Fixture', '', 0, 'active', '${NOW}', '${NOW}')`);
+  db.$client.run(`INSERT INTO chat_branches (id, chat_id, parent_branch_id, forked_from_message_id, label, created_at)
+    VALUES ('branch-1', 'chat-1', NULL, NULL, 'branch-1', '${NOW}'),
+           ('branch-2', 'chat-1', NULL, NULL, 'branch-2', '${NOW}'),
+           ('branch-fork', 'chat-1', NULL, NULL, 'branch-fork', '${NOW}'),
+           ('branch-other', 'chat-2', NULL, NULL, 'branch-other', '${NOW}')`);
+  db.$client.run(`INSERT INTO experience_copilot_threads (id, chat_id, branch_id, agent_kind, next_seq, archived_at, draft_session_id, created_at, updated_at)
+    VALUES ('t1', 'chat-1', 'branch-1', 'sidechat-ooc', 0, NULL, NULL, '${NOW}', '${NOW}'),
+           ('t2', 'chat-1', 'branch-2', 'sidechat-ooc', 0, NULL, NULL, '${NOW}', '${NOW}'),
+           ('archived', 'chat-1', 'branch-1', 'sidechat-ooc', NULL, '${NOW}', NULL, '${NOW}', '${NOW}'),
+           ('director', 'chat-1', 'branch-1', 'director', NULL, NULL, NULL, '${NOW}', '${NOW}'),
+           ('other', 'chat-2', 'branch-other', 'sidechat-ooc', NULL, NULL, NULL, '${NOW}', '${NOW}'),
+           ('draft', NULL, NULL, NULL, NULL, NULL, 'draft-session', '${NOW}', '${NOW}')`);
 }
 
 async function setup() {

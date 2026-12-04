@@ -40,6 +40,13 @@ export const characters = sqliteTable('characters', {
   extensionsJson: text('extensions_json').notNull().default('{}'),
   systemPrompt: text('system_prompt'),
   tagsJson: text('tags_json').notNull().default('[]'),
+  // Unknown extra fields of an imported SillyTavern card — today kept as
+  // data/characters/<folder>/original.json and merged back on export (the
+  // lossless ST round-trip, session-runtime-import-export). STORAGE_UNIFICATION_PLAN
+  // moves that payload into the DB: the reconcile pass fills it from the file,
+  // export later reads it from here. Null = not from an ST import / not
+  // reconciled yet.
+  stOriginalJson: text('st_original_json'),
   avatarAssetId: text('avatar_asset_id'),
   avatarFullAssetId: text('avatar_full_asset_id'),
   avatarCropJson: text('avatar_crop_json'),
@@ -77,17 +84,27 @@ export const characters = sqliteTable('characters', {
 
 // ─── character versions ────────────────────────────────────────────────────────
 // VTF Phase 3: branchable folder-snapshot variants. Content lives in FILES
-// (data/characters/{id}/versions/{versionId}/); this table is META ONLY (no
-// content columns, no definition blob). The active version's content is swapped
-// into the character folder root and read via CharacterStore.getById(). The
-// single-active invariant (exactly one is_active=1 per character) is enforced
-// in VersionStore; a partial unique index is intentionally omitted to keep the
-// migration portable.
+// (data/characters/{id}/versions/{versionId}/); the row is meta plus ONE
+// content column: `content_json` holds the version's current materialized
+// textual document set (profile fields, greetings and their order,
+// instructions, extensions) — added by STORAGE_UNIFICATION_PLAN so version
+// text can live in the DB; null until the reconcile pass fills it. It is NOT
+// revision history — one document per version, always the current one. The
+// active version's content is swapped into the character folder root and read
+// via CharacterStore.getById(). The single-active invariant (exactly one
+// is_active=1 per character) is enforced in VersionStore; a partial unique
+// index is intentionally omitted to keep the migration portable.
 export const characterVersions = sqliteTable('character_versions', {
   id: text('id').primaryKey(),
   characterId: text('character_id').notNull().references(() => characters.id, { onDelete: 'cascade' }),
   title: text('title').notNull(),
   isActive: integer('is_active', { mode: 'boolean' }).notNull().default(false),
+  // The version's current materialized textual document set (profile fields,
+  // greetings + their order, instructions, extensions) — NOT revision history.
+  // Null = not yet materialized in the DB (the reconcile pass fills it from
+  // the version's own folder document set; stores switch to this column in
+  // Wave 3). See STORAGE_UNIFICATION_PLAN.
+  contentJson: text('content_json'),
   createdAt: text('created_at').notNull(),
 }, (table) => ({
   characterIdIdx: index('idx_character_versions_character_id').on(table.characterId),
@@ -859,6 +876,11 @@ export const chatSummaries = sqliteTable('chat_summaries', {
   source: text('source').notNull().default('manual'),
   sortOrder: integer('sort_order').notNull().default(0),
   contentHash: text('content_hash'),
+  // The summary's body text. Today it lives ONLY in data/summaries/<id>.md
+  // (chat-summary-store readText/writeText); STORAGE_UNIFICATION_PLAN moves it
+  // into this column — the store reads/writes it from Wave 3 on. Null = not
+  // reconciled yet.
+  content: text('content'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 }, (table) => ({
