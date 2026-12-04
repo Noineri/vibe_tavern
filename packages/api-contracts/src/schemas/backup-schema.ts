@@ -67,3 +67,27 @@ export const backupUploadCompleteRequestSchema = z
 
 /** Parsed completion declaration: size and declared checksum as sent. */
 export type BackupUploadCompleteRequest = z.infer<typeof backupUploadCompleteRequestSchema>;
+
+// ─── BR-5: the validation request ────────────────────────────────────────────
+// DATA_BACKUP_RESTORE_PLAN wave 3.2. After `complete` verified the staged
+// bytes, validation extracts and checks the archive IN FULL before anything
+// else happens to it, and returns the restore preview.
+
+/**
+ * POST the validation of one completed staged upload. There is NO client
+ * input here — the uploadId travels in the path (a server-issued UUID), and
+ * everything else the checks need (the staging layout, the running install's
+ * migration journal) is server-side. Strict per the api-contracts norm: any
+ * body key is a client bug.
+ *
+ * The RESULT is the restore preview — VT version and date (null for a legacy
+ * data-dir zip, which carries no manifest), counts per ROOT_ENTITIES root
+ * table, `secretsIncluded`, `tracesIncluded`, and the dropped-entries list
+ * the exclusion rule reports. Every refusal is a `DomainError` whose
+ * `details.reason` is one of the stable codes documented on the contract
+ * slice's validate operation (BR-10's i18n keys).
+ */
+export const backupValidateRequestSchema = z.object({}).strict();
+
+/** Parsed validate body: empty — the uploadId comes from the path. */
+export type BackupValidateRequest = z.infer<typeof backupValidateRequestSchema>;

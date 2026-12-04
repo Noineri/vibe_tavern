@@ -8,21 +8,27 @@ import type {
   BackupUploadCompleted,
   BackupUploadProgress,
   BackupUploadStarted,
+  BackupValidated,
+  BackupValidateInput,
 } from "../contract/backup-api.js";
 import { createVtBackup } from "../../domain/backup/backup-service.js";
 import {
   appendStagedUploadChunk,
+  backupStagingRoot,
   completeStagedUpload,
+  stagedUploadArchivePath,
   startStagedUpload,
 } from "../../domain/backup/upload-staging.js";
+import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
+import { internal } from "../../shared/errors.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 import { getCurrentVersion } from "../../server/updater.js";
 
 /**
- * The backup slice (BR-3 create + BR-4 chunked upload staging): hands the
- * domain modules their runtime inputs and returns what the routes stream or
- * store. Same delegation boundary as the diagnostics adapter — no business
- * logic here.
+ * The backup slice (BR-3 create + BR-4 chunked upload staging + BR-5
+ * validation): hands the domain modules their runtime inputs and returns what
+ * the routes stream or store. Same delegation boundary as the diagnostics
+ * adapter — no business logic here.
  *
  * The DB file path comes from `resolveRuntimeStorePaths` — the ONE seam the
  * runtime itself opened the store through (`createRuntimeStore` calls it with
@@ -30,10 +36,15 @@ import { getCurrentVersion } from "../../server/updater.js";
  * as `join(dataDir, "vibe-tavern.db")` here. The VT version comes from the
  * updater seam. The upload methods hand the staging module the data dir —
  * the only runtime input it takes; the upload id and the staged layout are
- * the module's own. The adapter raises no errors of its own: the staging
- * module throws the shared `DomainError`s with their stable reasons
- * (`offset_mismatch`, `checksum_mismatch`, …) and they propagate to the
- * shared error mapping unchanged.
+ * the module's own. Validation (BR-5) hands the validator the same staging
+ * derivation plus the running journal, read through the store connection the
+ * runtime opened (`readRunningMigrationJournal` below) — routes never run
+ * SQL, and the validator never opens the live DB. The adapter raises no
+ * errors of its own: the staging and validator modules throw the shared
+ * `DomainError`s with their stable reasons (`offset_mismatch`,
+ * `checksum_mismatch`, `schema_newer`, …) and they propagate to the shared
+ * error mapping unchanged; the one adapter-side failure mode (the running
+ * journal read) maps to `internal`.
  */
 export class BackupAdapter implements BackupRuntimeApi {
     constructor(
@@ -66,4 +77,45 @@ export class BackupAdapter implements BackupRuntimeApi {
     completeBackupUpload = async (input: BackupUploadCompleteInput): Promise<BackupUploadCompleted> => {
         return await completeStagedUpload(this.deps.dataDir, input.uploadId, input.size, input.sha256);
     };
+
+    validateBackupUpload = async (input: BackupValidateInput): Promise<BackupValidated> => {
+        return await validateStagedBackup({
+            archivePath: stagedUploadArchivePath(this.deps.dataDir, input.uploadId),
+            stagingRoot: backupStagingRoot(this.deps.dataDir),
+            dataDir: this.deps.dataDir,
+            readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+        });
+    };
+
+    /**
+     * The running install's migration journal, read through the ONE store
+     * connection the runtime opened (the stores seam — routes never run SQL,
+     * and the validator never opens the live DB at all). The comparison fact
+     * is the journal's highest `created_at`, read the same way the validator
+     * reads the snapshot's side (and the migration repair reads it), plus the
+     * applied count. A non-numeric value is reported as `null` — the validator
+     * refuses restores when the running version is unknown, which is the safe
+     * direction: a broken journal on THIS install means its own migrations
+     * could not run either.
+     */
+    private readRunningMigrationJournal(): RunningMigrationJournal {
+        try {
+            const last = this.deps.stores.db.$client
+                .query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1")
+                .get() as { created_at: unknown } | undefined;
+            const count = this.deps.stores.db.$client
+                .query("SELECT COUNT(*) AS count FROM __drizzle_migrations")
+                .get() as { count: number };
+            const value = last === undefined ? undefined : last.created_at;
+            return {
+                lastCreatedAt: typeof value === "number" && Number.isFinite(value) ? value : null,
+                appliedMigrationCount: Number(count.count),
+            };
+        } catch (error) {
+            // The journal table is guaranteed by createDb's migration run; a
+            // failure here is an install-state anomaly, surfaced as a named
+            // internal error instead of a raw SQLite error.
+            throw internal("The running install's migration journal could not be read.", error);
+        }
+    }
 }

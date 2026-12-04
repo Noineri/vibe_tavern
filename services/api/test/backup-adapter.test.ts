@@ -22,7 +22,9 @@ import { describe, it, expect, beforeAll, afterAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
+import { zipSync } from "fflate";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { getCurrentVersion } from "../src/server/updater.js";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
@@ -274,5 +276,88 @@ describe("backup adapter upload slice (BR-4)", () => {
 		// tests' completed uploads share this fixture's staging root by
 		// design — the sweep contract is pinned in upload-staging.test.ts).
 		expect(await stat(join(dataDir, "backups", "staging", started.uploadId)).then(() => true, () => false)).toBe(false);
+	});
+});
+
+/** Stage bytes through the adapter's OWN upload slice — the exact production
+ *  path a real restore client takes, so validation reads what BR-4 produced. */
+async function stageBytesThroughAdapter(bytes: Uint8Array): Promise<string> {
+	const started = await adapter.startBackupUpload();
+	await adapter.appendBackupUploadChunk({ uploadId: started.uploadId, index: 0, offset: 0, data: bytes });
+	await adapter.completeBackupUpload({
+		uploadId: started.uploadId,
+		size: bytes.byteLength,
+		sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+	});
+	return started.uploadId;
+}
+
+describe("backup adapter validate slice (BR-5)", () => {
+	it("validates a service-built staged upload end-to-end and returns the preview with the staging facts", async () => {
+		const created = await adapter.createBackup({ secretsIncluded: true, tracesIncluded: false });
+		const extractDir = await extractDownload(created.archive, "validate-green");
+		const archiveBytes = new Uint8Array(await readFile(join(dataRoot, "artifacts", "validate-green.zip")));
+
+		const uploadId = await stageBytesThroughAdapter(archiveBytes);
+		const validated = await adapter.validateBackupUpload({ uploadId });
+
+		expect(validated.preview.vtVersion).toBe(getCurrentVersion());
+		expect(typeof validated.preview.createdAt).toBe("string");
+		expect(validated.preview.secretsIncluded).toBe(true);
+		expect(validated.preview.tracesIncluded).toBe(false);
+		expect(validated.preview.entityCounts.provider_profiles).toBe(1);
+		expect(validated.preview.entityCounts.characters).toBe(0);
+		const droppedPaths = validated.droppedEntries.map((entry) => entry.path);
+		expect(droppedPaths).toContain("manifest.json");
+		// The staging facts BR-6 reads: the extraction under THIS upload's dir,
+		// kept staged after success.
+		expect(validated.extractionDir).toBe(join(dataDir, "backups", "staging", uploadId, "extracted"));
+		expect(validated.dbFile).toBe(join(validated.extractionDir, "vibe-tavern.db"));
+		expect(validated.rootPrefix).toBe("");
+		expect(await stat(validated.extractionDir).then((s) => s.isDirectory(), () => false)).toBe(true);
+	});
+
+	it("refuses an unknown upload as a NotFound with the stable reason", async () => {
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.validateBackupUpload({ uploadId: randomUUID() })),
+		);
+		expect(caught.kind).toBe("NotFound");
+		expect(caught.details?.reason).toBe("unknown_upload");
+	});
+
+	it("refuses a staged archive whose schema is newer than the running install, carrying the running journal's true value", async () => {
+		// The fabricated-newer fixture rides the LEGACY path (a bare zip of the
+		// snapshot, no manifest): legacy detection reads the schema version from
+		// the DB's own migration journal — the plan's legacy-input rule — so a
+		// hand-inserted newer `created_at` must refuse through the adapter's
+		// journal reader with BOTH sides of the comparison.
+		const created = await adapter.createBackup({ secretsIncluded: false, tracesIncluded: false });
+		const extractDir = await extractDownload(created.archive, "validate-fabricated");
+		const greenDbBytes = new Uint8Array(await readFile(join(extractDir, "vibe-tavern.db")));
+		const runningLast = (stores.db.$client
+			.query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1")
+			.get() as { created_at: number }).created_at;
+		const fabricatedAt = runningLast + 3_600_000;
+		const fabricatedPath = join(dataRoot, "artifacts", "fabricated-newer.db");
+		await writeFile(fabricatedPath, greenDbBytes);
+		const writeDb = new Database(fabricatedPath);
+		try {
+			writeDb.run("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)", ["fabricated-newer-adapter", fabricatedAt]);
+		} finally {
+			writeDb.close();
+		}
+		const fabricatedBytes = new Uint8Array(await readFile(fabricatedPath));
+		const legacyArchive = zipSync({ "vibe-tavern.db": fabricatedBytes });
+
+		const uploadId = await stageBytesThroughAdapter(legacyArchive);
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.validateBackupUpload({ uploadId })),
+		);
+		expect(caught.kind).toBe("Unprocessable");
+		expect(caught.details?.reason).toBe("schema_newer");
+		expect(caught.details?.backupLastMigrationCreatedAt).toBe(fabricatedAt);
+		// The running side of the comparison is the ADAPTER's journal reader's
+		// value — the true running journal, not a constant or zero.
+		expect(caught.details?.runningLastMigrationCreatedAt).toBe(runningLast);
 	});
 });

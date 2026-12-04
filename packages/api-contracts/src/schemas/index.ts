@@ -737,12 +737,14 @@ export {
   backupUploadStartRequestSchema,
   backupUploadChunkRequestSchema,
   backupUploadCompleteRequestSchema,
+  backupValidateRequestSchema,
 } from "./backup-schema.js";
 export type {
   BackupCreateRequest,
   BackupUploadStartRequest,
   BackupUploadChunkRequest,
   BackupUploadCompleteRequest,
+  BackupValidateRequest,
 } from "./backup-schema.js";
 // The image-description setting's record types stay domain-owned
 // (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`
