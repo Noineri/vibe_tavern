@@ -1,0 +1,716 @@
+/**
+ * BR-6/B_swap tests — the pending-restore start-up hook (`applyPendingRestore`)
+ * over roots the test itself creates (mkdtemp `vt-pending-restore-` roots; no
+ * manual rm — the store-cleanup preload and the test:file wrapper's private
+ * TEMP root own teardown).
+ *
+ * This is the stage that replaces user data, so every case runs against an
+ * install the test built: two installs per scenario (a source whose backup
+ * becomes the staged set, a target that swaps), FILE-backed template DBs,
+ * and the REAL staging pipeline upstream (createVtBackup → the staged upload
+ * layout → stageReplaceRestore) — the marker the hook consumes is the one
+ * stage A writes, never a hand-fabricated shape except where a test
+ * deliberately corrupts it.
+ *
+ * The store handles are closed (`closeAllDbs`) before every hook call: the
+ * hook runs at boot before any connection exists, and on Windows an open
+ * handle would block the very renames under test.
+ *
+ * The cases pin the wave text: success moves every staged item into place
+ * byte-identical and every local file not in the archive aside (never
+ * deleted) while excluded paths stay untouched; a mid-swap failure on a
+ * later item rolls everything back and records the reason; a simulated crash
+ * between items (and the two narrower crash windows the atomic journal
+ * cannot cover) recovers to one whole state on the next call; a db-only
+ * archive swaps the DB alone; no marker writes nothing; the round trip of
+ * the row — backup → stage → swap into a second install → identical rows
+ * and files — is the success case itself.
+ */
+import { describe, it, expect } from "bun:test";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { Database } from "bun:sqlite";
+import { zipSync } from "fflate";
+import { closeAllDbs, createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
+import { extractArchive } from "../src/server/archive-extract.js";
+import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/backup-service.js";
+import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
+import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
+import { pendingRestoreMarkerPath, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
+
+const VT_VERSION = "1.5.2-test";
+const FIXED_NOW = new Date("2026-12-04T12:00:00.000Z");
+const FIXED_STAMP = FIXED_NOW.toISOString().replace(/[:.]/g, "-");
+const API_KEYS = { A: "sk-vt-pending-restore-KEY-A", B: "sk-vt-pending-restore-KEY-B" };
+
+function sha(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+function utf8(value: string): Uint8Array {
+	return new TextEncoder().encode(value);
+}
+
+const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+const isFile = (path: string): Promise<boolean> =>
+	stat(path).then((s) => s.isFile(), () => false);
+
+/** The standard included file set every fixture install carries — same
+ *  paths, per-tag content, so a swap's byte identity is observable. */
+function fixtureFiles(tag: "A" | "B"): ReadonlyMap<string, Uint8Array> {
+	return new Map([
+		["characters/mira.json", utf8(JSON.stringify({ name: `Mira-${tag}` }))],
+		["characters/deep/note.json", utf8(JSON.stringify({ note: `deep-${tag}` }))],
+		["assets/avatar.png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, tag.charCodeAt(0)])],
+	]);
+}
+
+/** The sorted incoming set a staged archive of the standard fixture carries. */
+const INCOMING_ITEMS = ["assets/avatar.png", "characters/deep/note.json", "characters/mira.json", SNAPSHOT_ARCHIVE_NAME];
+
+interface InstallFixture {
+	readonly dataRoot: string;
+	readonly dataDir: string;
+	readonly dbPath: string;
+	readonly backupsDir: string;
+	readonly stagingRoot: string;
+	readonly stores: StoreContainer;
+	readonly readRunningMigrationJournal: () => Promise<RunningMigrationJournal>;
+	readonly files: ReadonlyMap<string, Uint8Array>;
+	/** Excluded entries the swap must never touch, path → bytes. */
+	readonly excludedFiles: ReadonlyMap<string, Uint8Array>;
+	/** Included files ONLY this install has (moved aside as extras when the
+	 *  incoming archive lacks them). */
+	readonly extraFiles: ReadonlyMap<string, Uint8Array>;
+}
+
+async function makeInstall(
+	tag: "A" | "B",
+	extraFiles: ReadonlyMap<string, Uint8Array> = new Map(),
+	options: { dbName?: string } = {},
+): Promise<InstallFixture> {
+	const dataRoot = await mkdtemp(join(tmpdir(), "vt-pending-restore-"));
+	const dataDir = join(dataRoot, "data");
+	const dbPath = join(dataDir, options.dbName ?? "vibe-tavern.db");
+	await mkdir(dataDir, { recursive: true });
+	// The realistic install carries a backups folder (the auto-backup and
+	// staging flows create it); the no-marker case's "writes nothing" pin is
+	// stronger against a populated one.
+	await mkdir(join(dataDir, "backups"), { recursive: true });
+	const stores = await createStoreContainer(dbPath, dataDir);
+
+	await stores.providers.create({
+		name: `Provider-${tag}`,
+		providerPreset: "openai-compatible",
+		endpoint: "https://api.example.com/v1",
+		apiKey: API_KEYS[tag],
+	});
+	const now = new Date().toISOString();
+	stores.db.insert(characters).values({
+		id: `char-${tag}`.toLowerCase(),
+		name: `Character-${tag}`,
+		description: "",
+		alternateGreetingsJson: "[]",
+		extensionsJson: "{}",
+		tagsJson: "[]",
+		status: "active",
+		createdAt: now,
+		updatedAt: now,
+	}).run();
+	stores.db.insert(chats).values({
+		id: `chat-${tag}`.toLowerCase(),
+		characterId: `char-${tag}`.toLowerCase(),
+		personaId: null,
+		activeBranchId: `branch-${tag}`.toLowerCase(),
+		promptPresetId: null,
+		title: `chat of ${tag}`,
+		createdAt: now,
+		updatedAt: now,
+	}).run();
+	stores.db.insert(chatBranches).values({
+		id: `branch-${tag}`.toLowerCase(),
+		chatId: `chat-${tag}`.toLowerCase(),
+		parentBranchId: null,
+		label: `branch-${tag}`.toLowerCase(),
+		createdAt: now,
+	}).run();
+	stores.db.insert(messages).values({
+		id: `msg-${tag}`.toLowerCase(),
+		chatId: `chat-${tag}`.toLowerCase(),
+		branchId: `branch-${tag}`.toLowerCase(),
+		role: "assistant",
+		authorType: "character",
+		position: 0,
+		content: `greeting from ${tag}`,
+		state: "active",
+		createdAt: now,
+		updatedAt: now,
+	}).run();
+
+	const files = fixtureFiles(tag);
+	for (const [relativePath, bytes] of [...files, ...extraFiles]) {
+		const absolutePath = join(dataDir, ...relativePath.split("/"));
+		await mkdir(join(absolutePath, ".."), { recursive: true });
+		await writeFile(absolutePath, bytes);
+	}
+	const excludedFiles: ReadonlyMap<string, Uint8Array> = new Map([
+		["local-provider-auth/vault.json", utf8(`vault of ${tag}`)],
+		["mobile-access.json", utf8(`{"token":"${tag}"}`)],
+		["logs/send-debug.log", utf8(`log of ${tag}`)],
+	]);
+	for (const [relativePath, bytes] of excludedFiles) {
+		const absolutePath = join(dataDir, ...relativePath.split("/"));
+		await mkdir(join(absolutePath, ".."), { recursive: true });
+		await writeFile(absolutePath, bytes);
+	}
+
+	const readRunningMigrationJournal = async (): Promise<RunningMigrationJournal> => {
+		const rows = stores.db.$client
+			.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid")
+			.all() as { created_at: number }[];
+		const last = rows.at(-1);
+		return {
+			lastCreatedAt: last === undefined ? null : Number(last.created_at),
+			appliedMigrationCount: rows.length,
+		};
+	};
+
+	return {
+		dataRoot,
+		dataDir,
+		dbPath,
+		backupsDir: join(dataDir, "backups"),
+		stagingRoot: join(dataDir, "backups", "staging"),
+		stores,
+		readRunningMigrationJournal,
+		files,
+		excludedFiles,
+		extraFiles,
+	};
+}
+
+/** Row truth through a fresh handle — after the swap the fixture's own store
+ *  handle is long closed (the boot contract: the hook runs before any
+ *  connection exists). A plain open, not readonly: the moved-aside DB is a
+ *  WAL-mode main file whose sidecars are gone, and a readonly open of a WAL
+ *  database without its SHM fails (the validator's inspection-copy lesson);
+ *  the backup tests' countRows precedent opens the same way. */
+function readRows(dbFilePath: string): { apiKey: string | null; characterName: string | null; messageContent: string | null } {
+	const db = new Database(dbFilePath);
+	try {
+		const key = db.query("SELECT api_key FROM provider_profiles LIMIT 1").get() as { api_key: string } | undefined;
+		const character = db.query("SELECT name FROM characters LIMIT 1").get() as { name: string } | undefined;
+		const message = db.query("SELECT content FROM messages LIMIT 1").get() as { content: string } | undefined;
+		return {
+			apiKey: key?.api_key ?? null,
+			characterName: character?.name ?? null,
+			messageContent: message?.content ?? null,
+		};
+	} finally {
+		db.close();
+	}
+}
+
+/** Stage one install's state into another install's staging tree through the
+ *  REAL upstream pipeline (BR-3 create → BR-4 layout → stage A staging) and
+ *  return the marker the hook will consume. */
+async function stageInstallInto(source: InstallFixture, target: InstallFixture): Promise<PendingRestoreMarker> {
+	const uploadId = randomUUID();
+	await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
+	const created = await createVtBackup({
+		dataDir: source.dataDir,
+		dbPath: source.dbPath,
+		vtVersion: VT_VERSION,
+		secretsIncluded: true,
+		tracesIncluded: true,
+	});
+	await writeArchiveToFile(created.archive, stagedUploadArchivePath(target.dataDir, uploadId));
+	await stageReplaceRestore({
+		uploadId,
+		dataDir: target.dataDir,
+		dbPath: target.dbPath,
+		mode: "replace",
+		vtVersion: VT_VERSION,
+		readRunningMigrationJournal: target.readRunningMigrationJournal,
+		log: () => {},
+	});
+	return JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+}
+
+function runHook(
+	install: InstallFixture,
+	overrides: { now?: () => Date; rename?: (from: string, to: string) => Promise<void> } = {},
+): Promise<PendingRestoreOutcome> {
+	return applyPendingRestore({ dataDir: install.dataDir, dbPath: install.dbPath, log: () => {}, ...overrides });
+}
+
+/** Assert-and-narrow an outcome so follow-up assertions read the written
+ *  fields type-safely (the diagnostics/auto-backup union-payload idiom —
+ *  the result's `status` is itself a union, so a plain discriminant check
+ *  does not narrow the member's fields). */
+function expectStatus<T extends PendingRestoreResult["status"]>(
+	outcome: PendingRestoreOutcome,
+	status: T,
+): PendingRestoreResult & { status: T } {
+	if (outcome.status === "no-marker") throw new Error(`expected outcome "${status}", got "no-marker"`);
+	expect(outcome.status).toBe(status);
+	if (outcome.status !== status) throw new Error(`expected outcome "${status}", got "${outcome.status}"`);
+	return outcome as PendingRestoreResult & { status: T };
+}
+
+/**
+ * Windows releases bun:sqlite's WAL/SHM file handles ASYNCHRONOUSLY after
+ * sqlite.close() — measured ~700-1200 ms (the same fact db-connection.ts's
+ * sweep grace covers). A cleanly closed WAL database ends with NO sidecars,
+ * so their disappearance is the terminal disk state to wait on before the
+ * hook may rename them — production boots never hold these handles, this is
+ * purely the test closing its own stores.
+ */
+async function waitForSidecarsGone(dbPath: string): Promise<void> {
+	const sidecars = [`${dbPath}-wal`, `${dbPath}-shm`];
+	for (let turn = 0; turn < 200; turn++) {
+		const present = await Promise.all(sidecars.map((path) => stat(path).then(() => true, () => false)));
+		if (!present.some(Boolean)) return;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	throw new Error(`WAL sidecars never released after closeAllDbs: ${sidecars.join(", ")}`);
+}
+
+async function readResult(install: InstallFixture): Promise<PendingRestoreResult> {
+	return JSON.parse(await readFile(pendingRestoreResultPath(install.dataDir), "utf-8")) as PendingRestoreResult;
+}
+
+/** Byte-hash a fixture's files at their data-dir locations (explicit paths —
+ *  no walker; the fixture owns the list). */
+async function fileHashes(install: InstallFixture, paths: Iterable<string>): Promise<Map<string, string>> {
+	const hashes = new Map<string, string>();
+	for (const relativePath of paths) {
+		const bytes = new Uint8Array(await readFile(join(install.dataDir, ...relativePath.split("/"))));
+		hashes.set(relativePath, sha(bytes));
+	}
+	return hashes;
+}
+
+/** Assert every file of `expected` exists at `install` with those bytes. */
+async function assertFilesAt(install: InstallFixture, expected: ReadonlyMap<string, Uint8Array>): Promise<void> {
+	for (const [relativePath, bytes] of expected) {
+		const actual = new Uint8Array(await readFile(join(install.dataDir, ...relativePath.split("/"))));
+		expect(Buffer.from(actual).equals(Buffer.from(bytes))).toBe(true);
+	}
+}
+
+describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
+	it("round-trip success: backup → stage → swap into a second install — identical rows and files, extras aside, excluded untouched", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const marker = await stageInstallInto(source, target);
+		expect(marker.kind).toBe("full");
+
+		// The staged set is the incoming truth — hash it before the hook.
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);
+		const excludedBefore = await fileHashes(target, [...target.excludedFiles.keys()]);
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+
+		// Every incoming item is byte-identical to the staged set.
+		const afterHashes = await fileHashes(target, INCOMING_ITEMS);
+		expect([...afterHashes.entries()].sort()).toEqual([...incomingHashes.entries()].sort());
+		// The rows are the source install's rows.
+		const rows = readRows(target.dbPath);
+		expect(rows.apiKey).toBe(API_KEYS.A);
+		expect(rows.characterName).toBe("Character-A");
+		expect(rows.messageContent).toBe("greeting from A");
+
+		// The local files not in the archive were moved ASIDE — never deleted —
+		// and the old install sits complete in the replaced folder.
+		const asideDirName = outcome.movedAsideDir;
+		if (asideDirName === null) throw new Error("applied outcome carries no replaced folder");
+		const asideDir = join(target.backupsDir, asideDirName);
+		expect(await isFile(join(asideDir, "characters", "b-only.json"))).toBe(true);
+		expect(await exists(join(target.dataDir, "characters", "b-only.json"))).toBe(false);
+		const oldRows = readRows(join(asideDir, SNAPSHOT_ARCHIVE_NAME));
+		expect(oldRows.apiKey).toBe(API_KEYS.B);
+		for (const [relativePath, bytes] of target.files) {
+			const asideBytes = new Uint8Array(await readFile(join(asideDir, ...relativePath.split("/"))));
+			expect(Buffer.from(asideBytes).equals(Buffer.from(bytes))).toBe(true);
+		}
+
+		// Excluded paths were never touched; the restore point stayed.
+		expect(await fileHashes(target, [...target.excludedFiles.keys()])).toEqual(excludedBefore);
+		expect(await isFile(join(target.backupsDir, marker.restorePoint))).toBe(true);
+
+		// Success cleanup: marker gone, staged extraction gone, result says ok.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect(await exists(extractionDir)).toBe(false);
+		const result = await readResult(target);
+		expect(result.status).toBe("applied");
+		expect(result.mode).toBe("replace");
+		expect(result.nonce).toBe(marker.nonce);
+		expect(result.restorePoint).toBe(marker.restorePoint);
+		expect(result.reason).toBeNull();
+		expect(result.movedAsideDir).toBe(outcome.movedAsideDir);
+		expect(result.appliedCount).toBe(INCOMING_ITEMS.length);
+	});
+
+	it("a failure mid-swap on a later item rolls everything back and records the reason", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const marker = await stageInstallInto(source, target);
+		const restorePointPath = join(target.backupsDir, marker.restorePoint);
+		const restorePointBefore = sha(new Uint8Array(await readFile(restorePointPath)));
+		const filesBefore = await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()]);
+		const excludedBefore = await fileHashes(target, [...target.excludedFiles.keys()]);
+		const asideDirName = `replaced-${FIXED_STAMP}`;
+		const asideOfSecondItem = join(target.backupsDir, asideDirName, "characters", "deep", "note.json");
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(
+			await runHook(target, {
+				now: () => FIXED_NOW,
+				rename: async (from, to) => {
+					if (to === asideOfSecondItem) throw new Error("injected rename failure on a later item");
+					// A REAL rename for every other destination: the byte moves
+					// under this test are the hook's actual renames, so the
+					// rollback's renames are exercised against real moved bytes.
+					await rename(from, to);
+				},
+			}),
+			"rolled-back",
+		);
+		// The outcome's `reason` is the stable code; the injected message is
+		// the detail the status route surfaces.
+		expect(outcome.reason).toBe("swap_failed");
+		expect(outcome.detail).toContain("injected rename failure");
+
+		// The old install is whole again: every included file back with its own
+		// bytes (the extras the walk never reached included), rows are B's.
+		expect(await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()])).toEqual(filesBefore);
+		expect(await fileHashes(target, [...target.excludedFiles.keys()])).toEqual(excludedBefore);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
+		// The restore point is intact — the rollback source the contract names.
+		expect(sha(new Uint8Array(await readFile(restorePointPath)))).toBe(restorePointBefore);
+		// Nothing of the failed attempt lingers: marker, staged extraction and
+		// the emptied replaced folder are gone; the result records the failure.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(false);
+		expect(await exists(join(target.backupsDir, asideDirName))).toBe(false);
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.reason).toBe("swap_failed");
+		expect(result.detail).toContain("injected rename failure");
+		expect(result.restorePoint).toBe(marker.restorePoint);
+	});
+
+	it("a simulated crash between items — the hook called again brings the install to one whole state", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		// The staged set is the incoming truth — captured before the crash
+		// state consumes parts of it.
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);
+		// The crash state after item 1 of the sorted set completed: its old
+		// bytes aside, its new bytes in place, the journal recording it.
+		const asideDirName = `replaced-${FIXED_STAMP}`;
+		const asideDir = join(target.backupsDir, asideDirName);
+		await mkdir(join(asideDir, "assets"), { recursive: true });
+		await rename(join(target.dataDir, "assets", "avatar.png"), join(asideDir, "assets", "avatar.png"));
+		await rename(
+			join(target.dataDir, ...marker.extractionDir.split("/"), "assets", "avatar.png"),
+			join(target.dataDir, "assets", "avatar.png"),
+		);
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: asideDirName,
+			journal: [{ path: "assets/avatar.png", kind: "swapped" }],
+		});
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = await runHook(target, { now: () => FIXED_NOW });
+		expect(outcome.status).toBe("applied");
+
+		// One whole state — the NEW one: every incoming item in place.
+		expect([...(await fileHashes(target, INCOMING_ITEMS)).entries()].sort()).toEqual([...incomingHashes.entries()].sort());
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a crash mid-item (moved aside, not yet in place) resumes without a second move-aside", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const asideDirName = `replaced-${FIXED_STAMP}`;
+		const asideDir = join(target.backupsDir, asideDirName);
+		await mkdir(join(asideDir, "assets"), { recursive: true });
+		await rename(join(target.dataDir, "assets", "avatar.png"), join(asideDir, "assets", "avatar.png"));
+		await writeMarker(target.dataDir, target.backupsDir, { ...marker, staged: [...INCOMING_ITEMS], replacedDir: asideDirName, journal: [] });
+		// The staged bytes are the incoming truth — captured before the hook
+		// (success removes the extraction).
+		const stagedBytes = new Uint8Array(
+			await readFile(join(target.dataDir, ...marker.extractionDir.split("/"), "assets", "avatar.png")),
+		);
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = await runHook(target, { now: () => FIXED_NOW });
+		expect(outcome.status).toBe("applied");
+
+		// The staged bytes are in place and B's original bytes sit aside.
+		const inPlace = new Uint8Array(await readFile(join(target.dataDir, "assets", "avatar.png")));
+		expect(Buffer.from(inPlace).equals(Buffer.from(stagedBytes))).toBe(true);
+		const asideBytes = new Uint8Array(await readFile(join(asideDir, "assets", "avatar.png")));
+		expect(Buffer.from(asideBytes).equals(Buffer.from(target.files.get("assets/avatar.png") as Uint8Array))).toBe(true);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+	});
+
+	it("a crash between the in-place rename and the journal write resumes from file existence, not the journal", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const asideDirName = `replaced-${FIXED_STAMP}`;
+		const asideDir = join(target.backupsDir, asideDirName);
+		await mkdir(join(asideDir, "assets"), { recursive: true });
+		await rename(join(target.dataDir, "assets", "avatar.png"), join(asideDir, "assets", "avatar.png"));
+		await rename(
+			join(target.dataDir, ...marker.extractionDir.split("/"), "assets", "avatar.png"),
+			join(target.dataDir, "assets", "avatar.png"),
+		);
+		// The journal never recorded the item — the crash window the atomic
+		// marker write cannot close. Existence checks must finish the job.
+		await writeMarker(target.dataDir, target.backupsDir, { ...marker, staged: [...INCOMING_ITEMS], replacedDir: asideDirName, journal: [] });
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = await runHook(target, { now: () => FIXED_NOW });
+		expect(outcome.status).toBe("applied");
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a db-only archive swaps the DB alone and leaves every data file as it is", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		// The db-only archive is BR-3b's real product.
+		const auto = await runAutomaticBackup({
+			dataDir: source.dataDir,
+			dbPath: source.dbPath,
+			enabled: true,
+			keepCount: 5,
+			vtVersion: VT_VERSION,
+			log: () => {},
+		});
+		expect(auto.status).toBe("written");
+		if (auto.status !== "written") throw new Error("unreachable");
+		const uploadId = randomUUID();
+		await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
+		await copyFile(auto.archivePath, stagedUploadArchivePath(target.dataDir, uploadId));
+		await stageReplaceRestore({
+			uploadId,
+			dataDir: target.dataDir,
+			dbPath: target.dbPath,
+			mode: "replace",
+			vtVersion: VT_VERSION,
+			readRunningMigrationJournal: target.readRunningMigrationJournal,
+			log: () => {},
+		});
+		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+		expect(marker.kind).toBe("db-only");
+		const filesBefore = await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()]);
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("applied");
+
+		// The DB is the auto backup's (keys included, traces excluded).
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		// Every data file — extras included — untouched: db-only replaces the
+		// DB alone.
+		expect(await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()])).toEqual(filesBefore);
+		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
+		expect(await readResult(target).then((r) => r.status)).toBe("applied");
+	});
+
+	it("with no marker the hook is a no-op that writes nothing", async () => {
+		const install = await makeInstall("A");
+		const backupsBefore = (await readdir(install.backupsDir)).sort();
+		const filesBefore = await fileHashes(install, [...install.files.keys()]);
+
+		const outcome = await runHook(install);
+		expect(outcome.status).toBe("no-marker");
+		expect(await exists(pendingRestoreResultPath(install.dataDir))).toBe(false);
+		expect((await readdir(install.backupsDir)).sort()).toEqual(backupsBefore);
+		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
+	});
+
+	it("a corrupt marker is refused, recorded, and KEPT — it may name a half-finished swap", async () => {
+		const install = await makeInstall("A");
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), "{ this is not json", "utf-8");
+		const filesBefore = await fileHashes(install, [...install.files.keys()]);
+
+		const outcome = await runHook(install);
+		expect(outcome.status).toBe("failed");
+		if (outcome.status !== "failed") throw new Error("unreachable");
+		expect(outcome.reason).toBe("corrupt_marker");
+		const result = await readResult(install);
+		expect(result.status).toBe("failed");
+		expect(result.reason).toBe("corrupt_marker");
+		// The hook cannot tell whether the swap began, so it never abandons a
+		// marker it cannot read — the next start refuses again (loudly) instead
+		// of silently orphaning a possibly half-replaced install.
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
+		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
+	});
+
+	it("a marker from a newer Vibe Tavern is refused and kept for that newer VT", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		await writeFile(
+			pendingRestoreMarkerPath(target.dataDir),
+			JSON.stringify({ ...marker, markerVersion: 2 }),
+			"utf-8",
+		);
+
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("failed");
+		if (outcome.status !== "failed") throw new Error("unreachable");
+		expect(outcome.reason).toBe("unsupported_marker_version");
+		// This build must never destroy a marker it does not understand.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		const result = await readResult(target);
+		expect(result.reason).toBe("unsupported_marker_version");
+	});
+
+	it("a legacy data-dir zip swaps through the marker's root prefix and pins the full kind", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		// Build the legacy zip from a real backup run's bytes (the DB must pass
+		// the validator's integrity check): extract A's archive, re-zip a
+		// subset under one top-level folder, no manifest.
+		const uploadId = randomUUID();
+		await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
+		const archivePath = join(source.dataRoot, "legacy-source.vtbackup");
+		const created = await createVtBackup({
+			dataDir: source.dataDir,
+			dbPath: source.dbPath,
+			vtVersion: VT_VERSION,
+			secretsIncluded: true,
+			tracesIncluded: true,
+		});
+		await writeArchiveToFile(created.archive, archivePath);
+		const extractRoot = join(source.dataRoot, "legacy-extract");
+		await extractArchive(archivePath, extractRoot);
+		const legacyBytes = new Uint8Array(await readFile(join(extractRoot, SNAPSHOT_ARCHIVE_NAME)));
+		const legacy = zipSync({
+			"data/vibe-tavern.db": legacyBytes,
+			"data/characters/legacy-file.json": utf8('{"legacy":true}'),
+		});
+		await writeFile(stagedUploadArchivePath(target.dataDir, uploadId), legacy);
+		await stageReplaceRestore({
+			uploadId,
+			dataDir: target.dataDir,
+			dbPath: target.dbPath,
+			mode: "replace",
+			vtVersion: VT_VERSION,
+			readRunningMigrationJournal: target.readRunningMigrationJournal,
+			log: () => {},
+		});
+		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+		// No manifest → the full replace-everything semantics, root prefix set.
+		expect(marker.kind).toBe("full");
+		expect(marker.rootPrefix).toBe("data");
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+
+		// The zip's file arrived through the prefix strip; the DB is A's.
+		expect(await isFile(join(target.dataDir, "characters", "legacy-file.json"))).toBe(true);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		// B's files were not in the legacy zip — moved aside, never deleted.
+		expect(await exists(join(target.dataDir, "characters", "mira.json"))).toBe(false);
+		const asideDirName = outcome.movedAsideDir;
+		if (asideDirName === null) throw new Error("applied outcome carries no replaced folder");
+		const asideDir = join(target.backupsDir, asideDirName);
+		expect(await isFile(join(asideDir, "characters", "mira.json"))).toBe(true);
+	});
+
+	it("a live DB under a non-default name inside the data dir is never an extra (VIBE_TAVERN_DB_PATH)", async () => {
+		const source = await makeInstall("A");
+		// The documented override (resolveDbPath honours VIBE_TAVERN_DB_PATH)
+		// can point INSIDE the data dir under a non-default name — the
+		// inventory's DB exclusions name only the default, so the hook must
+		// exclude its OWN dbPath (plus sidecars) from the extras walk.
+		const target = await makeInstall("B", new Map(), { dbName: "vt-custom.db" });
+		await stageInstallInto(source, target);
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+
+		// The restored DB sits at the CUSTOM live path with the source's rows.
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		const asideDirName = outcome.movedAsideDir;
+		if (asideDirName === null) throw new Error("applied outcome carries no replaced folder");
+		const asideDir = join(target.backupsDir, asideDirName);
+		// The old DB moved aside under the canonical snapshot name; the freshly
+		// swapped database was never treated as an extra, and neither were its
+		// sidecar-shaped neighbours.
+		expect(await isFile(join(asideDir, SNAPSHOT_ARCHIVE_NAME))).toBe(true);
+		expect(await exists(join(asideDir, "vt-custom.db"))).toBe(false);
+		expect(await exists(join(asideDir, "vt-custom.db-wal"))).toBe(false);
+		expect(await exists(join(asideDir, "vt-custom.db-shm"))).toBe(false);
+		expect(await isFile(join(target.dataDir, "vt-custom.db"))).toBe(true);
+		expect(await readResult(target).then((r) => r.status)).toBe("applied");
+	});
+
+	it("a crash window on a FRESH item (no local file, no aside copy) resumes to one whole state", async () => {
+		const source = await makeInstall("A", new Map([["summaries/fresh-note.json", utf8('{"fresh":true}')]]));
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const stagedItems = [...INCOMING_ITEMS, "summaries/fresh-note.json"].sort();
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);
+		// The crash state for a fresh item: its staged copy was renamed into
+		// place — the ONLY renames a fresh item gets, there is no aside copy —
+		// and the journal write was lost. The marker still carries the
+		// persisted staged set and the replaced folder name.
+		const asideDirName = `replaced-${FIXED_STAMP}`;
+		const asideDir = join(target.backupsDir, asideDirName);
+		await mkdir(join(asideDir, "summaries"), { recursive: true });
+		// The real into-place rename creates the target's parent first.
+		await mkdir(join(target.dataDir, "summaries"), { recursive: true });
+		await rename(join(extractionDir, "summaries", "fresh-note.json"), join(target.dataDir, "summaries", "fresh-note.json"));
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			staged: stagedItems,
+			replacedDir: asideDirName,
+			journal: [],
+		});
+
+		await closeAllDbs();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+
+		// One whole state — the NEW one: the fresh file in place with the
+		// staged bytes (never misread as a damaged staged set, never rolled
+		// back), every other incoming item swapped, the fresh file never in
+		// the replaced folder.
+		expect([...(await fileHashes(target, INCOMING_ITEMS)).entries()].sort()).toEqual([...incomingHashes.entries()].sort());
+		expect(await readFile(join(target.dataDir, "summaries", "fresh-note.json"), "utf-8")).toBe('{"fresh":true}');
+		expect(await exists(join(asideDir, "summaries", "fresh-note.json"))).toBe(false);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+});

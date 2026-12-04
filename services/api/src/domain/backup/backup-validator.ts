@@ -163,8 +163,11 @@ function namesMatchOnThisFilesystem(a: string, b: string): boolean {
 	return FILESYSTEM_IS_CASE_INSENSITIVE ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-/** Regular files under `root`, as forward-slash relative paths. */
-async function walkFiles(root: string): Promise<string[]> {
+/** Regular files under `root`, as forward-slash relative paths (per-directory
+ *  sorted). Exported for the replace-restore swap (BR-6/B), which enumerates
+ *  the staged set with the same walk the validator's checks use — never a
+ *  second walker. */
+export async function walkFiles(root: string): Promise<string[]> {
 	const files: string[] = [];
 	async function walk(prefix: string): Promise<void> {
 		const dirents = await readdir(join(root, ...prefix.split("/").filter(Boolean)), { withFileTypes: true });

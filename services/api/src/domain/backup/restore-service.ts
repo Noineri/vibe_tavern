@@ -69,6 +69,7 @@ import { createVtBackup } from "./backup-service.js";
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
 import { backupTimestamp, writeArchiveToFile, type AutoBackupLog } from "./auto-backup-service.js";
+import type { BackupManifestKind } from "./backup-manifest.js";
 import { conflict, internal, validation } from "../../shared/errors.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -104,6 +105,11 @@ export interface PendingRestoreMarker {
 	/** Bumped when the marker's shape changes meaningfully. */
 	readonly markerVersion: 1;
 	readonly mode: ReplaceRestoreMode;
+	/** The staged archive's kind — the db-only contract: the hook swaps the
+	 *  DB alone and leaves every data file as it is. Absent on markers written
+	 *  before this field existed; such markers predate any release and are
+	 *  treated as `full`. */
+	readonly kind?: BackupManifestKind;
 	/** The staged upload the extraction belongs to (diagnostics; the hook
 	 *  works from `extractionDir`). */
 	readonly uploadId: string;
@@ -120,6 +126,28 @@ export interface PendingRestoreMarker {
 	readonly nonce: string;
 	/** When the staging completed (ISO UTC). */
 	readonly stagedAt: string;
+	/** The moved-aside folder's NAME under `<dataDir>/backups/` — present once
+	 *  the swap has begun; the hook persists it before the first move so a
+	 *  crash mid-swap resumes into the same folder. */
+	readonly replacedDir?: string;
+	/** The staged item list, persisted before the first move alongside the
+	 *  folder name: once items start moving into place their extraction
+	 *  copies are consumed, so the item and extras walks of a resumed run
+	 *  must read the ORIGINAL set from here, never the current extraction. */
+	readonly staged?: readonly string[];
+	/** The swap journal — present once the swap has begun: each item recorded
+	 *  as it completes, so the next start resumes or rolls back from here. */
+	readonly journal?: readonly PendingRestoreJournalEntry[];
+}
+
+/** One completed item of a running swap, as the journal records it. */
+export interface PendingRestoreJournalEntry {
+	/** Data-dir-relative path with forward slashes. */
+	readonly path: string;
+	/** `swapped` — the staged content is in place, the old content aside;
+	 *  `moved-aside` — a local extra moved aside (nothing moved into its
+	 *  place). */
+	readonly kind: "swapped" | "moved-aside";
 }
 
 export interface StageReplaceRestoreInput {
@@ -238,6 +266,11 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	const marker: PendingRestoreMarker = {
 		markerVersion: 1,
 		mode: input.mode,
+		// The db-only contract travels with the marker: the startup hook swaps
+		// the DB alone for a db-only archive and moves extras aside only for a
+		// full one. A legacy zip has no manifest — it IS the whole data dir, so
+		// the full semantics.
+		kind: validated.manifest === null ? "full" : validated.manifest.kind,
 		uploadId: input.uploadId,
 		extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
 		rootPrefix: validated.rootPrefix,
@@ -329,6 +362,13 @@ async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
 
 // ─── Retention ───────────────────────────────────────────────────────────────
 
+/** True when this whole name is one of THIS unit's restore-point files —
+ *  exported for the startup hook's marker gate, which reuses the one
+ *  pattern instead of restating it. */
+export function isRestorePointName(name: string): boolean {
+	return RESTORE_POINT_NAME_PATTERN.test(name);
+}
+
 /** Parse THIS unit's own name pattern; null for anything else. */
 function parseRestorePointTimestamp(name: string): number | null {
 	const match = RESTORE_POINT_NAME_PATTERN.exec(name);
@@ -397,8 +437,12 @@ function dataDirRelativePath(dataDir: string, absolutePath: string): string {
 /**
  * Write the pending marker under a `.tmp-` name and rename it into place —
  * a crash mid-write can never leave a plausible marker.
+ *
+ * Exported for the startup hook (BR-6/B), which rewrites the marker as the
+ * swap progresses (the journal entries) through the same atomic write —
+ * never a second marker writer.
  */
-async function writeMarker(dataDir: string, backupsDir: string, marker: PendingRestoreMarker): Promise<void> {
+export async function writeMarker(dataDir: string, backupsDir: string, marker: PendingRestoreMarker): Promise<void> {
 	const tempMarkerPath = join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`);
 	await Bun.write(tempMarkerPath, `${JSON.stringify(marker, null, 2)}\n`);
 	await rename(tempMarkerPath, pendingRestoreMarkerPath(dataDir));

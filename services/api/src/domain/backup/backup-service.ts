@@ -147,7 +147,14 @@ interface WalkedDataDir {
 	readonly skippedEntries: readonly BackupManifestSkippedEntry[];
 }
 
-async function walkDataDir(dataDir: string): Promise<WalkedDataDir> {
+/**
+ * Walk the data dir with the ONE exclusion-aware derivation: included files
+ * (forward-slash relative paths, per-directory sorted) plus every skipped
+ * link/non-regular entry. Exported for the replace-restore swap (BR-6/B),
+ * whose moved-aside walk must consult exactly this exclusion list — never a
+ * second walker.
+ */
+export async function walkDataDir(dataDir: string): Promise<WalkedDataDir> {
 	const files: string[] = [];
 	const skippedEntries: BackupManifestSkippedEntry[] = [];
 	async function walk(relativeSegments: readonly string[]): Promise<void> {
