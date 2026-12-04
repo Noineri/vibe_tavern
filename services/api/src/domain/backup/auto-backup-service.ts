@@ -37,6 +37,10 @@
  * touches a `.tmp-` file, the updater's `pre-update-*.db` snapshots, a
  * future `pre-restore-*` archive (BR-6's), a subdirectory, or anything
  * outside `backups/`.
+ *
+ * forks: 1 — services/api/src/domain/backup/restore-service.ts
+ * (retainRestorePoints: the same whole-name-pattern retention, this unit's
+ * own `pre-restore-*` pattern).
  */
 
 import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
@@ -107,7 +111,14 @@ export type AutoBackupOutcome =
  */
 let inFlight = false;
 
-function backupTimestamp(date: Date): string {
+/**
+ * The one archive-name timestamp discipline: ISO UTC with `:` and `.` folded
+ * to `-`, so every archive name in `backups/` is filesystem-safe and sorts
+ * chronologically. Exported for the replace-restore staging (BR-6), whose
+ * `pre-restore-<timestamp>` names ride the same discipline — never a second
+ * formatter.
+ */
+export function backupTimestamp(date: Date): string {
 	return date.toISOString().replace(/[:.]/g, "-");
 }
 
@@ -231,8 +242,11 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
  * half-open file is closed and the reader cancelled (the pump's cancel is
  * its cleanup — it removes the temp snapshot whether or not the stream ever
  * pulled) before the error propagates to the caller's cleanup.
+ *
+ * Exported for the replace-restore staging (BR-6), which writes its
+ * restore-point archive through the same writer — never a forked writer.
  */
-async function writeArchiveToFile(archive: ReadableStream<Uint8Array>, destination: string): Promise<void> {
+export async function writeArchiveToFile(archive: ReadableStream<Uint8Array>, destination: string): Promise<void> {
 	const reader = archive.getReader();
 	let handle: FileHandle | null = null;
 	try {

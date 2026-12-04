@@ -1,0 +1,405 @@
+/**
+ * Replace-restore staging — the restore point and the pending marker
+ * (DATA_BACKUP_RESTORE_PLAN BR-6, wave 4; the unit lands as four commits,
+ * this is the staging commit).
+ *
+ * A replace restore (the user's «replace everything» choice, BR-10's i18n
+ * copy) never touches live data while the server runs. This module
+ * runs during a request and only ever writes inside the data dir's
+ * already-excluded `backups/` tree; the live database is opened READ-ONLY at
+ * most (inside the shared snapshot core). The swap itself belongs to the
+ * NEXT start — a pending-restore hook that runs before any DB connection
+ * opens, landing in the startup wiring (a later commit of this unit).
+ *
+ * The order, per the wave text:
+ *   1. validate — the incoming staged upload is validated IN FULL by BR-5's
+ *      validator before anything is written: a refused archive must never
+ *      cost the user a restore point, and a failed validation writes nothing
+ *      at all. The validator's staging-layout guard is also what refuses an
+ *      untrusted upload id before any path is built from it (the id travels
+ *      from the wire).
+ *   2. the restore point — the CURRENT state, COMPLETE: the DB with secrets
+ *      INCLUDED and traces INCLUDED plus every included data-dir file. It
+ *      exists to lose nothing. Built by the landed create pipeline
+ *      (`createVtBackup` with both checkboxes forced on — snapshot, no
+ *      scrubbing, data-dir walk, shared pack pump), consumed by the landed
+ *      writer (`writeArchiveToFile`) — never a forked writer.
+ *   3. verified readable — the restore point is only a backup once BR-5's
+ *      validator can read it back: every checksum, `PRAGMA integrity_check`,
+ *      the schema comparison. The archive is written exactly where that
+ *      validator accepts archives — inside BR-4's staging tree (its layout
+ *      guard only ever extracts where the start-up sweep reaches) — verified
+ *      IN PLACE, and only then renamed to its final
+ *      `pre-restore-<timestamp>.vtbackup` name directly in `backups/`.
+ *      Write-verify-rename: no copy of the archive is ever made, and a crash
+ *      before the rename leaves only a staging directory the sweep removes.
+ *   4. retention — only after the complete, verified write (the BR-3b
+ *      order): the newest `RESTORE_POINT_KEEP_COUNT` restore points remain,
+ *      oldest first; the only files this module ever deletes are files
+ *      DIRECTLY in `backups/` whose WHOLE name matches the restore-point
+ *      pattern — never a subdirectory, never a `.tmp-` file, never the
+ *      automatic `auto-*.vtbackup` archives, never the updater's
+ *      `pre-update-*.db`, never anything outside `backups/`.
+ *   5. the marker, written LAST — a marker without a verified restore point
+ *      would send the next start into a swap it could not roll back. Written
+ *      under a `.tmp-` name and renamed into place, so a crash mid-write can
+ *      never leave a plausible marker. The startup hook (the swap commit)
+ *      reads it before any DB connection opens; with no marker the hook is a
+ *      no-op.
+ *
+ * A marker that already exists is overwritten: the last staging intent wins.
+ * The superseded intent's staged extraction dies in BR-4's start-up sweep,
+ * and both intents' restore points are complete restore points of the same
+ * live state, so nothing is lost — retention's job, not the marker's.
+ *
+ * One staging at a time: a second concurrent call (a double-click on the
+ * replace action) is a named Conflict refusal, never two stagings writing
+ * markers past each other (the `runAutomaticBackup` single-flight idiom, in
+ * its request-path form: the refusal reaches the client).
+ *
+ * Failure contract: the validator's refusals propagate as their named
+ * `DomainError`s (the route maps them); any staging-phase failure removes
+ * the module's own verify directory and propagates — nothing half-written
+ * survives outside `backups/staging/`, and no marker is written.
+ */
+
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
+import { createVtBackup } from "./backup-service.js";
+import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
+import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
+import { backupTimestamp, writeArchiveToFile, type AutoBackupLog } from "./auto-backup-service.js";
+import { conflict, internal, validation } from "../../shared/errors.js";
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+/**
+ * How many restore points retention keeps. The plan's own agent proposal
+ * (2026-09-30, shown to the owner without objection) — awaiting user
+ * verification, like the automatic-backup defaults.
+ */
+export const RESTORE_POINT_KEEP_COUNT = 3;
+
+/** The pending marker's file name, directly in `<dataDir>/backups/`. */
+export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
+
+/**
+ * The whole-name pattern of THIS unit's own files — the only names retention
+ * may ever delete. The timestamp is ISO UTC with BR-3's separators (`:` and
+ * `.` → `-`), so the names sort chronologically.
+ */
+const RESTORE_POINT_NAME_PATTERN = /^pre-restore-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.vtbackup$/;
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+/**
+ * How the staged set is applied at the next start. `replace` is this unit;
+ * merge is BR-8's and widens this union additively (the seam both the
+ * marker and the startup hook read).
+ */
+export type ReplaceRestoreMode = "replace";
+
+/** The pending-restore marker the startup hook consumes. */
+export interface PendingRestoreMarker {
+	/** Bumped when the marker's shape changes meaningfully. */
+	readonly markerVersion: 1;
+	readonly mode: ReplaceRestoreMode;
+	/** The staged upload the extraction belongs to (diagnostics; the hook
+	 *  works from `extractionDir`). */
+	readonly uploadId: string;
+	/** The staged extraction directory, data-dir-relative with forward
+	 *  slashes — `<dataDir>/backups/staging/<uploadId>/extracted/`. */
+	readonly extractionDir: string;
+	/** The data-dir root inside the extraction dir: "" for manifest archives,
+	 *  the single top-level folder for a legacy data-dir zip. */
+	readonly rootPrefix: string;
+	/** The restore point's file NAME, directly in `<dataDir>/backups/` — the
+	 *  rollback source when the swap fails. */
+	readonly restorePoint: string;
+	/** Random value tying this marker to one staging attempt. */
+	readonly nonce: string;
+	/** When the staging completed (ISO UTC). */
+	readonly stagedAt: string;
+}
+
+export interface StageReplaceRestoreInput {
+	/** The staged upload id (from the wire; the validator's layout guard
+	 *  refuses anything that is not a direct staging child). */
+	readonly uploadId: string;
+	/** The install's data directory. */
+	readonly dataDir: string;
+	/**
+	 * The live SQLite database file path, resolved by the caller from the
+	 * runtime seam that opened the store (`VIBE_TAVERN_DB_PATH` honoured
+	 * there) — never recomputed here.
+	 */
+	readonly dbPath: string;
+	/** The restore mode the user chose. Only `replace` exists so far. */
+	readonly mode: ReplaceRestoreMode;
+	/** The running VT version for the restore point's manifest (updater seam). */
+	readonly vtVersion: string;
+	/** The running install's journal reader (the adapter's seam, as in BR-5). */
+	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	/** Clock, injectable for tests; defaults to the wall clock. */
+	readonly now?: () => Date;
+	/** Injected logger — the route's wiring owns the console. */
+	readonly log: AutoBackupLog;
+}
+
+/** What the restore route answers when the staging completed. */
+export interface StagedReplaceRestore {
+	/** The restart requirement the UI turns into the non-dismissable
+	 *  restart notice (BR-10's i18n copy). */
+	readonly restartRequired: true;
+	readonly mode: ReplaceRestoreMode;
+	/** The restore point's file name, directly in `<dataDir>/backups/`. */
+	readonly restorePointName: string;
+	/** The marker's nonce (ties the answer to one staging attempt). */
+	readonly nonce: string;
+	/** Restore-point names retention removed, oldest first. */
+	readonly removedByRetention: readonly string[];
+}
+
+// ─── Paths ───────────────────────────────────────────────────────────────────
+
+/** The pending marker's absolute path for this install. */
+export function pendingRestoreMarkerPath(dataDir: string): string {
+	return join(dataDir, "backups", PENDING_RESTORE_MARKER_NAME);
+}
+
+/** The single-flight marker — see the module doc. Module-scoped on purpose:
+ *  the unit has exactly one caller per process (the restore route), and the
+ *  check-and-set must run before the first await so a second call in the
+ *  same tick deterministically sees it. */
+let stagingInFlight = false;
+
+// ─── The staging ─────────────────────────────────────────────────────────────
+
+/**
+ * Stage one replace restore: validate the incoming upload, write and verify
+ * the restore point, apply retention, write the marker last. Returns what
+ * the route answers (`restartRequired: true`) — the swap itself happens at
+ * the next start, out of this module.
+ */
+export async function stageReplaceRestore(input: StageReplaceRestoreInput): Promise<StagedReplaceRestore> {
+	// The seam BR-8 widens: a mode the hook does not implement must never
+	// reach the marker (the type narrows this at compile time; the value
+	// arrives from the wire, so the boundary carries its own gate).
+	if (input.mode !== "replace") {
+		throw validation("This Vibe Tavern build only stages the replace restore mode.", {
+			reason: "unsupported_restore_mode",
+			mode: input.mode,
+		});
+	}
+	if (stagingInFlight) {
+		throw conflict("A replace-restore staging is already in progress.", { reason: "staging_in_progress" });
+	}
+	stagingInFlight = true;
+	try {
+		return await stageChecked(input);
+	} finally {
+		stagingInFlight = false;
+	}
+}
+
+async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedReplaceRestore> {
+	const now = input.now ?? (() => new Date());
+	const createdAt = now();
+	const dataDir = resolve(input.dataDir);
+	const dbPath = resolve(input.dbPath);
+	const backupsDir = join(dataDir, "backups");
+	const stagingRoot = backupStagingRoot(dataDir);
+
+	// 1. The incoming archive, validated IN FULL before anything is written.
+	const validated = await validateStagedBackup({
+		archivePath: stagedUploadArchivePath(dataDir, input.uploadId),
+		stagingRoot,
+		dataDir,
+		readRunningMigrationJournal: input.readRunningMigrationJournal,
+	});
+
+	// 2–3. The restore point: complete, verified readable, renamed into place.
+	const restorePointName = await writeRestorePoint({
+		dataDir,
+		dbPath,
+		backupsDir,
+		stagingRoot,
+		createdAt,
+		vtVersion: input.vtVersion,
+		readRunningMigrationJournal: input.readRunningMigrationJournal,
+		now,
+	});
+
+	// 4. Retention — only after the complete, verified write.
+	const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
+
+	// 5. The marker, written LAST.
+	const nonce = crypto.randomUUID();
+	const marker: PendingRestoreMarker = {
+		markerVersion: 1,
+		mode: input.mode,
+		uploadId: input.uploadId,
+		extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
+		rootPrefix: validated.rootPrefix,
+		restorePoint: restorePointName,
+		nonce,
+		stagedAt: createdAt.toISOString(),
+	};
+	await writeMarker(dataDir, backupsDir, marker);
+
+	input.log(
+		`[backup] replace-restore staged: incoming upload ${input.uploadId}, restore point ${restorePointName} (retention removed ${removedByRetention.length})`,
+	);
+	return { restartRequired: true, mode: input.mode, restorePointName, nonce, removedByRetention };
+}
+
+// ─── The restore point ───────────────────────────────────────────────────────
+
+interface RestorePointDeps {
+	readonly dataDir: string;
+	readonly dbPath: string;
+	readonly backupsDir: string;
+	readonly stagingRoot: string;
+	readonly createdAt: Date;
+	readonly vtVersion: string;
+	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	readonly now: () => Date;
+}
+
+/**
+ * Write the COMPLETE restore point of the current state: snapshot → no
+ * scrubbing (keys and traces included) → data-dir walk → pack pump, through
+ * the landed create pipeline; verified readable by BR-5's validator in the
+ * staging tree; renamed to `pre-restore-<timestamp>.vtbackup` only when
+ * verified. Any failure removes the verify directory and propagates — the
+ * pump's own exit paths remove its temp snapshot.
+ */
+async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
+	const stamp = backupTimestamp(deps.createdAt);
+	const restorePointName = `pre-restore-${stamp}.vtbackup`;
+	const finalPath = join(deps.backupsDir, restorePointName);
+	if (await stat(finalPath).then(
+		() => true,
+		() => false,
+	)) {
+		// An existing file is never overwritten (the stamps are unique per
+		// millisecond, so a collision means two stagings raced the same tick —
+		// the single-flight lock above makes that unreachable in production).
+		throw new Error(`a restore point named ${restorePointName} already exists`);
+	}
+	// The verify directory is a server-generated UUID staging dir, so the
+	// archive sits exactly where BR-5's validator accepts archives (its layout
+	// guard only ever extracts inside BR-4's sweep reach).
+	const verifyDir = join(deps.stagingRoot, crypto.randomUUID());
+	await mkdir(verifyDir, { recursive: true });
+	const verifyArchivePath = join(verifyDir, STAGED_ARCHIVE_NAME);
+	try {
+		const created = await createVtBackup({
+			dataDir: deps.dataDir,
+			dbPath: deps.dbPath,
+			// COMPLETE: the restore point exists to lose nothing.
+			secretsIncluded: true,
+			tracesIncluded: true,
+			vtVersion: deps.vtVersion,
+			now: deps.now,
+		});
+		await writeArchiveToFile(created.archive, verifyArchivePath);
+		await validateStagedBackup({
+			archivePath: verifyArchivePath,
+			stagingRoot: deps.stagingRoot,
+			dataDir: deps.dataDir,
+			readRunningMigrationJournal: deps.readRunningMigrationJournal,
+		});
+		// The validator leaves the extraction on success — it was only the
+		// read-back proof. Remove it, then the archive earns its real name.
+		await rm(join(verifyDir, "extracted"), { recursive: true, force: true });
+		await rename(verifyArchivePath, finalPath);
+		return restorePointName;
+	} finally {
+		// Success or failure: nothing of the verify run may linger (best-effort
+		// — a failed removal here must not mask the original outcome; BR-4's
+		// start-up sweep is the safety net).
+		try {
+			await rm(verifyDir, { recursive: true, force: true });
+		} catch {
+			// The start-up sweep removes the directory later.
+		}
+	}
+}
+
+// ─── Retention ───────────────────────────────────────────────────────────────
+
+/** Parse THIS unit's own name pattern; null for anything else. */
+function parseRestorePointTimestamp(name: string): number | null {
+	const match = RESTORE_POINT_NAME_PATTERN.exec(name);
+	if (match === null) return null;
+	const [, year, month, day, hour, minute, second, ms] = match;
+	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+}
+
+/**
+ * Delete restore points, oldest first, until keepCount remain.
+ *
+ * fork #1 of services/api/src/domain/backup/auto-backup-service.ts
+ * (retainAutomaticBackups) — the same whole-name-pattern deletion contract,
+ * this unit's own pattern and log prefix. Only files DIRECTLY in backups/
+ * whose WHOLE name matches the restore-point pattern are ever considered —
+ * never a subdirectory, never a `.tmp-` file, never the automatic
+ * `auto-*.vtbackup` archives, never the updater's `pre-update-*.db`, never
+ * anything outside backups/. A per-file delete failure is logged and the
+ * walk continues — retention is best-effort after a complete, verified
+ * write.
+ */
+async function retainRestorePoints(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
+	const dirents = await readdir(backupsDir, { withFileTypes: true });
+	const restorePoints: Array<{ name: string; timestamp: number }> = [];
+	for (const dirent of dirents) {
+		if (!dirent.isFile()) continue;
+		const timestamp = parseRestorePointTimestamp(dirent.name);
+		if (timestamp !== null) restorePoints.push({ name: dirent.name, timestamp });
+	}
+	// Timestamps are unique within the pattern (same stamp = same name), so
+	// ordering by them is total; the fixed-width stamp also makes the lexical
+	// order the chronological one.
+	restorePoints.sort((a, b) => a.timestamp - b.timestamp);
+	const removed: string[] = [];
+	let excess = restorePoints.length - keepCount;
+	for (const restorePoint of restorePoints) {
+		if (excess <= 0) break;
+		excess -= 1;
+		try {
+			await rm(join(backupsDir, restorePoint.name), { force: true });
+			removed.push(restorePoint.name);
+		} catch (error) {
+			log(`[backup] restore-point retention could not remove ${restorePoint.name}`, error);
+		}
+	}
+	return removed;
+}
+
+// ─── The marker ──────────────────────────────────────────────────────────────
+
+/**
+ * The extraction directory as a data-dir-relative forward-slash path — the
+ * form the marker stores (a marker holding absolute paths would break if
+ * the data dir ever moves). The validator's layout guard has already forced
+ * the extraction inside the data dir; the guard below keeps that assumption
+ * explicit instead of silently producing a `../` path.
+ */
+function dataDirRelativePath(dataDir: string, absolutePath: string): string {
+	const relativePath = relative(dataDir, absolutePath).split(sep).join("/");
+	if (relativePath.length === 0 || relativePath.startsWith("..")) {
+		throw internal("The staged extraction directory is not inside the data directory.");
+	}
+	return relativePath;
+}
+
+/**
+ * Write the pending marker under a `.tmp-` name and rename it into place —
+ * a crash mid-write can never leave a plausible marker.
+ */
+async function writeMarker(dataDir: string, backupsDir: string, marker: PendingRestoreMarker): Promise<void> {
+	const tempMarkerPath = join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`);
+	await Bun.write(tempMarkerPath, `${JSON.stringify(marker, null, 2)}\n`);
+	await rename(tempMarkerPath, pendingRestoreMarkerPath(dataDir));
+}
