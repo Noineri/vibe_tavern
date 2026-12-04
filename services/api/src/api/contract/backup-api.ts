@@ -1,5 +1,6 @@
 import type {
   BackupCreateRequest,
+  BackupRestoreRequest,
   BackupUploadChunkRequest,
   BackupUploadCompleteRequest,
   BackupValidateRequest,
@@ -7,6 +8,8 @@ import type {
 import type { CreatedVtBackup } from "../../domain/backup/backup-service.js";
 import type { CompletedStagedUpload, StagedUploadProgress, StagedUploadStart } from "../../domain/backup/upload-staging.js";
 import type { ValidatedBackup } from "../../domain/backup/backup-validator.js";
+import type { StagedReplaceRestore } from "../../domain/backup/restore-service.js";
+import type { PendingRestoreResult } from "../../server/pending-restore.js";
 
 /**
  * The backup slice of the runtime API: the create-backup download (BR-3,
@@ -78,6 +81,38 @@ export type BackupValidated = ValidatedBackup;
  */
 export type BackupValidateInput = BackupValidateRequest;
 
+/**
+ * The replace-restore staging (BR-6, wave 4): WHICH validated upload to stage
+ * and the mode the user chose — the "replace everything" choice is
+ * `mode: "replace"`, the only value this build implements (the wire schema is
+ * a literal; the domain re-gates behind it, so a hostile value reaches its
+ * named `unsupported_restore_mode` rejection instead of a generic 400).
+ * Staging writes nothing live: the restore point, the marker and the staged
+ * set all land under the excluded backups/ tree, and the swap itself is the
+ * NEXT start's hook.
+ */
+export type BackupRestoreInput = BackupRestoreRequest;
+
+/**
+ * What the staging answers: `restartRequired: true` (the non-dismissable
+ * restart notice is BR-10's), the mode, the restore point's file name, the
+ * staging nonce, and the restore points retention removed — ALIASED from the
+ * staging module's own export (one source per shape). The route may expose
+ * the subset it answers with; the shape is this one.
+ */
+export type BackupRestoreStaged = StagedReplaceRestore;
+
+/**
+ * The last swap's recorded outcome (BR-6): what the start-up hook wrote to
+ * `backups/restore-result.json` — ok, or failed with its stable reason code
+ * (`swap_failed`, `recovery_incomplete`, or a gate refusal such as
+ * `corrupt_marker` / `unsupported_marker_version`) plus the human `detail` —
+ * ALIASED from the hook module's own export (one source per shape). Null when
+ * no outcome is recorded: no swap has ever run, or the file is unreadable
+ * (the next swap rewrites it) — the safe reading for a status display.
+ */
+export type BackupRestoreStatus = PendingRestoreResult | null;
+
 export interface BackupRuntimeApi {
   createBackup: (input: BackupCreateRequest) => Promise<BackupDownload>;
   /** Begin one staged upload; the id is generated server-side. */
@@ -104,4 +139,18 @@ export interface BackupRuntimeApi {
    * the user updates Vibe Tavern).
    */
   validateBackupUpload: (input: BackupValidateInput) => Promise<BackupValidated>;
+  /**
+   * Stage one validated upload for the replace-restore swap: validate the
+   * staged archive IN FULL again (a refused archive never costs the user a
+   * restore point), write and verify the COMPLETE restore point of the
+   * current state (secrets and traces included — it exists to lose nothing),
+   * apply its retention (the newest three), and write the pending-restore
+   * marker LAST. Nothing live is written; the live DB is opened read-only at
+   * most. Refusals carry the stable reasons documented on `validateBackupUpload`
+   * plus `unsupported_restore_mode` and `staging_in_progress` (BR-10's i18n
+   * keys).
+   */
+  restoreBackup: (input: BackupRestoreInput) => Promise<BackupRestoreStaged>;
+  /** Read the last swap's recorded outcome (see {@link BackupRestoreStatus}). */
+  readRestoreStatus: () => Promise<BackupRestoreStatus>;
 }

@@ -164,6 +164,44 @@ export function pendingRestoreResultPath(dataDir: string): string {
 	return join(dataDir, "backups", RESTORE_RESULT_NAME);
 }
 
+/**
+ * Read the last swap's recorded outcome, or null when there is none. The
+ * file is written atomically by the hook and read back by the status route
+ * through the adapter — this is the shape owner's parse, so no consumer
+ * re-derives it. Null covers every "nothing to show" case: the file absent
+ * (no swap ever ran), unparseable, or not a v1 result (external damage —
+ * the next swap rewrites it; the safe reading is "no recorded outcome").
+ */
+export async function readPendingRestoreResult(dataDir: string): Promise<PendingRestoreResult | null> {
+	const raw = await Bun.file(pendingRestoreResultPath(dataDir)).text().catch(() => null);
+	if (raw === null) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+	const record = parsed as Record<string, unknown>;
+	if (record["resultVersion"] !== RESULT_VERSION) return null;
+	if (record["status"] !== "applied" && record["status"] !== "rolled-back" && record["status"] !== "failed") return null;
+	// Field-by-field, never a blind cast: a hand-edited file with junk reads
+	// as nulls — a status display, not a data source.
+	const result: PendingRestoreResult = {
+		resultVersion: RESULT_VERSION,
+		status: record["status"],
+		mode: record["mode"] === "replace" ? "replace" : null,
+		nonce: typeof record["nonce"] === "string" ? record["nonce"] : null,
+		restorePoint: typeof record["restorePoint"] === "string" ? record["restorePoint"] : null,
+		reason: typeof record["reason"] === "string" ? record["reason"] : null,
+		detail: typeof record["detail"] === "string" ? record["detail"] : null,
+		movedAsideDir: typeof record["movedAsideDir"] === "string" ? record["movedAsideDir"] : null,
+		appliedCount: typeof record["appliedCount"] === "number" ? record["appliedCount"] : 0,
+		finishedAt: typeof record["finishedAt"] === "string" ? record["finishedAt"] : "",
+	};
+	return result;
+}
+
 // ─── Small helpers ───────────────────────────────────────────────────────────
 
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);

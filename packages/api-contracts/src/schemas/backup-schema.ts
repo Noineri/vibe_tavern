@@ -97,3 +97,35 @@ export const backupValidateRequestSchema = z
 
 /** Parsed validate body: the upload id as sent. */
 export type BackupValidateRequest = z.infer<typeof backupValidateRequestSchema>;
+
+// ─── BR-6: the replace-restore staging request ───────────────────────────────
+// DATA_BACKUP_RESTORE_PLAN wave 4. Staging happens while the server runs and
+// writes nothing live: the restore point, the marker and the staged set all
+// live under the excluded backups/ tree; the swap itself is the NEXT start's
+// hook, before any DB connection opens.
+
+/**
+ * POST the staging of one VALIDATED upload for the replace-restore swap: the
+ * body names WHICH validated upload and the mode the user chose — the
+ * "replace everything" choice is `mode: "replace"`, the only value this
+ * build implements (merge is BR-8's and widens the literal additively). The
+ * domain re-gates the mode behind the schema (two-layer precedent: a wire
+ * 400 would hide the named `unsupported_restore_mode` rejection BR-10 keys
+ * on). Strict per the api-contracts norm.
+ *
+ * The RESULT carries `restartRequired: true` — the non-dismissable restart
+ * notice is the UI's (BR-10); the route answers what the staging produced.
+ * Refusals are `DomainError`s with the stable validator reasons documented
+ * on the contract slice's validate operation, plus the staging layer's own
+ * `unsupported_restore_mode` and `staging_in_progress` (a second concurrent
+ * staging is refused, never interleaved).
+ */
+export const backupRestoreRequestSchema = z
+  .object({
+    uploadId: z.string(),
+    mode: z.literal("replace"),
+  })
+  .strict();
+
+/** Parsed restore body: the validated upload id and the chosen mode. */
+export type BackupRestoreRequest = z.infer<typeof backupRestoreRequestSchema>;

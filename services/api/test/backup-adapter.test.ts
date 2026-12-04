@@ -30,6 +30,8 @@ import { getCurrentVersion } from "../src/server/updater.js";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
+import { pendingRestoreMarkerPath, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 
@@ -359,5 +361,78 @@ describe("backup adapter validate slice (BR-5)", () => {
 		// The running side of the comparison is the ADAPTER's journal reader's
 		// value — the true running journal, not a constant or zero.
 		expect(caught.details?.runningLastMigrationCreatedAt).toBe(runningLast);
+	});
+});
+
+describe("backup adapter restore slice (BR-6)", () => {
+	it("refuses an unsupported mode before anything else, through the adapter", async () => {
+		// Hostile input: the wire schema's literal is what a real client hits;
+		// this cast is the attack input that reaches the domain's own gate.
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "merge" as "replace" })),
+		);
+		expect(caught.details?.reason).toBe("unsupported_restore_mode");
+	});
+
+	it("refuses an unknown upload as NotFound with the stable reason", async () => {
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "replace" })),
+		);
+		expect(caught.kind).toBe("NotFound");
+		expect(caught.details?.reason).toBe("unknown_upload");
+	});
+
+	it("stages a validated upload for the restart swap and answers restartRequired", async () => {
+		const created = await adapter.createBackup({ secretsIncluded: true, tracesIncluded: true });
+		const extractDir = await extractDownload(created.archive, "restore-stage");
+		const archiveBytes = new Uint8Array(await readFile(join(dataRoot, "artifacts", "restore-stage.zip")));
+		const uploadId = await stageBytesThroughAdapter(archiveBytes);
+
+		const staged = await adapter.restoreBackup({ uploadId, mode: "replace" });
+		expect(staged.restartRequired).toBe(true);
+		expect(staged.mode).toBe("replace");
+		expect(staged.restorePointName).toMatch(/^pre-restore-.+\.vtbackup$/);
+		expect(staged.nonce.length).toBeGreaterThan(0);
+		expect(staged.removedByRetention).toEqual([]);
+
+		// The marker the startup hook consumes, written by the staging this
+		// adapter call drove — naming this upload, the complete restore point,
+		// and the kept extraction the swap will read.
+		const marker = JSON.parse(await Bun.file(pendingRestoreMarkerPath(dataDir)).text()) as PendingRestoreMarker;
+		expect(marker.uploadId).toBe(uploadId);
+		expect(marker.mode).toBe("replace");
+		expect(marker.kind).toBe("full");
+		expect(marker.restorePoint).toBe(staged.restorePointName);
+		expect(await stat(join(dataDir, ...marker.extractionDir.split("/"))).then(
+			(s) => s.isDirectory(),
+			() => false,
+		)).toBe(true);
+	});
+
+	it("reads the last swap's outcome: null before any swap, verbatim once recorded, null when unreadable", async () => {
+		// Staging alone never writes a result file — only the start-up swap
+		// does (this fixture has staged, but no swap has ever run).
+		expect(await adapter.readRestoreStatus()).toBeNull();
+
+		// A recorded applied outcome reads back verbatim.
+		const recorded: PendingRestoreResult = {
+			resultVersion: 1,
+			status: "applied",
+			mode: "replace",
+			nonce: "nonce-restore-slice",
+			restorePoint: "pre-restore-2026-12-04T12-00-00-000Z.vtbackup",
+			reason: null,
+			detail: null,
+			movedAsideDir: "replaced-2026-12-04T12-00-00-000Z",
+			appliedCount: 4,
+			finishedAt: "2026-12-04T12:10:00.000Z",
+		};
+		await Bun.write(pendingRestoreResultPath(dataDir), `${JSON.stringify(recorded, null, 2)}\n`);
+		expect(await adapter.readRestoreStatus()).toEqual(recorded);
+
+		// An unreadable file is no recorded outcome (the hook owns the shape;
+		// the safe reading is "nothing to show").
+		await Bun.write(pendingRestoreResultPath(dataDir), "{ not json");
+		expect(await adapter.readRestoreStatus()).toBeNull();
 	});
 });

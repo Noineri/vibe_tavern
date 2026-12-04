@@ -1,7 +1,10 @@
 import type { StoreContainer } from "@vibe-tavern/db";
-import type { BackupCreateRequest } from "@vibe-tavern/api-contracts";
+import type { BackupCreateRequest, BackupRestoreRequest } from "@vibe-tavern/api-contracts";
 import type {
   BackupDownload,
+  BackupRestoreInput,
+  BackupRestoreStaged,
+  BackupRestoreStatus,
   BackupRuntimeApi,
   BackupUploadChunkInput,
   BackupUploadCompleteInput,
@@ -20,15 +23,18 @@ import {
   startStagedUpload,
 } from "../../domain/backup/upload-staging.js";
 import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
+import { stageReplaceRestore } from "../../domain/backup/restore-service.js";
+import { readPendingRestoreResult } from "../../server/pending-restore.js";
 import { internal } from "../../shared/errors.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 import { getCurrentVersion } from "../../server/updater.js";
 
 /**
  * The backup slice (BR-3 create + BR-4 chunked upload staging + BR-5
- * validation): hands the domain modules their runtime inputs and returns what
- * the routes stream or store. Same delegation boundary as the diagnostics
- * adapter — no business logic here.
+ * validation + BR-6 replace-restore staging and its status read): hands the
+ * domain modules their runtime inputs and returns what the routes stream or
+ * store. Same delegation boundary as the diagnostics adapter — no business
+ * logic here.
  *
  * The DB file path comes from `resolveRuntimeStorePaths` — the ONE seam the
  * runtime itself opened the store through (`createRuntimeStore` calls it with
@@ -39,12 +45,15 @@ import { getCurrentVersion } from "../../server/updater.js";
  * the module's own. Validation (BR-5) hands the validator the same staging
  * derivation plus the running journal, read through the store connection the
  * runtime opened (`readRunningMigrationJournal` below) — routes never run
- * SQL, and the validator never opens the live DB. The adapter raises no
- * errors of its own: the staging and validator modules throw the shared
- * `DomainError`s with their stable reasons (`offset_mismatch`,
- * `checksum_mismatch`, `schema_newer`, …) and they propagate to the shared
- * error mapping unchanged; the one adapter-side failure mode (the running
- * journal read) maps to `internal`.
+ * SQL, and the validator never opens the live DB. The restore staging (BR-6)
+ * hands the staging function the same seam-derived dbPath, the same journal
+ * reader, and the updater-seam version, and its status read delegates to the
+ * hook module's own result-file parse. The adapter raises no errors of its
+ * own: the staging and validator modules throw the shared `DomainError`s
+ * with their stable reasons (`offset_mismatch`, `checksum_mismatch`,
+ * `schema_newer`, `unsupported_restore_mode`, `staging_in_progress`, …) and
+ * they propagate to the shared error mapping unchanged; the one adapter-side
+ * failure mode (the running journal read) maps to `internal`.
  */
 export class BackupAdapter implements BackupRuntimeApi {
     constructor(
@@ -85,6 +94,26 @@ export class BackupAdapter implements BackupRuntimeApi {
             dataDir: this.deps.dataDir,
             readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
         });
+    };
+
+    restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreStaged> => {
+        const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
+        return await stageReplaceRestore({
+            uploadId: input.uploadId,
+            dataDir: this.deps.dataDir,
+            dbPath,
+            mode: input.mode,
+            vtVersion: getCurrentVersion(),
+            readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+            log: (message, error) => {
+                if (error !== undefined) console.error(message, error);
+                else console.log(message);
+            },
+        });
+    };
+
+    readRestoreStatus = async (): Promise<BackupRestoreStatus> => {
+        return await readPendingRestoreResult(this.deps.dataDir);
     };
 
     /**
