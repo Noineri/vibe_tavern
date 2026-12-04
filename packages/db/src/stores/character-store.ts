@@ -4,8 +4,8 @@ import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import type { CharacterFolder } from './character-folder.js';
 import type { CharacterDirectoryRegistry } from './character-directory-registry.js';
-import { mapCharacterRow, mergeVtfContent } from './character-projection.js';
-import { profileFromCharacter, serializeProfileMd, type VtfCharacterContent } from '../vtf/index.js';
+import { mapCharacterRow, mergeVtfContent, toVtfContent } from './character-projection.js';
+import { profileFromCharacter, serializeProfileMd } from '../vtf/index.js';
 
 // ─── Input types ──────────────────────────────────────────────────────────────
 
@@ -190,30 +190,7 @@ export class CharacterStore {
   async getProfileMdText(id: string): Promise<string> {
     const char = await this.getById(id);
     if (!char) throw new Error(`Character '${id}' was not found.`);
-    return serializeProfileMd({ profile: profileFromCharacter(this.toVtfContent(char)) });
-  }
-
-  /** Project a {@link Character} onto the VTF content subset for serialization. */
-  private toVtfContent(char: Character): VtfCharacterContent {
-    return {
-      name: char.name,
-      description: char.description,
-      personalitySummary: char.personalitySummary,
-      defaultScenario: char.defaultScenario,
-      firstMessage: char.firstMessage ?? '',
-      mesExample: char.mesExample,
-      mesExampleMode: char.mesExampleMode,
-      mesExampleDepth: char.mesExampleDepth,
-      alternateGreetings: char.alternateGreetings,
-      postHistoryInstructions: char.postHistoryInstructions,
-      creatorNotes: char.creatorNotes,
-      depthPrompt: char.depthPrompt,
-      depthPromptDepth: char.depthPromptDepth,
-      depthPromptRole: char.depthPromptRole,
-      systemPrompt: char.systemPrompt,
-      tags: char.tags,
-      extensions: char.extensions,
-    };
+    return serializeProfileMd({ profile: profileFromCharacter(toVtfContent(char)) });
   }
 
   async listAll(): Promise<Character[]> {
@@ -305,7 +282,7 @@ export class CharacterStore {
       // cannot be used here because its path-existence check + rescan-on-miss
       // would wipe a not-yet-created reservation and fall back to the opaque id.
       const dirName = this.registry ? await this.registry.ensureDirectory(id, data.name) : id;
-      const hash = await this.folder.writeVtfFolder(dirName, this.toVtfContent(char), id);
+      const hash = await this.folder.writeVtfFolder(dirName, toVtfContent(char), id);
       await this.db
         .update(characters)
         .set({ contentHash: hash, hasFileOnDisk: 1 })
@@ -370,7 +347,7 @@ export class CharacterStore {
     // startup reconciliation can retry the rename from canonical profile data.
     if (this.folder) {
       const currentDir = await this.resolveDirectory(id);
-      const hash = await this.folder.writeVtfFolder(currentDir, this.toVtfContent(updated), id);
+      const hash = await this.folder.writeVtfFolder(currentDir, toVtfContent(updated), id);
       await this.db
         .update(characters)
         .set({ contentHash: hash, hasFileOnDisk: 1 })
@@ -454,7 +431,7 @@ export class CharacterStore {
       // HRF-4: choose a collision-safe human-readable directory for the copy
       // (copy.name is "<original> (copy)"). Used directly — see create.
       const dirName = this.registry ? await this.registry.ensureDirectory(newId, copy.name) : newId;
-      const hash = await this.folder.writeVtfFolder(dirName, this.toVtfContent(copy), newId);
+      const hash = await this.folder.writeVtfFolder(dirName, toVtfContent(copy), newId);
       await this.db
         .update(characters)
         .set({ contentHash: hash, hasFileOnDisk: 1 })
@@ -507,7 +484,7 @@ export class CharacterStore {
     }
     const char = await this.getById(id);
     if (!char) throw new Error(`Character '${id}' not found`);
-    const hash = await this.folder.writeVtfFolder(folderName, this.toVtfContent(char), id);
+    const hash = await this.folder.writeVtfFolder(folderName, toVtfContent(char), id);
     await this.db
       .update(characters)
       .set({ contentHash: hash, hasFileOnDisk: 1 })

@@ -5,11 +5,13 @@
  * prove it at their existing baselines).
  *
  * Consumers:
- *   - `CharacterStore` (mapRow / applyVtfContentOverride delegate here);
+ *   - `CharacterStore` (mapRow / applyVtfContentOverride / folder serialization
+ *     delegate here);
  *   - the SU-1 storage divergence audit, which must compare «what the app
  *     shows» against «what the row holds» through the app's OWN code, never a
  *     second derivation;
- *   - the SU-3 reconcile pass, which reuses the same pair.
+ *   - the SU-3 reconcile pass, which reuses the same projections and the same
+ *     content-equality semantics.
  *
  * This module is PURE: no I/O, no store instance, no clock. The `Character`
  * shape stays in `character-store.ts` (type-only import — erased at runtime,
@@ -18,6 +20,7 @@
 
 import type { Character } from './character-store.js';
 import { characters } from '../db-schema.js';
+import { canonicalJsonString } from '../file-store.js';
 import type { VtfCharacterContent } from '../vtf/index.js';
 
 /**
@@ -127,4 +130,53 @@ export function mergeVtfContent(base: Character, vtf: VtfCharacterContent): Char
     tags: vtf.tags,
     extensions: vtf.extensions,
   };
+}
+
+/** Project a {@link Character} onto the VTF content subset for folder serialization. Moved verbatim from `CharacterStore.toVtfContent` (the SU-3 reconcile pass needs the same projection for version documents). */
+export function toVtfContent(char: Character): VtfCharacterContent {
+  return {
+    name: char.name,
+    description: char.description,
+    personalitySummary: char.personalitySummary,
+    defaultScenario: char.defaultScenario,
+    firstMessage: char.firstMessage ?? '',
+    mesExample: char.mesExample,
+    mesExampleMode: char.mesExampleMode,
+    mesExampleDepth: char.mesExampleDepth,
+    alternateGreetings: char.alternateGreetings,
+    postHistoryInstructions: char.postHistoryInstructions,
+    creatorNotes: char.creatorNotes,
+    depthPrompt: char.depthPrompt,
+    depthPromptDepth: char.depthPromptDepth,
+    depthPromptRole: char.depthPromptRole,
+    systemPrompt: char.systemPrompt,
+    tags: char.tags,
+    extensions: char.extensions,
+  };
+}
+
+/**
+ * `equal` on a field means the same content. The app's own write paths leave '' in a
+ * row for an unused text field, while the VTF reader answers null for an absent
+ * section or key — both are «nothing here», not a divergence (on the owner's data,
+ * 2026-12-04, 30 of 71 characters differed on that alone). Nothing else is
+ * normalized: an empty side against text on the other stays a divergence.
+ * Moved verbatim from the SU-1 audit — the reconcile pass needs the same rule.
+ */
+export function sameFieldContent(rowValue: unknown, shownValue: unknown): boolean {
+  const empty = (value: unknown) => value === null || value === undefined || value === '';
+  return (empty(rowValue) && empty(shownValue)) || canonicalJsonString(rowValue) === canonicalJsonString(shownValue);
+}
+
+/** True when the app shows the same values the row holds, over exactly the fields the VTF overlay overrides. Consumed by the SU-1 audit and the SU-3 reconcile pass (its «nothing to write» decision). */
+export function vtfContentMatchesRow(base: Character, shown: Character): boolean {
+  for (const field of VTF_CONTENT_OVERRIDE_FIELDS) {
+    if (!sameFieldContent(base[field], shown[field])) return false;
+  }
+  return true;
+}
+
+/** `degenerate` per the plan: the reader returned content whose name AND first message are both empty after trim. Moved verbatim from the SU-1 audit — the reconcile pass reports the same class. */
+export function isDegenerateContent(content: Pick<VtfCharacterContent, 'name' | 'firstMessage'>): boolean {
+  return content.name.trim() === '' && content.firstMessage.trim() === '';
 }

@@ -61,7 +61,6 @@ import { ContentStore } from "./content-store.js";
 import {
 	createFileStore,
 	hashCanonicalJson,
-	canonicalJsonString,
 	STORAGE_FOLDERS,
 	type FileStore,
 	type StorageFolder,
@@ -69,12 +68,12 @@ import {
 import { CharacterFolder } from "./stores/character-folder.js";
 import { CharacterDirectoryRegistry } from "./stores/character-directory-registry.js";
 import {
+	isDegenerateContent,
 	mapCharacterRow,
 	mergeVtfContent,
-	VTF_CONTENT_OVERRIDE_FIELDS,
+	vtfContentMatchesRow,
 } from "./stores/character-projection.js";
-import type { Character } from "./stores/character-store.js";
-import { parseCharacterFolder, type VtfCharacterContent } from "./vtf/index.js";
+import { parseCharacterFolder } from "./vtf/index.js";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -147,31 +146,6 @@ class EntityRecorder {
 	}
 
 	constructor(private readonly maxSamples: number) {}
-}
-
-/** `degenerate` per the plan: the reader returned content whose name AND first message are both empty after trim. */
-function isDegenerateContent(content: Pick<VtfCharacterContent, 'name' | 'firstMessage'>): boolean {
-	return content.name.trim() === '' && content.firstMessage.trim() === '';
-}
-
-/**
- * `equal` on a field means the same content. The app's own write paths leave '' in a
- * row for an unused text field, while the VTF reader answers null for an absent
- * section or key — both are «nothing here», not a divergence (on the owner's data,
- * 2026-12-04, 30 of 71 characters differed on that alone). Nothing else is
- * normalized: an empty side against text on the other stays a divergence.
- */
-function sameFieldContent(rowValue: unknown, shownValue: unknown): boolean {
-	const empty = (value: unknown) => value === null || value === undefined || value === '';
-	return (empty(rowValue) && empty(shownValue)) || canonicalJsonString(rowValue) === canonicalJsonString(shownValue);
-}
-
-/** True when the app shows the same values the row holds, over exactly the fields the VTF overlay overrides. */
-function vtfContentMatchesRow(base: Character, shown: Character): boolean {
-	for (const field of VTF_CONTENT_OVERRIDE_FIELDS) {
-		if (!sameFieldContent(base[field], shown[field])) return false;
-	}
-	return true;
 }
 
 /** Shared read-only collaborators for the auditors below. */
