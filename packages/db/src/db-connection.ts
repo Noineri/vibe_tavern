@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as schema from './db-schema.js';
-import { runBootDataPasses } from './boot-data-passes.js';
+import { runBootDataPasses, type BootDataPassesOptions } from './boot-data-passes.js';
 import {
   errorMessage,
   errorMessageChain,
@@ -660,7 +660,13 @@ async function ensureAlterColumns(sqlite: Database, migrationsFolder: string): P
   }
 }
 
-export async function createDb(dbPath: string, migrationsFolderOverride?: string, options?: CreateDbOptions): Promise<AppDb> {
+/** The full option set a production store open can carry: the migration
+ *  opt-outs plus the boot-data-pass decisions. The storage reconcile rides as
+ *  plain data — the caller (the server's restore-point gate) has already
+ *  decided; `packages/db` never imports `services/api`. */
+export type CreateDbRunOptions = CreateDbOptions & BootDataPassesOptions;
+
+export async function createDb(dbPath: string, migrationsFolderOverride?: string, options?: CreateDbRunOptions): Promise<AppDb> {
   // TS-1 test fast path (see db-template.ts): with the switch enabled by a
   // test preload, an eligible call — no override folder, no { realMigrations }
   // opt-out, and a brand-new database (:memory: or a not-yet-existing file) —
@@ -772,10 +778,15 @@ export async function createDb(dbPath: string, migrationsFolderOverride?: string
     // moved past it, so migrate() will never retry it on its own).
     await repairSkippedRebuilds(sqlite, migrationsFolder);
 
-    // One-time JS data passes (trace chunk dedup, SC-23b variant backfill) —
-    // see boot-data-passes.ts. Idempotent + crash-resumable, so a crash
-    // mid-pass just re-runs it on the next boot.
-    runBootDataPasses(sqlite);
+    // One-time JS data passes (trace chunk dedup, SC-23b variant backfill,
+    // the gated storage reconcile) — see boot-data-passes.ts. Idempotent +
+    // crash-resumable, so a crash mid-pass just re-runs it on the next boot.
+    // Awaited: the reconcile pass reads the data-dir file copies, and the boot
+    // must not open stores onto a half-reconciled database. The option reaches
+    // this point only from a caller that already took the restore point (the
+    // server's gate); the template clone branch above is test-only and never
+    // carries it.
+    await runBootDataPasses(sqlite, options);
   } finally {
     if (stagedFolder) await rm(stagedFolder, { recursive: true, force: true });
     // Restore FK enforcement for normal app queries (the OFF above was scoped

@@ -1,6 +1,20 @@
 import type { Database } from 'bun:sqlite';
 import { dedupePromptTracePayloads } from './trace-chunk-migration.js';
 import { backfillTraceVariants } from './trace-variant-backfill.js';
+import { reconcileStorageIntoDb } from './storage-reconcile.js';
+
+/**
+ * Options the caller hands the boot data passes. The storage reconcile pass is
+ * gated: it runs ONLY when the caller passes {@link BootDataPassesOptions.storageReconcile}
+ * — plain data carrying the pre-store restore-point gate's approval (the gate
+ * lives in `services/api`, which `packages/db` may not import). Every caller
+ * without the option — every test and script store construction — skips the
+ * pass entirely.
+ */
+export interface BootDataPassesOptions {
+  /** The data dir the storage reconcile pass reads its file copies from. */
+  readonly storageReconcile?: { readonly dataDir: string };
+}
 
 /**
  * One-time JS data passes that run at the end of `createDb()`, after every
@@ -8,8 +22,13 @@ import { backfillTraceVariants } from './trace-variant-backfill.js';
  * Each pass is idempotent and crash-resumable and carries its own
  * `app_data_migrations` marker, so a crash mid-pass just re-runs it on the
  * next boot — see the individual modules for their safety properties.
+ *
+ * The storage reconcile pass (STORAGE_UNIFICATION_PLAN Wave 2) is registered
+ * here but GATED: no {@link BootDataPassesOptions.storageReconcile} option, no
+ * pass — the restore-point decision is made before the database is opened and
+ * carried in as plain data.
  */
-export function runBootDataPasses(sqlite: Database): void {
+export async function runBootDataPasses(sqlite: Database, options?: BootDataPassesOptions): Promise<void> {
   // Trace payload dedup (see trace-chunk-migration.ts). On large legacy DBs
   // this rewrites every prompt_traces row once and then VACUUMs — expect a
   // one-time slower boot with a smaller DB file afterwards.
@@ -24,5 +43,23 @@ export function runBootDataPasses(sqlite: Database): void {
   const backfillStats = backfillTraceVariants(sqlite);
   if (backfillStats && backfillStats.linked > 0) {
     console.log(`[db] Trace variant backfill: ${backfillStats.linked}/${backfillStats.traces} legacy traces linked, ${backfillStats.leftNull} left null (unknown producer).`);
+  }
+
+  // STORAGE_UNIFICATION_PLAN Wave 2: reconcile the file copies of character /
+  // named-version / summary text into the database — only when the pre-store
+  // restore-point gate approved the run. Counts and (bounded) relative paths
+  // only in the log — never a file's text or a column's value.
+  const reconcile = options?.storageReconcile;
+  if (reconcile === undefined) return;
+  const reconcileStats = await reconcileStorageIntoDb({ sqlite, dataDir: reconcile.dataDir });
+  if (reconcileStats === null) return;
+  console.log(
+    `[db] Storage reconcile: characters ${reconcileStats.characters.written} written, ${reconcileStats.characters.unchanged} unchanged, ${reconcileStats.characters.noFolder} row-only of ${reconcileStats.characters.total}; ST originals ${reconcileStats.stOriginals.written} written, ${reconcileStats.stOriginals.absent} absent; versions ${reconcileStats.versions.activeWritten} active + ${reconcileStats.versions.inactiveWritten} inactive written, ${reconcileStats.versions.skipped} settled of ${reconcileStats.versions.total}; summaries ${reconcileStats.summaries.written} written, ${reconcileStats.summaries.missing} missing, ${reconcileStats.summaries.skipped} settled of ${reconcileStats.summaries.total}; unresolved ${reconcileStats.unresolved.length}.`,
+  );
+  for (const item of reconcileStats.unresolved.slice(0, 20)) {
+    console.log(`[db] Storage reconcile: not reconciled — ${item.path} (${item.reason})`);
+  }
+  if (reconcileStats.unresolved.length > 20) {
+    console.log(`[db] Storage reconcile: … ${reconcileStats.unresolved.length - 20} more unresolved paths omitted.`);
   }
 }

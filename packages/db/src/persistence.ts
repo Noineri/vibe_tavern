@@ -1,4 +1,4 @@
-import { createDb, type AppDb } from './db-connection.js';
+import { createDb, type AppDb, type CreateDbRunOptions } from './db-connection.js';
 import { AgentPlanStore } from './stores/agent-plan-store.js';
 import { StoryDeckStore } from './stores/story-deck-store.js';
 import { AgentReviewRoundStore } from './stores/agent-review-round-store.js';
@@ -66,8 +66,11 @@ export interface StoreContainer {
   quota: QuotaStore;
 }
 
-export async function createStoreContainer(dbPath: string, dataDir?: string): Promise<StoreContainer> {
-  const db = await createDb(dbPath);
+export async function createStoreContainer(dbPath: string, dataDir?: string, options?: CreateDbRunOptions): Promise<StoreContainer> {
+  // The options ride straight into createDb — the only one that matters here
+  // is the storage-reconcile gate decision (see BootDataPassesOptions): the
+  // caller has already taken the restore point before this container opens.
+  const db = await createDb(dbPath, undefined, options);
   const fileStore = createFileStore(dataDir);
   const content = new ContentStore({ fileStore });
   const characterFolder = new CharacterFolder(content);

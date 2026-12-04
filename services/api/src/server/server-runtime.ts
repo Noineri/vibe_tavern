@@ -91,6 +91,7 @@ import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
 import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
+import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
 import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
@@ -185,8 +186,28 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		applyPendingRestore,
 	});
 
-	// Stores
-	const stores = await createRuntimeStore(config.dataDir);
+	// STORAGE_UNIFICATION_PLAN Wave 2, the "restore point first" constraint
+	// (owner ruling 2026-12-04, approved): before the store opens — before the
+	// reconcile pass could write its first byte — the gate decides, AWAITED and
+	// never throwing into boot (BR-6's start-up pattern). Approved → the store
+	// open carries `{ storageReconcile }` into createDb's boot passes; denied →
+	// the pass does not run, nothing changes, and the reason is on this log.
+	const reconcileGate = await ensureStorageReconcileRestorePoint({
+		dataDir: config.dataDir,
+		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		vtVersion: getCurrentVersion(),
+		log: (message, error) => {
+			if (error !== undefined) console.error(message, error);
+			else console.log(message);
+		},
+	});
+
+	// Stores — the gate's decision rides on the construction as plain data
+	// (packages/db never imports services/api).
+	const stores = await createRuntimeStore(
+		config.dataDir,
+		reconcileGate.status === "approved" ? { storageReconcile: { dataDir: config.dataDir } } : undefined,
+	);
 	// Conversion runs after readiness; physical compaction belongs to the next
 	// boot while the bind-first loading placeholder still owns all API traffic.
 	compactTraceStorageOnce(stores.db);

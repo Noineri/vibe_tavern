@@ -33,9 +33,21 @@ export function resolveRuntimeStorePaths(dataDir?: string): RuntimeStorePaths {
   };
 }
 
-export async function createRuntimeStore(dataDir?: string): Promise<StoreContainer> {
+/** The store-open decisions a caller can hand the boot. The storage-reconcile
+ *  field is the restore-point gate's decision (see packages/db
+ *  BootDataPassesOptions): present → the gated pass runs at the end of
+ *  createDb; absent → it is skipped entirely (tests, scripts, a denied gate). */
+export interface CreateRuntimeStoreOptions {
+  readonly storageReconcile?: { readonly dataDir: string };
+}
+
+export async function createRuntimeStore(dataDir?: string, options?: CreateRuntimeStoreOptions): Promise<StoreContainer> {
   const paths = resolveRuntimeStorePaths(dataDir);
 
   console.log(`[db] Database: ${paths.dbPath}`);
-  return await createStoreContainer(paths.dbPath, paths.dataDir);
+  // The options ride straight into createDb — the only one that matters here
+  // is the storage-reconcile gate decision (see BootDataPassesOptions): the
+  // server's restore-point gate has already decided before this store opens.
+  // Callers without options (tests, scripts) never run the gated pass.
+  return await createStoreContainer(paths.dbPath, paths.dataDir, options);
 }
