@@ -85,11 +85,26 @@ export const RESTORE_POINT_KEEP_COUNT = 3;
 export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
 
 /**
- * The whole-name pattern of THIS unit's own files — the only names retention
- * may ever delete. The timestamp is ISO UTC with BR-3's separators (`:` and
- * `.` → `-`), so the names sort chronologically.
+ * The stamp of `backupTimestamp` (auto-backup-service.ts — ISO UTC with `:`
+ * and `.` folded to `-`, so names sort chronologically), spelled ONCE here as
+ * the pattern both of this unit's whole-name patterns are built from — never
+ * a second spelling of the stamp.
  */
-const RESTORE_POINT_NAME_PATTERN = /^pre-restore-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.vtbackup$/;
+const BACKUP_TIMESTAMP_STAMP_PATTERN = "(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2})-(\\d{2})-(\\d{2})-(\\d{3})Z";
+
+/**
+ * The whole-name pattern of THIS unit's own restore-point files — the only
+ * names retention may ever delete.
+ */
+const RESTORE_POINT_NAME_PATTERN = new RegExp(`^pre-restore-${BACKUP_TIMESTAMP_STAMP_PATTERN}\\.vtbackup$`);
+
+/**
+ * The whole-name pattern of THIS unit's own replaced folders — the names the
+ * startup swap itself writes (`replaced-` plus the stamp). Exported as
+ * {@link isReplacedDirName} for the marker gate, which must accept nothing
+ * else (BR-6b/B).
+ */
+const REPLACED_DIR_NAME_PATTERN = new RegExp(`^replaced-${BACKUP_TIMESTAMP_STAMP_PATTERN}$`);
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -367,6 +382,14 @@ async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
  *  pattern instead of restating it. */
 export function isRestorePointName(name: string): boolean {
 	return RESTORE_POINT_NAME_PATTERN.test(name);
+}
+
+/** True when this whole name is one of THIS unit's replaced folders — the
+ *  name the startup swap itself writes (`replaced-` plus the stamp of
+ *  `backupTimestamp`, the ONE spelling above). Exported for the marker
+ *  gate: a marker naming any other folder shape is a crafted marker (BR-6b/B). */
+export function isReplacedDirName(name: string): boolean {
+	return REPLACED_DIR_NAME_PATTERN.test(name);
 }
 
 /** Parse THIS unit's own name pattern; null for anything else. */

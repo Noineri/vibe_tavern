@@ -49,7 +49,7 @@ import { runAutomaticBackup } from "../src/domain/backup/auto-backup-service.js"
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upload-staging.js";
 import { DATA_DIR_EXCLUSIONS, ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
-import { validateStagedBackup, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
+import { validateStagedBackup, isSafeRelativeEntryPath, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
 import { DomainError } from "../src/shared/errors.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -798,6 +798,49 @@ describe("manifest path safety", () => {
 		// exist → missing_entry. Either way: refused, nothing outside read.
 		const reason = await refuseReason(() => validate(staged.archivePath));
 		expect(["invalid_manifest", "missing_entry"]).toContain(reason);
+		expect(await exists(staged.extractedDir)).toBe(false);
+	});
+});
+
+describe("the shared entry-path shape rule (BR-6b/B)", () => {
+	it("refuses exactly what the manifest shape parser refused — plus NUL and drive-qualified names", () => {
+		// The ONE rule the manifest shape parser and the startup hook's marker
+		// gate share: a non-empty forward-slash relative path with no backslash,
+		// no NUL byte, no absolute or drive-qualified prefix, and no empty,
+		// '.', or '..' segments. The DB's own entry name is a legal value.
+		for (const safe of ["vibe-tavern.db", "characters/mira.json", "characters/deep/note.json", "a/b/c.json"]) {
+			expect(isSafeRelativeEntryPath(safe)).toBe(true);
+		}
+		for (const unsafe of [
+			"", // empty
+			"a\\b", // backslash
+			"/abs", // absolute prefix
+			"C:/windows/evil", // drive-qualified
+			"C:evil", // drive-qualified, bare
+			"../outside.json", // traversal at the root
+			"a/../b", // traversal mid-path
+			"a/./b", // dot segment
+			"a//b", // empty segment
+			"characters/na\0l.json", // NUL byte
+			"..\0", // NUL byte at the root
+		]) {
+			expect(isSafeRelativeEntryPath(unsafe)).toBe(false);
+		}
+	});
+
+	it("the manifest shape parser refuses a NUL-byte entry as invalid_manifest before any read", async () => {
+		const archive = zipSync({
+			"vibe-tavern.db": realDbBytes,
+			"manifest.json": manifestJson({
+				entries: [
+					{ path: "vibe-tavern.db", bytes: realDbBytes },
+					{ path: "characters/na\0l.json", bytes: encode("pwned") },
+				],
+			}),
+		});
+		const staged = await stageArchive(randomUUID(), archive);
+
+		expect(await refuseReason(() => validate(staged.archivePath))).toBe("invalid_manifest");
 		expect(await exists(staged.extractedDir)).toBe(false);
 	});
 });

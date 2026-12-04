@@ -223,6 +223,27 @@ async function dropExcludedEntries(scopeRoot: string, prefix: string, dbRelative
 	}
 }
 
+// ─── The entry-path shape rule (shared with the marker gate) ────────────────
+
+/**
+ * Is this a safe data-dir-relative forward-slash ENTRY path — the ONE shape
+ * rule for every relative path an archive entry or a pending-restore marker
+ * names? Non-empty; no backslash; no NUL byte; no absolute or drive-qualified
+ * prefix; no empty, `.`, or `..` segment.
+ *
+ * The manifest shape parser refuses a hostile entry with it before any file
+ * is touched, and the startup hook's marker gate refuses a crafted marker
+ * path with it before anything is moved (BR-6b/B) — one derivation, two
+ * consumers, one refusal family. The DB's own entry name
+ * (`vibe-tavern.db`) is a legal value.
+ */
+export function isSafeRelativeEntryPath(path: string): boolean {
+	if (path.length === 0 || path.includes("\\") || path.includes("\0")) return false;
+	if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) return false;
+	const segments = path.split("/");
+	return !segments.some((segment) => segment.length === 0 || segment === "." || segment === "..");
+}
+
 // ─── Manifest parsing (untrusted JSON → the landed type) ─────────────────────
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/; // the same shape the upload staging gate enforces on declared checksums
@@ -235,18 +256,15 @@ function parseManifestEntry(raw: unknown): BackupManifestEntry {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("entry is not an object");
 	const record = raw as Record<string, unknown>;
 	const path = record["path"];
-	if (typeof path !== "string" || path.length === 0 || path.includes("\\") || path.startsWith("/")) {
-		throw invalidManifest("entry path must be a non-empty forward-slash relative path");
-	}
-	// Shape-level path safety, before any file is ever touched: an entry path
-	// with `.`/`..`/empty segments is not a path the create side ever writes,
-	// and a traversal segment would make the checksum step read OUTSIDE the
-	// extraction dir (leaking outside files' sizes and hashes in the error
-	// details). The checksum step re-derives every target through
-	// resolveEntryPath besides — this is the cheap early refusal.
-	const segments = path.split("/");
-	if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
-		throw invalidManifest("entry path must not contain empty, '.', or '..' segments");
+	// Shape-level path safety, before any file is ever touched — the ONE rule
+	// in isSafeRelativeEntryPath: an entry path with `.`/`..`/empty segments
+	// is not a path the create side ever writes, and a traversal, absolute,
+	// drive-qualified, backslash or NUL spelling would make the checksum step
+	// read OUTSIDE the extraction dir (leaking outside files' sizes and
+	// hashes in the error details). The checksum step re-derives every target
+	// through resolveEntryPath besides — this is the cheap early refusal.
+	if (typeof path !== "string" || !isSafeRelativeEntryPath(path)) {
+		throw invalidManifest("entry path must be a relative forward-slash path without backslash, NUL, drive-qualified or absolute prefixes, or empty/'.'/..' segments");
 	}
 	const size = record["size"];
 	if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) throw invalidManifest(`entry size for ${path} must be a non-negative integer`);

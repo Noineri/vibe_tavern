@@ -445,6 +445,196 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(result.restorePoint).toBe(marker.restorePoint);
 	});
 
+	it("refuses a marker whose staged entry climbs out of the data dir (BR-6b/B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const canaryPath = join(target.dataRoot, "outside.json");
+		await writeFile(canaryPath, '{"canary":"outside-install"}', "utf-8");
+		// A crafted marker: the persisted staged set names a traversal entry.
+		// The gate must refuse it before the first move.
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			staged: [SNAPSHOT_ARCHIVE_NAME, "../outside.json"],
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("unsafe_marker_path");
+		expect(outcome.detail).toContain("../outside.json");
+		// Refused BEFORE any move: the canary outside the data dir is untouched,
+		// the staged extraction still waits, no replaced folder exists, and the
+		// marker stays (the unsafe_marker_path policy never removes).
+		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"outside-install"}');
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	});
+
+	it("refuses a marker whose journal path climbs out of the data dir (BR-6b/B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const canaryPath = join(target.dataRoot, "outside-journal-canary.json");
+		await writeFile(canaryPath, '{"canary":"journal-probe"}', "utf-8");
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			journal: [{ path: "../outside.json", kind: "swapped" }],
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("unsafe_marker_path");
+		expect(outcome.detail).toContain("../outside.json");
+		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"journal-probe"}');
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	});
+
+	it("refuses a marker whose replacedDir climbs out of backups/ (BR-6b/B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const canaryPath = join(target.dataRoot, "outside-dir-canary.json");
+		await writeFile(canaryPath, '{"canary":"replaced-dir-probe"}', "utf-8");
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			replacedDir: "replaced-../../outside-escape",
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("unsafe_marker_path");
+		expect(outcome.detail).toContain("replaced-../../outside-escape");
+		// The escape directory was never created — neither outside backups/ nor
+		// the traversal-shell folder inside it — and the canary outside the
+		// data dir is untouched.
+		expect(await exists(join(target.dataDir, "outside-escape"))).toBe(false);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"replaced-dir-probe"}');
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	});
+
+	it("a failed rename-BACK recovers the item from the restore point and rolls back clean (BR-6b/B)", async () => {
+		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const filesBefore = await fileHashes(target, [...target.files.keys()]);
+		// Between staging and the boot swap the app legitimately rewrote this
+		// file — its current bytes, its moved-aside copy and the restore
+		// point's copy are now three different byte sets, so the recovery
+		// SOURCE is observable in what lands back at the target.
+		const mutated = utf8(JSON.stringify({ name: "Mutated-between-staging-and-boot" }));
+		const miraTargetAbs = join(target.dataDir, "characters", "mira.json");
+		const miraStagedAbs = join(target.dataDir, ...marker.extractionDir.split("/"), "characters", "mira.json");
+		const lateTargetAbs = join(target.dataDir, "summaries", "late.json");
+		await writeFile(miraTargetAbs, mutated);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(
+			await runHook(target, {
+				now: () => FIXED_NOW,
+				rename: async (from, to) => {
+					// Fail mira's rename-BACK (target → extraction) only; mira's
+					// forward moves keep their real renames.
+					if (from === miraTargetAbs && to === miraStagedAbs) throw new Error("injected rename-back failure");
+					// Fail a LATER item's forward into-place rename — the trigger
+					// that sends the swap into rollback with mira already swapped.
+					if (to === lateTargetAbs) throw new Error("injected forward failure on a later item");
+					// A REAL rename for every other move (the existing idiom).
+					await rename(from, to);
+				},
+			}),
+			"rolled-back",
+		);
+		expect(outcome.reason).toBe("swap_failed");
+		expect(outcome.detail).toContain("injected forward failure");
+
+		// Mira came back from the RESTORE POINT: its original bytes — not the
+		// bytes mutated between staging and boot, not the staged source bytes.
+		const miraNow = new Uint8Array(await readFile(miraTargetAbs));
+		const miraOriginal = target.files.get("characters/mira.json") as Uint8Array;
+		expect(Buffer.from(miraNow).equals(Buffer.from(miraOriginal))).toBe(true);
+		expect(Buffer.from(miraNow).equals(Buffer.from(mutated))).toBe(false);
+		// The whole install is whole again: every pre-existing file with its
+		// own bytes, B's rows, and the fresh item's target absent (its old
+		// state is its absence).
+		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
+		expect(await exists(lateTargetAbs)).toBe(false);
+		// Nothing of the attempt lingers: marker, staged extraction, replaced
+		// folder — and no `.tmp-restore-item-*` recovery root.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(false);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-") || name.startsWith(".tmp-"))).toEqual([]);
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.reason).toBe("swap_failed");
+	});
+
+	it("a failed rename-BACK whose recovery also fails keeps the marker (recovery_incomplete) — the next call resumes forward (BR-6b/B)", async () => {
+		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const miraTargetAbs = join(target.dataDir, "characters", "mira.json");
+		const miraStagedAbs = join(target.dataDir, ...marker.extractionDir.split("/"), "characters", "mira.json");
+		const lateTargetAbs = join(target.dataDir, "summaries", "late.json");
+		const stagedMiraBytes = new Uint8Array(await readFile(miraStagedAbs));
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(
+			await runHook(target, {
+				now: () => FIXED_NOW,
+				rename: async (from, to) => {
+					// Fail BOTH of mira's rollback moves: the rename-back AND the
+					// restore-point recovery (the recovery renames out of the
+					// hook's own `.tmp-restore-item-*` extraction root).
+					if (from === miraTargetAbs && to === miraStagedAbs) throw new Error("injected rename-back failure");
+					if (from.includes(".tmp-restore-item-") && to === miraTargetAbs) throw new Error("injected recovery failure");
+					if (to === lateTargetAbs) throw new Error("injected forward failure on a later item");
+					await rename(from, to);
+				},
+			}),
+			"failed",
+		);
+		expect(outcome.reason).toBe("recovery_incomplete");
+		// The detail names the recovery failure (the rename-back error is
+		// subsumed — the module records the fallback's failure per item).
+		expect(outcome.detail).toContain("injected recovery failure");
+		expect(outcome.detail).toContain("characters/mira.json");
+
+		// Mira is still swapped IN PLACE — the staged source bytes — and the
+		// marker STAYS, its journal reduced to exactly the items still swapped.
+		const markerAfter = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+		expect(markerAfter.journal).toEqual([{ path: "characters/mira.json", kind: "swapped" }]);
+		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
+		// The recovery sources the next call needs: the replaced folder and the
+		// restore point stay.
+		const asideDirAfter = markerAfter.replacedDir;
+		if (asideDirAfter === undefined) throw new Error("kept marker carries no replaced folder");
+		expect(await exists(join(target.backupsDir, asideDirAfter))).toBe(true);
+		expect(await isFile(join(target.backupsDir, marker.restorePoint))).toBe(true);
+		const result = await readResult(target);
+		expect(result.status).toBe("failed");
+		expect(result.reason).toBe("recovery_incomplete");
+
+		// What the next call does: the ordinary idempotent path resumes
+		// FORWARD to one whole state — the new one.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
+		expect(await exists(lateTargetAbs)).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
 	it("a simulated crash between items — the hook called again brings the install to one whole state", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");

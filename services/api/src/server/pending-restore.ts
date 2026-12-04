@@ -62,8 +62,9 @@ import { mkdir, rename as fsRename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
-import { walkFiles } from "../domain/backup/backup-validator.js";
+import { isSafeRelativeEntryPath, walkFiles } from "../domain/backup/backup-validator.js";
 import {
+	isReplacedDirName,
 	isRestorePointName,
 	pendingRestoreMarkerPath,
 	writeMarker,
@@ -462,22 +463,43 @@ function gateMarker(
 
 	// Progress fields — advisory (see the module doc): a damaged journal
 	// degrades to empty, a damaged folder name to a fresh one; the per-item
-	// existence logic re-derives the truth either way.
-	const replacedDirName =
-		typeof record["replacedDir"] === "string" && record["replacedDir"].startsWith("replaced-")
-			? record["replacedDir"]
-			: `replaced-${backupTimestamp(now())}`;
+	// existence logic re-derives the truth either way. A path the marker
+	// names as a STRING is different: it is about to be joined into a move
+	// target, so every one of them must pass the ONE entry-path shape rule
+	// before the first move (BR-6b/B) — a traversal, backslash, NUL,
+	// drive-qualified or absolute spelling is a crafted marker and refuses as
+	// unsafe_marker_path, under that reason's existing keep policy. A
+	// non-string path stays damage (it degrades as documented and can never
+	// reach a mover). The replaced folder must match the whole name this
+	// module itself writes — never anything else that merely starts with
+	// `replaced-`.
+	const rawReplacedDir = record["replacedDir"];
+	if (typeof rawReplacedDir === "string" && !isReplacedDirName(rawReplacedDir)) {
+		return { refusal: { reason: "unsafe_marker_path", detail: `replacedDir ${rawReplacedDir}`, removeMarker: false } };
+	}
+	const replacedDirName = typeof rawReplacedDir === "string" ? rawReplacedDir : `replaced-${backupTimestamp(now())}`;
 	const journal: PendingRestoreJournalEntry[] = [];
 	if (Array.isArray(record["journal"])) {
 		for (const entry of record["journal"]) {
 			if (typeof entry !== "object" || entry === null) continue;
 			const candidate = entry as Record<string, unknown>;
 			if (typeof candidate["path"] !== "string") continue;
+			if (!isSafeRelativeEntryPath(candidate["path"])) {
+				return { refusal: { reason: "unsafe_marker_path", detail: `journal path ${candidate["path"]}`, removeMarker: false } };
+			}
 			if (candidate["kind"] !== "swapped" && candidate["kind"] !== "moved-aside") continue;
 			journal.push({ path: candidate["path"], kind: candidate["kind"] });
 		}
 	}
 	const swapStarted = record["replacedDir"] !== undefined || record["journal"] !== undefined;
+	if (Array.isArray(record["staged"])) {
+		for (const entry of record["staged"]) {
+			if (typeof entry !== "string") continue;
+			if (!isSafeRelativeEntryPath(entry)) {
+				return { refusal: { reason: "unsafe_marker_path", detail: `staged entry ${entry}`, removeMarker: false } };
+			}
+		}
+	}
 	const stagedList = Array.isArray(record["staged"])
 		? record["staged"].filter((entry): entry is string => typeof entry === "string")
 		: undefined;
@@ -659,13 +681,20 @@ async function rollBackAndRecord(
 	// Partial recovery: keep the marker with the journal reduced to the items
 	// still swapped in place — the next start resumes to one whole state (the
 	// new one) through the ordinary idempotent path. The result says failed
-	// until then.
+	// until then. The staged item list is persisted here too: it was written
+	// before the first move, and a resumed run must read the ORIGINAL set
+	// from the marker — never re-derive it from the consumed extraction, or
+	// an item still swapped in place (its extraction copy gone) would be
+	// misread as a local extra and moved aside (BR-6b/B pin).
 	const remainingJournal = facts.journal.filter((entry) => entry.kind === "swapped" && failedPaths.has(entry.path));
-	await writeMarker(dataDir, join(dataDir, "backups"), { ...facts.marker, replacedDir: facts.replacedDirName, journal: remainingJournal }).catch(
-		(error) => {
-			input.log("[restore] the marker could not be rewound after a partially recovered swap", error);
-		},
-	);
+	await writeMarker(dataDir, join(dataDir, "backups"), {
+		...facts.marker,
+		staged: [...facts.stagedItems],
+		replacedDir: facts.replacedDirName,
+		journal: remainingJournal,
+	}).catch((error) => {
+		input.log("[restore] the marker could not be rewound after a partially recovered swap", error);
+	});
 	const result: PendingRestoreResult = {
 		resultVersion: RESULT_VERSION,
 		status: "failed",
