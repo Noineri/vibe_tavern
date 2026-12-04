@@ -90,7 +90,8 @@ import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
-import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep } from "./startup-maintenance.js";
+import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
+import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
 import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
 import { getCurrentVersion } from "./updater.js";
@@ -168,6 +169,20 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		dataDir: config.dataDir,
 		staticDir: config.staticDir,
 		embeddedWebFiles: config.embeddedWebFiles,
+	});
+
+	// DATA_BACKUP_RESTORE_PLAN BR-6: a pending replace restore swaps the DB and
+	// the included data paths BEFORE any connection to the old database exists
+	// — and before the readiness-gated staging sweep could delete the staged
+	// extraction. Unlike the fire-and-forget passes after readiness, this call
+	// is AWAITED: the swap must complete (or roll back to the restore point)
+	// before the store opens, or the boot could open the old database mid-swap.
+	// The hook never throws into the boot sequence — every outcome is recorded
+	// and logged inside it; the wrapper's belt catches whatever could remain.
+	await swapPendingRestoreBeforeStore({
+		dataDir: config.dataDir,
+		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
+		applyPendingRestore,
 	});
 
 	// Stores

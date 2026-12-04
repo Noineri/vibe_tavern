@@ -12,7 +12,8 @@
  * stage A writes, never a hand-fabricated shape except where a test
  * deliberately corrupts it.
  *
- * The store handles are closed (`closeAllDbs`) before every hook call: the
+ * The fixture stores are closed (their own DB clients) before every hook
+ * call: the
  * hook runs at boot before any connection exists, and on Windows an open
  * handle would block the very renames under test.
  *
@@ -33,7 +34,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { zipSync } from "fflate";
-import { closeAllDbs, createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/backup-service.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
@@ -102,6 +103,17 @@ async function makeInstall(
 	// stronger against a populated one.
 	await mkdir(join(dataDir, "backups"), { recursive: true });
 	const stores = await createStoreContainer(dbPath, dataDir);
+	// Rollback-journal mode for the fixture DBs: the template clone re-executes
+	// WAL, and a WAL database's -wal/-shm names can linger for a long,
+	// load-dependent window after close on Windows (delete-pending), which
+	// made the hook's renames race an OS clock. The swap is file-level and
+	// journal-agnostic — the hook runs before any connection exists, the
+	// incoming snapshot is journal-DELETE, and the snapshots everywhere in
+	// this repo are DELETE-mode for exactly this single-file reason — so the
+	// fixture runs DELETE too and NO WAL sidecar can exist at hook time. The
+	// hook's sidecar-travel logic stays covered by its own branches (no
+	// sidecars → nothing to move).
+	stores.db.$client.exec("PRAGMA journal_mode = DELETE");
 
 	await stores.providers.create({
 		name: `Provider-${tag}`,
@@ -168,16 +180,27 @@ async function makeInstall(
 		await writeFile(absolutePath, bytes);
 	}
 
-	const readRunningMigrationJournal = async (): Promise<RunningMigrationJournal> => {
-		const rows = stores.db.$client
-			.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid")
-			.all() as { created_at: number }[];
-		const last = rows.at(-1);
-		return {
-			lastCreatedAt: last === undefined ? null : Number(last.created_at),
-			appliedMigrationCount: rows.length,
-		};
+	// The journal facts the validator's seam needs, captured once after
+	// seeding — and the store client CLOSED at fixture build: nothing in this
+	// suite needs an open connection afterward, and closing here means NO
+	// handle on the live DB file exists anywhere near the hook's renames (bun
+	// releases a closed SQLite handle's file asynchronously and
+	// load-dependently — a close immediately before the hook raced that
+	// window, the full-suite failure this replaces). The running journal never
+	// changes afterward in this suite.
+	const journalRows = stores.db.$client
+		.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid")
+		.all() as { created_at: number }[];
+	const journalLast = journalRows.at(-1);
+	const journalFacts: RunningMigrationJournal = {
+		lastCreatedAt: journalLast === undefined ? null : Number(journalLast.created_at),
+		appliedMigrationCount: journalRows.length,
 	};
+	stores.db.$client.close();
+
+	// The journal reader seam hands back the facts captured above (the store
+	// client is already closed).
+	const readRunningMigrationJournal = async (): Promise<RunningMigrationJournal> => journalFacts;
 
 	return {
 		dataRoot,
@@ -263,21 +286,34 @@ function expectStatus<T extends PendingRestoreResult["status"]>(
 }
 
 /**
- * Windows releases bun:sqlite's WAL/SHM file handles ASYNCHRONOUSLY after
- * sqlite.close() — measured ~700-1200 ms (the same fact db-connection.ts's
- * sweep grace covers). A cleanly closed WAL database ends with NO sidecars,
- * so their disappearance is the terminal disk state to wait on before the
- * hook may rename them — production boots never hold these handles, this is
- * purely the test closing its own stores.
+ * Release every CLOSED-Database file handle before the hook renames the live
+ * DB. Measured on the pinned Bun (Windows): `sqlite.close()` does NOT
+ * synchronously release the database file's OS handle — it lingers until the
+ * closed Database object is garbage-collected, so a hook run shortly after a
+ * close races an arbitrary GC clock (EBUSY on `vibe-tavern.db` itself, the
+ * full-suite failure this replaces — per-file runs passed on a small heap
+ * where GC happened to run first). A synchronous full GC is the
+ * deterministic release: no OS-clock race remains.
+ */
+function releaseClosedDbHandles(): void {
+	Bun.gc(true);
+}
+
+/**
+ * Terminal-state guard for the hook's renames: the fixture DBs run in
+ * rollback-journal mode (see makeFixture), so NO WAL sidecars exist at hook
+ * time and this returns immediately — it exists as the guard that would
+ * surface any fixture regression back into OS-timing territory instead of
+ * letting a locked rename fail confusingly mid-hook.
  */
 async function waitForSidecarsGone(dbPath: string): Promise<void> {
 	const sidecars = [`${dbPath}-wal`, `${dbPath}-shm`];
-	for (let turn = 0; turn < 200; turn++) {
+	for (let turn = 0; turn < 400; turn++) {
 		const present = await Promise.all(sidecars.map((path) => stat(path).then(() => true, () => false)));
 		if (!present.some(Boolean)) return;
 		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
-	throw new Error(`WAL sidecars never released after closeAllDbs: ${sidecars.join(", ")}`);
+	throw new Error(`WAL sidecars never released after the fixture stores closed: ${sidecars.join(", ")}`);
 }
 
 async function readResult(install: InstallFixture): Promise<PendingRestoreResult> {
@@ -315,7 +351,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);
 		const excludedBefore = await fileHashes(target, [...target.excludedFiles.keys()]);
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "applied");
 
@@ -370,7 +406,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const asideDirName = `replaced-${FIXED_STAMP}`;
 		const asideOfSecondItem = join(target.backupsDir, asideDirName, "characters", "deep", "note.json");
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(
 			await runHook(target, {
@@ -434,7 +470,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			journal: [{ path: "assets/avatar.png", kind: "swapped" }],
 		});
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = await runHook(target, { now: () => FIXED_NOW });
 		expect(outcome.status).toBe("applied");
@@ -460,7 +496,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			await readFile(join(target.dataDir, ...marker.extractionDir.split("/"), "assets", "avatar.png")),
 		);
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = await runHook(target, { now: () => FIXED_NOW });
 		expect(outcome.status).toBe("applied");
@@ -489,7 +525,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		// marker write cannot close. Existence checks must finish the job.
 		await writeMarker(target.dataDir, target.backupsDir, { ...marker, staged: [...INCOMING_ITEMS], replacedDir: asideDirName, journal: [] });
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = await runHook(target, { now: () => FIXED_NOW });
 		expect(outcome.status).toBe("applied");
@@ -527,7 +563,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(marker.kind).toBe("db-only");
 		const filesBefore = await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()]);
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = await runHook(target);
 		expect(outcome.status).toBe("applied");
@@ -631,7 +667,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(marker.kind).toBe("full");
 		expect(marker.rootPrefix).toBe("data");
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "applied");
 
@@ -655,7 +691,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const target = await makeInstall("B", new Map(), { dbName: "vt-custom.db" });
 		await stageInstallInto(source, target);
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "applied");
 
@@ -699,7 +735,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			journal: [],
 		});
 
-		await closeAllDbs();
+		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
 

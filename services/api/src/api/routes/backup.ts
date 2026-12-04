@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import {
   backupCreateRequestSchema,
+  backupRestoreRequestSchema,
   backupUploadChunkRequestSchema,
   backupUploadCompleteRequestSchema,
   backupUploadStartRequestSchema,
@@ -8,7 +9,37 @@ import {
 } from "@vibe-tavern/api-contracts";
 import type { BackupCreateRequest } from "@vibe-tavern/api-contracts";
 import type { BackupRuntimeApi } from "../contract/backup-api.js";
+import { shutdownAfterUpdate } from "../../domain/update/update-orchestrator.js";
+import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { validation } from "../../shared/errors.js";
+
+/**
+ * The injected ending of a completed replace-restore staging: stop serving,
+ * then exit for good — the updater's path (`shutdownAfterUpdate`), which does
+ * NOT relaunch the process (that lesson is the updater's own). Injected into
+ * {@link createBackupRoutes} so no test ever exits the test process; the
+ * production pair is the default.
+ */
+export interface RestoreExitDeps {
+  readonly stopServer: () => boolean | Promise<boolean>;
+  readonly exit: (code: number) => void;
+}
+
+const PRODUCTION_EXIT: RestoreExitDeps = {
+  stopServer: stopRuntimeServer,
+  exit: (code) => process.exit(code),
+};
+
+/**
+ * How long the process stays alive after a completed staging so the route's
+ * `{ restartRequired: true }` answer flushes to the client before the port
+ * closes — the updater's `finishAndExit` grace, applied to the restore
+ * route's single response (the updater's SPA treats a dropped connection
+ * after "swapping" as completed; BR-10's UI gets the same courtesy).
+ * Exported: the route tests observe exactly this window when pinning that a
+ * REFUSED staging never exits (one derivation of the window).
+ */
+export const RESTORE_EXIT_GRACE_MS = 1_500;
 
 /**
  * The backup routes (DATA_BACKUP_RESTORE_PLAN).
@@ -69,8 +100,24 @@ import { validation } from "../../shared/errors.js";
  * shared error mapping, with the stable reason codes documented on the
  * contract slice's validate operation (BR-10's i18n keys). No-store here too:
  * a preview of an archive that may hold API keys is no cache content.
+ *
+ * POST /api/backup/restore (BR-6, wave 4): stage one VALIDATED upload for the
+ * replace-restore swap — the body is `{ uploadId, mode }` and the schema's
+ * literal is the only mode this build implements. Staging writes nothing
+ * live: the complete restore point, the marker and the staged set land under
+ * the excluded backups/ tree. ONLY when the staging completed does the route
+ * end the process through the updater's path — `shutdownAfterUpdate` stops
+ * the runtime server and exits; it does NOT relaunch — after the updater's
+ * grace so the `{ restartRequired: true }` answer reaches the client first
+ * (the non-dismissable restart notice is BR-10's). A staging refusal never
+ * exits: the server keeps serving so the user can pick another archive.
+ *
+ * GET /api/backup/restore/status: the last swap's recorded outcome — the JSON
+ * body is the result the start-up hook wrote (ok, or failed with its stable
+ * reason code), or literal `null` when no outcome is recorded. The client
+ * reads it after a restart to report how the swap went; BR-10 owns the copy.
  */
-export function createBackupRoutes(runtime: BackupRuntimeApi) {
+export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreExitDeps = PRODUCTION_EXIT) {
   return new Hono()
     .post("/api/backup", async (c) => {
       let input: BackupCreateRequest = { secretsIncluded: false, tracesIncluded: false };
@@ -188,5 +235,29 @@ export function createBackupRoutes(runtime: BackupRuntimeApi) {
         200,
         { "Cache-Control": "no-store" },
       );
+    })
+    .post("/api/backup/restore", async (c) => {
+      const raw = await c.req.text().catch(() => "");
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw validation("Backup restore body must be JSON.");
+      }
+      const parsed = backupRestoreRequestSchema.safeParse(json);
+      if (!parsed.success) throw validation("Invalid backup restore request.", { issues: parsed.error.issues });
+      const staged = await runtime.restoreBackup({ uploadId: parsed.data.uploadId, mode: parsed.data.mode });
+      // The staging completed — restore point written, verified and retained,
+      // marker in place. ONLY NOW does the process end, through the updater's
+      // path: stop serving, exit, never relaunch. The grace lets this very
+      // answer reach the client first; a refused staging never reaches this.
+      setTimeout(() => {
+        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit);
+      }, RESTORE_EXIT_GRACE_MS);
+      return c.json({ restartRequired: staged.restartRequired }, 200, { "Cache-Control": "no-store" });
+    })
+    .get("/api/backup/restore/status", async (c) => {
+      const outcome = await runtime.readRestoreStatus();
+      return c.json(outcome, 200, { "Cache-Control": "no-store" });
     });
 }

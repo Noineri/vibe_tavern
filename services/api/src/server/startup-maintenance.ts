@@ -9,6 +9,7 @@
  */
 
 import type { AutoBackupLog, AutoBackupOutcome } from "../domain/backup/auto-backup-service.js";
+import type { ApplyPendingRestoreInput, PendingRestoreOutcome } from "./pending-restore.js";
 
 /**
  * Fire-and-forget wrapper for the boot-time orphan-chunk sweep (called from
@@ -113,4 +114,41 @@ export function scheduleStagingSweep(deps: {
 		.catch((error: unknown) => {
 			console.error("[backup] startup staging sweep crashed:", error);
 		});
+}
+
+/**
+ * The pending-restore swap's boot wiring (DATA_BACKUP_RESTORE_PLAN BR-6,
+ * stage 4): unlike every wrapper above this one is AWAITED by the boot, not
+ * fire-and-forget — the swap must run to completion BEFORE
+ * `createRuntimeStore` opens any connection to the old database (a
+ * fire-and-forget swap would race the store open onto a half-replaced
+ * install), and before the readiness-gated staging sweep could delete the
+ * staged extraction. The hook itself never throws (every outcome — applied,
+ * rolled back, refused, no marker — is a value it records); the try/catch
+ * here is the belt under that contract, exactly like the automatic-backup
+ * wrapper's: a rejecting hook (or a test-injected one) is caught and logged
+ * with the stable prefix, and the boot continues. The hook's injected log
+ * carries the outcome lines; the wrapper adds only the crash line. Structural
+ * deps on purpose: the real caller passes the domain function, the wiring
+ * test passes fakes.
+ */
+export async function swapPendingRestoreBeforeStore(deps: {
+	readonly dataDir: string;
+	/** The DB file path from resolveRuntimeStorePaths — never recomputed. */
+	readonly dbPath: string;
+	/** The hook function — injectable so the wiring test can record or reject. */
+	readonly applyPendingRestore: (input: ApplyPendingRestoreInput) => Promise<PendingRestoreOutcome>;
+}): Promise<void> {
+	try {
+		await deps.applyPendingRestore({
+			dataDir: deps.dataDir,
+			dbPath: deps.dbPath,
+			log: (message, error) => {
+				if (error !== undefined) console.error(message, error);
+				else console.log(message);
+			},
+		});
+	} catch (error) {
+		console.error("[restore] pending-restore swap crashed:", error);
+	}
 }
