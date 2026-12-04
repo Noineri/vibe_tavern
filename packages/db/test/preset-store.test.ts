@@ -12,7 +12,12 @@
  * install has zero presets, so `ensureDefault()` exercises the seed path.
  */
 import { describe, test, expect, beforeEach } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createDb } from "../src/db-connection.js";
+import { ContentStore } from "../src/content-store.js";
+import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { PresetStore } from "../src/stores/preset-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
 
@@ -290,5 +295,30 @@ describe("PresetStore — reorder + sort_order", () => {
     expect(after.map((p) => p.name)).toEqual(["B", "A"]);
     expect(after.find((p) => p.name === "A")?.isDefault).toBe(true);
     expect(after.find((p) => p.name === "B")?.isDefault).toBe(false);
+  });
+});
+
+// Storage Unification SU-1 characterization pin: presets READ from the DB;
+// promptPresets/<id>.json is a write-only mirror. Green on arrival by design
+// (pins existing behavior).
+describe("PresetStore — storage-unification characterization (pins today's read)", () => {
+  test("pins today's read: rewriting the promptPresets/<id>.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "vt-presetstore-mirror-"));
+    const db = await createDb(":memory:");
+    const store = new PresetStore(db, {
+      clock: testClock,
+      idGenerator: testIdGen,
+      content: new ContentStore({ fileStore: createFileStore(dataRoot) }),
+    });
+    const created = await store.create({ name: "DB Name", systemPrompt: "db prompt" });
+
+    // Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
+    // getById no longer regenerates it through the lazy-migration gate).
+    const mirrorPath = join(dataRoot, STORAGE_FOLDERS.promptPresets, `${created.id}.json`);
+    await Bun.write(mirrorPath, JSON.stringify({ name: "Mirror Name", systemPrompt: "mirror prompt" }));
+
+    const fetched = await store.getById(created.id);
+    expect(fetched?.name).toBe("DB Name");
+    expect(fetched?.systemPrompt).toBe("db prompt");
   });
 });

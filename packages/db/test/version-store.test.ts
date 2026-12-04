@@ -284,3 +284,110 @@ describe("VersionStore (VTF Phase 3)", () => {
     expect(await readProfile(dataRoot, "silvius-aggressive", base.id)).toContain("base body");
   });
 });
+
+// Storage Unification SU-1 characterization pins for the named-version
+// lifecycle (bootstrap → create → switch → rename → delete). Each pin is
+// green on arrival by design — it pins what VersionStore + getById SHOW
+// today, so Waves 3–4 can prove nothing visible changed when version text
+// moves into the DB. Inactive-version text is asserted where it lives today:
+// data/characters/<id>/versions/<vid>/.
+describe("VersionStore — storage-unification characterization (pins today's named-version operations)", () => {
+  /** Bootstrap a 3-version character: Base (base-text) → Second (second-text) → Third (third-text). */
+  async function makeThreeVersions() {
+    const s = await setup();
+    const char = await s.characters.create({ name: "Twin", description: "base-text", firstMessage: "base-hello" });
+    const base = await s.versions.ensureBaseVersion(char.id);
+    expect(base.title).toBe("Base");
+
+    const second = await s.versions.createVersion(char.id, "Second");
+    // Fork: root still shows the base text; Base's text is preserved under versions/<baseId>/.
+    expect((await s.characters.getById(char.id))?.description).toBe("base-text");
+    expect(await readProfile(s.dataRoot, char.id, base.id)).toContain("base-text");
+
+    // Edit the active (Second) content at the root; Base stays inactive with its own text.
+    await s.characters.update(char.id, { description: "second-text", firstMessage: "second-hello" });
+    expect((await s.characters.getById(char.id))?.description).toBe("second-text");
+    let list = await s.versions.listVersions(char.id);
+    expect(list.find((v) => v.id === base.id)?.isActive).toBe(false);
+    expect(list.find((v) => v.id === second.id)?.isActive).toBe(true);
+    expect(await readProfile(s.dataRoot, char.id, base.id)).toContain("base-text");
+
+    const third = await s.versions.createVersion(char.id, "Third");
+    // Fork snapshots the current (second) text into versions/<secondId>/; the root is unchanged at fork time.
+    expect(await readProfile(s.dataRoot, char.id, second.id)).toContain("second-text");
+    expect((await s.characters.getById(char.id))?.description).toBe("second-text");
+    await s.characters.update(char.id, { description: "third-text", firstMessage: "third-hello" });
+
+    // The active (Third) shows its own text; the two inactive folders hold theirs.
+    expect((await s.characters.getById(char.id))?.description).toBe("third-text");
+    expect(await readProfile(s.dataRoot, char.id)).toContain("third-text");
+    expect(await readProfile(s.dataRoot, char.id, base.id)).toContain("base-text");
+    expect(await readProfile(s.dataRoot, char.id, second.id)).toContain("second-text");
+    return { ...s, char, base, second, third };
+  }
+
+  test("pins today's bootstrap + create: each inactive version keeps its own distinct text under data/characters/<id>/versions/<vid>/", async () => {
+    const { char, base, second, third, versions, dataRoot } = await makeThreeVersions();
+
+    // Exactly one active at any time; three rows in creation order.
+    const list = await versions.listVersions(char.id);
+    expect(list.map((v) => v.id)).toEqual([base.id, second.id, third.id]);
+    expect(list.filter((v) => v.isActive)).toHaveLength(1);
+    expect(list.find((v) => v.id === third.id)?.isActive).toBe(true);
+
+    // The two inactive snapshots hold their own distinct text on disk.
+    expect(await readProfile(dataRoot, char.id, base.id)).toContain("base-text");
+    expect(await readProfile(dataRoot, char.id, base.id)).not.toContain("second-text");
+    expect(await readProfile(dataRoot, char.id, second.id)).toContain("second-text");
+    expect(await readProfile(dataRoot, char.id, second.id)).not.toContain("base-text");
+  });
+
+  test("pins today's switch: setActive shows the chosen version's text and nothing of the other's, and each inactive folder keeps its own text after the switch", async () => {
+    const { char, base, second, third, characters, versions, dataRoot } = await makeThreeVersions();
+
+    // Switch to Base: getById shows base text + base first message, nothing of the others.
+    await versions.setActive(char.id, base.id);
+    const baseRead = await characters.getById(char.id);
+    expect(baseRead?.description).toBe("base-text");
+    expect(baseRead?.firstMessage).toBe("base-hello");
+    expect(baseRead?.description).not.toContain("second-text");
+    expect(baseRead?.description).not.toContain("third-text");
+    // The switch snapshotted the outgoing root (third-text) into its slot, and
+    // every inactive folder keeps its own text afterwards.
+    expect(await readProfile(dataRoot, char.id, second.id)).toContain("second-text");
+    expect(await readProfile(dataRoot, char.id, third.id)).toContain("third-text");
+
+    // Switch to Second: getById shows exactly second's text; base + third folders untouched.
+    await versions.setActive(char.id, second.id);
+    const secondRead = await characters.getById(char.id);
+    expect(secondRead?.description).toBe("second-text");
+    expect(secondRead?.firstMessage).toBe("second-hello");
+    expect(secondRead?.description).not.toContain("base-text");
+    expect(secondRead?.description).not.toContain("third-text");
+    expect(await readProfile(dataRoot, char.id, base.id)).toContain("base-text");
+    expect(await readProfile(dataRoot, char.id, third.id)).toContain("third-text");
+  });
+
+  test("pins today's rename + delete: renaming an inactive version touches only the title; deleting it removes its folder and row while the others keep their text", async () => {
+    const { char, base, second, third, characters, versions, dataRoot } = await makeThreeVersions();
+    // Make Base active again so Second and Third are both inactive.
+    await versions.setActive(char.id, base.id);
+    expect((await characters.getById(char.id))?.description).toBe("base-text");
+
+    const renamed = await versions.renameVersion(third.id, "Third Renamed");
+    expect(renamed?.title).toBe("Third Renamed");
+    expect((await versions.listVersions(char.id)).find((v) => v.id === third.id)?.title).toBe("Third Renamed");
+    // Rename is title-only: the snapshot text is byte-untouched.
+    expect(await readProfile(dataRoot, char.id, third.id)).toContain("third-text");
+
+    await versions.deleteVersion(char.id, third.id);
+    expect(await folderExists(dataRoot, char.id, third.id)).toBe(false);
+    expect((await versions.listVersions(char.id)).map((v) => v.id)).toEqual([base.id, second.id]);
+    // The active read still shows base; the surviving inactive folder keeps its text.
+    expect((await characters.getById(char.id))?.description).toBe("base-text");
+    expect(await readProfile(dataRoot, char.id, second.id)).toContain("second-text");
+
+    // Deleting a missing version is a no-op (idempotent).
+    await versions.deleteVersion(char.id, third.id);
+  });
+});

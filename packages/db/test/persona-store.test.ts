@@ -211,4 +211,24 @@ describe("PersonaStore folder storage (B2)", () => {
 		expect(fetched?.avatarExt).toBeNull();
 		expect(fetched?.avatarAssetId).toBe("asset_gone");
 	});
+
+	// Storage Unification SU-1 characterization pin: personas READ from the DB;
+	// {id}/persona.json is a write-only mirror. Green on arrival by design.
+	test("pins today's read: rewriting the {id}/persona.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
+		const { dataRoot, store } = await setup();
+		const created = await store.create({ name: "Alex", description: "db description" });
+
+		// Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
+		// getById no longer touches the file through the lazy-migration gate).
+		const mirrorPath = join(dataRoot, PERSONAS, created.id, "persona.json");
+		await Bun.write(
+			mirrorPath,
+			JSON.stringify({ name: "Mirror Name", description: "mirror description", pronouns: "xe/xem", pronounForms: null }),
+		);
+
+		const fetched = await store.getById(created.id);
+		expect(fetched?.name).toBe("Alex");
+		expect(fetched?.description).toBe("db description");
+		expect(fetched?.pronouns).toBeNull();
+	});
 });

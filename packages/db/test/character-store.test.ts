@@ -1158,3 +1158,197 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect((await store.getById(char.id))?.name).toBe("Андреа");
 	});
 });
+
+// Storage Unification SU-1 characterization pins: what getById / listAll /
+// search SHOW today through the VTF overlay. Each pin is green on arrival by
+// design — it pins existing behavior (Waves 3–4 of the storage plan must keep
+// every value asserted here identical while the file side moves). Folder files
+// that must exist WITHOUT the store knowing (malformed / partial folders) are
+// written straight to disk with Bun.write, so the ContentStore text cache
+// stays cold and the reads hit the real files.
+describe("CharacterStore — storage-unification characterization (pins today's reads)", () => {
+	/** Seed a fully-populated character row directly in the DB (hasFileOnDisk=1, steady state). */
+	async function insertFullContentRow(db: Awaited<ReturnType<typeof setup>>["db"], id: string): Promise<void> {
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, default_scenario, first_message, mes_example, mes_example_mode, mes_example_depth, alternate_greetings_json, post_history_instructions, creator_notes, depth_prompt, depth_prompt_depth, depth_prompt_role, system_prompt, tags_json, extensions_json, has_file_on_disk, created_at, updated_at)
+			VALUES (${id}, ${"Row Name"}, ${"row description"}, ${"row personality"}, ${"row scenario"}, ${"row first message"}, ${"row examples"}, ${"once"}, 9, ${JSON.stringify(["row alt"])}, ${"row post-history"}, ${"row notes"}, ${"row depth prompt"}, 8, ${"system"}, ${"row system prompt"}, ${JSON.stringify(["row-tag"])}, ${JSON.stringify({ rowOnly: "keep" })}, 1, ${fixedClock.now()}, ${fixedClock.now()})`);
+	}
+
+	/** Assert the character shows exactly the seeded row's content (the DB-wins shape). */
+	function expectRowContent(fetched: Character | null, id: string): void {
+		expect(fetched?.id).toBe(id);
+		expect(fetched?.name).toBe("Row Name");
+		expect(fetched?.description).toBe("row description");
+		expect(fetched?.personalitySummary).toBe("row personality");
+		expect(fetched?.defaultScenario).toBe("row scenario");
+		expect(fetched?.firstMessage).toBe("row first message");
+		expect(fetched?.mesExample).toBe("row examples");
+		expect(fetched?.mesExampleMode).toBe("once");
+		expect(fetched?.mesExampleDepth).toBe(9);
+		expect(fetched?.alternateGreetings).toEqual(["row alt"]);
+		expect(fetched?.postHistoryInstructions).toBe("row post-history");
+		expect(fetched?.creatorNotes).toBe("row notes");
+		expect(fetched?.depthPrompt).toBe("row depth prompt");
+		expect(fetched?.depthPromptDepth).toBe(8);
+		expect(fetched?.depthPromptRole).toBe("system");
+		expect(fetched?.systemPrompt).toBe("row system prompt");
+		expect(fetched?.tags).toEqual(["row-tag"]);
+		expect(fetched?.extensions).toEqual({ rowOnly: "keep" });
+	}
+
+	test("pins today's read: a VTF folder that disagrees with the row in EVERY overridden content field wins on getById", async () => {
+		const { db, store } = await setup();
+		const created = await store.create({
+			name: "Folder Name",
+			description: "folder description",
+			personalitySummary: "folder personality",
+			defaultScenario: "folder scenario",
+			firstMessage: "folder first message",
+			mesExample: "folder examples",
+			mesExampleMode: "depth",
+			mesExampleDepth: 6,
+			alternateGreetings: ["folder alt"],
+			postHistoryInstructions: "folder post-history",
+			creatorNotes: "folder notes",
+			depthPrompt: "folder depth prompt",
+			depthPromptDepth: 2,
+			depthPromptRole: "user",
+			systemPrompt: "folder system prompt",
+			tags: ["folder-tag"],
+			extensions: { creator: "folder creator", character_version: "9.9", folderOnly: "keep" },
+		});
+		// Behind the store's back: point every content column at a different value.
+		await db.run(sql`UPDATE characters SET
+			name = ${"Row Name"},
+			description = ${"row description"},
+			personality_summary = ${"row personality"},
+			default_scenario = ${"row scenario"},
+			first_message = ${"row first message"},
+			mes_example = ${"row examples"},
+			mes_example_mode = ${"once"},
+			mes_example_depth = 9,
+			alternate_greetings_json = ${JSON.stringify(["row alt"])},
+			post_history_instructions = ${"row post-history"},
+			creator_notes = ${"row notes"},
+			depth_prompt = ${"row depth prompt"},
+			depth_prompt_depth = 8,
+			depth_prompt_role = ${"system"},
+			system_prompt = ${"row system prompt"},
+			tags_json = ${JSON.stringify(["row-tag"])},
+			extensions_json = ${JSON.stringify({ rowOnly: "keep", creator: "row creator", character_version: "0.1" })}
+			WHERE id = ${created.id}`);
+
+		// mergeVtfContent overrides every one of these fields from the folder —
+		// each value shown is the FOLDER's, the row's disagreeing values vanish.
+		const fetched = await store.getById(created.id);
+		expect(fetched?.name).toBe("Folder Name");
+		expect(fetched?.description).toBe("folder description");
+		expect(fetched?.personalitySummary).toBe("folder personality");
+		expect(fetched?.defaultScenario).toBe("folder scenario");
+		expect(fetched?.firstMessage).toBe("folder first message");
+		expect(fetched?.mesExample).toBe("folder examples");
+		expect(fetched?.mesExampleMode).toBe("depth");
+		expect(fetched?.mesExampleDepth).toBe(6);
+		expect(fetched?.alternateGreetings).toEqual(["folder alt"]);
+		expect(fetched?.postHistoryInstructions).toBe("folder post-history");
+		expect(fetched?.creatorNotes).toBe("folder notes");
+		expect(fetched?.depthPrompt).toBe("folder depth prompt");
+		expect(fetched?.depthPromptDepth).toBe(2);
+		expect(fetched?.depthPromptRole).toBe("user");
+		expect(fetched?.systemPrompt).toBe("folder system prompt");
+		expect(fetched?.tags).toEqual(["folder-tag"]);
+		expect(fetched?.extensions).toEqual({ creator: "folder creator", character_version: "9.9", folderOnly: "keep" });
+	});
+
+	test("pins today's read: a row with no folder on disk shows the row's content in every field on getById", async () => {
+		const { db, store } = await setup();
+		const id = "char_nofolder_pin";
+		await insertFullContentRow(db, id);
+
+		// No folder exists → readVtfOverride returns null → the row wins.
+		expectRowContent(await store.getById(id), id);
+	});
+
+	test("pins today's read: a folder without a readable profile.md leaves the row's content on getById (the row wins)", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "char_noprofile_pin";
+		await insertFullContentRow(db, id);
+		// The folder exists — instructions.json (readable!), extensions.json,
+		// greetings/ — but profile.md is missing, so readVtfOverride's fast
+		// path bails before any of them is read.
+		const dir = join(dataRoot, CHARS, id);
+		await mkdir(dir, { recursive: true });
+		await Bun.write(join(dir, "instructions.json"), JSON.stringify({ system_prompt: "folder system prompt" }));
+		await Bun.write(join(dir, "extensions.json"), "{}\n");
+		await mkdir(join(dir, "greetings"), { recursive: true });
+		await Bun.write(join(dir, "greetings", "_index.yaml"), "");
+
+		const fetched = await store.getById(id);
+		expectRowContent(fetched, id);
+		// The folder's readable instructions.json does NOT leak in either.
+		expect(fetched?.systemPrompt).toBe("row system prompt");
+	});
+
+	test("pins today's read: a malformed profile.md parses leniently into DEGENERATE content (empty name and empty first message) that silently overrides the row on getById", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "char_badprofile_pin";
+		await insertFullContentRow(db, id);
+		// A present-but-unparseable profile.md: no frontmatter, no known sections.
+		const dir = join(dataRoot, CHARS, id);
+		await mkdir(dir, { recursive: true });
+		await Bun.write(join(dir, "profile.md"), "this file is not a VTF profile\n");
+
+		// The readers never throw: the parse yields defaults, and because the
+		// override is non-null the DEGENERATE content replaces the row's values.
+		// This is exactly the class the SU-1 divergence audit counts as
+		// `degenerate` — pinned here so Waves 3–4 keep it visible until the
+		// overlay is removed.
+		const fetched = await store.getById(id);
+		expect(fetched?.name).toBe("");
+		expect(fetched?.description).toBe("");
+		expect(fetched?.firstMessage).toBe("");
+		expect(fetched?.personalitySummary).toBeNull();
+		expect(fetched?.defaultScenario).toBeNull();
+		expect(fetched?.mesExample).toBeNull();
+		expect(fetched?.mesExampleMode).toBe("always");
+		expect(fetched?.mesExampleDepth).toBe(4);
+		expect(fetched?.alternateGreetings).toEqual([]);
+		expect(fetched?.postHistoryInstructions).toBeNull();
+		expect(fetched?.creatorNotes).toBeNull();
+		expect(fetched?.depthPrompt).toBeNull();
+		expect(fetched?.depthPromptDepth).toBeNull();
+		expect(fetched?.depthPromptRole).toBeNull();
+		expect(fetched?.systemPrompt).toBeNull();
+		expect(fetched?.tags).toEqual([]);
+		expect(fetched?.extensions).toEqual({});
+		// Non-content fields still come from the row.
+		expect(fetched?.id).toBe(id);
+		expect(fetched?.status).toBe("active");
+	});
+
+	test("pins today's read: listAll returns the row's content with no VTF overlay", async () => {
+		const { db, store } = await setup();
+		const a = await store.create({ name: "Aria", description: "folder desc a" });
+		await store.create({ name: "Bria", description: "folder desc b" });
+		await db.run(sql`UPDATE characters SET name = ${"Row Aria"}, description = ${"row desc a"} WHERE id = ${a.id}`);
+
+		const all = await store.listAll();
+		expect(all.map((c) => c.name).sort()).toEqual(["Bria", "Row Aria"]);
+		const rowA = all.find((c) => c.id === a.id)!;
+		expect(rowA.name).toBe("Row Aria");
+		expect(rowA.description).toBe("row desc a");
+	});
+
+	test("pins today's read: search returns the row's content with no VTF overlay", async () => {
+		const { db, store } = await setup();
+		const a = await store.create({ name: "Aria", description: "folder desc a" });
+		await store.create({ name: "Bria", description: "folder desc b" });
+		await db.run(sql`UPDATE characters SET name = ${"Row Aria"}, description = ${"row desc a"} WHERE id = ${a.id}`);
+
+		// search matches and shows the ROW's values (LIKE over the name column,
+		// mapRow projection — no folder read on this path).
+		const found = await store.search("Row A");
+		expect(found.map((c) => c.id)).toEqual([a.id]);
+		expect(found[0]?.name).toBe("Row Aria");
+		expect(found[0]?.description).toBe("row desc a");
+	});
+});

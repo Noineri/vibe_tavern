@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createDb, type AppDb } from "../src/db-connection.js";
 import * as schema from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
-import { createFileStore } from "../src/file-store.js";
+import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
@@ -35,6 +35,7 @@ function bootstrapCharacter(db: AppDb) {
 }
 
 async function makeStore(): Promise<{
+  dataRoot: string;
   db: AppDb;
   summaryStore: ChatSummaryStore;
   chatStore: ChatStore;
@@ -44,6 +45,7 @@ async function makeStore(): Promise<{
   bootstrapCharacter(db);
   const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
   return {
+    dataRoot,
     db,
     chatStore: new ChatStore(db, { clock: tickClock, idGenerator: idGen }),
     summaryStore: new ChatSummaryStore(db, { clock: tickClock, idGenerator: idGen, content }),
@@ -105,5 +107,40 @@ describe("ChatSummaryStore.create sortOrder auto-increment (SUM-3)", () => {
 
     expect(otherBranch.sortOrder).toBe(0);
     expect(otherChat.sortOrder).toBe(0);
+  });
+});
+
+// Storage Unification SU-1 characterization pin: today the summary TEXT lives
+// ONLY in data/summaries/<id>.md — the DB row holds metadata + a content hash,
+// never the text. getContent returns the file's text verbatim. Green on
+// arrival by design (pins existing behavior); Wave 2 moves the text into
+// chat_summaries.content and Wave 3 switches the reads — every value asserted
+// here must stay identical across that move.
+describe("ChatSummaryStore.getContent — storage-unification characterization (pins today's text read)", () => {
+  test("pins today's read: getContent returns the summaries/<id>.md file text verbatim — the file is the only text copy", async () => {
+    const { dataRoot, summaryStore, chatStore } = await makeStore();
+    const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
+    const branchId = chat.activeBranchId;
+
+    const created = await summaryStore.create({
+      chatId: chat.id,
+      branchId,
+      content: "Middle of the chat.",
+      summarizedFrom: 1,
+      summarizedTo: 50,
+    });
+
+    // The .md file holds the text (writeText appends the trailing newline).
+    const filePath = join(dataRoot, STORAGE_FOLDERS.summaries, `${created.id}.md`);
+    const fileText = await Bun.file(filePath).text();
+    expect(fileText).toBe("Middle of the chat.\n");
+    // getContent IS the file's text, verbatim — the DB row cannot serve it.
+    expect(await summaryStore.getContent(created.id)).toBe(fileText);
+
+    // update rewrites the file; getContent follows the file, not the row.
+    await summaryStore.update(created.id, { content: "Rewritten body." });
+    const afterUpdate = await Bun.file(filePath).text();
+    expect(afterUpdate).toBe("Rewritten body.\n");
+    expect(await summaryStore.getContent(created.id)).toBe(afterUpdate);
   });
 });

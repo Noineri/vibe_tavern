@@ -25,7 +25,7 @@ async function setup(clock: StoreClock = fixedClock) {
 	await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_1', 'C', '2026-01-01', '2026-01-01')`);
 	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_9', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
 	await db.run(sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_x', 'char_1', 'branch_x', 'T', '2026-01-01', '2026-01-01')`);
-	return { store, db, content };
+	return { dataRoot, store, db, content };
 }
 
 // Characterization of the prompt-resolution read path: sortOrder ordering and
@@ -591,5 +591,21 @@ describe("ScriptStore origin + first-enable trust (SS-2)", () => {
 		const payload = (await content.readEntity(STORAGE_FOLDERS.scripts, s.id)) as Record<string, unknown>;
 		expect("origin" in payload).toBe(false);
 		expect("firstEnabledAt" in payload).toBe(false);
+	});
+
+	// Storage Unification SU-1 characterization pin: scripts READ from the DB;
+	// scripts/<id>.json is a write-only mirror. Green on arrival by design.
+	test("pins today's read: rewriting the scripts/<id>.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
+		const { dataRoot, store } = await setup();
+		const created = await store.create({ name: "DB Name", scopeType: "global", enabled: true });
+
+		// Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
+		// getById no longer regenerates it through the lazy-migration gate).
+		const mirrorPath = join(dataRoot, STORAGE_FOLDERS.scripts, `${created.id}.json`);
+		await Bun.write(mirrorPath, JSON.stringify({ name: "Mirror Name", scopeType: "chat" }));
+
+		const fetched = await store.getById(created.id);
+		expect(fetched?.name).toBe("DB Name");
+		expect(fetched?.scopeType).toBe("global");
 	});
 });
