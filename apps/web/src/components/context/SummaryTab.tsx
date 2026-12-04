@@ -112,10 +112,9 @@ export function useSummaryTab({
   const { t } = useT();
   const isMobile = useIsMobile();
   const activeProvider = providers.find((p) => p.isActive) ?? providers[0] ?? null;
-  const messagesById = useSnapshotStore((s) => s.messagesById);
-  const messageOrder = useSnapshotStore((s) => s.messageOrder);
+  const messagesById = useSnapshotStore((s) => isOpen ? s.messagesById : null);
+  const messageOrder = useSnapshotStore((s) => isOpen ? s.messageOrder : null);
   const activeBranchId = useSnapshotStore((s) => s.activeBranch?.id ?? null);
-  const messages = useMemo(() => messageOrder.map((id) => messagesById[id]).filter(Boolean), [messageOrder, messagesById]);
 
   /* ─── state ─── */
   const [summaries, setSummaries] = useState<ChatSummaryRecord[]>([]);
@@ -191,15 +190,15 @@ export function useSummaryTab({
   const effectiveModel = (useChatModel ? (pinnedModel ?? activeProvider?.defaultModel ?? selectedModel) : (pinnedModel ?? selectedModel))?.trim() ?? "";
 
   /* ─── derived data ─── */
-  // Tokenizing the chat is the expensive part of the estimate — a 1000-message
-  // branch costs ~150ms per pass. Both memory sliders recompute the estimate on
-  // every step, so counting has to be keyed on the message set (which cannot
-  // change while a thumb is held) rather than on the slider values. Dragging
-  // then only re-sums integers.
-  const countedMessages = useMemo<CountedMessage[]>(
-    () => messages.map((m) => ({ position: m.position, tokens: countTokens(m.content) })),
-    [messages],
-  );
+  // The modal stays mounted. Subscribe to history only while open and reuse
+  // the shared token cache; slider ticks should only re-sum existing counts.
+  const countedMessages = useMemo<CountedMessage[]>(() => {
+    if (!messagesById || !messageOrder) return [];
+    return messageOrder.flatMap((id) => {
+      const message = messagesById[id];
+      return message ? [{ position: message.position, tokens: countTokens(message.content) }] : [];
+    });
+  }, [messagesById, messageOrder]);
 
   const selectedRangeMessages = useMemo(() => {
     return countedMessages.filter((m) => {
@@ -209,17 +208,16 @@ export function useSummaryTab({
   }, [countedMessages, rangeFrom, rangeTo]);
 
   const excludedRanges = useMemo(() => {
+    if (!isOpen) return [];
     return summaries
       .filter((s) => s.includeInContext && s.excludeSummarized && s.summarizedTo >= s.summarizedFrom)
       .map((s) => ({ from: s.summarizedFrom, to: s.summarizedTo }));
-  }, [summaries]);
+  }, [isOpen, summaries]);
 
-  // Keyed on the draft alone, so a slider step does not re-encode the summary.
-  const summaryTokens = useMemo(() => countTokens(draftText), [draftText]);
-
+  const summaryTokens = useMemo(() => isOpen ? countTokens(draftText) : 0, [isOpen, draftText]);
   const tokenEstimate = useMemo(
-    () => computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages),
-    [summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
+    () => isOpen ? computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages) : null,
+    [isOpen, summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
   );
 
   const contextPct = contextWindow.limit > 0 ? Math.min(100, Math.round((contextWindow.used / contextWindow.limit) * 100)) : 0;
@@ -644,11 +642,11 @@ export function useSummaryTab({
             placeholder={t("summary_placeholder_short")}
           />
         </MobileExpandTextarea>
-        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{tokenEstimate.summaryTokens}t</div>
+        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{summaryTokens}t</div>
       </section>
 
       {/* ── Token estimate ── */}
-      <TokenEstimate estimate={tokenEstimate} />
+      {tokenEstimate && <TokenEstimate estimate={tokenEstimate} />}
 
       {/* ── Provider & Model ── */}
       <section className="mt-4">

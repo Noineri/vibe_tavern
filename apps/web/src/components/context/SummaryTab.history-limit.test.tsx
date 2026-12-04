@@ -1,6 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import type { ChatId } from "@vibe-tavern/domain";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../test/dom-env.js";
+import { wireMessage } from "../../../test/wire-fixtures.js";
+import { getTokenizer } from "../../utils/tokenizer.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 
@@ -113,9 +115,9 @@ afterAll(() => {
 	useBootstrapStore.setState(originalBootstrapState, true);
 });
 
-function Harness() {
-	const tab = useSummaryTab(harnessProps);
-	return <TooltipProvider delayDuration={0}>{tab.detailEditor}{tab.footer}</TooltipProvider>;
+function Harness({ isOpen = true }: { isOpen?: boolean }) {
+	const tab = useSummaryTab({ ...harnessProps, isOpen });
+	return isOpen ? <TooltipProvider delayDuration={0}>{tab.detailEditor}{tab.footer}</TooltipProvider> : null;
 }
 
 async function renderHistoryField() {
@@ -153,6 +155,26 @@ async function expectHistoryLimitCommit(value: "7" | "9"): Promise<void> {
 }
 
 describe("SummaryTab history limit", () => {
+	it("does not encode transcript text while closed and counts the latest text on open", async () => {
+		const encode = spyOn(getTokenizer(), "encode");
+		const initial = "Original turn in the unopened memory budget editor.";
+		const edited = "Edited turn before opening the memory budget editor.";
+		// Locally changed text has no server-known token count yet.
+		const message = wireMessage("msg", { chatId: brandId<ChatId>("chat"), content: initial });
+		useSnapshotStore.setState({ messagesById: { [message.id]: message }, messageOrder: [message.id] });
+		try {
+			const view = render(<Harness isOpen={false} />);
+			act(() => useSnapshotStore.getState().updateMessage(message.id, { content: edited }));
+			expect(encode.mock.calls.map(([text]) => text)).toEqual([]);
+			expect(requests).toEqual([]);
+
+			view.rerender(<Harness />);
+			await waitFor(() => expect(encode.mock.calls.map(([text]) => text)).toEqual([edited]));
+		} finally {
+			encode.mockRestore();
+		}
+	});
+
 	for (const mobile of [false, true]) {
 		it(`renders one ${mobile ? "mobile" : "desktop"} history field with an inside label and Auto beside it`, async () => {
 			mobileViewport = mobile;
