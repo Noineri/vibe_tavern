@@ -14,6 +14,7 @@ import { NumberInput } from "../shared/NumberInput.js";
 import { AiGenParamsRow, type SecondaryGenOverrides } from "../shared/ai-assistant/AiGenParamsRow.js";
 import { AiAssistantConnectionFields } from "../shared/ai-assistant/AiAssistantConnectionFields.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
+import { useProviderModels } from "../../hooks/use-provider-models.js";
 import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
 import { DualRangeSlider } from "./DualRangeSlider.js";
@@ -70,7 +71,6 @@ export interface ContextMemoryModalProps {
   autoSummaryConfig?: AutoSummaryConfig;
   onSummarize: (input: { providerProfileId: string; model?: string; maxMessages: number }) => Promise<string>;
   onSaveSummary: (summary: string) => Promise<string>;
-  onFetchModelsForProfile: (providerProfileId: string) => Promise<Array<{ id: string; label: string; contextLength?: number }>>;
 }
 
 /**
@@ -102,7 +102,6 @@ export function useSummaryTab({
   autoSummaryConfig,
   onSummarize: _onSummarize,
   onSaveSummary: _onSaveSummary,
-  onFetchModelsForProfile,
 }: ContextMemoryModalProps): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
@@ -113,10 +112,9 @@ export function useSummaryTab({
   const { t } = useT();
   const isMobile = useIsMobile();
   const activeProvider = providers.find((p) => p.isActive) ?? providers[0] ?? null;
-  const messagesById = useSnapshotStore((s) => s.messagesById);
-  const messageOrder = useSnapshotStore((s) => s.messageOrder);
+  const messagesById = useSnapshotStore((s) => isOpen ? s.messagesById : null);
+  const messageOrder = useSnapshotStore((s) => isOpen ? s.messageOrder : null);
   const activeBranchId = useSnapshotStore((s) => s.activeBranch?.id ?? null);
-  const messages = useMemo(() => messageOrder.map((id) => messagesById[id]).filter(Boolean), [messageOrder, messagesById]);
 
   /* ─── state ─── */
   const [summaries, setSummaries] = useState<ChatSummaryRecord[]>([]);
@@ -155,8 +153,17 @@ export function useSummaryTab({
     initialProviderId: activeProvider?.id ?? "",
     initialModel: activeProvider?.defaultModel ?? "",
   });
-  const [providerModels, setProviderModels] = useState<Array<{ id: string; label: string; detail?: string }>>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const { models, loading: isLoadingModels, error: modelLoadError } = useProviderModels(
+    isOpen ? selectedProviderId : null,
+    { discoverOnMiss: !useChatModel },
+  );
+  const providerModels = useMemo(() => models.map(({ id, label, contextLength }) => ({
+    id,
+    label,
+    detail: contextLength ? `${contextLength}t` : undefined,
+  })), [models]);
+  const defaultSelectedModel = providers.find(({ id }) => id === selectedProviderId)?.defaultModel;
+  const fallbackSelectedModel = defaultSelectedModel || models[0]?.id || "";
   // History-limit latch: null = AUTO (persisted 0 = unlimited server-side,
   // consumed as `limit || Infinity`), a positive number = manual cap. Touching
   // the slider/number releases the latch; the Auto toggle re-engages it.
@@ -183,15 +190,15 @@ export function useSummaryTab({
   const effectiveModel = (useChatModel ? (pinnedModel ?? activeProvider?.defaultModel ?? selectedModel) : (pinnedModel ?? selectedModel))?.trim() ?? "";
 
   /* ─── derived data ─── */
-  // Tokenizing the chat is the expensive part of the estimate — a 1000-message
-  // branch costs ~150ms per pass. Both memory sliders recompute the estimate on
-  // every step, so counting has to be keyed on the message set (which cannot
-  // change while a thumb is held) rather than on the slider values. Dragging
-  // then only re-sums integers.
-  const countedMessages = useMemo<CountedMessage[]>(
-    () => messages.map((m) => ({ position: m.position, tokens: countTokens(m.content) })),
-    [messages],
-  );
+  // The modal stays mounted. Subscribe to history only while open and reuse
+  // the shared token cache; slider ticks should only re-sum existing counts.
+  const countedMessages = useMemo<CountedMessage[]>(() => {
+    if (!messagesById || !messageOrder) return [];
+    return messageOrder.flatMap((id) => {
+      const message = messagesById[id];
+      return message ? [{ position: message.position, tokens: countTokens(message.content) }] : [];
+    });
+  }, [messagesById, messageOrder]);
 
   const selectedRangeMessages = useMemo(() => {
     return countedMessages.filter((m) => {
@@ -201,17 +208,16 @@ export function useSummaryTab({
   }, [countedMessages, rangeFrom, rangeTo]);
 
   const excludedRanges = useMemo(() => {
+    if (!isOpen) return [];
     return summaries
       .filter((s) => s.includeInContext && s.excludeSummarized && s.summarizedTo >= s.summarizedFrom)
       .map((s) => ({ from: s.summarizedFrom, to: s.summarizedTo }));
-  }, [summaries]);
+  }, [isOpen, summaries]);
 
-  // Keyed on the draft alone, so a slider step does not re-encode the summary.
-  const summaryTokens = useMemo(() => countTokens(draftText), [draftText]);
-
+  const summaryTokens = useMemo(() => isOpen ? countTokens(draftText) : 0, [isOpen, draftText]);
   const tokenEstimate = useMemo(
-    () => computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages),
-    [summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
+    () => isOpen ? computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages) : null,
+    [isOpen, summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
   );
 
   const contextPct = contextWindow.limit > 0 ? Math.min(100, Math.round((contextWindow.used / contextWindow.limit) * 100)) : 0;
@@ -295,26 +301,14 @@ export function useSummaryTab({
     }
   }, [activeProvider, selectedProviderId]);
 
+  useEffect(() => {
+    if (!isOpen || !selectedProviderId || !fallbackSelectedModel) return;
+    setSelectedModel((current) => current || fallbackSelectedModel);
+  }, [isOpen, selectedProviderId, fallbackSelectedModel, setSelectedModel]);
 
   useEffect(() => {
-    if (!isOpen || !selectedProviderId) { setProviderModels([]); return; }
-    let cancelled = false;
-    setIsLoadingModels(true);
-    void onFetchModelsForProfile(selectedProviderId)
-      .then((models) => {
-        if (cancelled) return;
-        setProviderModels(models.map((model) => ({
-          id: model.id,
-          label: model.label || model.id,
-          detail: model.contextLength ? `${model.contextLength}t` : undefined,
-        })));
-        const defaultModel = providers.find((provider) => provider.id === selectedProviderId)?.defaultModel ?? "";
-        setSelectedModel((current) => current || defaultModel || models[0]?.id || "");
-      })
-      .catch((error) => { if (!cancelled) toast.error(error instanceof Error ? error.message : t("models_load_failed")); })
-      .finally(() => { if (!cancelled) setIsLoadingModels(false); });
-    return () => { cancelled = true; };
-  }, [isOpen, onFetchModelsForProfile, providers, selectedProviderId, t]);
+    if (isOpen && !useChatModel && modelLoadError) toast.error(modelLoadError);
+  }, [isOpen, modelLoadError, useChatModel]);
 
   /* ─── helpers ─── */
   function selectSummary(s: ChatSummaryRecord, openDirty = false) {
@@ -648,11 +642,11 @@ export function useSummaryTab({
             placeholder={t("summary_placeholder_short")}
           />
         </MobileExpandTextarea>
-        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{tokenEstimate.summaryTokens}t</div>
+        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{summaryTokens}t</div>
       </section>
 
       {/* ── Token estimate ── */}
-      <TokenEstimate estimate={tokenEstimate} />
+      {tokenEstimate && <TokenEstimate estimate={tokenEstimate} />}
 
       {/* ── Provider & Model ── */}
       <section className="mt-4">
@@ -662,7 +656,7 @@ export function useSummaryTab({
           providerId={selectedProviderId}
           modelName={pinnedModel ?? selectedModel}
           providerModels={providerModels}
-          loadingModels={isLoadingModels}
+          loadingModels={isLoadingModels && !selectedModel && providerModels.length === 0}
           onProviderChange={(id) => {
             setSelectedProviderId(id);
             setSelectedModel("");
