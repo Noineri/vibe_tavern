@@ -1,0 +1,282 @@
+import { describe, expect, test, beforeAll } from "bun:test";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+
+import { createDb } from "../src/db-connection.js";
+import { characters as charactersTable } from "../src/db-schema.js";
+import { ContentStore } from "../src/content-store.js";
+import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
+import { CharacterStore } from "../src/stores/character-store.js";
+import { CharacterFolder } from "../src/stores/character-folder.js";
+import { VersionStore } from "../src/stores/version-store.js";
+import { ChatStore } from "../src/stores/chat-store.js";
+import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
+import { PersonaStore } from "../src/stores/persona-store.js";
+import { LorebookStore } from "../src/stores/lorebook-store.js";
+import {
+	auditStorageDivergence,
+	type EntityDivergence,
+	type StorageDivergenceReport,
+} from "../src/storage-divergence-audit.js";
+
+const CHARS = STORAGE_FOLDERS.characters;
+
+const FIXED_NOW = "2026-06-15T00:00:00.000Z";
+let counter = 0;
+const idGen = { next: (prefix: string) => `${prefix}_sdua_${++counter}` };
+const fixedClock = { now: () => FIXED_NOW };
+
+interface Fixture {
+	dataRoot: string;
+	dbPath: string;
+	characters: Record<string, string>;
+	versions: Record<string, string>;
+	summaries: Record<string, string>;
+	personas: Record<string, string>;
+	lorebooks: Record<string, string>;
+}
+
+/**
+ * Build a fixture data dir with one DB row + file pair per divergence class.
+ * The DB is left AT REST before the audit: converted to the rollback-journal
+ * mode a `snapshotData` copy actually carries (VACUUM INTO output is
+ * delete-mode — probed 2026-12-04) and closed, so no -wal/-shm side files
+ * exist. That makes the read-only proof strict: a readonly SQLite open of a
+ * delete-mode DB touches nothing, so any audit-side write shows up in the
+ * before/after hashes.
+ */
+async function buildFixture(): Promise<Fixture> {
+	const dataRoot = await mkdtemp(join(tmpdir(), "vt-sdua-"));
+	const dbPath = join(dataRoot, "vibe-tavern.db");
+	const db = await createDb(dbPath);
+	const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
+	const folder = new CharacterFolder(content);
+	const characters = new CharacterStore(db, { folder, clock: fixedClock, idGenerator: idGen });
+	const versions = new VersionStore(db, { clock: fixedClock, idGenerator: idGen, folder });
+	const chats = new ChatStore(db, { clock: fixedClock, idGenerator: idGen });
+	const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen, content });
+	const personas = new PersonaStore(db, { content, clock: fixedClock, idGenerator: idGen });
+	const lorebooks = new LorebookStore(db, { clock: fixedClock, idGenerator: idGen, content });
+
+	const charFolder = (id: string) => join(dataRoot, CHARS, id);
+
+	// ── Characters: one per class ────────────────────────────────────────────
+	// equal: create writes row + folder from the same content.
+	const eqChar = await characters.create({ name: "Eq Char", description: "steady", firstMessage: "hello" });
+	// differs: the DB row is edited behind the store's back; the folder keeps the old text.
+	const diffChar = await characters.create({ name: "Diff Char", description: "folder text", firstMessage: "hi" });
+	await db.update(charactersTable).set({ description: "row-edited" }).where(eq(charactersTable.id, diffChar.id));
+	// file-missing: the whole folder is removed; the row stays.
+	const missingChar = await characters.create({ name: "Missing Char", description: "gone", firstMessage: "hi" });
+	await content.deleteEntityFolder(CHARS, missingChar.id);
+	// malformed: profile.md exists on disk but the reader fails on it — a
+	// DIRECTORY where the file should be (pathExists true, readText throws).
+	const malformedChar = await characters.create({ name: "Malformed Char", description: "junk", firstMessage: "hi" });
+	await rm(join(charFolder(malformedChar.id), "profile.md"));
+	await mkdir(join(charFolder(malformedChar.id), "profile.md"));
+	// degenerate: profile.md reads but parses to an empty name AND empty first
+	// message — the greetings folder must go too, or the parse keeps the
+	// orphaned greeting text and the class would be differs, not degenerate.
+	const degenerateChar = await characters.create({ name: "Degenerate Char", description: "overrides", firstMessage: "hi" });
+	await Bun.write(join(charFolder(degenerateChar.id), "profile.md"), "this file is not a VTF profile\n");
+	await rm(join(charFolder(degenerateChar.id), "greetings"), { recursive: true });
+
+	// ── Inactive named versions: readable / malformed / degenerate / missing ──
+	const vChar = await characters.create({ name: "Versioned", description: "v0", firstMessage: "hey" });
+	const base = await versions.ensureBaseVersion(vChar.id);
+	const second = await versions.createVersion(vChar.id, "Second");
+	const third = await versions.createVersion(vChar.id, "Third");
+	const fourth = await versions.createVersion(vChar.id, "Fourth");
+	const fifth = await versions.createVersion(vChar.id, "Fifth");
+	await versions.createVersion(vChar.id, "Sixth"); // active — never audited
+	// Inactive now: base (readable), second, third, fourth, fifth.
+	const vFolder = (v: { id: string }) => join(charFolder(vChar.id), "versions", v.id);
+	// malformed: the snapshot folder exists but every readable file is gone.
+	await rm(join(vFolder(second), "profile.md"));
+	await rm(join(vFolder(second), "instructions.json"));
+	await rm(join(vFolder(second), "extensions.json"));
+	await rm(join(vFolder(second), "greetings"), { recursive: true });
+	// degenerate: the snapshot parses to an empty name AND empty first message
+	// (profile.md garbage + greetings removed — see the character twin above).
+	await Bun.write(join(vFolder(third), "profile.md"), "not a vtf profile\n");
+	await rm(join(vFolder(third), "greetings"), { recursive: true });
+	// file-missing: the whole snapshot folder is gone while the row stays inactive.
+	await rm(vFolder(fifth), { recursive: true });
+
+	// ── Summaries: equal / differs / file-missing / malformed ────────────────
+	// The chat hangs off the already-created versioned character (real FK row).
+	const chat = await chats.createChat({ characterId: vChar.id, title: "T", promptPresetId: null });
+	const branchId = chat.activeBranchId;
+	const sEqual = await summaries.create({ chatId: chat.id, branchId, content: "alpha body", summarizedFrom: 1, summarizedTo: 10 });
+	const sDiffers = await summaries.create({ chatId: chat.id, branchId, content: "original text", summarizedFrom: 11, summarizedTo: 20 });
+	await Bun.write(join(dataRoot, STORAGE_FOLDERS.summaries, `${sDiffers.id}.md`), "tampered text");
+	const sMissing = await summaries.create({ chatId: chat.id, branchId, content: "deleted after this", summarizedFrom: 21, summarizedTo: 30 });
+	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMissing.id}.md`));
+	const sMalformed = await summaries.create({ chatId: chat.id, branchId, content: "unreadable after this", summarizedFrom: 31, summarizedTo: 40 });
+	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
+	await mkdir(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
+
+	// ── Mirrored stores: persona equal, lorebook differs ─────────────────────
+	const eqPersona = await personas.create({ name: "Mirror Keeper", description: "db desc" });
+	const diffLorebook = await lorebooks.createLorebook({ name: "LB", scopeType: "global" });
+	await Bun.write(
+		join(dataRoot, STORAGE_FOLDERS.lorebooks, `${diffLorebook.id}.json`),
+		JSON.stringify({ name: "Tampered" }),
+	);
+
+	db.$client.exec("PRAGMA journal_mode = DELETE");
+	db.$client.close();
+
+	return {
+		dataRoot,
+		dbPath,
+		characters: {
+			equal: eqChar.id,
+			differs: diffChar.id,
+			missing: missingChar.id,
+			malformed: malformedChar.id,
+			degenerate: degenerateChar.id,
+			versioned: vChar.id,
+		},
+		versions: {
+			readableA: base.id,
+			malformed: second.id,
+			degenerate: third.id,
+			readableB: fourth.id,
+			missing: fifth.id,
+		},
+		summaries: { equal: sEqual.id, differs: sDiffers.id, missing: sMissing.id, malformed: sMalformed.id },
+		personas: { equal: eqPersona.id },
+		lorebooks: { differs: diffLorebook.id },
+	};
+}
+
+/** Recursive sha256 over every file of the tree; keys are forward-slash relative paths. */
+async function hashTree(root: string, prefix = ""): Promise<Map<string, string>> {
+	const hashes = new Map<string, string>();
+	for (const entry of await readdir(root, { withFileTypes: true })) {
+		const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+		const abs = join(root, entry.name);
+		if (entry.isDirectory()) {
+			for (const [k, v] of await hashTree(abs, rel)) hashes.set(k, v);
+		} else {
+			const bytes = new Uint8Array(await Bun.file(abs).arrayBuffer());
+			hashes.set(rel, new Bun.CryptoHasher("sha256").update(bytes).digest("hex"));
+		}
+	}
+	return hashes;
+}
+
+function sumCounts(entity: EntityDivergence): number {
+	return entity.counts.equal + entity.counts.differs + entity.counts["file-missing"] + entity.counts.malformed + entity.counts.degenerate;
+}
+
+function allSamplePaths(report: StorageDivergenceReport): string[] {
+	return Object.values(report.entities).flatMap((entity) => Object.values(entity.samples).flat());
+}
+
+describe("storage divergence audit (SU-1)", () => {
+	let fixture: Fixture;
+	let report: StorageDivergenceReport;
+
+	beforeAll(async () => {
+		fixture = await buildFixture();
+		report = await auditStorageDivergence({ dataDir: fixture.dataRoot, dbPath: fixture.dbPath });
+	}, 60_000);
+
+	test("classifies characters: equal / differs / file-missing / malformed / degenerate", () => {
+		const characters = report.entities.characters;
+		// Six rows: five class fixtures + the versioned character (whose row and
+		// root folder agree — it counts as equal too).
+		expect(characters.total).toBe(6);
+		expect(characters.counts).toEqual({ equal: 2, differs: 1, "file-missing": 1, malformed: 1, degenerate: 1 });
+		expect(characters.samples.equal).toEqual(
+			[`characters/${fixture.characters.equal}`, `characters/${fixture.characters.versioned}`].sort(),
+		);
+		expect(characters.samples.differs).toEqual([`characters/${fixture.characters.differs}`]);
+		expect(characters.samples["file-missing"]).toEqual([`characters/${fixture.characters.missing}`]);
+		expect(characters.samples.malformed).toEqual([`characters/${fixture.characters.malformed}`]);
+		expect(characters.samples.degenerate).toEqual([`characters/${fixture.characters.degenerate}`]);
+	});
+
+	test("classifies inactive named versions: readable (equal), malformed, degenerate, file-missing", () => {
+		const versions = report.entities.versions;
+		expect(versions.total).toBe(5);
+		expect(versions.counts).toEqual({ equal: 2, differs: 0, "file-missing": 1, malformed: 1, degenerate: 1 });
+		const charPrefix = `characters/${fixture.characters.versioned}/versions`;
+		expect(versions.samples.equal).toEqual([`${charPrefix}/${fixture.versions.readableA}`, `${charPrefix}/${fixture.versions.readableB}`].sort());
+		expect(versions.samples.malformed).toEqual([`${charPrefix}/${fixture.versions.malformed}`]);
+		expect(versions.samples.degenerate).toEqual([`${charPrefix}/${fixture.versions.degenerate}`]);
+		expect(versions.samples["file-missing"]).toEqual([`${charPrefix}/${fixture.versions.missing}`]);
+		expect(versions.samples.differs).toEqual([]);
+	});
+
+	test("classifies summaries: equal / differs / file-missing / malformed", () => {
+		const summaries = report.entities.summaries;
+		expect(summaries.total).toBe(4);
+		expect(summaries.counts).toEqual({ equal: 1, differs: 1, "file-missing": 1, malformed: 1, degenerate: 0 });
+		expect(summaries.samples.equal).toEqual([`summaries/${fixture.summaries.equal}.md`]);
+		expect(summaries.samples.differs).toEqual([`summaries/${fixture.summaries.differs}.md`]);
+		expect(summaries.samples["file-missing"]).toEqual([`summaries/${fixture.summaries.missing}.md`]);
+		expect(summaries.samples.malformed).toEqual([`summaries/${fixture.summaries.malformed}.md`]);
+	});
+
+	test("classifies the mirrored stores: persona equal, lorebook differs (information only)", () => {
+		expect(report.entities.personas.total).toBe(1);
+		expect(report.entities.personas.counts.equal).toBe(1);
+		expect(report.entities.personas.samples.equal).toEqual([`personas/${fixture.personas.equal}/persona.json`]);
+
+		expect(report.entities.lorebooks.total).toBe(1);
+		expect(report.entities.lorebooks.counts.differs).toBe(1);
+		expect(report.entities.lorebooks.samples.differs).toEqual([`lorebooks/${fixture.lorebooks.differs}.json`]);
+
+		// No rows in the fixture → zeroed counts, no samples.
+		expect(report.entities.scripts).toEqual({
+			total: 0,
+			counts: { equal: 0, differs: 0, "file-missing": 0, malformed: 0, degenerate: 0 },
+			samples: { equal: [], differs: [], "file-missing": [], malformed: [], degenerate: [] },
+		});
+		expect(report.entities.presets.total).toBe(0);
+	});
+
+	test("counts add up to total and every sampled path is a data-dir-relative forward-slash path", () => {
+		for (const [name, entity] of Object.entries(report.entities)) {
+			expect(sumCounts(entity), `${name} total`).toBe(entity.total);
+		}
+		for (const path of allSamplePaths(report)) {
+			expect(path.includes("\\")).toBe(false);
+			expect(path.startsWith("/")).toBe(false);
+			expect(path.includes("..")).toBe(false);
+			expect(/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(path)).toBe(true);
+		}
+	});
+
+	test("samples are bounded at 20 per class", async () => {
+		// A fixture with 21 agreeable characters: equal is counted 21 times but
+		// sampled at most 20.
+		const root = await mkdtemp(join(tmpdir(), "vt-sdua-bound-"));
+		const db = await createDb(join(root, "vibe-tavern.db"));
+		const content = new ContentStore({ fileStore: createFileStore(root) });
+		const store = new CharacterStore(db, { folder: new CharacterFolder(content), clock: fixedClock, idGenerator: idGen });
+		for (let i = 0; i < 21; i++) await store.create({ name: `Bulk ${i}`, description: "same", firstMessage: "hi" });
+		db.$client.close();
+
+		const bound = await auditStorageDivergence({ dataDir: root, dbPath: join(root, "vibe-tavern.db") });
+		expect(bound.entities.characters.total).toBe(21);
+		expect(bound.entities.characters.counts.equal).toBe(21);
+		expect(bound.entities.characters.samples.equal).toHaveLength(20);
+		expect(bound.entities.characters.samples.equal).toEqual([...bound.entities.characters.samples.equal].sort());
+	}, 60_000);
+
+	test("the audit is read-only: the DB file and every file of the data dir are byte-identical before and after", async () => {
+		const before = await hashTree(fixture.dataRoot);
+		await auditStorageDivergence({ dataDir: fixture.dataRoot, dbPath: fixture.dbPath });
+		const after = await hashTree(fixture.dataRoot);
+		expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+		for (const [path, hash] of before) {
+			expect(after.get(path), `${path} changed`).toBe(hash);
+		}
+	}, 60_000);
+});

@@ -17,6 +17,14 @@ export {
 export { createFileStore, STORAGE_FOLDERS, IMAGE_EXTENSIONS, type FileStore, type StorageFolder } from './file-store.js';
 export { ContentStore } from './content-store.js';
 export {
+  auditStorageDivergence,
+  type DivergenceClass,
+  type DivergenceClassCounts,
+  type EntityDivergence,
+  type StorageDivergenceAuditInput,
+  type StorageDivergenceReport,
+} from './storage-divergence-audit.js';
+export {
   buildContextSearchIndex,
   DEFAULT_SEARCH_LIMIT,
   type ContextChannel,

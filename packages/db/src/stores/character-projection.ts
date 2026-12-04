@@ -1,0 +1,130 @@
+/**
+ * Character pure projections — the two functions behind the store's read path,
+ * extracted verbatim from `character-store.ts` (the file-size ratchet required
+ * a module split; the extraction is behavior-identical and the store tests
+ * prove it at their existing baselines).
+ *
+ * Consumers:
+ *   - `CharacterStore` (mapRow / applyVtfContentOverride delegate here);
+ *   - the SU-1 storage divergence audit, which must compare «what the app
+ *     shows» against «what the row holds» through the app's OWN code, never a
+ *     second derivation;
+ *   - the SU-3 reconcile pass, which reuses the same pair.
+ *
+ * This module is PURE: no I/O, no store instance, no clock. The `Character`
+ * shape stays in `character-store.ts` (type-only import — erased at runtime,
+ * so there is no real import cycle).
+ */
+
+import type { Character } from './character-store.js';
+import { characters } from '../db-schema.js';
+import type { VtfCharacterContent } from '../vtf/index.js';
+
+/**
+ * The content fields the VTF read overlay overrides on a {@link Character} —
+ * exactly the keys of {@link VtfCharacterContent}. This is the comparison
+ * domain of the storage divergence audit: on these fields `getById` shows the
+ * folder's parse; on everything else the DB row stands.
+ */
+export const VTF_CONTENT_OVERRIDE_FIELDS = [
+  'name',
+  'description',
+  'personalitySummary',
+  'defaultScenario',
+  'firstMessage',
+  'mesExample',
+  'mesExampleMode',
+  'mesExampleDepth',
+  'alternateGreetings',
+  'postHistoryInstructions',
+  'creatorNotes',
+  'depthPrompt',
+  'depthPromptDepth',
+  'depthPromptRole',
+  'systemPrompt',
+  'tags',
+  'extensions',
+] as const;
+
+export type VtfContentOverrideField = (typeof VTF_CONTENT_OVERRIDE_FIELDS)[number];
+
+/** Compile-time exactness: the field list must cover exactly the VtfCharacterContent keys — never more, never fewer. `true` when it does; `never` (a type error at every use) when it drifts. */
+type FieldsMatchVtfKeys = [VtfContentOverrideField] extends [keyof VtfCharacterContent]
+  ? [keyof VtfCharacterContent] extends [VtfContentOverrideField]
+    ? true
+    : never
+  : never;
+export type VtfContentOverrideFieldsExact = FieldsMatchVtfKeys;
+
+/** Derive the URL-ish slug from a display name (`characters.slug` is computed, never stored). */
+function deriveSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+/**
+ * Project a `characters` DB row onto the store-level {@link Character} — the
+ * row side of every read ({@link CharacterStore.getById}, listAll, search, …).
+ */
+export function mapCharacterRow(row: typeof characters.$inferSelect): Character {
+  return {
+    id: row.id,
+    slug: deriveSlug(row.name),
+    name: row.name,
+    description: row.description,
+    personalitySummary: row.personalitySummary,
+    defaultScenario: row.defaultScenario,
+    firstMessage: row.firstMessage,
+    mesExample: row.mesExample,
+    mesExampleMode: row.mesExampleMode,
+    mesExampleDepth: row.mesExampleDepth,
+    alternateGreetings: JSON.parse(row.alternateGreetingsJson),
+    postHistoryInstructions: row.postHistoryInstructions,
+    creatorNotes: row.creatorNotes,
+    characterBook: row.characterBookJson ? JSON.parse(row.characterBookJson) : null,
+    depthPrompt: row.depthPrompt,
+    depthPromptDepth: row.depthPromptDepth,
+    depthPromptRole: row.depthPromptRole,
+    extensions: JSON.parse(row.extensionsJson),
+    systemPrompt: row.systemPrompt,
+    tags: JSON.parse(row.tagsJson),
+    avatarAssetId: row.avatarAssetId,
+    avatarFullAssetId: row.avatarFullAssetId,
+    avatarCropJson: row.avatarCropJson ?? null,
+    avatarExt: row.avatarExt ?? null,
+    avatarFullExt: row.avatarFullExt ?? null,
+    avatarSourceAssetId: row.avatarSourceAssetId ?? null,
+    includeGalleryInPrompt: row.includeGalleryInPrompt,
+    includeAvatarInPrompt: row.includeAvatarInPrompt,
+    avatarDescription: row.avatarDescription ?? null,
+    status: row.status as Character['status'],
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/** Override the content fields of a DB-row character with VTF-parsed content (sourced from {@link CharacterFolder}.readVtfOverride). Media/avatar/status/timestamps are preserved. */
+export function mergeVtfContent(base: Character, vtf: VtfCharacterContent): Character {
+  return {
+    ...base,
+    name: vtf.name,
+    description: vtf.description,
+    personalitySummary: vtf.personalitySummary,
+    defaultScenario: vtf.defaultScenario,
+    firstMessage: vtf.firstMessage,
+    mesExample: vtf.mesExample,
+    mesExampleMode: vtf.mesExampleMode,
+    mesExampleDepth: vtf.mesExampleDepth,
+    alternateGreetings: vtf.alternateGreetings,
+    postHistoryInstructions: vtf.postHistoryInstructions,
+    creatorNotes: vtf.creatorNotes,
+    depthPrompt: vtf.depthPrompt,
+    depthPromptDepth: vtf.depthPromptDepth,
+    depthPromptRole: vtf.depthPromptRole,
+    systemPrompt: vtf.systemPrompt,
+    tags: vtf.tags,
+    extensions: vtf.extensions,
+  };
+}

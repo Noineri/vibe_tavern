@@ -4,6 +4,7 @@ import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import type { CharacterFolder } from './character-folder.js';
 import type { CharacterDirectoryRegistry } from './character-directory-registry.js';
+import { mapCharacterRow, mergeVtfContent } from './character-projection.js';
 import { profileFromCharacter, serializeProfileMd, type VtfCharacterContent } from '../vtf/index.js';
 
 // ─── Input types ──────────────────────────────────────────────────────────────
@@ -176,31 +177,7 @@ export class CharacterStore {
     if (!this.folder) return char;
     const override = await this.folder.readVtfOverride(folderName);
     if (override === null) return char;
-    return this.mergeVtfContent(char, override);
-  }
-
-  /** Override the content fields of a DB-row character with VTF-parsed content (sourced from {@link CharacterFolder}.readVtfOverride). Media/avatar/status/timestamps are preserved. */
-  private mergeVtfContent(base: Character, vtf: VtfCharacterContent): Character {
-    return {
-      ...base,
-      name: vtf.name,
-      description: vtf.description,
-      personalitySummary: vtf.personalitySummary,
-      defaultScenario: vtf.defaultScenario,
-      firstMessage: vtf.firstMessage,
-      mesExample: vtf.mesExample,
-      mesExampleMode: vtf.mesExampleMode,
-      mesExampleDepth: vtf.mesExampleDepth,
-      alternateGreetings: vtf.alternateGreetings,
-      postHistoryInstructions: vtf.postHistoryInstructions,
-      creatorNotes: vtf.creatorNotes,
-      depthPrompt: vtf.depthPrompt,
-      depthPromptDepth: vtf.depthPromptDepth,
-      depthPromptRole: vtf.depthPromptRole,
-      systemPrompt: vtf.systemPrompt,
-      tags: vtf.tags,
-      extensions: vtf.extensions,
-    };
+    return mergeVtfContent(char, override);
   }
 
   /**
@@ -708,48 +685,13 @@ export class CharacterStore {
   // ─── Row mapper ────────────────────────────────────────────────────────────
 
   private mapRow(row: typeof characters.$inferSelect): Character {
-    return {
-      id: row.id,
-      slug: deriveSlug(row.name),
-      name: row.name,
-      description: row.description,
-      personalitySummary: row.personalitySummary,
-      defaultScenario: row.defaultScenario,
-      firstMessage: row.firstMessage,
-      mesExample: row.mesExample,
-      mesExampleMode: row.mesExampleMode,
-      mesExampleDepth: row.mesExampleDepth,
-      alternateGreetings: JSON.parse(row.alternateGreetingsJson),
-      postHistoryInstructions: row.postHistoryInstructions,
-      creatorNotes: row.creatorNotes,
-      characterBook: row.characterBookJson ? JSON.parse(row.characterBookJson) : null,
-      depthPrompt: row.depthPrompt,
-      depthPromptDepth: row.depthPromptDepth,
-      depthPromptRole: row.depthPromptRole,
-      extensions: JSON.parse(row.extensionsJson),
-      systemPrompt: row.systemPrompt,
-      tags: JSON.parse(row.tagsJson),
-      avatarAssetId: row.avatarAssetId,
-      avatarFullAssetId: row.avatarFullAssetId,
-      avatarCropJson: row.avatarCropJson ?? null,
-      avatarExt: row.avatarExt ?? null,
-      avatarFullExt: row.avatarFullExt ?? null,
-      avatarSourceAssetId: row.avatarSourceAssetId ?? null,
-      includeGalleryInPrompt: row.includeGalleryInPrompt,
-      includeAvatarInPrompt: row.includeAvatarInPrompt,
-      avatarDescription: row.avatarDescription ?? null,
-      status: row.status as Character['status'],
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
+    return mapCharacterRow(row);
   }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function deriveSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-}
+// The pure Character projections (row mapper, VTF merge, the override field
+// list) live in `character-projection.ts` — extracted verbatim so the file-size
+// ratchet holds and the storage divergence audit can reuse the app's own
+// comparison code. CharacterStore delegates to them below.
