@@ -48,7 +48,7 @@
 
 import { Database } from "bun:sqlite";
 import { mkdir, open, readdir, rm, stat, type FileHandle } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
 import { BACKUP_TABLE_CLASSES, DATA_DIR_EXCLUSIONS, SECRET_COLUMNS, type DataDirExclusion } from "./backup-inventory.js";
 import {
@@ -131,6 +131,51 @@ export function matchingDataDirExclusion(relativePath: string): DataDirExclusion
 	return null;
 }
 
+// ─── Live-database matching ──────────────────────────────────────────────────
+
+/**
+ * The skipped-entry reason for the live DB and its sidecars — the walker's
+ * own extension of the inventory list's wording ("the snapshot replaces
+ * them"), so a renamed live DB is recorded in the manifest like every other
+ * exclusion, never dropped silently.
+ */
+const LIVE_DB_SKIPPED_REASON = "live database — the backup carries its VACUUM INTO snapshot instead";
+
+/**
+ * Is this data-dir-relative walked path the live database itself or one of
+ * its `-wal`/`-shm` sidecars?
+ *
+ * The ONE derivation of the plan's exclusion rule ("the live DB with its
+ * sidecars — the snapshot replaces them") extended by its RESOLVED PATH: the
+ * inventory list names only the literal `vibe-tavern.db`, but the documented
+ * `VIBE_TAVERN_DB_PATH` seam can put the live database inside the data dir
+ * under another name — and a DB under any other name is exactly as full of
+ * API keys, so it must leave every archive the same way, snapshot instead of
+ * raw bytes. `liveDbRelativePath` is the resolved live DB as a data-dir-
+ * relative forward-slash path (null when it lies outside the data dir —
+ * then nothing matches, and a DB outside changes nothing). Case folds the
+ * way {@link matchingDataDirExclusion} folds.
+ */
+export function isLiveDbDataDirPath(relativePath: string, liveDbRelativePath: string | null): boolean {
+	if (liveDbRelativePath === null) return false;
+	const path = FILESYSTEM_IS_CASE_INSENSITIVE ? relativePath.toLowerCase() : relativePath;
+	const db = FILESYSTEM_IS_CASE_INSENSITIVE ? liveDbRelativePath.toLowerCase() : liveDbRelativePath;
+	return path === db || path === `${db}-wal` || path === `${db}-shm`;
+}
+
+/**
+ * The live DB's resolved path as a data-dir-relative forward-slash path, or
+ * null when it lies outside the data dir (the `VIBE_TAVERN_DB_PATH` seam
+ * honours any path). The walker's input form — callers hand it the same
+ * resolved dbPath they hand the snapshot core.
+ */
+function liveDbDataDirRelative(dataDir: string, liveDbPath: string | undefined): string | null {
+	if (liveDbPath === undefined) return null;
+	const relativePath = relative(resolve(dataDir), resolve(liveDbPath)).split(sep).join("/");
+	if (relativePath.length === 0 || relativePath.startsWith("..")) return null;
+	return relativePath;
+}
+
 function isStoredEntry(relativePath: string): boolean {
 	const base = relativePath.slice(relativePath.lastIndexOf("/") + 1);
 	const dot = base.lastIndexOf(".");
@@ -153,8 +198,17 @@ interface WalkedDataDir {
  * link/non-regular entry. Exported for the replace-restore swap (BR-6/B),
  * whose moved-aside walk must consult exactly this exclusion list — never a
  * second walker.
+ *
+ * `liveDbPath` is the install's resolved live database (the same path the
+ * snapshot core opens read-only). The walk excludes it and its `-wal`/`-shm`
+ * sidecars by RESOLVED PATH ({@link isLiveDbDataDirPath}), recording each as
+ * a skipped entry — a DB renamed through `VIBE_TAVERN_DB_PATH` inside the
+ * data dir must never be packed as an ordinary data file (BR-6b/A). The
+ * default-named DB is caught by the static inventory list first, exactly as
+ * before; a live DB outside the data dir excludes nothing.
  */
-export async function walkDataDir(dataDir: string): Promise<WalkedDataDir> {
+export async function walkDataDir(dataDir: string, liveDbPath?: string): Promise<WalkedDataDir> {
+	const liveDbRelative = liveDbDataDirRelative(dataDir, liveDbPath);
 	const files: string[] = [];
 	const skippedEntries: BackupManifestSkippedEntry[] = [];
 	async function walk(relativeSegments: readonly string[]): Promise<void> {
@@ -175,6 +229,14 @@ export async function walkDataDir(dataDir: string): Promise<WalkedDataDir> {
 				if (relativePath === "manifest.json") {
 					skippedEntries.push({ path: relativePath, reason: "reserved archive name — the backup's own manifest travels here" });
 				}
+				continue;
+			}
+			if (isLiveDbDataDirPath(relativePath, liveDbRelative)) {
+				// The live DB under a non-default name, or its sidecar: the snapshot
+				// replaces it, so packing it would carry raw unscrubbed bytes (API
+				// keys included) under a manifest that says secretsIncluded: false.
+				// Recorded like every other exclusion — never dropped silently.
+				skippedEntries.push({ path: relativePath, reason: LIVE_DB_SKIPPED_REASON });
 				continue;
 			}
 			if (dirent.isSymbolicLink()) {
@@ -567,8 +629,10 @@ export async function createVtBackup(input: CreateBackupInput): Promise<CreatedV
 		// journal facts from the same copy.
 		const migration = await scrubSnapshotCopy(tempSnapshotPath, input.secretsIncluded, input.tracesIncluded);
 
-		// 4. Walk the data dir and hand the pack to the stream.
-		const walked = await walkDataDir(dataDir);
+		// 4. Walk the data dir and hand the pack to the stream. The walk learns
+		// the resolved live DB path so the database leaves the archive by its
+		// RESOLVED path (the snapshot replaces it), whatever its file name.
+		const walked = await walkDataDir(dataDir, dbPath);
 		const packed = buildPackedList(dataDir, walked.files, tempSnapshotPath);
 		const pump = new BackupArchivePump(
 			packed,

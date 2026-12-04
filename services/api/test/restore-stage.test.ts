@@ -40,7 +40,7 @@ import { createStoreContainer, characters, chats, chatBranches, messages, type S
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
-import { validateStagedBackup, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
+import { validateStagedBackup, walkFiles, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
 import {
 	pendingRestoreMarkerPath,
 	stageReplaceRestore,
@@ -90,12 +90,14 @@ interface RestoreStageFixture {
 /**
  * One install under test: a template-backed FILE DB (provider key + chat
  * scaffold + v2 trace), included data files, one entry of every exclusion
- * class, and the journal reader seam the validator takes.
+ * class, and the journal reader seam the validator takes. `dbName` renames
+ * the live DB inside the data dir — the documented `VIBE_TAVERN_DB_PATH`
+ * seam — for the BR-6b/A pins.
  */
-async function makeFixture(): Promise<RestoreStageFixture> {
+async function makeFixture(options: { dbName?: string } = {}): Promise<RestoreStageFixture> {
 	const dataRoot = await mkdtemp(join(tmpdir(), "vt-restore-stage-"));
 	const dataDir = join(dataRoot, "data");
-	const dbPath = join(dataDir, "vibe-tavern.db");
+	const dbPath = join(dataDir, options.dbName ?? "vibe-tavern.db");
 	await mkdir(dataDir, { recursive: true });
 	const stores = await createStoreContainer(dbPath, dataDir);
 
@@ -544,5 +546,36 @@ describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 		expect(names).toContain(first.restorePointName);
 		expect(names).toContain(second.restorePointName);
 		expect(names.length).toBe(2);
+	});
+
+	it("the restore point of a renamed-live-DB install carries no custom.db (BR-6b/A)", async () => {
+		// The restore point is built through createVtBackup — its walker must
+		// exclude the live DB by its RESOLVED path (here custom.db, the
+		// documented VIBE_TAVERN_DB_PATH seam inside the data dir), not only the
+		// literal default name, or the raw unscrubbed DB rides in every restore
+		// point.
+		const fixture = await makeFixture({ dbName: "custom.db" });
+		const before = await fixture.liveFileHashes();
+		const uploadId = await stageIncomingBackup(fixture);
+		const outcome = await runStage(fixture, uploadId);
+		expect(outcome.restartRequired).toBe(true);
+
+		await validateRestorePoint(fixture, outcome.restorePointName, async (validated) => {
+			const extracted = await walkFiles(validated.extractionDir);
+			expect(extracted).not.toContain("custom.db");
+			expect(extracted).not.toContain("custom.db-wal");
+			expect(extracted).not.toContain("custom.db-shm");
+			expect(extracted).toContain("characters/mira.json");
+			// The exclusion is recorded in the restore point's manifest, never
+			// dropped silently.
+			const skippedPaths = (validated.manifest?.skippedEntries ?? []).map((entry) => entry.path);
+			for (const path of ["custom.db", "custom.db-wal", "custom.db-shm"]) {
+				expect(skippedPaths).toContain(path);
+			}
+		});
+
+		// The live install (custom-named DB included) is untouched by its own
+		// restore-point build.
+		expect(await fixture.liveFileHashes()).toEqual(before);
 	});
 });

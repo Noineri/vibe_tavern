@@ -22,15 +22,21 @@
  * name passes the repo's one path-safety check; temp paths are removed on
  * every exit path; DB/text entries deflate while image/audio entries store;
  * the keys-on run carries the secrets and says so in the manifest.
+ *
+ * BR-6b/A rework: the live database leaves every archive by its RESOLVED
+ * path, whatever its file name — a DB renamed through `VIBE_TAVERN_DB_PATH`
+ * inside the data dir is excluded by the walker (recorded in
+ * skippedEntries) instead of being packed raw and unscrubbed; a live DB
+ * outside the data dir changes nothing.
  */
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile, readdir, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, stat, writeFile, readFile, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, proxyProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive, resolveEntryPath } from "../src/server/archive-extract.js";
-import { createVtBackup, isExcludedDataDirPath } from "../src/domain/backup/backup-service.js";
+import { SNAPSHOT_ARCHIVE_NAME, createVtBackup, isExcludedDataDirPath } from "../src/domain/backup/backup-service.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
 
 const API_KEY = "sk-vt-backup-seed-KEY-do-not-lose";
@@ -159,18 +165,57 @@ function countRows(snapshotDbPath: string, table: string): number {
 	}
 }
 
-async function runBackup(options: { secretsIncluded: boolean; tracesIncluded: boolean }): Promise<BackupRun> {
+/** Every regular file under `root` as relative path → bytes — the
+ *  decompressed archive contents, once the zip has been extracted. */
+async function readExtractedFiles(root: string): Promise<Map<string, Uint8Array>> {
+	const out = new Map<string, Uint8Array>();
+	async function walk(relativeSegments: readonly string[]): Promise<void> {
+		const dirents = await readdir(join(root, ...relativeSegments), { withFileTypes: true });
+		for (const dirent of dirents) {
+			const childSegments = [...relativeSegments, dirent.name];
+			if (dirent.isDirectory()) {
+				await walk(childSegments);
+				continue;
+			}
+			if (dirent.isFile()) out.set(childSegments.join("/"), new Uint8Array(await readFile(join(root, ...childSegments))));
+		}
+	}
+	await walk([]);
+	return out;
+}
+
+/** Does the needle's byte sequence appear anywhere in the haystack? */
+function bytesContain(haystack: Uint8Array, needle: Uint8Array): boolean {
+	outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+		for (let j = 0; j < needle.length; j++) {
+			if (haystack[i + j] !== needle[j]) continue outer;
+		}
+		return true;
+	}
+	return false;
+}
+
+async function runBackup(options: {
+	secretsIncluded: boolean;
+	tracesIncluded: boolean;
+	/** A different install to back up (the renamed/outside live-DB cases);
+	 *  defaults to the main fixture install. */
+	install?: { readonly dataDir: string; readonly dbPath: string };
+}): Promise<BackupRun> {
+	const install = options.install ?? { dataDir, dbPath };
 	runCounter += 1;
 	const created = await createVtBackup({
-		dataDir,
-		dbPath,
+		dataDir: install.dataDir,
+		dbPath: install.dbPath,
 		vtVersion: VT_VERSION,
-		...options,
+		secretsIncluded: options.secretsIncluded,
+		tracesIncluded: options.tracesIncluded,
 	});
 	const bytes = await consumeStream(created.archive);
-	await mkdir(join(dataRoot, "artifacts"), { recursive: true });
-	const zipPath = join(dataRoot, "artifacts", `run-${runCounter}.zip`);
-	const extractDir = join(dataRoot, "artifacts", `run-${runCounter}`);
+	const artifactRoot = dirname(install.dataDir);
+	await mkdir(join(artifactRoot, "artifacts"), { recursive: true });
+	const zipPath = join(artifactRoot, "artifacts", `run-${runCounter}.zip`);
+	const extractDir = join(artifactRoot, "artifacts", `run-${runCounter}`);
 	await writeFile(zipPath, bytes);
 	await extractArchive(zipPath, extractDir);
 	const manifest = JSON.parse(await Bun.file(join(extractDir, "manifest.json")).text()) as BackupManifest;
@@ -591,5 +636,130 @@ describe("exclusion matching", () => {
 		expect(isExcludedDataDirPath("characters/.tmp-write-123")).toBe(true);
 		expect(isExcludedDataDirPath("characters/deep/.tmp-write-123")).toBe(true);
 		expect(isExcludedDataDirPath("characters/temp-write-123")).toBe(false);
+	});
+});
+
+describe("the live database leaves the archive by its resolved path (BR-6b/A)", () => {
+	const RENAMED_KEY = "sk-vt-renamed-db-KEY-do-not-lose";
+	const OUTSIDE_KEY = "sk-vt-outside-db-KEY-do-not-lose";
+	const DECOY_TEXT = "decoy at the default path — never the snapshot source";
+	let renamedRun: BackupRun;
+	let outsideRun: BackupRun;
+	let outsideDbPath = "";
+	let outsideDbHashBefore = "";
+
+	beforeAll(async () => {
+		// Install 1: the live DB renamed INSIDE the data dir — the documented
+		// VIBE_TAVERN_DB_PATH seam. The open template-backed container keeps the
+		// WAL-mode DB's real -wal/-shm sidecars on disk while the backup runs,
+		// so the walker has all three live files to deal with.
+		const renamedRoot = await mkdtemp(join(tmpdir(), "vt-backup-create-renamed-"));
+		const renamedDataDir = join(renamedRoot, "data");
+		const renamedDbPath = join(renamedDataDir, "custom.db");
+		await mkdir(renamedDataDir, { recursive: true });
+		const renamedStores = await createStoreContainer(renamedDbPath, renamedDataDir);
+		await renamedStores.providers.create({
+			name: "Renamed DB Provider",
+			providerPreset: "openai-compatible",
+			endpoint: "https://api.example.com/v1",
+			apiKey: RENAMED_KEY,
+		});
+		await mkdir(join(renamedDataDir, "characters"), { recursive: true });
+		await writeFile(join(renamedDataDir, "characters", "renamed-note.json"), '{"note":"renamed-db-fixture"}', "utf-8");
+		for (const sidecar of [`${renamedDbPath}-wal`, `${renamedDbPath}-shm`]) {
+			expect(await stat(sidecar).then(() => true, () => false)).toBe(true);
+		}
+
+		// Install 2: the live DB OUTSIDE the data dir, a plain-text decoy at the
+		// default path inside it (never the snapshot source), and a custom-named
+		// file that is NOT the live DB — ordinary content.
+		const outsideRoot = await mkdtemp(join(tmpdir(), "vt-backup-create-outside-"));
+		const outsideDataDir = join(outsideRoot, "data");
+		outsideDbPath = join(outsideRoot, "store", "outside.db");
+		await mkdir(outsideDataDir, { recursive: true });
+		await mkdir(dirname(outsideDbPath), { recursive: true });
+		const outsideStores = await createStoreContainer(outsideDbPath, outsideDataDir);
+		await outsideStores.providers.create({
+			name: "Outside DB Provider",
+			providerPreset: "openai-compatible",
+			endpoint: "https://api.example.com/v1",
+			apiKey: OUTSIDE_KEY,
+		});
+		await writeFile(join(outsideDataDir, "vibe-tavern.db"), DECOY_TEXT, "utf-8");
+		await mkdir(join(outsideDataDir, "characters"), { recursive: true });
+		await writeFile(join(outsideDataDir, "characters", "keep.db"), "custom-named content — not the live database", "utf-8");
+		outsideDbHashBefore = sha256Hex(new Uint8Array(await readFile(outsideDbPath)));
+
+		renamedRun = await runBackup({ secretsIncluded: false, tracesIncluded: false, install: { dataDir: renamedDataDir, dbPath: renamedDbPath } });
+		outsideRun = await runBackup({ secretsIncluded: false, tracesIncluded: false, install: { dataDir: outsideDataDir, dbPath: outsideDbPath } });
+	});
+
+	it("packs exactly one DB record — the snapshot under the canonical name, never the renamed files", () => {
+		const names = entryNames(renamedRun);
+		expect(names.has("custom.db")).toBe(false);
+		expect(names.has("custom.db-wal")).toBe(false);
+		expect(names.has("custom.db-shm")).toBe(false);
+		expect(renamedRun.entries.filter((entry) => entry.name === SNAPSHOT_ARCHIVE_NAME)).toHaveLength(1);
+		// The ordinary content of the renamed install rode along.
+		expect(names.has("characters/renamed-note.json")).toBe(true);
+	});
+
+	it("records the renamed live DB and its sidecars in skippedEntries, never dropped silently", () => {
+		const skippedPaths = renamedRun.manifest.skippedEntries.map((entry) => entry.path);
+		for (const path of ["custom.db", "custom.db-wal", "custom.db-shm"]) {
+			const recorded = renamedRun.manifest.skippedEntries.find((entry) => entry.path === path);
+			expect(skippedPaths).toContain(path);
+			expect(recorded?.reason.length).toBeGreaterThan(0);
+		}
+	});
+
+	it("with the keys checkbox off, the renamed DB's key bytes appear in no decompressed entry", async () => {
+		// The defect this unit repairs: the renamed DB was packed RAW and
+		// unscrubbed — its key bytes rode inside the archive even with the keys
+		// checkbox off, while the manifest said secretsIncluded: false. Search
+		// every decompressed entry for the seeded key.
+		const extracted = await readExtractedFiles(renamedRun.extractDir);
+		expect(extracted.size).toBeGreaterThan(0);
+		const keyBytes = new TextEncoder().encode(RENAMED_KEY);
+		const carriers: string[] = [];
+		for (const [path, bytes] of extracted) {
+			if (bytesContain(bytes, keyBytes)) carriers.push(path);
+		}
+		expect(carriers).toEqual([]);
+		// Row-level truth: the packed snapshot has the key scrubbed.
+		const snapshot = new Database(join(renamedRun.extractDir, SNAPSHOT_ARCHIVE_NAME));
+		try {
+			const keys = snapshot.query("SELECT api_key FROM provider_profiles").all() as { api_key: string | null }[];
+			expect(keys).toHaveLength(1);
+			expect(keys[0]?.api_key).toBeNull();
+		} finally {
+			snapshot.close();
+		}
+	});
+
+	it("a live DB outside the data dir changes nothing", async () => {
+		const names = entryNames(outsideRun);
+		// The snapshot came from the outside DB through the resolved path, never
+		// from the decoy at the default path.
+		expect(names.has(SNAPSHOT_ARCHIVE_NAME)).toBe(true);
+		const snapshot = new Database(join(outsideRun.extractDir, SNAPSHOT_ARCHIVE_NAME));
+		try {
+			// The source proof is the seeded provider NAME (it survives the
+			// keys-off scrub; the key itself is nulled in every snapshot): a
+			// snapshot taken from the decoy could carry neither.
+			const providers = snapshot.query("SELECT name, api_key FROM provider_profiles").all() as { name: string; api_key: string | null }[];
+			expect(providers).toHaveLength(1);
+			expect(providers[0]?.name).toBe("Outside DB Provider");
+			expect(providers[0]?.api_key).toBeNull();
+		} finally {
+			snapshot.close();
+		}
+		const extracted = await readExtractedFiles(outsideRun.extractDir);
+		const decoyCarriers = [...extracted.entries()].filter(([, bytes]) => bytesContain(bytes, new TextEncoder().encode(DECOY_TEXT))).map(([path]) => path);
+		expect(decoyCarriers).toEqual([]);
+		// A custom-named file that is NOT the live DB stays ordinary content.
+		expect(names.has("characters/keep.db")).toBe(true);
+		// The outside live DB itself is untouched by the backup.
+		expect(sha256Hex(new Uint8Array(await readFile(outsideDbPath)))).toBe(outsideDbHashBefore);
 	});
 });

@@ -59,7 +59,7 @@
  */
 
 import { mkdir, rename as fsRename, rm, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
@@ -226,19 +226,6 @@ function safeDataDirPath(dataDir: string, relativePath: string): string | null {
 	return join(dataDir, ...segments);
 }
 
-/**
- * An absolute path as a data-dir-relative forward-slash path, or null when it
- * lies OUTSIDE the data dir (the documented `VIBE_TAVERN_DB_PATH` seam
- * honours any path — resolveDbPath resolves it against the root dir). Unlike
- * the staging module's guarding variant this does not throw: the hook
- * legitimately accepts an outside database path, it only needs to KNOW.
- */
-function dataDirRelativeOrNull(dataDir: string, absolutePath: string): string | null {
-	const relativePath = relative(dataDir, absolutePath).split(sep).join("/");
-	if (relativePath.length === 0 || relativePath.startsWith("..")) return null;
-	return relativePath;
-}
-
 // ─── The hook ────────────────────────────────────────────────────────────────
 
 /**
@@ -367,19 +354,16 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 
 		// ── 6. The extras walk — locals not in the archive move aside, never
 		// deleted; a db-only archive skips it entirely (the DB alone swaps).
-		// The hook's OWN dbPath (plus its sidecars) is never an extra: the
-		// inventory's DB exclusions name only the default `vibe-tavern.db`,
-		// but the documented `VIBE_TAVERN_DB_PATH` seam can put the live
-		// database INSIDE the data dir under another name — and the freshly
-		// swapped database sits exactly there after its item moved into place.
+		// The hook's OWN live DB (plus its sidecars) is never an extra: the
+		// walker excludes it by its RESOLVED path — the ONE derivation shared
+		// with the create side (`isLiveDbDataDirPath`) — because the documented
+		// `VIBE_TAVERN_DB_PATH` seam can put the live database INSIDE the data
+		// dir under another name, and the freshly swapped database sits exactly
+		// there after its item moved into place.
 		if ((facts.marker.kind ?? "full") !== "db-only") {
-			const walked = await walkDataDir(dataDir);
+			const walked = await walkDataDir(dataDir, dbPath);
 			const incoming = new Set(stagedItems);
-			const liveDbRelative = dataDirRelativeOrNull(dataDir, dbPath);
-			const liveDbPaths = new Set<string>(
-				liveDbRelative === null ? [] : [liveDbRelative, `${liveDbRelative}-wal`, `${liveDbRelative}-shm`],
-			);
-			const extras = walked.files.filter((path) => !incoming.has(path) && !liveDbPaths.has(path)).sort();
+			const extras = walked.files.filter((path) => !incoming.has(path)).sort();
 			for (const extra of extras) {
 				if (facts.journal.some((entry) => entry.path === extra && entry.kind === "moved-aside")) continue;
 				const targetAbs = join(dataDir, ...extra.split("/"));
