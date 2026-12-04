@@ -7,9 +7,12 @@
  * PowerShell fallback that replaced it was itself removed. Both formats are
  * therefore read by this process, streaming, with no external command.
  *
- * `.tar.gz` — node:zlib's native gunzip into `tar-stream`.
- * `.zip`    — fflate's streaming `Unzip` + `UnzipInflate` (see extractZip for
- *             why the synchronous inflater and not the async one).
+ * `.tar.gz`   — node:zlib's native gunzip into `tar-stream`.
+ * `.zip`      — fflate's streaming `Unzip` + `UnzipInflate` (see extractZip
+ *               for why the synchronous inflater and not the async one).
+ * `.vtbackup` — the backup archives of the Data settings section
+ *               (DATA_BACKUP_RESTORE_PLAN): zips by contract, so they ride
+ *               the same zip reader — never a second extractor.
  *
  * Both are streamed to disk entry by entry, so peak memory is a few buffers
  * regardless of archive size. Measured against the real artifacts: the 65 MB
@@ -33,9 +36,18 @@ type TarEntryStream = ExtractEvents["entry"][1];
 
 /** Thrown for anything the archive itself is at fault for. */
 export class ArchiveExtractError extends Error {
-	constructor(message: string) {
+	/**
+	 * Stable machine code for a known refusal (`unsafe_entry`,
+	 * `duplicate_entry`); null for raw stream failures the extractor cannot
+	 * classify. Consumers (the backup validator) map it to their own named
+	 * rejections without parsing messages.
+	 */
+	readonly code: string | null;
+
+	constructor(message: string, code?: string) {
 		super(message);
 		this.name = "ArchiveExtractError";
+		this.code = code ?? null;
 	}
 }
 
@@ -50,7 +62,7 @@ export async function extractArchive(archivePath: string, destDir: string): Prom
 		await extractTarGz(archivePath, destDir);
 		return;
 	}
-	if (lower.endsWith(".zip")) {
+	if (lower.endsWith(".zip") || lower.endsWith(".vtbackup")) {
 		await extractZip(archivePath, destDir);
 		return;
 	}
@@ -84,7 +96,13 @@ export function resolveEntryPath(destDir: string, rawName: string): string | nul
 }
 
 function unsafeEntry(name: string): ArchiveExtractError {
-	return new ArchiveExtractError(`Refusing archive entry that escapes the destination: ${name}`);
+	return new ArchiveExtractError(`Refusing archive entry that escapes the destination: ${name}`, "unsafe_entry");
+}
+
+/** Two archive entries resolving to the same destination path: the second
+ *  would silently overwrite the first, so the archive is refused. */
+function duplicateEntry(name: string): ArchiveExtractError {
+	return new ArchiveExtractError(`Refusing duplicate archive entry: ${name}`, "duplicate_entry");
 }
 
 // ─── tar.gz ─────────────────────────────────────────────────────────────────
@@ -174,6 +192,19 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
 	// straight to disk as it arrives.
 	unzip.register(UnzipInflate);
 
+	// Duplicate names are refused at the only point they can be seen: while the
+	// entries stream through. After extraction a second `manifest.json` has
+	// already overwritten the first (BR-5's validator reads the extracted tree,
+	// which cannot reveal the overwrite). Keyed on the RESOLVED destination, so
+	// spellings that normalize together (`a/x` vs `a\\x`, `./x` vs `x`) count
+	// as one entry, exactly as they would on disk. On case-insensitive
+	// filesystems (Windows, macOS) two names differing only by letter case are
+	// also one destination — the key folds case there; on POSIX they are
+	// genuinely distinct files and keep distinct keys.
+	const foldCase = process.platform === "win32" || process.platform === "darwin";
+	const duplicateKeyOf = (target: string): string => (foldCase ? target.toLowerCase() : target);
+	const seenTargets = new Set<string>();
+
 	const source = createReadStream(archivePath);
 	const entries: Array<Promise<void>> = [];
 	let failure: Error | null = null;
@@ -223,6 +254,11 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
 				fail(unsafeEntry(name));
 				return;
 			}
+			if (seenTargets.has(duplicateKeyOf(dir))) {
+				fail(duplicateEntry(name));
+				return;
+			}
+			seenTargets.add(duplicateKeyOf(dir));
 			entries.push(mkdir(dir, { recursive: true }).then(() => undefined));
 			return;
 		}
@@ -232,6 +268,11 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
 			fail(unsafeEntry(name));
 			return;
 		}
+		if (seenTargets.has(duplicateKeyOf(target))) {
+			fail(duplicateEntry(name));
+			return;
+		}
+		seenTargets.add(duplicateKeyOf(target));
 
 		// Synchronous so `ondata`/`start()` are wired before control returns to
 		// fflate; the directory count is small and this keeps entry ordering

@@ -1,0 +1,616 @@
+/**
+ * Staged-backup validation (DATA_BACKUP_RESTORE_PLAN BR-5, wave 3.2).
+ *
+ * An uploaded archive is untrusted input the day it comes back: this module
+ * checks a staged upload IN FULL before anything else happens to it, and
+ * produces the preview the restore flow shows. It never opens the live
+ * database — the running install's migration journal arrives through the
+ * `readRunningMigrationJournal` seam the adapter supplies (routes never run
+ * SQL) — and it writes nothing outside the one extraction directory.
+ *
+ * The checks, in the wave's order:
+ *   1. safe unzip — every entry name passes `resolveEntryPath`, no link
+ *      entries, no duplicate names, all enforced by the ONE extractor
+ *      (`extractArchive`, which accepts the `.vtbackup` extension). Nothing
+ *      is ever extracted into the data dir itself: the destination is
+ *      `<stagingRoot>/<uploadId>/extracted/`, inside BR-4's staging tree, so
+ *      BR-4's start-up sweep reaches it however this unit ends.
+ *   2. shape — a valid `manifest.json` at the archive root makes a manifest
+ *      archive; without one, a `vibe-tavern.db` at the root or under exactly
+ *      ONE top-level folder makes a legacy data-dir zip whose root is that
+ *      folder (installs that predate the backup button). Anything else is
+ *      not a backup. A manifest `formatVersion` newer than supported is
+ *      refused as needing a newer VT. Manifest entry paths are checked
+ *      twice for path safety: the shape parser rejects `.`/`..`/empty
+ *      segments outright, and every checksum read re-derives the target
+ *      through `resolveEntryPath` (the ONE path-safety check) — a crafted
+ *      manifest can never point a read outside the extraction dir.
+ *   3. exclusion drop — every extracted entry the ONE inventory list names
+ *      (`isExcludedDataDirPath`) is removed from the extracted set right
+ *      after shape detection and reported with the exclusion's reason.
+ *      Matching folds letter case where the filesystem does (Windows, macOS):
+ *      an archive entry named `Local-Provider-Auth` lands ON the install's
+ *      `local-provider-auth` there, so it must drop the same way. The DB
+ *      snapshot itself is the one exemption (the create side packs it
+ *      outside the walk, the same way). This is the read side of the vault
+ *      rule: `local-provider-auth/` is install-local — it never reaches the
+ *      destination, whatever the API-key checkbox says.
+ *   4. checksums — every manifest entry's size and SHA-256 must equal the
+ *      extracted file's, and every remaining extracted file must be listed
+ *      (an archive that carries content its manifest does not own would
+ *      restore more than the preview shows). Dropped entries are not
+ *      checksummed — they are not being restored.
+ *   5. the DB — inspected READ-ONLY, without opening the extracted file
+ *      itself: opening a WAL-mode DB — even read-only — makes SQLite create
+ *      `-wal`/`-shm` sidecars NEXT TO it, and those excluded files would
+ *      linger in the extracted set handed to BR-6 (Bun 1.4.4 exposes no
+ *      `immutable` open and no URI filenames — probed). So the inspection
+ *      runs on a byte-identical temp copy inside the upload directory
+ *      (`.tmp-`-named, removed with its own sidecars after close); the
+ *      extracted DB is never opened at all. `PRAGMA integrity_check` must
+ *      answer `ok`.
+ *   6. schema version — the snapshot's highest `created_at` from its own
+ *      `__drizzle_migrations` (the number Drizzle compares; read the way
+ *      the migration repair reads it — `ORDER BY created_at DESC LIMIT 1`,
+ *      not merely the last-inserted row) against the running install's
+ *      journal: newer → refused (update Vibe Tavern); older or equal →
+ *      accepted, the normal migration run upgrades it at restore. A journal
+ *      whose comparable value is missing or not a number is a corrupt
+ *      journal and is refused (a `Number()` coercion would turn it into
+ *      NaN, and NaN comparisons silently bypass the guard). No journal at
+ *      all (a pre-drizzle legacy DB) is the oldest case and is accepted.
+ *      The running reader is consulted only when the backup carries a
+ *      journal version to compare.
+ *
+ * The preview: VT version of the backup, date, counts per entity (one count
+ * per ROOT_ENTITIES root — the one entity list; a missing table counts 0),
+ * `secretsIncluded`, `tracesIncluded`. A legacy zip carries no manifest, so
+ * its version and date are unknown (null) and its flags are the may-contain
+ * direction (true): the old DB holds whatever the producing install held.
+ *
+ * After a SUCCESSFUL validation the extracted set stays staged for the
+ * restore step (BR-6 reads `extractionDir`); after ANY refusal the
+ * extraction directory is removed — a refused archive's bytes (a staging
+ * tree can hold a snapshot with API keys) never linger past the refusal.
+ * The staged archive file itself is BR-4's; this module never deletes it.
+ *
+ * Stable refusal reasons in `details.reason` (BR-10's i18n keys):
+ * `invalid_staging_path`, `unknown_upload`, `unsafe_entry`,
+ * `duplicate_entry`, `corrupt_archive`, `invalid_manifest`,
+ * `newer_format_version`, `not_a_backup`, `unlisted_entry`, `missing_entry`,
+ * `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`.
+ */
+
+import { Database } from "bun:sqlite";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../../server/archive-extract.js";
+import { DomainError, unprocessable, validation } from "../../shared/errors.js";
+import { ROOT_ENTITIES } from "./backup-inventory.js";
+import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
+import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
+import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestSkippedEntry } from "./backup-manifest.js";
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+/** The running install's own migration journal, supplied by the adapter. */
+export interface RunningMigrationJournal {
+	/** `created_at` of the last applied migration, ms epoch; null when absent. */
+	readonly lastCreatedAt: number | null;
+	readonly appliedMigrationCount: number;
+}
+
+export type ReadRunningMigrationJournal = () => Promise<RunningMigrationJournal>;
+
+export interface ValidateStagedBackupInput {
+	/** The staged archive: `<stagingRoot>/<uploadId>/archive.vtbackup`. */
+	readonly archivePath: string;
+	/** The staging root — must be the data dir's own `backups/staging/`. */
+	readonly stagingRoot: string;
+	/** The install's data directory (owns the staging root). */
+	readonly dataDir: string;
+	/** The running install's journal reader (the adapter's seam). */
+	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+}
+
+/** What the restore flow shows the user before any restore happens. */
+export interface BackupPreview {
+	/** The VT version that produced the backup; null for a legacy zip. */
+	readonly vtVersion: string | null;
+	/** When the backup was created; null for a legacy zip. */
+	readonly createdAt: string | null;
+	/** Rows per ROOT_ENTITIES root table in the extracted DB. */
+	readonly entityCounts: Readonly<Record<string, number>>;
+	readonly secretsIncluded: boolean;
+	readonly tracesIncluded: boolean;
+}
+
+/** One extracted entry the exclusion list removed, with that exclusion's reason. */
+export interface DroppedArchiveEntry {
+	/** Data-dir-relative path with forward slashes. */
+	readonly path: string;
+	readonly reason: string;
+}
+
+/** A validated backup, staged for the restore step (BR-6 reads it here). */
+export interface ValidatedBackup {
+	readonly preview: BackupPreview;
+	/** `<stagingRoot>/<uploadId>/extracted/` — kept after success. */
+	readonly extractionDir: string;
+	/** The extracted DB snapshot's absolute path (inside `extractionDir`). */
+	readonly dbFile: string;
+	/** The data-dir root inside `extractionDir`: "" for manifest archives, the single top-level folder for a legacy zip. */
+	readonly rootPrefix: string;
+	readonly droppedEntries: readonly DroppedArchiveEntry[];
+	/** The parsed manifest; null for a legacy zip. */
+	readonly manifest: BackupManifest | null;
+}
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
+
+/** Windows-tolerant path equality: both directions must be the same place. */
+function samePath(a: string, b: string): boolean {
+	return relative(a, b) === "" && relative(b, a) === "";
+}
+
+/**
+ * File-name equality as THIS filesystem compares names: case-folded where
+ * the platform's filesystem ignores case (the same platforms the exclusion
+ * list folds for — an archive entry named `Vibe-Tavern.db` is the snapshot's
+ * file there), exact elsewhere.
+ */
+function namesMatchOnThisFilesystem(a: string, b: string): boolean {
+	return FILESYSTEM_IS_CASE_INSENSITIVE ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Regular files under `root`, as forward-slash relative paths. */
+async function walkFiles(root: string): Promise<string[]> {
+	const files: string[] = [];
+	async function walk(prefix: string): Promise<void> {
+		const dirents = await readdir(join(root, ...prefix.split("/").filter(Boolean)), { withFileTypes: true });
+		const sorted = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		for (const dirent of sorted) {
+			const relativePath = prefix === "" ? dirent.name : `${prefix}/${dirent.name}`;
+			if (dirent.isDirectory()) {
+				await walk(relativePath);
+				continue;
+			}
+			if (dirent.isFile()) {
+				files.push(relativePath);
+			}
+		}
+	}
+	await walk("");
+	return files;
+}
+
+/**
+ * Remove every extracted entry the exclusion list names, reporting each file
+ * with its exclusion's reason. The DB snapshot is the one exemption — the
+ * create side packs it outside the walked tree, and the restore side must
+ * never treat the archive's own DB as an excluded entry. A live legacy zip
+ * can carry `-wal`/`-shm` sidecars: they are excluded (stale pages over a
+ * fresh DB would corrupt it) and reported.
+ */
+async function dropExcludedEntries(scopeRoot: string, prefix: string, dbRelativePath: string, dropped: DroppedArchiveEntry[]): Promise<void> {
+	const dirents = await readdir(join(scopeRoot, ...prefix.split("/").filter(Boolean)), { withFileTypes: true });
+	const sorted = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	for (const dirent of sorted) {
+		const relativePath = prefix === "" ? dirent.name : `${prefix}/${dirent.name}`;
+		if (namesMatchOnThisFilesystem(relativePath, dbRelativePath) && dirent.isFile()) continue;
+		if (isExcludedDataDirPath(relativePath)) {
+			if (dirent.isDirectory()) {
+				// Recurse first so every FILE under an excluded folder is reported
+				// by its own path; the rm below then only clears empty shells.
+				await dropExcludedEntries(scopeRoot, relativePath, dbRelativePath, dropped);
+				await rm(join(scopeRoot, ...relativePath.split("/")), { recursive: true, force: true });
+				continue;
+			}
+			const exclusion = matchingDataDirExclusion(relativePath);
+			await rm(join(scopeRoot, ...relativePath.split("/")), { recursive: true, force: true });
+			dropped.push({
+				path: relativePath,
+				reason: exclusion === null ? "excluded from backups" : exclusion.reason,
+			});
+			continue;
+		}
+		if (dirent.isDirectory()) {
+			await dropExcludedEntries(scopeRoot, relativePath, dbRelativePath, dropped);
+		}
+	}
+}
+
+// ─── Manifest parsing (untrusted JSON → the landed type) ─────────────────────
+
+const SHA256_PATTERN = /^[0-9a-f]{64}$/; // the same shape the upload staging gate enforces on declared checksums
+
+function invalidManifest(detail: string): DomainError {
+	return unprocessable("The archive's manifest is not a backup manifest.", { reason: "invalid_manifest", detail });
+}
+
+function parseManifestEntry(raw: unknown): BackupManifestEntry {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("entry is not an object");
+	const record = raw as Record<string, unknown>;
+	const path = record["path"];
+	if (typeof path !== "string" || path.length === 0 || path.includes("\\") || path.startsWith("/")) {
+		throw invalidManifest("entry path must be a non-empty forward-slash relative path");
+	}
+	// Shape-level path safety, before any file is ever touched: an entry path
+	// with `.`/`..`/empty segments is not a path the create side ever writes,
+	// and a traversal segment would make the checksum step read OUTSIDE the
+	// extraction dir (leaking outside files' sizes and hashes in the error
+	// details). The checksum step re-derives every target through
+	// resolveEntryPath besides — this is the cheap early refusal.
+	const segments = path.split("/");
+	if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+		throw invalidManifest("entry path must not contain empty, '.', or '..' segments");
+	}
+	const size = record["size"];
+	if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) throw invalidManifest(`entry size for ${path} must be a non-negative integer`);
+	const sha256 = record["sha256"];
+	if (typeof sha256 !== "string" || !SHA256_PATTERN.test(sha256)) throw invalidManifest(`entry sha256 for ${path} must be 64 lowercase hex characters`);
+	return { path, size, sha256 };
+}
+
+function parseManifestSkippedEntry(raw: unknown): BackupManifestSkippedEntry {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("skipped entry is not an object");
+	const record = raw as Record<string, unknown>;
+	const path = record["path"];
+	if (typeof path !== "string" || path.length === 0) throw invalidManifest("skipped entry path must be a non-empty string");
+	const reason = record["reason"];
+	if (typeof reason !== "string" || reason.length === 0) throw invalidManifest(`skipped entry reason for ${path} must be a non-empty string`);
+	return { path, reason };
+}
+
+/**
+ * Validate untrusted manifest JSON into the landed type. A `formatVersion`
+ * newer than supported is refused as needing a newer VT before anything
+ * else in the shape is judged.
+ */
+function parseManifest(raw: unknown): BackupManifest {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("manifest is not an object");
+	const record = raw as Record<string, unknown>;
+
+	const formatVersion = record["formatVersion"];
+	if (typeof formatVersion !== "number" || !Number.isInteger(formatVersion)) throw invalidManifest("formatVersion must be an integer");
+	if (formatVersion > BACKUP_FORMAT_VERSION) {
+		throw unprocessable("This backup was made by a newer Vibe Tavern — update Vibe Tavern to restore it.", {
+			reason: "newer_format_version",
+			manifestFormatVersion: formatVersion,
+			supportedFormatVersion: BACKUP_FORMAT_VERSION,
+		});
+	}
+	if (formatVersion !== BACKUP_FORMAT_VERSION) throw invalidManifest(`unsupported formatVersion ${formatVersion}`);
+
+	const kind = record["kind"];
+	if (kind !== "full" && kind !== "db-only") throw invalidManifest("kind must be \"full\" or \"db-only\"");
+	const vtVersion = record["vtVersion"];
+	if (typeof vtVersion !== "string" || vtVersion.length === 0) throw invalidManifest("vtVersion must be a non-empty string");
+	const lastMigrationCreatedAt = record["lastMigrationCreatedAt"];
+	if (lastMigrationCreatedAt !== null && (typeof lastMigrationCreatedAt !== "number" || !Number.isInteger(lastMigrationCreatedAt))) {
+		throw invalidManifest("lastMigrationCreatedAt must be an integer or null");
+	}
+	const appliedMigrationCount = record["appliedMigrationCount"];
+	if (typeof appliedMigrationCount !== "number" || !Number.isInteger(appliedMigrationCount) || appliedMigrationCount < 0) {
+		throw invalidManifest("appliedMigrationCount must be a non-negative integer");
+	}
+	const createdAt = record["createdAt"];
+	if (typeof createdAt !== "string" || createdAt.length === 0) throw invalidManifest("createdAt must be a non-empty string");
+	const sourcePlatform = record["sourcePlatform"];
+	if (typeof sourcePlatform !== "string") throw invalidManifest("sourcePlatform must be a string");
+	const secretsIncluded = record["secretsIncluded"];
+	if (typeof secretsIncluded !== "boolean") throw invalidManifest("secretsIncluded must be a boolean");
+	const tracesIncluded = record["tracesIncluded"];
+	if (typeof tracesIncluded !== "boolean") throw invalidManifest("tracesIncluded must be a boolean");
+	const entries = record["entries"];
+	if (!Array.isArray(entries)) throw invalidManifest("entries must be an array");
+	const skippedEntries = record["skippedEntries"];
+	if (!Array.isArray(skippedEntries)) throw invalidManifest("skippedEntries must be an array");
+
+	const parsed: BackupManifest = {
+		formatVersion: BACKUP_FORMAT_VERSION,
+		kind,
+		vtVersion,
+		lastMigrationCreatedAt,
+		appliedMigrationCount,
+		createdAt,
+		sourcePlatform,
+		secretsIncluded,
+		tracesIncluded,
+		entries: entries.map(parseManifestEntry),
+		skippedEntries: skippedEntries.map(parseManifestSkippedEntry),
+	};
+	return parsed;
+}
+
+// ─── Shape detection ─────────────────────────────────────────────────────────
+
+/**
+ * The legacy data-dir root: "" when `vibe-tavern.db` sits at the extraction
+ * root, the ONE top-level folder name when the snapshot sits inside exactly
+ * one (the archive of the data folder itself). Anything else is not a
+ * backup.
+ */
+async function detectLegacyRoot(extractionDir: string): Promise<string> {
+	const dirents = await readdir(extractionDir, { withFileTypes: true });
+	const hasDbAtRoot = dirents.some((dirent) => dirent.isFile() && namesMatchOnThisFilesystem(dirent.name, SNAPSHOT_ARCHIVE_NAME));
+	if (hasDbAtRoot) return "";
+	const folders = dirents.filter((dirent) => dirent.isDirectory());
+	if (folders.length === 1) {
+		const folder = folders[0];
+		const dbStat = await stat(join(extractionDir, folder.name, SNAPSHOT_ARCHIVE_NAME)).catch(() => null);
+		if (dbStat !== null && dbStat.isFile()) return folder.name;
+	}
+	throw unprocessable("The uploaded archive is not a Vibe Tavern backup.", {
+		reason: "not_a_backup",
+		detail: "no manifest.json and no vibe-tavern.db at the archive root or under exactly one top-level folder",
+	});
+}
+
+// ─── DB checks ───────────────────────────────────────────────────────────────
+
+function tableExists(db: Database, table: string): boolean {
+	return db.query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
+}
+
+function countRows(db: Database, table: string): number {
+	// Identifiers come from ROOT_ENTITIES — code-owned constants the BR-2
+	// guard proves to exist; parameterization does not apply to identifiers.
+	const row = db.query(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number };
+	return Number(row.count);
+}
+
+// ─── The validator ───────────────────────────────────────────────────────────
+
+/**
+ * Validate a staged backup archive: extract, check in the order above, and
+ * return the typed preview or refuse with a named `DomainError`. On any
+ * refusal the extraction directory is removed; on success it stays staged
+ * for the restore step.
+ */
+export async function validateStagedBackup(input: ValidateStagedBackupInput): Promise<ValidatedBackup> {
+	// Staging layout guards, before any path is used: the extraction must land
+	// inside the data dir's own staging tree (BR-4's start-up sweep is what
+	// guarantees a staging tree never lingers holding snapshot bytes), and the
+	// archive must be the staged upload the layout names.
+	const stagingResolved = resolve(input.stagingRoot);
+	if (!samePath(stagingResolved, resolve(backupStagingRoot(input.dataDir)))) {
+		throw validation("The staging root must be the data dir's own backups/staging directory.", { reason: "invalid_staging_path" });
+	}
+	const archiveResolved = resolve(input.archivePath);
+	const uploadDir = dirname(archiveResolved);
+	if (dirname(uploadDir) !== stagingResolved || basename(archiveResolved) !== STAGED_ARCHIVE_NAME) {
+		throw validation("The archive path must be a staged <uploadId>/archive.vtbackup inside the staging root.", { reason: "invalid_staging_path" });
+	}
+
+	const archiveStat = await stat(archiveResolved).catch(() => null);
+	if (archiveStat === null || !archiveStat.isFile()) {
+		throw new DomainError({
+			kind: "NotFound",
+			resource: "Backup upload",
+			message: "No staged upload exists for this id.",
+			details: { reason: "unknown_upload" },
+		});
+	}
+
+	const extractionDir = join(uploadDir, "extracted");
+	try {
+		await mkdir(extractionDir, { recursive: true });
+		await extractArchive(archiveResolved, extractionDir);
+		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal);
+	} catch (error) {
+		// A refused archive's bytes never linger: staging must be empty of them
+		// even before the next start-up sweep.
+		await rm(extractionDir, { recursive: true, force: true });
+		if (error instanceof ArchiveExtractError) {
+			throw unprocessable("The uploaded archive could not be extracted safely.", {
+				reason: error.code ?? "corrupt_archive",
+				detail: error.message,
+			});
+		}
+		throw error;
+	}
+}
+
+/** Checks 2–6 over the extracted tree (check 1, safe unzip, already passed).
+ *  `uploadDir` hosts the DB inspection copy — a `.tmp-` sibling of the
+ *  extraction dir, never a member of the extracted set. */
+async function checkExtractedArchive(
+	extractionDir: string,
+	uploadDir: string,
+	readRunningMigrationJournal: ReadRunningMigrationJournal,
+): Promise<ValidatedBackup> {
+	// (2) shape — manifest or legacy data-dir zip.
+	const files = await walkFiles(extractionDir);
+	let manifest: BackupManifest | null = null;
+	let rootPrefix = "";
+	if (files.includes("manifest.json")) {
+		let rawManifest: unknown;
+		try {
+			rawManifest = JSON.parse(await Bun.file(join(extractionDir, "manifest.json")).text());
+		} catch (error) {
+			throw unprocessable("The archive's manifest is not valid JSON.", {
+				reason: "invalid_manifest",
+				detail: error instanceof Error ? error.message : String(error),
+			});
+		}
+		manifest = parseManifest(rawManifest);
+	} else {
+		rootPrefix = await detectLegacyRoot(extractionDir);
+	}
+	const scopeRoot = rootPrefix === "" ? extractionDir : join(extractionDir, rootPrefix);
+	const dbRelativePath = SNAPSHOT_ARCHIVE_NAME;
+	const dbFile = join(scopeRoot, dbRelativePath);
+
+	// (3) exclusion drop — the read side of the vault rule.
+	const droppedEntries: DroppedArchiveEntry[] = [];
+	await dropExcludedEntries(scopeRoot, "", dbRelativePath, droppedEntries);
+
+	// (4) manifest consistency and checksums.
+	const droppedPaths = new Set(droppedEntries.map((entry) => entry.path));
+	if (manifest !== null) {
+		const listed = new Set(manifest.entries.map((entry) => entry.path));
+		const remaining = await walkFiles(scopeRoot);
+		const unlisted = remaining.find((path) => !listed.has(path));
+		if (unlisted !== undefined) {
+			throw unprocessable("The archive carries a file its manifest does not list.", { reason: "unlisted_entry", path: unlisted });
+		}
+		for (const entry of manifest.entries) {
+			// Dropped entries are not being restored — their checksums are moot.
+			if (droppedPaths.has(entry.path)) continue;
+			// Path safety at the read, re-derived through the ONE check: a
+			// manifest entry must resolve INSIDE the extraction dir, or the
+			// archive lies about its own shape. (The shape parser already
+			// refuses `.`/`..`/empty segments; this closes absolute, drive, and
+			// any remaining spelling.)
+			const safePath = resolveEntryPath(scopeRoot, entry.path);
+			if (safePath === null) {
+				throw invalidManifest(`entry path escapes the archive root: ${entry.path}`);
+			}
+			await assertEntryChecksum(entry, safePath);
+		}
+	}
+
+	// (5) the DB — inspected read-only on a byte-identical temp copy INSIDE
+	// the upload dir, never on the extracted file itself: opening a WAL-mode
+	// DB, even with `readonly: true`, makes SQLite create `-wal`/`-shm`
+	// sidecars NEXT TO the file, and those excluded files would linger in the
+	// extracted set handed to BR-6 (Bun 1.4.4 exposes no `immutable` open and
+	// rejects URI filenames — probed on the installed runtime). The copy
+	// carries a `.tmp-` name, lives outside `extracted/`, and is removed with
+	// its own sidecars when the inspection ends; the extracted DB is never
+	// opened at all.
+	const dbStat = await stat(dbFile).catch(() => null);
+	if (dbStat === null || !dbStat.isFile()) {
+		throw unprocessable("The backup does not carry a database snapshot.", { reason: "db_missing", path: dbRelativePath });
+	}
+	const inspectionDbPath = join(uploadDir, `.tmp-db-inspect-${crypto.randomUUID()}.db`);
+	let entityCounts: Record<string, number>;
+	let backupLastMigrationCreatedAt: number | null = null;
+	try {
+		await Bun.write(inspectionDbPath, Bun.file(dbFile));
+		let db: Database;
+		try {
+			db = new Database(inspectionDbPath, { readonly: true });
+		} catch (error) {
+			throw unprocessable("The backup's database failed the integrity check.", {
+				reason: "corrupt_db",
+				detail: error instanceof Error ? error.message : String(error),
+			});
+		}
+		try {
+			let integrityRow: unknown;
+			try {
+				integrityRow = db.query("PRAGMA integrity_check").get();
+			} catch (error) {
+				throw unprocessable("The backup's database failed the integrity check.", {
+					reason: "corrupt_db",
+					detail: error instanceof Error ? error.message : String(error),
+				});
+			}
+			const integrity = integrityRow as Record<string, unknown> | undefined;
+			if (integrity === undefined || integrity["integrity_check"] !== "ok") {
+				throw unprocessable("The backup's database failed the integrity check.", {
+					reason: "corrupt_db",
+					detail: String(integrity === undefined ? "no result" : integrity["integrity_check"]),
+				});
+			}
+
+			// (6) schema version — the snapshot's own journal against the running
+			// install's (the number Drizzle compares). Older or equal is accepted:
+			// the normal migration run upgrades it at restore.
+			if (tableExists(db, "__drizzle_migrations")) {
+				// The journal's HIGHEST created_at, read the way the migration
+				// repair reads it (`ORDER BY created_at DESC LIMIT 1`) — not
+				// merely the last-inserted row. SQLite's type ordering puts text
+				// above numbers, so a junk text row IS the max and is caught by
+				// the numeric gate below; a Number() coercion would turn it into
+				// NaN, and NaN comparisons silently bypass this guard.
+				const row = db
+					.query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1")
+					.get() as { created_at: unknown } | undefined;
+				const value = row === undefined ? undefined : row.created_at;
+				if (value !== undefined) {
+					if (typeof value !== "number" || !Number.isFinite(value)) {
+						throw unprocessable("The backup's database migration journal is corrupt.", {
+							reason: "corrupt_db",
+							detail: `non-numeric created_at in __drizzle_migrations: ${String(value)}`,
+						});
+					}
+					backupLastMigrationCreatedAt = value;
+				}
+			}
+			if (backupLastMigrationCreatedAt !== null) {
+				const running = await readRunningMigrationJournal();
+				if (running.lastCreatedAt === null || backupLastMigrationCreatedAt > running.lastCreatedAt) {
+					throw unprocessable("This backup's database schema is newer than this Vibe Tavern — update Vibe Tavern to restore it.", {
+						reason: "schema_newer",
+						backupLastMigrationCreatedAt,
+						runningLastMigrationCreatedAt: running.lastCreatedAt,
+					});
+				}
+			}
+
+			entityCounts = {};
+			for (const rule of ROOT_ENTITIES) {
+				entityCounts[rule.root] = tableExists(db, rule.root) ? countRows(db, rule.root) : 0;
+			}
+		} finally {
+			db.close();
+		}
+	} finally {
+		// The inspection copy and any sidecars SQLite materialized next to it —
+		// never a member of the extracted set.
+		await rm(inspectionDbPath, { force: true });
+		await rm(`${inspectionDbPath}-wal`, { force: true });
+		await rm(`${inspectionDbPath}-shm`, { force: true });
+	}
+
+	return {
+		preview: {
+			vtVersion: manifest === null ? null : manifest.vtVersion,
+			createdAt: manifest === null ? null : manifest.createdAt,
+			entityCounts,
+			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
+			tracesIncluded: manifest === null ? true : manifest.tracesIncluded,
+		},
+		extractionDir,
+		dbFile,
+		rootPrefix,
+		droppedEntries,
+		manifest,
+	};
+}
+
+/** One manifest entry's size and SHA-256 must equal the extracted file's. */
+async function assertEntryChecksum(entry: BackupManifestEntry, absolutePath: string): Promise<void> {
+	const fileStat = await stat(absolutePath).catch(() => null);
+	if (fileStat === null || !fileStat.isFile()) {
+		throw unprocessable("The archive is missing a file its manifest lists.", { reason: "missing_entry", path: entry.path });
+	}
+	if (fileStat.size !== entry.size) {
+		throw unprocessable("A backup entry's size does not match the manifest.", {
+			reason: "checksum_mismatch",
+			path: entry.path,
+			manifestSize: entry.size,
+			actualSize: fileStat.size,
+		});
+	}
+	const hasher = new Bun.CryptoHasher("sha256");
+	const stream = Bun.file(absolutePath).stream();
+	const reader = stream.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (value) hasher.update(value);
+	}
+	const actualSha256 = hasher.digest("hex");
+	if (actualSha256 !== entry.sha256) {
+		throw unprocessable("A backup entry's contents do not match the manifest checksum.", {
+			reason: "checksum_mismatch",
+			path: entry.path,
+			manifestSha256: entry.sha256,
+			actualSha256,
+		});
+	}
+}

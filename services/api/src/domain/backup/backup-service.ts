@@ -50,7 +50,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, open, readdir, rm, stat, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
-import { BACKUP_TABLE_CLASSES, DATA_DIR_EXCLUSIONS, SECRET_COLUMNS } from "./backup-inventory.js";
+import { BACKUP_TABLE_CLASSES, DATA_DIR_EXCLUSIONS, SECRET_COLUMNS, type DataDirExclusion } from "./backup-inventory.js";
 import {
 	BACKUP_FORMAT_VERSION,
 	type BackupManifest,
@@ -95,15 +95,40 @@ export const SNAPSHOT_ARCHIVE_NAME = "vibe-tavern.db";
  *   mid-write temp data wherever it sits.
  */
 export function isExcludedDataDirPath(relativePath: string): boolean {
+	return matchingDataDirExclusion(relativePath) !== null;
+}
+
+/**
+ * True when this platform's filesystem ignores file-name case (Windows,
+ * macOS): two names differing only by letter case are ONE entry on disk, so
+ * archive entries with case-variant names land ON the excluded entry at
+ * extraction and restore time. Exclusion matching folds case there. POSIX
+ * filesystems are case-sensitive — `Backups` and `backups` are genuinely
+ * different folders, and only the exact name is excluded.
+ */
+export const FILESYSTEM_IS_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
+
+/**
+ * The exclusion that matches this data-dir-relative path, or null — the same
+ * derivation the predicate above makes, exposed so consumers can report WHY
+ * an entry was dropped (BR-5's validation report names the exclusion's
+ * reason instead of re-deriving the match). Case folding follows
+ * {@link FILESYSTEM_IS_CASE_INSENSITIVE}.
+ */
+export function matchingDataDirExclusion(relativePath: string): DataDirExclusion | null {
 	const segments = relativePath.split("/");
 	for (const exclusion of DATA_DIR_EXCLUSIONS) {
+		const entry = FILESYSTEM_IS_CASE_INSENSITIVE ? exclusion.entry.toLowerCase() : exclusion.entry;
 		if (exclusion.kind === "exact") {
-			if (segments[0] === exclusion.entry) return true;
-		} else if (segments.some((segment) => segment.startsWith(exclusion.entry))) {
-			return true;
+			const first = FILESYSTEM_IS_CASE_INSENSITIVE ? segments[0].toLowerCase() : segments[0];
+			if (first === entry) return exclusion;
+		} else if (
+			segments.some((segment) => (FILESYSTEM_IS_CASE_INSENSITIVE ? segment.toLowerCase() : segment).startsWith(entry))
+		) {
+			return exclusion;
 		}
 	}
-	return false;
+	return null;
 }
 
 function isStoredEntry(relativePath: string): boolean {
