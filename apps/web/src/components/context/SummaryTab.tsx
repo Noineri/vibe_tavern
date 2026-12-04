@@ -14,6 +14,7 @@ import { NumberInput } from "../shared/NumberInput.js";
 import { AiGenParamsRow, type SecondaryGenOverrides } from "../shared/ai-assistant/AiGenParamsRow.js";
 import { AiAssistantConnectionFields } from "../shared/ai-assistant/AiAssistantConnectionFields.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
+import { useProviderModels } from "../../hooks/use-provider-models.js";
 import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
 import { DualRangeSlider } from "./DualRangeSlider.js";
@@ -70,7 +71,6 @@ export interface ContextMemoryModalProps {
   autoSummaryConfig?: AutoSummaryConfig;
   onSummarize: (input: { providerProfileId: string; model?: string; maxMessages: number }) => Promise<string>;
   onSaveSummary: (summary: string) => Promise<string>;
-  onFetchModelsForProfile: (providerProfileId: string) => Promise<Array<{ id: string; label: string; contextLength?: number }>>;
 }
 
 /**
@@ -102,7 +102,6 @@ export function useSummaryTab({
   autoSummaryConfig,
   onSummarize: _onSummarize,
   onSaveSummary: _onSaveSummary,
-  onFetchModelsForProfile,
 }: ContextMemoryModalProps): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
@@ -155,8 +154,17 @@ export function useSummaryTab({
     initialProviderId: activeProvider?.id ?? "",
     initialModel: activeProvider?.defaultModel ?? "",
   });
-  const [providerModels, setProviderModels] = useState<Array<{ id: string; label: string; detail?: string }>>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const { models, loading: isLoadingModels, error: modelLoadError } = useProviderModels(
+    isOpen ? selectedProviderId : null,
+    { discoverOnMiss: !useChatModel },
+  );
+  const providerModels = useMemo(() => models.map(({ id, label, contextLength }) => ({
+    id,
+    label,
+    detail: contextLength ? `${contextLength}t` : undefined,
+  })), [models]);
+  const defaultSelectedModel = providers.find(({ id }) => id === selectedProviderId)?.defaultModel;
+  const fallbackSelectedModel = defaultSelectedModel || models[0]?.id || "";
   // History-limit latch: null = AUTO (persisted 0 = unlimited server-side,
   // consumed as `limit || Infinity`), a positive number = manual cap. Touching
   // the slider/number releases the latch; the Auto toggle re-engages it.
@@ -295,26 +303,14 @@ export function useSummaryTab({
     }
   }, [activeProvider, selectedProviderId]);
 
+  useEffect(() => {
+    if (!isOpen || !selectedProviderId || !fallbackSelectedModel) return;
+    setSelectedModel((current) => current || fallbackSelectedModel);
+  }, [isOpen, selectedProviderId, fallbackSelectedModel, setSelectedModel]);
 
   useEffect(() => {
-    if (!isOpen || !selectedProviderId) { setProviderModels([]); return; }
-    let cancelled = false;
-    setIsLoadingModels(true);
-    void onFetchModelsForProfile(selectedProviderId)
-      .then((models) => {
-        if (cancelled) return;
-        setProviderModels(models.map((model) => ({
-          id: model.id,
-          label: model.label || model.id,
-          detail: model.contextLength ? `${model.contextLength}t` : undefined,
-        })));
-        const defaultModel = providers.find((provider) => provider.id === selectedProviderId)?.defaultModel ?? "";
-        setSelectedModel((current) => current || defaultModel || models[0]?.id || "");
-      })
-      .catch((error) => { if (!cancelled) toast.error(error instanceof Error ? error.message : t("models_load_failed")); })
-      .finally(() => { if (!cancelled) setIsLoadingModels(false); });
-    return () => { cancelled = true; };
-  }, [isOpen, onFetchModelsForProfile, providers, selectedProviderId, t]);
+    if (isOpen && !useChatModel && modelLoadError) toast.error(modelLoadError);
+  }, [isOpen, modelLoadError, useChatModel]);
 
   /* ─── helpers ─── */
   function selectSummary(s: ChatSummaryRecord, openDirty = false) {
@@ -662,7 +658,7 @@ export function useSummaryTab({
           providerId={selectedProviderId}
           modelName={pinnedModel ?? selectedModel}
           providerModels={providerModels}
-          loadingModels={isLoadingModels}
+          loadingModels={isLoadingModels && !selectedModel && providerModels.length === 0}
           onProviderChange={(id) => {
             setSelectedProviderId(id);
             setSelectedModel("");

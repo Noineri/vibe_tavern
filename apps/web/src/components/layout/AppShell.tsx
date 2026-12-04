@@ -376,7 +376,6 @@ export function AppShell() {
         messageHistoryLimit={activeChat?.messageHistoryLimit ?? 0}
         autoSummaryConfig={activeChat?.autoSummaryConfig}
         onSummarize={handleSummarizeChat} onSaveSummary={handleSaveChatSummary}
-        onFetchModelsForProfile={provider.handleFetchModelsForProfile}
       />
 
       <ProviderModal

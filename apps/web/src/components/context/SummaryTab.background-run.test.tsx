@@ -64,7 +64,7 @@ function summary(id = "old", chatId = "chat"): ChatSummaryRecord {
 const props = {
   onClose: () => {}, providers: [{ id: "provider", name: "Provider", defaultModel: "model", isActive: true }],
   contextWindow: { used: 0, limit: 100 }, currentSummary: "", messageCount: 12,
-  onSummarize: async () => "", onSaveSummary: async () => "", onFetchModelsForProfile: async () => [],
+  onSummarize: async () => "", onSaveSummary: async () => "",
 };
 function Harness({ isOpen = true, chatId = "chat" }: { isOpen?: boolean; chatId?: string }) {
   useChatEvents(chatId);

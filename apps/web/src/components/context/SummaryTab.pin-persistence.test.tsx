@@ -23,12 +23,12 @@
  * mocked (settings write, model list, summary list/run reads).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { wireUiSettings } from "../../../test/wire-fixtures.js";
+import { wireProviderProfile, wireUiSettings } from "../../../test/wire-fixtures.js";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import type { ChatId } from "@vibe-tavern/domain";
-import type { ChatSummaryRecord, UiSettingsRecord } from "../../api/types.js";
+import type { ChatSummaryRecord, ProviderModelOption, UiSettingsRecord } from "../../api/types.js";
 
 useDomEnv();
 
@@ -39,14 +39,29 @@ function render(ui: React.ReactNode) {
 }
 
 const originalFetch = globalThis.fetch;
+const discoveries: string[] = [];
+let discoveryResponse: () => Response | Promise<Response>;
 async function stateFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname.replace(/^\/null/, "");
   const method = init?.method ?? (input instanceof Request ? input.method : "GET");
   if (method === "GET" && path === "/api/chats/chat/summaries/generate") return Response.json(null);
+  const profile = /^\/api\/providers\/([^/]+)\/models$/.exec(path)?.[1];
+  if (method === "POST" && profile) {
+    discoveries.push(profile);
+    // Bound the red run even if every cache write schedules another request.
+    return discoveries.length > 4 ? Response.json({ error: "Extra discovery" }, { status: 500 }) : discoveryResponse();
+  }
   throw new Error(`Unexpected fetch: ${method} ${path}`);
 }
-globalThis.fetch = testFetch(stateFetch);
-afterAll(() => { globalThis.fetch = originalFetch; });
+const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
+const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
+const providerState = useProviderDataStore.getState();
+const snapshotState = useSnapshotStore.getState();
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+  useProviderDataStore.setState(providerState, true);
+  useSnapshotStore.setState(snapshotState, true);
+});
 
 // Load-time copies (mock.module rewrites export slots in place — spreading the
 // LIVE namespace inside a factory re-registers the current mock, R15).
@@ -81,33 +96,30 @@ beforeAll(async () => {
 
 // The owner's case: the persisted pin is nanoGPT + glm-5.2; she wants
 // gate + gemini-3.8-flash.
-const PROFILES = [
-  { id: "nanogpt", name: "NanoGPT", defaultModel: "glm-5.2", hasStoredApiKey: true, isActive: true },
-  { id: "gate", name: "Gate", defaultModel: "gemini-3.8-flash", hasStoredApiKey: true },
-];
-// No contextLength on purpose: the trigger renders label+detail as one text
-// node — an exact-text match on the label stays stable.
-const MODELS = [
+const MODELS: ProviderModelOption[] = [
   { id: "glm-5.2", label: "GLM 5.2" },
   { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash" },
 ];
+const PROFILES = [
+  wireProviderProfile({ id: "nanogpt", name: "NanoGPT", defaultModel: "glm-5.2", hasStoredApiKey: true, isActive: true }),
+  wireProviderProfile({ id: "gate", name: "Gate", defaultModel: "gemini-3.8-flash", hasStoredApiKey: true }),
+];
 
-let currentProviders = [...PROFILES];
-
-function Harness() {
+function Harness({ isOpen = true }: { isOpen?: boolean }) {
+  // As in AppShell, a canonical cache write replaces the provider projection.
+  const profiles = useProviderDataStore((state) => state.profiles);
   const tab = useSummaryTab({
-    isOpen: true,
+    isOpen,
     onClose: () => {},
     activeChatId: "chat" as ChatId,
-    providers: currentProviders,
+    providers: profiles.map(({ id, name, defaultModel, hasStoredApiKey, isActive }) => ({ id, name, defaultModel, hasStoredApiKey, isActive })),
     contextWindow: { used: 0, limit: 1000 },
     currentSummary: "",
-    messageCount: 12,
+    messageCount: 3,
     onSummarize: async () => "",
     onSaveSummary: async () => "",
-    onFetchModelsForProfile: async () => MODELS,
   });
-  return <>{tab.detailEditor}</>;
+  return isOpen ? <>{tab.detailEditor}</> : null;
 }
 
 function starLabel(view: ReturnType<typeof render>): string | null {
@@ -145,11 +157,18 @@ async function pickFrom(view: ReturnType<typeof render>, triggerText: string, it
 /** AppShell maps a fresh providers array on every render — simulate that
  *  identity churn (same content, new array); state settles via waitFor. */
 function rerenderWithFreshProviders(view: ReturnType<typeof render>): void {
-  currentProviders = [...PROFILES];
   view.rerender(<Harness />);
 }
 
 beforeEach(() => {
+  globalThis.fetch = originalFetch;
+  useSnapshotStore.getState().clear();
+  useProviderDataStore.setState({ profiles: PROFILES.map((profile) => ({
+    ...profile, cachedModels: { models: MODELS, cachedAt: "2026-01-01" },
+  })) });
+  discoveries.length = 0;
+  discoveryResponse = () => Response.json({ models: MODELS });
+  globalThis.fetch = testFetch(stateFetch);
   savedRecord = {
     ...wireUiSettings(),
     summaryProviderId: "nanogpt",
@@ -167,15 +186,51 @@ beforeEach(() => {
       isArmServer: false,
     },
   });
-  currentProviders = [...PROFILES];
   settingsUpdateMock.mockClear();
 });
 
 describe("SummaryTab pin persistence (SUM-4)", () => {
-  test("hydrate: the persisted pair restores the pin on open", async () => {
+  test("restores the persisted pair from cache without discovery or hydrated history", async () => {
     const view = render(<Harness />);
     await waitFor(() => expect(starLabel(view)).toBe("summary_unpin_model"));
-    await waitFor(() => expect(triggerWithText(view, "GLM 5.2")).toBeTruthy());
+    await waitFor(() => expect(triggerWithText(view, "GLM 5.2")?.disabled).toBe(false));
+    expect(discoveries).toEqual([]);
+  });
+
+  test("discovery waits for an open manual picker", async () => {
+    useProviderDataStore.setState({ profiles: PROFILES });
+    useBootstrapStore.setState({ data: null });
+    const view = render(<Harness isOpen={false} />);
+    expect(discoveries).toEqual([]);
+
+    view.rerender(<Harness />);
+    const follow = view.getByRole("switch", { name: "summary_use_chat_model" });
+    expect(follow.getAttribute("aria-checked")).toBe("true");
+    expect(discoveries).toEqual([]);
+    fireEvent.click(follow);
+    await waitFor(() => expect(triggerWithText(view, "GLM 5.2")?.disabled).toBe(false));
+    expect(discoveries).toEqual(["nanogpt"]);
+  });
+
+  test("a cold picker uses one discovery and doesn't block or replace a saved choice", async () => {
+    useProviderDataStore.setState({ profiles: PROFILES });
+    const pending = Promise.withResolvers<void>();
+    discoveryResponse = async () => {
+      await pending.promise;
+      return Response.json({ models: [MODELS[1]] });
+    };
+    const view = render(<Harness />);
+    try {
+      await waitFor(() => expect(discoveries).toEqual(["nanogpt"]));
+      await waitFor(() => expect(triggerWithText(view, "glm-5.2")?.disabled).toBe(false));
+    } finally {
+      pending.resolve();
+      await waitFor(() => expect(useProviderDataStore.getState().profiles[0]?.cachedModels?.models.map(({ id }) => id))
+        .toEqual(["gemini-3.8-flash"]));
+    }
+    rerenderWithFreshProviders(view);
+    await pickFrom(view, "glm-5.2", "gemini-3.8-flash");
+    expect(discoveries).toEqual(["nanogpt"]);
   });
 
   test("unpin clears the persisted pair in store AND survives parent re-renders", async () => {
