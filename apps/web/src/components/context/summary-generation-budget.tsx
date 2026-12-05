@@ -17,7 +17,10 @@ export function useSummarySampler() {
   return { temperature, maxOutputTokens, contextBudget, setTemperature, setMaxOutputTokens, setContextBudget };
 }
 
-export function SummarySamplerSettings({ sampler }: { sampler: ReturnType<typeof useSummarySampler> }) {
+export function SummarySamplerSettings({ sampler, focusContextBudgetOnMount }: {
+  sampler: ReturnType<typeof useSummarySampler>;
+  focusContextBudgetOnMount?: boolean;
+}) {
   return (
     <div className="mt-4">
       <AiGenParamsRow
@@ -26,6 +29,7 @@ export function SummarySamplerSettings({ sampler }: { sampler: ReturnType<typeof
         maxTokens={sampler.maxOutputTokens}
         onMaxTokensChange={sampler.setMaxOutputTokens}
         contextBudget={{ value: sampler.contextBudget, onChange: sampler.setContextBudget }}
+        focusContextBudgetOnMount={focusContextBudgetOnMount}
       />
     </div>
   );

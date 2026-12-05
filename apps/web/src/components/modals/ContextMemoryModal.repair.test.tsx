@@ -186,14 +186,15 @@ test("preflight uses the hydrated Summary range and a smaller preset clears the 
   expect(view.queryByRole("button", advisoryLink)).toBeNull();
 });
 
-test("the budget link opens Settings; a higher cap fits the same range without subtracting output", async () => {
+test("the budget link opens Advanced Settings; a higher cap fits the same range without subtracting output", async () => {
   hydrateHistory();
   const view = await openModal();
   await waitFor(() => expect(view.getByRole("button", advisoryLink)).toBeTruthy());
   await act(async () => { fireEvent.click(view.getByRole("button", advisoryLink)); });
   expect(view.getByRole("radio", { name: "tweaks_title" }).getAttribute("aria-checked")).toBe("true");
   const advanced = view.getByRole("button", { name: "ai_advanced_settings" });
-  if (advanced.getAttribute("aria-expanded") === "false") fireEvent.click(advanced);
+  expect(advanced.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(view.getByLabelText("ai_param_context_budget"));
   const change = (current: string, next: string) => {
     const field = view.getByDisplayValue(current);
     fireEvent.change(field, { target: { value: next } });
@@ -205,6 +206,21 @@ test("the budget link opens Settings; a higher cap fits the same range without s
   await waitFor(() => expect(budgetRequests).toHaveLength(2));
   expect(budgetRequests[1]).toEqual({ ...budgetRequests[0]!, contextBudget: 150000 });
   expect(view.queryByRole("button", advisoryLink)).toBeNull();
+  expect(view.getByTestId("range-end-input").getAttribute("value")).toBe("110");
+});
+
+test("phone budget navigation focuses the cap and returns to the same draft detail", async () => {
+  hydrateHistory();
+  const view = await openModal(true);
+  expect(budgetRequests).toEqual([]);
+  await act(async () => { fireEvent.click(view.getByRole("button", { name: "master_detail_open" })); });
+  await waitFor(() => expect(view.getByRole("button", advisoryLink)).toBeTruthy());
+  fireEvent.change(draft(view), { target: { value: "Phone draft" } });
+  await act(async () => { fireEvent.click(view.getByRole("button", advisoryLink)); });
+  expect(document.activeElement).toBe(view.getByLabelText("ai_param_context_budget"));
+  expect(view.queryByTestId("summary-row-entry")).toBeNull();
+  await act(async () => { fireEvent.click(view.getByRole("radio", { name: "memory_tab_summary" })); });
+  expect(draft(view).value).toBe("Phone draft");
   expect(view.getByTestId("range-end-input").getAttribute("value")).toBe("110");
 });
 

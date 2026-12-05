@@ -91,7 +91,7 @@ export function useSummaryTab({
   autoSummaryConfig,
   onSummarize: _onSummarize,
   onSaveSummary: _onSaveSummary,
-}: ContextMemoryModalProps, onOpenBudgetSettings?: () => void): {
+}: ContextMemoryModalProps, budgetNavigation?: { openSettings: () => void; focusOnEntry: boolean }): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
   settingsContent: ReactNode;
@@ -543,9 +543,9 @@ export function useSummaryTab({
     <>
       <SummaryRangeEditor from={rangeFrom} to={rangeTo} max={maxMessage} sizes={presets.sizes}
         disabled={generating} onChange={handleRangeChange}>
-        {onOpenBudgetSettings && isOpen && activeChatId && !loading && !generating && (
+        {budgetNavigation && isOpen && activeChatId && !loading && !generating && (
           <SummaryBudgetWarning chatId={activeChatId} messageCount={messageCount} source={summarySource}
-            archive={summaries} onOpenSettings={onOpenBudgetSettings} />
+            archive={summaries} onOpenSettings={budgetNavigation.openSettings} />
         )}
       </SummaryRangeEditor>
 
@@ -692,7 +692,7 @@ export function useSummaryTab({
           }}
         />
       </section>
-      <SummarySamplerSettings sampler={sampler} />
+      <SummarySamplerSettings sampler={sampler} focusContextBudgetOnMount={budgetNavigation?.focusOnEntry} />
       <SummaryRangePresetSettings {...presets} />
       <SummaryAutoSettings config={autoConfig} onChange={(next) => void commitMemorySettings({ autoConfig: next })} />
     </>

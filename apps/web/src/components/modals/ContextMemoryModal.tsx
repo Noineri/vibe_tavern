@@ -12,7 +12,11 @@ export function ContextMemoryModal(props: ContextMemoryModalProps) {
   const { t } = useT();
   const isMobile = useIsMobile();
   const [activeTab, setActiveTab] = useState<ContextMemoryTabId>("summary");
-  const summary = useSummaryTab(props, () => setActiveTab("settings"));
+  const [focusBudgetOnEntry, setFocusBudgetOnEntry] = useState(false);
+  const summary = useSummaryTab(props, {
+    focusOnEntry: focusBudgetOnEntry,
+    openSettings: () => { setFocusBudgetOnEntry(true); setActiveTab("settings"); },
+  });
   const settings = activeTab === "settings";
 
   // Keep the controller mounted, but do not open the overlay while closed.
@@ -21,7 +25,7 @@ export function ContextMemoryModal(props: ContextMemoryModalProps) {
   return (
     <MasterDetailModal<ContextMemoryTabId>
       isOpen
-      onClose={props.onClose}
+      onClose={() => { setFocusBudgetOnEntry(false); props.onClose(); }}
       title={t("context_memory_title")}
       subtitle={t("context_memory_sub")}
       detailTitle={summary.detailTitle}
@@ -30,7 +34,7 @@ export function ContextMemoryModal(props: ContextMemoryModalProps) {
       detailClassName="p-5"
       tabs={{
         active: activeTab,
-        onChange: setActiveTab,
+        onChange: (tab) => { setFocusBudgetOnEntry(false); setActiveTab(tab); },
         items: [
           { value: "summary", label: t("memory_tab_summary") },
           { value: "settings", label: t("tweaks_title") },
