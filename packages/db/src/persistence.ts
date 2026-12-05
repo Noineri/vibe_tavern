@@ -106,7 +106,10 @@ export async function createStoreContainer(dbPath: string, dataDir?: string, opt
     content,
     characterDirectory,
     characters,
-    versions: new VersionStore(db, { folder: characterFolder, registry: characterDirectory }),
+    // SU-4v: version text lives in character_versions.content_json — the
+    // version store does no character-folder I/O (the registry remains for
+    // the switch's cosmetic directory rename).
+    versions: new VersionStore(db, { registry: characterDirectory }),
     personas: new PersonaStore(db, { content }),
     providers: new ProviderStore(db),
     proxies: new ProxyStore(db),

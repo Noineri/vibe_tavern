@@ -8,32 +8,40 @@ import {
 } from '../vtf/index.js';
 import { parseGreetingsIndex } from '../vtf/greetings.js';
 
-// `data/characters/{id}/` is the on-disk home of a character: the VTF file set
-// (profile.md + instructions.json + extensions.json + greetings/), the legacy
-// card.json, the folder-resident avatars (avatar.{ext} / avatar-full.{ext}), and
-// the non-active version snapshots under versions/{vid}/. `CharacterFolder` is
-// the single FS-bound collaborator for that folder. It wraps a `ContentStore`
-// and composes the PURE format codec from `vtf/` (serialize/parse) with the
-// actual file reads/writes — it owns the folder LAYOUT and nothing else.
+// `data/characters/{id}/` is the on-disk home of a character: the legacy VTF
+// text set (profile.md + instructions.json + extensions.json + greetings/), the
+// legacy card.json, the folder-resident avatars (avatar.{ext} /
+// avatar-full.{ext}), and leftover non-active version snapshots under
+// versions/{vid}/ (inert since SU-4v — version text lives in
+// character_versions.content_json; SU-8 moves the retired folders).
+// `CharacterFolder` is the single FS-bound collaborator for that folder. It
+// wraps a `ContentStore` and composes the PURE format codec from `vtf/`
+// (serialize/parse) with the actual file reads/writes — it owns the folder
+// LAYOUT and nothing else.
 //
 // Layering (no cycles):
 //   vtf/index.ts        — pure format codec (no I/O, no DB) [already extracted]
 //   CharacterFolder     — FS binding of the codec to data/characters/{id}/ (this file)
-//   CharacterStore      — DB-row CRUD + Character↔Vtf projection + read-time
-//                         migration orchestration; delegates every FS touch here
+//   CharacterStore      — DB-row CRUD; delegates every FS touch here
+//
+// SU-4v (STORAGE_UNIFICATION_PLAN): the version snapshot/swap mechanics are
+// gone — VersionStore reads and writes `character_versions.content_json` and
+// never touches the folder. The remaining text readers (`readVtfOverride`,
+// `readEntriesAt`) serve the SU-1 divergence audit and the SU-3 reconcile pass
+// until SU-8 retires the files; `writeVtfFolder` is the canonical writer those
+// fixtures (and the storage tests' folder seeding) use.
 //
 // CharacterFolder does NO DB access and never sees the store's `Character` type.
 // It speaks in `VtfCharacterContent` / `FolderFileEntry`; the store performs the
 // `Character ↔ VtfCharacterContent` projection (`toVtfContent` / `mergeVtfContent`)
 // on either side of these calls. Hash-returning methods (`writeVtfFolder`,
-// `ensureCardFile`) return the combined content hash so the store can stamp
-// `{ contentHash, hasFileOnDisk }` on the DB row — the DB write is the store's
-// job, the FS bytes + hash are this class's job.
+// `ensureCardFile`) return the combined content hash — the DB write is the
+// store's job, the FS bytes + hash are this class's job.
 //
 // Read-time self-healing is NOT triggered here. The store's `getById` owns the
-// migration gates (`!hasFileOnDisk`, `!avatarExt`, `!avatarFullExt`) and calls
-// `ensureCardFile` / `migrateAvatar` / `migrateAvatarFull` only when a gate fires;
-// this class just performs the FS work it is asked to do.
+// migration gates (`!avatarExt`, `!avatarFullExt`) and calls `migrateAvatar` /
+// `migrateAvatarFull` only when a gate fires; this class just performs the FS
+// work it is asked to do.
 
 const FOLDER = STORAGE_FOLDERS.characters;
 
@@ -56,10 +64,9 @@ export class CharacterFolder {
    * `storageId` is the immutable local `CharacterId` stamped into `profile.md`
    * as `vt.storage_id` (HUMAN_READABLE_FOLDERS). It is distinct from `id`, which
    * is the on-disk folder name (today the same opaque id; after HRF-3d the
-   * mutable human-readable name). The store passes the real immutable id here
-   * at every root write so the field is always authoritative; version snapshots
-   * are raw-text copies (`snapshotToVersion`/`restoreFromVersion`) and retain
-   * whatever was stamped at snapshot time unchanged.
+   * mutable human-readable name). Callers pass the real immutable id so the
+   * field is always authoritative; pre-SU-4v version snapshots retain whatever
+   * was stamped when they were written, unchanged.
    */
   async writeVtfFolder(id: string, content: VtfCharacterContent, storageId?: string | null): Promise<string> {
     const entries = serializeCharacterFolder(content, storageId);
@@ -172,44 +179,6 @@ export class CharacterFolder {
     if (buf) {
       await this.content.writeBinary(FOLDER, dstId, `avatar-full.${ext}`, new Uint8Array(buf));
     }
-  }
-
-  // ─── Version folder snapshots (VTF Phase 3) ───
-  // The active version's content lives at the entity root; non-active versions
-  // are full folder snapshots under `versions/{vid}/`. These move the canonical
-  // VTF file set between root and a version slot. `VersionStore` orchestrates
-  // them and owns the `character_versions` DB rows; `getById` stays
-  // version-agnostic (it always reads the root, which reflects the active version).
-
-  /** Snapshot the current root VTF folder into `versions/{vid}/` (overwrites, GCs stale greetings). */
-  async snapshotToVersion(id: string, versionId: string): Promise<void> {
-    const entries = await this.readEntriesAt(id, '');
-    // Clear the target slot first so a stale snapshot leaves no orphaned greeting files.
-    await this.content.removeEntitySubfolder(FOLDER, id, `versions/${versionId}`);
-    for (const entry of entries) {
-      await this.content.writeEntityTextFile(FOLDER, id, `versions/${versionId}/${entry.path}`, entry.content);
-    }
-  }
-
-  /** Restore a version snapshot from `versions/{vid}/` to the root folder (GCs root greetings first). */
-  async restoreFromVersion(id: string, versionId: string): Promise<void> {
-    const entries = await this.readEntriesAt(id, `versions/${versionId}`);
-    if (entries.length === 0) return;
-    // Clear root greetings first (GC); profile/instructions/extensions are overwritten in place.
-    await this.content.removeEntitySubfolder(FOLDER, id, 'greetings');
-    for (const entry of entries) {
-      await this.content.writeEntityTextFile(FOLDER, id, entry.path, entry.content);
-    }
-  }
-
-  /** Remove the `versions/{vid}/` subfolder. No-op if missing. */
-  async removeVersionFolder(id: string, versionId: string): Promise<void> {
-    await this.content.removeEntitySubfolder(FOLDER, id, `versions/${versionId}`);
-  }
-
-  /** True if a version snapshot with a `profile.md` exists at `versions/{vid}/`. */
-  async versionExists(id: string, versionId: string): Promise<boolean> {
-    return this.content.entityLeafExists(FOLDER, id, `versions/${versionId}/profile.md`);
   }
 
   // ─── Folder teardown ───

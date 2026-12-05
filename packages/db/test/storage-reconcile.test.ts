@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 import { createDb, type AppDb } from "../src/db-connection.js";
 import { characters as charactersTable } from "../src/db-schema.js";
@@ -17,6 +17,7 @@ import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
 import { mapCharacterRow, toVtfContent, VTF_CONTENT_OVERRIDE_FIELDS } from "../src/stores/character-projection.js";
 import type { VtfCharacterContent } from "../src/vtf/index.js";
+import { serializeCharacterFolder } from "../src/vtf/index.js";
 import {
   isStorageReconcileApplied,
   reconcileStorageIntoDb,
@@ -204,23 +205,37 @@ async function buildMainFixture(): Promise<MainFixture> {
   await rewriteFolderContent(folder, await dirOf(badOrigChar.id), badOrigChar.id, badOrigChar, {});
   await Bun.write(join(root, CHARS, await dirOf(badOrigChar.id), "original.json"), "{not json");
 
-  // Versioned character: root edited between creates so every inactive version
-  // folder carries its own distinct text; base/second are broken afterwards.
+  // Versioned character: every inactive version folder carries its own
+  // distinct text; base/second are broken afterwards.
   const versionsChar = await characters.create({ name: "Versioned", description: "v0", firstMessage: "hey" });
   const versionsDir = await dirOf(versionsChar.id);
   const vBase = await versions.ensureBaseVersion(versionsChar.id);
-  const editRoot = async (description: string): Promise<void> =>
-    rewriteFolderContent(folder, versionsDir, versionsChar.id, versionsChar, { description });
-  await editRoot("root v1");
   const vSecond = await versions.createVersion(versionsChar.id, "Second");
-  await editRoot("root v2");
   const vThird = await versions.createVersion(versionsChar.id, "Third");
-  await editRoot("root v3");
   const vFourth = await versions.createVersion(versionsChar.id, "Fourth");
-  await editRoot("root v4");
   const vFifth = await versions.createVersion(versionsChar.id, "Fifth");
-  await editRoot("root v5");
-  const vSixth = await versions.createVersion(versionsChar.id, "Sixth"); // active; root stays v5
+  const vSixth = await versions.createVersion(versionsChar.id, "Sixth"); // active
+  // SU-4v: createVersion writes content_json (the DB-only document) and no
+  // longer writes version folders. This fixture's boundary is a PRE-reconcile
+  // install — every version's text only in its folder, content_json NULL —
+  // so null the documents back out and seed each snapshot folder directly
+  // with the distinct text the folder-era snapshots carried (the root edited
+  // between forks: base=v1, second=v2, third=v3, fourth=v4, fifth=v5).
+  db.run(sql`UPDATE character_versions SET content_json = NULL`);
+  const seedVersionFolder = async (versionId: string, description: string): Promise<void> => {
+    const entries = serializeCharacterFolder({ ...toVtfContent(versionsChar), description }, versionsChar.id);
+    for (const entry of entries) {
+      await content.writeEntityTextFile(CHARS, versionsDir, `versions/${versionId}/${entry.path}`, entry.content);
+    }
+  };
+  await seedVersionFolder(vBase.id, "root v1");
+  await seedVersionFolder(vSecond.id, "root v2");
+  await seedVersionFolder(vThird.id, "root v3");
+  await seedVersionFolder(vFourth.id, "root v4");
+  await seedVersionFolder(vFifth.id, "root v5");
+  // The root the folder-era flow left behind: the active (Sixth) content —
+  // the reconciled CURRENT text the active version's document comes from.
+  await rewriteFolderContent(folder, versionsDir, versionsChar.id, versionsChar, { description: "root v5" });
   await rm(join(root, CHARS, versionsDir, "versions", vBase.id), { recursive: true });
   const secondDir = join(root, CHARS, versionsDir, "versions", vSecond.id);
   await rm(join(secondDir, "profile.md"));

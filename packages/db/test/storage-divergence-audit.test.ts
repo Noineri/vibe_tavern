@@ -11,6 +11,7 @@ import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { CharacterStore } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
 import { toVtfContent } from "../src/stores/character-projection.js";
+import { serializeCharacterFolder } from "../src/vtf/index.js";
 import { VersionStore } from "../src/stores/version-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
@@ -107,7 +108,20 @@ async function buildFixture(): Promise<Fixture> {
 	const fifth = await versions.createVersion(vChar.id, "Fifth");
 	await versions.createVersion(vChar.id, "Sixth"); // active — never audited
 	// Inactive now: base (readable), second, third, fourth, fifth.
+	// SU-4v: createVersion no longer writes version folders (version text
+	// lives in character_versions.content_json) — seed the on-disk snapshot
+	// shape the audit reads directly, one folder per inactive version, all
+	// from the same root content the folder-era snapshots carried.
 	const vFolder = (v: { id: string }) => join(charFolder(vChar.id), "versions", v.id);
+	const seedVersionFolder = async (v: { id: string }): Promise<void> => {
+		const entries = serializeCharacterFolder(toVtfContent((await characters.getById(vChar.id))!), vChar.id);
+		for (const entry of entries) {
+			await content.writeEntityTextFile(CHARS, vChar.id, `versions/${v.id}/${entry.path}`, entry.content);
+		}
+	};
+	for (const v of [base, second, third, fourth, fifth]) {
+		await seedVersionFolder(v);
+	}
 	// malformed: the snapshot folder exists but every readable file is gone.
 	await rm(join(vFolder(second), "profile.md"));
 	await rm(join(vFolder(second), "instructions.json"));

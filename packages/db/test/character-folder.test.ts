@@ -150,29 +150,6 @@ describe("CharacterFolder (isolated, no DB)", () => {
 		await expect(Bun.file(join(dataRoot, CHARS, "dst2", "avatar-full.webp")).arrayBuffer()).rejects.toThrow();
 	});
 
-	test("snapshotToVersion → restoreFromVersion round-trips the VTF folder; versionExists / removeVersionFolder track it", async () => {
-		const { folder } = await setup();
-		const id = "char_ver";
-		await folder.writeVtfFolder(id, SAMPLE);
-
-		expect(await folder.versionExists(id, "v1")).toBe(false);
-		await folder.snapshotToVersion(id, "v1");
-		expect(await folder.versionExists(id, "v1")).toBe(true);
-
-		// Mutate the root, then restore from the snapshot.
-		await folder.writeVtfFolder(id, { ...SAMPLE, name: "Changed", description: "edited" });
-		expect((await folder.readVtfOverride(id))?.name).toBe("Changed");
-		await folder.restoreFromVersion(id, "v1");
-		const restored = await folder.readVtfOverride(id);
-		expect(restored?.name).toBe("Aria");
-		expect(restored?.description).toBe("storm mage");
-
-		// removeVersionFolder removes the snapshot; idempotent on a missing one.
-		await folder.removeVersionFolder(id, "v1");
-		expect(await folder.versionExists(id, "v1")).toBe(false);
-		await folder.removeVersionFolder(id, "v1"); // no throw
-	});
-
 	test("removeAll deletes the whole entity folder", async () => {
 		const { dataRoot, folder } = await setup();
 		const id = "char_rm";
@@ -216,22 +193,18 @@ describe("CharacterFolder (isolated, no DB)", () => {
 		expect(profileText).not.toContain("char_OLD");
 	});
 
-	test("snapshotToVersion retains the stamped profile.md byte-faithfully; restoreFromVersion brings it back", async () => {
+	test("writeVtfFolder keeps the stamped profile on rewrite when the id is supplied again", async () => {
 		const { dataRoot, folder } = await setup();
 		const id = "char_sid_4";
 		await folder.writeVtfFolder(id, SAMPLE, "char_sid_4");
 		const originalProfile = await Bun.file(join(dataRoot, CHARS, id, "profile.md")).text();
 		expect(originalProfile).toContain("storage_id: char_sid_4");
-		await folder.snapshotToVersion(id, "v1");
-		// The version snapshot's profile.md is a byte-identical raw copy.
-		const snapProfile = await Bun.file(join(dataRoot, CHARS, id, "versions/v1/profile.md")).text();
-		expect(snapProfile).toBe(originalProfile);
-		// Rewrite root WITHOUT storage_id, then restore — the snapshot's stamped
-		// profile returns byte-identically unchanged.
-		await folder.writeVtfFolder(id, { ...SAMPLE, name: "Changed" });
-		expect(await Bun.file(join(dataRoot, CHARS, id, "profile.md")).text()).not.toContain("storage_id");
-		await folder.restoreFromVersion(id, "v1");
-		const restored = await Bun.file(join(dataRoot, CHARS, id, "profile.md")).text();
-		expect(restored).toBe(originalProfile);
+		// Rewrite WITH the same id — the stamp survives (the root is the only
+		// text this class still writes; version documents live in the DB since
+		// SU-4v, so there is no snapshot/restore to lose it to).
+		await folder.writeVtfFolder(id, { ...SAMPLE, name: "Changed" }, "char_sid_4");
+		const rewritten = await Bun.file(join(dataRoot, CHARS, id, "profile.md")).text();
+		expect(rewritten).toContain("storage_id: char_sid_4");
+		expect(rewritten).toContain("name: Changed");
 	});
 });
