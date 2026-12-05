@@ -20,6 +20,7 @@ import { notFound, validation } from "../../shared/errors.js";
 import type { ChatApplicationService } from "../../domain/chat/chat-application-service.js";
 import type { BuiltPipelineContext, PromptTraceDraft } from "../../domain/prompt/prompt-assembly-service.js";
 import type { IChatOrder } from "./session-runtime-chat-order.js";
+import type { SessionPromptAssemblyOptions } from "./session-runtime-prompt-assembly.js";
 import type { PersonaRuntime } from "../../domain/persona/persona-runtime.js";
 import type {
 	SessionSnapshot,
@@ -75,16 +76,7 @@ export interface ChatLifecycleRuntimeDeps {
 	assemblePrompt: (
 		chatId: ChatId,
 		branchId?: ChatBranchId,
-		options?: {
-			excludeMessageIds?: import("@vibe-tavern/domain").MessageId[];
-			model?: string;
-			recentMessageLimit?: number;
-			summary?: boolean;
-			dryRun?: boolean;
-			contextBudget?: number | null;
-			responseReserve?: number;
-			priorSummaries?: Array<{ id: string; label?: string; content: string }>;
-		},
+		options?: SessionPromptAssemblyOptions,
 	) => Promise<{
 		branchId: ChatBranchId;
 		prompt: import("@vibe-tavern/domain").AssemblePromptResponse;
@@ -294,15 +286,9 @@ export class ChatLifecycleRuntime {
 			throw notFound("Chat", `Chat '${input.chatId}' was not found.`);
 		}
 		const branchId = chat.activeBranchId as ChatBranchId;
-		const messages = await this.deps.stores.messages.getMessages(branchId);
 		const from = Math.max(1, Math.floor(input.summarizedFrom));
 		const to = Math.max(from, Math.floor(input.summarizedTo));
-		const excludeMessageIds = messages
-			.filter((message) => {
-				const oneBasedPosition = message.position + 1;
-				return oneBasedPosition < from || oneBasedPosition > to;
-			})
-			.map((message) => brandId<import("@vibe-tavern/domain").MessageId>(message.id));
+		const summaryHistory = await this.deps.stores.messages.getSummaryHistory(branchId, from - 1, to - 1);
 
 		// SPC-3: build the preceding-chain prior-summaries payload. Prior =
 		// summaries whose range STARTS before `from` (summarizedFrom < from),
@@ -338,8 +324,7 @@ export class ChatLifecycleRuntime {
 
 		return this.deps.assemblePrompt(input.chatId, branchId, {
 			model: input.model,
-			recentMessageLimit: messages.length,
-			excludeMessageIds,
+			summaryHistory,
 			contextBudget: input.contextBudget ?? null,
 			summary: true,
 			dryRun: true,

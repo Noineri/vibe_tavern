@@ -7,7 +7,7 @@ import type { LoreEntityLookup } from "../../domain/chat/coauthor-tools.js";
 import type { ContextSearchSession } from "../../domain/context/context-search-service.js";
 import type { LoreDelegate } from "../../domain/coauthor/lore/lore-delegate.js";
 import type { TrackerDelegate } from "../../domain/coauthor/tracker/tracker-delegate.js";
-import type { PromptAssemblyService } from "../../domain/prompt/prompt-assembly-service.js";
+import type { AssemblePromptForChatInput, PromptAssemblyService } from "../../domain/prompt/prompt-assembly-service.js";
 
 export interface SessionPromptAssemblyOptions {
   excludeMessageIds?: MessageId[];
@@ -24,7 +24,8 @@ export interface SessionPromptAssemblyOptions {
    *  from it; absent/null/blank = unchanged output. Never persisted chat
    *  state, never inherited by a later assembly. */
   requestInstruction?: string | null;
-  priorSummaries?: Array<{ id: string; label?: string; content: string }>;
+  priorSummaries?: AssemblePromptForChatInput["priorSummaries"];
+  summaryHistory?: AssemblePromptForChatInput["summaryHistory"];
   coauthorEditorState?: CoauthorEditorState;
 }
 
@@ -87,6 +88,7 @@ export async function assembleSessionPrompt(
     presetId: options?.presetId,
     requestInstruction: options?.requestInstruction,
     priorSummaries: options?.priorSummaries,
+    summaryHistory: options?.summaryHistory,
     coauthorEditorState: options?.coauthorEditorState,
     // LS-10: the active profile's stored generation format; assembly resolves
     // profile-over-preset precedence and inlines custom-template selections.

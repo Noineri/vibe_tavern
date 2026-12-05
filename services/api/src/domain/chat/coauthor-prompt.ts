@@ -302,8 +302,7 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
   const [chat, character, history] = await Promise.all([
     loaders.getChat(chatId),
     loaders.getCharacter(chatId),
-    loaders
-      .getMessages(chatId)
+    Promise.resolve(input.summaryHistory?.messages ?? loaders.getMessages(chatId))
       .then((msgs) => {
         const excludeSet = new Set<string>(input.excludeMessageIds || []);
         return buildCoauthorHistoryMessages(msgs.filter((m) => !excludeSet.has(m.id)));

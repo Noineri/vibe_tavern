@@ -76,6 +76,8 @@ export interface AssemblePromptForChatInput {
    *  summary prompt as read-only continuity. Threaded into pipelineContext
    *  only when `summary` is true; absent on chat turns. */
   priorSummaries?: Array<{ id: string; label?: string; content: string }>;
+  /** Range bodies already loaded by the ranged-summary preparation seam. */
+  summaryHistory?: Awaited<ReturnType<StoreContainer["messages"]["getSummaryHistory"]>>;
   /**
    * Optional per-request prompt preset override (Wave Q1b). When set, the
    * assembled prompt uses this preset instead of the chat's `promptPresetId`,
@@ -375,7 +377,7 @@ export class PromptAssemblyService {
     if (!branch) {
       throw new Error(`Branch '${branchId}' was not found for chat '${chat.id}'.`);
     }
-    const branchMessages = await this.stores.messages.getMessages(branchId);
+    const branchMessages = input.summaryHistory?.messages ?? await this.stores.messages.getMessages(branchId);
 
     const character = await this.resolver.getCharacter(chat.characterId);
     const allPersonas = await this.stores.personas.listAll();
@@ -447,7 +449,7 @@ export class PromptAssemblyService {
     const ensureLastUser = lastUserMsg && !filteredMessages.some((message) => message.id === lastUserMsg.id)
       ? [...filteredMessages, lastUserMsg]
       : filteredMessages;
-    const messageLimit = input.recentMessageLimit ?? (chat.messageHistoryLimit || Infinity);
+    const messageLimit = input.summaryHistory?.messages.length ?? input.recentMessageLimit ?? (chat.messageHistoryLimit || Infinity);
     const windowedMessages = ensureLastUser
       .slice(-(messageLimit === Infinity ? ensureLastUser.length : messageLimit));
 
@@ -498,7 +500,10 @@ export class PromptAssemblyService {
         ...(storyCards?.length ? { storyCards } : {}),
       };
     });
-    const idleDuration = formatIdleDuration(new Date(), priorUserMessageCreatedAt(branchMessages));
+    const idleAnchor = input.summaryHistory
+      ? input.summaryHistory.priorUserCreatedAt
+      : priorUserMessageCreatedAt(branchMessages);
+    const idleDuration = formatIdleDuration(new Date(), idleAnchor);
 
     const recentText = recentMessages.map((message) => message.content).join("\n");
     // P13: lore scans the post-exclusion set before the history-limit window,
@@ -523,7 +528,7 @@ export class PromptAssemblyService {
       ...(input.quietPrompt ? { quietPrompt: input.quietPrompt } : {}),
       // Turn clock stays on the full branch — exclusions shape the scan input,
       // never the sticky/cooldown arithmetic.
-      currentTurn: branchMessages.length,
+      currentTurn: input.summaryHistory?.turnCount ?? branchMessages.length,
       dryRun: input.dryRun,
       maxContextTokens: input.contextBudget ?? undefined,
       macroVariableScope,
