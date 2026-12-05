@@ -368,6 +368,13 @@ export class CharacterStore {
     if (this.folder) {
       await this.folder.removeAll(dirName);
     }
+    // SU-4/C (STORAGE_UNIFICATION_PLAN): drop the registry's mapping and any
+    // first-write reservation, so a deleted character cannot ghost its
+    // directory name — a fresh character with the same display name reclaims
+    // it instead of being collision-suffixed away from it.
+    if (this.registry) {
+      this.registry.forget(id);
+    }
   }
 
   async duplicate(id: string): Promise<Character> {

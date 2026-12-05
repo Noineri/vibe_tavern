@@ -5,8 +5,11 @@
  * profile.md documents that may predate the `vt.storage_id` identity stamp) to
  * the readable, identity-stamped layout the live registry expects:
  *
- *   1. Ensure every character has a `profile.md` (run `migrateToVtf` when the
- *      folder is empty/pre-VTF). The canonical writer stamps `vt.storage_id`.
+ *   1. A character whose directory has NO profile.md is LEFT AS-IS (SU-4/C:
+ *      character text is never written to the folder anymore, so this
+ *      migration can neither create the file nor rename the directory away
+ *      from its only identity anchor). The registry's scan maps such a legacy
+ *      directory by its own name, and the character stays fully readable.
  *   2. Surgically re-stamp `vt.storage_id` into a profile.md that exists but
  *      predates the identity stamp — WITHOUT regenerating the document, so
  *      hand-edited / unknown frontmatter and body sections are preserved.
@@ -17,7 +20,8 @@
  * renamed. The registry identifies a character by `vt.storage_id` in
  * `profile.md`, not by the directory basename; renaming an unstamped opaque-id
  * directory would leave the character unresolvable (a fresh scan would treat
- * the readable basename as a new legacy identity).
+ * the readable basename as a new legacy identity) — which is exactly why an
+ * unstamped directory is left alone in step 1 instead of renamed.
  *
  * The flat-file archival (root-level `{id}.json` / `{id}.{slug}.json` left by
  * the pre-folder layout) is a separable cleanliness step; it MOVES those files
@@ -50,11 +54,11 @@ export interface MigrationStep {
 	/** What happened to the DIRECTORY. `from`→`to` shows the rename when one occurred. */
 	action:
 		| "renamed" // directory moved to the readable display name (the HRF-5 headline)
-		| "vtf-created" // profile.md was absent; migrateToVtf created it (degenerate name, no rename)
 		| "storage-id-stamped" // identity stamp added but no rename (degenerate name)
 		| "degenerate-name" // display name has no alphanumerics; nothing changed this pass
 		| "already-migrated" // stamped + readable; no-op
-		| "missing"; // character row exists but has no directory on disk
+		| "missing" // character row exists but has no directory on disk
+		| "left-unstamped"; // SU-4/C: profile.md missing and none can be created; the directory stays (scan maps it by name), no rename
 	/** True when vt.storage_id was added this pass (profile created or re-stamped). */
 	stamped: boolean;
 }
@@ -127,7 +131,7 @@ export async function migrateToReadableFolders(
 	return { scanned: all.length, steps, archived, failures };
 }
 
-/** Migrate a single character: ensure profile.md → stamp storage_id → rename. */
+/** Migrate a single character: (profile.md must exist — SU-4/C) → stamp storage_id → rename. */
 async function migrateOne(
 	stores: StoreContainer,
 	registry: StoreContainer["characterDirectory"],
@@ -143,16 +147,20 @@ async function migrateOne(
 	// Collect what changed, then report the highest-priority outcome. Priority
 	// reflects data significance: a created/stamped profile outweighs a cosmetic
 	// rename; a degenerate name is reported when nothing else renamed the dir.
-	let createdProfile = false;
 	let stampedId = false;
 
-	// 1. Ensure profile.md exists (migrateToVtf stamps storage_id on creation).
+	// 1. A missing profile.md can no longer be created (SU-4/C retired the
+	// character-text folder write — migrateToVtf answers with a skip). Without
+	// the vt.storage_id anchor the directory must NOT be renamed either: a
+	// fresh scan could not map the new basename back to the id and the
+	// character would be stranded. Leave the directory as-is; scan maps a
+	// legacy id-named directory by its own name.
 	const profileText = await stores.content.readEntityTextFile(CHARS, current, "profile.md");
 	if (profileText === null) {
-		if (!dryRun) await stores.characters.migrateToVtf(characterId);
-		createdProfile = true;
-	} else {
-		// 2. Surgically re-stamp storage_id when a pre-stamp profile lacks it.
+		return { characterId, name: displayName, from: current, to: current, action: "left-unstamped", stamped: false };
+	}
+	// 2. Surgically re-stamp storage_id when a pre-stamp profile lacks it.
+	{
 		const parsed = parseProfileMd(profileText);
 		if (parsed.storageId !== characterId) {
 			if (!dryRun) {
@@ -173,14 +181,13 @@ async function migrateOne(
 		didRename = true;
 	}
 
-	const action = pickAction(createdProfile, stampedId, didRename, preview.degenerate);
-	return { characterId, name: displayName, from: current, to: renamedTo, action, stamped: createdProfile || stampedId };
+	const action = pickAction(stampedId, didRename, preview.degenerate);
+	return { characterId, name: displayName, from: current, to: renamedTo, action, stamped: stampedId };
 }
 
-/** Directory-action priority: rename (HRF-5 headline) > create > stamp > degenerate > no-op. */
-function pickAction(created: boolean, stamped: boolean, renamed: boolean, degenerate: boolean): MigrationStep["action"] {
+/** Directory-action priority: rename (HRF-5 headline) > stamp > degenerate > no-op. */
+function pickAction(stamped: boolean, renamed: boolean, degenerate: boolean): MigrationStep["action"] {
 	if (renamed) return "renamed";
-	if (created) return "vtf-created";
 	if (stamped) return "storage-id-stamped";
 	if (degenerate) return "degenerate-name";
 	return "already-migrated";

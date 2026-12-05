@@ -314,17 +314,60 @@ describe("CharacterDirectoryRegistry.ensureDirectory (HRF-4)", () => {
     expect(new Set(names).size).toBe(3);
   });
 
-  test("a rescan cannot forget a pending first-write reservation", async () => {
+  test("a reserved-but-unwritten directory resolves by its reservation (SU-4/C contract 1)", async () => {
     const { registry } = await setup();
     await registry.init();
     expect(await registry.ensureDirectory("char_1", "Andrea")).toBe("andrea");
-    // A reservation is not a path: resolving its owner remains null until the
-    // first profile write materializes the folder, but the reservation survives
-    // that rescan and still blocks a peer basename.
-    expect(await registry.resolve("char_1")).toBeNull();
-    // Resolving any other unknown id is another rescan and must remain harmless.
+    // SU-4/C: the store no longer writes profile.md, so a brand-new character's
+    // ONLY mapping is its first-write reservation until the first media write
+    // materializes the directory. Resolving it answers the reserved name —
+    // never null.
+    expect(await registry.resolve("char_1")).toBe("andrea");
+    // Resolving any other unknown id is a rescan; the reservation survives it.
     expect(await registry.resolve("missing-character")).toBeNull();
+    expect(await registry.resolve("char_1")).toBe("andrea");
+    // The reservation still blocks a peer basename (collision-proof names).
     expect(await registry.ensureDirectory("char_2", "Andrea")).toBe("andrea-2");
+  });
+
+  test("renameDirectory re-targets a reservation when no directory exists yet (SU-4/C contract 2)", async () => {
+    const { content, registry } = await setup();
+    await registry.init();
+    await registry.ensureDirectory("char_1", "Andrea");
+
+    // Nothing is on disk; the rename re-targets the reservation instead of
+    // throwing or touching the filesystem.
+    await registry.renameDirectory("char_1", "andrea-storm");
+    expect(await registry.resolve("char_1")).toBe("andrea-storm");
+    expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
+    expect(await content.entityFolderExists(CHARS, "andrea-storm")).toBe(false);
+    // The abandoned name is free for a peer (the reservation moved, not copied).
+    expect(await registry.ensureDirectory("char_2", "Andrea")).toBe("andrea");
+  });
+
+  test("renameForDisplayName re-targets a reservation-only character (SU-4/C contract 2)", async () => {
+    const { content, registry } = await setup();
+    await registry.init();
+    await registry.ensureDirectory("char_1", "Andrea");
+
+    const name = await registry.renameForDisplayName("char_1", "Andrea Smith");
+    expect(name).toBe("andrea-smith");
+    expect(await registry.resolve("char_1")).toBe("andrea-smith");
+    // The rename created nothing on disk — there is no directory to move.
+    expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
+    expect(await content.entityFolderExists(CHARS, "andrea-smith")).toBe(false);
+  });
+
+  test("forget drops a character's mapping and reservation; the name is freed (SU-4/C contract 3)", async () => {
+    const { registry } = await setup();
+    await registry.init();
+    await registry.ensureDirectory("char_1", "Andrea");
+    expect(await registry.resolve("char_1")).toBe("andrea");
+
+    registry.forget("char_1");
+    expect(await registry.resolve("char_1")).toBeNull();
+    // The reserved name is immediately reusable by a new character.
+    expect(await registry.ensureDirectory("char_2", "Andrea")).toBe("andrea");
   });
 
   test("a failed queued mutation does not poison the next reservation", async () => {
@@ -399,8 +442,8 @@ describe("CharacterDirectoryRegistry.ensureDirectory (HRF-4)", () => {
   });
 });
 
-describe("CharacterDirectoryRegistry.reconcile (HRF-4)", () => {
-  test("renames a directory left at a stale name by an interrupted rename", async () => {
+describe("CharacterDirectoryRegistry.reconcile (SU-4/C contract 4: renames nothing)", () => {
+  test("a directory left at a stale name by an interrupted rename is left alone — reads recover by storage_id", async () => {
     const { content, registry } = await setup();
     // Simulate an interrupted rename: the profile says "Andrea" but the dir is
     // still at a stale non-matching name.
@@ -408,11 +451,15 @@ describe("CharacterDirectoryRegistry.reconcile (HRF-4)", () => {
     await registry.init();
     expect(await registry.resolve("char_1")).toBe("stale-name");
 
-    const repairs = await registry.reconcile();
-    expect(repairs).toHaveLength(1);
-    expect(repairs[0]).toEqual({ characterId: "char_1", from: "stale-name", to: "andrea" });
-    expect(await registry.resolve("char_1")).toBe("andrea");
-    expect(await content.entityFolderExists(CHARS, "stale-name")).toBe(false);
+    // SU-4/C retired the profile-derived repair: the store no longer writes
+    // profile.md, so a directory's profile goes stale at the first post-
+    // retirement rename and a basename repair would undo legitimate renames
+    // on every start-up. Recovery is resolve()'s rescan-by-storage_id, which
+    // never needs the basename.
+    expect(await registry.reconcile()).toEqual([]);
+    expect(await registry.resolve("char_1")).toBe("stale-name");
+    expect(await content.entityFolderExists(CHARS, "stale-name")).toBe(true);
+    expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
   });
 
   test("skips opaque-id directories (HRF-5 territory)", async () => {
@@ -450,21 +497,22 @@ describe("CharacterDirectoryRegistry.reconcile (HRF-4)", () => {
     expect(await registry.resolve("char_2")).toBe("oliver-2");
   });
 
-  test("two interrupted characters with the same name resolve to distinct suffixes", async () => {
+  test("two same-name stale directories are left alone, distinct and resolvable (no suffixing repair)", async () => {
     const { content, registry } = await setup();
     await writeCharDirNamed(content, "stale-a", "char_1", "Oliver");
     await writeCharDirNamed(content, "stale-b", "char_2", "Oliver");
     await registry.init();
-    const repairs = await registry.reconcile();
-    expect(repairs).toEqual([
-      { characterId: "char_1", from: "stale-a", to: "oliver" },
-      { characterId: "char_2", from: "stale-b", to: "oliver-2" },
-    ]);
-    expect(await registry.resolve("char_1")).toBe("oliver");
-    expect(await registry.resolve("char_2")).toBe("oliver-2");
+
+    expect(await registry.reconcile()).toEqual([]);
+    expect(await registry.resolve("char_1")).toBe("stale-a");
+    expect(await registry.resolve("char_2")).toBe("stale-b");
+    expect(await content.entityFolderExists(CHARS, "stale-a")).toBe(true);
+    expect(await content.entityFolderExists(CHARS, "stale-b")).toBe(true);
+    expect(await content.entityFolderExists(CHARS, "oliver")).toBe(false);
+    expect(await content.entityFolderExists(CHARS, "oliver-2")).toBe(false);
   });
 
-  test("a failed repair reports diagnostics, preserves the stale mapping, and does not poison later work", async () => {
+  test("reconcile never mutates a tree, even one a repair would previously have touched under a failing filesystem", async () => {
     const dataRoot = await mkdtemp(join(tmpdir(), "vt-reg-reconcile-failure-"));
     const realFileStore = createFileStore(dataRoot);
     const failingFileStore: FileStore = {
@@ -478,17 +526,14 @@ describe("CharacterDirectoryRegistry.reconcile (HRF-4)", () => {
     const registry = new CharacterDirectoryRegistry(content);
     await registry.init();
 
-    expect(await registry.reconcile()).toEqual([{
-      characterId: "char_1",
-      from: "stale-name",
-      to: "andrea",
-      failed: true,
-      error: "injected reconcile rename failure",
-    }]);
+    // The repair pass is retired outright: it attempts no rename (so the
+    // injected failure cannot even fire), reports no repairs, and the
+    // directory keeps its stale basename.
+    expect(await registry.reconcile()).toEqual([]);
     expect(await registry.resolve("char_1")).toBe("stale-name");
     expect(await content.entityFolderExists(CHARS, "stale-name")).toBe(true);
     expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
-    // renameDirectory's rejected queue entry was normalized; later mutations run.
+    // Later mutations are unaffected by the retired pass.
     expect(await registry.ensureDirectory("char_2", "Bea")).toBe("bea");
   });
 });

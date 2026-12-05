@@ -896,6 +896,27 @@ describe("CharacterStore directory lifecycle (HUMAN_READABLE_FOLDERS HRF-4)", ()
 		await store.delete(char.id);
 		expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
 	});
+
+	test("delete forgets the registry mapping — a new character reclaims the freed name (SU-4/C contract 3)", async () => {
+		const { store, registry, content } = await setupWithRegistry();
+		const a = await store.create({ name: "Oliver", description: "x" });
+		expect(await store.resolveFolderName(a.id)).toBe("oliver");
+
+		await store.delete(a.id);
+		expect(await content.entityFolderExists(CHARS, "oliver")).toBe(false);
+
+		// A fresh character with the same display name reclaims the free name
+		// instead of being suffixed away from it by the deleted character's
+		// ghost entry. Deliberately NO resolve of the deleted id before this
+		// create: the reclaim must come from the delete's own forget(), not
+		// from a rescan that a read of the deleted id would trigger.
+		const b = await store.create({ name: "Oliver", description: "y" });
+		expect(await store.resolveFolderName(b.id)).toBe("oliver");
+		expect(await registry.resolve(b.id)).toBe("oliver");
+		expect((await store.getById(b.id))?.description).toBe("y");
+		// The deleted id itself answers null — its mapping was dropped.
+		expect(await registry.resolve(a.id)).toBeNull();
+	});
 });
 
 describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HRF-4)", () => {
@@ -1072,29 +1093,38 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect(await content.readBinary(CHARS, "andrea", "avatar.png")).toEqual(AVATAR);
 	});
 
-	test("reconcile after an interrupted rename repairs the directory and preserves storage_id", async () => {
+	test("reconcile after an interrupted rename renames nothing — reads recover by storage_id, the next name-change update lands the rename", async () => {
 		const { store, content } = await setupWithRegistry();
 		const char = await store.create({ name: "Oliver", description: "x" });
+		await store.update(char.id, { name: "Oliver Smith" });
 		// Simulate an interrupted rename: manually move the dir to a stale name,
 		// but leave profile.md saying "Oliver Smith" (the rename target).
-		await store.update(char.id, { name: "Oliver Smith" });
-		// Now interrupt: move oliver-smith back to a stale name out-of-band.
 		await content.renameEntityFolder(CHARS, "oliver-smith", "stale-mid-rename");
 
-		// Fresh registry (restart) discovers the character at the stale name, then
-		// reconcile renames it back to the display-name-derived folder.
+		// Fresh registry (restart) discovers the character at the stale name.
 		const freshRegistry = new CharacterDirectoryRegistry(content);
 		await freshRegistry.init();
 		expect(await freshRegistry.resolve(char.id)).toBe("stale-mid-rename");
-		const repairs = await freshRegistry.reconcile();
-		expect(repairs).toHaveLength(1);
-		expect(await freshRegistry.resolve(char.id)).toBe("oliver-smith");
-		// storage_id survived the whole ordeal.
-		const profileText = await content.readEntityTextFile(CHARS, "oliver-smith", "profile.md");
-		expect(parseProfileMd(profileText!).storageId).toBe(char.id);
+		// SU-4/C retired the profile-derived repair — the folder stays put.
+		expect(await freshRegistry.reconcile()).toEqual([]);
+		expect(await freshRegistry.resolve(char.id)).toBe("stale-mid-rename");
+		expect(await content.entityFolderExists(CHARS, "stale-mid-rename")).toBe(true);
+		expect(await content.entityFolderExists(CHARS, "oliver-smith")).toBe(false);
+
+		// Reads are intact at the stale name: the registry resolves by
+		// vt.storage_id, which never needs the basename.
+		const reread = await store.getById(char.id);
+		expect(reread?.id).toBe(char.id);
+		expect(reread?.name).toBe("Oliver Smith");
+
+		// The next name-change update performs the rename itself
+		// (write-then-rename, HRF-4) — no start-up repair is needed.
+		await store.update(char.id, { name: "Oliver Smith II" });
+		expect(await store.resolveFolderName(char.id)).toBe("oliver-smith-ii");
+		expect((await store.getById(char.id))?.name).toBe("Oliver Smith II");
 	});
 
-	test("an injected rename failure leaves canonical data readable and a fresh registry repairs it", async () => {
+	test("an injected rename failure leaves canonical data readable; recovery is the next name-change update — no start-up repair", async () => {
 		const dataRoot = await mkdtemp(join(tmpdir(), "vt-hrf4-rename-failure-"));
 		const db = await createDb(join(dataRoot, "test.db"));
 		const realFileStore = createFileStore(dataRoot);
@@ -1117,8 +1147,8 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 			.rejects.toThrow("injected directory rename failure");
 
 		// The old directory remains reachable and the nonexistent target was not
-		// registered. Most importantly, profile.md already carries NEW content and
-		// the same immutable storage_id, so this is recoverable rather than split.
+		// registered. profile.md already carries NEW content and the same
+		// immutable storage_id, so this is recoverable rather than split.
 		expect(await registry.resolve(char.id)).toBe("oliver");
 		expect(await failingContent.entityFolderExists(CHARS, "oliver")).toBe(true);
 		expect(await failingContent.entityFolderExists(CHARS, "oliver-smith")).toBe(false);
@@ -1136,17 +1166,17 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect(stillReadable?.name).toBe("Oliver Smith");
 		expect(stillReadable?.description).toBe("after");
 
-		// Simulate restart with a healthy filesystem implementation. A fresh scan
-		// finds storage_id at the stale basename; reconcile derives the target from
-		// canonical profile.name and completes the interrupted cosmetic rename.
+		// Simulate restart with a healthy filesystem implementation. SU-4/C
+		// retired the profile-derived start-up repair: the directory stays at its
+		// stale basename and the character stays readable there (resolve's
+		// storage_id rescan needs no basename match).
 		const healthyContent = new ContentStore({ fileStore: realFileStore });
 		const healthyRegistry = new CharacterDirectoryRegistry(healthyContent);
 		await healthyRegistry.init();
 		expect(await healthyRegistry.resolve(char.id)).toBe("oliver");
-		expect(await healthyRegistry.reconcile()).toEqual([
-			{ characterId: char.id, from: "oliver", to: "oliver-smith" },
-		]);
-		expect(await healthyRegistry.resolve(char.id)).toBe("oliver-smith");
+		expect(await healthyRegistry.reconcile()).toEqual([]);
+		expect(await healthyRegistry.resolve(char.id)).toBe("oliver");
+		expect(await healthyContent.entityFolderExists(CHARS, "oliver")).toBe(true);
 
 		const healthyStore = new CharacterStore(db, {
 			folder: new CharacterFolder(healthyContent),
@@ -1158,6 +1188,15 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect(recovered?.id).toBe(char.id);
 		expect(recovered?.name).toBe("Oliver Smith");
 		expect(recovered?.description).toBe("after");
+
+		// Recovery is the next name-change update: it writes the canonical
+		// content into the CURRENT directory and renames it itself (HRF-4
+		// write-before-rename), completing what the failed cosmetic rename left.
+		await healthyStore.update(char.id, { name: "Oliver Smith II" });
+		expect(await healthyStore.resolveFolderName(char.id)).toBe("oliver-smith-ii");
+		expect((await healthyStore.getById(char.id))?.name).toBe("Oliver Smith II");
+		expect(await healthyContent.entityFolderExists(CHARS, "oliver")).toBe(false);
+		expect(await healthyContent.entityFolderExists(CHARS, "oliver-smith-ii")).toBe(true);
 	});
 
 	test("a non-ASCII-only display name falls back to the opaque id (no empty/invalid dir)", async () => {

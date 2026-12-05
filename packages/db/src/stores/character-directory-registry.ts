@@ -100,6 +100,13 @@ export class CharacterDirectoryRegistry {
    * rescan when the character was not yet mapped or its mapped path has
    * disappeared (out-of-band rename/delete), so a renamed directory is
    * rediscovered by its `storage_id` without a server restart.
+   *
+   * SU-4/C: the store no longer writes profile.md, so a brand-new character's
+   * ONLY mapping is its first-write reservation (create/duplicate reserve the
+   * display-derived name) until the character's first media write
+   * materializes the directory at that name. The reservation never retires
+   * without a profile.md confirming it — that is the intended trade: names
+   * stay collision-proof and keep resolving for the character's lifetime.
    */
   async resolve(characterId: string): Promise<string | null> {
     if (!this.scanned) await this.scan();
@@ -109,12 +116,14 @@ export class CharacterDirectoryRegistry {
       if (await this.content.entityFolderExists(STORAGE_FOLDERS.characters, mapped)) return mapped;
       // Path disappeared — rescan once to rediscover by storage_id.
       await this.scan();
-      return this.byId.get(characterId) ?? null;
+      return this.byId.get(characterId) ?? this.reservations.get(characterId) ?? null;
     }
     // Not mapped — rescan once (brand-new character written after init, or a
     // directory renamed out-of-band to a name this registry hasn't seen).
     await this.scan();
-    return this.byId.get(characterId) ?? null;
+    const found = this.byId.get(characterId);
+    if (found !== undefined) return found;
+    return this.reservations.get(characterId) ?? null;
   }
 
   /**
@@ -134,6 +143,15 @@ export class CharacterDirectoryRegistry {
       throw new Error(`CharacterDirectoryRegistry.renameDirectory: character '${characterId}' has no directory`);
     }
     if (oldDirName === newDirName) return; // no-op
+    // SU-4/C: the store no longer writes profile.md, so a character whose
+    // directory was never materialized exists only as a first-write
+    // reservation — re-target the reservation (nothing on disk to rename) so
+    // the future media directory follows the new display name.
+    if (!(await this.content.entityFolderExists(STORAGE_FOLDERS.characters, oldDirName))) {
+      this.byId.delete(characterId);
+      this.reservations.set(characterId, newDirName);
+      return;
+    }
     // renameEntityFolder rejects an occupied destination and evicts old cache
     // entries atomically with the filesystem rename.
     await this.content.renameEntityFolder(STORAGE_FOLDERS.characters, oldDirName, newDirName);
@@ -181,10 +199,12 @@ export class CharacterDirectoryRegistry {
   /**
    * Rename an EXISTING character directory for a new display name. Unlike
    * ensureDirectory's first-write reservation, this resolves the directory from
-   * disk before deriving the target. CharacterStore calls it only AFTER writing
-   * the canonical new profile into the old/current directory, so a failed
-   * cosmetic rename leaves readable data and startup reconciliation can retry
-   * from the profile's new name.
+   * disk before deriving the target. SU-4/C: a directory-less character (a
+   * first-write reservation only) re-targets its reservation instead — there
+   * is nothing on disk to rename. For a materialized directory the rename is
+   * best-effort cosmetics: a failure leaves the old directory under its old
+   * name and the row carries the new one (reads stay correct; the next
+   * name-change update retries).
    */
   async renameForDisplayName(characterId: string, displayName: string): Promise<string> {
     return this.serializeMutation(async () => {
@@ -198,6 +218,17 @@ export class CharacterDirectoryRegistry {
       await this.renameDirectoryUnlocked(characterId, target, current);
       return target;
     });
+  }
+
+  /**
+   * Drop every mapping for a character (SU-4/C): the store's delete calls this
+   * after removing the row + folder, so a directory-less character cannot keep
+   * resolving (or reserving) its name as a ghost. Harmless when the character
+   * had no reservation and no directory.
+   */
+  forget(characterId: string): void {
+    this.byId.delete(characterId);
+    this.reservations.delete(characterId);
   }
 
   /**
@@ -258,56 +289,25 @@ export class CharacterDirectoryRegistry {
   }
 
   /**
-   * Startup reconciliation (HRF-4): compare each character's directory
-   * basename with the display name derived from its `profile.md` and rename
-   * mismatches left by an interrupted/failed rename. Opaque-id directories
-   * (basename === characterId — pre-HRF-4 / pre-migration) are skipped; HRF-5
-   * migrates them. A directory whose basename IS the derived name or a valid
-   * collision suffix of it is consistent and left alone. Safe to run on every
-   * startup; a consistent tree yields no repairs. Individual rename failures
-   * (e.g. an occupied destination) are reported with `failed: true`, not thrown
-   * — the character stays readable (`storage_id` intact) and is retried next run.
+   * Startup reconciliation (HRF-4) — RETIRED for renames by SU-4/C: the store
+   * no longer writes profile.md, so a directory's profile goes stale at the
+   * first post-retirement rename, and the profile-derived basename repair
+   * would undo legitimate renames on every startup. Recovery for a rename
+   * interrupted mid-flight is `resolve()`'s rescan-by-storage_id, which never
+   * needs the basename. A pre-SU-4/C crash victim keeps a stale basename —
+   * readable, and the next name-change update re-targets it. The method stays
+   * for the boot caller's signature and always reports no repairs; the HRF-5
+   * readable-folders migration keeps its own rename logic for profiles it has
+   * verified or stamped itself.
    */
   async reconcile(): Promise<DirectoryRepair[]> {
     if (!this.scanned) await this.scan();
-    const repairs: DirectoryRepair[] = [];
-    // Snapshot the map — reconcile mutates it via renameDirectory.
-    for (const [characterId, dirName] of [...this.byId]) {
-      if (dirName === characterId) continue; // opaque-id dir → HRF-5
-      const profileText = await this.content.readEntityTextFile(STORAGE_FOLDERS.characters, dirName, "profile.md");
-      if (!profileText) continue;
-      const expectedBase = sanitizeDirectoryName(parseProfileMd(profileText).profile.name ?? "");
-      if (!expectedBase) continue; // degenerate name → leave as-is
-      if (this.sameDirectoryName(dirName, expectedBase) || this.isCollisionSuffix(dirName, expectedBase)) continue;
-      const target = await this.collisionResolve(expectedBase, characterId);
-      if (target === dirName) continue; // collision-resolved to the same name
-      try {
-        await this.renameDirectory(characterId, target);
-        repairs.push({ characterId, from: dirName, to: target });
-      } catch (error) {
-        // Occupied destination or filesystem error — surface as a failed
-        // repair; the character remains readable, retried next startup.
-        repairs.push({
-          characterId,
-          from: dirName,
-          to: target,
-          failed: true,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    return repairs;
+    return [];
   }
 
   /** Portable path equality: Windows is case-insensitive, so all platforms honor that stricter identity rule. */
   private sameDirectoryName(a: string, b: string): boolean {
     return a.toLowerCase() === b.toLowerCase();
-  }
-
-  /** True when `dirName` is `base` followed by a `-<digits>` collision suffix (e.g. `oliver-2`). */
-  private isCollisionSuffix(dirName: string, base: string): boolean {
-    const m = dirName.toLowerCase().match(/^(.+)-(\d+)$/);
-    return m !== null && m[1] === base.toLowerCase();
   }
 }
 

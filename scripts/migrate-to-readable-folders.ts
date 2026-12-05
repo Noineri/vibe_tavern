@@ -68,7 +68,8 @@ const report = await migrateToReadableFolders(stores, { dryRun, archiveLegacyFla
 const renamed = report.steps.filter((s) => s.action === "renamed").length;
 const stamped = report.steps.filter((s) => s.stamped).length;
 const already = report.steps.filter((s) => s.action === "already-migrated").length;
-const degenerate = report.steps.filter((s) => s.action === "degenerate-name" || s.action === "storage-id-stamped" || s.action === "vtf-created").length;
+const degenerate = report.steps.filter((s) => s.action === "degenerate-name" || s.action === "storage-id-stamped").length;
+const leftUnstamped = report.steps.filter((s) => s.action === "left-unstamped").length;
 const missing = report.steps.filter((s) => s.action === "missing").length;
 
 for (const step of report.steps) {
@@ -78,6 +79,8 @@ for (const step of report.steps) {
 		console.log(`  SKIP   ${label} — already readable + stamped`);
 	} else if (step.action === "missing") {
 		console.error(`  WARN   ${label} — row exists but no directory on disk`);
+	} else if (step.action === "left-unstamped") {
+		console.error(`  WARN   ${label} — no profile.md; directory left as-is (SU-4/C writes no character text)`);
 	} else if (step.action === "renamed") {
 		console.log(`  ${tag} ${label} — ${step.from} → ${step.to}${step.stamped ? " (+stamped storage_id)" : ""}`);
 	} else {
@@ -92,6 +95,7 @@ console.log(`  ${renamed} ${dryRun ? "would rename" : "renamed"} to readable`);
 console.log(`  ${stamped} ${dryRun ? "would stamp/created" : "stamped/created"} storage_id`);
 console.log(`  ${degenerate} degenerate-name (kept opaque id${dryRun ? "" : ", stamped"})`);
 console.log(`  ${already} already migrated (no-op)`);
+if (leftUnstamped > 0) console.log(`  ${leftUnstamped} LEFT UNSTAMPED (no profile.md; directory untouched)`);
 if (missing > 0) console.log(`  ${missing} MISSING directory`);
 if (report.archived.length > 0) console.log(`  ${report.archived.length} flat card(s) archived`);
 if (report.failures.length > 0) console.log(`  ${report.failures.length} FAILED`);

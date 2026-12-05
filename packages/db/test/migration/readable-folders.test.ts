@@ -170,34 +170,44 @@ describe("HRF-5 migrateToReadableFolders", () => {
 		expect(await stores.characterDirectory.resolve("char_o2")).toBe("oliver-2");
 	});
 
-	test("a character whose profile.md is missing is bootstrapped via migrateToVtf (with storage_id)", async () => {
+	test("a character whose profile.md is missing is left unstamped and unrenamed (SU-4/C: no character text is written to the folder)", async () => {
 		const { dataRoot, stores } = await setup();
 		await setupLegacyChar(dataRoot, stores.db, "char_novtf", "NoVtf", { noProfile: true });
 
 		const report = await migrateToReadableFolders(stores);
 
-		expect(report.steps[0]!.action).toBe("renamed");
-		expect(report.steps[0]!.stamped).toBe(true);
-		expect(await stores.characterDirectory.resolve("char_novtf")).toBe("novtf");
-		const profileText = await stores.content.readEntityTextFile(CHARS, "novtf", "profile.md");
-		expect(parseProfileMd(profileText!).storageId).toBe("char_novtf");
+		// SU-4/C retired the folder write, so the migration can no longer create
+		// profile.md — and without the vt.storage_id anchor it must NOT rename
+		// the directory either: a fresh scan could not map the new basename back
+		// to the id and the character would be stranded. The legacy id-named
+		// directory stays, mapped by its own name.
+		expect(report.steps[0]!.action).toBe("left-unstamped");
+		expect(report.steps[0]!.from).toBe("char_novtf");
+		expect(report.steps[0]!.to).toBe("char_novtf");
+		expect(report.steps[0]!.stamped).toBe(false);
+		expect(await stores.characterDirectory.resolve("char_novtf")).toBe("char_novtf");
+		await expect(stores.content.readEntityTextFile(CHARS, "char_novtf", "profile.md")).resolves.toBeNull();
 	});
 
-	test("a missing profile under a degenerate name reports vtf-created without renaming", async () => {
+	test("a missing profile under a degenerate name is left unstamped too", async () => {
 		const { dataRoot, stores } = await setup();
 		await setupLegacyChar(dataRoot, stores.db, "char_novtfdeg", "Андреа", { noProfile: true });
 
 		const report = await migrateToReadableFolders(stores);
 
-		expect(report.steps[0]).toMatchObject({ characterId: "char_novtfdeg", from: "char_novtfdeg", to: "char_novtfdeg", action: "vtf-created", stamped: true });
-		const profileText = await stores.content.readEntityTextFile(CHARS, "char_novtfdeg", "profile.md");
-		expect(parseProfileMd(profileText!).storageId).toBe("char_novtfdeg");
+		expect(report.steps[0]).toMatchObject({ characterId: "char_novtfdeg", from: "char_novtfdeg", to: "char_novtfdeg", action: "left-unstamped", stamped: false });
+		await expect(stores.content.readEntityTextFile(CHARS, "char_novtfdeg", "profile.md")).resolves.toBeNull();
 	});
 
 	test("an already-migrated character (stamped + readable) is a no-op", async () => {
 		const { dataRoot, stores } = await setup();
-		// The modern create() path already stamps storage_id + a readable name.
-		const char = await stores.characters.create({ name: "Modern", description: "x" });
+		// Seed the migrated state directly: SU-4/C retired the folder write, so
+		// create() can no longer produce it — a stamped profile at a readable dir.
+		const dir = join(dataRoot, CHARS, "modern");
+		await mkdir(dir, { recursive: true });
+		await Bun.write(join(dir, "profile.md"), serializeProfileMd({ profile: profileNamed("Modern"), storageId: "char_modern" }));
+		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
+			 VALUES (${"char_modern"}, ${"Modern"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
 
 		const snapshotTree = async () => {
 			const root = join(dataRoot, CHARS);
@@ -211,17 +221,17 @@ describe("HRF-5 migrateToReadableFolders", () => {
 			return out;
 		};
 		const beforeFiles = await snapshotTree();
-		const beforeChar = await stores.characters.getById(char.id);
-		const beforeResolved = await stores.characterDirectory.resolve(char.id);
+		const beforeChar = await stores.characters.getById("char_modern");
+		const beforeResolved = await stores.characterDirectory.resolve("char_modern");
 
 		const report = await migrateToReadableFolders(stores);
 
-		const step = report.steps.find((s) => s.characterId === char.id)!;
+		const step = report.steps.find((s) => s.characterId === "char_modern")!;
 		expect(step.action).toBe("already-migrated");
 		expect(step.from).toBe(step.to);
 		expect(await snapshotTree()).toEqual(beforeFiles);
-		expect(await stores.characters.getById(char.id)).toEqual(beforeChar);
-		expect(await stores.characterDirectory.resolve(char.id)).toBe(beforeResolved);
+		expect(await stores.characters.getById("char_modern")).toEqual(beforeChar);
+		expect(await stores.characterDirectory.resolve("char_modern")).toBe(beforeResolved);
 	});
 
 	test("after migration, a fresh registry (simulated restart) resolves every character by storage_id", async () => {
