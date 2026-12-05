@@ -1,5 +1,5 @@
 import type { ChatId, ChatMode, ObjectiveMode, ObjectiveTaskStatus, SceneTrackerConfig, ChatBranchId, MessageVariantId } from "@vibe-tavern/domain";
-import type { CoauthorApplyRequest, CoauthorCorrection, RegenerateOverride, ManualSummaryRunState, ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
+import { chatSummaryBudgetSchema, type ChatSummaryBudget, type EstimateChatSummaryBudgetInput, type CoauthorApplyRequest, type CoauthorCorrection, type RegenerateOverride, type ManualSummaryRunState, type ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
 import type { AppSnapshot, AppPromptTrace, ChatListItem, ChatSummaryRecord, AutoSummaryConfig, InsightsConfigPatch, InsightsCompletionPatchResponse, InsightsCompletionTarget, ScenePreviewResponse, SceneTargetResponse, SceneStatusResponse, SceneBackfillMode, SceneBackfillStatusResponse, ContextPreviewResponse, DiceMode } from "./types.js";
 import { client } from "./client.js";
 import { unwrapRpc, unwrapError, errorFromBody, type RpcErrorBody, type RpcResponse } from "./unwrap.js";
@@ -399,6 +399,15 @@ export async function updateChatDynamicPrompt(chatId: ChatId, content: string): 
 export async function listChatSummaries(chatId: ChatId): Promise<ChatSummaryRecord[]> {
   const response = await client.api.chats[":chatId"].summaries.$get({ param: { chatId } });
   return unwrapRpc(response);
+}
+
+export async function estimateChatSummaryBudget(
+  chatId: ChatId, input: EstimateChatSummaryBudgetInput, signal: AbortSignal,
+): Promise<ChatSummaryBudget> {
+  const response = await client.api.chats[":chatId"].summaries.budget.$post(
+    { param: { chatId }, json: input }, { init: { signal } },
+  );
+  return chatSummaryBudgetSchema.parse(await unwrapRpc(response));
 }
 
 export async function getManualSummaryRun(chatId: ChatId): Promise<ManualSummaryRunState> {

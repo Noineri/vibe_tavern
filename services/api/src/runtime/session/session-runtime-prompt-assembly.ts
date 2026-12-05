@@ -8,6 +8,7 @@ import type { ContextSearchSession } from "../../domain/context/context-search-s
 import type { LoreDelegate } from "../../domain/coauthor/lore/lore-delegate.js";
 import type { TrackerDelegate } from "../../domain/coauthor/tracker/tracker-delegate.js";
 import type { AssemblePromptForChatInput, PromptAssemblyService } from "../../domain/prompt/prompt-assembly-service.js";
+import { runWithReadOnlyTokenCounts } from "../../infrastructure/ai/tokenizer-service.js";
 
 export interface SessionPromptAssemblyOptions {
   excludeMessageIds?: MessageId[];
@@ -73,7 +74,7 @@ export async function estimateSessionSummaryInputTokens(
   options: SessionPromptAssemblyOptions,
 ): Promise<number> {
   const { strategy, input } = await prepareSessionPrompt(deps, chatId, branchId, options);
-  return strategy.estimateSummaryInputTokens(input);
+  return runWithReadOnlyTokenCounts(() => strategy.estimateSummaryInputTokens(input));
 }
 
 async function prepareSessionPrompt(

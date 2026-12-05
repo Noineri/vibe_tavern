@@ -496,6 +496,16 @@ Delete a summary.
 
 **Response:** `SessionSnapshot`
 
+### `POST /api/chats/:chatId/summaries/budget`
+
+Estimate the input needed by a manual summary before compaction, without a provider request, token-cache persistence, or memory, trace, and lore writes.
+
+**Body:** `estimateChatSummaryBudgetSchema` — the branch ID, provider/model, inclusive range, optional prior-summary controls, and positive input cap.
+The output limit is not an input to this estimate.
+
+**Response:** `{ branchId, inputTokens, contextBudget }`.
+The branch must belong to the chat; this is independent of ordinary roleplay context preview.
+
 ### `POST /api/chats/:chatId/summaries/generate`
 
 Generate a summary using AI.
