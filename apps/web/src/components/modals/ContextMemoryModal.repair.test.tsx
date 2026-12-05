@@ -10,6 +10,8 @@ const originalFetch = globalThis.fetch;
 const originalMatchMedia = Object.getOwnPropertyDescriptor(window, "matchMedia");
 const originalSnapshot = useSnapshotStore.getState();
 const originalBootstrap = useBootstrapStore.getState();
+const presetKeys = ["vt.memory.range-preset.first", "vt.memory.range-preset.second"];
+const originalPresets = presetKeys.map((key) => localStorage.getItem(key));
 const chatId = brandId<ChatId>("chat-1");
 const branch = wireBranch();
 const summary = {
@@ -42,6 +44,10 @@ function restore() {
   else Reflect.deleteProperty(window, "matchMedia");
   useSnapshotStore.setState(originalSnapshot, true);
   useBootstrapStore.setState(originalBootstrap, true);
+  presetKeys.forEach((key, index) => {
+    const previous = originalPresets[index];
+    if (previous == null) localStorage.removeItem(key); else localStorage.setItem(key, previous);
+  });
 }
 function setMobile(mobile: boolean) {
   window.matchMedia = (query) => ({
@@ -52,6 +58,7 @@ function setMobile(mobile: boolean) {
 }
 beforeEach(() => {
   restore();
+  presetKeys.forEach((key) => localStorage.removeItem(key));
   setMobile(false);
   useSnapshotStore.setState({ activeBranch: branch, messagesById: {}, messageOrder: [] });
   useBootstrapStore.setState({ data: null });
@@ -102,6 +109,40 @@ test("moves connection and automatic settings without replacing the dialog or di
   expect(view.getByText("37 / 100t (37%)")).toBeTruthy();
   await act(async () => { fireEvent.click(view.getByRole("radio", { name: "memory_tab_summary" })); });
   expect(draft(view).value).toBe("Unsaved change");
+});
+
+test("range presets count from the selected start, clamp at the available end, and persist edited sizes", async () => {
+  const view = await openModal();
+  const start = () => view.getByTestId("range-start-input");
+  const end = () => view.getByTestId("range-end-input");
+  const setStart = (value: string) => fireEvent.change(start(), { target: { value } });
+  const selectPreset = (index: number) => fireEvent.click(view.getAllByRole("button", { name: "summary_range_preset_count" })[index]!);
+  setStart("2");
+  selectPreset(0);
+  expect(start().getAttribute("value")).toBe("2");
+  expect(end().getAttribute("value")).toBe("51");
+  selectPreset(1);
+  expect(end().getAttribute("value")).toBe("101");
+  await act(async () => { fireEvent.click(view.getByRole("radio", { name: "tweaks_title" })); });
+  const first = view.getByLabelText("summary_range_preset_first");
+  expect(first.getAttribute("value")).toBe("50");
+  expect(view.getByLabelText("summary_range_preset_second").getAttribute("value")).toBe("100");
+  await act(async () => {
+    fireEvent.change(first, { target: { value: "75" } });
+    fireEvent.blur(first);
+    fireEvent.click(view.getByRole("radio", { name: "memory_tab_summary" }));
+  });
+  selectPreset(0);
+  expect(end().getAttribute("value")).toBe("76");
+  setStart("70");
+  selectPreset(0);
+  expect(start().getAttribute("value")).toBe("70");
+  expect(end().getAttribute("value")).toBe("120");
+  view.unmount();
+  const reopened = await openModal();
+  await act(async () => { fireEvent.click(reopened.getByRole("radio", { name: "tweaks_title" })); });
+  expect(reopened.getByLabelText("summary_range_preset_first").getAttribute("value")).toBe("75");
+  expect(reopened.getByLabelText("summary_range_preset_second").getAttribute("value")).toBe("100");
 });
 
 test("phone Settings is reachable from the main header and Summary keeps archive drill-down", async () => {

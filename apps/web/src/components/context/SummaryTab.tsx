@@ -17,7 +17,7 @@ import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useProviderModels } from "../../hooks/use-provider-models.js";
 import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
-import { DualRangeSlider } from "./DualRangeSlider.js";
+import { SummaryRangeEditor, SummaryRangePresetSettings, useSummaryRangePresets } from "./summary-range-editor.js";
 import { SummaryHistoryLimitControl } from "./summary-history-limit-control.js";
 import { SummaryAutoSettings } from "./summary-auto-settings.js";
 import { resolveHistoryLimitState, upsertSummary } from "./summary-tab-helpers.js";
@@ -124,6 +124,7 @@ export function useSummaryTab({
   const [activeSummaryId, setActiveSummaryId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [draftLabel, setDraftLabel] = useState("");
+  const presets = useSummaryRangePresets();
   const [rangeFrom, setRangeFrom] = useState(1);
   const [rangeTo, setRangeTo] = useState(Math.max(1, messageCount));
   const [includeInContext, setIncludeInContext] = useState(true);
@@ -561,16 +562,8 @@ export function useSummaryTab({
   /* ─── detail editor (shared between desktop main & mobile drill) ─── */
   const detailEditor = (
     <>
-      {/* ── Range ── */}
-      <section>
-        <div className={lblCls}>{t("summary_range_label")}</div>
-        <DualRangeSlider
-          min={1} max={maxMessage} from={rangeFrom} to={rangeTo}
-          disabled={generating} onChange={handleRangeChange}
-          label={t("summary_range_field_label")}
-          formatValue={(from, to) => t("summary_range_value", { from, to, count: to - from + 1 })}
-        />
-      </section>
+      <SummaryRangeEditor from={rangeFrom} to={rangeTo} max={maxMessage} sizes={presets.sizes}
+        disabled={generating} onChange={handleRangeChange} />
 
       {/* ── Exclude toggle ── */}
       <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
@@ -726,6 +719,7 @@ export function useSummaryTab({
         />
       </div>
 
+      <SummaryRangePresetSettings {...presets} />
       <SummaryAutoSettings config={autoConfig} onChange={(next) => void commitMemorySettings({ autoConfig: next })} />
     </>
   );
