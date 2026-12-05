@@ -2,8 +2,6 @@ import { and, asc, eq, max } from 'drizzle-orm';
 import { chatSummaries } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
-import type { ContentStore } from '../content-store.js';
-import { STORAGE_FOLDERS } from '../file-store.js';
 
 export interface ChatSummary {
   id: string;
@@ -48,18 +46,29 @@ export interface UpdateChatSummaryData {
 type ChatSummaryRow = typeof chatSummaries.$inferSelect;
 type ChatSummaryInsert = typeof chatSummaries.$inferInsert;
 
+/**
+ * SU-6/A (STORAGE_UNIFICATION_PLAN wave 3): the summary's body text lives in
+ * chat_summaries.content — this store is its only reader and writer and
+ * touches no file. The newline the file-era ContentStore.writeText appended to
+ * every summaries/<id>.md now lives IN the column: writes store the text
+ * verbatim with a trailing newline appended when missing (withStoredNewline),
+ * so the text a user saw before the move is byte-identical after it — the
+ * reconcile pass copied the file text verbatim, newline included. A NULL
+ * column (a legacy row the pass has not filled) reads as '' — the old
+ * missing-file read. contentHash keeps the file-era semantics: sha256 of the
+ * UTF-8 bytes of the STORED text, so stamps written before the move stay
+ * comparable (the divergence audit reads them until SU-7/SU-8).
+ */
 export class ChatSummaryStore {
   private readonly db: AppDb;
   private readonly clock: StoreClock;
   private readonly idGen: StoreIdGenerator;
-  private readonly content: ContentStore;
 
-  constructor(db: AppDb, options: { clock?: StoreClock; idGenerator?: StoreIdGenerator; content: ContentStore }) {
+  constructor(db: AppDb, options?: { clock?: StoreClock; idGenerator?: StoreIdGenerator }) {
     this.db = db;
     const runtime = resolveStoreRuntime(options);
     this.clock = runtime.clock;
     this.idGen = runtime.idGenerator;
-    this.content = options.content;
   }
 
   async listByChatBranch(chatId: string, branchId: string): Promise<ChatSummary[]> {
@@ -69,24 +78,29 @@ export class ChatSummaryStore {
       .where(and(eq(chatSummaries.chatId, chatId), eq(chatSummaries.branchId, branchId)))
       .orderBy(asc(chatSummaries.sortOrder), asc(chatSummaries.summarizedFrom), asc(chatSummaries.createdAt))
       .all();
-    return Promise.all(rows.map((row) => this.mapRowWithContent(row)));
+    return rows.map((row) => this.mapRow(row));
   }
 
   async getById(id: string): Promise<ChatSummary | null> {
     const row = await this.db.select().from(chatSummaries).where(eq(chatSummaries.id, id)).get();
     if (!row) return null;
-    return this.mapRowWithContent(row);
+    return this.mapRow(row);
   }
 
   async getContent(id: string): Promise<string> {
-    return (await this.content.readText(STORAGE_FOLDERS.summaries, id)) ?? '';
+    const row = await this.db
+      .select({ content: chatSummaries.content })
+      .from(chatSummaries)
+      .where(eq(chatSummaries.id, id))
+      .get();
+    return row?.content ?? '';
   }
 
   async create(data: CreateChatSummaryData): Promise<ChatSummary> {
     const id = this.idGen.next('chat_summary');
     const now = this.clock.now();
-    const content = data.content ?? '';
-    const contentHash = await this.content.writeText(STORAGE_FOLDERS.summaries, id, content);
+    const content = withStoredNewline(data.content ?? '');
+    const contentHash = hashStoredText(content);
 
     // SUM-3: new summaries land at the END of the branch's list until
     // manually reordered. sortOrder auto-increments past the current
@@ -115,12 +129,13 @@ export class ChatSummaryStore {
       source: data.source ?? 'manual',
       sortOrder,
       contentHash,
+      content,
       createdAt: now,
       updatedAt: now,
     };
 
     const [row] = await this.db.insert(chatSummaries).values(values).returning();
-    return this.mapRowWithContent(row!);
+    return this.mapRow(row!);
   }
 
   async update(id: string, data: UpdateChatSummaryData): Promise<ChatSummary> {
@@ -132,26 +147,29 @@ export class ChatSummaryStore {
     if (data.excludeSummarized !== undefined) values.excludeSummarized = data.excludeSummarized ? 1 : 0;
     if (data.sortOrder !== undefined) values.sortOrder = data.sortOrder;
     if (data.content !== undefined) {
-      values.contentHash = await this.content.writeText(STORAGE_FOLDERS.summaries, id, data.content);
+      const content = withStoredNewline(data.content);
+      values.content = content;
+      values.contentHash = hashStoredText(content);
     }
 
     const [row] = await this.db.update(chatSummaries).set(values).where(eq(chatSummaries.id, id)).returning();
     if (!row) throw new Error(`Chat summary '${id}' not found after update`);
-    return this.mapRowWithContent(row);
+    return this.mapRow(row);
   }
 
   async updateContent(id: string, text: string): Promise<void> {
-    const hash = await this.content.writeText(STORAGE_FOLDERS.summaries, id, text);
+    const content = withStoredNewline(text);
     await this.db
       .update(chatSummaries)
-      .set({ contentHash: hash, updatedAt: this.clock.now() })
+      .set({ content, contentHash: hashStoredText(content), updatedAt: this.clock.now() })
       .where(eq(chatSummaries.id, id))
       .run();
   }
 
+  // SU-6/A: no file delete here — files already on disk stay until SU-8 moves
+  // them into backups/pre-unification-<date>/.
   async delete(id: string): Promise<void> {
     await this.db.delete(chatSummaries).where(eq(chatSummaries.id, id)).run();
-    await this.content.deleteText(STORAGE_FOLDERS.summaries, id);
   }
 
   async reorder(chatId: string, branchId: string, orderedIds: string[]): Promise<void> {
@@ -172,19 +190,13 @@ export class ChatSummaryStore {
     });
   }
 
-  private async mapRowWithContent(row: ChatSummaryRow): Promise<ChatSummary> {
-    return {
-      ...this.mapRow(row),
-      content: await this.getContent(row.id),
-    };
-  }
-
-  private mapRow(row: ChatSummaryRow): Omit<ChatSummary, 'content'> {
+  private mapRow(row: ChatSummaryRow): ChatSummary {
     return {
       id: row.id,
       chatId: row.chatId,
       branchId: row.branchId,
       label: row.label,
+      content: row.content ?? '',
       summarizedFrom: row.summarizedFrom,
       summarizedTo: row.summarizedTo,
       includeInContext: row.includeInContext === 1,
@@ -196,6 +208,21 @@ export class ChatSummaryStore {
       updatedAt: row.updatedAt,
     };
   }
+}
+
+/**
+ * The stored form of a summary's text: verbatim, with the trailing newline the
+ * file-era ContentStore.writeText appended when missing. Keeping the rule here
+ * byte-identical keeps every read (getContent / ChatSummary.content) identical
+ * across the file → column move.
+ */
+function withStoredNewline(text: string): string {
+  return text.endsWith('\n') ? text : `${text}\n`;
+}
+
+/** sha256 hex of the UTF-8 bytes of the stored text — the file-era contentHash rule. */
+function hashStoredText(text: string): string {
+  return new Bun.CryptoHasher('sha256').update(new TextEncoder().encode(text)).digest('hex');
 }
 
 function normalizeFrom(value: number): number {

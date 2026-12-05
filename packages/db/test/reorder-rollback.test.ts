@@ -6,8 +6,6 @@ import { sql } from "drizzle-orm";
 
 import { createDb, type AppDb } from "../src/db-connection.js";
 import * as schema from "../src/db-schema.js";
-import { ContentStore } from "../src/content-store.js";
-import { createFileStore } from "../src/file-store.js";
 import { PresetStore } from "../src/stores/preset-store.js";
 import { CharacterAssetStore } from "../src/stores/character-asset-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
@@ -100,9 +98,9 @@ describe("ChatSummaryStore synchronous reorder rollback (ASYNC_TRANSACTION_AUDIT
     const dataRoot = await mkdtemp(join(tmpdir(), "vt-sum-reorder-"));
     const db = await createDb(join(dataRoot, "test.db"));
     bootstrapCharacter(db);
-    const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
     const chatStore = new ChatStore(db, { clock: tickClock, idGenerator: idGen });
-    const summaryStore = new ChatSummaryStore(db, { clock: tickClock, idGenerator: idGen, content });
+    // SU-6/A: the store no longer takes a ContentStore — the text lives in the DB.
+    const summaryStore = new ChatSummaryStore(db, { clock: tickClock, idGenerator: idGen });
 
     const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
     const branchId = chat.activeBranchId;

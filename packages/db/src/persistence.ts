@@ -117,7 +117,7 @@ export async function createStoreContainer(dbPath: string, dataDir?: string, opt
     chats,
     messages: new MessageStore(db),
     traces: new PromptTraceStore(db),
-    chatSummaries: new ChatSummaryStore(db, { content }),
+    chatSummaries: new ChatSummaryStore(db),
     presets: new PresetStore(db, { content }),
     uiSettings,
     agentKindSettings: new AgentKindSettingsStore(db, { uiSettings }),

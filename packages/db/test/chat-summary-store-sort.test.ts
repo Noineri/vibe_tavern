@@ -1,12 +1,12 @@
 import { describe, test, expect } from "bun:test";
+import { eq } from "drizzle-orm";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createDb, type AppDb } from "../src/db-connection.js";
 import * as schema from "../src/db-schema.js";
-import { ContentStore } from "../src/content-store.js";
-import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
+import { STORAGE_FOLDERS } from "../src/file-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
@@ -43,12 +43,12 @@ async function makeStore(): Promise<{
   const dataRoot = await mkdtemp(join(tmpdir(), "vt-sum3a-"));
   const db: AppDb = await createDb(join(dataRoot, "test.db"));
   bootstrapCharacter(db);
-  const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
   return {
     dataRoot,
     db,
     chatStore: new ChatStore(db, { clock: tickClock, idGenerator: idGen }),
-    summaryStore: new ChatSummaryStore(db, { clock: tickClock, idGenerator: idGen, content }),
+    // SU-6/A: the store no longer takes a ContentStore — the text lives in the DB.
+    summaryStore: new ChatSummaryStore(db, { clock: tickClock, idGenerator: idGen }),
   };
 }
 
@@ -110,15 +110,18 @@ describe("ChatSummaryStore.create sortOrder auto-increment (SUM-3)", () => {
   });
 });
 
-// Storage Unification SU-1 characterization pin: today the summary TEXT lives
-// ONLY in data/summaries/<id>.md — the DB row holds metadata + a content hash,
-// never the text. getContent returns the file's text verbatim. Green on
-// arrival by design (pins existing behavior); Wave 2 moves the text into
-// chat_summaries.content and Wave 3 switches the reads — every value asserted
-// here must stay identical across that move.
-describe("ChatSummaryStore.getContent — storage-unification characterization (pins today's text read)", () => {
-  test("pins today's read: getContent returns the summaries/<id>.md file text verbatim — the file is the only text copy", async () => {
-    const { dataRoot, summaryStore, chatStore } = await makeStore();
+// Storage Unification SU-6/A: the summary TEXT lives in chat_summaries.content
+// (the SU-3 reconcile pass put the file-era text there verbatim). The store is
+// the only reader/writer of that text and touches no file. The newline the
+// file-era writeText appended now lives IN the column: the store stores text
+// verbatim with a trailing newline appended when missing, so every value the
+// user saw before the move is byte-identical after it. `content` NULL (a legacy
+// row the pass has not filled) reads as '' — the old missing-file read.
+describe("ChatSummaryStore text — storage-unification pin (text lives in chat_summaries.content)", () => {
+  const summaryPath = (dataRoot: string, id: string) => join(dataRoot, STORAGE_FOLDERS.summaries, `${id}.md`);
+
+  test("pins the moved read: getContent returns the content column verbatim — byte-identical to the file-era text, trailing newline included", async () => {
+    const { dataRoot, db, summaryStore, chatStore } = await makeStore();
     const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
     const branchId = chat.activeBranchId;
 
@@ -130,17 +133,107 @@ describe("ChatSummaryStore.getContent — storage-unification characterization (
       summarizedTo: 50,
     });
 
-    // The .md file holds the text (writeText appends the trailing newline).
-    const filePath = join(dataRoot, STORAGE_FOLDERS.summaries, `${created.id}.md`);
-    const fileText = await Bun.file(filePath).text();
-    expect(fileText).toBe("Middle of the chat.\n");
-    // getContent IS the file's text, verbatim — the DB row cannot serve it.
-    expect(await summaryStore.getContent(created.id)).toBe(fileText);
+    // The column holds the exact bytes the file-era .md carried (writeText's
+    // trailing newline included) — the text the user saw is unchanged.
+    const column = db.select({ content: schema.chatSummaries.content }).from(schema.chatSummaries).where(eq(schema.chatSummaries.id, created.id)).get();
+    expect(column?.content).toBe("Middle of the chat.\n");
+    // getContent serves the column verbatim.
+    expect(await summaryStore.getContent(created.id)).toBe("Middle of the chat.\n");
+    expect(await summaryStore.getById(created.id)).toMatchObject({ content: "Middle of the chat.\n" });
 
-    // update rewrites the file; getContent follows the file, not the row.
+    // The store writes no file — the data dir gets nothing.
+    expect(await Bun.file(summaryPath(dataRoot, created.id)).exists()).toBe(false);
+  });
+
+  test("update stores the rewritten text in the column; getContent follows the column, not a file", async () => {
+    const { dataRoot, db, summaryStore, chatStore } = await makeStore();
+    const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
+    const branchId = chat.activeBranchId;
+
+    const created = await summaryStore.create({
+      chatId: chat.id,
+      branchId,
+      content: "Middle of the chat.",
+      summarizedFrom: 1,
+      summarizedTo: 50,
+    });
+
     await summaryStore.update(created.id, { content: "Rewritten body." });
-    const afterUpdate = await Bun.file(filePath).text();
-    expect(afterUpdate).toBe("Rewritten body.\n");
-    expect(await summaryStore.getContent(created.id)).toBe(afterUpdate);
+    const column = db.select({ content: schema.chatSummaries.content }).from(schema.chatSummaries).where(eq(schema.chatSummaries.id, created.id)).get();
+    expect(column?.content).toBe("Rewritten body.\n");
+    expect(await summaryStore.getContent(created.id)).toBe("Rewritten body.\n");
+    expect(await Bun.file(summaryPath(dataRoot, created.id)).exists()).toBe(false);
+  });
+
+  test("updateContent stores the text in the column too", async () => {
+    const { db, summaryStore, chatStore } = await makeStore();
+    const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
+    const branchId = chat.activeBranchId;
+
+    const created = await summaryStore.create({
+      chatId: chat.id,
+      branchId,
+      content: "Middle of the chat.",
+      summarizedFrom: 1,
+      summarizedTo: 50,
+    });
+
+    await summaryStore.updateContent(created.id, "Updated via updateContent.");
+    const column = db.select({ content: schema.chatSummaries.content }).from(schema.chatSummaries).where(eq(schema.chatSummaries.id, created.id)).get();
+    expect(column?.content).toBe("Updated via updateContent.\n");
+    expect(await summaryStore.getContent(created.id)).toBe("Updated via updateContent.\n");
+  });
+
+  test("delete removes only the DB row — a summary .md already on disk survives the delete", async () => {
+    const { dataRoot, summaryStore, chatStore } = await makeStore();
+    const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
+    const branchId = chat.activeBranchId;
+
+    const created = await summaryStore.create({
+      chatId: chat.id,
+      branchId,
+      content: "Middle of the chat.",
+      summarizedFrom: 1,
+      summarizedTo: 50,
+    });
+    // A legacy file from the dual-write era sits on disk (seeded verbatim — the
+    // new store must leave every already-existing file alone; SU-8 moves them).
+    const legacyPath = summaryPath(dataRoot, created.id);
+    await Bun.write(legacyPath, "Middle of the chat.\n");
+
+    await summaryStore.delete(created.id);
+
+    expect(await summaryStore.getById(created.id)).toBeNull();
+    expect(await Bun.file(legacyPath).exists()).toBe(true);
+  });
+
+  test("a legacy row the reconcile pass has not filled (content NULL) reads as ''", async () => {
+    const { db, summaryStore, chatStore } = await makeStore();
+    const chat = await chatStore.createChat({ characterId: "char_1", title: "T", promptPresetId: null });
+    const branchId = chat.activeBranchId;
+
+    db.insert(schema.chatSummaries).values({
+      id: "chat_summary_surec_unfilled",
+      chatId: chat.id,
+      branchId,
+      label: "",
+      summarizedFrom: 1,
+      summarizedTo: 10,
+      includeInContext: 1,
+      excludeSummarized: 1,
+      source: "manual",
+      sortOrder: 0,
+      contentHash: null,
+      content: null,
+      createdAt: FIXED_NOW,
+      updatedAt: FIXED_NOW,
+    }).run();
+
+    expect(await summaryStore.getContent("chat_summary_surec_unfilled")).toBe("");
+  });
+
+  test("getContent on a missing id returns ''", async () => {
+    const { summaryStore } = await makeStore();
+    expect(await summaryStore.getContent("chat_summary_never_created")).toBe("");
   });
 });

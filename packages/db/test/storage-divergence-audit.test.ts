@@ -58,7 +58,7 @@ async function buildFixture(): Promise<Fixture> {
 	const characters = new CharacterStore(db, { folder, clock: fixedClock, idGenerator: idGen });
 	const versions = new VersionStore(db, { clock: fixedClock, idGenerator: idGen, folder });
 	const chats = new ChatStore(db, { clock: fixedClock, idGenerator: idGen });
-	const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen, content });
+	const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen });
 	const personas = new PersonaStore(db, { content, clock: fixedClock, idGenerator: idGen });
 	const lorebooks = new LorebookStore(db, { clock: fixedClock, idGenerator: idGen, content });
 
@@ -138,13 +138,16 @@ async function buildFixture(): Promise<Fixture> {
 	// The chat hangs off the already-created versioned character (real FK row).
 	const chat = await chats.createChat({ characterId: vChar.id, title: "T", promptPresetId: null });
 	const branchId = chat.activeBranchId;
+	// SU-6/A: summaries.create no longer writes the .md — seed each class's file
+	// directly, the exact on-disk/row shape the dual-write era's create produced.
 	const sEqual = await summaries.create({ chatId: chat.id, branchId, content: "alpha body", summarizedFrom: 1, summarizedTo: 10 });
+	await Bun.write(join(dataRoot, STORAGE_FOLDERS.summaries, `${sEqual.id}.md`), "alpha body\n");
 	const sDiffers = await summaries.create({ chatId: chat.id, branchId, content: "original text", summarizedFrom: 11, summarizedTo: 20 });
 	await Bun.write(join(dataRoot, STORAGE_FOLDERS.summaries, `${sDiffers.id}.md`), "tampered text");
 	const sMissing = await summaries.create({ chatId: chat.id, branchId, content: "deleted after this", summarizedFrom: 21, summarizedTo: 30 });
-	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMissing.id}.md`));
+	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMissing.id}.md`), { force: true });
 	const sMalformed = await summaries.create({ chatId: chat.id, branchId, content: "unreadable after this", summarizedFrom: 31, summarizedTo: 40 });
-	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
+	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`), { force: true });
 	await mkdir(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
 
 	// ── Mirrored stores: persona equal, lorebook differs ─────────────────────

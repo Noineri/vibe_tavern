@@ -160,7 +160,7 @@ async function buildMainFixture(): Promise<MainFixture> {
   const characters = new CharacterStore(db, { folder, registry, clock: fixedClock, idGenerator: idGen });
   const versions = new VersionStore(db, { clock: fixedClock, idGenerator: idGen, folder, registry });
   const chats = new ChatStore(db, { clock: fixedClock, idGenerator: idGen });
-  const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen, content });
+  const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen });
 
   const dirOf = async (id: string): Promise<string> => (await registry.resolve(id)) as string;
 
@@ -245,14 +245,23 @@ async function buildMainFixture(): Promise<MainFixture> {
 
   const chat = await chats.createChat({ characterId: versionsChar.id, title: "T", promptPresetId: null });
   const branchId = chat.activeBranchId;
+  // SU-6/A: summaries.create no longer writes the .md — seed each file the
+  // pass reconciles directly, the exact on-disk/row shape the dual-write
+  // era's create produced (hash-stamped row, content NULL — nulled below).
   const sPresent = await summaries.create({ chatId: chat.id, branchId, content: "alpha body", summarizedFrom: 1, summarizedTo: 10 });
+  await Bun.write(join(root, STORAGE_FOLDERS.summaries, `${sPresent.id}.md`), "alpha body\n");
   const sTampered = await summaries.create({ chatId: chat.id, branchId, content: "original text", summarizedFrom: 11, summarizedTo: 20 });
   await Bun.write(join(root, STORAGE_FOLDERS.summaries, `${sTampered.id}.md`), "tampered text");
   const sMissing = await summaries.create({ chatId: chat.id, branchId, content: "deleted after this", summarizedFrom: 21, summarizedTo: 30 });
-  await rm(join(root, STORAGE_FOLDERS.summaries, `${sMissing.id}.md`));
+  await rm(join(root, STORAGE_FOLDERS.summaries, `${sMissing.id}.md`), { force: true });
   const sUnreadable = await summaries.create({ chatId: chat.id, branchId, content: "unreadable after this", summarizedFrom: 31, summarizedTo: 40 });
-  await rm(join(root, STORAGE_FOLDERS.summaries, `${sUnreadable.id}.md`));
+  await rm(join(root, STORAGE_FOLDERS.summaries, `${sUnreadable.id}.md`), { force: true });
   await mkdir(join(root, STORAGE_FOLDERS.summaries, `${sUnreadable.id}.md`));
+  // SU-6/A: summaries.create now writes chat_summaries.content — null it back
+  // out to restore the pre-reconcile boundary the pass tests (the dual-write
+  // era's row shape: content-hash stamped, content NULL), the same way the
+  // version fixture above nulls content_json.
+  db.run(sql`UPDATE chat_summaries SET content = NULL`);
 
   // At-rest delete-mode DB (the audit test's strict-hash pattern), then run the
   // pass through a raw reopened handle — the shape runBootDataPasses hands it.
@@ -561,7 +570,7 @@ describe("storage reconcile pass (SU-3)", () => {
     await registry.init();
     const characters = new CharacterStore(db, { folder, registry, clock: fixedClock, idGenerator: idGen });
     const chats = new ChatStore(db, { clock: fixedClock, idGenerator: idGen });
-    const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen, content });
+    const summaries = new ChatSummaryStore(db, { clock: fixedClock, idGenerator: idGen });
 
     const charC = await characters.create({ name: "Cached Char", description: "cached desc", firstMessage: "hi" });
     const dirC = (await registry.resolve(charC.id)) as string;
@@ -569,6 +578,11 @@ describe("storage reconcile pass (SU-3)", () => {
     await rewriteFolderContent(folder, dirC, charC.id, charC, {});
     const chat = await chats.createChat({ characterId: charC.id, title: "T", promptPresetId: null });
     const sC = await summaries.create({ chatId: chat.id, branchId: chat.activeBranchId, content: "cache body", summarizedFrom: 1, summarizedTo: 5 });
+    // SU-6/A: create writes chat_summaries.content and no file — restore the
+    // pre-reconcile boundary the pass tests by seeding the dual-write era's
+    // .md directly and nulling the column back out.
+    await Bun.write(join(root, STORAGE_FOLDERS.summaries, `${sC.id}.md`), "cache body\n");
+    db.run(sql`UPDATE chat_summaries SET content = NULL`);
 
     // A warm store holds text that the disk no longer does.
     const warm = new ContentStore({ fileStore: createFileStore(root) });
