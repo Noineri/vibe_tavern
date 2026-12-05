@@ -24,7 +24,7 @@ import type {
   ObjectiveState,
 } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
-import { assemblePrompt, formatIdleDuration, getSummaryStrategy, MacroVariableScope, setModelHint, type PromptAssemblyContext } from "@vibe-tavern/prompt-pipeline";
+import { assemblePrompt, estimateSummaryInputTokens, formatIdleDuration, getSummaryStrategy, MacroVariableScope, setModelHint, type PromptAssemblyContext } from "@vibe-tavern/prompt-pipeline";
 import { storeRollToSnapshot } from "../dice/dice-service.js";
 import { storeAttachmentToReportSnapshot } from "../interactive/experience-report-snapshot.js";
 import { isRecordSchemaCompatible } from "../insights/scene-cache.js";
@@ -191,6 +191,11 @@ export class PromptAssemblyService {
     private readonly resolver: PromptAssemblyResolver,
     private readonly fileStore: FileStore,
   ) {}
+
+  async estimateSummaryInputTokens(input: AssemblePromptForChatInput): Promise<number> {
+    const { context } = await this.buildPipelineContext({ ...input, summary: true, dryRun: true });
+    return estimateSummaryInputTokens(context);
+  }
 
   async assembleForChat(input: AssemblePromptForChatInput): Promise<AssemblePromptForChatResult> {
     const built = await this.buildPipelineContext(input);

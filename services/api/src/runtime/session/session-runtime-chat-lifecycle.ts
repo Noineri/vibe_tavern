@@ -18,6 +18,7 @@ import {
 } from "@vibe-tavern/domain";
 import { notFound, validation } from "../../shared/errors.js";
 import type { ChatApplicationService } from "../../domain/chat/chat-application-service.js";
+import { findBranchOfChat } from "../../domain/chat/chat-branch-ownership.js";
 import type { BuiltPipelineContext, PromptTraceDraft } from "../../domain/prompt/prompt-assembly-service.js";
 import type { IChatOrder } from "./session-runtime-chat-order.js";
 import type { SessionPromptAssemblyOptions } from "./session-runtime-prompt-assembly.js";
@@ -53,6 +54,16 @@ function hasTrackerTemplate(extensions: Record<string, unknown>): boolean {
 		&& Object.prototype.hasOwnProperty.call(vibeTavern, TRACKER_TEMPLATE_KEY);
 }
 
+interface RangedSummaryPromptInput {
+	chatId: ChatId;
+	model: string;
+	summarizedFrom: number;
+	summarizedTo: number;
+	contextBudget?: number | null;
+	includePriorSummaries?: boolean;
+	maxPriorSummaries?: number;
+}
+
 export interface ChatLifecycleRuntimeDeps {
 	stores: StoreContainer;
 	chatApp: ChatApplicationService;
@@ -82,6 +93,7 @@ export interface ChatLifecycleRuntimeDeps {
 		prompt: import("@vibe-tavern/domain").AssemblePromptResponse;
 		promptTraceDraft: PromptTraceDraft;
 	}>;
+	estimateSummaryInputTokens: (chatId: ChatId, branchId: ChatBranchId, options: SessionPromptAssemblyOptions) => Promise<number>;
 	/** Build the raw RP world context (pre-assembly) for an insight one-shot
 	 *  (objective check/generate, scene generate). Mirrors assemblePrompt but
 	 *  returns the context instead of assembling it — insight assemblers reuse
@@ -268,24 +280,32 @@ export class ChatLifecycleRuntime {
 		});
 	}
 
-	async assembleRangedSummaryPrompt(input: {
-		chatId: ChatId;
-		model: string;
-		summarizedFrom: number;
-		summarizedTo: number;
-		contextBudget?: number | null;
-		/** SUMMARY_PRIOR_CONTEXT_PLAN (SPC-3): load preceding chat-summaries
-		 *  (summarizedFrom < from) as read-only continuity. Default true. */
-		includePriorSummaries?: boolean;
-		/** How many most-recent preceding summaries to include (0 = none).
-		 *  Undefined → default 10. */
-		maxPriorSummaries?: number;
+	async assembleRangedSummaryPrompt(input: RangedSummaryPromptInput) {
+		const { branchId, options } = await this.prepareRangedSummary(input);
+		return this.deps.assemblePrompt(input.chatId, branchId, options);
+	}
+
+	async estimateRangedSummaryBudget(input: RangedSummaryPromptInput & {
+		branchId: ChatBranchId;
+		contextBudget: number;
+		signal?: AbortSignal;
 	}) {
+		input.signal?.throwIfAborted();
+		const { branchId, options } = await this.prepareRangedSummary(input, input.branchId);
+		input.signal?.throwIfAborted();
+		const inputTokens = await this.deps.estimateSummaryInputTokens(input.chatId, branchId, options);
+		return { branchId, inputTokens, contextBudget: input.contextBudget };
+	}
+
+	private async prepareRangedSummary(input: RangedSummaryPromptInput, requestedBranch?: ChatBranchId) {
 		const chat = await this.deps.stores.chats.getById(input.chatId);
 		if (!chat) {
 			throw notFound("Chat", `Chat '${input.chatId}' was not found.`);
 		}
-		const branchId = chat.activeBranchId as ChatBranchId;
+		const branchId = requestedBranch ?? (chat.activeBranchId as ChatBranchId);
+		if (requestedBranch && !await findBranchOfChat(this.deps.stores.chats, chat.id, requestedBranch)) {
+			throw notFound("Branch", `Branch '${requestedBranch}' was not found for chat '${chat.id}'.`);
+		}
 		const from = Math.max(1, Math.floor(input.summarizedFrom));
 		const to = Math.max(from, Math.floor(input.summarizedTo));
 		const summaryHistory = await this.deps.stores.messages.getSummaryHistory(branchId, from - 1, to - 1);
@@ -322,14 +342,15 @@ export class ChatLifecycleRuntime {
 			}
 		}
 
-		return this.deps.assemblePrompt(input.chatId, branchId, {
+		const options: SessionPromptAssemblyOptions = {
 			model: input.model,
 			summaryHistory,
 			contextBudget: input.contextBudget ?? null,
 			summary: true,
 			dryRun: true,
 			...(priorSummaries ? { priorSummaries } : {}),
-		});
+		};
+		return { branchId, options };
 	}
 
 	/**

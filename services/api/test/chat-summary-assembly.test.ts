@@ -8,6 +8,7 @@ import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import type { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { ChatSummaryService, withSummaryAttachmentsAsText, withSummaryPromptAsFinalUserMessage } from "../src/domain/chat/chat-summary-service.js";
 import type { ProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import type { ChatModeAssembleInput, SummaryCapableChatMode } from "../src/domain/chat/chat-mode-strategy.js";
 import { resolveSummaryPrompt } from "../src/domain/prompt/summary-prompt.js";
 import { createStoreContainer } from "@vibe-tavern/db";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -343,18 +344,16 @@ const summaryPrompt: AssemblePromptResponse = {
 
 describe("SessionRuntime summary assembly", () => {
   it("forwards every assembly option to the active chat-mode strategy", async () => {
-    let received: Record<string, unknown> | null = null;
-    const runtime = {
-      getActiveProviderProfile: async () => null,
-      resolveChatModeStrategy: async () => ({
-        assemble: async (input: Record<string, unknown>) => {
-          received = input;
-          return {};
-        },
-      }),
-      promptService: {},
-      buildChatModeLoaders: () => ({}),
-    };
+    let received: ChatModeAssembleInput | null = null;
+    const dir = await mkdtemp(join(tmpdir(), "vt-summary-options-"));
+    const runtime = new SessionRuntime(await createStoreContainer(":memory:", dir));
+    const mode = spyOn(runtime, "resolveChatModeStrategy").mockResolvedValue(strictTestDouble<SummaryCapableChatMode>({
+      mode: "rp",
+      assemble: async (input) => {
+        received = input;
+        return assembled();
+      },
+    }, "active summary mode"));
 
     const assemblePrompt = Reflect.get(SessionRuntime.prototype, "assemblePrompt");
     const options = {
@@ -369,9 +368,12 @@ describe("SessionRuntime summary assembly", () => {
       // strategy.assemble → assembleForChat (so the pipeline layer receives it).
       priorSummaries: [{ id: "prior_1", label: "Ch1", content: "earlier chapter" }],
     };
-    await Reflect.apply(assemblePrompt, runtime, ["chat_1", "branch_1", options]);
-
-    expect(received).toEqual(expect.objectContaining(options));
+    try {
+      await Reflect.apply(assemblePrompt, runtime, ["chat_1", "branch_1", options]);
+      expect(received).toEqual(expect.objectContaining(options));
+    } finally {
+      mode.mockRestore();
+    }
   });
 });
 
@@ -742,8 +744,27 @@ describe("stored summary range", () => {
         expect(payload.filter((message) => message.role !== "system").map((message) => message.content)).toEqual(
           messages.slice(0, 2).map((message) => message.content),
         );
+        setTokenCountFn((text) => text.length);
+        const estimate = {
+          chatId: brandId<ChatId>(row.id), branchId: brandId<ChatBranchId>(row.activeBranchId), model: "summary-model",
+          summarizedFrom: messages[0].position + 1, summarizedTo: messages[1].position + 1,
+          contextBudget: 1,
+        };
+        const low = await runtime.chatLifecycle.estimateRangedSummaryBudget(estimate);
+        expect(low).toEqual({ branchId: row.activeBranchId, inputTokens: expect.any(Number), contextBudget: 1 });
+        expect(low.inputTokens).toBeGreaterThan(1);
+        const high = await runtime.chatLifecycle.estimateRangedSummaryBudget({ ...estimate, contextBudget: 500_000 });
+        expect(high.inputTokens).toBe(low.inputTokens);
+        expect(high.contextBudget).toBe(500_000);
+        const smaller = await runtime.chatLifecycle.estimateRangedSummaryBudget({ ...estimate, summarizedTo: estimate.summarizedFrom });
+        expect(smaller.inputTokens).toBeLessThan(low.inputTokens);
+        await expect(runtime.chatLifecycle.estimateRangedSummaryBudget({
+          ...estimate, branchId: brandId<ChatBranchId>(seedChat.activeBranchId),
+        })).rejects.toThrow("not found");
+        expect(await stores.chatSummaries.listByChatBranch(row.id, row.activeBranchId)).toEqual([]);
         expect(fullBranch).not.toHaveBeenCalled();
       } finally {
+        setTokenCountFn(() => 0);
         fullBranch.mockRestore();
       }
     });

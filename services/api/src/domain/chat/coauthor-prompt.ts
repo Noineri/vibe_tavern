@@ -28,7 +28,7 @@ import { buildCoauthorTools } from "./coauthor-tools.js";
 import { buildCoauthorWorkingDocument } from "./coauthor-working-document.js";
 import { renderReviewOutcomeSection } from "../agent/agent-review-outcome-lines.js";
 import { isLoreWorkActive } from "../coauthor/lore/lore-work-trigger.js";
-import { countHistoryPieces, estimateTokens, planHistoryCompaction, setModelHint, PROMPT_LAYER_ID } from "@vibe-tavern/prompt-pipeline";
+import { countHistoryPieces, estimateTokens, measureHistoryInputTokens, planHistoryCompaction, setModelHint, PROMPT_LAYER_ID } from "@vibe-tavern/prompt-pipeline";
 import type { ToolCallPart, ToolResultPart } from "ai";
 import { asToolProviderOptions } from "../../infrastructure/ai/tool-call-provider-options.js";
 import { dirname } from "node:path";
@@ -284,13 +284,9 @@ export function estimateCoauthorHistoryTokens(messages: ReadonlyArray<CoauthorHi
     + messages.reduce((sum, message) => sum + (message.role === "tool" ? 0 : attachmentPromptTokens(message.attachments, estimateTokens)), 0);
 }
 
-/**
- * Assemble the co-author editor prompt. See module doc. The tool set is built
- * fresh per turn (cheap; no shared mutable state); `tools`/`maxSteps` ride on
- * the result and are threaded into the executor by CA-5's wiring.
- */
-export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Promise<ChatModeAssembleResult> {
-  const { chatId, model, loaders, loreDelegate, trackerDelegate, loreEntityLookup, contextSearchSession } = input;
+/** Resolve the sources shared by prompt assembly and read-only budgeting. */
+async function prepareCoauthorPrompt(input: ChatModeAssembleInput) {
+  const { chatId, loaders } = input;
 
   // Pull the card state + conversation history up front. Co-author is a flat
   // editor chat — no branches. (Skills are catalog-only in the prompt; the
@@ -308,10 +304,6 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
         return buildCoauthorHistoryMessages(msgs.filter((m) => !excludeSet.has(m.id)));
       }),
   ]);
-  // COAUTHOR_LORE_FULL_SETTINGS step 6: full lore tool schemas only while the
-  // Co-Author is actually working on lore. The trigger reads the already-loaded
-  // history — the model's most recent working segment (lore-work-trigger.ts).
-  const loreWorkActive = isLoreWorkActive(history);
   // The db layer hands the character with a plain string id (brands apply at
   // boundaries); the loader interface takes the domain brand. One boundary
   // conversion here covers both loader calls below.
@@ -375,11 +367,6 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
   const boundLorebooksBlock = renderBoundLorebooksAwareness(boundResources.lorebooks);
   const boundScriptsBlock = renderBoundScriptsAwareness(boundResources.scripts);
   const skillCatalogBlock = renderSkillCatalog(skillCatalog, module.skillIds);
-  // Derive the skill roots (user + built-in) from the catalog entries' skill
-  // dirs so read_skill_file resolves paths against the same roots the catalog
-  // was built from. Empty when no skills are available (reads then reject).
-  const skillRoots = [...new Set(skillCatalog.map((e) => dirname(e.skillDir)))];
-
   const enabledSummaries = branchSummaries.filter((s) => s.includeInContext && s.content.trim());
   const memoryItems = enabledSummaries.length > 0
     ? enabledSummaries.map((s) => `[${s.source}] ${s.content.trim()}`)
@@ -418,25 +405,52 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
   if (editorReviewBlock) {
     sections.push("", editorReviewBlock);
   }
-  const systemContent = sections.join("\n");
+  return {
+    chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog,
+    coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
+    boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems,
+    systemContent: sections.join("\n"),
+  };
+}
 
-  setModelHint(model);
+type CoauthorPromptSources = Awaited<ReturnType<typeof prepareCoauthorPrompt>>;
 
-  let recentMessagesForHistory = history;
-  let compactionSummary: string | undefined;
-
-  const nonHistoryTokens = estimateTokens(systemContent);
-  const compactionPlan = planHistoryCompaction({
+function coauthorHistoryBudget(input: ChatModeAssembleInput, { history, systemContent }: CoauthorPromptSources) {
+  setModelHint(input.model);
+  return {
     messages: history,
-    nonHistoryTokens,
+    nonHistoryTokens: estimateTokens(systemContent),
     contextBudget: input.contextBudget,
     responseReserve: input.responseReserve,
     countHistoryTokens: estimateCoauthorHistoryTokens,
-  });
+  };
+}
+
+export async function estimateCoauthorSummaryInputTokens(input: ChatModeAssembleInput): Promise<number> {
+  const prepared = await prepareCoauthorPrompt(input);
+  return measureHistoryInputTokens(coauthorHistoryBudget(input, prepared));
+}
+
+/** Assemble the editor prompt and its invocation-local tools. */
+export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Promise<ChatModeAssembleResult> {
+  const { chatId, model, loreDelegate, trackerDelegate, loreEntityLookup, contextSearchSession } = input;
+  const prepared = await prepareCoauthorPrompt(input);
+  const {
+    chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog,
+    coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
+    boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems, systemContent,
+  } = prepared;
+  const loreWorkActive = isLoreWorkActive(history);
+  // Resolve reads against the same set of skill roots as the catalog.
+  const skillRoots = [...new Set(skillCatalog.map((e) => dirname(e.skillDir)))];
+  const budget = coauthorHistoryBudget(input, prepared);
+  let recentMessagesForHistory = history;
+  let compactionSummary: string | undefined;
+  const compactionPlan = planHistoryCompaction(budget);
   let totalTokenEstimate: number;
   if (compactionPlan) {
     recentMessagesForHistory = compactionPlan.messages;
-    totalTokenEstimate = nonHistoryTokens + compactionPlan.preservedHistoryTokens;
+    totalTokenEstimate = budget.nonHistoryTokens + compactionPlan.preservedHistoryTokens;
     const beforeCompaction = compactionPlan.totalBeforeCompaction === undefined
       ? ""
       : `${compactionPlan.totalBeforeCompaction} tokens before, `;
@@ -447,7 +461,7 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
       beforeCompaction +
       `budget: ${input.contextBudget}, reserve: ${compactionPlan.responseReserve})`;
   } else {
-    totalTokenEstimate = nonHistoryTokens + estimateCoauthorHistoryTokens(history);
+    totalTokenEstimate = measureHistoryInputTokens(budget);
   }
 
   const finalPayload = {

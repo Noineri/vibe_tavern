@@ -112,6 +112,7 @@ async function makeEnvironment() {
     return {
       mode: strategy.mode,
       resolveProvider: (input) => strategy.resolveProvider(input),
+      estimateSummaryInputTokens: (input) => strategy.estimateSummaryInputTokens(input),
       async assemble(input) {
         expect(strategy.mode).toBe("coauthor");
         seen.push(input.coauthorEditorState);
