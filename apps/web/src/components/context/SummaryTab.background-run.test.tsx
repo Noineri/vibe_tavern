@@ -69,7 +69,7 @@ const props = {
 function Harness({ isOpen = true, chatId = "chat" }: { isOpen?: boolean; chatId?: string }) {
   useChatEvents(chatId);
   const tab = useSummaryTab({ ...props, isOpen, activeChatId: chatId as ChatId });
-  return isOpen ? <><h1>{tab.detailTitle}</h1>{tab.detailEditor}</> : null;
+  return isOpen ? <><h1>{tab.detailTitle}</h1>{tab.detailEditor}{tab.generateAction}</> : null;
 }
 let rows: Record<string, ChatSummaryRecord[]>;
 let running: ManualSummaryRunState;

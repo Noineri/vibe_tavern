@@ -19,6 +19,7 @@ import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
 import { DualRangeSlider } from "./DualRangeSlider.js";
 import { SummaryHistoryLimitControl } from "./summary-history-limit-control.js";
+import { SummaryAutoSettings } from "./summary-auto-settings.js";
 import { resolveHistoryLimitState, upsertSummary } from "./summary-tab-helpers.js";
 import { useSummaryRun } from "./use-summary-run.js";
 import { computeTokenEstimate, TokenEstimate, type CountedMessage } from "./TokenEstimate.js";
@@ -105,6 +106,8 @@ export function useSummaryTab({
 }: ContextMemoryModalProps): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
+  settingsContent: ReactNode;
+  generateAction: ReactNode;
   footer: ReactNode;
   detailTitle: string;
   dirty: boolean;
@@ -596,17 +599,6 @@ export function useSummaryTab({
         </div>
       )}
 
-      {/* ── Sampler overrides (SUM-2) ── cool the sampler below RP temperature. */}
-      <div className="mt-2">
-        <AiGenParamsRow
-          temperature={summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE}
-          onTemperatureChange={setSummaryTemperature}
-          maxTokens={summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS}
-          onMaxTokensChange={setSummaryMaxTokens}
-          contextBudget={{ value: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET, onChange: setSummaryContextBudget }}
-        />
-      </div>
-
       {/* ── Summary text ── */}
       <section className="mt-4">
         <div className="mb-2 flex items-center justify-between gap-3">
@@ -648,8 +640,19 @@ export function useSummaryTab({
       {/* ── Token estimate ── */}
       {tokenEstimate && <TokenEstimate estimate={tokenEstimate} />}
 
+      {/* ── Messages in prompt (mobile: moved here from footer) ── */}
+      {isMobile && (
+        <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
+          {historyLimitControl}
+        </section>
+      )}
+    </>
+  );
+
+  const settingsContent = (
+    <>
       {/* ── Provider & Model ── */}
-      <section className="mt-4">
+      <section>
         <div className={lblCls}>{t("summary_provider_label")}</div>
         <AiAssistantConnectionFields
           providerProfiles={providers}
@@ -711,92 +714,41 @@ export function useSummaryTab({
             modelPlaceholder: t("model_placeholder"),
           }}
         />
-        {generating ? (
-          <button type="button"
-            className="mt-3 h-10 w-full rounded-md bg-danger px-4 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-danger transition-all hover:brightness-110"
-            onClick={() => void stop()}
-          >
-            {t("summary_stop_btn")}
-          </button>
-        ) : (
-          <button type="button"
-            className="mt-3 h-10 w-full rounded-md bg-accent px-4 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-accent hover:brightness-110 disabled:opacity-50"
-            disabled={checking || !activeChatId || !effectiveProviderId || !effectiveModel}
-            onClick={() => void handleGenerate()}
-          >
-            {t("summary_generate_range", { from: rangeFrom, to: rangeTo })}
-          </button>
-        )}
       </section>
+      {/* ── Sampler overrides (SUM-2) ── cool the sampler below RP temperature. */}
+      <div className="mt-4">
+        <AiGenParamsRow
+          temperature={summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE}
+          onTemperatureChange={setSummaryTemperature}
+          maxTokens={summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS}
+          onMaxTokensChange={setSummaryMaxTokens}
+          contextBudget={{ value: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET, onChange: setSummaryContextBudget }}
+        />
+      </div>
 
-      {/* ── Auto-summary ── */}
-      <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
-        <label className="flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.enabled}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, enabled: v } })}
-          />
-          {t("summary_auto_toggle")}
-        </label>
-        <div className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
-          <span>{t("summary_auto_every")}</span>
-          <NumberInput
-            className="w-[80px] shrink-0"
-            inputClassName="!text-center"
-            hideControls
-            min={1}
-            max={500}
-            value={autoConfig.everyN}
-            onChange={(v) => {
-              const next = { ...autoConfig, everyN: v };
-              setAutoConfig(next);
-              void commitMemorySettings({ autoConfig: next });
-            }}
-          />
-          <span>{t("summary_auto_messages")}</span>
-        </div>
-        <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.excludeSummarized}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, excludeSummarized: v } })}
-          />
-          {t("summary_auto_exclude_toggle")}
-        </label>
-        {/* ── Prior-summaries context (auto) ── SUMMARY_PRIOR_CONTEXT_PLAN W5 */}
-        <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.includePriorSummaries}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, includePriorSummaries: v } })}
-          />
-          {t("summary_prior_toggle")}
-        </label>
-        {autoConfig.includePriorSummaries && (
-          <div className="mt-1.5 flex items-center gap-2 pl-6 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
-            <span>{t("summary_prior_max")}</span>
-            <NumberInput
-              className="w-[80px] shrink-0"
-              inputClassName="!text-center"
-              hideControls
-              min={0}
-              max={100}
-              value={autoConfig.maxPriorSummaries}
-              onChange={(v) => {
-                const next = { ...autoConfig, maxPriorSummaries: v };
-                setAutoConfig(next);
-                void commitMemorySettings({ autoConfig: next });
-              }}
-            />
-          </div>
-        )}
-      </section>
-
-      {/* ── Messages in prompt (mobile: moved here from footer) ── */}
-      {isMobile && (
-        <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
-          {historyLimitControl}
-        </section>
-      )}
+      <SummaryAutoSettings config={autoConfig} onChange={(next) => void commitMemorySettings({ autoConfig: next })} />
     </>
+  );
+
+  const generateAction = (
+    <div className="shrink-0 border-t border-border px-4 py-2.5 md:px-5">
+      {generating ? (
+        <button type="button"
+          className="min-h-10 w-full rounded-md bg-danger px-4 py-2 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-danger transition-all hover:brightness-110"
+          onClick={() => void stop()}
+        >
+          {t("summary_stop_btn")}
+        </button>
+      ) : (
+        <button type="button"
+          className="min-h-10 w-full rounded-md bg-accent px-4 py-2 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-accent hover:brightness-110 disabled:opacity-50"
+          disabled={checking || !activeChatId || !effectiveProviderId || !effectiveModel}
+          onClick={() => void handleGenerate()}
+        >
+          {t("summary_generate_range", { from: rangeFrom, to: rangeTo })}
+        </button>
+      )}
+    </div>
   );
 
   /* ─── footer ─── */
@@ -821,6 +773,8 @@ export function useSummaryTab({
   return {
     masterContent,
     detailEditor,
+    settingsContent,
+    generateAction,
     footer,
     detailTitle: activeSummary?.label || draftLabel || t("new_summary_entry"),
     dirty,
