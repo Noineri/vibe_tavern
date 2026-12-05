@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Icons } from "../icons.js";
 import { NumberInput } from "../NumberInput.js";
 import { AnimatedDisclosure } from "../AnimatedDisclosure.js";
@@ -31,6 +32,8 @@ export interface AiGenParamsRowProps {
    * contextBudget caps the assembled prompt's token budget (input side), whereas
    * maxTokens caps the model's reply length (output side). */
   contextBudget?: { value: number; onChange: (value: number) => void };
+  /** A direct link to this field opens the disclosure and takes focus on entry. */
+  focusContextBudgetOnMount?: boolean;
 }
 
 /**
@@ -57,9 +60,18 @@ export function AiGenParamsRow({
   onMaxTokensChange,
   recentMessages,
   contextBudget,
+  focusContextBudgetOnMount = false,
 }: AiGenParamsRowProps) {
   const { t } = useT();
   const [isOpen, setIsOpen] = usePersistedBoolean("ai:gen-params:open", false);
+  const [focusBudget, setFocusBudget] = useState(focusContextBudgetOnMount && !!contextBudget);
+  // Expand in the same paint as the focus request: a closed disclosure is inert.
+  const expanded = isOpen || focusBudget;
+  useEffect(() => {
+    if (!focusBudget) return;
+    setIsOpen(true);
+    setFocusBudget(false);
+  }, [focusBudget, setIsOpen]);
 
   return (
     <div className="mb-4 overflow-hidden rounded-lg border border-border bg-s2">
@@ -67,12 +79,12 @@ export function AiGenParamsRow({
         type="button"
         className="flex w-full cursor-pointer items-center justify-between bg-surface px-4 py-2.5 font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-t2 transition-colors hover:bg-s2"
         onClick={() => setIsOpen((o) => !o)}
-        aria-expanded={isOpen}
+        aria-expanded={expanded}
       >
         <span>{t("ai_advanced_settings")}</span>
-        <Icons.Caret direction={isOpen ? "d" : "l"} />
+        <Icons.Caret direction={expanded ? "d" : "l"} />
       </button>
-      <AnimatedDisclosure open={isOpen} keepMounted className="px-4">
+      <AnimatedDisclosure open={expanded} keepMounted className="px-4">
         <div className="space-y-3 py-4">
           {/* Temperature: one scrubber field. Drag or arrows to nudge, double-click / Enter to type an exact value. */}
           <SliderField
@@ -96,10 +108,11 @@ export function AiGenParamsRow({
               </div>
             )}
             {contextBudget && (
-              <div>
-                <label className={lblCls}>{t("ai_param_context_budget")}</label>
-                <NumberInput min={1000} max={1000000} hideControls value={contextBudget.value} onChange={contextBudget.onChange} className="w-full" />
-              </div>
+              <label className="min-w-0">
+                <span className={lblCls}>{t("ai_param_context_budget")}</span>
+                <NumberInput min={1000} max={1000000} hideControls value={contextBudget.value}
+                  onChange={contextBudget.onChange} className="w-full" autoFocus={focusBudget} />
+              </label>
             )}
           </div>
         </div>

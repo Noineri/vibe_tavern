@@ -132,6 +132,23 @@ export interface HistoryCompactionPlan<T> {
   responseReserve: number;
 }
 
+interface HistoryCompactionInput<T> {
+  messages: ReadonlyArray<T>;
+  nonHistoryTokens: number;
+  contextBudget: number | null | undefined;
+  responseReserve?: number;
+  /** Exact suffix cost. It must not decrease when older messages are prepended. */
+  countHistoryTokens: (messages: ReadonlyArray<T>) => number;
+  minPreservedMessages?: number;
+}
+
+/** Cost of the complete input at the planner boundary, without the output reserve. */
+export function measureHistoryInputTokens<T>(
+  input: Pick<HistoryCompactionInput<T>, "messages" | "nonHistoryTokens" | "countHistoryTokens">,
+): number {
+  return input.nonHistoryTokens + input.countHistoryTokens(input.messages);
+}
+
 /**
  * Plans the largest safe suffix of history that fits the complete prompt
  * budget. The supplied counter must measure the exact history representation
@@ -141,15 +158,7 @@ export interface HistoryCompactionPlan<T> {
  * most-recent messages do not fit, it preserves them anyway; callers can then
  * surface truthful accounting instead of splitting a conversational pair.
  */
-export function planHistoryCompaction<T extends { role: string }>(input: {
-  messages: ReadonlyArray<T>;
-  nonHistoryTokens: number;
-  contextBudget: number | null | undefined;
-  responseReserve?: number;
-  /** Exact suffix cost. It must not decrease when older messages are prepended. */
-  countHistoryTokens: (messages: ReadonlyArray<T>) => number;
-  minPreservedMessages?: number;
-}): HistoryCompactionPlan<T> | null {
+export function planHistoryCompaction<T extends { role: string }>(input: HistoryCompactionInput<T>): HistoryCompactionPlan<T> | null {
   const { messages, nonHistoryTokens, contextBudget, countHistoryTokens } = input;
   const responseReserve = Math.max(0, input.responseReserve ?? 0);
   const minPreservedMessages = Math.max(1, input.minPreservedMessages ?? 2);

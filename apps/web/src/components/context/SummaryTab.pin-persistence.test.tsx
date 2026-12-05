@@ -119,7 +119,7 @@ function Harness({ isOpen = true }: { isOpen?: boolean }) {
     onSummarize: async () => "",
     onSaveSummary: async () => "",
   });
-  return isOpen ? <>{tab.detailEditor}</> : null;
+  return isOpen ? <>{tab.settingsContent}</> : null;
 }
 
 function starLabel(view: ReturnType<typeof render>): string | null {

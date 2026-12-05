@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { StoreContainer } from "@vibe-tavern/db";
 import { setTokenCountFn } from "@vibe-tavern/prompt-pipeline";
 import { brandId, normalizeInsightsConfig, normalizeObjectiveState, type AssemblePromptResponse, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
@@ -8,6 +8,7 @@ import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import type { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { ChatSummaryService, withSummaryAttachmentsAsText, withSummaryPromptAsFinalUserMessage } from "../src/domain/chat/chat-summary-service.js";
 import type { ProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import type { ChatModeAssembleInput, SummaryCapableChatMode } from "../src/domain/chat/chat-mode-strategy.js";
 import { resolveSummaryPrompt } from "../src/domain/prompt/summary-prompt.js";
 import { createStoreContainer } from "@vibe-tavern/db";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -77,7 +78,13 @@ function makeLifecycle(
       stores: strictTestDouble<StoreContainer>(
         {
           chats: { getById: async () => chat },
-          messages: { getMessages: async () => messages.map((m) => makeMessageRow(m)) },
+          messages: {
+            getSummaryHistory: async (_branchId: string, from: number, to: number) => ({
+              messages: messages.filter(({ position }) => position >= from && position <= to).map((m) => makeMessageRow(m)),
+              turnCount: messages.length,
+              priorUserCreatedAt: null,
+            }),
+          },
           // SPC-3: assembleRangedSummaryPrompt now loads the preceding chain via
           // listByChatBranch. Default empty → no priors (byte-equivalent).
           chatSummaries: { listByChatBranch: async () => summaries.map((s) => makeChatSummaryRow(s)) },
@@ -138,8 +145,11 @@ describe("ChatLifecycleRuntime summary assembly", () => {
       "branch_1",
       {
         model: "summary-model",
-        recentMessageLimit: 4,
-        excludeMessageIds: ["msg_1", "msg_4"],
+        summaryHistory: {
+          messages: [makeMessageRow({ id: "msg_2", position: 1 }), makeMessageRow({ id: "msg_3", position: 2 })],
+          turnCount: 4,
+          priorUserCreatedAt: null,
+        },
         contextBudget: 2048,
         summary: true,
         dryRun: true,
@@ -334,18 +344,16 @@ const summaryPrompt: AssemblePromptResponse = {
 
 describe("SessionRuntime summary assembly", () => {
   it("forwards every assembly option to the active chat-mode strategy", async () => {
-    let received: Record<string, unknown> | null = null;
-    const runtime = {
-      getActiveProviderProfile: async () => null,
-      resolveChatModeStrategy: async () => ({
-        assemble: async (input: Record<string, unknown>) => {
-          received = input;
-          return {};
-        },
-      }),
-      promptService: {},
-      buildChatModeLoaders: () => ({}),
-    };
+    let received: ChatModeAssembleInput | null = null;
+    const dir = await mkdtemp(join(tmpdir(), "vt-summary-options-"));
+    const runtime = new SessionRuntime(await createStoreContainer(":memory:", dir));
+    const mode = spyOn(runtime, "resolveChatModeStrategy").mockResolvedValue(strictTestDouble<SummaryCapableChatMode>({
+      mode: "rp",
+      assemble: async (input) => {
+        received = input;
+        return assembled();
+      },
+    }, "active summary mode"));
 
     const assemblePrompt = Reflect.get(SessionRuntime.prototype, "assemblePrompt");
     const options = {
@@ -360,9 +368,12 @@ describe("SessionRuntime summary assembly", () => {
       // strategy.assemble → assembleForChat (so the pipeline layer receives it).
       priorSummaries: [{ id: "prior_1", label: "Ch1", content: "earlier chapter" }],
     };
-    await Reflect.apply(assemblePrompt, runtime, ["chat_1", "branch_1", options]);
-
-    expect(received).toEqual(expect.objectContaining(options));
+    try {
+      await Reflect.apply(assemblePrompt, runtime, ["chat_1", "branch_1", options]);
+      expect(received).toEqual(expect.objectContaining(options));
+    } finally {
+      mode.mockRestore();
+    }
   });
 });
 
@@ -703,6 +714,59 @@ describe("ChatSummaryService attachment-free prompt characterization (CA-1c2)", 
           { role: "user", content: "Summarize the case.", layerId: "prompt_preset_summary" },
         ] },
       }));
+    });
+  }
+});
+
+describe("stored summary range", () => {
+  for (const mode of ["rp", "coauthor"] as const) {
+    it(`reads selected bodies only and preserves range order in ${mode}`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "vt-summary-window-"));
+      const stores = await createStoreContainer(":memory:", dir);
+      const runtime = new SessionRuntime(stores);
+      const seed = await runtime.character.createFromScratch({ name: "Range probe", description: "A range probe." });
+      const seedChat = (await stores.chats.getById(seed.activeChatId))!;
+      const chat = (await runtime.chatLifecycle.createChatForCharacter(seedChat.characterId, mode)).activeChat;
+      const row = (await stores.chats.getById(chat.id))!;
+      const messages = [];
+      for (const [role, content] of [["user", "Selected first"], ["assistant", "Selected last"], ["user", "Not in the range"]] as const) {
+        messages.push(await stores.messages.addMessage({
+          chatId: row.id, branchId: row.activeBranchId, role, authorType: role === "user" ? "user" : "character", content,
+        }));
+      }
+      const fullBranch = spyOn(stores.messages, "getMessages");
+      try {
+        const { prompt } = await runtime.chatLifecycle.assembleRangedSummaryPrompt({
+          chatId: brandId<ChatId>(row.id), model: "summary-model",
+          summarizedFrom: messages[0].position + 1, summarizedTo: messages[1].position + 1,
+        });
+        const payload = prompt.finalPayload?.messages as Array<{ role: string; content: string }>;
+        expect(payload.filter((message) => message.role !== "system").map((message) => message.content)).toEqual(
+          messages.slice(0, 2).map((message) => message.content),
+        );
+        setTokenCountFn((text) => text.length);
+        const estimate = {
+          chatId: brandId<ChatId>(row.id), branchId: brandId<ChatBranchId>(row.activeBranchId), model: "summary-model",
+          summarizedFrom: messages[0].position + 1, summarizedTo: messages[1].position + 1,
+          contextBudget: 1,
+        };
+        const low = await runtime.chatLifecycle.estimateRangedSummaryBudget(estimate);
+        expect(low).toEqual({ branchId: row.activeBranchId, inputTokens: expect.any(Number), contextBudget: 1 });
+        expect(low.inputTokens).toBeGreaterThan(1);
+        const high = await runtime.chatLifecycle.estimateRangedSummaryBudget({ ...estimate, contextBudget: 500_000 });
+        expect(high.inputTokens).toBe(low.inputTokens);
+        expect(high.contextBudget).toBe(500_000);
+        const smaller = await runtime.chatLifecycle.estimateRangedSummaryBudget({ ...estimate, summarizedTo: estimate.summarizedFrom });
+        expect(smaller.inputTokens).toBeLessThan(low.inputTokens);
+        await expect(runtime.chatLifecycle.estimateRangedSummaryBudget({
+          ...estimate, branchId: brandId<ChatBranchId>(seedChat.activeBranchId),
+        })).rejects.toThrow("not found");
+        expect(await stores.chatSummaries.listByChatBranch(row.id, row.activeBranchId)).toEqual([]);
+        expect(fullBranch).not.toHaveBeenCalled();
+      } finally {
+        setTokenCountFn(() => 0);
+        fullBranch.mockRestore();
+      }
     });
   }
 });

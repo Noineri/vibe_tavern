@@ -302,6 +302,8 @@ export {
   createChatSummarySchema,
   updateChatSummarySchema,
   generateChatSummarySchema,
+  estimateChatSummaryBudgetSchema,
+  chatSummaryBudgetSchema,
   manualSummaryRunStateSchema,
   manualSummaryStopResponseSchema,
   reorderChatSummariesSchema,
@@ -309,7 +311,7 @@ export {
   summarizeChatSchema,
   saveChatSummarySchema,
 } from "./summarize-schema.js";
-export type { ManualSummaryRunState, ManualSummaryStopResponse } from "./summarize-schema.js";
+export type { ChatSummaryBudget, EstimateChatSummaryBudgetInput, ManualSummaryRunState, ManualSummaryStopResponse } from "./summarize-schema.js";
 
 export {
   insightsConfigSchema,

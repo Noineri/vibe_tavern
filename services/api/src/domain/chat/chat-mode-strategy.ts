@@ -10,7 +10,7 @@ import type {
   AssemblePromptForChatResult,
   PromptAssemblyService,
 } from "../prompt/prompt-assembly-service.js";
-import { assembleCoauthorPrompt } from "./coauthor-prompt.js";
+import { assembleCoauthorPrompt, estimateCoauthorSummaryInputTokens } from "./coauthor-prompt.js";
 
 // ────────────────────────────────────────────────────────────────────────────
 // ChatModeStrategy — defines how a chat mode prepares and processes turns.
@@ -254,12 +254,17 @@ export interface ChatModeStrategy {
 // RP Mode Strategy — current default behavior
 // ────────────────────────────────────────────────────────────────────────────
 
+export interface SummaryCapableChatMode extends ChatModeStrategy {
+  /** Measure the cost at this mode's compaction boundary without a payload. */
+  estimateSummaryInputTokens(input: ChatModeAssembleInput): Promise<number>;
+}
+
 /**
  * RP mode strategy. Pass-through for provider resolution.
  * Post-append hook is handled by EventBus subscribers (auto-summary, etc.)
  * so this strategy is intentionally minimal.
  */
-export class RpModeStrategy implements ChatModeStrategy {
+export class RpModeStrategy implements SummaryCapableChatMode {
   readonly mode: ChatMode = "rp";
 
   async resolveProvider(input: {
@@ -276,6 +281,10 @@ export class RpModeStrategy implements ChatModeStrategy {
     // is pulled off the input and the rest is exactly AssemblePromptForChatInput.
     const { promptService, ...chatInput } = input;
     return promptService.assembleForChat(chatInput);
+  }
+
+  estimateSummaryInputTokens(input: ChatModeAssembleInput): Promise<number> {
+    return input.promptService.estimateSummaryInputTokens(input);
   }
 
   async onMessageAppended(_input: {
@@ -296,7 +305,7 @@ export class RpModeStrategy implements ChatModeStrategy {
 // then; resolveProvider / onMessageAppended mirror RP (co-author reuses the
 // universal chat pipeline, only the assembled prompt differs).
 
-export class CoauthorModeStrategy implements ChatModeStrategy {
+export class CoauthorModeStrategy implements SummaryCapableChatMode {
   readonly mode: ChatMode = "coauthor";
 
   async resolveProvider(input: {
@@ -309,6 +318,10 @@ export class CoauthorModeStrategy implements ChatModeStrategy {
 
   async assemble(input: ChatModeAssembleInput): Promise<ChatModeAssembleResult> {
     return assembleCoauthorPrompt(input);
+  }
+
+  estimateSummaryInputTokens(input: ChatModeAssembleInput): Promise<number> {
+    return estimateCoauthorSummaryInputTokens(input);
   }
 
   async onMessageAppended(_input: {
@@ -324,7 +337,7 @@ export class CoauthorModeStrategy implements ChatModeStrategy {
 // Strategy factory
 // ────────────────────────────────────────────────────────────────────────────
 
-const strategies = new Map<ChatMode, () => ChatModeStrategy>([
+const strategies = new Map<ChatMode, () => SummaryCapableChatMode>([
   ["rp", () => new RpModeStrategy()],
   ["coauthor", () => new CoauthorModeStrategy()],
 ]);
@@ -333,7 +346,7 @@ const strategies = new Map<ChatMode, () => ChatModeStrategy>([
  * Get the strategy for a given chat mode.
  * Throws if the mode is not supported.
  */
-export function getChatModeStrategy(mode: ChatMode): ChatModeStrategy {
+export function getChatModeStrategy(mode: ChatMode): SummaryCapableChatMode {
   const factory = strategies.get(mode);
   if (!factory) throw new Error(`Unsupported chat mode: ${mode}`);
   return factory();

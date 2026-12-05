@@ -14,6 +14,7 @@
  * is consulted synchronously before the encode decision).
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { getEncoding, type Tiktoken, type TiktokenEncoding } from "js-tiktoken";
@@ -407,6 +408,13 @@ function writeThroughStore(tokenizerId: string, hash: string, count: number): vo
  * hit answers directly AND populates the LRU, so even an evicted entry is
  * read back, never re-encoded.
  */
+const readOnlyTokenCounts = new AsyncLocalStorage<true>();
+
+/** Use the local tokenizer ladder and existing counts without write-through or provider warming. */
+export function runWithReadOnlyTokenCounts<T>(read: () => T): T {
+	return readOnlyTokenCounts.run(true, read);
+}
+
 function countViaLayer(tokenizerId: string, text: string, encode: () => number): number {
 	const hit = layerLookup(tokenizerId, text);
 	if (hit !== undefined) return hit;
@@ -429,6 +437,7 @@ function countViaLayer(tokenizerId: string, text: string, encode: () => number):
 	}
 	layerStats.encodes++;
 	const count = encode();
+	if (readOnlyTokenCounts.getStore()) return count;
 	layerStore(tokenizerId, text, count);
 	if (hash !== null) writeThroughStore(tokenizerId, hash, count);
 	return count;
@@ -482,7 +491,7 @@ export function resetTokenCountLayerForTests(): void {
 export function countTokens(text: string, model?: string): number {
 	if (!text) return 0;
 
-	const providerCtx = activeProviderTokenContext();
+	const providerCtx = readOnlyTokenCounts.getStore() ? null : activeProviderTokenContext();
 	if (providerCtx) {
 		const exact = readExactTokenCount(text, providerCtx);
 		if (exact !== null) return exact;

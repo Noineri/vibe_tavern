@@ -285,6 +285,9 @@ export function createChatRoutes(runtime: ChatRuntimeApi) {
     .delete("/api/chats/:chatId/summaries/:summaryId", async (c) => {
       return c.json(await runtime.deleteChatSummaryRecord(c.req.param("chatId"), c.req.param("summaryId")));
     })
+    .post("/api/chats/:chatId/summaries/budget", zValidator("json", schemas.estimateChatSummaryBudgetSchema), async (c) => {
+      return c.json(await runtime.estimateChatSummaryBudget(c.req.param("chatId"), c.req.valid("json"), c.req.raw.signal));
+    })
     .post("/api/chats/:chatId/summaries/generate", zValidator("json", schemas.generateChatSummarySchema), async (c) => {
       const chatId = c.req.param("chatId");
       const body = c.req.valid("json");

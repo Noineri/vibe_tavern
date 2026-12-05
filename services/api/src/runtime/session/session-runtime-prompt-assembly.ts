@@ -2,12 +2,13 @@ import type { CoauthorEditorState } from "@vibe-tavern/api-contracts";
 import type { ChatBranchId, ChatId, MessageId, PromptPresetId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import { SYSTEM_RESOURCE_ID } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
-import type { ChatModeAssembleLoaders, ChatModeAssembleResult, ChatModeStrategy } from "../../domain/chat/chat-mode-strategy.js";
+import type { ChatModeAssembleInput, ChatModeAssembleLoaders, ChatModeAssembleResult, SummaryCapableChatMode } from "../../domain/chat/chat-mode-strategy.js";
 import type { LoreEntityLookup } from "../../domain/chat/coauthor-tools.js";
 import type { ContextSearchSession } from "../../domain/context/context-search-service.js";
 import type { LoreDelegate } from "../../domain/coauthor/lore/lore-delegate.js";
 import type { TrackerDelegate } from "../../domain/coauthor/tracker/tracker-delegate.js";
-import type { PromptAssemblyService } from "../../domain/prompt/prompt-assembly-service.js";
+import type { AssemblePromptForChatInput, PromptAssemblyService } from "../../domain/prompt/prompt-assembly-service.js";
+import { runWithReadOnlyTokenCounts } from "../../infrastructure/ai/tokenizer-service.js";
 
 export interface SessionPromptAssemblyOptions {
   excludeMessageIds?: MessageId[];
@@ -24,14 +25,15 @@ export interface SessionPromptAssemblyOptions {
    *  from it; absent/null/blank = unchanged output. Never persisted chat
    *  state, never inherited by a later assembly. */
   requestInstruction?: string | null;
-  priorSummaries?: Array<{ id: string; label?: string; content: string }>;
+  priorSummaries?: AssemblePromptForChatInput["priorSummaries"];
+  summaryHistory?: AssemblePromptForChatInput["summaryHistory"];
   coauthorEditorState?: CoauthorEditorState;
 }
 
 export interface SessionPromptAssemblyDeps {
   stores?: StoreContainer;
   promptService: PromptAssemblyService;
-  resolveChatModeStrategy: (chatId: ChatId) => Promise<ChatModeStrategy>;
+  resolveChatModeStrategy: (chatId: ChatId) => Promise<SummaryCapableChatMode>;
   getActiveProviderProfile: () => Promise<StoredProviderProfileRecord | null>;
   buildChatModeLoaders: () => ChatModeAssembleLoaders;
   buildLoreDelegate: () => Promise<LoreDelegate | undefined>;
@@ -47,9 +49,7 @@ export async function assembleSessionPrompt(
   branchId?: ChatBranchId,
   options?: SessionPromptAssemblyOptions,
 ): Promise<ChatModeAssembleResult> {
-  const strategy = await deps.resolveChatModeStrategy(chatId);
-  const profile = strategy.mode === "rp" ? await deps.getActiveProviderProfile() : null;
-  const model = options?.model ?? SYSTEM_RESOURCE_ID.unresolvedModel;
+  const { strategy, input } = await prepareSessionPrompt(deps, chatId, branchId, options);
   // Construct the lore AI-delegation callback (CTX-L2b) from Co-Author's
   // connection settings. A complete lore pair selects that connection; an
   // absent or dangling lore profile falls back to the Co-Author connection,
@@ -64,20 +64,35 @@ export async function assembleSessionPrompt(
   // CE-D2: context-search session for indexed entity discovery. Lazily projects
   // canonical entities into FTS5 on first search; the next turn rebuilds it.
   const contextSearchSession = deps.buildContextSearchSession(chatId);
-  return strategy.assemble({
+  return strategy.assemble({ ...input, loreDelegate, trackerDelegate, loreEntityLookup, contextSearchSession });
+}
+
+export async function estimateSessionSummaryInputTokens(
+  deps: SessionPromptAssemblyDeps,
+  chatId: ChatId,
+  branchId: ChatBranchId,
+  options: SessionPromptAssemblyOptions,
+): Promise<number> {
+  const { strategy, input } = await prepareSessionPrompt(deps, chatId, branchId, options);
+  return runWithReadOnlyTokenCounts(() => strategy.estimateSummaryInputTokens(input));
+}
+
+async function prepareSessionPrompt(
+  deps: SessionPromptAssemblyDeps,
+  chatId: ChatId,
+  branchId: ChatBranchId | undefined,
+  options: SessionPromptAssemblyOptions | undefined,
+) {
+  const strategy = await deps.resolveChatModeStrategy(chatId);
+  const profile = strategy.mode === "rp" ? await deps.getActiveProviderProfile() : null;
+  const input: ChatModeAssembleInput = {
     promptService: deps.promptService,
-    // SP-5: co-author base resolves through the active service-prompt profile
-    // when a db handle is reachable; minimal/test contexts fall back to the
-    // bundled asset inside coauthor-prompt.
+    // SP-5: co-author resolves active service prompts when a DB is available.
     db: deps.stores?.db,
     loaders: deps.buildChatModeLoaders(),
-    loreDelegate,
-    trackerDelegate,
-    loreEntityLookup,
-    contextSearchSession,
     chatId,
     branchId,
-    model,
+    model: options?.model ?? SYSTEM_RESOURCE_ID.unresolvedModel,
     excludeMessageIds: options?.excludeMessageIds,
     recentMessageLimit: options?.recentMessageLimit,
     summary: options?.summary,
@@ -87,9 +102,11 @@ export async function assembleSessionPrompt(
     presetId: options?.presetId,
     requestInstruction: options?.requestInstruction,
     priorSummaries: options?.priorSummaries,
+    summaryHistory: options?.summaryHistory,
     coauthorEditorState: options?.coauthorEditorState,
     // LS-10: the active profile's stored generation format; assembly resolves
     // profile-over-preset precedence and inlines custom-template selections.
     providerGenerationFormat: profile?.generationFormat ?? null,
-  });
+  };
+  return { strategy, input };
 }

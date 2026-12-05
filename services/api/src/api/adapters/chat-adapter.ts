@@ -20,6 +20,7 @@ import { isTextMime } from "@vibe-tavern/domain";
 import { createChatAttachmentActions, type AttachmentSummaryExecutor } from "./chat-attachment-actions.js";
 import { resolveChatDescribeTarget, resolveChatImageRoute } from "./chat-image-route.js";
 import { ChatGenerationQueueAdapter } from "./chat-generation-queue-adapter.js";
+import { createChatSummaryActions } from "./chat-summary-actions.js";
 import { resolveDiceCommit, resolveExperienceCommit, resolveStoryCardCommit } from "./chat-send-commit.js";
 import type { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
 import type { AgentRunOwner } from "@vibe-tavern/domain";
@@ -34,7 +35,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		private readonly stores: StoreContainer,
 		private readonly sessionRuntime: SessionRuntime,
 		private readonly liveChatOrchestrator: LiveChatOrchestrator,
-		private readonly chatSummaryService: ChatSummaryService,
+		chatSummaryService: ChatSummaryService,
 		private readonly providerProfileService: ProviderProfileService,
 		private readonly assetService: AssetService,
 		/** STT_PLAN ST-6: the SttAdapter's profile-bound transcription path —
@@ -46,6 +47,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		agentRuns?: AgentRunRegistry<AgentRunOwner>,
 	) {
 		super(stores, agentRuns);
+		this.summaryActions = createChatSummaryActions(stores, sessionRuntime, chatSummaryService);
 		// DMT-24: the Director swipe delegate's generation service (the narrow
 		// `DirectorSwipeGenerationService` domain seam) — the internal
 		// branch-pinned RP regeneration (chat-director-swipe-run.ts, extracted
@@ -567,67 +569,19 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return { target: { chatId, branchId }, preview };
 	};
 
-	// ─── Summaries & Memory ─────────────────────────────────────────────
-
-	listChatSummaries = async (chatId: string) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		return this.stores.chatSummaries.listByChatBranch(chat.id, chat.activeBranchId);
-	};
-
-	// SUM-3b: reorder over the ACTIVE branch (the same scope the list reads).
-	reorderChatSummaries = async (chatId: string, body: { orderedIds: string[] }) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		await this.stores.chatSummaries.reorder(chat.id, chat.activeBranchId, body.orderedIds);
-		return this.stores.chatSummaries.listByChatBranch(chat.id, chat.activeBranchId);
-	};
-
-	createChatSummary = async (chatId: string, body: { label?: string; content?: string; summarizedFrom: number; summarizedTo: number; includeInContext?: boolean; excludeSummarized?: boolean; source?: "manual" | "auto"; sortOrder?: number }) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		const summary = await this.stores.chatSummaries.create({
-			chatId: chat.id,
-			branchId: chat.activeBranchId,
-			...body,
-		});
-		return { summary, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(chatId)) };
-	};
-
-	updateChatSummaryRecord = async (_chatId: string, summaryId: string, body: { label?: string; content?: string; summarizedFrom?: number; summarizedTo?: number; includeInContext?: boolean; excludeSummarized?: boolean; sortOrder?: number }) => {
-		const summary = await this.stores.chatSummaries.update(summaryId, body);
-		return { summary, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(summary.chatId)) };
-	};
-
-	deleteChatSummaryRecord = async (chatId: string, summaryId: string) => {
-		await this.stores.chatSummaries.delete(summaryId);
-		return { ok: true, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(chatId)) };
-	};
-
-	generateChatSummary: ChatRuntimeApi["generateChatSummary"] = (chatId, body) =>
-		this.chatSummaryService.startManualSummary({ chatId, ...body });
-
-	getManualSummaryRun: ChatRuntimeApi["getManualSummaryRun"] = (chatId) =>
-		this.chatSummaryService.getManualSummaryRun(chatId);
-
-	stopManualSummary: ChatRuntimeApi["stopManualSummary"] = (chatId) =>
-		this.chatSummaryService.stopManualSummary(chatId);
-
-	updateMemorySettings: ChatRuntimeApi["updateMemorySettings"] = async (chatId, body) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		const autoSummaryConfig = body.autoSummaryConfig
-			? { ...chat.autoSummaryConfig, ...body.autoSummaryConfig }
-			: undefined;
-		await this.stores.chats.updateMemorySettings(chatId, {
-			messageHistoryLimit: body.messageHistoryLimit,
-			autoSummaryConfig,
-		});
-		// messageHistoryLimit + autoSummaryConfig live on the chat row → return
-		// activeChat so the memory modal refreshes, plus contextPreview since
-		// messageHistoryLimit changes the assembled prompt.
-		return this.sessionRuntime.buildConfigPatchResponse(brandId<ChatId>(chatId), { activeChat: true });
-	};
+	private readonly summaryActions: ReturnType<typeof createChatSummaryActions>;
+	listChatSummaries: ChatRuntimeApi["listChatSummaries"] = (...args) => this.summaryActions.listChatSummaries(...args);
+	reorderChatSummaries: ChatRuntimeApi["reorderChatSummaries"] = (...args) => this.summaryActions.reorderChatSummaries(...args);
+	createChatSummary: ChatRuntimeApi["createChatSummary"] = (...args) => this.summaryActions.createChatSummary(...args);
+	updateChatSummaryRecord: ChatRuntimeApi["updateChatSummaryRecord"] = (...args) => this.summaryActions.updateChatSummaryRecord(...args);
+	deleteChatSummaryRecord: ChatRuntimeApi["deleteChatSummaryRecord"] = (...args) => this.summaryActions.deleteChatSummaryRecord(...args);
+	estimateChatSummaryBudget: ChatRuntimeApi["estimateChatSummaryBudget"] = (...args) => this.summaryActions.estimateChatSummaryBudget(...args);
+	generateChatSummary: ChatRuntimeApi["generateChatSummary"] = (...args) => this.summaryActions.generateChatSummary(...args);
+	getManualSummaryRun: ChatRuntimeApi["getManualSummaryRun"] = (...args) => this.summaryActions.getManualSummaryRun(...args);
+	stopManualSummary: ChatRuntimeApi["stopManualSummary"] = (...args) => this.summaryActions.stopManualSummary(...args);
+	summarizeChat: ChatRuntimeApi["summarizeChat"] = (...args) => this.summaryActions.summarizeChat(...args);
+	saveChatSummary: ChatRuntimeApi["saveChatSummary"] = (...args) => this.summaryActions.saveChatSummary(...args);
+	updateMemorySettings: ChatRuntimeApi["updateMemorySettings"] = (...args) => this.summaryActions.updateMemorySettings(...args);
 
 	updateInsightsConfig: ChatRuntimeApi["updateInsightsConfig"] = async (chatId, body) => {
 		const existing = await this.stores.chats.getById(chatId);
@@ -688,22 +642,6 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		// panel (and the tracker config editor) refreshes.
 		return this.sessionRuntime.buildConfigPatchResponse(brandId<ChatId>(chatId), { activeChat: true });
 	};
-
-	summarizeChat = (
-		chatId: string,
-		body: { providerProfileId: string; model?: string; maxMessages: number },
-		signal?: AbortSignal,
-	) =>
-		this.chatSummaryService.summarizeChat({
-			chatId,
-			providerProfileId: body.providerProfileId,
-			model: body.model,
-			maxMessages: body.maxMessages,
-			signal,
-		});
-
-	saveChatSummary = (chatId: string, body: { summary: string }) =>
-		this.chatSummaryService.saveChatSummary({ chatId, summary: body.summary });
 
 	updateDynamicPrompt = async (chatId: string, body: { content: string }) => {
 		const chat = await this.stores.chats.getById(chatId);

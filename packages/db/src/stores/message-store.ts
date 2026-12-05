@@ -3,6 +3,7 @@ import { messages, messageVariants, sceneBackfillRuns } from '../db-schema.js';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { extractThinkingTags, type SceneBackfillMode, type SceneBackfillRunStatus } from '@vibe-tavern/domain';
+import { readMessageRows, readSummaryHistory, mapMessageRow } from './message-window.js';
 import {
   SelectedVariantContentMismatchError,
   SelectedVariantMismatchError,
@@ -62,13 +63,11 @@ export class MessageStore {
   }
 
   async getMessages(branchId: string): Promise<Message[]> {
-    const rows = await this.db
-      .select()
-      .from(messages)
-      .where(eq(messages.branchId, branchId))
-      .orderBy(asc(messages.position))
-      .all();
-    return rows.map((row) => this.mapRowMessage(row));
+    return readMessageRows(this.db, branchId);
+  }
+
+  async getSummaryHistory(branchId: string, from: number, to: number) {
+    return readSummaryHistory(this.db, branchId, from, to);
   }
 
   async addMessage(data: AddMessageInput): Promise<Message> {
@@ -933,23 +932,7 @@ export class MessageStore {
 
   // ─── Row mappers ──────────────────────────────────────────────────────────
 
-  private mapRowMessage(row: typeof messages.$inferSelect): Message {
-    return {
-      id: row.id,
-      chatId: row.chatId,
-      branchId: row.branchId,
-      role: row.role,
-      authorType: row.authorType,
-      position: row.position,
-      content: row.content,
-      state: row.state,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-      attachmentsJson: row.attachmentsJson,
-      toolCalls: row.toolCallsJson ? JSON.parse(row.toolCallsJson) : null,
-      toolCallId: row.toolCallId,
-    };
-  }
+  private readonly mapRowMessage = mapMessageRow;
 
   private mapRowVariant(row: typeof messageVariants.$inferSelect): MessageVariant {
     return {
