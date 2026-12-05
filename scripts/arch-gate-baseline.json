@@ -43,7 +43,7 @@
     "packages/db/src/stores/message-store.ts": 993,
     "packages/domain/src/experience-tetris-port.ts": 805,
     "packages/domain/src/imagegen-capabilities.ts": 990,
-    "packages/prompt-pipeline/src/assemble.ts": 1255,
+    "packages/prompt-pipeline/src/assemble.ts": 1218,
     "packages/prompt-pipeline/src/macro-registry.ts": 867,
     "services/api/src/api/adapters/image-gen-adapter.ts": 1477,
     "services/api/src/domain/chat/live-chat-orchestrator.ts": 929,

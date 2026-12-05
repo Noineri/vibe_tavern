@@ -1,4 +1,4 @@
-export { assemblePrompt, resolveHistoryAsModelSees } from "./assemble.js";
+export { assemblePrompt, estimateSummaryInputTokens, resolveHistoryAsModelSees } from "./assemble.js";
 export { transformHistoryMessages, type HistoryMessageTransformInputs } from "./history-message-transform.js";
 export { getSummaryStrategy, SUMMARY_STRATEGIES } from "./summary/summary-strategies.js";
 export { getAiAssistantAssembler, AI_ASSISTANT_ASSEMBLERS } from "./ai-assistant/ai-assistant-assemblers.js";
@@ -25,7 +25,7 @@ export { PROMPT_LAYER_ID, PROMPT_LAYER_PRIORITY, PROMPT_LAYER_SOURCE_TYPE, PROMP
 export { buildStoryCardsLayer } from "./layer-factory.js";
 export { formatStoryCardsPromptBlock } from "./story-cards-format.js";
 export { formatSceneHistory, escapeXml, type SceneInjectionEntry, type SceneInjectionFormat } from "./scene-injection.js";
-export { setTokenCountFn, setModelHint, setSeparatorSideFn, estimateMessageArrayTokens, findSafeCompactionBoundary, planHistoryCompaction, estimateTokens, type SeparatorSide } from "./compaction.js";
+export { setTokenCountFn, setModelHint, setSeparatorSideFn, estimateMessageArrayTokens, findSafeCompactionBoundary, planHistoryCompaction, measureHistoryInputTokens, estimateTokens, type SeparatorSide } from "./compaction.js";
 export { countHistoryPieces, countHistoryTokens, formatHistoryPiece, formatRecentMessages } from "./history-token-count.js";
 // ─── Experience model-effect prompt (IR-41, Wave 4) ───────────────────────────
 // Pure frozen-RP-context construction + budget reduction, and fixed-order model

@@ -4,8 +4,8 @@ import type {
   PromptLayer,
   RecentMessage,
 } from "./types.js";
-import { planHistoryCompaction } from "./compaction.js";
-import { countHistoryTokens, formatRecentMessages } from "./history-token-count.js";
+import { measureHistoryInputTokens, setModelHint } from "./compaction.js";
+import { appendHistoryLayer, historyCompactionInput } from "./assemble-history.js";
 import { createFullMacroEngine, type MacroEngine } from "./macro-registry.js";
 import { formatSceneHistory } from "./scene-injection.js";
 import type { PromptVariableContext } from "./prompt-variable-context.js";
@@ -356,11 +356,24 @@ export function resolveHistoryAsModelSees(context: PromptAssemblyContext): Recen
   return applyMacrosToContext(context).chat.recentMessages;
 }
 
+function prepareSummaryContext(rawContext: PromptAssemblyContext) {
+  // Source loading is async; bind the hint at the synchronous counting boundary.
+  if (rawContext.config?.model !== undefined) setModelHint(rawContext.config.model);
+  const context = applyMacrosToContext({ ...rawContext, config: { ...rawContext.config, summary: true } });
+  return { context, resolver: createResolver(context.preset) };
+}
+
+/** Exact input to the compaction decision, not the post-trim summary payload. */
+export function estimateSummaryInputTokens(rawContext: PromptAssemblyContext): number {
+  const { context, resolver } = prepareSummaryContext(rawContext);
+  const { layers } = buildNonHistoryLayers(context, resolver);
+  return measureHistoryInputTokens(historyCompactionInput(context, layers));
+}
+
 /** Pure summary-specific entry point. The caller supplies the same complete
  * prepared state as a chat turn; only the final visibility selection differs. */
 export function assembleSummaryPrompt(rawContext: PromptAssemblyContext): PromptAssemblyResult {
-  const context = applyMacrosToContext({ ...rawContext, config: { ...rawContext.config, summary: true } });
-  const resolver = createResolver(context.preset);
+  const { context, resolver } = prepareSummaryContext(rawContext);
   const built = buildLayers(context, resolver);
   return finalizeAssembly(context, {
     ...built,
@@ -440,26 +453,18 @@ export function assembleMessageEditorPrompt(rawContext: PromptAssemblyContext): 
   return { ...finalizeAssembly(context, built, resolver), prefill: null };
 }
 
-/**
- * Stage 2 — create a PromptLayer for every non-empty content source.
- *
- * The single mode-sensitive stage of the pipeline: simple and advanced modes
- * diverge here (see SimpleResolver/AdvancedResolver). Callers may seed endpoint-
- * owned layers that must participate in the budget before ordinary layer creation.
- * Compaction also runs here because it depends on non-history layer tokens and
- * feeds the chatHistory layer. Returns layers + droppedLayers + compactionSummary
- * for finalizeAssembly.
- */
-function buildLayers(
+function buildLayers(context: PromptAssemblyContext, resolver: PositionResolver, initialLayers?: PromptLayer[]) {
+  const built = buildNonHistoryLayers(context, resolver, initialLayers);
+  return { ...built, ...appendHistoryLayer(context, resolver, built.layers) };
+}
+
+/** Stage 2: simple and advanced resolvers select/position layers here.
+ * Endpoint-owned layers participate in the same budget before compaction. */
+function buildNonHistoryLayers(
   context: PromptAssemblyContext,
   resolver: PositionResolver,
   initialLayers: PromptLayer[] = [],
-): {
-  layers: PromptLayer[];
-  droppedLayers: Array<{ id: string; reason: string }>;
-  compactionSummary: string | undefined;
-  recentMessagesForHistory: PromptAssemblyContext["chat"]["recentMessages"];
-} {
+) {
   const layers: PromptLayer[] = [...initialLayers];
   const droppedLayers: Array<{ id: string; reason: string }> = [];
 
@@ -918,9 +923,6 @@ function buildLayers(
     );
   }
 
-  let recentMessagesForHistory = context.chat.recentMessages;
-  let compactionSummary: string | undefined;
-
   const mesExample = buildMesExample(context, resolver);
   if (mesExample.layer) layers.push(mesExample.layer);
   if (mesExample.droppedReason) {
@@ -994,46 +996,7 @@ function buildLayers(
   // compaction planner so their tokens are budgeted, traced, and interleaved.
   layers.push(...buildTurnEphemeralLayers(context));
 
-  // All non-history layers must exist before planning. The planner measures the
-  // exact formatted history suffix, including role labels and separators.
-  const compactionPlan = planHistoryCompaction({
-    messages: context.chat.recentMessages,
-    nonHistoryTokens: layers.reduce((sum, layer) => sum + layer.tokenCount, 0),
-    contextBudget: context.config?.contextBudget,
-    responseReserve: context.config?.responseReserve,
-    countHistoryTokens,
-  });
-  if (compactionPlan) {
-    recentMessagesForHistory = compactionPlan.messages;
-    const beforeCompaction = compactionPlan.totalBeforeCompaction === undefined
-      ? ""
-      : `${compactionPlan.totalBeforeCompaction} tokens before, `;
-    compactionSummary =
-      `Kept ${recentMessagesForHistory.length} of ` +
-      `${context.chat.recentMessages.length} recent messages ` +
-      `(~${compactionPlan.preservedHistoryTokens} tokens after compaction, ` +
-      beforeCompaction +
-      `budget ${context.config?.contextBudget}, ` +
-      `responseReserve ${compactionPlan.responseReserve}).`;
-  }
-
-  const historyText = formatRecentMessages(recentMessagesForHistory);
-  if (historyText && resolver.enabled("chatHistory")) {
-    layers.push(
-      makeLayer({
-        id: PROMPT_LAYER_ID.recentHistory,
-        sourceType: PROMPT_LAYER_SOURCE_TYPE.chatHistory,
-        sourceId: context.identity.chatId,
-        sourceName: "Chat History",
-        priority: PROMPT_LAYER_PRIORITY.recentHistory,
-        subPosition: resolver.rank("chatHistory", DEFAULT_PROMPT_ORDER.chatHistory),
-        text: historyText,
-        tokenCount: countHistoryTokens(recentMessagesForHistory),
-      }),
-    );
-  }
-
-  return { layers, droppedLayers, compactionSummary, recentMessagesForHistory };
+  return { layers, droppedLayers };
 }
 
 type FinalAssemblyMessage = {
