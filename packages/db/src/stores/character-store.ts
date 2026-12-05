@@ -1,5 +1,5 @@
-import { eq, sql } from 'drizzle-orm';
-import { characters } from '../db-schema.js';
+import { eq, and, sql } from 'drizzle-orm';
+import { characters, characterVersions } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import type { CharacterFolder } from './character-folder.js';
@@ -111,17 +111,12 @@ export class CharacterStore {
     const char = this.mapRow(row);
     const folderName = await this.resolveDirectory(id);
 
-    // Lazy migration: if not yet on disk, copy-forward from a legacy flat
-    // file into {id}/card.json when one exists, otherwise write fresh from
-    // the DB row. Either way the file lands in the per-entity folder.
-    if (this.folder && !row.hasFileOnDisk) {
-      const hash = await this.folder.ensureCardFile(folderName, this.toFileData(char));
-      await this.db
-        .update(characters)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(characters.id, id))
-        .run();
-    }
+    // SU-4/C (STORAGE_UNIFICATION_PLAN Wave 3): the lazy CARD migration is
+    // gone — character text is no longer written to the folder, and nothing
+    // stamps content_hash / has_file_on_disk anymore (the columns themselves
+    // stay until SU-7). A pre-folder-layout row's legacy flat file stays an
+    // untouched orphan (copy-forward ended; nothing is deleted); the row is
+    // the content, reconciled by SU-3.
 
     // Avatar lazy migration (B4): legacy flat avatar (avatarAssetId set,
     // avatarExt null) → copy into {id}/avatar.{ext} and persist the ext.
@@ -129,7 +124,7 @@ export class CharacterStore {
     // flat asset is gone, leave avatarAssetId as-is (avatar 404s, same as
     // today). Idempotent: a successful run stamps avatarExt so the next read
     // skips this block; a mid-flight crash retries safely. Independent of the
-    // card block above — runs whenever avatarExt is null and avatarAssetId set.
+    // retired card block — runs whenever avatarExt is null and avatarAssetId set.
     if (this.folder && !row.avatarExt && row.avatarAssetId) {
       const ext = await this.folder.migrateAvatar(folderName, row.avatarAssetId);
       if (ext) {
@@ -227,59 +222,63 @@ export class CharacterStore {
     const id = this.idGen.next('char');
     const now = this.clock.now();
 
-    const [row] = await this.db
-      .insert(characters)
-      .values({
-        id,
-        name: data.name,
-        description: data.description ?? '',
-        personalitySummary: data.personalitySummary ?? null,
-        defaultScenario: data.defaultScenario ?? null,
-        firstMessage: data.firstMessage ?? null,
-        mesExample: data.mesExample ?? null,
-        mesExampleMode: data.mesExampleMode ?? 'always',
-        mesExampleDepth: data.mesExampleDepth ?? 4,
-        alternateGreetingsJson: JSON.stringify(data.alternateGreetings ?? []),
-        postHistoryInstructions: data.postHistoryInstructions ?? null,
-        creatorNotes: data.creatorNotes ?? null,
-        characterBookJson: data.characterBook ? JSON.stringify(data.characterBook) : null,
-        depthPrompt: data.depthPrompt ?? null,
-        depthPromptDepth: data.depthPromptDepth ?? null,
-        depthPromptRole: data.depthPromptRole ?? null,
-        extensionsJson: JSON.stringify(data.extensions ?? {}),
-        systemPrompt: data.systemPrompt ?? null,
-        tagsJson: JSON.stringify(data.tags ?? []),
-        avatarAssetId: data.avatarAssetId ?? null,
-        avatarFullAssetId: data.avatarFullAssetId ?? null,
-        avatarCropJson: data.avatarCropJson ?? null,
-        avatarExt: data.avatarExt ?? null,
-        avatarFullExt: data.avatarFullExt ?? null,
-        avatarSourceAssetId: data.avatarSourceAssetId ?? null,
-        includeGalleryInPrompt: data.includeGalleryInPrompt ?? false,
-        includeAvatarInPrompt: data.includeAvatarInPrompt ?? false,
-        avatarDescription: data.avatarDescription ?? null,
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+    const [row] = this.db
+      .transaction((tx) => {
+        const inserted = tx
+          .insert(characters)
+          .values({
+            id,
+            name: data.name,
+            description: data.description ?? '',
+            personalitySummary: data.personalitySummary ?? null,
+            defaultScenario: data.defaultScenario ?? null,
+            firstMessage: data.firstMessage ?? null,
+            mesExample: data.mesExample ?? null,
+            mesExampleMode: data.mesExampleMode ?? 'always',
+            mesExampleDepth: data.mesExampleDepth ?? 4,
+            alternateGreetingsJson: JSON.stringify(data.alternateGreetings ?? []),
+            postHistoryInstructions: data.postHistoryInstructions ?? null,
+            creatorNotes: data.creatorNotes ?? null,
+            characterBookJson: data.characterBook ? JSON.stringify(data.characterBook) : null,
+            depthPrompt: data.depthPrompt ?? null,
+            depthPromptDepth: data.depthPromptDepth ?? null,
+            depthPromptRole: data.depthPromptRole ?? null,
+            extensionsJson: JSON.stringify(data.extensions ?? {}),
+            systemPrompt: data.systemPrompt ?? null,
+            tagsJson: JSON.stringify(data.tags ?? []),
+            avatarAssetId: data.avatarAssetId ?? null,
+            avatarFullAssetId: data.avatarFullAssetId ?? null,
+            avatarCropJson: data.avatarCropJson ?? null,
+            avatarExt: data.avatarExt ?? null,
+            avatarFullExt: data.avatarFullExt ?? null,
+            avatarSourceAssetId: data.avatarSourceAssetId ?? null,
+            includeGalleryInPrompt: data.includeGalleryInPrompt ?? false,
+            includeAvatarInPrompt: data.includeAvatarInPrompt ?? false,
+            avatarDescription: data.avatarDescription ?? null,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning()
+          .all();
+
+        // SU-4/C invariant: the active version's content_json follows the row
+        // in the SAME synchronous transaction. For a brand-new id no version
+        // row can exist yet, so this updates zero rows — it runs on every
+        // content write for the invariant's uniformity.
+        this.syncActiveVersionContent(tx, id, this.mapRow(inserted[0]!));
+        return inserted;
+      });
 
     const char = this.mapRow(row!);
 
-    // Dual write: persist content to the VTF folder; stamp the combined hash on the DB row.
-    if (this.folder) {
-      // HRF-4: choose a collision-safe human-readable directory name derived
-      // from the display name. ensureDirectory reserves it in the registry and
-      // returns it; the name is used DIRECTLY for the write — resolveDirectory
-      // cannot be used here because its path-existence check + rescan-on-miss
-      // would wipe a not-yet-created reservation and fall back to the opaque id.
-      const dirName = this.registry ? await this.registry.ensureDirectory(id, data.name) : id;
-      const hash = await this.folder.writeVtfFolder(dirName, toVtfContent(char), id);
-      await this.db
-        .update(characters)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(characters.id, id))
-        .run();
+    // HRF-4: reserve a collision-safe human-readable directory name derived
+    // from the display name. SU-4/C no longer writes the folder itself — the
+    // reservation is what keeps media (avatars, galleries) landing at the
+    // display-derived name; the first media write materializes the directory
+    // there. (Async — outside the row transaction above.)
+    if (this.registry) {
+      await this.registry.ensureDirectory(id, data.name);
     }
 
     return char;
@@ -321,36 +320,40 @@ export class CharacterStore {
     if (data.includeAvatarInPrompt !== undefined) values.includeAvatarInPrompt = data.includeAvatarInPrompt;
     if (data.avatarDescription !== undefined) values.avatarDescription = data.avatarDescription;
 
-    const [row] = await this.db
-      .update(characters)
-      .set(values)
-      .where(eq(characters.id, id))
-      .returning();
+    // SU-4/C invariant: the row write and the active version's content_json
+    // land in ONE synchronous transaction — a failed write (the not-found
+    // throw below included) leaves both unchanged. This is the state SU-4v's
+    // content_json materialization builds on.
+    const [row] = this.db
+      .transaction((tx) => {
+        const updated = tx
+          .update(characters)
+          .set(values)
+          .where(eq(characters.id, id))
+          .returning()
+          .all();
+        if (updated.length === 0) {
+          throw new Error(`Character '${id}' not found after update`);
+        }
+        this.syncActiveVersionContent(tx, id, this.mapRow(updated[0]));
+        return updated;
+      });
 
     if (!row) {
       throw new Error(`Character '${id}' not found after update`);
     }
     const updated = this.mapRow(row);
 
-    // Dual write: rewrite canonical content in the CURRENT reachable directory
-    // first, then request the cosmetic rename. This order is deliberate: if the
-    // filesystem rename fails, profile.md already contains the new display name
-    // + immutable storage_id, getById remains readable at the old path, and
-    // startup reconciliation can retry the rename from canonical profile data.
-    if (this.folder) {
-      const currentDir = await this.resolveDirectory(id);
-      const hash = await this.folder.writeVtfFolder(currentDir, toVtfContent(updated), id);
-      await this.db
-        .update(characters)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(characters.id, id))
-        .run();
-      // HRF-4: a real name change renames the directory to match the new display
-      // name (no-op when the derived name matches the current directory). Gated
-      // on data.name so a description-only update skips the filesystem check.
-      if (data.name !== undefined && this.registry) {
-        await this.registry.renameForDisplayName(id, data.name);
-      }
+    // HRF-4: a real name change renames the directory to match the new display
+    // name (no-op when the derived name matches the current directory; a
+    // directory-less character only re-targets its reservation). Gated on
+    // data.name so a description-only update skips the filesystem check. The
+    // SU-4/C write-before-rename ordering is gone with the folder write: a
+    // failed cosmetic rename leaves the old directory in place under its old
+    // name and the row carries the new one — reads stay correct, and the next
+    // name-change update retries.
+    if (data.name !== undefined && this.registry) {
+      await this.registry.renameForDisplayName(id, data.name);
     }
 
     return updated;
@@ -386,110 +389,110 @@ export class CharacterStore {
     const newId = this.idGen.next('char');
     const now = this.clock.now();
 
-    const [row] = await this.db
-      .insert(characters)
-      .values({
-        id: newId,
-        name: `${original.name} (copy)`,
-        description: original.description,
-        personalitySummary: original.personalitySummary,
-        defaultScenario: original.defaultScenario,
-        firstMessage: original.firstMessage,
-        mesExample: original.mesExample,
-        mesExampleMode: original.mesExampleMode,
-        mesExampleDepth: original.mesExampleDepth,
-        alternateGreetingsJson: original.alternateGreetingsJson,
-        postHistoryInstructions: original.postHistoryInstructions,
-        creatorNotes: original.creatorNotes,
-        characterBookJson: original.characterBookJson,
-        depthPrompt: original.depthPrompt,
-        depthPromptDepth: original.depthPromptDepth,
-        depthPromptRole: original.depthPromptRole,
-        extensionsJson: original.extensionsJson,
-        systemPrompt: original.systemPrompt,
-        tagsJson: original.tagsJson,
-        avatarAssetId: original.avatarAssetId,
-        avatarFullAssetId: original.avatarFullAssetId,
-        avatarCropJson: original.avatarCropJson,
-        avatarExt: original.avatarExt,
-        avatarFullExt: original.avatarFullExt,
-        avatarSourceAssetId: original.avatarSourceAssetId,
-        includeGalleryInPrompt: original.includeGalleryInPrompt,
-        includeAvatarInPrompt: original.includeAvatarInPrompt,
-        avatarDescription: original.avatarDescription,
-        status: 'active',
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+    const [row] = this.db
+      .transaction((tx) => {
+        const inserted = tx
+          .insert(characters)
+          .values({
+            id: newId,
+            name: `${original.name} (copy)`,
+            description: original.description,
+            personalitySummary: original.personalitySummary,
+            defaultScenario: original.defaultScenario,
+            firstMessage: original.firstMessage,
+            mesExample: original.mesExample,
+            mesExampleMode: original.mesExampleMode,
+            mesExampleDepth: original.mesExampleDepth,
+            alternateGreetingsJson: original.alternateGreetingsJson,
+            postHistoryInstructions: original.postHistoryInstructions,
+            creatorNotes: original.creatorNotes,
+            characterBookJson: original.characterBookJson,
+            depthPrompt: original.depthPrompt,
+            depthPromptDepth: original.depthPromptDepth,
+            depthPromptRole: original.depthPromptRole,
+            extensionsJson: original.extensionsJson,
+            systemPrompt: original.systemPrompt,
+            tagsJson: original.tagsJson,
+            avatarAssetId: original.avatarAssetId,
+            avatarFullAssetId: original.avatarFullAssetId,
+            avatarCropJson: original.avatarCropJson,
+            avatarExt: original.avatarExt,
+            avatarFullExt: original.avatarFullExt,
+            avatarSourceAssetId: original.avatarSourceAssetId,
+            includeGalleryInPrompt: original.includeGalleryInPrompt,
+            includeAvatarInPrompt: original.includeAvatarInPrompt,
+            avatarDescription: original.avatarDescription,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning()
+          .all();
+
+        // SU-4/C invariant: zero version rows exist for a brand-new id — the
+        // sync runs for the invariant's uniformity (see create).
+        this.syncActiveVersionContent(tx, newId, this.mapRow(inserted[0]!));
+        return inserted;
+      });
 
     const copy = this.mapRow(row!);
 
-    // Dual write: persist the copy's VTF folder; stamp the combined hash on the DB row.
-    if (this.folder) {
-      // HRF-4: choose a collision-safe human-readable directory for the copy
-      // (copy.name is "<original> (copy)"). Used directly — see create.
-      const dirName = this.registry ? await this.registry.ensureDirectory(newId, copy.name) : newId;
-      const hash = await this.folder.writeVtfFolder(dirName, toVtfContent(copy), newId);
-      await this.db
-        .update(characters)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(characters.id, newId))
-        .run();
+    // HRF-4: reserve a collision-safe human-readable directory for the copy
+    // (copy.name is "<original> (copy)"). SU-4/C no longer writes the folder —
+    // the reservation keeps media landing at the display-derived name.
+    const dirName = this.registry ? await this.registry.ensureDirectory(newId, copy.name) : newId;
 
-      // Copy the folder-resident avatar (if any) into the duplicate's own
-      // folder — a separate file, not a shared reference. The flat
-      // avatarAssetId (shared above) is the legacy fallback and is left shared
-      // per the plan (avatarFullAssetId also stays shared).
-      if (original.avatarExt) {
-        await this.folder.copyAvatarFile(await this.resolveDirectory(original.id), dirName, original.avatarExt);
-      }
-      // Copy the folder-resident full uncropped avatar (if any), mirroring the
-      // thumbnail block above. Without this, duplicating a migrated character
-      // (avatarFullExt set, avatarFullAssetId already nulled by migration)
-      // would silently lose the full avatar — the read-time lazy-migration
-      // guard (!avatarFullExt && avatarFullAssetId) cannot self-heal it.
-      if (original.avatarFullExt) {
-        await this.folder.copyAvatarFullFile(await this.resolveDirectory(original.id), dirName, original.avatarFullExt);
-      }
+    // Copy the folder-resident avatar (if any) into the duplicate's own
+    // folder — a separate file, not a shared reference. The flat
+    // avatarAssetId (shared above) is the legacy fallback and is left shared
+    // per the plan (avatarFullAssetId also stays shared). This write
+    // materializes the copy's directory at the reserved name.
+    if (this.folder && original.avatarExt) {
+      await this.folder.copyAvatarFile(await this.resolveDirectory(original.id), dirName, original.avatarExt);
+    }
+    // Copy the folder-resident full uncropped avatar (if any), mirroring the
+    // thumbnail block above. Without this, duplicating a migrated character
+    // (avatarFullExt set, avatarFullAssetId already nulled by migration)
+    // would silently lose the full avatar — the read-time lazy-migration
+    // guard (!avatarFullExt && avatarFullAssetId) cannot self-heal it.
+    if (this.folder && original.avatarFullExt) {
+      await this.folder.copyAvatarFullFile(await this.resolveDirectory(original.id), dirName, original.avatarFullExt);
     }
 
     return copy;
   }
 
   /**
-   * One-shot VTF migration (VTF-8): read the character's full content (DB row,
-   * with any existing profile.md override applied via getById) and (re)write
-   * the VTF folder (profile.md + instructions.json + extensions.json +
-   * greetings/). Stamps `contentHash` + `hasFileOnDisk`. Idempotent: returns
-   * null (skipped) when `profile.md` already exists and `force` is not set.
-   * The legacy `card.json` / flat file (if present) is left in place as a
-   * harmless backup — `getById` prefers `profile.md`. Media/avatar/status are
-   * untouched.
+   * Retired with the VTF writes (SU-4/C): character text is no longer written
+   * to the folder, so there is nothing left to migrate. The method stays for
+   * the HRF-5 readable-folders script (its step 1 calls it) and now answers
+   * with a skip — always null, no write, no stamp. A character's existing
+   * profile.md and every other text file are legacy copies: reconciled into
+   * the DB by SU-3, moved to backups by SU-8.
    */
-  async migrateToVtf(id: string, opts?: { force?: boolean }): Promise<string | null> {
-    if (!this.folder) throw new Error('CharacterFolder required for VTF migration');
-    // Load the row only to verify the character exists — the registry resolves
-    // the directory by id alone, so the row is not needed for folder resolution.
-    const row = await this.db.select().from(characters).where(eq(characters.id, id)).get();
-    if (!row) throw new Error(`Character '${id}' not found`);
-    const folderName = await this.resolveDirectory(id);
-    if (!opts?.force) {
-      // Filesystem check (not the text cache, which may be stale if the file
-      // was removed out-of-band) — a character is VTF-native iff profile.md
-      // physically exists in its folder.
-      const exists = await this.folder.hasVtfProfile(folderName);
-      if (exists) return null;
-    }
-    const char = await this.getById(id);
-    if (!char) throw new Error(`Character '${id}' not found`);
-    const hash = await this.folder.writeVtfFolder(folderName, toVtfContent(char), id);
-    await this.db
-      .update(characters)
-      .set({ contentHash: hash, hasFileOnDisk: 1 })
-      .where(eq(characters.id, id))
+  async migrateToVtf(_id: string, _opts?: { force?: boolean }): Promise<string | null> {
+    return null;
+  }
+
+  /**
+   * SU-4/C invariant: the active version's `content_json` follows the active
+   * character row. Runs inside the SAME synchronous database transaction as
+   * the row write (create / update / duplicate), so a failed write leaves row
+   * and version document unchanged — the state SU-4v's content_json
+   * materialization builds on. The document is the versioned content set
+   * exactly (compact JSON of the VtfCharacterContent projection — the SU-3
+   * reconcile format). Media/status point-updates (setFolderAvatar,
+   * setMediaFields, archive) change no versioned field and do not route here.
+   */
+  private syncActiveVersionContent(
+    tx: Parameters<Parameters<AppDb['transaction']>[0]>[0],
+    characterId: string,
+    char: Character,
+  ): void {
+    tx.update(characterVersions)
+      .set({ contentJson: JSON.stringify(toVtfContent(char)) })
+      .where(and(eq(characterVersions.characterId, characterId), eq(characterVersions.isActive, true)))
       .run();
-    return hash;
   }
 
   // ─── Avatar ────────────────────────────────────────────────────────────────
@@ -600,46 +603,16 @@ export class CharacterStore {
 
   // ─── System character ──────────────────────────────────────────────────────
 
-  // ─── File data helpers ────────────────────────────────────────────────────
-
-  private toFileData(char: Character): Record<string, unknown> {
-    return {
-      spec: 'chara_card_v3',
-      spec_version: '3.0',
-      data: {
-        name: char.name,
-        description: char.description,
-        personality: char.personalitySummary ?? '',
-        scenario: char.defaultScenario ?? '',
-        first_mes: char.firstMessage ?? '',
-        mes_example: char.mesExample ?? '',
-        system_prompt: char.systemPrompt ?? '',
-        creator_notes: char.creatorNotes ?? '',
-        post_history_instructions: char.postHistoryInstructions ?? '',
-        alternate_greetings: char.alternateGreetings,
-        tags: char.tags,
-        character_book: char.characterBook ?? undefined,
-        extensions: char.extensions,
-        depth_prompt: {
-          prompt: char.depthPrompt ?? '',
-          depth: char.depthPromptDepth ?? 4,
-          role: char.depthPromptRole ?? 'system',
-        },
-      },
-    };
-  }
-
   // ─── Directory resolution ────────────────────────────────────────────────
 
   /**
    * Resolve the on-disk directory name for a character via the filesystem
    * registry (HUMAN_READABLE_FOLDERS). Falls back to the opaque id when the
    * registry is absent (unit tests without a registry) or the character has no
-   * directory yet (a brand-new character whose folder is created under its
-   * opaque id by writeVtfFolder). Every internal `this.folder.*` call awaits
-   * this, so it is the single place that turns a characterId into an on-disk
-   * directory name; `CharacterFolder` / `ContentStore` stay path-ignorant and
-   * receive the resolved name as their `id` arg.
+   * directory and no reservation yet. Every internal `this.folder.*` call
+   * awaits this, so it is the single place that turns a characterId into an
+   * on-disk directory name; `CharacterFolder` / `ContentStore` stay
+   * path-ignorant and receive the resolved name as their `id` arg.
    */
   private async resolveDirectory(id: string): Promise<string> {
     if (!this.registry) return id;

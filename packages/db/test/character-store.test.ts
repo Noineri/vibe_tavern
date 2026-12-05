@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { sql, eq } from "drizzle-orm";
 
 import { createDb } from "../src/db-connection.js";
-import { characters as charactersTable } from "../src/db-schema.js";
+import { characters as charactersTable, characterVersions as characterVersionsTable } from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS, type FileStore } from "../src/file-store.js";
 import { CharacterStore, type Character, type CreateCharacterData } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
+import { VersionStore } from "../src/stores/version-store.js";
 import { CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
 import { toVtfContent } from "../src/stores/character-projection.js";
 import { reconcileStorageIntoDb, type StorageReconcileStats } from "../src/storage-reconcile.js";
@@ -52,50 +53,30 @@ async function listCharFolder(dataRoot: string, id: string): Promise<string[]> {
 }
 
 describe("CharacterStore folder storage (B1)", () => {
-	test("create writes {id}/ VTF folder (profile.md + greetings/ + extensions.json, no flat file)", async () => {
+	test("create writes no character text to the folder (SU-4/C) and no flat file", async () => {
 		const { dataRoot, store } = await setup();
 		const char = await store.create({ name: "Aria", description: "storm mage", firstMessage: "Hi!", alternateGreetings: ["Alt!"] });
 
-		// profile.md exists with the canonical body
-		const profile = await readProfileMd(dataRoot, char.id);
-		expect(profile).toContain("name: Aria");
-		expect(profile).toContain("# PERSONALITY");
-		expect(profile).toContain("storm mage");
+		// No folder was created — the row is the only text copy.
+		await expect(stat(join(dataRoot, CHARS, char.id))).rejects.toThrow();
 
-		// extensions.json + greetings/ exist inside the folder
-		const files = await listCharFolder(dataRoot, char.id);
-		expect(files).toContain("profile.md");
-		expect(files).toContain("instructions.json");
-		expect(files).toContain("extensions.json");
-		expect(files).toContain("greetings");
-
-		// greetings/ holds the manifest + one .md per greeting (firstMessage + 1 alt)
-		const greetingFiles = await readdir(join(dataRoot, CHARS, char.id, "greetings"));
-		expect(greetingFiles).toContain("_index.yaml");
-		expect(greetingFiles).toContain("g_0000.md");
-		expect(greetingFiles).toContain("g_0001.md");
-
-		// NO new flat file {id}.json or {id}.*.json is created in the characters root
+		// NO flat file {id}.json or {id}.*.json is created in the characters root.
 		const rootFiles = await listCharFiles(dataRoot, char.id);
-		expect(rootFiles).toEqual([char.id]);
-		expect(rootFiles.some((f) => f === `${char.id}.json`)).toBe(false);
-		expect(rootFiles.some((f) => f.startsWith(`${char.id}.`) && f.endsWith(".json"))).toBe(false);
+		expect(rootFiles).toEqual([]);
 	});
 
-	test("getById returns the character and is idempotent on the file", async () => {
-		const { dataRoot, content, store } = await setup();
+	test("getById returns the character and writes nothing (SU-4/C)", async () => {
+		const { content, store } = await setup();
 		const created = await store.create({ name: "Aria", description: "storm mage" });
-		const profileBefore = await readProfileMd(dataRoot, created.id);
 		const writeTextSpy = spyOn(content, "writeEntityTextFile");
 		const writeFileSpy = spyOn(content, "writeEntityFile");
 		try {
 			const fetched = await store.getById(created.id);
 			expect(fetched?.id).toBe(created.id);
 			expect(fetched?.name).toBe("Aria");
-			// second fetch does not rewrite disk files or alter content
+			// A second fetch returns the same content and still writes nothing.
 			const fetched2 = await store.getById(created.id);
 			expect(fetched2).toEqual(fetched);
-			expect(await readProfileMd(dataRoot, created.id)).toBe(profileBefore);
 			expect(writeTextSpy).not.toHaveBeenCalled();
 			expect(writeFileSpy).not.toHaveBeenCalled();
 		} finally {
@@ -104,14 +85,15 @@ describe("CharacterStore folder storage (B1)", () => {
 		}
 	});
 
-	test("update rewrites {id}/profile.md with the new content", async () => {
+	test("update lands the new content in the row (SU-4/C: no folder write)", async () => {
 		const { dataRoot, store } = await setup();
 		const char = await store.create({ name: "Aria" });
 		await store.update(char.id, { name: "Aria Storm", description: "updated" });
 
-		const profile = await readProfileMd(dataRoot, char.id);
-		expect(profile).toContain("name: Aria Storm");
-		expect(profile).toContain("updated");
+		const fetched = await store.getById(char.id);
+		expect(fetched?.name).toBe("Aria Storm");
+		expect(fetched?.description).toBe("updated");
+		await expect(stat(join(dataRoot, CHARS, char.id))).rejects.toThrow();
 	});
 
 	test("delete removes the DB row and the whole {id}/ folder", async () => {
@@ -127,7 +109,7 @@ describe("CharacterStore folder storage (B1)", () => {
 		await expect(readdir(folderPath)).rejects.toThrow();
 	});
 
-	test("duplicate writes a separate {newId}/ VTF folder", async () => {
+	test("duplicate copies the row without writing a folder (SU-4/C)", async () => {
 		const { dataRoot, store } = await setup();
 		const original = await store.create({ name: "Aria", description: "unique" });
 		const copy = await store.duplicate(original.id);
@@ -135,12 +117,12 @@ describe("CharacterStore folder storage (B1)", () => {
 		expect(copy.id).not.toBe(original.id);
 		expect(copy.name).toContain("copy");
 
-		// copy has its own profile.md with the duplicated content
-		const profile = await readProfileMd(dataRoot, copy.id);
-		expect(profile).toContain("unique");
+		// The copy's content is the row's — no folder was written for it.
+		expect(copy.description).toBe("unique");
+		await expect(stat(join(dataRoot, CHARS, copy.id))).rejects.toThrow();
 	});
 
-	test("lazy migration: getById on a legacy flat file copies it to {id}/card.json and leaves the source", async () => {
+	test("getById on a legacy flat-file row keeps the file as an untouched orphan (SU-4/C)", async () => {
 		const { dataRoot, db, content, store } = await setup();
 
 		// Simulate a pre-folder-layout character: DB row with hasFileOnDisk=0 and
@@ -155,38 +137,32 @@ describe("CharacterStore folder storage (B1)", () => {
 		expect(legacyFile).toBeDefined();
 		const legacyPath = join(dataRoot, CHARS, legacyFile!);
 
-		// getById triggers lazy migration
+		// The read is row-only: no folder, no card.json, no stamps. The flat file
+		// stays an untouched orphan (copy-forward ended; nothing is deleted).
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Legacy Hero");
+		await expect(stat(join(dataRoot, CHARS, id))).rejects.toThrow();
+		expect(await Bun.file(legacyPath).text()).toContain("Legacy Hero");
 
-		// {id}/card.json now exists
-		const cardRaw = JSON.parse(await Bun.file(join(dataRoot, CHARS, id, "card.json")).text());
-		expect(cardRaw.data.name).toBe("Legacy Hero");
-
-		// legacy flat file STILL on disk (copy-forward)
-		const legacyStillThere = await Bun.file(legacyPath).text().then(() => true).catch(() => false);
-		expect(legacyStillThere).toBe(true);
-
-		// DB row stamped
 		const row = db
 			.select({ has_file_on_disk: charactersTable.hasFileOnDisk, content_hash: charactersTable.contentHash })
 			.from(charactersTable)
 			.where(eq(charactersTable.id, id))
 			.get();
-		expect(row?.has_file_on_disk).toBe(1);
-		expect(row?.content_hash).not.toBeNull();
+		expect(row?.has_file_on_disk).toBe(0);
+		expect(row?.content_hash).toBeNull();
 	});
 
-	test("lazy migration: no legacy source + hasFileOnDisk=0 writes fresh {id}/card.json from the DB row", async () => {
+	test("getById on a hasFileOnDisk=0 row with no files writes nothing (SU-4/C)", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "char_orphan_1";
 		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
 			 VALUES (${id}, ${"Orphan Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 0, ${fixedClock.now()}, ${fixedClock.now()})`);
-		// no file on disk at all
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Orphan Hero");
-		const raw = JSON.parse(await Bun.file(join(dataRoot, CHARS, id, "card.json")).text());
-		expect(raw.data.name).toBe("Orphan Hero");
+		// Nothing was created anywhere — not even the characters root.
+		await expect(stat(join(dataRoot, CHARS, id))).rejects.toThrow();
+		await expect(stat(join(dataRoot, CHARS))).rejects.toThrow();
 	});
 
 	// ── B3: avatarExt plumbing ────────────────────────────────────────────
@@ -297,7 +273,7 @@ describe("CharacterStore folder storage (B1)", () => {
 
 	// ── VTF-5: VTF folder storage + read-back ──────────────────────────────
 
-	test("VTF round-trip: create persists content to the folder; getById reads it back identical", async () => {
+	test("VTF round-trip: create → getById round-trips every content field (the row is the storage, SU-4/C)", async () => {
 		const { store } = await setup();
 		const created = await store.create({
 			name: "Silvius",
@@ -343,7 +319,7 @@ describe("CharacterStore folder storage (B1)", () => {
 		expect(fetched?.extensions.talkativeness).toBe("0.5");
 	});
 
-	test("VTF: update then getById reflects edited content through the folder", async () => {
+	test("VTF: update then getById reflects edited content through the row (SU-4/C)", async () => {
 		const { store } = await setup();
 		const char = await store.create({ name: "Aria", description: "original" });
 		await store.update(char.id, { description: "edited", alternateGreetings: ["one", "two"] });
@@ -352,18 +328,15 @@ describe("CharacterStore folder storage (B1)", () => {
 		expect(fetched?.alternateGreetings).toEqual(["one", "two"]);
 	});
 
-	test("VTF: greetings folder is garbage-collected when alternates are removed", async () => {
+	test("VTF: update replaces the greeting set in the row (SU-4/C: no greetings folder)", async () => {
 		const { dataRoot, store } = await setup();
 		const char = await store.create({ name: "Aria", firstMessage: "keep", alternateGreetings: ["drop1", "drop2"] });
-		// three greetings on disk
-		let greetingFiles = await readdir(join(dataRoot, CHARS, char.id, "greetings"));
-		expect(greetingFiles.filter((f) => f.endsWith(".md"))).toHaveLength(3);
-		// remove both alternates → only the primary remains
+		// remove both alternates → only the primary remains, in the ROW
 		await store.update(char.id, { alternateGreetings: [] });
-		greetingFiles = await readdir(join(dataRoot, CHARS, char.id, "greetings"));
-		expect(greetingFiles.filter((f) => f.endsWith(".md"))).toEqual(["g_0000.md"]);
 		const fetched = await store.getById(char.id);
 		expect(fetched?.alternateGreetings).toEqual([]);
+		expect(fetched?.firstMessage).toBe("keep");
+		await expect(stat(join(dataRoot, CHARS, char.id))).rejects.toThrow();
 	});
 
 	// ── personalitySummary clear regression ─────────────────────────────────
@@ -408,8 +381,8 @@ describe("CharacterStore folder storage (B1)", () => {
 
 	// ── VTF-8: migration ────────────────────────────────────────────────────
 
-	test("migrateToVtf rewrites the VTF folder from the DB row and is idempotent", async () => {
-		const { dataRoot, store } = await setup();
+	test("migrateToVtf stays idempotent-null and the read serves the full row (SU-4/C)", async () => {
+		const { store } = await setup();
 		const created = await store.create({
 			name: "Silvius",
 			description: "[Base: calm]\nSilver-haired.",
@@ -422,32 +395,20 @@ describe("CharacterStore folder storage (B1)", () => {
 			systemPrompt: "Be vivid.",
 			extensions: { creator: "anonymous", character_version: "1.0", talkativeness: "0.5" },
 		});
-		const folder = join(dataRoot, CHARS, created.id);
 		const before = await store.getById(created.id);
 		expect(before?.systemPrompt).toBe("Be vivid.");
 
-		// Simulate a pre-VTF character: wipe the VTF storage files (profile.md +
-		// instructions.json + extensions.json + greetings/). The DB row keeps all
-		// content, exactly like a legacy character that has not been edited since
-		// the VTF store shipped.
-		await rm(join(folder, "profile.md"));
-		await rm(join(folder, "instructions.json"));
-		await rm(join(folder, "extensions.json"));
-		await rm(join(folder, "greetings"), { recursive: true });
-
-		// Migrate: writes the split VTF folder back from the DB-row content.
+		// Retired (SU-4/C): the call writes nothing and always skips.
 		const hash = await store.migrateToVtf(created.id);
-		expect(hash).not.toBeNull();
-		expect(await readdir(folder)).toContain("profile.md");
-		expect(await readdir(folder)).toContain("instructions.json");
+		expect(hash).toBeNull();
 
-		// Functional fields now route through instructions.json; getById is identical.
+		// The read is untouched — the row serves the full content set.
 		const after = await store.getById(created.id);
 		expect(after).toEqual(before);
 		expect(after?.systemPrompt).toBe("Be vivid.");
 		expect(after?.depthPrompt).toBe("Remember the scar.");
 
-		// Idempotent: a second run skips (profile.md already exists).
+		// Idempotent: a second run skips identically.
 		const again = await store.migrateToVtf(created.id);
 		expect(again).toBeNull();
 	});
@@ -511,15 +472,14 @@ describe("CharacterStore — characterization (refactor safety net + coverage)",
 		expect(row2?.ext).toBe("png");
 	});
 
-	test("migrateToVtf with force rewrites the folder even when profile.md already exists", async () => {
+	test("migrateToVtf with force also skips (retired, SU-4/C)", async () => {
 		const { store } = await setup();
 		const created = await store.create({ name: "Silvius", description: "original" });
-		// Already VTF-native (profile.md exists): non-force returns null (idempotent guard).
 		expect(await store.migrateToVtf(created.id)).toBeNull();
-		// force overrides the idempotency guard and rewrites anyway.
+		// force overrides nothing anymore — the migration is retired.
 		const hash = await store.migrateToVtf(created.id, { force: true });
-		expect(hash).not.toBeNull();
-		// Content is unchanged by the forced rewrite.
+		expect(hash).toBeNull();
+		// Content is unchanged.
 		const fetched = await store.getById(created.id);
 		expect(fetched?.name).toBe("Silvius");
 		expect(fetched?.description).toBe("original");
@@ -802,22 +762,19 @@ describe("CharacterStore ↔ CharacterDirectoryRegistry (HUMAN_READABLE_FOLDERS 
 		expect(await store.resolveFolderName(char.id)).toBe("andrea-v2");
 	});
 
-	test("a name-change update renames the directory and writes content into it", async () => {
+	test("a name-change update re-targets the directory naming; content stays in the row (SU-4/C)", async () => {
 		const { store, content } = await setupWithRegistry();
 		const char = await store.create({ name: "Oliver", description: "v1" });
 		expect(await store.resolveFolderName(char.id)).toBe("oliver");
 
-		// Rename via a real name change — the HRF-4 lifecycle path through the store.
+		// A real name change re-targets the reserved directory name (the row is
+		// updated; no folder is written or renamed — SU-4/C).
 		await store.update(char.id, { name: "Oliver Smith", description: "v2" });
 
-		// The directory followed the rename.
 		expect(await store.resolveFolderName(char.id)).toBe("oliver-smith");
-		// Content written by the update lands in the renamed directory.
-		const profile = await content.readEntityTextFile(CHARS, "oliver-smith", "profile.md");
-		expect(profile).not.toBeNull();
-		expect(profile).toContain("Oliver Smith");
-		// The old directory is gone (the rename moved it).
-		expect(await content.readEntityTextFile(CHARS, "oliver", "profile.md")).toBeNull();
+		await expect(content.readEntityTextFile(CHARS, "oliver-smith", "profile.md")).resolves.toBeNull();
+		const fetched = await store.getById(char.id);
+		expect(fetched?.description).toBe("v2");
 	});
 
 	test("without a registry wired, resolution falls back to the opaque id (unit-test mode)", async () => {
@@ -889,33 +846,16 @@ describe("CharacterStore directory lifecycle (HUMAN_READABLE_FOLDERS HRF-4)", ()
 		expect(await store.resolveFolderName(char.id)).toBe("andrea");
 	});
 
-	test("after delete, the human-readable directory is removed", async () => {
+	test("after delete, a materialized directory is removed (media cleanup)", async () => {
 		const { store, content } = await setupWithRegistry();
 		const char = await store.create({ name: "Andrea", description: "x" });
+		// Materialize the directory with media — the shape of an existing
+		// install (create reserves the name; SU-4/C writes no text folder).
+		const dir = await store.resolveFolderName(char.id);
+		await content.writeBinary(CHARS, dir, "avatar.png", new Uint8Array([1, 2, 3]));
 		expect(await content.entityFolderExists(CHARS, "andrea")).toBe(true);
 		await store.delete(char.id);
 		expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
-	});
-
-	test("delete forgets the registry mapping — a new character reclaims the freed name (SU-4/C contract 3)", async () => {
-		const { store, registry, content } = await setupWithRegistry();
-		const a = await store.create({ name: "Oliver", description: "x" });
-		expect(await store.resolveFolderName(a.id)).toBe("oliver");
-
-		await store.delete(a.id);
-		expect(await content.entityFolderExists(CHARS, "oliver")).toBe(false);
-
-		// A fresh character with the same display name reclaims the free name
-		// instead of being suffixed away from it by the deleted character's
-		// ghost entry. Deliberately NO resolve of the deleted id before this
-		// create: the reclaim must come from the delete's own forget(), not
-		// from a rescan that a read of the deleted id would trigger.
-		const b = await store.create({ name: "Oliver", description: "y" });
-		expect(await store.resolveFolderName(b.id)).toBe("oliver");
-		expect(await registry.resolve(b.id)).toBe("oliver");
-		expect((await store.getById(b.id))?.description).toBe("y");
-		// The deleted id itself answers null — its mapping was dropped.
-		expect(await registry.resolve(a.id)).toBeNull();
 	});
 });
 
@@ -932,8 +872,12 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 	}
 
 	test("rename preserves vt.storage_id (immutable identity never follows the display name)", async () => {
-		const { store, content } = await setupWithRegistry();
+		const { store, content, folder } = await setupWithRegistry();
 		const char = await store.create({ name: "Oliver", description: "x" });
+		// Seed the materialized directory (a reconciled/legacy install shape):
+		// create reserves the name but no longer writes profile.md (SU-4/C).
+		const seedDir = await store.resolveFolderName(char.id);
+		await folder.writeVtfFolder(seedDir, toVtfContent((await store.getById(char.id))!), char.id);
 		await store.update(char.id, { name: "Oliver Smith" });
 
 		// profile.md in the renamed directory still carries the ORIGINAL id.
@@ -1005,9 +949,13 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 	});
 
 	test("concurrent renames of different characters to the same name never overwrite a peer", async () => {
-		const { dataRoot, store } = await setupWithRegistry();
+		const { dataRoot, store, folder } = await setupWithRegistry();
 		const a = await store.create({ name: "Alpha", description: "a" });
 		const b = await store.create({ name: "Beta", description: "b" });
+		// Seed materialized directories (a reconciled/legacy install shape) so the
+		// renames below are real filesystem renames.
+		await folder.writeVtfFolder(await store.resolveFolderName(a.id), toVtfContent((await store.getById(a.id))!), a.id);
+		await folder.writeVtfFolder(await store.resolveFolderName(b.id), toVtfContent((await store.getById(b.id))!), b.id);
 		await Promise.all([
 			store.update(a.id, { name: "Oliver" }),
 			store.update(b.id, { name: "Oliver" }),
@@ -1025,8 +973,10 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 	});
 
 	test("a case-only display-name update does not churn a lowercase directory", async () => {
-		const { store, content } = await setupWithRegistry();
+		const { store, content, folder } = await setupWithRegistry();
 		const char = await store.create({ name: "Andrea", description: "x" });
+		// Seed the materialized directory (a reconciled/legacy install shape).
+		await folder.writeVtfFolder(await store.resolveFolderName(char.id), toVtfContent((await store.getById(char.id))!), char.id);
 		await store.update(char.id, { name: "ANDREA" });
 		expect(await store.resolveFolderName(char.id)).toBe("andrea");
 		expect(await content.entityFolderExists(CHARS, "andrea")).toBe(true);
@@ -1061,6 +1011,9 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 	test("a renamed character is rediscovered after a simulated restart (fresh registry scans disk)", async () => {
 		const { store, content, folder, db } = await setupWithRegistry();
 		const char = await store.create({ name: "Oliver", description: "v1" });
+		// Seed the materialized directory (a reconciled/legacy install shape):
+		// the fresh registry below identifies the character via its storage_id.
+		await folder.writeVtfFolder(await store.resolveFolderName(char.id), toVtfContent((await store.getById(char.id))!), char.id);
 		await store.update(char.id, { name: "Oliver Smith", description: "v2" });
 		expect(await store.resolveFolderName(char.id)).toBe("oliver-smith");
 
@@ -1093,12 +1046,118 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect(await content.readBinary(CHARS, "andrea", "avatar.png")).toEqual(AVATAR);
 	});
 
-	test("reconcile after an interrupted rename renames nothing — reads recover by storage_id, the next name-change update lands the rename", async () => {
-		const { store, content } = await setupWithRegistry();
+	test("reconcile is retired (SU-4/C): a renamed directory keeps resolving via storage_id and is not undone", async () => {
+		const { store, content, registry, folder } = await setupWithRegistry();
 		const char = await store.create({ name: "Oliver", description: "x" });
+		// Seed the materialized directory (a reconciled/legacy install shape) so
+		// the rename below moves a real directory.
+		await folder.writeVtfFolder(await store.resolveFolderName(char.id), toVtfContent((await store.getById(char.id))!), char.id);
+		// The rename moves the directory; SU-4/C leaves its profile stale (the
+		// profile is no longer the basename authority).
 		await store.update(char.id, { name: "Oliver Smith" });
-		// Simulate an interrupted rename: manually move the dir to a stale name,
-		// but leave profile.md saying "Oliver Smith" (the rename target).
+		const profileText = await content.readEntityTextFile(CHARS, "oliver-smith", "profile.md");
+		expect(parseProfileMd(profileText!).profile.name).toBe("Oliver");
+
+		// Simulate a restart: a fresh registry still resolves the character via
+		// storage_id at its renamed directory, and reconcile does NOT undo the
+		// rename (a profile-derived basename repair would fight every rename).
+		const freshRegistry = new CharacterDirectoryRegistry(content);
+		await freshRegistry.init();
+		expect(await freshRegistry.resolve(char.id)).toBe("oliver-smith");
+		expect(await freshRegistry.reconcile()).toEqual([]);
+		expect(await freshRegistry.resolve(char.id)).toBe("oliver-smith");
+		// storage_id survived; the row carries the new name.
+		const profileAfter = await content.readEntityTextFile(CHARS, "oliver-smith", "profile.md");
+		expect(parseProfileMd(profileAfter!).storageId).toBe(char.id);
+		expect((await store.getById(char.id))?.name).toBe("Oliver Smith");
+	});
+
+	test("an injected rename failure leaves the row updated and the old directory in place (SU-4/C: best-effort cosmetics)", async () => {
+		const dataRoot = await mkdtemp(join(tmpdir(), "vt-hrf4-rename-failure-"));
+		const db = await createDb(join(dataRoot, "test.db"));
+		const realFileStore = createFileStore(dataRoot);
+		const failingFileStore: FileStore = {
+			...realFileStore,
+			rename: async () => {
+				throw new Error("injected directory rename failure");
+			},
+		};
+		const failingContent = new ContentStore({ fileStore: failingFileStore });
+		const failingFolder = new CharacterFolder(failingContent);
+		const registry = new CharacterDirectoryRegistry(failingContent);
+		await registry.init();
+		const store = new CharacterStore(db, { folder: failingFolder, registry, clock: fixedClock, idGenerator: idGen });
+		const char = await store.create({ name: "Oliver", description: "before" });
+		// Seed the materialized directory (a reconciled/legacy install shape) so
+		// the update below attempts a real, failing filesystem rename.
+		const seedDir = await store.resolveFolderName(char.id);
+		await failingFolder.writeVtfFolder(seedDir, toVtfContent((await store.getById(char.id))!), char.id);
+
+		// The DB row write succeeds first; only the cosmetic filesystem rename is
+		// injected to fail.
+		await expect(store.update(char.id, { name: "Oliver Smith", description: "after" }))
+			.rejects.toThrow("injected directory rename failure");
+
+		// SU-4/C: there is no write-before-rename anymore, so a failed cosmetic
+		// rename cannot self-heal from a rewritten profile — the old directory
+		// stays under its old name (still mapped by its seeded storage_id) and
+		// the ROW carries the new name. Reads stay correct; the next name-change
+		// update retries the rename.
+		expect(await registry.resolve(char.id)).toBe("oliver");
+		expect(await failingContent.entityFolderExists(CHARS, "oliver")).toBe(true);
+		expect(await failingContent.entityFolderExists(CHARS, "oliver-smith")).toBe(false);
+		const stalePathProfile = await failingContent.readEntityTextFile(CHARS, "oliver", "profile.md");
+		expect(stalePathProfile).not.toBeNull();
+		const parsed = parseProfileMd(stalePathProfile!);
+		expect(parsed.storageId).toBe(char.id);
+		expect(parsed.profile.name).toBe("Oliver"); // the seeded profile — the row moved ahead of it
+
+		// Reads remain available in the same process despite update() reporting the
+		// cosmetic rename error.
+		const stillReadable = await store.getById(char.id);
+		expect(stillReadable?.id).toBe(char.id);
+		expect(stillReadable?.name).toBe("Oliver Smith");
+		expect(stillReadable?.description).toBe("after");
+
+		// Simulate restart with a healthy filesystem: the directory is still found
+		// via its storage_id, reconcile derives the target from the profile's
+		// (old) name and correctly leaves the consistent tree alone.
+		const healthyContent = new ContentStore({ fileStore: realFileStore });
+		const healthyRegistry = new CharacterDirectoryRegistry(healthyContent);
+		await healthyRegistry.init();
+		expect(await healthyRegistry.resolve(char.id)).toBe("oliver");
+		expect(await healthyRegistry.reconcile()).toEqual([]);
+
+		const healthyStore = new CharacterStore(db, {
+			folder: new CharacterFolder(healthyContent),
+			registry: healthyRegistry,
+			clock: fixedClock,
+			idGenerator: idGen,
+		});
+		const recovered = await healthyStore.getById(char.id);
+		expect(recovered?.id).toBe(char.id);
+		expect(recovered?.name).toBe("Oliver Smith");
+		expect(recovered?.description).toBe("after");
+
+		// C1's recovery contract carries over: the NEXT name-change update lands
+		// the rename itself — it writes the row and renames the current directory.
+		await healthyStore.update(char.id, { name: "Oliver Smith II" });
+		expect(await healthyStore.resolveFolderName(char.id)).toBe("oliver-smith-ii");
+		expect((await healthyStore.getById(char.id))?.name).toBe("Oliver Smith II");
+		expect(await healthyContent.entityFolderExists(CHARS, "oliver")).toBe(false);
+		expect(await healthyContent.entityFolderExists(CHARS, "oliver-smith-ii")).toBe(true);
+	});
+
+	test("reconcile after an interrupted rename renames nothing — reads recover by storage_id, the next name-change update lands the rename (C1)", async () => {
+		const { store, content, folder } = await setupWithRegistry();
+		const char = await store.create({ name: "Oliver", description: "x" });
+		// Seed the materialized directory (a reconciled/legacy install shape):
+		// SU-4/C writes no folder at create, so the interrupted rename below must
+		// have a real directory to interrupt.
+		await folder.writeVtfFolder(await store.resolveFolderName(char.id), toVtfContent((await store.getById(char.id))!), char.id);
+		await store.update(char.id, { name: "Oliver Smith" });
+		// Simulate an interrupted rename: manually move the renamed dir to a
+		// stale name out-of-band.
 		await content.renameEntityFolder(CHARS, "oliver-smith", "stale-mid-rename");
 
 		// Fresh registry (restart) discovers the character at the stale name.
@@ -1118,85 +1177,10 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 		expect(reread?.name).toBe("Oliver Smith");
 
 		// The next name-change update performs the rename itself
-		// (write-then-rename, HRF-4) — no start-up repair is needed.
+		// (registry write-through, HRF-4) — no start-up repair is needed.
 		await store.update(char.id, { name: "Oliver Smith II" });
 		expect(await store.resolveFolderName(char.id)).toBe("oliver-smith-ii");
 		expect((await store.getById(char.id))?.name).toBe("Oliver Smith II");
-	});
-
-	test("an injected rename failure leaves canonical data readable; recovery is the next name-change update — no start-up repair", async () => {
-		const dataRoot = await mkdtemp(join(tmpdir(), "vt-hrf4-rename-failure-"));
-		const db = await createDb(join(dataRoot, "test.db"));
-		const realFileStore = createFileStore(dataRoot);
-		const failingFileStore: FileStore = {
-			...realFileStore,
-			rename: async () => {
-				throw new Error("injected directory rename failure");
-			},
-		};
-		const failingContent = new ContentStore({ fileStore: failingFileStore });
-		const failingFolder = new CharacterFolder(failingContent);
-		const registry = new CharacterDirectoryRegistry(failingContent);
-		await registry.init();
-		const store = new CharacterStore(db, { folder: failingFolder, registry, clock: fixedClock, idGenerator: idGen });
-		const char = await store.create({ name: "Oliver", description: "before" });
-
-		// The DB + canonical profile write succeeds first; only the cosmetic
-		// filesystem rename is injected to fail.
-		await expect(store.update(char.id, { name: "Oliver Smith", description: "after" }))
-			.rejects.toThrow("injected directory rename failure");
-
-		// The old directory remains reachable and the nonexistent target was not
-		// registered. profile.md already carries NEW content and the same
-		// immutable storage_id, so this is recoverable rather than split.
-		expect(await registry.resolve(char.id)).toBe("oliver");
-		expect(await failingContent.entityFolderExists(CHARS, "oliver")).toBe(true);
-		expect(await failingContent.entityFolderExists(CHARS, "oliver-smith")).toBe(false);
-		const stalePathProfile = await failingContent.readEntityTextFile(CHARS, "oliver", "profile.md");
-		expect(stalePathProfile).not.toBeNull();
-		const parsed = parseProfileMd(stalePathProfile!);
-		expect(parsed.storageId).toBe(char.id);
-		expect(parsed.profile.name).toBe("Oliver Smith");
-		expect(parsed.profile.description).toBe("after");
-
-		// Reads remain available in the same process despite update() reporting the
-		// cosmetic rename error.
-		const stillReadable = await store.getById(char.id);
-		expect(stillReadable?.id).toBe(char.id);
-		expect(stillReadable?.name).toBe("Oliver Smith");
-		expect(stillReadable?.description).toBe("after");
-
-		// Simulate restart with a healthy filesystem implementation. SU-4/C
-		// retired the profile-derived start-up repair: the directory stays at its
-		// stale basename and the character stays readable there (resolve's
-		// storage_id rescan needs no basename match).
-		const healthyContent = new ContentStore({ fileStore: realFileStore });
-		const healthyRegistry = new CharacterDirectoryRegistry(healthyContent);
-		await healthyRegistry.init();
-		expect(await healthyRegistry.resolve(char.id)).toBe("oliver");
-		expect(await healthyRegistry.reconcile()).toEqual([]);
-		expect(await healthyRegistry.resolve(char.id)).toBe("oliver");
-		expect(await healthyContent.entityFolderExists(CHARS, "oliver")).toBe(true);
-
-		const healthyStore = new CharacterStore(db, {
-			folder: new CharacterFolder(healthyContent),
-			registry: healthyRegistry,
-			clock: fixedClock,
-			idGenerator: idGen,
-		});
-		const recovered = await healthyStore.getById(char.id);
-		expect(recovered?.id).toBe(char.id);
-		expect(recovered?.name).toBe("Oliver Smith");
-		expect(recovered?.description).toBe("after");
-
-		// Recovery is the next name-change update: it writes the canonical
-		// content into the CURRENT directory and renames it itself (HRF-4
-		// write-before-rename), completing what the failed cosmetic rename left.
-		await healthyStore.update(char.id, { name: "Oliver Smith II" });
-		expect(await healthyStore.resolveFolderName(char.id)).toBe("oliver-smith-ii");
-		expect((await healthyStore.getById(char.id))?.name).toBe("Oliver Smith II");
-		expect(await healthyContent.entityFolderExists(CHARS, "oliver")).toBe(false);
-		expect(await healthyContent.entityFolderExists(CHARS, "oliver-smith-ii")).toBe(true);
 	});
 
 	test("a non-ASCII-only display name falls back to the opaque id (no empty/invalid dir)", async () => {
@@ -1256,7 +1240,7 @@ describe("CharacterStore — storage-unification pins (SU-4/A: the character row
 	}
 
 	test("after the reconcile pass, a character whose folder disagreed with the row shows the former folder's text on getById", async () => {
-		const { dataRoot, db, store } = await setup();
+		const { dataRoot, db, content, store } = await setup();
 		const created = await store.create({
 			name: "Folder Name",
 			description: "folder description",
@@ -1276,6 +1260,9 @@ describe("CharacterStore — storage-unification pins (SU-4/A: the character row
 			tags: ["folder-tag"],
 			extensions: { creator: "folder creator", character_version: "9.9", folderOnly: "keep" },
 		});
+		// SU-4/C: create no longer writes the folder — seed it (the reconciled
+		// install shape) so the pass has a parsing folder to import from.
+		await new CharacterFolder(content).writeVtfFolder(created.id, toVtfContent(created), created.id);
 		// Behind the store's back: point every content column at a different value.
 		await db.run(sql`UPDATE characters SET
 			name = ${"Row Name"},
@@ -1447,6 +1434,9 @@ describe("CharacterStore — storage-unification pins (SU-4/A: the character row
 			systemPrompt: "doc system prompt",
 			extensions: { creator: "doc creator" },
 		});
+		// SU-4/C: create no longer writes the folder — seed it (the reconciled
+		// install shape) so the pass has a parsing folder to import from.
+		await new CharacterFolder(content).writeVtfFolder(created.id, toVtfContent(created), created.id);
 		// Diverge, then reconcile: the row ends up holding the folder's text.
 		await db.run(sql`UPDATE characters SET description = ${"row description"} WHERE id = ${created.id}`);
 		const stats = await runReconcile(dataRoot, db);
@@ -1463,5 +1453,200 @@ describe("CharacterStore — storage-unification pins (SU-4/A: the character row
 		// object was the overlaid view, after it is the reconciled row — both
 		// carry the folder's values here, so the document is byte-identical.
 		expect(await store.getProfileMdText(created.id)).toBe(folderDoc);
+	});
+});
+
+// Storage Unification SU-4/C: no character text is written to the folder.
+// create/update/duplicate write the row alone — plus the active version's
+// content_json in the SAME synchronous transaction, the invariant SU-4v
+// materializes from; a failed write leaves both unchanged. Nothing stamps
+// content_hash or has_file_on_disk anymore (the columns themselves stay until
+// SU-7), the lazy card migration is gone, and migrateToVtf is retired. Media
+// keeps its folder naming through the registry's first-write reservation: a
+// brand-new character's directory does not exist on disk until its first
+// media write materializes it at the reserved, display-derived name.
+describe("CharacterStore — SU-4/C pins (no character text is written to the folder)", () => {
+	async function setupWithRegistry() {
+		const dataRoot = await mkdtemp(join(tmpdir(), "vt-su4c-reg-"));
+		const db = await createDb(join(dataRoot, "test.db"));
+		const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
+		const registry = new CharacterDirectoryRegistry(content);
+		await registry.init();
+		const store = new CharacterStore(db, { folder: new CharacterFolder(content), registry, clock: fixedClock, idGenerator: idGen });
+		return { dataRoot, db, content, registry, store };
+	}
+
+	/** Raw dump of the two folder-tracking stamps on a character row. */
+	function stampsOf(db: Awaited<ReturnType<typeof setup>>["db"], id: string): { hash: string | null; flag: number } {
+		const stamped = db
+			.select({ hash: charactersTable.contentHash, flag: charactersTable.hasFileOnDisk })
+			.from(charactersTable)
+			.where(eq(charactersTable.id, id))
+			.get();
+		return { hash: stamped?.hash ?? null, flag: stamped?.flag ?? 0 };
+	}
+
+	test("create writes no character text to the folder and stamps nothing", async () => {
+		const { dataRoot, db, store } = await setup();
+		const created = await store.create({ name: "Aria", description: "storm mage", firstMessage: "Hi!" });
+
+		// No directory exists for the character — no profile.md, no greetings, no card.
+		await expect(stat(join(dataRoot, CHARS, created.id))).rejects.toThrow();
+		// The row is the content, as written.
+		expect(created.description).toBe("storm mage");
+		expect((await store.getById(created.id))?.description).toBe("storm mage");
+		// The text hash and the file flag tracked the retired folder write;
+		// nothing stamps them (the columns themselves stay until SU-7).
+		const stamped = stampsOf(db, created.id);
+		expect(stamped.hash).toBeNull();
+		expect(stamped.flag).toBe(0);
+	});
+
+	test("update and duplicate write no character text either", async () => {
+		const { dataRoot, store } = await setup();
+		const created = await store.create({ name: "Aria", description: "v1" });
+		await store.update(created.id, { description: "v2", name: "Aria Storm" });
+		const copy = await store.duplicate(created.id);
+
+		await expect(stat(join(dataRoot, CHARS, created.id))).rejects.toThrow();
+		await expect(stat(join(dataRoot, CHARS, copy.id))).rejects.toThrow();
+		// The row edits still land — the store is the only writer.
+		expect((await store.getById(created.id))?.description).toBe("v2");
+		expect((await store.getById(created.id))?.name).toBe("Aria Storm");
+		// The copy duplicates the CURRENT row (post-update content).
+		expect(copy.description).toBe("v2");
+	});
+
+	test("update writes the active version's content_json in the same transaction as the row", async () => {
+		const { db, content, store } = await setup();
+		const versions = new VersionStore(db, { clock: fixedClock, idGenerator: idGen, folder: new CharacterFolder(content) });
+		const created = await store.create({ name: "Aria", description: "v1", firstMessage: "hi", alternateGreetings: ["alt one"] });
+		const base = await versions.ensureBaseVersion(created.id);
+
+		await store.update(created.id, { description: "v2 body" });
+
+		const row = db
+			.select({ doc: characterVersionsTable.contentJson })
+			.from(characterVersionsTable)
+			.where(eq(characterVersionsTable.id, base.id))
+			.get();
+		expect(row?.doc).not.toBeNull();
+		// The document is exactly the versioned content set (the SU-3 format:
+		// compact JSON of the VtfCharacterContent document).
+		const doc = JSON.parse(row!.doc!) as { name: string; description: string; firstMessage: string; alternateGreetings: string[] };
+		expect(doc.name).toBe("Aria");
+		expect(doc.description).toBe("v2 body");
+		expect(doc.firstMessage).toBe("hi");
+		expect(doc.alternateGreetings).toEqual(["alt one"]);
+	});
+
+	test("a failed version sync rolls the row write back — one transaction, both sides", async () => {
+		const { db, content, store } = await setup();
+		const versions = new VersionStore(db, { clock: fixedClock, idGenerator: idGen, folder: new CharacterFolder(content) });
+		const created = await store.create({ name: "Aria", description: "v1" });
+		await versions.ensureBaseVersion(created.id);
+
+		// Fail exactly the invariant's write: a content_json transition from
+		// NULL to a value (flag flips and bootstrap inserts never fire this).
+		await db.run(sql`CREATE TRIGGER fail_version_content BEFORE UPDATE ON character_versions
+			WHEN NEW.content_json IS NOT NULL AND OLD.content_json IS NULL
+			BEGIN SELECT RAISE(ABORT, 'injected version sync failure'); END`);
+
+		await expect(store.update(created.id, { description: "v2 body" })).rejects.toThrow("injected version sync failure");
+		// The row rolled back with it: the old description stands.
+		expect((await store.getById(created.id))?.description).toBe("v1");
+	});
+
+	test("migrateToVtf is retired: writes nothing and stamps nothing", async () => {
+		const { dataRoot, db, store } = await setup();
+		const created = await store.create({ name: "Silvius", description: "body" });
+
+		const hash = await store.migrateToVtf(created.id, { force: true });
+		expect(hash).toBeNull();
+		await expect(stat(join(dataRoot, CHARS, created.id))).rejects.toThrow();
+		const stamped = stampsOf(db, created.id);
+		expect(stamped.hash).toBeNull();
+		expect(stamped.flag).toBe(0);
+	});
+
+	test("getById writes nothing for a hasFileOnDisk=0 row (the lazy card migration is gone)", async () => {
+		const { dataRoot, db, content, store } = await setup();
+		const id = "char_su4c_nocard";
+		// A pre-folder-layout row with a legacy flat file on disk.
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
+			VALUES (${id}, ${"Legacy Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 0, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await content.writeEntity(CHARS, id, { spec: "chara_card_v3", data: { name: "Legacy Hero" } }, { displayName: "Legacy Hero" });
+		const flat = (await listCharFiles(dataRoot, id)).find((f) => f.startsWith(`${id}.`) && f.endsWith(".json"));
+		expect(flat).toBeDefined();
+
+		const fetched = await store.getById(id);
+		expect(fetched?.name).toBe("Legacy Hero");
+		// The legacy flat file stays an untouched orphan (copy-forward ended;
+		// nothing is deleted), and no folder/card.json materialized.
+		expect(await Bun.file(join(dataRoot, CHARS, flat!)).text()).toContain("Legacy Hero");
+		await expect(stat(join(dataRoot, CHARS, id))).rejects.toThrow();
+		const stamped = stampsOf(db, id);
+		expect(stamped.hash).toBeNull();
+		expect(stamped.flag).toBe(0);
+	});
+
+	test("a brand-new character's directory naming survives without profile.md (first-write reservation)", async () => {
+		const { content, registry, store } = await setupWithRegistry();
+		const created = await store.create({ name: "Andrea Storm", description: "x" });
+
+		// The reserved, display-derived name resolves BEFORE any folder exists:
+		// media materializes the directory at that name on its first write.
+		const resolved = await store.resolveFolderName(created.id);
+		expect(resolved).toBe("andrea-storm");
+		expect(await content.entityFolderExists(CHARS, resolved)).toBe(false);
+		await content.writeBinary(CHARS, resolved, "avatar.png", new Uint8Array([1, 2, 3]));
+		expect(await content.entityFolderExists(CHARS, "andrea-storm")).toBe(true);
+		expect(await store.resolveFolderName(created.id)).toBe("andrea-storm");
+
+		// A display-name change re-targets the reservation — there is nothing
+		// on disk to rename yet.
+		await store.update(created.id, { name: "Andrea Vane" });
+		expect(await store.resolveFolderName(created.id)).toBe("andrea-vane");
+		expect(await content.entityFolderExists(CHARS, "andrea-storm")).toBe(false);
+		// The registry (not the store's id-fallback) answers the resolution.
+		expect(await registry.resolve(created.id)).toBe("andrea-vane");
+	});
+
+	test("delete forgets a directory-less character and still removes a real directory", async () => {
+		const { dataRoot, content, registry, store } = await setupWithRegistry();
+		// A character whose directory was never materialized: deletion must not
+		// leave a ghost reservation behind.
+		const ghost = await store.create({ name: "Ghost", description: "x" });
+		expect(await registry.resolve(ghost.id)).toBe("ghost");
+		await store.delete(ghost.id);
+		expect(await registry.resolve(ghost.id)).toBeNull();
+
+		// A character with a materialized directory (media): the folder goes too.
+		const embodied = await store.create({ name: "Embodied", description: "x" });
+		const dir = await store.resolveFolderName(embodied.id);
+		await content.writeBinary(CHARS, dir, "avatar.png", new Uint8Array([1, 2, 3]));
+		await store.delete(embodied.id);
+		expect(await content.entityFolderExists(CHARS, dir)).toBe(false);
+		expect(await registry.resolve(embodied.id)).toBeNull();
+	});
+
+	test("delete forgets the registry mapping — a new character reclaims the freed name (C1 contract 3)", async () => {
+		const { registry, store } = await setupWithRegistry();
+		const a = await store.create({ name: "Oliver", description: "x" });
+		expect(await store.resolveFolderName(a.id)).toBe("oliver");
+
+		await store.delete(a.id);
+
+		// A fresh character with the same display name reclaims the free name
+		// instead of being suffixed away from it by the deleted character's
+		// ghost entry. Deliberately NO resolve of the deleted id before this
+		// create: the reclaim must come from the delete's own forget(), not
+		// from a rescan that a read of the deleted id would trigger.
+		const b = await store.create({ name: "Oliver", description: "y" });
+		expect(await store.resolveFolderName(b.id)).toBe("oliver");
+		expect(await registry.resolve(b.id)).toBe("oliver");
+		expect((await store.getById(b.id))?.description).toBe("y");
+		// The deleted id itself answers null — its mapping was dropped.
+		expect(await registry.resolve(a.id)).toBeNull();
 	});
 });

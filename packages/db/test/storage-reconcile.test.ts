@@ -163,7 +163,10 @@ async function buildMainFixture(): Promise<MainFixture> {
 
   const dirOf = async (id: string): Promise<string> => (await registry.resolve(id)) as string;
 
+  // SU-4/C: the store no longer writes the folder at create — seed the
+  // on-disk copies the pass reconciles, matching each row it was written from.
   const eqChar = await characters.create({ name: "Eq Char", description: "steady", firstMessage: "hello" });
+  await rewriteFolderContent(folder, await dirOf(eqChar.id), eqChar.id, eqChar, {});
 
   const diffChar = await characters.create({ name: "Diff Char", description: "store text", firstMessage: "hi" });
   await rewriteFolderContent(folder, await dirOf(diffChar.id), diffChar.id, diffChar, { description: "folder text" });
@@ -188,6 +191,7 @@ async function buildMainFixture(): Promise<MainFixture> {
   await Bun.write(join(root, CHARS, degenerateId, "profile.md"), "this file is not a VTF profile\n");
 
   const origChar = await characters.create({ name: "Original Keeper", description: "orig", firstMessage: "hey" });
+  await rewriteFolderContent(folder, await dirOf(origChar.id), origChar.id, origChar, {});
   const stOriginal: Record<string, unknown> = {
     spec: "chara_card_v3",
     spec_version: "3.0",
@@ -197,6 +201,7 @@ async function buildMainFixture(): Promise<MainFixture> {
   await content.writeEntity(CHARS, `${await dirOf(origChar.id)}/original`, stOriginal);
 
   const badOrigChar = await characters.create({ name: "Bad Original", description: "badorig", firstMessage: "hey" });
+  await rewriteFolderContent(folder, await dirOf(badOrigChar.id), badOrigChar.id, badOrigChar, {});
   await Bun.write(join(root, CHARS, await dirOf(badOrigChar.id), "original.json"), "{not json");
 
   // Versioned character: root edited between creates so every inactive version
@@ -316,8 +321,11 @@ describe("storage reconcile pass (SU-3)", () => {
     // Exactly the seventeen content fields — no metadata, media or status writes.
     expect(diff.updated_at).toBe(FIXED_NOW);
     expect(diff.status).toBe("active");
-    expect(diff.content_hash).not.toBeNull();
-    expect(diff.has_file_on_disk).toBe(1);
+    // SU-4/C: nothing stamps the folder-tracking columns anymore (the pass
+    // never did; the store stopped at the write stop). The columns themselves
+    // stay until SU-7.
+    expect(diff.content_hash).toBeNull();
+    expect(diff.has_file_on_disk).toBe(0);
     expect(rowOf(rows.characters, ids.eq).description).toBe("steady");
     expect(rowOf(rows.characters, ids.noFolder).description).toBe("gone");
     expect(rowOf(rows.characters, ids.malformed).description).toBe("junk");
@@ -542,6 +550,8 @@ describe("storage reconcile pass (SU-3)", () => {
 
     const charC = await characters.create({ name: "Cached Char", description: "cached desc", firstMessage: "hi" });
     const dirC = (await registry.resolve(charC.id)) as string;
+    // SU-4/C: create writes no folder — seed the disk copy the warm cache traps.
+    await rewriteFolderContent(folder, dirC, charC.id, charC, {});
     const chat = await chats.createChat({ characterId: charC.id, title: "T", promptPresetId: null });
     const sC = await summaries.create({ chatId: chat.id, branchId: chat.activeBranchId, content: "cache body", summarizedFrom: 1, summarizedTo: 5 });
 
