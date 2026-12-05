@@ -107,16 +107,10 @@ export class ScriptStore {
     const row = await this.db.select().from(scripts).where(eq(scripts.id, id)).get();
     if (!row) return null;
 
-    // Lazy migration: generate file if it doesn't exist on disk
-    if (this.content && !row.hasFileOnDisk) {
-      const fileData = this.toFilePayload(row);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.scripts, id, fileData);
-      await this.db.update(scripts)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(scripts.id, id))
-        .run();
-    }
-
+    // SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the text mirror and its lazy
+    // migration are gone — the DB row is the only copy of script text, reads
+    // write nothing, and a leftover scripts/<id>.json on disk never moves the
+    // read (SU-8 moves retired files).
     return this.mapRow(row);
   }
 
@@ -252,16 +246,7 @@ export class ScriptStore {
     // explicit owner list lands as link rows; empty list = unbound script.
     await this.insertScriptLinks(id, data.links ?? []);
 
-    // Dual-write: write canonical JSON file
-    if (this.content) {
-      const fileData = this.toFilePayload(row!);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.scripts, id, fileData);
-      await this.db.update(scripts)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(scripts.id, id))
-        .run();
-    }
-
+    // SU-5/A: no mirror write — the inserted row is the whole script.
     return this.mapRow(row!);
   }
 
@@ -300,16 +285,7 @@ export class ScriptStore {
       .returning();
     if (!row) throw new Error(`Script '${id}' not found after update`);
 
-    // Dual-write: update canonical JSON file
-    if (this.content) {
-      const fileData = this.toFilePayload(row);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.scripts, id, fileData);
-      await this.db.update(scripts)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(scripts.id, id))
-        .run();
-    }
-
+    // SU-5/A: no mirror write — the updated row is the whole script.
     return this.mapRow(row);
   }
 
@@ -330,16 +306,14 @@ export class ScriptStore {
     };
     const [row] = await this.db.update(scripts).set(values).where(eq(scripts.id, id)).returning();
     if (!row) throw new Error(`Script '${id}' not found after scope update`);
-    if (this.content) {
-      const fileData = this.toFilePayload(row);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.scripts, id, fileData);
-      await this.db.update(scripts).set({ contentHash: hash, hasFileOnDisk: 1 }).where(eq(scripts.id, id)).run();
-    }
+    // SU-5/A: no mirror write — the updated row is the whole script.
     return this.mapRow(row);
   }
 
   async delete(id: string): Promise<void> {
-    // Delete file from disk
+    // User-initiated delete: the entity's leftover mirror file goes with it
+    // (delete semantics, not the SU-8 retirement; the file is gone after SU-8
+    // anyway, making this a no-op).
     if (this.content) {
       await this.content.deleteEntity(STORAGE_FOLDERS.scripts, id);
     }
@@ -745,26 +719,6 @@ export class ScriptStore {
       .orderBy(asc(scripts.sortOrder), asc(scripts.name))
       .all();
     return rows.map((r) => this.mapRow(r));
-  }
-
-  // ─── File payload ──────────────────────────────────────────────────────────
-
-  private toFilePayload(row: typeof scripts.$inferSelect): Record<string, unknown> {
-    return {
-      name: row.name,
-      description: row.description,
-      code: row.code,
-      enabled: row.enabled === 1,
-      scriptKind: row.scriptKind,
-      scopeType: row.scopeType,
-      sortOrder: row.sortOrder,
-      // Home owners are links since migration 0107 (columns dropped) — kept
-      // null until the step-2 contract redesign removes the fields.
-      characterId: null,
-      personaId: null,
-      chatId: row.chatId,
-      extensions: JSON.parse(row.extensionsJson),
-    };
   }
 
   // ─── Row mapper ────────────────────────────────────────────────────────────

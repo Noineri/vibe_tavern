@@ -75,23 +75,10 @@ export class PersonaStore {
     if (!row) return null;
     const persona = this.mapRow(row);
 
-    // Lazy migration: copy-forward from a legacy flat file into {id}/persona.json
-    // when one exists, otherwise write fresh from the DB row.
-    if (this.content && !row.hasFileOnDisk) {
-      const migrated = await this.content.migrateFlatToFolder(STORAGE_FOLDERS.personas, id, 'persona');
-      let hash: string;
-      if (migrated) {
-        const copied = await this.content.readEntityFile<unknown>(STORAGE_FOLDERS.personas, id, 'persona');
-        hash = this.content.hashContent(copied);
-      } else {
-        const fileData = this.toFilePayload(row);
-        hash = await this.content.writeEntityFile(STORAGE_FOLDERS.personas, id, 'persona', fileData);
-      }
-      await this.db.update(personas)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(personas.id, id))
-        .run();
-    }
+    // SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the text mirror and its lazy
+    // migration are gone — the DB row is the only copy of persona text, reads
+    // write nothing, and a leftover {id}/persona.json on disk never moves the
+    // read (SU-8 moves retired files).
 
     // Avatar lazy migration (B4): legacy flat avatar → {id}/avatar.{ext}.
     // See CharacterStore.getById for full rationale (copy-forward, null on
@@ -182,16 +169,7 @@ export class PersonaStore {
       })
       .returning();
 
-    // Dual-write: write canonical {id}/persona.json
-    if (this.content) {
-      const fileData = this.toFilePayload(row!);
-      const hash = await this.content.writeEntityFile(STORAGE_FOLDERS.personas, id, 'persona', fileData);
-      await this.db.update(personas)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(personas.id, id))
-        .run();
-    }
-
+    // SU-5/A: no mirror write — the inserted row is the whole persona.
     return this.mapRow(row!);
   }
 
@@ -225,16 +203,7 @@ export class PersonaStore {
       throw new Error(`Persona '${id}' not found after update`);
     }
 
-    // Dual-write: update canonical {id}/persona.json
-    if (this.content) {
-      const fileData = this.toFilePayload(row);
-      const hash = await this.content.writeEntityFile(STORAGE_FOLDERS.personas, id, 'persona', fileData);
-      await this.db.update(personas)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(personas.id, id))
-        .run();
-    }
-
+    // SU-5/A: no mirror write — the updated row is the whole persona.
     return this.mapRow(row);
   }
 
@@ -249,8 +218,10 @@ export class PersonaStore {
       throw new Error('Cannot delete the last persona');
     }
 
-    // Remove the whole per-entity folder ({id}/persona.json, future avatar.*).
-    // Legacy flat {id}.json is left in place (copy-forward; harmless orphan).
+    // Remove the whole per-entity folder — the folder-resident avatars die
+    // with the persona (user-initiated delete; a leftover persona.json from
+    // the mirror era goes with it, which is delete semantics, not the SU-8
+    // retirement). Legacy flat {id}.json is left in place (harmless orphan).
     if (this.content) {
       await this.content.deleteEntityFolder(STORAGE_FOLDERS.personas, id);
     }
@@ -349,17 +320,6 @@ export class PersonaStore {
       avatarAssetId: null,
       defaultForNewChats: true,
     });
-  }
-
-  // ─── File payload ──────────────────────────────────────────────────────────
-
-  private toFilePayload(row: typeof personas.$inferSelect): Record<string, unknown> {
-    return {
-      name: row.name,
-      description: row.description,
-      pronouns: row.pronouns,
-      pronounForms: parsePronounForms(row.pronounFormsJson),
-    };
   }
 
   // ─── Row mapper ────────────────────────────────────────────────────────────

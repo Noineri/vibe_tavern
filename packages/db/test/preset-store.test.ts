@@ -15,7 +15,9 @@ import { describe, test, expect, beforeEach } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { eq, sql } from "drizzle-orm";
 import { createDb } from "../src/db-connection.js";
+import { promptPresets as presetsTable } from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { PresetStore } from "../src/stores/preset-store.js";
@@ -44,6 +46,20 @@ async function createStore() {
   const db = await createDb(":memory:");
   const store = new PresetStore(db, { clock: testClock, idGenerator: testIdGen, content: null });
   return { db, store };
+}
+
+/** Store wired to a real ContentStore on its own mkdtemp root — the fixture
+ *  shape for the mirror-write pins (the dual write was the thing under test;
+ *  since SU-5/A these pins prove the write is gone). */
+async function createMirrorStore() {
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-presetstore-mirror-"));
+  const db = await createDb(":memory:");
+  const store = new PresetStore(db, {
+    clock: testClock,
+    idGenerator: testIdGen,
+    content: new ContentStore({ fileStore: createFileStore(dataRoot) }),
+  });
+  return { dataRoot, db, store };
 }
 
 describe("PresetStore — isDefault designated-default marker", () => {
@@ -299,26 +315,85 @@ describe("PresetStore — reorder + sort_order", () => {
 });
 
 // Storage Unification SU-1 characterization pin: presets READ from the DB;
-// promptPresets/<id>.json is a write-only mirror. Green on arrival by design
+// the DB row wins over any file on disk. Green on arrival by design
 // (pins existing behavior).
 describe("PresetStore — storage-unification characterization (pins today's read)", () => {
   test("pins today's read: rewriting the promptPresets/<id>.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
-    const dataRoot = await mkdtemp(join(tmpdir(), "vt-presetstore-mirror-"));
-    const db = await createDb(":memory:");
-    const store = new PresetStore(db, {
-      clock: testClock,
-      idGenerator: testIdGen,
-      content: new ContentStore({ fileStore: createFileStore(dataRoot) }),
-    });
+    const { dataRoot, store } = await createMirrorStore();
     const created = await store.create({ name: "DB Name", systemPrompt: "db prompt" });
 
-    // Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
-    // getById no longer regenerates it through the lazy-migration gate).
+    // A leftover mirror file written behind the store's back (SU-5/A: the
+    // store itself no longer writes one — the file is here to prove the read
+    // never consults it).
     const mirrorPath = join(dataRoot, STORAGE_FOLDERS.promptPresets, `${created.id}.json`);
     await Bun.write(mirrorPath, JSON.stringify({ name: "Mirror Name", systemPrompt: "mirror prompt" }));
 
     const fetched = await store.getById(created.id);
     expect(fetched?.name).toBe("DB Name");
     expect(fetched?.systemPrompt).toBe("db prompt");
+  });
+});
+
+// Storage Unification SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the DB is the
+// only store for preset text — create/update/duplicate/getById write NO
+// promptPresets/<id>.json, and the hash/flag stamps that tracked the mirror
+// write stay unset (the columns themselves drop in SU-7). Reads do not change.
+describe("PresetStore — storage-unification SU-5/A (no mirror writes)", () => {
+  beforeEach(() => {
+    clockTick = 0;
+    idCounters = new Map();
+  });
+
+  test("create writes no mirror file and stamps nothing", async () => {
+    const { dataRoot, db, store } = await createMirrorStore();
+    const created = await store.create({ name: "Solo", systemPrompt: "keep" });
+
+    expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${created.id}.json`)).exists()).toBe(false);
+    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, created.id)).get();
+    expect(row?.hasFileOnDisk).toBe(0);
+    expect(row?.contentHash).toBeNull();
+  });
+
+  test("duplicate writes no mirror file for the copy", async () => {
+    const { dataRoot, db, store } = await createMirrorStore();
+    const original = await store.create({ name: "Original", systemPrompt: "keep" });
+    const copy = await store.duplicate(original.id);
+
+    expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${copy.id}.json`)).exists()).toBe(false);
+    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, copy.id)).get();
+    expect(row?.hasFileOnDisk).toBe(0);
+    expect(row?.contentHash).toBeNull();
+  });
+
+  test("update writes no mirror file", async () => {
+    const { dataRoot, db, store } = await createMirrorStore();
+    const id = "preset_seed_upd";
+    await db.run(sql`INSERT INTO prompt_presets (id, name, created_at, updated_at)
+      VALUES (${id}, 'Seeded', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+
+    await store.update(id, { name: "Renamed", systemPrompt: "new prompt" });
+    const fetched = await store.getById(id);
+    expect(fetched?.name).toBe("Renamed");
+    expect(fetched?.systemPrompt).toBe("new prompt");
+
+    expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${id}.json`)).exists()).toBe(false);
+    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get();
+    expect(row?.hasFileOnDisk).toBe(0);
+    expect(row?.contentHash).toBeNull();
+  });
+
+  test("getById on a row with has_file_on_disk=0 writes nothing", async () => {
+    const { dataRoot, db, store } = await createMirrorStore();
+    const id = "preset_seed_lazy";
+    await db.run(sql`INSERT INTO prompt_presets (id, name, created_at, updated_at)
+      VALUES (${id}, 'Seeded', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+
+    const fetched = await store.getById(id);
+    expect(fetched?.name).toBe("Seeded");
+
+    expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${id}.json`)).exists()).toBe(false);
+    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get();
+    expect(row?.hasFileOnDisk).toBe(0);
+    expect(row?.contentHash).toBeNull();
   });
 });

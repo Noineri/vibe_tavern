@@ -117,18 +117,10 @@ export class PresetStore {
     const row = await this.db.select().from(promptPresets).where(eq(promptPresets.id, id)).get();
     if (!row) return null;
 
-    // Lazy migration: generate file if it doesn't exist on disk
-    if (this.content && !row.hasFileOnDisk) {
-      const preset = this.mapRow(row);
-      const fileData = this.toFilePayload(preset);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.promptPresets, id, fileData);
-      await this.db.update(promptPresets)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(promptPresets.id, id))
-        .run();
-      return preset;
-    }
-
+    // SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the text mirror and its lazy
+    // migration are gone — the DB row is the only copy of preset text, reads
+    // write nothing, and a leftover promptPresets/<id>.json on disk never
+    // moves the read (SU-8 moves retired files).
     return this.mapRow(row);
   }
 
@@ -182,19 +174,8 @@ export class PresetStore {
       })
       .returning();
 
-    const preset = this.mapRow(row!);
-
-    // Dual-write: write canonical JSON file
-    if (this.content) {
-      const fileData = this.toFilePayload(preset);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.promptPresets, id, fileData);
-      await this.db.update(promptPresets)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(promptPresets.id, id))
-        .run();
-    }
-
-    return preset;
+    // SU-5/A: no mirror write — the inserted row is the whole preset.
+    return this.mapRow(row!);
   }
 
   async update(id: string, data: UpdatePresetData): Promise<PromptPreset> {
@@ -234,23 +215,14 @@ export class PresetStore {
       throw new Error(`Preset '${id}' not found after update`);
     }
 
-    const preset = this.mapRow(row);
-
-    // Dual-write: update canonical JSON file
-    if (this.content) {
-      const fileData = this.toFilePayload(preset);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.promptPresets, id, fileData);
-      await this.db.update(promptPresets)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(promptPresets.id, id))
-        .run();
-    }
-
-    return preset;
+    // SU-5/A: no mirror write — the updated row is the whole preset.
+    return this.mapRow(row);
   }
 
   async delete(id: string): Promise<void> {
-    // Delete file from disk
+    // User-initiated delete: the entity's leftover mirror file goes with it
+    // (delete semantics, not the SU-8 retirement; the file is gone after SU-8
+    // anyway, making this a no-op).
     if (this.content) {
       await this.content.deleteEntity(STORAGE_FOLDERS.promptPresets, id);
     }
@@ -369,19 +341,8 @@ export class PresetStore {
       })
       .returning();
 
-    const preset = this.mapRow(row!);
-
-    // Dual-write: write canonical JSON file for duplicate
-    if (this.content) {
-      const fileData = this.toFilePayload(preset);
-      const hash = await this.content.writeEntity(STORAGE_FOLDERS.promptPresets, newId, fileData);
-      await this.db.update(promptPresets)
-        .set({ contentHash: hash, hasFileOnDisk: 1 })
-        .where(eq(promptPresets.id, newId))
-        .run();
-    }
-
-    return preset;
+    // SU-5/A: no mirror write — the inserted row is the whole preset.
+    return this.mapRow(row!);
   }
 
   async reorder(updates: Array<{ id: string; sortOrder: number }>): Promise<PromptPreset[]> {
@@ -437,33 +398,6 @@ export class PresetStore {
       mergeConsecutiveRoles: false,
       isDefault: true,
     });
-  }
-
-  // ─── File payload ──────────────────────────────────────────────────────────
-
-  private toFilePayload(preset: PromptPreset): Record<string, unknown> {
-    return {
-      name: preset.name,
-      systemPrompt: preset.systemPrompt,
-      postHistoryInstructions: preset.postHistoryInstructions,
-      assistantPrefix: preset.assistantPrefix,
-      authorsNote: preset.authorsNote,
-      authorsNoteDepth: preset.authorsNoteDepth,
-      authorsNotePosition: preset.authorsNotePosition,
-      authorsNoteRole: preset.authorsNoteRole,
-      summaryPrompt: preset.summaryPrompt,
-      toolsPrompt: preset.toolsPrompt,
-      nsfwPrompt: preset.nsfwPrompt,
-      enhanceDefinitionsPrompt: preset.enhanceDefinitionsPrompt,
-      scriptAiSystemPrompt: preset.scriptAiSystemPrompt,
-      aiAssistantPrompts: preset.aiAssistantPrompts,
-      customInjections: preset.customInjections,
-      promptOrder: preset.promptOrder,
-      generationFormat: preset.generationFormat,
-      advancedMode: preset.advancedMode,
-      mergeConsecutiveRoles: preset.mergeConsecutiveRoles,
-      perSendPrefillEnabled: preset.perSendPrefillEnabled,
-    };
   }
 
   // ─── Row mapper ────────────────────────────────────────────────────────────

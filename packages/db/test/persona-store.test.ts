@@ -26,26 +26,33 @@ async function setup() {
 }
 
 describe("PersonaStore folder storage (B2)", () => {
-	test("create writes {id}/persona.json (no flat file)", async () => {
-		const { dataRoot, store } = await setup();
+	// Storage Unification SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the DB is
+	// the only store for persona text — create/update/getById write NO mirror
+	// file, and the hash/flag stamps that tracked the mirror write stay unset
+	// (the columns themselves drop in SU-7).
+	test("create persists the persona and writes no file (no {id}/persona.json, no flat {id}.json)", async () => {
+		const { dataRoot, db, store } = await setup();
 		const persona = await store.create({ name: "Alex", description: "traveler", pronouns: "they/them" });
 
-		const raw = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, persona.id, "persona.json")).text());
-		expect(raw).toEqual({ name: "Alex", description: "traveler", pronouns: "they/them", pronounForms: null });
+		// The row is what the app shows.
+		const read = await store.getById(persona.id);
+		expect(read?.name).toBe("Alex");
+		expect(read?.description).toBe("traveler");
+		expect(read?.pronouns).toBe("they/them");
 
-		// NO new flat {id}.json created
-		const dirFiles = await readdir(join(dataRoot, PERSONAS));
-		expect(dirFiles.some((f) => f === `${persona.id}.json`)).toBe(false);
+		// No folder-resident mirror, no flat mirror.
+		expect(await Bun.file(join(dataRoot, PERSONAS, persona.id, "persona.json")).exists()).toBe(false);
+		expect(await Bun.file(join(dataRoot, PERSONAS, `${persona.id}.json`)).exists()).toBe(false);
+
+		// Nothing stamped the write that no longer happens.
+		const row = await db.select().from(personasTable).where(eq(personasTable.id, persona.id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
 	});
 
 	test("getById is idempotent", async () => {
-		const { dataRoot, db, store } = await setup();
+		const { db, store } = await setup();
 		const created = await store.create({ name: "Alex" });
-		const personaDir = join(dataRoot, PERSONAS, created.id);
-		const filePath = join(personaDir, "persona.json");
-		const beforeDisk = await Bun.file(filePath).text();
-		const beforeDirEntries = (await readdir(personaDir)).sort();
-		const beforeRootEntries = (await readdir(join(dataRoot, PERSONAS))).sort();
 		const beforeDbRow = await db.select().from(personasTable).where(eq(personasTable.id, created.id)).get();
 
 		const firstRead = await store.getById(created.id);
@@ -53,19 +60,26 @@ describe("PersonaStore folder storage (B2)", () => {
 		expect(firstRead).toEqual(created);
 		expect(secondRead).toEqual(created);
 
-		expect(await Bun.file(filePath).text()).toBe(beforeDisk);
-		expect((await readdir(personaDir)).sort()).toEqual(beforeDirEntries);
-		expect((await readdir(join(dataRoot, PERSONAS))).sort()).toEqual(beforeRootEntries);
+		// Reads write nothing: the row is byte-stable across the reads.
 		expect(await db.select().from(personasTable).where(eq(personasTable.id, created.id)).get()).toEqual(beforeDbRow);
 	});
 
-	test("update rewrites {id}/persona.json", async () => {
-		const { dataRoot, store } = await setup();
-		const persona = await store.create({ name: "Alex" });
-		await store.update(persona.id, { name: "Alex 2", description: "updated" });
+	test("update persists through the DB and writes no file", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "persona_update_1";
+		await db.run(sql`INSERT INTO personas (id, name, description, pronouns, default_for_new_chats, created_at, updated_at)
+			VALUES (${id}, ${"Alex"}, '', NULL, 0, ${fixedClock.now()}, ${fixedClock.now()})`);
 
-		const raw = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, persona.id, "persona.json")).text());
-		expect(raw).toEqual({ name: "Alex 2", description: "updated", pronouns: null, pronounForms: null });
+		await store.update(id, { name: "Alex 2", description: "updated" });
+
+		const read = await store.getById(id);
+		expect(read?.name).toBe("Alex 2");
+		expect(read?.description).toBe("updated");
+
+		expect(await Bun.file(join(dataRoot, PERSONAS, id, "persona.json")).exists()).toBe(false);
+		const row = await db.select().from(personasTable).where(eq(personasTable.id, id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
 	});
 
 	test("pronounForms round-trips via create/update (custom case)", async () => {
@@ -73,19 +87,19 @@ describe("PersonaStore folder storage (B2)", () => {
 		const forms = { subjective: "ze", objective: "zir", possessive: "zir", possessivePronoun: "zirs", reflexive: "zirself" };
 		const created = await store.create({ name: "Neopronoun", pronouns: "custom", pronounForms: forms });
 
-		// create persists to DB row (parsed back by getById) and to the canonical file.
+		// create persists to the DB row (parsed back by getById).
 		const fetched = await store.getById(created.id);
 		expect(fetched?.pronounForms).toEqual(forms);
 		expect(fetched?.pronouns).toBe("custom");
-		const fileRaw = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, created.id, "persona.json")).text());
-		expect(fileRaw.pronounForms).toEqual(forms);
 
 		// update clears pronounForms when set to null (preset switch back).
 		const updated = await store.update(created.id, { pronouns: "she/her", pronounForms: null });
 		expect(updated.pronounForms).toBeNull();
 		expect(updated.pronouns).toBe("she/her");
-		const fileAfter = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, created.id, "persona.json")).text());
-		expect(fileAfter.pronounForms).toBeNull();
+		expect((await store.getById(created.id))?.pronounForms).toBeNull();
+
+		// SU-5/A: neither write produced a mirror file.
+		expect(await Bun.file(join(dataRoot, PERSONAS, created.id, "persona.json")).exists()).toBe(false);
 	});
 
 	test("delete removes the DB row and the {id}/ folder", async () => {
@@ -108,37 +122,37 @@ describe("PersonaStore folder storage (B2)", () => {
 		expect(await store.getById(only.id)).not.toBeNull();
 	});
 
-	test("lazy migration: getById on a legacy flat {id}.json copies it to {id}/persona.json and leaves the source", async () => {
+	test("getById on a legacy row (has_file_on_disk=0, flat {id}.json on disk) reads the DB and writes nothing", async () => {
 		const { dataRoot, db, content, store } = await setup();
 		const id = "persona_legacy_1";
 		await db.run(sql`INSERT INTO personas (id, name, description, pronouns, default_for_new_chats, has_file_on_disk, created_at, updated_at)
 			VALUES (${id}, ${"Legacy User"}, ${"old desc"}, ${"she/her"}, 0, 0, ${fixedClock.now()}, ${fixedClock.now()})`);
-		// legacy flat file (persona has no slug → {id}.json)
-		await content.writeEntity(PERSONAS, id, { name: "Legacy User", description: "old desc", pronouns: "she/her" });
+		// Leftover flat mirror from the dual-write era, disagreeing with the row
+		// (personas' file copy is write-only — the row is what the app shows).
+		await content.writeEntity(PERSONAS, id, { name: "Legacy File", description: "file desc", pronouns: "she/her" });
 		const legacyPath = join(dataRoot, PERSONAS, `${id}.json`);
 
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Legacy User");
+		expect(fetched?.description).toBe("old desc");
 
-		// {id}/persona.json exists with copied content
-		const raw = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, id, "persona.json")).text());
-		expect(raw.description).toBe("old desc");
-
-		// legacy flat file still on disk (copy-forward)
+		// SU-5/A: reads write nothing — no {id}/persona.json is created from the
+		// leftover flat file, and the flat file itself is left in place (SU-8 moves it).
+		expect(await Bun.file(join(dataRoot, PERSONAS, id, "persona.json")).exists()).toBe(false);
 		const stillThere = await Bun.file(legacyPath).text().then(() => true).catch(() => false);
 		expect(stillThere).toBe(true);
 
-		// DB stamped
+		// Nothing stamped the write that no longer happens.
 		const row = db
 			.select({ h: personasTable.hasFileOnDisk, ch: personasTable.contentHash })
 			.from(personasTable)
 			.where(eq(personasTable.id, id))
 			.get();
-		expect(row?.h).toBe(1);
-		expect(row?.ch).not.toBeNull();
+		expect(row?.h).toBe(0);
+		expect(row?.ch).toBeNull();
 	});
 
-	test("lazy migration: no legacy source + hasFileOnDisk=0 writes fresh from the DB row", async () => {
+	test("getById on an orphan row (has_file_on_disk=0, no files) reads the DB and writes nothing", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "persona_orphan_1";
 		await db.run(sql`INSERT INTO personas (id, name, description, pronouns, default_for_new_chats, has_file_on_disk, created_at, updated_at)
@@ -146,8 +160,16 @@ describe("PersonaStore folder storage (B2)", () => {
 
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Orphan User");
-		const raw = JSON.parse(await Bun.file(join(dataRoot, PERSONAS, id, "persona.json")).text());
-		expect(raw.name).toBe("Orphan User");
+
+		// SU-5/A: no mirror is regenerated from the row.
+		expect(await Bun.file(join(dataRoot, PERSONAS, id, "persona.json")).exists()).toBe(false);
+		const row = db
+			.select({ h: personasTable.hasFileOnDisk, ch: personasTable.contentHash })
+			.from(personasTable)
+			.where(eq(personasTable.id, id))
+			.get();
+		expect(row?.h).toBe(0);
+		expect(row?.ch).toBeNull();
 	});
 
 	// ── B3: avatarExt plumbing ────────────────────────────────────────────
@@ -213,13 +235,14 @@ describe("PersonaStore folder storage (B2)", () => {
 	});
 
 	// Storage Unification SU-1 characterization pin: personas READ from the DB;
-	// {id}/persona.json is a write-only mirror. Green on arrival by design.
+	// the DB row wins over any file on disk. Green on arrival by design.
 	test("pins today's read: rewriting the {id}/persona.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
 		const { dataRoot, store } = await setup();
 		const created = await store.create({ name: "Alex", description: "db description" });
 
-		// Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
-		// getById no longer touches the file through the lazy-migration gate).
+		// A leftover mirror file written behind the store's back (SU-5/A: the
+		// store itself no longer writes one — the file is here to prove the read
+		// never consults it).
 		const mirrorPath = join(dataRoot, PERSONAS, created.id, "persona.json");
 		await Bun.write(
 			mirrorPath,

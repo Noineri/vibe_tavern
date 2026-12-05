@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 import { createDb } from "../src/db-connection.js";
-import { scriptLinks } from "../src/db-schema.js";
+import { scriptLinks, scripts as scriptsTable } from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { ScriptStore } from "../src/stores/script-store.js";
@@ -382,35 +382,96 @@ describe("ScriptStore.listDiceScriptsByIds (chat-local override, fix 1)", () => 
 	});
 });
 
-// ─── DICE-B2: file-payload parity ───────────────────────────────────────────
+// ─── DICE-B2: content parity (same boundary, DB-only since SU-5/A) ──────────
 //
-// scriptKind IS canonical content (it round-trips through the file so a re-
-// import preserves the kind). creationIntentId is an operational idempotency
-// key — it must NOT appear in the file payload (it is not mutable script
-// content). This is the parity guard for the dual-write projection.
+// scriptKind IS canonical content — it round-trips through the store's reads
+// (through the file mirror until SU-5/A removed it). creationIntentId is an
+// operational idempotency key, not mutable script content: it reads back but
+// is never updatable. The parity guard now pins the DB boundary.
 
-describe("ScriptStore file-payload parity (DICE-B2)", () => {
-	test("scriptKind 'dice' is written to the canonical file payload", async () => {
-		const { store, content } = await setup();
+describe("ScriptStore content parity (DICE-B2, DB-only since SU-5/A)", () => {
+	test("scriptKind 'dice' round-trips through create and getById (canonical content)", async () => {
+		const { store } = await setup();
 		const s = await store.create({ name: "Fate", scopeType: "global", scriptKind: "dice" });
-		const payload = await content.readEntity(STORAGE_FOLDERS.scripts, s.id);
-		expect(payload).not.toBeNull();
-		expect((payload as Record<string, unknown>).scriptKind).toBe("dice");
+		expect((await store.getById(s.id))?.scriptKind).toBe("dice");
 	});
 
-	test("creationIntentId is NOT written to the file payload (operational, not content)", async () => {
-		const { store, content } = await setup();
+	test("creationIntentId round-trips on reads but is never updatable (operational, not content)", async () => {
+		const { store } = await setup();
 		const s = await store.create({ name: "Fate", scopeType: "global", scriptKind: "dice", creationIntentId: "intent_1" });
-		const payload = (await content.readEntity(STORAGE_FOLDERS.scripts, s.id)) as Record<string, unknown>;
-		expect("creationIntentId" in payload).toBe(false);
-		expect(payload.scriptKind).toBe("dice");
+		expect((await store.getById(s.id))?.creationIntentId).toBe("intent_1");
+		// An update carrying the key cannot move it (update never maps it).
+		await store.update(s.id, { creationIntentId: "intent_2" });
+		expect((await store.getById(s.id))?.creationIntentId).toBe("intent_1");
 	});
 
-	test("a prompt script's file payload carries scriptKind: 'prompt'", async () => {
-		const { store, content } = await setup();
+	test("a script created without scriptKind reads back 'prompt'", async () => {
+		const { store } = await setup();
 		const s = await store.create({ name: "legacy", scopeType: "global" });
-		const payload = (await content.readEntity(STORAGE_FOLDERS.scripts, s.id)) as Record<string, unknown>;
-		expect(payload.scriptKind).toBe("prompt");
+		expect((await store.getById(s.id))?.scriptKind).toBe("prompt");
+	});
+});
+
+// ─── Storage Unification SU-5/A: no mirror writes ───────────────────────────
+//
+// The DB is the only store for script text. create/update/setScope/getById
+// write NO scripts/<id>.json, and the hash/flag stamps that tracked the
+// mirror write stay unset (the columns themselves drop in SU-7). Reads do
+// not change.
+describe("ScriptStore storage-unification (SU-5/A): no mirror writes", () => {
+	test("create writes no mirror file and stamps nothing", async () => {
+		const { dataRoot, db, store } = await setup();
+		const s = await store.create({ name: "Fate", scopeType: "global", scriptKind: "dice" });
+
+		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${s.id}.json`)).exists()).toBe(false);
+		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, s.id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
+	});
+
+	test("update writes no mirror file", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "script_seed_upd";
+		await db.run(sql`INSERT INTO scripts (id, name, created_at, updated_at)
+			VALUES (${id}, 'Seeded', '2026-01-01', '2026-01-01')`);
+
+		await store.update(id, { name: "Renamed", code: "// new" });
+		expect((await store.getById(id))?.name).toBe("Renamed");
+
+		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
+		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
+	});
+
+	test("setScope writes no mirror file", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "script_seed_scope";
+		await db.run(sql`INSERT INTO scripts (id, name, created_at, updated_at)
+			VALUES (${id}, 'Seeded', '2026-01-01', '2026-01-01')`);
+
+		await store.setScope(id, "global", null);
+		expect((await store.getById(id))?.scopeType).toBe("global");
+
+		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
+		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
+	});
+
+	test("getById on a row with has_file_on_disk=0 writes nothing", async () => {
+		const { dataRoot, db, store } = await setup();
+		const id = "script_seed_lazy";
+		await db.run(sql`INSERT INTO scripts (id, name, created_at, updated_at)
+			VALUES (${id}, 'Seeded', '2026-01-01', '2026-01-01')`);
+
+		const fetched = await store.getById(id);
+		expect(fetched?.name).toBe("Seeded");
+
+		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
+		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
+		expect(row?.hasFileOnDisk).toBe(0);
+		expect(row?.contentHash).toBeNull();
 	});
 });
 
@@ -584,23 +645,24 @@ describe("ScriptStore origin + first-enable trust (SS-2)", () => {
 		expect(enabled.firstEnabledAt).toBeNull();
 	});
 
-	test("origin/firstEnabledAt are DB-only metadata — not in the canonical file payload", async () => {
-		const { store, content } = await setup();
+	test("origin/firstEnabledAt are DB-only metadata served by the store reads", async () => {
+		const { store } = await setup();
 		const s = await store.create({ name: "imp", scopeType: "global", origin: "imported", enabled: false });
 		await store.update(s.id, { enabled: true });
-		const payload = (await content.readEntity(STORAGE_FOLDERS.scripts, s.id)) as Record<string, unknown>;
-		expect("origin" in payload).toBe(false);
-		expect("firstEnabledAt" in payload).toBe(false);
+		const fetched = await store.getById(s.id);
+		expect(fetched?.origin).toBe("imported");
+		expect(fetched?.firstEnabledAt).not.toBeNull();
 	});
 
 	// Storage Unification SU-1 characterization pin: scripts READ from the DB;
-	// scripts/<id>.json is a write-only mirror. Green on arrival by design.
+	// the DB row wins over any file on disk. Green on arrival by design.
 	test("pins today's read: rewriting the scripts/<id>.json mirror behind the store's back does not move getById (the DB row wins)", async () => {
 		const { dataRoot, store } = await setup();
 		const created = await store.create({ name: "DB Name", scopeType: "global", enabled: true });
 
-		// Overwrite the mirror file directly (create stamped hasFileOnDisk=1, so
-		// getById no longer regenerates it through the lazy-migration gate).
+		// A leftover mirror file written behind the store's back (SU-5/A: the
+		// store itself no longer writes one — the file is here to prove the read
+		// never consults it).
 		const mirrorPath = join(dataRoot, STORAGE_FOLDERS.scripts, `${created.id}.json`);
 		await Bun.write(mirrorPath, JSON.stringify({ name: "Mirror Name", scopeType: "chat" }));
 

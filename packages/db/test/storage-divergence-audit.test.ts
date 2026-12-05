@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 
 import { createDb } from "../src/db-connection.js";
-import { characters as charactersTable } from "../src/db-schema.js";
+import { characters as charactersTable, personas as personasTable } from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { CharacterStore } from "../src/stores/character-store.js";
@@ -148,7 +148,21 @@ async function buildFixture(): Promise<Fixture> {
 	await mkdir(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
 
 	// ── Mirrored stores: persona equal, lorebook differs ─────────────────────
+	// SU-5/A: personas.create no longer writes the mirror or stamps the hash —
+	// seed the equal-class mirror (file + content_hash stamp) directly, the
+	// exact on-disk/row shape the dual-write era's create produced.
 	const eqPersona = await personas.create({ name: "Mirror Keeper", description: "db desc" });
+	const eqFileData = { name: "Mirror Keeper", description: "db desc", pronouns: null, pronounForms: null };
+	await mkdir(join(dataRoot, STORAGE_FOLDERS.personas, eqPersona.id), { recursive: true });
+	await Bun.write(
+		join(dataRoot, STORAGE_FOLDERS.personas, eqPersona.id, "persona.json"),
+		JSON.stringify(eqFileData),
+	);
+	await db
+		.update(personasTable)
+		.set({ contentHash: content.hashContent(eqFileData) })
+		.where(eq(personasTable.id, eqPersona.id))
+		.run();
 	const diffLorebook = await lorebooks.createLorebook({ name: "LB", scopeType: "global" });
 	await Bun.write(
 		join(dataRoot, STORAGE_FOLDERS.lorebooks, `${diffLorebook.id}.json`),
