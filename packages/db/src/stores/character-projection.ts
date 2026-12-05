@@ -156,6 +156,41 @@ export function toVtfContent(char: Character): VtfCharacterContent {
 }
 
 /**
+ * The row-column values for a CONTENT-field write over exactly the seventeen
+ * `VTF_CONTENT_OVERRIDE_FIELDS` — the one projection for pushing a version
+ * document (a {@link VtfCharacterContent} merged into the current row) into the
+ * `characters` row. Consumers: the version switch's active-character
+ * materialization (`VersionStore.setActive` — SU-4/A transitional: the document
+ * comes from the restored root folder; SU-4v re-sources it from
+ * `character_versions.content_json`) and the SU-3 reconcile pass, whose raw-SQL
+ * `updateCharacterContent` statement writes the same seventeen columns (to be
+ * converged on this helper). Media, status, timestamps and the folder hash/flag
+ * stamps are deliberately absent — a content materialization is not a user edit
+ * and does not churn `updatedAt` (the read overlay never touched the row either).
+ */
+export function characterRowContentValues(merged: Character): Partial<typeof characters.$inferInsert> {
+  return {
+    name: merged.name,
+    description: merged.description,
+    personalitySummary: merged.personalitySummary,
+    defaultScenario: merged.defaultScenario,
+    firstMessage: merged.firstMessage,
+    mesExample: merged.mesExample,
+    mesExampleMode: merged.mesExampleMode,
+    mesExampleDepth: merged.mesExampleDepth,
+    alternateGreetingsJson: JSON.stringify(merged.alternateGreetings),
+    postHistoryInstructions: merged.postHistoryInstructions,
+    creatorNotes: merged.creatorNotes,
+    depthPrompt: merged.depthPrompt,
+    depthPromptDepth: merged.depthPromptDepth,
+    depthPromptRole: merged.depthPromptRole,
+    systemPrompt: merged.systemPrompt,
+    tagsJson: JSON.stringify(merged.tags),
+    extensionsJson: JSON.stringify(merged.extensions),
+  };
+}
+
+/**
  * `equal` on a field means the same content. The app's own write paths leave '' in a
  * row for an unused text field, while the VTF reader answers null for an absent
  * section or key — both are «nothing here», not a divergence (on the owner's data,

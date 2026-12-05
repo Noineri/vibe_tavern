@@ -11,7 +11,10 @@ import { createFileStore, STORAGE_FOLDERS, type FileStore } from "../src/file-st
 import { CharacterStore, type Character, type CreateCharacterData } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
 import { CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
+import { toVtfContent } from "../src/stores/character-projection.js";
+import { reconcileStorageIntoDb, type StorageReconcileStats } from "../src/storage-reconcile.js";
 import { parseProfileMd } from "../src/vtf/profile-md.js";
+import { profileFromCharacter, serializeProfileMd } from "../src/vtf/index.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
 
 const CHARS = STORAGE_FOLDERS.characters;
@@ -393,7 +396,12 @@ describe("CharacterStore folder storage (B1)", () => {
 		});
 
 		const after = await store.getById(created.id);
-		expect(after?.personalitySummary).toBeNull();
+		// SU-4/A: the row is the truth — the cleared field reads back as the empty
+		// string the update wrote (the old read path normalized "" to null through
+		// the folder parse; that normalization was a file side-effect and is gone
+		// with the overlay). Either representation renders as an empty field —
+		// what matters here is that the PREVIOUS value does not resurrect.
+		expect(after?.personalitySummary).toBe("");
 		// The stash key must not linger in the extensions blob returned to callers.
 		expect(after?.extensions["vt_personality_summary"]).toBeUndefined();
 	});
@@ -450,14 +458,17 @@ describe("CharacterStore — characterization (refactor safety net + coverage)",
 	// These pin behavior of the surfaces steps 3–4 will move. If any breaks when FS
 	// logic moves into CharacterFolder, a behavior drifted.
 
-	test("applyVtfContentOverride: when profile.md exists, the VTF folder overrides the DB row (VTF is source of truth)", async () => {
+	test("getById returns the row when the folder's text disagrees (SU-4/A: the VTF overlay is gone, the row is what the application shows)", async () => {
 		const { db, store } = await setup();
 		const created = await store.create({ name: "Aria", description: "vtf desc" });
 		// Mutate the DB row directly, bypassing the store so the VTF folder is untouched.
 		await db.run(sql`UPDATE characters SET description = ${"db desc"} WHERE id = ${created.id}`);
 		const fetched = await store.getById(created.id);
-		// profile.md present → VTF folder wins over the DB row.
-		expect(fetched?.description).toBe("vtf desc");
+		// SU-4/A: the row is what the application shows. A diverging folder no
+		// longer overrides it — SU-3's reconcile pass landed the folder's text in
+		// the row at the install's first start, and folder-side drift after that
+		// pass is invisible to the read.
+		expect(fetched?.description).toBe("db desc");
 	});
 
 	test("applyVtfContentOverride: when profile.md is absent, the DB row wins (fallback)", async () => {
@@ -1159,21 +1170,24 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 	});
 });
 
-// Storage Unification SU-1 characterization pins: what getById / listAll /
-// search SHOW today through the VTF overlay. Each pin is green on arrival by
-// design — it pins existing behavior (Waves 3–4 of the storage plan must keep
-// every value asserted here identical while the file side moves). Folder files
-// that must exist WITHOUT the store knowing (malformed / partial folders) are
-// written straight to disk with Bun.write, so the ContentStore text cache
+// Storage Unification SU-4/A pins: the character ROW is what the application
+// shows — getById no longer overlays the VTF folder. Every fixture here has
+// gone through the SU-3 reconcile pass first (the state an install is in once
+// the storage code runs its first start: the pass copied each parsing folder's
+// content into the row). On such a fixture the switch is invisible: the values
+// getById showed while the folder won are the values the reconciled row holds.
+// Folder files that must exist WITHOUT the store knowing (malformed / partial
+// folders, post-pass drift) are written straight to disk or through
+// CharacterFolder behind the store's back, so the ContentStore text cache
 // stays cold and the reads hit the real files.
-describe("CharacterStore — storage-unification characterization (pins today's reads)", () => {
+describe("CharacterStore — storage-unification pins (SU-4/A: the character row is what the application shows)", () => {
 	/** Seed a fully-populated character row directly in the DB (hasFileOnDisk=1, steady state). */
 	async function insertFullContentRow(db: Awaited<ReturnType<typeof setup>>["db"], id: string): Promise<void> {
 		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, default_scenario, first_message, mes_example, mes_example_mode, mes_example_depth, alternate_greetings_json, post_history_instructions, creator_notes, depth_prompt, depth_prompt_depth, depth_prompt_role, system_prompt, tags_json, extensions_json, has_file_on_disk, created_at, updated_at)
 			VALUES (${id}, ${"Row Name"}, ${"row description"}, ${"row personality"}, ${"row scenario"}, ${"row first message"}, ${"row examples"}, ${"once"}, 9, ${JSON.stringify(["row alt"])}, ${"row post-history"}, ${"row notes"}, ${"row depth prompt"}, 8, ${"system"}, ${"row system prompt"}, ${JSON.stringify(["row-tag"])}, ${JSON.stringify({ rowOnly: "keep" })}, 1, ${fixedClock.now()}, ${fixedClock.now()})`);
 	}
 
-	/** Assert the character shows exactly the seeded row's content (the DB-wins shape). */
+	/** Assert the character shows exactly the seeded row's content (the row is what is shown). */
 	function expectRowContent(fetched: Character | null, id: string): void {
 		expect(fetched?.id).toBe(id);
 		expect(fetched?.name).toBe("Row Name");
@@ -1195,8 +1209,15 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		expect(fetched?.extensions).toEqual({ rowOnly: "keep" });
 	}
 
-	test("pins today's read: a VTF folder that disagrees with the row in EVERY overridden content field wins on getById", async () => {
-		const { db, store } = await setup();
+	/** Run the SU-3 reconcile pass on the fixture. Each test owns a fresh fixture DB, so the pass must run exactly once — a null stats means the completion marker was already present, which is a fixture bug. */
+	async function runReconcile(dataRoot: string, db: Awaited<ReturnType<typeof setup>>["db"]): Promise<StorageReconcileStats> {
+		const stats = await reconcileStorageIntoDb({ sqlite: db.$client, dataDir: dataRoot });
+		if (!stats) throw new Error("fixture error: the reconcile pass did not run (completion marker already present)");
+		return stats;
+	}
+
+	test("after the reconcile pass, a character whose folder disagreed with the row shows the former folder's text on getById", async () => {
+		const { dataRoot, db, store } = await setup();
 		const created = await store.create({
 			name: "Folder Name",
 			description: "folder description",
@@ -1237,8 +1258,13 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 			extensions_json = ${JSON.stringify({ rowOnly: "keep", creator: "row creator", character_version: "0.1" })}
 			WHERE id = ${created.id}`);
 
-		// mergeVtfContent overrides every one of these fields from the folder —
-		// each value shown is the FOLDER's, the row's disagreeing values vanish.
+		// SU-3: the parsing folder wins — its content is written over the row's
+		// seventeen content fields, so the row now HOLDS the former folder's text.
+		const stats = await runReconcile(dataRoot, db);
+		expect(stats.characters.written).toBe(1);
+
+		// SU-4/A: getById returns the row — the same values the folder's overlay
+		// showed before the switch. Nothing the application shows moves.
 		const fetched = await store.getById(created.id);
 		expect(fetched?.name).toBe("Folder Name");
 		expect(fetched?.description).toBe("folder description");
@@ -1259,22 +1285,24 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		expect(fetched?.extensions).toEqual({ creator: "folder creator", character_version: "9.9", folderOnly: "keep" });
 	});
 
-	test("pins today's read: a row with no folder on disk shows the row's content in every field on getById", async () => {
-		const { db, store } = await setup();
+	test("after the reconcile pass, a row with no folder on disk shows the row's content in every field on getById", async () => {
+		const { dataRoot, db, store } = await setup();
 		const id = "char_nofolder_pin";
 		await insertFullContentRow(db, id);
 
-		// No folder exists → readVtfOverride returns null → the row wins.
+		// No folder exists → the pass counts the row `noFolder` and leaves it as-is.
+		const stats = await runReconcile(dataRoot, db);
+		expect(stats.characters.noFolder).toBe(1);
+
 		expectRowContent(await store.getById(id), id);
 	});
 
-	test("pins today's read: a folder without a readable profile.md leaves the row's content on getById (the row wins)", async () => {
+	test("after the reconcile pass, a folder without a readable profile.md never overrides — getById shows the row and the folder's other files are not read", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "char_noprofile_pin";
 		await insertFullContentRow(db, id);
 		// The folder exists — instructions.json (readable!), extensions.json,
-		// greetings/ — but profile.md is missing, so readVtfOverride's fast
-		// path bails before any of them is read.
+		// greetings/ — but profile.md is missing.
 		const dir = join(dataRoot, CHARS, id);
 		await mkdir(dir, { recursive: true });
 		await Bun.write(join(dir, "instructions.json"), JSON.stringify({ system_prompt: "folder system prompt" }));
@@ -1282,13 +1310,18 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		await mkdir(join(dir, "greetings"), { recursive: true });
 		await Bun.write(join(dir, "greetings", "_index.yaml"), "");
 
+		// The pass counts it `noFolder` (no `profile.md` → no importable copy).
+		const stats = await runReconcile(dataRoot, db);
+		expect(stats.characters.noFolder).toBe(1);
+
+		// SU-4/A reads no folder file at all: the row wins, and the folder's
+		// readable instructions.json does NOT leak in either.
 		const fetched = await store.getById(id);
 		expectRowContent(fetched, id);
-		// The folder's readable instructions.json does NOT leak in either.
 		expect(fetched?.systemPrompt).toBe("row system prompt");
 	});
 
-	test("pins today's read: a malformed profile.md parses leniently into DEGENERATE content (empty name and empty first message) that silently overrides the row on getById", async () => {
+	test("a malformed profile.md (a degenerate parse) no longer overrides the row on getById — the plan: a file that exists but does not parse never overwrites the database", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "char_badprofile_pin";
 		await insertFullContentRow(db, id);
@@ -1297,38 +1330,50 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		await mkdir(dir, { recursive: true });
 		await Bun.write(join(dir, "profile.md"), "this file is not a VTF profile\n");
 
-		// The readers never throw: the parse yields defaults, and because the
-		// override is non-null the DEGENERATE content replaces the row's values.
-		// This is exactly the class the SU-1 divergence audit counts as
-		// `degenerate` — pinned here so Waves 3–4 keep it visible until the
-		// overlay is removed.
+		// SU-3 reconciled the install with this folder counted `degenerate`: the
+		// row stands and the path is reported (the SU-8 file move will leave it
+		// alone too). This pin CHANGES the behavior SU-1 pinned — the plan's
+		// constraint decides, not the old lenient override.
+		const stats = await runReconcile(dataRoot, db);
+		expect(stats.characters.written).toBe(0);
+		expect(stats.unresolved).toEqual([{ path: `characters/${id}`, reason: "degenerate" }]);
+
+		// SU-4/A: the degenerate parse overrides nothing — the row is what the
+		// application shows, in every field.
 		const fetched = await store.getById(id);
-		expect(fetched?.name).toBe("");
-		expect(fetched?.description).toBe("");
-		expect(fetched?.firstMessage).toBe("");
-		expect(fetched?.personalitySummary).toBeNull();
-		expect(fetched?.defaultScenario).toBeNull();
-		expect(fetched?.mesExample).toBeNull();
-		expect(fetched?.mesExampleMode).toBe("always");
-		expect(fetched?.mesExampleDepth).toBe(4);
-		expect(fetched?.alternateGreetings).toEqual([]);
-		expect(fetched?.postHistoryInstructions).toBeNull();
-		expect(fetched?.creatorNotes).toBeNull();
-		expect(fetched?.depthPrompt).toBeNull();
-		expect(fetched?.depthPromptDepth).toBeNull();
-		expect(fetched?.depthPromptRole).toBeNull();
-		expect(fetched?.systemPrompt).toBeNull();
-		expect(fetched?.tags).toEqual([]);
-		expect(fetched?.extensions).toEqual({});
-		// Non-content fields still come from the row.
-		expect(fetched?.id).toBe(id);
+		expectRowContent(fetched, id);
 		expect(fetched?.status).toBe("active");
 	});
 
-	test("pins today's read: listAll returns the row's content with no VTF overlay", async () => {
-		const { db, store } = await setup();
+	test("getById returns the row even when the folder drifts after the reconcile pass (the store reads no folder text)", async () => {
+		const { dataRoot, db, content, store } = await setup();
+		const created = await store.create({ name: "Row Name", description: "row description", firstMessage: "row first message" });
+		await runReconcile(dataRoot, db); // row == folder at this point
+
+		// Post-pass drift, behind the store's back: rewrite the folder with
+		// different text (the SU-8 file move has not run; the folder is still there).
+		const folder = new CharacterFolder(content);
+		const before = await store.getById(created.id);
+		await folder.writeVtfFolder(
+			created.id,
+			{ ...toVtfContent(before!), name: "Folder Name", description: "folder description" },
+			created.id,
+		);
+
+		// SU-4/A: the row is what the application shows — the drifted folder is
+		// invisible to the read.
+		const fetched = await store.getById(created.id);
+		expect(fetched?.name).toBe("Row Name");
+		expect(fetched?.description).toBe("row description");
+	});
+
+	test("after the reconcile pass, listAll returns the row's content with no folder read", async () => {
+		const { dataRoot, db, store } = await setup();
 		const a = await store.create({ name: "Aria", description: "folder desc a" });
 		await store.create({ name: "Bria", description: "folder desc b" });
+		await runReconcile(dataRoot, db);
+		// Post-pass drift on the row only — listAll never read the folder and
+		// SU-4/A changes nothing about it.
 		await db.run(sql`UPDATE characters SET name = ${"Row Aria"}, description = ${"row desc a"} WHERE id = ${a.id}`);
 
 		const all = await store.listAll();
@@ -1338,10 +1383,11 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		expect(rowA.description).toBe("row desc a");
 	});
 
-	test("pins today's read: search returns the row's content with no VTF overlay", async () => {
-		const { db, store } = await setup();
+	test("after the reconcile pass, search returns the row's content with no folder read", async () => {
+		const { dataRoot, db, store } = await setup();
 		const a = await store.create({ name: "Aria", description: "folder desc a" });
 		await store.create({ name: "Bria", description: "folder desc b" });
+		await runReconcile(dataRoot, db);
 		await db.run(sql`UPDATE characters SET name = ${"Row Aria"}, description = ${"row desc a"} WHERE id = ${a.id}`);
 
 		// search matches and shows the ROW's values (LIKE over the name column,
@@ -1350,5 +1396,33 @@ describe("CharacterStore — storage-unification characterization (pins today's 
 		expect(found.map((c) => c.id)).toEqual([a.id]);
 		expect(found[0]?.name).toBe("Row Aria");
 		expect(found[0]?.description).toBe("row desc a");
+	});
+
+	test("the co-author document built from a reconciled fixture equals the one built from the folder's text (getProfileMdText is unchanged by the overlay removal)", async () => {
+		const { dataRoot, db, content, store } = await setup();
+		const created = await store.create({
+			name: "Doc Name",
+			description: "doc description",
+			firstMessage: "doc first message",
+			alternateGreetings: ["doc alt"],
+			systemPrompt: "doc system prompt",
+			extensions: { creator: "doc creator" },
+		});
+		// Diverge, then reconcile: the row ends up holding the folder's text.
+		await db.run(sql`UPDATE characters SET description = ${"row description"} WHERE id = ${created.id}`);
+		const stats = await runReconcile(dataRoot, db);
+		expect(stats.characters.written).toBe(1);
+
+		// The document the folder's text produces — what the Co-Author saw and
+		// edited before SU-4/A (getById showed the folder-won fields then).
+		const folder = new CharacterFolder(content);
+		const override = await folder.readVtfOverride(created.id);
+		expect(override).not.toBeNull();
+		const folderDoc = serializeProfileMd({ profile: profileFromCharacter(override!) });
+
+		// getProfileMdText serializes the Character object; before SU-4/A that
+		// object was the overlaid view, after it is the reconciled row — both
+		// carry the folder's values here, so the document is byte-identical.
+		expect(await store.getProfileMdText(created.id)).toBe(folderDoc);
 	});
 });

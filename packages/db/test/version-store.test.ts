@@ -58,6 +58,11 @@ async function readInstructions(dataRoot: string, charId: string, versionId?: st
   return Bun.file(join(dataRoot, CHARS, rel)).text();
 }
 
+/** The primary greeting (`g_0000.md`) holds the former FIRST MESSAGE verbatim. */
+async function readGreeting(dataRoot: string, charId: string): Promise<string> {
+  return Bun.file(join(dataRoot, CHARS, charId, "greetings", "g_0000.md")).text();
+}
+
 async function folderExists(_dataRoot: string, _charId: string, _versionId: string): Promise<boolean> {
   try {
     const dir = await readdir(join(_dataRoot, CHARS, _charId, "versions", _versionId));
@@ -225,8 +230,8 @@ describe("VersionStore (VTF Phase 3)", () => {
     expect(v.isActive).toBe(true);
   });
 
-  test("getById reflects the active version after a switch (version-agnostic read)", async () => {
-    const { characters, versions } = await setup();
+  test("getById reflects the active version after a switch (the switch materializes the restored document set into the row)", async () => {
+    const { dataRoot, characters, versions } = await setup();
     const char = await characters.create({ name: "V", description: "orig", firstMessage: "f" });
     await versions.ensureBaseVersion(char.id);
     const v2 = await versions.createVersion(char.id, "V2");
@@ -235,14 +240,21 @@ describe("VersionStore (VTF Phase 3)", () => {
     const baseList = await versions.listVersions(char.id);
     const baseId = baseList.find((v) => v.title === "Base")!.id;
 
-    // Active = v2 → getById reads v2 content.
+    // Active = v2 → getById reads v2 content, and the root folder holds it too.
     const activeV2 = await characters.getById(char.id);
     expect(activeV2?.description).toBe("v2-body");
+    expect(await readProfile(dataRoot, char.id)).toContain("v2-body");
 
-    // Switch to base → getById reads base content.
+    // Switch to base → getById reads base content again (SU-4/A: the row is the
+    // display source, so setActive materializes the restored document set into
+    // it — transitionally from the restored root folder; SU-4v re-sources that
+    // from character_versions.content_json). The v2 snapshot keeps its edited
+    // text at the folder lens.
     await versions.setActive(char.id, baseId);
     const activeBase = await characters.getById(char.id);
     expect(activeBase?.description).toBe("orig");
+    expect(await readProfile(dataRoot, char.id)).toContain("orig");
+    expect(await readProfile(dataRoot, char.id, v2.id)).toContain("v2-body");
 
     // v2 id is a branded CharacterVersionId (sanity on the domain type).
     expect(v2.characterId).toEqual(brandId<CharacterId>(char.id));
@@ -270,8 +282,13 @@ describe("VersionStore (VTF Phase 3)", () => {
     await versions.setActive(char.id, base.id);
     expect(await registry.resolve(char.id)).toBe("silvius");
     expect(await content.entityFolderExists(CHARS, "silvius-aggressive")).toBe(false);
+    // The restored Base content is what the character read shows AND what sits
+    // at the root of the renamed directory (both lenses).
     expect((await characters.getById(char.id))?.name).toBe("Silvius");
     expect((await characters.getById(char.id))?.description).toBe("base body");
+    const baseRoot = await readProfile(dataRoot, "silvius");
+    expect(baseRoot).toContain("name: Silvius");
+    expect(baseRoot).toContain("base body");
     expect(await readProfile(dataRoot, "silvius", aggressive.id)).toContain("aggressive body");
 
     // Switching back restores the branch's changed name, renames the directory
@@ -281,6 +298,9 @@ describe("VersionStore (VTF Phase 3)", () => {
     expect(await content.entityFolderExists(CHARS, "silvius")).toBe(false);
     expect((await characters.getById(char.id))?.name).toBe("Silvius Aggressive");
     expect((await characters.getById(char.id))?.description).toBe("aggressive body");
+    const aggressiveRoot = await readProfile(dataRoot, "silvius-aggressive");
+    expect(aggressiveRoot).toContain("Silvius Aggressive");
+    expect(aggressiveRoot).toContain("aggressive body");
     expect(await readProfile(dataRoot, "silvius-aggressive", base.id)).toContain("base body");
   });
 });
@@ -342,16 +362,25 @@ describe("VersionStore — storage-unification characterization (pins today's na
     expect(await readProfile(dataRoot, char.id, second.id)).not.toContain("base-text");
   });
 
-  test("pins today's switch: setActive shows the chosen version's text and nothing of the other's, and each inactive folder keeps its own text after the switch", async () => {
+  test("pins the switch: setActive shows the chosen version's text (materialized into the row) and nothing of the other's, and each inactive folder keeps its own text after the switch", async () => {
     const { char, base, second, third, characters, versions, dataRoot } = await makeThreeVersions();
 
-    // Switch to Base: getById shows base text + base first message, nothing of the others.
+    // Switch to Base: getById shows base text + base first message, nothing of
+    // the others. SU-4/A: the row is the display source, so the switch
+    // materializes the restored document set into it (transitionally from the
+    // restored root folder; SU-4v re-sources it from content_json).
     await versions.setActive(char.id, base.id);
     const baseRead = await characters.getById(char.id);
     expect(baseRead?.description).toBe("base-text");
     expect(baseRead?.firstMessage).toBe("base-hello");
     expect(baseRead?.description).not.toContain("second-text");
     expect(baseRead?.description).not.toContain("third-text");
+    // The same document set sits at the root (the folder lens).
+    const baseRoot = await readProfile(dataRoot, char.id);
+    expect(baseRoot).toContain("base-text");
+    expect(baseRoot).not.toContain("second-text");
+    expect(baseRoot).not.toContain("third-text");
+    expect(await readGreeting(dataRoot, char.id)).toContain("base-hello");
     // The switch snapshotted the outgoing root (third-text) into its slot, and
     // every inactive folder keeps its own text afterwards.
     expect(await readProfile(dataRoot, char.id, second.id)).toContain("second-text");
@@ -364,15 +393,22 @@ describe("VersionStore — storage-unification characterization (pins today's na
     expect(secondRead?.firstMessage).toBe("second-hello");
     expect(secondRead?.description).not.toContain("base-text");
     expect(secondRead?.description).not.toContain("third-text");
+    const secondRoot = await readProfile(dataRoot, char.id);
+    expect(secondRoot).toContain("second-text");
+    expect(secondRoot).not.toContain("base-text");
+    expect(secondRoot).not.toContain("third-text");
+    expect(await readGreeting(dataRoot, char.id)).toContain("second-hello");
     expect(await readProfile(dataRoot, char.id, base.id)).toContain("base-text");
     expect(await readProfile(dataRoot, char.id, third.id)).toContain("third-text");
   });
 
   test("pins today's rename + delete: renaming an inactive version touches only the title; deleting it removes its folder and row while the others keep their text", async () => {
     const { char, base, second, third, characters, versions, dataRoot } = await makeThreeVersions();
-    // Make Base active again so Second and Third are both inactive.
+    // Make Base active again so Second and Third are both inactive; the switch
+    // materializes base's content into the row (pinned in the test above).
     await versions.setActive(char.id, base.id);
     expect((await characters.getById(char.id))?.description).toBe("base-text");
+    expect(await readProfile(dataRoot, char.id)).toContain("base-text");
 
     const renamed = await versions.renameVersion(third.id, "Third Renamed");
     expect(renamed?.title).toBe("Third Renamed");
@@ -383,8 +419,10 @@ describe("VersionStore — storage-unification characterization (pins today's na
     await versions.deleteVersion(char.id, third.id);
     expect(await folderExists(dataRoot, char.id, third.id)).toBe(false);
     expect((await versions.listVersions(char.id)).map((v) => v.id)).toEqual([base.id, second.id]);
-    // The active read still shows base; the surviving inactive folder keeps its text.
+    // The active read still shows base (row + root lenses); the surviving
+    // inactive folder keeps its text.
     expect((await characters.getById(char.id))?.description).toBe("base-text");
+    expect(await readProfile(dataRoot, char.id)).toContain("base-text");
     expect(await readProfile(dataRoot, char.id, second.id)).toContain("second-text");
 
     // Deleting a missing version is a no-op (idempotent).

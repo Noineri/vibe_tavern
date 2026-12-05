@@ -4,7 +4,7 @@ import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import type { CharacterFolder } from './character-folder.js';
 import type { CharacterDirectoryRegistry } from './character-directory-registry.js';
-import { mapCharacterRow, mergeVtfContent, toVtfContent } from './character-projection.js';
+import { mapCharacterRow, toVtfContent } from './character-projection.js';
 import { profileFromCharacter, serializeProfileMd } from '../vtf/index.js';
 
 // ─── Input types ──────────────────────────────────────────────────────────────
@@ -162,23 +162,15 @@ export class CharacterStore {
       }
     }
 
-    return this.applyVtfContentOverride(folderName, char);
+    return char;
   }
 
-  /**
-   * VTF-aware read: if the entity folder has a `profile.md`, parse the VTF
-   * folder (profile.md + instructions.json + extensions.json + greetings/)
-   * and override the DB-row content fields with it — the VTF folder is the
-   * source of truth for content
-   * once it exists. Falls back silently to the DB-row content when the folder
-   * is absent or unreadable (legacy card.json-only or pre-migration rows).
-   */
-  private async applyVtfContentOverride(folderName: string, char: Character): Promise<Character> {
-    if (!this.folder) return char;
-    const override = await this.folder.readVtfOverride(folderName);
-    if (override === null) return char;
-    return mergeVtfContent(char, override);
-  }
+  // SU-4/A (STORAGE_UNIFICATION_PLAN Wave 3): the row IS the content — the VTF
+  // read overlay (`applyVtfContentOverride`) is gone. SU-3's reconcile pass
+  // copied every parsing folder's text into the row at the install's first
+  // start, so the row holds what the overlay used to show; a folder that
+  // drifts after the pass (or never parsed) is invisible here. `listAll` and
+  // `search` already read the row alone and are unchanged.
 
   /**
    * Return the canonical `profile.md` text for a character (frontmatter + the

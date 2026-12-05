@@ -1,9 +1,11 @@
 import { asc, and, eq } from 'drizzle-orm';
-import { characterVersions } from '../db-schema.js';
+import { characterVersions, characters } from '../db-schema.js';
 import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { CharacterFolder } from './character-folder.js';
 import type { CharacterDirectoryRegistry } from './character-directory-registry.js';
+import { characterRowContentValues, mapCharacterRow, mergeVtfContent } from './character-projection.js';
+import type { VtfCharacterContent } from '../vtf/index.js';
 import { brandId, type CharacterVersion, type CharacterVersionId, type CharacterId } from '@vibe-tavern/domain';
 
 /**
@@ -172,13 +174,19 @@ export class VersionStore {
 
   /**
    * Switch the active version: folder swap (root → versions/{cur}/,
-   * versions/{target}/ → root) + flag flip. No-op if target is already active.
-   * The swap runs before the DB flip so a crash leaves the root reflecting the
-   * intended active version. A snapshot is allowed to carry a different
-   * character display name; after restore + DB activation, the registry applies
-   * that canonical name as a cosmetic directory rename. Rename happens last so
-   * its failure never rolls back or hides the successfully activated content,
-   * and startup reconciliation can retry from the restored profile.md.
+   * versions/{target}/ → root), active-character materialization, flag flip.
+   * No-op if target is already active. The swap runs before the DB writes so a
+   * crash leaves the root reflecting the intended active version and re-running
+   * the op recovers. SU-4/A: the read overlay is gone — the character ROW is
+   * what the application shows — so the switch materializes the restored
+   * document set into the row (TRANSITIONAL: the document is parsed from the
+   * restored root folder here; SU-4v re-sources it from
+   * `character_versions.content_json` and folds the row write and the flag flip
+   * into one transaction). A snapshot is allowed to carry a different character
+   * display name; after restore + materialization + DB activation, the registry
+   * applies that canonical name as a cosmetic directory rename. Rename happens
+   * last so its failure never rolls back or hides the successfully activated
+   * content, and startup reconciliation can retry from the restored profile.md.
    */
   async setActive(characterId: string, versionId: string): Promise<CharacterVersion> {
     const target = await this.getVersion(versionId);
@@ -193,12 +201,34 @@ export class VersionStore {
       await this.folder.snapshotToVersion(currentDir, current.id);
     }
     await this.folder.restoreFromVersion(currentDir, versionId);
+    const restored = await this.folder.readVtfOverride(currentDir);
+    if (restored) await this.materializeActiveContent(characterId, restored);
     await this.activateOnly(characterId, versionId);
-    if (this.registry) {
-      const restored = await this.folder.readVtfOverride(currentDir);
-      if (restored) await this.registry.renameForDisplayName(characterId, restored.name);
+    if (restored && this.registry) {
+      await this.registry.renameForDisplayName(characterId, restored.name);
     }
     return target;
+  }
+
+  /**
+   * SU-4/A transitional active-character materialization: write a restored
+   * version's document set over the character row's seventeen content fields
+   * (the same fields the read overlay used to override on getById). No-op when
+   * the row is already gone (deleted mid-switch). Deliberately does not bump
+   * `updatedAt` and does not stamp the folder hash/flag: a version switch is a
+   * read-model materialization, not a user edit — exactly what the old overlay
+   * showed, written where the app now reads it.
+   */
+  private async materializeActiveContent(characterId: string, content: VtfCharacterContent): Promise<void> {
+    const row = await this.db.select().from(characters).where(eq(characters.id, characterId)).get();
+    if (!row) return;
+    const merged = mergeVtfContent(mapCharacterRow(row), content);
+    // Synchronous callback (ASYNC_TRANSACTION_AUDIT step 5): the merged values
+    // are computed before the transaction, so the callback never awaits and a
+    // failure rolls the write back whole.
+    this.db.transaction((tx) => {
+      tx.update(characters).set(characterRowContentValues(merged)).where(eq(characters.id, characterId)).run();
+    });
   }
 
   /** Rename a version's title. Content is untouched. Returns null if not found. */
