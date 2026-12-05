@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Icons } from "../../shared/icons.js";
+import { ScrollArea } from "../../shared/scroll-area.js";
 import { cn } from "../../../lib/cn.js";
 import { useT } from "../../../i18n/context.js";
 import { useMessageAiEditorStore } from "../../../stores/message-ai-editor-store.js";
@@ -123,10 +124,12 @@ function VariantJumpDesktop({
           side="top"
           sideOffset={4}
           align="center"
+          collisionPadding={8}
           onKeyDown={handleKeyDown}
-          className="glass-blur z-50 w-72 overflow-hidden rounded-lg border border-border bg-glass-bg p-1 shadow-[0_4px_16px_rgba(0,0,0,0.4)]"
+          className="glass-blur z-50 flex w-[26rem] flex-col overflow-hidden rounded-lg border border-border bg-glass-bg p-1 shadow-[0_4px_16px_rgba(0,0,0,0.4)]"
+          style={{ maxWidth: "var(--radix-popover-content-available-width)", maxHeight: "min(22rem, var(--radix-popover-content-available-height))" }}
         >
-          <div className="max-h-64 overflow-y-auto">
+          <ScrollArea scrollbarSize="thin" className="flex-1" contentClassName="pe-1.5">
             {items.map((item, i) => {
               const isSelected = i === selectedVariantIndex;
               return (
@@ -147,12 +150,14 @@ function VariantJumpDesktop({
                     }}
                     className="flex flex-1 min-w-0 items-center gap-2 rounded px-1 py-1 text-left text-[calc(var(--ui-fs)-2px)] text-t2 outline-none transition-colors hover:bg-s2 focus-visible:bg-s2 data-[selected=true]:text-accent-t"
                   >
-                    <span className="w-6 shrink-0 tabular-nums text-t3">#{item.displayIndex}</span>
+                    <span className="min-w-[4ch] shrink-0 tabular-nums text-t3">#{item.displayIndex}</span>
                     <span className="flex w-4 shrink-0 justify-center text-accent-t">
                       {isSelected && <Icons.check />}
                     </span>
-                    <span className="shrink-0 font-medium text-t1">{item.modelLabel || "—"}</span>
-                    {item.presetName && <span className="min-w-0 truncate text-t3">· {item.presetName}</span>}
+                    <span className="min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]">
+                      <span className="font-medium text-t1">{item.modelLabel || "—"}</span>
+                      {item.presetName && <span className="text-t3"> · {item.presetName}</span>}
+                    </span>
                   </button>
                   <VariantStarButton
                     messageId={brandedMessageId}
@@ -163,7 +168,7 @@ function VariantJumpDesktop({
                 </div>
               );
             })}
-          </div>
+          </ScrollArea>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
