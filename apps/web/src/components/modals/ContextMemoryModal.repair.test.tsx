@@ -3,17 +3,19 @@ import { brandId, type ChatId } from "@vibe-tavern/domain";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
-import { wireBranch } from "../../../test/wire-fixtures.js";
+import { wireBranch, wireMessage } from "../../../test/wire-fixtures.js";
+import type { EstimateChatSummaryBudgetInput } from "@vibe-tavern/api-contracts";
 
 useDomEnv();
 const originalFetch = globalThis.fetch;
 const originalMatchMedia = Object.getOwnPropertyDescriptor(window, "matchMedia");
 const originalSnapshot = useSnapshotStore.getState();
 const originalBootstrap = useBootstrapStore.getState();
-const presetKeys = ["vt.memory.range-preset.first", "vt.memory.range-preset.second"];
+const presetKeys = ["vt.memory.range-preset.first", "vt.memory.range-preset.second", "ai:gen-params:open"];
 const originalPresets = presetKeys.map((key) => localStorage.getItem(key));
 const chatId = brandId<ChatId>("chat-1");
-const branch = wireBranch();
+const branch = wireBranch({ messageCount: 121 });
+const budgetRequests: EstimateChatSummaryBudgetInput[] = [];
 const summary = {
   id: "entry", chatId, branchId: branch.id, label: "Saved chapter", content: "Saved draft",
   summarizedFrom: 1, summarizedTo: 110, includeInContext: true, excludeSummarized: true,
@@ -59,6 +61,7 @@ function setMobile(mobile: boolean) {
 beforeEach(() => {
   restore();
   presetKeys.forEach((key) => localStorage.removeItem(key));
+  budgetRequests.length = 0;
   setMobile(false);
   useSnapshotStore.setState({ activeBranch: branch, messagesById: {}, messageOrder: [] });
   useBootstrapStore.setState({ data: null });
@@ -67,6 +70,14 @@ beforeEach(() => {
     if (!init?.method || init.method === "GET") {
       if (pathname.endsWith("/summaries")) return Response.json([summary]);
       if (pathname.endsWith("/summaries/generate")) return Response.json(null);
+    }
+    if (init?.method === "POST" && pathname.endsWith("/summaries/budget")) {
+      const body: EstimateChatSummaryBudgetInput = JSON.parse(String(init.body));
+      budgetRequests.push(body);
+      return Response.json({
+        branchId: body.branchId, contextBudget: body.contextBudget,
+        inputTokens: (body.summarizedTo - body.summarizedFrom + 1) * 1300,
+      });
     }
     throw new Error(`Unexpected Memory request: ${init?.method} ${pathname}`);
   }, { preconnect: originalFetch.preconnect });
@@ -143,6 +154,58 @@ test("range presets count from the selected start, clamp at the available end, a
   await act(async () => { fireEvent.click(reopened.getByRole("radio", { name: "tweaks_title" })); });
   expect(reopened.getByLabelText("summary_range_preset_first").getAttribute("value")).toBe("75");
   expect(reopened.getByLabelText("summary_range_preset_second").getAttribute("value")).toBe("100");
+});
+
+function hydrateHistory(count = props.messageCount) {
+  const messages = Array.from({ length: count }, (_, position) => wireMessage(`msg-${position}`, { chatId, branchId: branch.id, position }));
+  act(() => useSnapshotStore.setState({
+    messagesById: Object.fromEntries(messages.map((message) => [message.id, message])),
+    messageOrder: messages.map((message) => message.id),
+  }));
+}
+
+const advisoryLink = { name: "summary_budget_edit_limit" };
+
+test("preflight uses the hydrated Summary range and a smaller preset clears the advisory", async () => {
+  hydrateHistory(3);
+  const view = await openModal();
+  expect(view.queryByRole("button", advisoryLink)).toBeNull();
+  view.rerender(<Harness isOpen={false} />);
+  hydrateHistory();
+  expect(budgetRequests).toEqual([]);
+  view.rerender(<Harness />);
+  await waitFor(() => expect(view.getByRole("button", advisoryLink)).toBeTruthy());
+  expect(budgetRequests).toEqual([{
+    branchId: branch.id, providerProfileId: "provider", model: "summary-model",
+    summarizedFrom: 1, summarizedTo: 110, contextBudget: 128000,
+    includePriorSummaries: true, maxPriorSummaries: 10,
+  }]);
+  expect(view.getByRole("button", { name: "summary_generate_range" }).hasAttribute("disabled")).toBe(false);
+  fireEvent.click(view.getAllByRole("button", { name: "summary_range_preset_count" })[0]!);
+  await waitFor(() => expect(budgetRequests[1]?.summarizedTo).toBe(50));
+  expect(view.queryByRole("button", advisoryLink)).toBeNull();
+});
+
+test("the budget link opens Settings; a higher cap fits the same range without subtracting output", async () => {
+  hydrateHistory();
+  const view = await openModal();
+  await waitFor(() => expect(view.getByRole("button", advisoryLink)).toBeTruthy());
+  await act(async () => { fireEvent.click(view.getByRole("button", advisoryLink)); });
+  expect(view.getByRole("radio", { name: "tweaks_title" }).getAttribute("aria-checked")).toBe("true");
+  const advanced = view.getByRole("button", { name: "ai_advanced_settings" });
+  if (advanced.getAttribute("aria-expanded") === "false") fireEvent.click(advanced);
+  const change = (current: string, next: string) => {
+    const field = view.getByDisplayValue(current);
+    fireEvent.change(field, { target: { value: next } });
+    fireEvent.blur(field);
+  };
+  change("8192", "60000");
+  change("128000", "150000");
+  await act(async () => { fireEvent.click(view.getByRole("radio", { name: "memory_tab_summary" })); });
+  await waitFor(() => expect(budgetRequests).toHaveLength(2));
+  expect(budgetRequests[1]).toEqual({ ...budgetRequests[0]!, contextBudget: 150000 });
+  expect(view.queryByRole("button", advisoryLink)).toBeNull();
+  expect(view.getByTestId("range-end-input").getAttribute("value")).toBe("110");
 });
 
 test("phone Settings is reachable from the main header and Summary keeps archive drill-down", async () => {

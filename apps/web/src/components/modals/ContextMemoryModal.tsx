@@ -12,7 +12,7 @@ export function ContextMemoryModal(props: ContextMemoryModalProps) {
   const { t } = useT();
   const isMobile = useIsMobile();
   const [activeTab, setActiveTab] = useState<ContextMemoryTabId>("summary");
-  const summary = useSummaryTab(props);
+  const summary = useSummaryTab(props, () => setActiveTab("settings"));
   const settings = activeTab === "settings";
 
   // Keep the controller mounted, but do not open the overlay while closed.

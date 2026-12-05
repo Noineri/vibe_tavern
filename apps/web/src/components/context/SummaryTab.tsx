@@ -11,7 +11,6 @@ import { MasterDetailMobileDrillDown } from "../shared/MasterDetailModal.js";
 import { MobileExpandTextarea } from "../shared/MobileExpandTextarea.js";
 import { Toggle } from "../shared/Toggle.js";
 import { NumberInput } from "../shared/NumberInput.js";
-import { AiGenParamsRow, type SecondaryGenOverrides } from "../shared/ai-assistant/AiGenParamsRow.js";
 import { AiAssistantConnectionFields } from "../shared/ai-assistant/AiAssistantConnectionFields.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useProviderModels } from "../../hooks/use-provider-models.js";
@@ -20,6 +19,7 @@ import { useT } from "../../i18n/context.js";
 import { SummaryRangeEditor, SummaryRangePresetSettings, useSummaryRangePresets } from "./summary-range-editor.js";
 import { SummaryHistoryLimitControl } from "./summary-history-limit-control.js";
 import { SummaryAutoSettings } from "./summary-auto-settings.js";
+import { SummaryBudgetWarning, SummarySamplerSettings, useSummarySampler, type ManualSummarySource } from "./summary-generation-budget.js";
 import { resolveHistoryLimitState, upsertSummary } from "./summary-tab-helpers.js";
 import { useSummaryRun } from "./use-summary-run.js";
 import { computeTokenEstimate, TokenEstimate, type CountedMessage } from "./TokenEstimate.js";
@@ -47,18 +47,6 @@ import {
 // one on success and rolls back on reject — owned by the primitive's hook).
 /** Shown while no chat is active; a chat's config always arrives complete. */
 const DEFAULT_AUTO_CONFIG: AutoSummaryConfig = normalizeAutoSummaryConfig({});
-
-// SUM-2: sane defaults for the summary sampler, distinct from the RP profile.
-// Summaries are an analytical task — cool the sampler (0.3, mirroring
-// AiAssistantModal) so a thinking model at RP temperature (e.g. 1.1) does not
-// drift on the long structured summary prompt. maxOutputTokens 8192 keeps a
-// full session summary intact. Both are overridable per-call from the UI.
-const SUMMARY_DEFAULT_TEMPERATURE = 0.3;
-const SUMMARY_DEFAULT_MAX_TOKENS = 8192;
-// Context-length budget for the assembled summary prompt (input side). Distinct
-// from maxOutputTokens (output side). 128k is a safe default that fits a full
-// ranged chunk plus prior summaries without inheriting the RP profile's window.
-const SUMMARY_DEFAULT_CONTEXT_BUDGET = 128000;
 
 export interface ContextMemoryModalProps {
   isOpen: boolean;
@@ -103,7 +91,7 @@ export function useSummaryTab({
   autoSummaryConfig,
   onSummarize: _onSummarize,
   onSaveSummary: _onSaveSummary,
-}: ContextMemoryModalProps): {
+}: ContextMemoryModalProps, onOpenBudgetSettings?: () => void): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
   settingsContent: ReactNode;
@@ -133,12 +121,7 @@ export function useSummaryTab({
   // (default true/10, mirroring the auto config; passed into generateChatSummary).
   const [rangedIncludePrior, setRangedIncludePrior] = useState(true);
   const [rangedMaxPrior, setRangedMaxPrior] = useState(10);
-  // SUM-2: per-summary sampler overrides for ranged generation. Null = send the
-  // SUMMARY_DEFAULT_* constants below; user input overrides them. Mirrors the
-  // ephemeral aiTemperature/aiMaxTokens pattern in AiAssistantModal.
-  const [summaryTemperature, setSummaryTemperature] = useState<number | null>(null);
-  const [summaryMaxTokens, setSummaryMaxTokens] = useState<number | null>(null);
-  const [summaryContextBudget, setSummaryContextBudget] = useState<number | null>(null);
+  const sampler = useSummarySampler();
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   // SUM-4: provider/model selection + the persisted pin live in the pin
@@ -192,6 +175,15 @@ export function useSummaryTab({
 
   const effectiveProviderId = useChatModel ? activeProvider?.id ?? selectedProviderId : selectedProviderId;
   const effectiveModel = (useChatModel ? (pinnedModel ?? activeProvider?.defaultModel ?? selectedModel) : (pinnedModel ?? selectedModel))?.trim() ?? "";
+
+  // One source for preflight and generation; output options never enter the budget request.
+  const summarySource = useMemo<ManualSummarySource>(() => ({
+    providerProfileId: effectiveProviderId, model: effectiveModel,
+    summarizedFrom: rangeFrom, summarizedTo: rangeTo,
+    includePriorSummaries: rangedIncludePrior,
+    maxPriorSummaries: rangedIncludePrior ? rangedMaxPrior : 0,
+    contextBudget: sampler.contextBudget,
+  }), [effectiveProviderId, effectiveModel, rangeFrom, rangeTo, rangedIncludePrior, rangedMaxPrior, sampler.contextBudget]);
 
   /* ─── derived data ─── */
   // The modal stays mounted. Subscribe to history only while open and reuse
@@ -396,27 +388,14 @@ export function useSummaryTab({
       toast.error(t("select_provider_error"));
       return;
     }
-    // SUM-5 shared override shape — the trio never inherits the RP profile
-    // (SUM-2 ruling); the defaults are the summary-sane values.
-    const genOverrides: { [K in keyof SecondaryGenOverrides]-?: number } = {
-      temperature: summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE,
-      maxOutputTokens: summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS,
-      contextBudget: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET,
-    };
     await generate({
-      providerProfileId: effectiveProviderId,
-      model: effectiveModel,
-      summarizedFrom: rangeFrom,
-      summarizedTo: rangeTo,
+      ...summarySource,
       targetSummaryId: activeSummaryId ?? undefined,
       label: draftLabel.trim() || `T${rangeFrom}\u2013T${rangeTo}`,
       includeInContext,
       excludeSummarized,
-      includePriorSummaries: rangedIncludePrior,
-      maxPriorSummaries: rangedIncludePrior ? rangedMaxPrior : 0,
-      temperature: genOverrides.temperature,
-      maxOutputTokens: genOverrides.maxOutputTokens,
-      contextBudget: genOverrides.contextBudget,
+      temperature: sampler.temperature,
+      maxOutputTokens: sampler.maxOutputTokens,
     });
   }
 
@@ -563,7 +542,12 @@ export function useSummaryTab({
   const detailEditor = (
     <>
       <SummaryRangeEditor from={rangeFrom} to={rangeTo} max={maxMessage} sizes={presets.sizes}
-        disabled={generating} onChange={handleRangeChange} />
+        disabled={generating} onChange={handleRangeChange}>
+        {onOpenBudgetSettings && isOpen && activeChatId && !loading && !generating && (
+          <SummaryBudgetWarning chatId={activeChatId} messageCount={messageCount} source={summarySource}
+            archive={summaries} onOpenSettings={onOpenBudgetSettings} />
+        )}
+      </SummaryRangeEditor>
 
       {/* ── Exclude toggle ── */}
       <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
@@ -708,17 +692,7 @@ export function useSummaryTab({
           }}
         />
       </section>
-      {/* ── Sampler overrides (SUM-2) ── cool the sampler below RP temperature. */}
-      <div className="mt-4">
-        <AiGenParamsRow
-          temperature={summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE}
-          onTemperatureChange={setSummaryTemperature}
-          maxTokens={summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS}
-          onMaxTokensChange={setSummaryMaxTokens}
-          contextBudget={{ value: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET, onChange: setSummaryContextBudget }}
-        />
-      </div>
-
+      <SummarySamplerSettings sampler={sampler} />
       <SummaryRangePresetSettings {...presets} />
       <SummaryAutoSettings config={autoConfig} onChange={(next) => void commitMemorySettings({ autoConfig: next })} />
     </>
