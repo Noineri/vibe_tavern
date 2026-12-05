@@ -320,11 +320,10 @@ export class LorebookStore {
     const row = await this.db.select().from(lorebooks).where(eq(lorebooks.id, id)).get();
     if (!row) return null;
 
-    // Lazy migration: generate file if it doesn't exist on disk
-    if (this.content && !row.hasFileOnDisk) {
-      await this.syncFile(id);
-    }
-
+    // SU-5/B (STORAGE_UNIFICATION_PLAN wave 3): the bundle mirror and its lazy
+    // regeneration are gone — the DB row is the only copy of lorebook text,
+    // reads write nothing, and a leftover lorebooks/<id>.json on disk never
+    // moves the read (SU-8 moves retired files).
     return this.mapLorebookRow(row);
   }
 
@@ -437,11 +436,7 @@ export class LorebookStore {
     // explicit owner list lands as link rows; empty list = unbound book.
     await insertLorebookLinks(this.db, id, data.links ?? []);
 
-    // Dual-write: write canonical JSON file (entries will be empty at this point)
-    if (this.content) {
-      await this.syncFile(id);
-    }
-
+    // SU-5/B: no mirror write — the inserted row is the whole book.
     return this.mapLorebookRow(row!);
   }
 
@@ -479,16 +474,14 @@ export class LorebookStore {
       .returning();
     if (!row) throw new Error(`Lorebook '${id}' not found after update`);
 
-    // Dual-write: update canonical JSON file
-    if (this.content) {
-      await this.syncFile(id);
-    }
-
+    // SU-5/B: no mirror write — the updated row is the whole book.
     return this.mapLorebookRow(row);
   }
 
   async deleteLorebook(id: string): Promise<void> {
-    // Delete file from disk
+    // User-initiated delete: the entity's leftover mirror file goes with it
+    // (delete semantics, not the SU-8 retirement; the file is gone after SU-8
+    // anyway, making this a no-op).
     if (this.content) {
       await this.content.deleteEntity(STORAGE_FOLDERS.lorebooks, id);
     }
@@ -496,12 +489,8 @@ export class LorebookStore {
   }
 
   async deleteAllEntries(lorebookId: string): Promise<void> {
+    // SU-5/B: no mirror write — the entries live in the DB only.
     await this.db.delete(loreEntries).where(eq(loreEntries.lorebookId, lorebookId)).run();
-
-    // Sync file: all entries removed
-    if (this.content) {
-      await this.syncFile(lorebookId);
-    }
   }
 
   async bulkCreateEntries(lorebookId: string, entries: CreateLoreEntryData[]): Promise<number> {
@@ -581,11 +570,7 @@ export class LorebookStore {
       })
       .returning();
 
-    // Sync file: entry added
-    if (this.content) {
-      await this.syncFile(lorebookId);
-    }
-
+    // SU-5/B: no mirror write — the inserted row is the whole entry.
     return this.mapEntryRow(row!);
   }
 
@@ -606,28 +591,12 @@ export class LorebookStore {
       .returning();
     if (!row) throw new Error(`LoreEntry '${id}' not found after update`);
 
-    // Sync file: entry updated
-    if (this.content) {
-      await this.syncFile(row.lorebookId);
-    }
-
+    // SU-5/B: no mirror write — the updated row is the whole entry.
     return this.mapEntryRow(row);
   }
 
   async deleteEntry(id: string): Promise<void> {
-    // Fetch entry first to get lorebookId for file sync
-    const entry = await this.db.select({ lorebookId: loreEntries.lorebookId })
-      .from(loreEntries)
-      .where(eq(loreEntries.id, id))
-      .get();
-    const lorebookId = entry?.lorebookId;
-
     await this.db.delete(loreEntries).where(eq(loreEntries.id, id)).run();
-
-    // Sync file: entry removed
-    if (this.content && lorebookId) {
-      await this.syncFile(lorebookId);
-    }
   }
 
   /**
@@ -635,27 +604,19 @@ export class LorebookStore {
    * persistence boundary for lore proposals. The whole transaction lives in
    * `coauthor-lore-apply.ts` (extracted so this file stays under its line
    * budget); this method is the store seam: it stamps the clock, delegates,
-   * and dual-writes the canonical JSON files AFTER the transaction commits
-   * (mirrors createLorebook/createEntry's syncFile calls).
+   * and returns. SU-5/B: no mirror write after the transaction — the rows are
+   * the whole graph.
    */
   async applyCoauthorLoreDraft(
     characterId: string,
     bundle: import('./coauthor-lore-apply.js').CoauthorLoreDraftBundle,
   ): Promise<{ lorebookIds: string[]; entryIds: string[] }> {
-    const { lorebookIds, entryIds } = await applyCoauthorLoreDraftTx(
+    return applyCoauthorLoreDraftTx(
       this.db,
       characterId,
       bundle,
       this.clock.now(),
     );
-
-    // Dual-write canonical JSON files after the transaction commits (mirrors
-    // createLorebook/createEntry's syncFile calls).
-    for (const id of lorebookIds) {
-      await this.syncFile(id);
-    }
-
-    return { lorebookIds, entryIds };
   }
 
   // ─── Scope-aware listing (pipeline entry point) ────────────────────────────
@@ -844,97 +805,10 @@ export class LorebookStore {
     return { lorebook: created, links };
   }
 
-  // ─── Dual-write helpers ────────────────────────────────────────────────────
-
-  /**
-   * Regenerate the canonical lorebook JSON file (lorebook metadata + all entries).
-   * Reads latest state from SQLite, builds payload, writes to ContentStore,
-   * and updates contentHash + hasFileOnDisk on the lorebook row.
-   */
-  private async syncFile(lorebookId: string): Promise<void> {
-    if (!this.content) return;
-
-    const row = await this.db.select().from(lorebooks).where(eq(lorebooks.id, lorebookId)).get();
-    if (!row) return;
-
-    const entryRows = await this.db.select().from(loreEntries).where(eq(loreEntries.lorebookId, lorebookId)).all();
-    const fileData = this.toFilePayload(row, entryRows);
-    const hash = await this.content.writeEntity(STORAGE_FOLDERS.lorebooks, lorebookId, fileData);
-
-    await this.db.update(lorebooks)
-      .set({ contentHash: hash, hasFileOnDisk: 1 })
-      .where(eq(lorebooks.id, lorebookId))
-      .run();
-  }
-
-  private toFilePayload(
-    row: typeof lorebooks.$inferSelect,
-    entryRows: Array<typeof loreEntries.$inferSelect>,
-  ): Record<string, unknown> {
-    return {
-      name: row.name,
-      description: row.description,
-      scopeType: row.scopeType,
-      scanDepth: row.scanDepth,
-      tokenBudget: row.tokenBudget,
-      tokenBudgetPercent: row.tokenBudgetPercent,
-      tokenBudgetCap: row.tokenBudgetCap,
-      recursiveScanning: row.recursiveScanning === 1,
-      useGroupScoring: row.useGroupScoring === 1,
-      caseSensitive: row.caseSensitive === 1,
-      matchWholeWords: row.matchWholeWords === 1,
-      maxRecursionSteps: row.maxRecursionSteps,
-      includeNames: row.includeNames === 1,
-      minActivations: row.minActivations,
-      minActivationsDepthMax: row.minActivationsDepthMax,
-      overflowAlert: row.overflowAlert === 1,
-      characterStrategy: row.characterStrategy,
-      sortOrder: row.sortOrder,
-      enabled: row.enabled === 1,
-      // Home owners are links since migration 0107 — these payload fields stay
-      // null until the step-2 contract redesign removes them.
-      characterId: null,
-      personaId: null,
-      chatId: row.chatId,
-      extensions: JSON.parse(row.extensionsJson),
-      entries: entryRows.map((e) => ({
-        id: e.id,
-        title: e.title,
-        content: e.content,
-        keys: JSON.parse(e.keysJson),
-        secondaryKeys: JSON.parse(e.secondaryKeysJson),
-        logic: e.logic,
-        position: e.position,
-        depth: e.depth,
-        priority: e.priority,
-        stickyWindow: e.stickyWindow,
-        cooldownWindow: e.cooldownWindow,
-        minChatMessages: e.minChatMessages,
-        constant: e.constant === 1,
-        probability: e.probability,
-        ignoreBudget: e.ignoreBudget ?? false,
-        role: e.role,
-        group: e.groupName,
-        groupWeight: e.groupWeight,
-        prioritizeInclusion: e.prioritizeInclusion === 1,
-        excludeRecursion: e.excludeRecursion === 1,
-        preventRecursion: e.preventRecursion === 1,
-        delayUntilRecursion: e.delayUntilRecursion === 1,
-        recursionLevel: e.recursionLevel,
-        scanDepthOverride: e.scanDepthOverride,
-        caseSensitive: e.caseSensitive === null ? null : e.caseSensitive === 1,
-        matchWholeWords: e.matchWholeWords === null ? null : e.matchWholeWords === 1,
-        characterFilter: parseCharacterFilter(JSON.parse(e.characterFilterJson)),
-        characterFilterExclude: e.characterFilterExclude === 1,
-        matchSources: JSON.parse(e.matchSourcesJson),
-        enabled: e.enabled === 1,
-        sortOrder: e.sortOrder,
-        metadata: JSON.parse(e.metadataJson),
-        createdAt: e.createdAt,
-        updatedAt: e.updatedAt,
-      })),
-    };
-  }
+  // SU-5/B: the dual-write helpers (syncFile / toFilePayload) are gone — the
+  // rows are the whole book, and the content_hash / has_file_on_disk stamps
+  // that tracked the mirror write are written by nothing (the columns drop in
+  // SU-7).
 
   // ─── Row mappers ───────────────────────────────────────────────────────────
 
