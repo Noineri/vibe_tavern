@@ -41,6 +41,16 @@ import { readProviderErrorBody } from "../../infrastructure/ai/provider-error-bo
  * models (the 3.5/3.6/3.7 flash series) reject with
  * `400 "This model only supports Interactions API."`.
  */
+/** Interactions agent presets are addressed through the `agent` field —
+ * Google 400s otherwise: "'…' refers to an agent, but was provided in the
+ * 'model' field. Please use the 'agent' field instead." The families are
+ * stable (antigravity-*, deep-research-*); the SDK's literal agent union
+ * lags behind the live list (it knows only antigravity-preview-05-2026,
+ * while 09-2026 and -latest exist live), so the match is by family prefix. */
+export function isGoogleInteractionsAgentSlug(model: string): boolean {
+	return /^(?:antigravity|deep-research)(?:$|[-.])/i.test(model.trim());
+}
+
 export async function testGoogleInteractionsChat(input: ProviderConnectionInput): Promise<TestChatResult> {
 	const baseUrl = (input.baseUrl || "").replace(/\/+$/, "");
 	if (!baseUrl)
@@ -59,7 +69,11 @@ export async function testGoogleInteractionsChat(input: ProviderConnectionInput)
 			// No max_output_tokens cap: thinking models burn the budget on
 			// thought tokens first, and a capped test returns `incomplete` with
 			// zero model_output text.
-			body: JSON.stringify({ model: input.model, input: "Hi" }),
+			body: JSON.stringify(
+				isGoogleInteractionsAgentSlug(input.model)
+					? { agent: input.model, input: "Hi" }
+					: { model: input.model, input: "Hi" },
+			),
 			signal: controller.signal,
 		});
 		clearTimeout(timer);
@@ -132,11 +146,17 @@ export const googleInteractionsProtocol: ProtocolAdapter = {
 			baseURL: googleBaseUrl,
 			...(fetch ? { fetch } : {}),
 		});
-		return provider.interactions(model);
+		// Agent presets ride the `agent` field (see isGoogleInteractionsAgentSlug).
+		// The SDK's { managedAgent: string } shape is wire-identical to
+		// { agent } — the constructor sets the same fields for both — and takes
+		// a free string, avoiding a lying cast into its stale literal agent union.
+		return provider.interactions(
+			isGoogleInteractionsAgentSlug(model) ? { managedAgent: model } : model,
+		);
 	},
 	limitations: [
 		"Stateless mode: the full conversation context is sent with every turn (no server-side interaction chaining).",
-		"Interactions-only models and deep-research agents are not exposed through the chat UI.",
+		"Agent presets (antigravity-*, deep-research-*) are addressed through the Interactions `agent` field; classic model ids use `model`.",
 	],
 	probe: probeGoogleConnection,
 	testChat: testGoogleInteractionsChat,
