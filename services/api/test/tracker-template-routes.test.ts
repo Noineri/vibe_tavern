@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
-import { createStoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, CharacterFolder, toVtfContent } from "@vibe-tavern/db";
 import { normalizeInsightsConfig, normalizeSceneTrackerConfig, type ChatMode } from "@vibe-tavern/domain";
 import { CharacterAdapter } from "../src/api/adapters/character-adapter.js";
 import { InsightsAdapter } from "../src/api/adapters/insights-adapter.js";
@@ -166,6 +166,15 @@ describe("tracker template character routes (CT-3)", () => {
       const baseVersion = versions.find((version: { isActive: boolean }) => version.isActive);
       const firstTemplate = { ...TEMPLATE, scene: { ...TEMPLATE.scene, config: { ...TEMPLATE.scene.config, schema: { weather: { $type: "string" } } } } };
       await app.request(`/api/characters/${characterId}/tracker-template`, { method: "PUT", ...json({ template: firstTemplate }) });
+      // SU-4/C: the store writes no character folder — seed the root (the
+      // on-disk shape the version snapshot/swap still moves until SU-4v) from
+      // the row, so activating Base snapshots and restores the FIRST template.
+      const seeded = await stores.characters.getById(characterId);
+      await new CharacterFolder(stores.content).writeVtfFolder(
+        await stores.characters.resolveFolderName(characterId),
+        toVtfContent(seeded!),
+        characterId,
+      );
       const created = await app.request(`/api/characters/${characterId}/versions`, { method: "POST", ...json({ title: "Second" }) });
       expect(created.status).toBe(201);
       const secondTemplate = { ...TEMPLATE, scene: { ...TEMPLATE.scene, config: { ...TEMPLATE.scene.config, schema: { danger: { $type: "number" } } } } };

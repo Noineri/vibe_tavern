@@ -3,6 +3,10 @@ export { AgentReviewRoundStore } from './agent-review-round-store.js';
 export type { AgentReviewRoundRecord } from './agent-review-round-store.js';
 export type { Character, CreateCharacterData, UpdateCharacterData } from './character-store.js';
 
+// The Character↔VTF projections — SU-4/C: fixtures and the version materializer
+// seed/restore the versioned content set through the app's own projection.
+export { toVtfContent } from './character-projection.js';
+
 export { CharacterFolder } from './character-folder.js';
 
 export { CharacterDirectoryRegistry, DuplicateStorageIdError } from './character-directory-registry.js';

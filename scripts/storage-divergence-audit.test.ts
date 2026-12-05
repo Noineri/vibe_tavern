@@ -10,6 +10,7 @@ import {
 	CharacterStore,
 	CharacterFolder,
 	ContentStore,
+	toVtfContent,
 	STORAGE_FOLDERS,
 } from "../packages/db/src/index.js";
 import {
@@ -69,7 +70,10 @@ describe("storage divergence audit script", () => {
 			clock: fixedClock,
 			idGenerator: idGen,
 		});
-		await characters.create({ name: "Solo", description: "solo", firstMessage: "hey" });
+		const solo = await characters.create({ name: "Solo", description: "solo", firstMessage: "hey" });
+		// SU-4/C: the store no longer writes the character folder at create —
+		// seed it so the fixture's single character audits as `equal`.
+		await new CharacterFolder(content).writeVtfFolder(solo.id, toVtfContent(solo), solo.id);
 		// At rest like a real snapshot copy (VACUUM INTO output is delete-mode):
 		// no -wal/-shm side files, so a readonly open of the fixture touches
 		// nothing and the byte-identical assertions stay strict.

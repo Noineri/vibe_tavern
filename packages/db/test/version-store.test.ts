@@ -10,6 +10,7 @@ import { CharacterStore } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
 import { CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
 import { VersionStore } from "../src/stores/version-store.js";
+import { toVtfContent } from "../src/stores/character-projection.js";
 import { brandId, type CharacterId } from "@vibe-tavern/domain";
 
 const CHARS = STORAGE_FOLDERS.characters;
@@ -43,7 +44,19 @@ async function setupWithRegistry() {
   await registry.init();
   const characters = new CharacterStore(db, { folder: characterFolder, registry, clock, idGenerator: idGen });
   const versions = new VersionStore(db, { clock, idGenerator: idGen, folder: characterFolder, registry });
-  return { dataRoot, db, content, registry, characters, versions };
+  return { dataRoot, db, content, characterFolder, registry, characters, versions };
+}
+
+// SU-4/C: the character store no longer writes the character's root folder —
+// seed it (the on-disk shape the version snapshot/swap still moves until
+// SU-4v) from the character's current row.
+async function seedRoot(
+  folder: CharacterFolder,
+  characters: CharacterStore,
+  charId: string,
+): Promise<void> {
+  const char = (await characters.getById(charId))!;
+  await folder.writeVtfFolder(await characters.resolveFolderName(charId), toVtfContent(char), charId);
 }
 
 async function readProfile(dataRoot: string, charId: string, versionId?: string): Promise<string> {
@@ -89,9 +102,11 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("createVersion branches: current root is preserved, new version is active, root unchanged", async () => {
-    const { characters, versions, dataRoot } = await setup();
+    const { characterFolder, characters, versions, dataRoot } = await setup();
     const char = await characters.create({ name: "Elena", description: "calm", firstMessage: "Hello" });
     await versions.ensureBaseVersion(char.id);
+    // SU-4/C: the store writes no root folder — seed the branch root.
+    await seedRoot(characterFolder, characters, char.id);
 
     const beforeBranch = await readProfile(dataRoot, char.id);
 
@@ -113,19 +128,23 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("setActive swaps folders round-trip: edit active → switch → switch back preserves snapshot byte-identical", async () => {
-    const { characters, versions, dataRoot } = await setup();
+    const { characterFolder, characters, versions, dataRoot } = await setup();
     const char = await characters.create({
       name: "Silvius",
       description: "base body",
       firstMessage: "Greetings",
     });
     await versions.ensureBaseVersion(char.id);
+    await seedRoot(characterFolder, characters, char.id);
     const baseList = await versions.listVersions(char.id);
     const baseId = baseList[0].id;
 
     const aggressive = await versions.createVersion(char.id, "Aggressive");
     // Root now reflects the new (aggressive) active version. Edit it.
     await characters.update(char.id, { description: "AGGRESSIVE EDIT" });
+    // SU-4/C: the row edit no longer rewrites the root — re-seed it so the
+    // snapshot below carries the edit.
+    await seedRoot(characterFolder, characters, char.id);
     const editedProfile = await readProfile(dataRoot, char.id);
     expect(editedProfile).toContain("AGGRESSIVE EDIT");
     const editedInstructions = await readInstructions(dataRoot, char.id);
@@ -153,8 +172,11 @@ describe("VersionStore (VTF Phase 3)", () => {
   test("setActive is a no-op when the target is already active", async () => {
     const { dataRoot, characterFolder, characters, versions } = await setup();
     const char = await characters.create({ name: "N", description: "d", firstMessage: "f" });
+    await seedRoot(characterFolder, characters, char.id);
     const base = await versions.ensureBaseVersion(char.id);
     await characters.update(char.id, { description: "edited-root" });
+    // SU-4/C: re-seed so the root carries the row edit the snapshot guards.
+    await seedRoot(characterFolder, characters, char.id);
     const profileBefore = await readProfile(dataRoot, char.id);
 
     const snapshotSpy = spyOn(characterFolder, "snapshotToVersion");
@@ -182,9 +204,11 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("deleteVersion refuses the active version, removes non-active folder + row", async () => {
-    const { characters, versions, dataRoot } = await setup();
+    const { characterFolder, characters, versions, dataRoot } = await setup();
     const char = await characters.create({ name: "C", description: "d", firstMessage: "f" });
     await versions.ensureBaseVersion(char.id);
+    // SU-4/C: seed the root so the branch below snapshots a real Base folder.
+    await seedRoot(characterFolder, characters, char.id);
     const extra = await versions.createVersion(char.id, "Extra");
     // Extra is now active; Base is non-active.
     const list = await versions.listVersions(char.id);
@@ -204,9 +228,10 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("renameVersion updates the title without touching content", async () => {
-    const { characters, versions, dataRoot } = await setup();
+    const { characterFolder, characters, versions, dataRoot } = await setup();
     const char = await characters.create({ name: "R", description: "d", firstMessage: "f" });
     const base = await versions.ensureBaseVersion(char.id);
+    await seedRoot(characterFolder, characters, char.id);
     const profileBefore = await readProfile(dataRoot, char.id);
     const instructionsBefore = await readInstructions(dataRoot, char.id);
 
@@ -231,11 +256,14 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("getById reflects the active version after a switch (the switch materializes the restored document set into the row)", async () => {
-    const { dataRoot, characters, versions } = await setup();
+    const { characterFolder, dataRoot, characters, versions } = await setup();
     const char = await characters.create({ name: "V", description: "orig", firstMessage: "f" });
     await versions.ensureBaseVersion(char.id);
+    await seedRoot(characterFolder, characters, char.id);
     const v2 = await versions.createVersion(char.id, "V2");
     await characters.update(char.id, { description: "v2-body" });
+    // SU-4/C: re-seed so the root carries the row edit the switch snapshots.
+    await seedRoot(characterFolder, characters, char.id);
 
     const baseList = await versions.listVersions(char.id);
     const baseId = baseList.find((v) => v.title === "Base")!.id;
@@ -261,13 +289,14 @@ describe("VersionStore (VTF Phase 3)", () => {
   });
 
   test("version snapshots remain reachable and basename follows the restored version name", async () => {
-    const { dataRoot, content, registry, characters, versions } = await setupWithRegistry();
+    const { dataRoot, characterFolder, content, registry, characters, versions } = await setupWithRegistry();
     const char = await characters.create({
       name: "Silvius",
       description: "base body",
       firstMessage: "Greetings",
     });
     const base = await versions.ensureBaseVersion(char.id);
+    await seedRoot(characterFolder, characters, char.id);
     const aggressive = await versions.createVersion(char.id, "Aggressive");
 
     // The active branch changes both authored content and the display name.
@@ -275,6 +304,8 @@ describe("VersionStore (VTF Phase 3)", () => {
       name: "Silvius Aggressive",
       description: "aggressive body",
     });
+    // SU-4/C: re-seed the (renamed) root so it carries the branch's content.
+    await seedRoot(characterFolder, characters, char.id);
     expect(await registry.resolve(char.id)).toBe("silvius-aggressive");
 
     // Activating Base restores profile.name="Silvius", so VersionStore must
@@ -316,6 +347,8 @@ describe("VersionStore — storage-unification characterization (pins today's na
   async function makeThreeVersions() {
     const s = await setup();
     const char = await s.characters.create({ name: "Twin", description: "base-text", firstMessage: "base-hello" });
+    // SU-4/C: seed the root folder the version snapshots/swap still move.
+    await seedRoot(s.characterFolder, s.characters, char.id);
     const base = await s.versions.ensureBaseVersion(char.id);
     expect(base.title).toBe("Base");
 
@@ -326,6 +359,7 @@ describe("VersionStore — storage-unification characterization (pins today's na
 
     // Edit the active (Second) content at the root; Base stays inactive with its own text.
     await s.characters.update(char.id, { description: "second-text", firstMessage: "second-hello" });
+    await seedRoot(s.characterFolder, s.characters, char.id); // the row edit no longer rewrites the root
     expect((await s.characters.getById(char.id))?.description).toBe("second-text");
     let list = await s.versions.listVersions(char.id);
     expect(list.find((v) => v.id === base.id)?.isActive).toBe(false);
@@ -337,6 +371,7 @@ describe("VersionStore — storage-unification characterization (pins today's na
     expect(await readProfile(s.dataRoot, char.id, second.id)).toContain("second-text");
     expect((await s.characters.getById(char.id))?.description).toBe("second-text");
     await s.characters.update(char.id, { description: "third-text", firstMessage: "third-hello" });
+    await seedRoot(s.characterFolder, s.characters, char.id); // the row edit no longer rewrites the root
 
     // The active (Third) shows its own text; the two inactive folders hold theirs.
     expect((await s.characters.getById(char.id))?.description).toBe("third-text");

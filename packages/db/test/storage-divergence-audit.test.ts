@@ -10,6 +10,7 @@ import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { CharacterStore } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
+import { toVtfContent } from "../src/stores/character-projection.js";
 import { VersionStore } from "../src/stores/version-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
@@ -62,29 +63,43 @@ async function buildFixture(): Promise<Fixture> {
 
 	const charFolder = (id: string) => join(dataRoot, CHARS, id);
 
+	// SU-4/C: the store no longer writes the character folder at create — seed
+	// the on-disk shape each divergence class needs from the just-written row.
+	// This fixture's store has no registry, so the folder lands at the opaque id.
+	async function seedFolder(charId: string): Promise<void> {
+		const char = (await characters.getById(charId))!;
+		await folder.writeVtfFolder(charId, toVtfContent(char), charId);
+	}
+
 	// ── Characters: one per class ────────────────────────────────────────────
-	// equal: create writes row + folder from the same content.
+	// equal: row and folder written from the same content.
 	const eqChar = await characters.create({ name: "Eq Char", description: "steady", firstMessage: "hello" });
+	await seedFolder(eqChar.id);
 	// differs: the DB row is edited behind the store's back; the folder keeps the old text.
 	const diffChar = await characters.create({ name: "Diff Char", description: "folder text", firstMessage: "hi" });
+	await seedFolder(diffChar.id);
 	await db.update(charactersTable).set({ description: "row-edited" }).where(eq(charactersTable.id, diffChar.id));
 	// file-missing: the whole folder is removed; the row stays.
 	const missingChar = await characters.create({ name: "Missing Char", description: "gone", firstMessage: "hi" });
+	await seedFolder(missingChar.id);
 	await content.deleteEntityFolder(CHARS, missingChar.id);
 	// malformed: profile.md exists on disk but the reader fails on it — a
 	// DIRECTORY where the file should be (pathExists true, readText throws).
 	const malformedChar = await characters.create({ name: "Malformed Char", description: "junk", firstMessage: "hi" });
+	await seedFolder(malformedChar.id);
 	await rm(join(charFolder(malformedChar.id), "profile.md"));
 	await mkdir(join(charFolder(malformedChar.id), "profile.md"));
 	// degenerate: profile.md reads but parses to an empty name AND empty first
 	// message — the greetings folder must go too, or the parse keeps the
 	// orphaned greeting text and the class would be differs, not degenerate.
 	const degenerateChar = await characters.create({ name: "Degenerate Char", description: "overrides", firstMessage: "hi" });
+	await seedFolder(degenerateChar.id);
 	await Bun.write(join(charFolder(degenerateChar.id), "profile.md"), "this file is not a VTF profile\n");
 	await rm(join(charFolder(degenerateChar.id), "greetings"), { recursive: true });
 
 	// ── Inactive named versions: readable / malformed / degenerate / missing ──
 	const vChar = await characters.create({ name: "Versioned", description: "v0", firstMessage: "hey" });
+	await seedFolder(vChar.id); // the root the version snapshots below copy from
 	const base = await versions.ensureBaseVersion(vChar.id);
 	const second = await versions.createVersion(vChar.id, "Second");
 	const third = await versions.createVersion(vChar.id, "Third");
@@ -255,12 +270,16 @@ describe("storage divergence audit (SU-1)", () => {
 
 	test("samples are bounded at 20 per class", async () => {
 		// A fixture with 21 agreeable characters: equal is counted 21 times but
-		// sampled at most 20.
+		// sampled at most 20. SU-4/C: create writes no folder — seed each one.
 		const root = await mkdtemp(join(tmpdir(), "vt-sdua-bound-"));
 		const db = await createDb(join(root, "vibe-tavern.db"));
 		const content = new ContentStore({ fileStore: createFileStore(root) });
-		const store = new CharacterStore(db, { folder: new CharacterFolder(content), clock: fixedClock, idGenerator: idGen });
-		for (let i = 0; i < 21; i++) await store.create({ name: `Bulk ${i}`, description: "same", firstMessage: "hi" });
+		const folder = new CharacterFolder(content);
+		const store = new CharacterStore(db, { folder, clock: fixedClock, idGenerator: idGen });
+		for (let i = 0; i < 21; i++) {
+			const char = await store.create({ name: `Bulk ${i}`, description: "same", firstMessage: "hi" });
+			await folder.writeVtfFolder(char.id, toVtfContent((await store.getById(char.id))!), char.id);
+		}
 		db.$client.close();
 
 		const bound = await auditStorageDivergence({ dataDir: root, dbPath: join(root, "vibe-tavern.db") });
@@ -278,15 +297,19 @@ describe("storage divergence audit (SU-1)", () => {
 		const root = await mkdtemp(join(tmpdir(), "vt-sdua-empty-"));
 		const db = await createDb(join(root, "vibe-tavern.db"));
 		const content = new ContentStore({ fileStore: createFileStore(root) });
-		const store = new CharacterStore(db, { folder: new CharacterFolder(content), clock: fixedClock, idGenerator: idGen });
+		const folder = new CharacterFolder(content);
+		const store = new CharacterStore(db, { folder, clock: fixedClock, idGenerator: idGen });
 		const blankBoth = await store.create({ name: "Blank Both", description: "text", firstMessage: "hi" });
+		await folder.writeVtfFolder(blankBoth.id, toVtfContent((await store.getById(blankBoth.id))!), blankBoth.id);
 		const folderOnly = await store.create({
 			name: "Folder Only",
 			description: "text",
 			firstMessage: "hi",
 			personalitySummary: "the folder keeps this",
 		});
+		await folder.writeVtfFolder(folderOnly.id, toVtfContent((await store.getById(folderOnly.id))!), folderOnly.id);
 		const rowOnly = await store.create({ name: "Row Only", description: "text", firstMessage: "hi" });
+		await folder.writeVtfFolder(rowOnly.id, toVtfContent((await store.getById(rowOnly.id))!), rowOnly.id);
 		const blank = {
 			personalitySummary: "",
 			defaultScenario: "",

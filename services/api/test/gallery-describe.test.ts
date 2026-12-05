@@ -272,6 +272,12 @@ describe("Vision describe (A6)", () => {
 		const char = await stores.characters.create({ name: "Aria", description: "original" });
 		const dir = await stores.characters.resolveFolderName(char.id);
 		const profilePath = join(dataRoot, CHARS, dir, "profile.md");
+		// SU-4/C: the store writes no character folder — seed a profile.md (the
+		// on-disk shape of a reconciled install) so the boundary below, "a media
+		// point-update leaves the profile file untouched", has a file to leave
+		// untouched.
+		await mkdir(join(dataRoot, CHARS, dir), { recursive: true });
+		await Bun.write(profilePath, "---\nname: Aria\n---\n# PERSONALITY\n\nseeded\n");
 		const { mtimeMsMs } = await import("node:fs/promises").then((fs) => fs.stat(profilePath).then((s) => ({ mtimeMsMs: s.mtimeMs })));
 		await new Promise((r) => setTimeout(r, 30));
 		await stores.characters.setMediaFields(char.id, { avatarDescription: "x", includeAvatarInPrompt: true });

@@ -289,6 +289,11 @@ describe("C1 avatar adapter: character", () => {
 		const char = await stores.characters.create({ name: "Aria", description: "original" });
 		const dir = await stores.characters.resolveFolderName(char.id);
 		const profilePath = join(dataRoot, CHARS, dir, "profile.md");
+		// SU-4/C: the store writes no character folder — seed a profile.md (the
+		// on-disk shape of a reconciled install) so the boundary below, "an avatar
+		// upload leaves the profile file untouched", has a file to leave untouched.
+		await mkdir(join(dataRoot, CHARS, dir), { recursive: true });
+		await Bun.write(profilePath, "---\nname: Aria\n---\n# PERSONALITY\n\nseeded\n");
 		const profileMtimeBefore = (await stat(profilePath)).mtimeMs;
 
 		// small delay so mtime resolution can't mask a rewrite
