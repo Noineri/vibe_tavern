@@ -37,7 +37,7 @@ import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
-import { packMonolith, type VtfCharacterContent } from "@vibe-tavern/db";
+import { packMonolith, CharacterFolder, type VtfCharacterContent } from "@vibe-tavern/db";
 import { setTokenCountFn } from "@vibe-tavern/prompt-pipeline";
 
 /** A real SessionRuntime backed by a fresh temp SQLite DB + content store. */
@@ -266,6 +266,79 @@ describe("VTF-11 — VTF monolith round-trip (extensions + character_book surviv
 			finally {
 				await envB.cleanup();
 			}
+		}
+		finally {
+			await envA.cleanup();
+		}
+	});
+});
+
+// Storage Unification SU-4/B: the character export boundary is the database.
+// exportCharacter builds the card's `data` from stores.characters.getById —
+// the row since SU-4/A removed the VTF read overlay — so every consumer that
+// serializes an export (the ST JSON download, and the client-side PNG card and
+// VTF monolith built from it) is generated from the database. This pin proves
+// it at the real runtime boundary: a folder drifted behind the store's back
+// (post-reconcile drift; SU-8 has not moved files yet) does not leak into the
+// export, and the `original.json` unknown-fields channel — the one folder file
+// any export path still reads, written at import and moved to
+// `st_original_json` in SU-6 — stays intact.
+describe("SU-4/B — character exports are generated from the database row", () => {
+	beforeAll(() => setTokenCountFn((text: string) => text.length));
+	afterAll(() => setTokenCountFn(() => 0));
+
+	it("the exported card's known fields come from the row: post-pass folder drift does not change the export", async () => {
+		const envA = await createTestRuntime("su4b-export-row");
+		try {
+			// Import the V3 card (writes the row, the VTF folder, and original.json),
+			// then move a known field through the real store.
+			const importA = await envA.runtime.importJson({
+				fileName: "silvius.json",
+				jsonText: JSON.stringify(V3_CARD),
+			});
+			const idA = importA.characterId!;
+			await envA.stores.characters.update(idA, { description: "row description" });
+
+			// Drift the folder behind the store's back: rewrite it with a different
+			// name and description (everything else mirrors the imported card, so
+			// name and description are the only divergences the pin can catch).
+			const dir = await envA.stores.characters.resolveFolderName(idA);
+			const FOLDER_DRIFT: VtfCharacterContent = {
+				name: "Folder Name",
+				description: "folder description",
+				personalitySummary: "calm",
+				defaultScenario: "A tavern at the forest's edge.",
+				firstMessage: "The door creaks open.",
+				mesExample: "<START>\n{{char}}: Welcome.",
+				mesExampleMode: "always",
+				mesExampleDepth: 4,
+				alternateGreetings: ["A second opener."],
+				postHistoryInstructions: "",
+				creatorNotes: "Internal notes.",
+				depthPrompt: "",
+				depthPromptDepth: 4,
+				depthPromptRole: "system",
+				systemPrompt: "",
+				tags: ["modern", "werewolf"],
+				extensions: { creator: "anonymous", character_version: "1.0" },
+			};
+			await new CharacterFolder(envA.stores.content).writeVtfFolder(dir, FOLDER_DRIFT, idA);
+
+			// The export is the row: neither drifted value leaks into the card.
+			const exported = await envA.runtime.exportCharacter(idA);
+			const data = exported.data as Record<string, unknown>;
+			expect(data.name).toBe("Silvius"); // row wins over the drifted "Folder Name"
+			expect(data.description).toBe("row description"); // row wins over the folder
+			// The row's extensions (holding the card's unknowns) pass through too.
+			expect((data.extensions as Record<string, unknown>).fav_colour).toBe("teal");
+			// ...and the export agrees with what the application shows (getById).
+			const stored = await envA.stores.characters.getById(idA);
+			expect(stored?.name).toBe("Silvius");
+			expect(stored?.description).toBe("row description");
+
+			// The original.json unknown-fields channel is untouched (SU-6's boundary):
+			// the import-written payload still merges back into the export.
+			expect(exported.source_url).toBe("https://example.com/origins/silvius");
 		}
 		finally {
 			await envA.cleanup();
