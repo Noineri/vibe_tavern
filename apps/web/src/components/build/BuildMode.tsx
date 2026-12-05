@@ -532,19 +532,11 @@ function BuildModeInner({ character, isSaving, buildTab, activeTrace, promptTrac
   // scroll container's own padding region (inside the overflow clip
   // rectangle); see CharacterForm.tsx's glass-bar doc comment. The vertical
   // orientation's viewport overflow-x: hidden clips the same glass-bar
-  // ::before bleed the D4 overflow-x-clip guarded below. Full-bleed panels
-  // keep the plain host div: its h-full children manage their own scrolling.
+  // ::before bleed. Full-bleed panels instead get a bounded clipping host;
+  // their own panes or picker own scrolling, never this wrapper.
   if (isFullBleed) {
     return (
-      <div
-        // D4 (v1.2.1): overflow-x-clip — same glass-bar ::before bleed as the
-        // mobile container above (bar spans exactly the 40px padding box).
-        // Class string preserved verbatim from the pre-CNR-8j container (the
-        // non-full-bleed base classes + the full-bleed extras as cn joined
-        // them); the axis utilities win over `overflow-hidden` in stylesheet
-        // order, so overflow-x clips while h-full children never overflow y.
-        className="flex-1 overflow-y-auto overflow-x-clip flex overflow-hidden p-0"
-      >
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {renderPanelContent()}
       </div>
     );

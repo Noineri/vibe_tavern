@@ -1751,22 +1751,29 @@ describe("ExperienceEditor", () => {
     expect(container.querySelector('input[placeholder="script_name"]')).toBeNull();
   });
 
-  // 4a mobile audit pins (MOBILE_AND_PROMPT_FIXES_REPORT, 2026-08-17): the
-  // mobile-only reworks are `max-md:` variants (desktop classes untouched —
-  // useIsMobile / the shell's mobile branch break at 768px, same as Tailwind's
-  // md). happy-dom computes no layout, so these pins assert the responsive
-  // classes on the real rendered DOM.
-  it("picker view owns a mobile scroll container (4a defect 1: list could not scroll)", async () => {
-    serverScripts = [];
-    const { getByTestId } = render(<ExperienceEditor />);
-    await waitFor(() => expect(getByTestId("experience-picker-scroll")).toBeTruthy());
-    const scroller = getByTestId("experience-picker-scroll");
-    expect(scroller.classList.contains("max-md:h-full")).toBe(true);
-    expect(scroller.classList.contains("max-md:overflow-y-auto")).toBe(true);
-    // Desktop keeps the old behavior (no forced scroll container of its own —
-    // the max-md variants simply do not apply at ≥768px).
-    expect(scroller.classList.contains("max-w-[860px]")).toBe(true);
-  });
+  for (const mobile of [false, true]) {
+    it(`only the ${mobile ? "phone" : "desktop"} picker owns a bounded thin lane`, async () => {
+      serverScripts = [{ ...baseScript }];
+      mobileMocks.mobile = mobile;
+      const view = render(<ExperienceEditor />);
+      const card = await view.findByText("Existing Rules");
+      const lane = view.getByTestId("experience-picker-scroll");
+      expect(lane.getAttribute("data-scroll-area")).toBe("thin");
+      expect(lane.classList.contains("h-full")).toBe(true);
+      expect(lane.querySelectorAll("[data-scroll-viewport]")).toHaveLength(1);
+      const viewport = lane.querySelector<HTMLElement>("[data-scroll-viewport]");
+      expect(card.closest("[data-scroll-viewport]")).toBe(viewport);
+      expect(viewport?.style.overflowX).toBe("hidden");
+      expect(card.closest("[data-scroll-content]")?.classList.contains("max-w-[860px]")).toBe(true);
+      expect(view.getByRole("button", { name: "experience_editor_create_new" }).closest("[data-scroll-viewport]")).toBe(viewport);
+      expect(view.getByRole("button", { name: "experience_editor_import" }).closest("[data-scroll-viewport]")).toBe(viewport);
+
+      await act(async () => { fireEvent.click(card); });
+      expect(view.queryByTestId("experience-picker-scroll")).toBeNull();
+      if (mobile) expect(await view.findByTestId("copilot-mobile-back")).toBeTruthy();
+      else expect(await view.findByRole("button", { name: "experience_editor_back" })).toBeTruthy();
+    });
+  }
 
   it("script header (E6): mobile management cluster lives in the Правка tab; back folds into the tab-bar row", async () => {
     serverScripts = [{ ...baseScript }];
