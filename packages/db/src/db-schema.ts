@@ -76,8 +76,6 @@ export const characters = sqliteTable('characters', {
   mesExampleMode: text('mes_example_mode').notNull().default('always'),
   mesExampleDepth: integer('mes_example_depth').notNull().default(4),
   status: text('status').notNull().default('active'),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
@@ -131,8 +129,6 @@ export const personas = sqliteTable('personas', {
   includeAvatarInPrompt: integer('include_avatar_in_prompt', { mode: 'boolean' }).notNull().default(false),
   avatarDescription: text('avatar_description'),
   defaultForNewChats: integer('default_for_new_chats').notNull().default(0),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
@@ -356,8 +352,6 @@ export const lorebooks = sqliteTable('lorebooks', {
   chatId: text('chat_id').references(() => chats.id, { onDelete: 'cascade' }),
   enabled: integer('enabled').notNull().default(1),
   extensionsJson: text('extensions_json').notNull().default('{}'),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 }, (table) => ({
@@ -411,8 +405,6 @@ export const loreEntries = sqliteTable('lore_entries', {
   sortOrder: integer('sort_order').notNull().default(0),
   automationId: text('automation_id').notNull().default(''),
   metadataJson: text('metadata_json').notNull().default('{}'),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 }, (table) => ({
@@ -501,8 +493,6 @@ export const scripts = sqliteTable('scripts', {
   // Null = no profile assigned ⇒ behavior identical to the built-in seed.
   copilotProfileId: text('copilot_profile_id'),
   extensionsJson: text('extensions_json').notNull().default('{}'),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 }, (table) => ({
@@ -875,7 +865,6 @@ export const chatSummaries = sqliteTable('chat_summaries', {
   excludeSummarized: integer('exclude_summarized').notNull().default(1),
   source: text('source').notNull().default('manual'),
   sortOrder: integer('sort_order').notNull().default(0),
-  contentHash: text('content_hash'),
   // The summary's body text. Today it lives ONLY in data/summaries/<id>.md
   // (chat-summary-store readText/writeText); STORAGE_UNIFICATION_PLAN moves it
   // into this column — the store reads/writes it from Wave 3 on. Null = not
@@ -1030,8 +1019,6 @@ export const promptPresets = sqliteTable('prompt_presets', {
   // chat input surfaces the one-shot prefill chip/bubble (capability-gated).
   // The preset's persistent prefill value is untouched by it.
   perSendPrefillEnabled: integer('per_send_prefill_enabled', { mode: 'boolean' }).notNull().default(false),
-  contentHash: text('content_hash'),
-  hasFileOnDisk: integer('has_file_on_disk').notNull().default(0),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });

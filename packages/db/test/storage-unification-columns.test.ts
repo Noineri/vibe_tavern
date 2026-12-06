@@ -114,14 +114,24 @@ describe("SU-2: the storage reconcile columns exist after the real migration", (
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), "vt-su2cols-"));
 
-    // Build the trimmed pre-change folder: every journal entry except the
-    // newest, so a database opened through it predates the newest migration —
-    // the one this unit generates.
+    // Build the trimmed pre-change folder: every journal entry BEFORE this
+    // unit's own migration, located by content (st_original_json names no
+    // earlier migration and no later one — positional trimming would cut a
+    // newer migration instead the moment one lands, as 0147's drop did).
     const journal = JSON.parse(
       await readFile(join(DRIZZLE_DIR, "meta", "_journal.json"), "utf8"),
     ) as JournalFile;
     expect(journal.entries.length).toBeGreaterThan(1);
-    const preEntries = journal.entries.slice(0, -1);
+    const su2Idx = (
+      await Promise.all(
+        journal.entries.map(async (entry) => ({
+          entry,
+          sql: await readFile(join(DRIZZLE_DIR, `${entry.tag}.sql`), "utf8"),
+        })),
+      )
+    ).findIndex(({ sql }) => sql.includes("st_original_json"));
+    expect(su2Idx).toBeGreaterThan(0);
+    const preEntries = journal.entries.slice(0, su2Idx);
     const preFolder = join(root, "drizzle-pre");
     await mkdir(join(preFolder, "meta"), { recursive: true });
     for (const entry of preEntries) {

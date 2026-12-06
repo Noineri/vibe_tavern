@@ -1030,6 +1030,13 @@
       "when": 1796414335144,
       "tag": "0146_youthful_white_tiger",
       "breakpoints": true
+    },
+    {
+      "idx": 147,
+      "version": "6",
+      "when": 1796538211951,
+      "tag": "0147_confused_deathstrike",
+      "breakpoints": true
     }
   ]
 }
