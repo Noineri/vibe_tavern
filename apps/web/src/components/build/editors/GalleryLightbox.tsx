@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { useKeyDown } from "../../../hooks/use-key-down.js";
 import { CustomTooltip } from "../../shared/Tooltip.js";
 import { Icons } from "../../shared/icons.js";
@@ -29,6 +30,13 @@ interface GalleryLightboxProps {
  * `describing[characterId].has(id)` is the in-flight flag, and cancel calls
  * `cancelDescribe` (aborts the in-flight vision request). Edit persists via
  * `updateDescription` (optimistic).
+ *
+ * The root mounts through createPortal(document.body) — the chat lightbox's
+ * shape. The gallery grid lives inside the shared ScrollArea viewport, whose
+ * `isolate` (load-bearing for its overlay lanes) confines every descendant
+ * z-index to a stacking context BELOW the `sticky z-50` top bar; an inline
+ * fixed z-[100] overlay there fails to dim the top bar (owner defect
+ * 2026-12-06). The portal puts the overlay in the root stacking context.
  */
 export function GalleryLightbox({ characterId, assets, index, onIndexChange, onClose }: GalleryLightboxProps) {
   const { t } = useT();
@@ -79,7 +87,7 @@ export function GalleryLightbox({ characterId, assets, index, onIndexChange, onC
     else if (e.key === "ArrowLeft" && hasNav) goPrev();
   });
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-[100] flex animate-fade-in items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
       onClick={editing ? undefined : onClose}
@@ -228,6 +236,7 @@ export function GalleryLightbox({ characterId, assets, index, onIndexChange, onC
           </div>
         )}
       </ScrollArea>
-    </div>
+    </div>,
+    document.body,
   );
 }
