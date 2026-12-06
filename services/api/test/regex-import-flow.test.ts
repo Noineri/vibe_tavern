@@ -33,11 +33,13 @@ import { tmpdir } from "node:os";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { importJson } from "../src/runtime/session/session-runtime-import-export.js";
+import * as importExportModule from "../src/runtime/session/session-runtime-import-export.js";
 import type { ImportExportModuleDeps, ImportExportResolver } from "../src/runtime/session/session-runtime-import-export.js";
+import { PromptAssemblyService } from "../src/domain/prompt/prompt-assembly-service.js";
 import type { ChatApplicationService } from "../src/domain/chat/chat-application-service.js";
 import type { IChatOrder } from "../src/runtime/session/session-runtime-chat-order.js";
 import { brandId, type ChatId, type PersonaId, type PromptPresetId } from "@vibe-tavern/domain";
-import type { CharacterStore, ChatStore, ContentStore, FileStore, RegexStore, StoreContainer } from "@vibe-tavern/db";
+import type { CharacterStore, ChatStore, RegexStore, StoreContainer } from "@vibe-tavern/db";
 import { makeCharacterRow } from "./copilot-test-builders.js";
 import { makeSessionSnapshot } from "./insights-test-builders.js";
 import { strictTestDouble } from "./strict-test-double.js";
@@ -255,10 +257,6 @@ describe("RXU-23 card regex import flow", () => {
           },
           "regex dedupe: stores.characters",
         ),
-        content: {
-          ...stores.content,
-          writeEntity: async () => "stub/path",
-        },
       },
       // Export-only seams importJson never calls (lean: true — getSnapshot is
       // skipped by the same flag); inert labeled doubles per the
@@ -274,7 +272,6 @@ describe("RXU-23 card regex import flow", () => {
         "regex dedupe: chatApp",
       ),
       chatOrder: strictTestDouble<IChatOrder>({ add: () => {} }, "regex dedupe: chatOrder"),
-      fileStore: strictTestDouble<FileStore>({}, "regex dedupe: fileStore (uncalled seam)"),
       resolveDefaultPersonaId: async () => brandId<PersonaId>("persona_default"),
       resolveDefaultPromptPresetId: async () => brandId<PromptPresetId>("preset_default"),
       seedImportedOpening: async () => {},
@@ -397,10 +394,6 @@ describe("RXU-23 card regex import flow", () => {
             { listByCharacter: mock(async () => []) },
             "skipExisting: stores.chats",
           ),
-          content: strictTestDouble<ContentStore>(
-            { writeEntity: mock(async () => "stub/path") },
-            "skipExisting: stores.content",
-          ),
           regex: strictTestDouble<RegexStore>(
             {
               listProfiles: regexExplosion,
@@ -429,12 +422,6 @@ describe("RXU-23 card regex import flow", () => {
         "skipExisting: chatApp",
       ),
       chatOrder: strictTestDouble<IChatOrder>({ add: mock(() => {}) }, "skipExisting: chatOrder"),
-      fileStore: strictTestDouble<FileStore>(
-        {
-          resolvePath: () => { throw new Error("fileStore should not be called by importJson"); },
-        },
-        "skipExisting: fileStore",
-      ),
       resolveDefaultPersonaId: mock(async () => brandId<PersonaId>("persona_default")),
       resolveDefaultPromptPresetId: mock(async () => brandId<PromptPresetId>("preset_default")),
       seedImportedOpening: mock(async () => {}),
@@ -453,4 +440,38 @@ describe("RXU-23 card regex import flow", () => {
     // Whole-character skip: no regex count at all (field omitted, not 0).
     expect(result.createdRegexPresets).toBeUndefined();
   });
+});
+
+// ─── SU-6/C (STORAGE_UNIFICATION_PLAN): the uncalled mirror writers stay removed
+//
+// The three mirror writers are REMOVED, on the owner's 2026-12-04 condition —
+// asked whether the writers are really uncalled, she answered: if they truly
+// have no callers, yes, remove them. Nothing called them. The pre-deletion
+// searches (git grep over every tracked file at the removal's HEAD):
+//
+//   git grep -n "mirrorChatTranscript"
+//     → the module definition (session-runtime-import-export.ts) + the
+//       SessionRuntime passthrough, nothing else;
+//   git grep -n "mirrorPromptTrace"
+//     → the module definition + the SessionRuntime passthrough, nothing else;
+//   git grep -n "exportTraceToFile"
+//     → the PromptAssemblyService definition, nothing else.
+//
+// No route, adapter, contract, runtime or test called any of the five.
+// `bun run typecheck` is the compiler proof after the deletion. This pin keeps
+// the removal durable: re-adding any of the five surfaces fails here first.
+describe("SU-6/C — the uncalled mirror writers stay removed", () => {
+	it("the import/export module no longer exports the mirror writers", () => {
+		expect("mirrorChatTranscript" in importExportModule).toBe(false);
+		expect("mirrorPromptTrace" in importExportModule).toBe(false);
+	});
+
+	it("SessionRuntime no longer carries the mirror passthroughs", () => {
+		expect("mirrorChatTranscript" in SessionRuntime.prototype).toBe(false);
+		expect("mirrorPromptTrace" in SessionRuntime.prototype).toBe(false);
+	});
+
+	it("PromptAssemblyService no longer carries exportTraceToFile", () => {
+		expect("exportTraceToFile" in PromptAssemblyService.prototype).toBe(false);
+	});
 });

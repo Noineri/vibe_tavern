@@ -30,7 +30,7 @@ import { storeAttachmentToReportSnapshot } from "../interactive/experience-repor
 import { isRecordSchemaCompatible } from "../insights/scene-cache.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { findBranchOfChat } from "../chat/chat-branch-ownership.js";
-import { type FileStore, STORAGE_FOLDERS } from "@vibe-tavern/db";
+import type { FileStore } from "@vibe-tavern/db";
 import { buildChatSummaryContext } from "./chat-summary-selection.js";
 import { mapPromptLayerDto } from "./prompt-layer-dto.js";
 import { priorUserMessageCreatedAt } from "./idle-duration.js";
@@ -739,20 +739,5 @@ export class PromptAssemblyService {
       scriptResult,
       recentMessageCount: recentMessages.length,
     };
-  }
-
-  async exportTraceToFile(traceId: string): Promise<string> {
-    const trace = await this.stores.traces.getTrace(traceId);
-    if (!trace) {
-      throw new Error(`Prompt trace '${traceId}' was not found.`);
-    }
-    // data/traces/{yyyy-mm-dd}/{promptTraceId}.json
-    const date = trace.createdAt.split("T")[0];
-    const filePath = this.fileStore.resolvePath(
-      STORAGE_FOLDERS.traces,
-      `${date}/${traceId}.json`,
-    );
-    await this.fileStore.writeJson(filePath, trace);
-    return filePath;
   }
 }

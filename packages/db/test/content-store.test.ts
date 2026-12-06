@@ -231,3 +231,24 @@ describe("ContentStore directory rename + listing (HUMAN_READABLE_FOLDERS)", () 
 		expect(await content.readEntityTextFile(CHARS, "Andrea", "profile.md")).toBe("existing");
 	});
 });
+
+// Storage Unification SU-6/C: the file-era summary text surface and the lazy
+// JSON migration left content-store.ts with the storage switch — nothing calls
+// them any more (all-tracked-file greps; the compiler carries the removal).
+// This pin keeps the removal durable: a re-appearance of any member fails here
+// first.
+describe("ContentStore removed text/JSON surface (SU-6/C)", () => {
+	test("the file-era summary text methods are gone", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-cs-test-"));
+		const content = new ContentStore({ fileStore: createFileStore(dir) });
+		expect("writeText" in content).toBe(false);
+		expect("deleteText" in content).toBe(false);
+	});
+
+	test("the lazy JSON migration and the JSON probe are gone", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-cs-test-"));
+		const content = new ContentStore({ fileStore: createFileStore(dir) });
+		expect("readOrMigrate" in content).toBe(false);
+		expect("exists" in content).toBe(false);
+	});
+});

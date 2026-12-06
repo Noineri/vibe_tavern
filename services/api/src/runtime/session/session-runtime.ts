@@ -560,7 +560,6 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 			resolver: this.resolver,
 			chatApp: this.chatApp,
 			chatOrder: this.chatOrder,
-			fileStore: this.stores.content.fileStore,
 			resolveDefaultPersonaId: () => this.persona.resolveDefaultId(),
 			resolveDefaultPromptPresetId: () => this.ensureDefaultPresetId(),
 			getSnapshot: (chatId) => this.getSnapshot(chatId),
@@ -579,14 +578,6 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 
 	async exportPromptTrace(traceId: string): Promise<PromptTraceRecordDto> {
 		return await importExportModule.exportPromptTrace(this.importExportDeps, traceId);
-	}
-
-	async mirrorChatTranscript(chatId: string): Promise<string[]> {
-		return await importExportModule.mirrorChatTranscript(this.importExportDeps, chatId);
-	}
-
-	async mirrorPromptTrace(traceId: string): Promise<string> {
-		return await importExportModule.mirrorPromptTrace(this.importExportDeps, traceId);
 	}
 
 	async importJson(input: { fileName: string; jsonText?: string; monolithText?: string; chatId?: string; skipExisting?: boolean; lean?: boolean; importEmbeddedBook?: boolean; enableImportedRegexProfile?: boolean }): Promise<ImportResult> {

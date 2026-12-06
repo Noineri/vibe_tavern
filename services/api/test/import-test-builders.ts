@@ -28,7 +28,6 @@ import type {
 	CharacterStore,
 	ChatStore,
 	ContentStore,
-	FileStore,
 	LorebookStore,
 	MessageStore,
 	StoreContainer,
@@ -63,8 +62,6 @@ export interface ImportExportDepsFixture {
 	/** `resolver` members — export-only; unprovided members throw a labeled
 	 *  miss (the old stubs' explicit throwers, kept as the seam's invariant). */
 	resolver?: Partial<ImportExportResolver>;
-	/** `fileStore` members — export-only; unprovided members throw labeled. */
-	fileStore?: Partial<Pick<FileStore, "resolvePath">>;
 	/** `chatApp.createChat` (the target chat the import lands in). */
 	chatApp?: Partial<Pick<ChatApplicationService, "createChat">>;
 	/** `chatOrder.add`. */
@@ -148,7 +145,6 @@ export function makeImportExportDeps(
 			getSnapshot: fixture.getSnapshot ?? (async () => makeSessionSnapshot()),
 			seedImportedOpening: fixture.seedImportedOpening ?? (async () => {}),
 			...(fixture.resolver ? { resolver: strictTestDouble<ImportExportResolver>(fixture.resolver, sliceLabel("resolver")) } : {}),
-			...(fixture.fileStore ? { fileStore: strictTestDouble<FileStore>(fixture.fileStore, sliceLabel("fileStore")) } : {}),
 		},
 		label,
 	);

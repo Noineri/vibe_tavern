@@ -1,6 +1,4 @@
-import { resolve } from "node:path";
-import { mkdir } from "node:fs/promises";
-import { type StoreContainer, type FileStore, STORAGE_FOLDERS, unpackMonolith } from "@vibe-tavern/db";
+import { type StoreContainer, unpackMonolith } from "@vibe-tavern/db";
 import type {
 	ChatId,
 	PersonaId,
@@ -34,7 +32,6 @@ export interface ImportExportModuleDeps {
 	resolver: ImportExportResolver;
 	chatApp: ChatApplicationService;
 	chatOrder: IChatOrder;
-	fileStore: FileStore;
 	resolveDefaultPersonaId(): Promise<PersonaId>;
 	resolveDefaultPromptPresetId(): Promise<PromptPresetId>;
 	getSnapshot(chatId: ChatId): Promise<import("./session-runtime.js").SessionSnapshot>;
@@ -182,72 +179,6 @@ export async function exportPromptTrace(
 		sentConfig: trace.sentConfig ?? undefined,
 		providerResponse: trace.providerResponse ?? undefined,
 	};
-}
-
-export async function mirrorChatTranscript(
-	deps: ImportExportModuleDeps,
-	chatId: string,
-): Promise<string[]> {
-	const chat = await deps.stores.chats.getById(chatId as ChatId);
-	if (!chat) {
-		throw notFound("Chat", `Chat '${chatId}' was not found.`);
-	}
-
-	const branches = await deps.stores.chats.getBranches(chat.id);
-	const { characterName, userName } = await resolveChatNames(deps, chat.characterId, chat.personaId);
-
-	const writtenPaths: string[] = [];
-	for (const branch of branches) {
-		const messages = await deps.stores.messages.getMessages(branch.id);
-
-		const jsonl = serializeSillyTavernChat({
-			userName,
-			characterName,
-			messages: await Promise.all(messages.map(async (message) => {
-				const variants = await deps.stores.messages.getVariants(message.id);
-				const swipes = variants.length > 1 ? variants.map((v) => v.content) : undefined;
-				const selectedVariant = variants.find((v) => v.isSelected);
-				const swipeId = selectedVariant?.variantIndex ?? 0;
-				return {
-					name: message.role === "user" ? userName : characterName,
-					isUser: message.role === "user",
-					isSystem: message.role === "system",
-					content: selectedVariant?.content ?? message.content,
-					sendDate: message.createdAt,
-					swipes,
-					swipeId: swipes ? swipeId : undefined,
-				};
-			})),
-		});
-
-		const filePath = deps.fileStore.resolvePath(
-			STORAGE_FOLDERS.chatMirrors,
-			`${chatId}/branches/${branch.id}.jsonl`,
-		);
-		const dir = resolve(filePath, "..");
-		await mkdir(dir, { recursive: true });
-		await Bun.write(filePath, jsonl);
-		writtenPaths.push(filePath);
-	}
-
-	return writtenPaths;
-}
-
-export async function mirrorPromptTrace(
-	deps: ImportExportModuleDeps,
-	traceId: string,
-): Promise<string> {
-	const trace = await deps.stores.traces.getTrace(traceId);
-	if (!trace) {
-		throw notFound("PromptTrace", `Prompt trace '${traceId}' was not found.`);
-	}
-	const date = trace.createdAt.split("T")[0];
-	const filePath = deps.fileStore.resolvePath(
-		STORAGE_FOLDERS.traces,
-		`${date}/${traceId}.json`,
-	);
-		await deps.fileStore.writeJson(filePath, trace);
-	return filePath;
 }
 
 export async function importJson(

@@ -456,7 +456,6 @@
   "services/api/test/regex-assembly-context.test.ts:TS2769:No overload matches this call.",
   "services/api/test/regex-hooks.test.ts:TS2322:Type 'string' is not assignable to type 'ChatBranchId'.",
   "services/api/test/regex-hooks.test.ts:TS2322:Type 'string' is not assignable to type 'ChatId'.",
-  "services/api/test/regex-import-flow.test.ts:TS2740:Type '{ writeEntity: () => Promise<string>; }' is missing the following properties from type 'ContentStore': _fileStore, cache, textCache, cacheKey, and 31 more.",
   "services/api/test/regex-import-flow.test.ts:TS2769:No overload matches this call.",
   "services/api/test/regex-profiles-routes.test.ts:TS2339:Property 'links' does not exist on type 'never'.",
   "services/api/test/regex-profiles-routes.test.ts:TS2769:No overload matches this call.",
