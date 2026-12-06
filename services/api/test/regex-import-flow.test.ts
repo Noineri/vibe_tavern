@@ -250,6 +250,8 @@ describe("RXU-23 card regex import flow", () => {
               throw new Error("update must not run while getById returns null");
             },
             resolveFolderName: async (id) => id,
+            // SU-6/B: the original card lands in the row's column now.
+            saveStOriginal: async () => {},
           },
           "regex dedupe: stores.characters",
         ),
@@ -386,6 +388,8 @@ describe("RXU-23 card regex import flow", () => {
               getById: mock(async () => makeCharacterRow("char_existing_1", { name: "Already Here" })),
               update: mock(async () => makeCharacterRow("char_existing_1", { name: "Already Here" })),
               resolveFolderName: mock(async (id) => id),
+              // SU-6/B: the original card lands in the row's column now.
+              saveStOriginal: mock(async () => {}),
             },
             "skipExisting: stores.characters",
           ),

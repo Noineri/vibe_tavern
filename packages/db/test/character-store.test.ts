@@ -1650,3 +1650,47 @@ describe("CharacterStore — SU-4/C pins (no character text is written to the fo
 		expect(await registry.resolve(a.id)).toBeNull();
 	});
 });
+
+// ─── ST original card channel (SU-6/B, STORAGE_UNIFICATION_PLAN) ─────────────
+
+describe("CharacterStore ST original card (SU-6/B)", () => {
+	test("save + get round-trip the parsed original card; a re-save supersedes", async () => {
+		const { store } = await setup();
+		const char = await store.create({ name: "Aria", description: "storm mage" });
+
+		const original = { spec: "chara_card_v3", source_url: "https://example.com/orig", data: { name: "Aria", custom_mood: "brooding" } };
+		await store.saveStOriginal(char.id, original);
+		expect(await store.getStOriginal(char.id)).toEqual(original);
+
+		// A re-import supersedes the stored original (the file-era write did too).
+		const revised = { spec: "chara_card_v3", source_url: "https://example.com/v2", data: { name: "Aria", custom_mood: "sunny" } };
+		await store.saveStOriginal(char.id, revised);
+		expect(await store.getStOriginal(char.id)).toEqual(revised);
+	});
+
+	test("saveStOriginal does not touch the row's updatedAt", async () => {
+		const { store } = await setup();
+		const char = await store.create({ name: "Aria" });
+		const before = (await store.getById(char.id))!.updatedAt;
+		await store.saveStOriginal(char.id, { data: {} });
+		expect((await store.getById(char.id))!.updatedAt).toBe(before);
+	});
+
+	test("getStOriginal returns null when nothing was saved, when the payload does not parse, and for a missing character", async () => {
+		const { db, store } = await setup();
+		const char = await store.create({ name: "Aria" });
+		expect(await store.getStOriginal(char.id)).toBeNull();
+
+		// Lenient like the file-era reader: a malformed payload answers null
+		// (the export then carries known fields only) — never throws.
+		db.run(sql`UPDATE characters SET st_original_json = '{not json' WHERE id = '${sql.raw(char.id)}'`);
+		expect(await store.getStOriginal(char.id)).toBeNull();
+
+		expect(await store.getStOriginal("char_never_created")).toBeNull();
+	});
+
+	test("saveStOriginal throws when the character does not exist", async () => {
+		const { store } = await setup();
+		await expect(store.saveStOriginal("char_never_created", { data: {} })).rejects.toThrow("not found");
+	});
+});

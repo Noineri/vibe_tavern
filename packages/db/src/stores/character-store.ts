@@ -601,6 +601,57 @@ export class CharacterStore {
     return this.mapRow(row);
   }
 
+  // ─── ST original card (STORAGE_UNIFICATION_PLAN SU-6/B) ───────────────────
+  // The lossless ST round-trip channel: the WHOLE parsed card an import saw,
+  // unknown fields included. `exportCharacter` merges it under the current row
+  // (known fields win, the original carries everything it alone has). Deliberately
+  // NOT part of the `Character` projection: it is import provenance, not content
+  // the application shows — keeping it off mapRow keeps listAll/getById payloads
+  // lean and keeps it out of the SU-4/C active-version content sync (the version
+  // document carries what the user edits, not the card's original blob).
+
+  /**
+   * The parsed original card JSON, or null. Null = not an ST JSON import (VTF
+   * monolith / native create) or the stored payload does not parse — the
+   * lenient-reader idiom (the export then carries known fields only, exactly
+   * as when the file-era original.json was absent). Populated by
+   * {@link saveStOriginal} at import and, for pre-SU-6 installs, by the SU-3
+   * reconcile pass from data/characters/<dir>/original.json.
+   */
+  async getStOriginal(id: string): Promise<Record<string, unknown> | null> {
+    const row = await this.db
+      .select({ stOriginalJson: characters.stOriginalJson })
+      .from(characters)
+      .where(eq(characters.id, id))
+      .get();
+    if (!row?.stOriginalJson) return null;
+    try {
+      return JSON.parse(row.stOriginalJson) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Persist the parsed original card JSON for the lossless ST round-trip.
+   * Overwrites any previous payload (a re-import supersedes the stored
+   * original — the file-era write behaved the same). Deliberately does NOT
+   * bump updatedAt: the file-era write never touched the row, and the import
+   * flow's own characters.update already carried the content edit. Throws
+   * when the character does not exist.
+   */
+  async saveStOriginal(id: string, original: Record<string, unknown>): Promise<void> {
+    const updated = await this.db
+      .update(characters)
+      .set({ stOriginalJson: JSON.stringify(original) })
+      .where(eq(characters.id, id))
+      .returning({ id: characters.id })
+      .all();
+    if (updated.length === 0) {
+      throw new Error(`Character '${id}' not found`);
+    }
+  }
+
   // ─── System character ──────────────────────────────────────────────────────
 
   // ─── Directory resolution ────────────────────────────────────────────────

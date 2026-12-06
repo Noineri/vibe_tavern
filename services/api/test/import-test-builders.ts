@@ -95,6 +95,10 @@ export function makeImportExportDeps(
 							update: async () => makeCharacterRow("char_fixture_1"),
 							resolveFolderName: async (id) => id,
 							listAll: async () => [],
+							// SU-6/B: the original-card channel moved from
+							// content.writeEntity(original.json) to the characters column.
+							saveStOriginal: async () => {},
+							getStOriginal: async () => null,
 							...(fixture.characters ?? {}),
 						},
 						sliceLabel("stores.characters"),
@@ -110,7 +114,9 @@ export function makeImportExportDeps(
 					),
 					content: strictTestDouble<ContentStore>(
 						{
-							writeEntity: async () => "stub/path",
+							// No writeEntity default any more: the import module stopped
+							// writing entity JSON files (SU-6/B); a call here is a labeled
+							// miss, which is the point.
 							...(fixture.content ?? {}),
 						},
 						sliceLabel("stores.content"),

@@ -103,11 +103,11 @@ export async function exportCharacter(
 	};
 
 	// Merge original unknown fields for lossless round-trip
-	const originalFolder = await deps.stores.characters.resolveFolderName(characterId);
-	const original = await deps.stores.content.readEntity<Record<string, unknown>>(
-		STORAGE_FOLDERS.characters,
-		`${originalFolder}/original`,
-	);
+	// SU-6/B: the channel is the DB column `characters.st_original_json` — the
+	// payload import persisted there and, on pre-SU-6 installs, what the SU-3
+	// reconcile pass copied from data/characters/<dir>/original.json. No text
+	// file is read; a stale legacy original.json on disk is ignored.
+	const original = await deps.stores.characters.getStOriginal(characterId);
 	if (original) {
 		// Original wins for unknown fields, current data wins for known fields
 		const origData = (original as Record<string, unknown>).data as Record<string, unknown> | undefined;
@@ -281,8 +281,9 @@ export async function importJson(
 	// Build the bundle from whichever native source is present. A VTF monolith
 	// (a standalone `.md` file or a PNG `vtmd` chunk) wins when supplied — it is
 	// the lossless native representation; ST V2/V3 JSON stays the fallback.
-	// `parsed` is the original JSON card on the JSON path (persisted as
-	// `original.json` for the lossless ST round-trip) and null on the monolith
+	// `parsed` is the original JSON card on the JSON path (persisted into
+	// `characters.st_original_json` for the lossless ST round-trip — SU-6/B,
+	// formerly data/characters/<dir>/original.json) and null on the monolith
 	// path — no original to keep there, since the field set is already lossless
 	// and a non-JSON `original.*` would break `exportCharacter`'s JSON merge.
 	let parsed: Record<string, unknown> | null = null;
@@ -354,9 +355,9 @@ export async function importJson(
 				tags: imported.character.tags,
 			});
 			// Save original JSON for lossless round-trip
+			// SU-6/B: into characters.st_original_json — no text file is written.
 			if (parsed) {
-				const of = await deps.stores.characters.resolveFolderName(imported.character.id);
-				await deps.stores.content.writeEntity(STORAGE_FOLDERS.characters, `${of}/original`, parsed);
+				await deps.stores.characters.saveStOriginal(imported.character.id, parsed);
 			}
 
 			return {
@@ -396,9 +397,9 @@ export async function importJson(
 				tags: imported.character.tags,
 			});
 			// Save original JSON for lossless round-trip
+			// SU-6/B: into characters.st_original_json — no text file is written.
 			if (parsed) {
-				const of = await deps.stores.characters.resolveFolderName(characterId);
-				await deps.stores.content.writeEntity(STORAGE_FOLDERS.characters, `${of}/original`, parsed);
+				await deps.stores.characters.saveStOriginal(characterId, parsed);
 			}
 			} else {
 			const created = await deps.stores.characters.create({
@@ -423,9 +424,9 @@ export async function importJson(
 			});
 			characterId = created.id;
 			// Save original JSON for lossless round-trip
+			// SU-6/B: into characters.st_original_json — no text file is written.
 			if (parsed) {
-				const of = await deps.stores.characters.resolveFolderName(characterId);
-				await deps.stores.content.writeEntity(STORAGE_FOLDERS.characters, `${of}/original`, parsed);
+				await deps.stores.characters.saveStOriginal(characterId, parsed);
 			}
 			}
 
