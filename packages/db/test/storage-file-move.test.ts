@@ -1,6 +1,6 @@
 import { describe, expect, test, beforeAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -208,6 +208,8 @@ interface MainFixture {
   versionIds: { heldBase: string; verBase: string; verSecond: string };
   summaries: { moved: string; unreadable: string; storeOnly: string };
   mirrorIds: { persona: string; lorebook: string; script: string; preset: string };
+  /** SU-13: the pre-pass `versions/` layout per fixture folder (null = no versions/ directory), sorted entry names. */
+  versionsBefore: { full: string[] | null; held: string[] | null; ver: string[] | null; badOrig: string[] | null };
   beforeTree: Map<string, string>;
   beforeRows: RawRowDump;
 }
@@ -308,6 +310,17 @@ async function buildMainFixture(): Promise<MainFixture> {
   db.$client.close();
   await runReconcile(dbPath, root);
 
+  // SU-13: the pre-pass versions/ layout, recorded before the move pass runs
+  // (the reconcile pass only reads files, never removes or writes one).
+  const versionsLayout = async (charDir: string): Promise<string[] | null> => {
+    try {
+      const entries = await readdir(join(root, CHARS, charDir, "versions"), { withFileTypes: true });
+      return entries.map((entry) => entry.name).sort();
+    } catch {
+      return null; // no versions/ directory at all
+    }
+  };
+
   return {
     root,
     dbPath,
@@ -316,6 +329,12 @@ async function buildMainFixture(): Promise<MainFixture> {
     versionIds: { heldBase: heldBase.id, verBase: verBase.id, verSecond: verSecond.id },
     summaries: { moved: sMoved.id, unreadable: sUnreadable.id, storeOnly: sStoreOnly.id },
     mirrorIds: { persona: persona.id, lorebook: lorebook.id, script: script.id, preset: preset.id },
+    versionsBefore: {
+      full: await versionsLayout(fullDir),
+      held: await versionsLayout(heldDir),
+      ver: await versionsLayout(verDir),
+      badOrig: await versionsLayout(badOrigDir),
+    },
     beforeTree: await hashTree(root),
     beforeRows: dumpEntityRows(dbPath),
   };
@@ -347,7 +366,7 @@ describe("storage file move pass (SU-8)", () => {
   });
 
   test("moves every reconciled retired text file under the dated backup folder; media stays byte-identical", async () => {
-    const { root, dbPath, dirs, ids, versionIds, summaries, mirrorIds, beforeTree } = fixture;
+    const { root, dbPath, dirs, ids, versionIds, summaries, mirrorIds, versionsBefore, beforeTree } = fixture;
     const stats = await runMove(dbPath, root, { now: fixedNowFn });
     if (stats === null) throw new Error("the move pass refused to run after a completed reconcile");
 
@@ -441,6 +460,29 @@ describe("storage file move pass (SU-8)", () => {
       expect(afterTree.has(rel), `${rel} stayed in place`).toBe(beforeTree.has(rel));
       if (beforeTree.has(rel)) expect(afterTree.get(rel), `${rel} is byte-identical`).toBe(beforeTree.get(rel));
     }
+
+    // SU-13: a versions/ directory the move emptied is removed (owner decision
+    // 2026-12-07 — an empty directory holds nothing, so nothing can be lost);
+    // one that still contains anything stays. The fixture recorded the pre-pass
+    // layout: held's versions/ held only the reconciled folder the move took;
+    // ver's still holds the held-back verSecond folder (its profile.md is a
+    // directory, so the version never reconciled).
+    expect(versionsBefore.full, "full never had a versions/ directory").toBeNull();
+    expect(versionsBefore.badOrig, "badOrig never had a versions/ directory").toBeNull();
+    expect(versionsBefore.held, "held's versions/ held only the moving folder").toEqual([versionIds.heldBase]);
+    expect(versionsBefore.ver, "ver's versions/ held two moving folders + the held-back one").toEqual(
+      sortedRel([versionIds.verBase, versionIds.verSecond, "vid-su8-orphan"]),
+    );
+    const heldVersionsAbs = join(root, CHARS, dirs.held, "versions");
+    const verVersionsAbs = join(root, CHARS, dirs.ver, "versions");
+    expect(existsSync(heldVersionsAbs), `${CHARS}/${dirs.held}/versions left empty by the move is removed`).toBe(false);
+    expect(existsSync(verVersionsAbs), `${CHARS}/${dirs.ver}/versions with a held-back folder stays`).toBe(true);
+    expect(statSync(verVersionsAbs).isDirectory(), `${CHARS}/${dirs.ver}/versions stays a directory`).toBe(true);
+    expect(
+      existsSync(join(verVersionsAbs, versionIds.verSecond, "profile.md")),
+      "the held-back version folder inside it is untouched",
+    ).toBe(true);
+    expect(stats.emptyVersionDirsRemoved, "exactly the emptied versions/ directory was removed").toBe(1);
 
     // SU-10/B: after the pass the identity file exists in each of the four
     // fixture folders that hold a character, each naming its owner — the
@@ -558,6 +600,84 @@ describe("storage file move pass (SU-8)", () => {
     // A third run is a no-op.
     const third = await runMove(dbPath, root, { now: () => new Date(LATER_NOW) });
     expect(third).toBeNull();
+  }, 120_000);
+
+  test("a versions/ directory holding a stray user file stays in place, byte-identical", async () => {
+    // A fresh fixture: one reconciled character whose versions/ holds a moving
+    // leftover version folder AND a file a user dropped into it (notes.txt).
+    const root = await mkdtemp(join(tmpdir(), "vt-su8move-stray-"));
+    const dbPath = join(root, "vibe-tavern.db");
+    const db = await createDb(dbPath);
+    const stores = await makeStores(root, db);
+    const char = await stores.characters.create({ name: "Stray Char", description: "stray", firstMessage: "hey" });
+    const dir = (await stores.registry.resolve(char.id)) as string;
+    await stores.folder.writeVtfFolder(dir, toVtfContent(char), char.id);
+    const leftoverId = "vid-su8-stray";
+    await Bun.write(join(root, CHARS, dir, "versions", leftoverId, "profile.md"), "a leftover version's text");
+    const strayRel = `${CHARS}/${dir}/versions/notes.txt`;
+    const strayAbs = join(root, CHARS, dir, "versions", "notes.txt");
+    const strayText = "a user dropped this file into versions/";
+    await Bun.write(strayAbs, strayText);
+    db.$client.exec("PRAGMA journal_mode = DELETE");
+    db.$client.close();
+    await runReconcile(dbPath, root);
+
+    const stats = await runMove(dbPath, root, { now: fixedNowFn });
+    if (stats === null) throw new Error("the move pass refused to run after a completed reconcile");
+
+    // The leftover version folder moved; the stray file was never named.
+    expect(sortedRel(stats.moved)).toContain(`${CHARS}/${dir}/versions/${leftoverId}`);
+    expect(stats.moved).not.toContain(strayRel);
+    expect(stats.heldBack).toEqual([]);
+    // The stray file keeps its directory in place, byte-identical — a directory
+    // that contains anything is never removed.
+    expect(existsSync(strayAbs), `${strayRel} stays in place`).toBe(true);
+    expect(await Bun.file(strayAbs).text(), `${strayRel} is byte-identical`).toBe(strayText);
+    expect(existsSync(join(root, CHARS, dir, "versions")), `${CHARS}/${dir}/versions stays`).toBe(true);
+    expect(stats.emptyVersionDirsRemoved, "nothing was counted — the directory was never empty").toBe(0);
+    expect(markers(dbPath)).toContain("storage_file_move_v1"); // held file aside, the pass still completes
+  }, 120_000);
+
+  test("a crash-resumed run removes the versions/ directory emptied by the completing run", async () => {
+    // The crash fixture shape: one reconciled character whose versions/ holds
+    // one leftover version folder. Run 1 dies mid-move — before the version
+    // folder moved, so versions/ is not empty yet and must stay. Run 2
+    // completes the pass: the folder moves, versions/ is left empty, and THIS
+    // run removes it.
+    const root = await mkdtemp(join(tmpdir(), "vt-su8move-crashdir-"));
+    const dbPath = join(root, "vibe-tavern.db");
+    const db = await createDb(dbPath);
+    const stores = await makeStores(root, db);
+    const char = await stores.characters.create({ name: "Crash Dir Char", description: "crashdir", firstMessage: "hey" });
+    const dir = (await stores.registry.resolve(char.id)) as string;
+    await stores.folder.writeVtfFolder(dir, toVtfContent(char), char.id);
+    const leftoverId = "vid-su8-crashdir";
+    await Bun.write(join(root, CHARS, dir, "versions", leftoverId, "profile.md"), "a leftover version's text");
+    const versionsAbs = join(root, CHARS, dir, "versions");
+    db.$client.exec("PRAGMA journal_mode = DELETE");
+    db.$client.close();
+    await runReconcile(dbPath, root);
+
+    // Run 1 dies after the extensions.json move — the versions/ folder has not
+    // moved yet (it sorts after profile.md), so versions/ keeps its content.
+    const firstRun = runMove(dbPath, root, {
+      now: fixedNowFn,
+      crashAfterItem: (itemPath) => {
+        if (itemPath === `${CHARS}/${dir}/extensions.json`) throw new Error("simulated crash mid-move");
+      },
+    });
+    await expect(firstRun).rejects.toThrow("simulated crash mid-move");
+    expect(markers(dbPath)).not.toContain("storage_file_move_v1"); // the marker lands only at the very end
+    expect(existsSync(versionsAbs), "versions/ survives the crashed run").toBe(true);
+    expect(existsSync(join(versionsAbs, leftoverId, "profile.md")), "the version folder has not moved yet").toBe(true);
+
+    // Run 2 completes the pass and removes the emptied directory itself.
+    const resumed = await runMove(dbPath, root, { now: () => new Date(LATER_NOW) });
+    if (resumed === null) throw new Error("the resumed move pass saw a marker that should be absent");
+    expect(resumed.moved).toContain(`${CHARS}/${dir}/versions/${leftoverId}`);
+    expect(resumed.emptyVersionDirsRemoved, "the completing run removed the emptied directory").toBe(1);
+    expect(existsSync(versionsAbs), `${CHARS}/${dir}/versions is gone after the completing run`).toBe(false);
+    expect(markers(dbPath)).toContain("storage_file_move_v1");
   }, 120_000);
 
   test("an install-shape folder (profile.md identity, no identity file) ends owned: the pass stamps the marker before profile.md leaves", async () => {

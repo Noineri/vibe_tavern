@@ -67,13 +67,15 @@ export async function runBootDataPasses(sqlite: Database, options?: BootDataPass
 
   // STORAGE_UNIFICATION_PLAN Wave 4: move the retired text files into
   // backups/pre-unification-<date>/ — rename only, media untouched, nothing
-  // deleted. The pass itself refuses to run before the reconcile pass's
+  // deleted; the one owner-approved exception (2026-12-07) is that a
+  // versions/ directory the pass EMPTIED is removed after its contents moved.
+  // The pass itself refuses to run before the reconcile pass's
   // completion marker exists, so a boot whose reconcile did not finish (or
   // was denied) never moves a file; a boot whose reconcile already completed
   // (the gate's already-reconciled approval) resumes or completes the move.
   const fileMove = await moveRetiredStorageFiles({ sqlite, dataDir: reconcile.dataDir });
   if (fileMove !== null) {
-    console.log(`[db] Storage file move: ${fileMove.moved.length} retired text file(s) moved to backups/${fileMove.destination}/, ${fileMove.heldBack.length} held back.`);
+    console.log(`[db] Storage file move: ${fileMove.moved.length} retired text file(s) moved to backups/${fileMove.destination}/, ${fileMove.heldBack.length} held back, ${fileMove.emptyVersionDirsRemoved} empty versions/ folder(s) removed.`);
     for (const item of fileMove.heldBack.slice(0, 20)) {
       console.log(`[db] Storage file move: held back — ${item.path} (${item.reason})`);
     }

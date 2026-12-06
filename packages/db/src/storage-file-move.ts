@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, rmdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 
@@ -7,7 +7,7 @@ import * as schema from './db-schema.js';
 import { characters, characterVersions, chatSummaries, lorebooks, personas, promptPresets, scripts } from './db-schema.js';
 import type { AppDb } from './db-connection.js';
 import { ContentStore } from './content-store.js';
-import { createFileStore, STORAGE_FOLDERS, type FileStore, type StorageFolder } from './file-store.js';
+import { createFileStore, renameWithRetry, STORAGE_FOLDERS, type FileStore, type StorageFolder } from './file-store.js';
 import { CharacterDirectoryRegistry } from './stores/character-directory-registry.js';
 
 /**
@@ -81,7 +81,11 @@ import { CharacterDirectoryRegistry } from './stores/character-directory-registr
  *   for the Windows transient sharing-violation class. No copy-then-delete,
  *   no delete, no overwrite; files the enumeration does not name (media,
  *   legacy flat files, anything a user dropped beside the text set) are never
- *   touched and never examined.
+ *   touched and never examined. One named exception (owner decision
+ *   2026-12-07): after the moves, a character's `versions/` directory the pass
+ *   EMPTIED is removed with `rmdir` — an empty directory holds nothing, so
+ *   nothing can be lost, and `rmdir` itself refuses a non-empty directory, so
+ *   a held-back version folder or a stray file keeps its directory in place.
  * - **One new file per resolvable character folder, before anything moves.**
  *   SU-10/B: `profile.md`, which carried a character folder's identity until
  *   now, is one of the files that leave — so the enumeration phase first
@@ -125,6 +129,13 @@ export interface StorageFileMoveStats {
   moved: string[];
   /** Items kept in place and why, sorted by path. */
   heldBack: StorageFileMoveHeldItem[];
+  /**
+   * Empty `versions/` directories removed after their contents moved — the one
+   * owner-approved exception (2026-12-07) to "nothing is deleted": an empty
+   * directory holds nothing, so nothing can be lost. A `versions/` directory
+   * that still contains anything is never touched (`rmdir` itself refuses one).
+   */
+  emptyVersionDirsRemoved: number;
 }
 
 export interface StorageFileMoveInput {
@@ -207,6 +218,26 @@ async function listMdNames(absPath: string): Promise<string[]> {
   }
 }
 
+/** True only when the directory exists and holds zero entries — no files, no subdirectories, nothing. */
+async function isEmptyDir(absPath: string): Promise<boolean> {
+  try {
+    return (await readdir(absPath, { withFileTypes: true })).length === 0;
+  } catch {
+    return false; // absent or unreadable — never a removal candidate
+  }
+}
+
+/**
+ * `rmdir` with the FileStore's bounded retry (the same transient Windows
+ * sharing-violation class the moves absorb). `rmdir` itself refuses a
+ * non-empty directory — the safety belt that keeps a directory holding
+ * anything untouched; a permanent failure after the retries propagates to the
+ * caller, which reports it and leaves the directory in place.
+ */
+function rmdirWithRetry(absPath: string): Promise<void> {
+  return renameWithRetry(absPath, absPath, () => rmdir(absPath));
+}
+
 function byPath(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -271,6 +302,8 @@ export async function moveRetiredStorageFiles(input: StorageFileMoveInput): Prom
   const characterRows = db.select({ id: characters.id }).from(characters).orderBy(characters.id).all();
   /** Character id → on-disk directory name (null = unresolvable); cached per run. */
   const dirByCharacterId = new Map<string, string | null>();
+  /** Directory names the pass resolved — walked after the moves for emptied `versions/` directories. */
+  const resolvedCharacterDirs: string[] = [];
   const dirFor = async (characterId: string): Promise<string | null> => {
     const cached = dirByCharacterId.get(characterId);
     if (cached !== undefined) return cached;
@@ -282,6 +315,7 @@ export async function moveRetiredStorageFiles(input: StorageFileMoveInput): Prom
   for (const row of characterRows) {
     const dirName = await dirFor(row.id);
     if (dirName === null) continue; // an unresolvable folder is unreachable — left alone, never named
+    resolvedCharacterDirs.push(dirName);
     // SU-10/B: stamp the identity file in the enumeration phase — before the
     // first move — because profile.md, which carried the folder's identity,
     // is one of the files that leave. Held-back folders get it too: one
@@ -419,6 +453,33 @@ export async function moveRetiredStorageFiles(input: StorageFileMoveInput): Prom
   moved.sort(byPath);
   heldBack.sort((a, b) => byPath(a.path, b.path));
 
+  // ─── Empty versions/ directories: the one owner-approved removal ────────────
+  // Owner decision 2026-12-07: once every subfolder of a character's
+  // versions/ directory has moved, the empty directory itself is removed — an
+  // empty directory holds nothing, so nothing can be lost. The walk covers
+  // every character folder the pass resolved; `rmdir` itself refuses a
+  // non-empty directory, so a held-back version folder or a file a user
+  // dropped there keeps its directory in place.
+  let emptyVersionDirsRemoved = 0;
+  for (const dirName of resolvedCharacterDirs) {
+    const versionsAbs = absFor(`${STORAGE_FOLDERS.characters}/${dirName}/versions`);
+    if (!(await isEmptyDir(versionsAbs))) continue;
+    try {
+      await rmdirWithRetry(versionsAbs);
+      emptyVersionDirsRemoved++;
+    } catch (error) {
+      // A failure that survives the retries (e.g. a handle still held on
+      // Windows) is reported, never swallowed — and never blocks the
+      // completion marker: the directory stays in place and the line below
+      // names it. ENOENT means the directory vanished between the emptiness
+      // check and the rmdir — already gone either way, not counted.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      console.warn(
+        `[db] Storage file move: an emptied versions/ directory could not be removed and stays — ${STORAGE_FOLDERS.characters}/${dirName}/versions (${error instanceof Error ? error.message : String(error)}).`,
+      );
+    }
+  }
+
   // The completion marker lands only after every item was processed. Held-back
   // items are processed (kept in place, named) — like the reconcile pass's
   // unresolved list, they never block the marker, because nothing re-parses a
@@ -426,5 +487,5 @@ export async function moveRetiredStorageFiles(input: StorageFileMoveInput): Prom
   // movable later.
   sqlite.prepare(`INSERT OR REPLACE INTO ${MARKER_TABLE} (name, applied_at) VALUES (?, ?)`).run(MIGRATION_NAME, now().toISOString());
 
-  return { destination, moved, heldBack };
+  return { destination, moved, heldBack, emptyVersionDirsRemoved };
 }
