@@ -2,17 +2,18 @@ import type { Database } from 'bun:sqlite';
 import { dedupePromptTracePayloads } from './trace-chunk-migration.js';
 import { backfillTraceVariants } from './trace-variant-backfill.js';
 import { reconcileStorageIntoDb } from './storage-reconcile.js';
+import { moveRetiredStorageFiles } from './storage-file-move.js';
 
 /**
- * Options the caller hands the boot data passes. The storage reconcile pass is
- * gated: it runs ONLY when the caller passes {@link BootDataPassesOptions.storageReconcile}
- * — plain data carrying the pre-store restore-point gate's approval (the gate
- * lives in `services/api`, which `packages/db` may not import). Every caller
- * without the option — every test and script store construction — skips the
- * pass entirely.
+ * Options the caller hands the boot data passes. The storage migration passes
+ * (the reconcile and the retired-file move) are gated: they run ONLY when the
+ * caller passes {@link BootDataPassesOptions.storageReconcile} — plain data
+ * carrying the pre-store restore-point gate's approval (the gate lives in
+ * `services/api`, which `packages/db` may not import). Every caller without
+ * the option — every test and script store construction — skips both passes.
  */
 export interface BootDataPassesOptions {
-  /** The data dir the storage reconcile pass reads its file copies from. */
+  /** The data dir the storage migration passes read their file copies from. */
   readonly storageReconcile?: { readonly dataDir: string };
 }
 
@@ -52,14 +53,32 @@ export async function runBootDataPasses(sqlite: Database, options?: BootDataPass
   const reconcile = options?.storageReconcile;
   if (reconcile === undefined) return;
   const reconcileStats = await reconcileStorageIntoDb({ sqlite, dataDir: reconcile.dataDir });
-  if (reconcileStats === null) return;
-  console.log(
-    `[db] Storage reconcile: characters ${reconcileStats.characters.written} written, ${reconcileStats.characters.unchanged} unchanged, ${reconcileStats.characters.noFolder} row-only of ${reconcileStats.characters.total}; ST originals ${reconcileStats.stOriginals.written} written, ${reconcileStats.stOriginals.absent} absent; versions ${reconcileStats.versions.activeWritten} active + ${reconcileStats.versions.inactiveWritten} inactive written, ${reconcileStats.versions.skipped} settled of ${reconcileStats.versions.total}; summaries ${reconcileStats.summaries.written} written, ${reconcileStats.summaries.missing} missing, ${reconcileStats.summaries.skipped} settled of ${reconcileStats.summaries.total}; unresolved ${reconcileStats.unresolved.length}.`,
-  );
-  for (const item of reconcileStats.unresolved.slice(0, 20)) {
-    console.log(`[db] Storage reconcile: not reconciled — ${item.path} (${item.reason})`);
+  if (reconcileStats !== null) {
+    console.log(
+      `[db] Storage reconcile: characters ${reconcileStats.characters.written} written, ${reconcileStats.characters.unchanged} unchanged, ${reconcileStats.characters.noFolder} row-only of ${reconcileStats.characters.total}; ST originals ${reconcileStats.stOriginals.written} written, ${reconcileStats.stOriginals.absent} absent; versions ${reconcileStats.versions.activeWritten} active + ${reconcileStats.versions.inactiveWritten} inactive written, ${reconcileStats.versions.skipped} settled of ${reconcileStats.versions.total}; summaries ${reconcileStats.summaries.written} written, ${reconcileStats.summaries.missing} missing, ${reconcileStats.summaries.skipped} settled of ${reconcileStats.summaries.total}; unresolved ${reconcileStats.unresolved.length}.`,
+    );
+    for (const item of reconcileStats.unresolved.slice(0, 20)) {
+      console.log(`[db] Storage reconcile: not reconciled — ${item.path} (${item.reason})`);
+    }
+    if (reconcileStats.unresolved.length > 20) {
+      console.log(`[db] Storage reconcile: … ${reconcileStats.unresolved.length - 20} more unresolved paths omitted.`);
+    }
   }
-  if (reconcileStats.unresolved.length > 20) {
-    console.log(`[db] Storage reconcile: … ${reconcileStats.unresolved.length - 20} more unresolved paths omitted.`);
+
+  // STORAGE_UNIFICATION_PLAN Wave 4: move the retired text files into
+  // backups/pre-unification-<date>/ — rename only, media untouched, nothing
+  // deleted. The pass itself refuses to run before the reconcile pass's
+  // completion marker exists, so a boot whose reconcile did not finish (or
+  // was denied) never moves a file; a boot whose reconcile already completed
+  // (the gate's already-reconciled approval) resumes or completes the move.
+  const fileMove = await moveRetiredStorageFiles({ sqlite, dataDir: reconcile.dataDir });
+  if (fileMove !== null) {
+    console.log(`[db] Storage file move: ${fileMove.moved.length} retired text file(s) moved to backups/${fileMove.destination}/, ${fileMove.heldBack.length} held back.`);
+    for (const item of fileMove.heldBack.slice(0, 20)) {
+      console.log(`[db] Storage file move: held back — ${item.path} (${item.reason})`);
+    }
+    if (fileMove.heldBack.length > 20) {
+      console.log(`[db] Storage file move: … ${fileMove.heldBack.length - 20} more held-back paths omitted.`);
+    }
   }
 }

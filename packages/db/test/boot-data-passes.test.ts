@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -19,6 +19,9 @@ import { toVtfContent } from "../src/stores/character-projection.js";
 // runs the pass ONLY when the caller (the server's restore-point gate) hands it
 // the storageReconcile option — plain data, so packages/db never imports
 // services/api. Fixtures ride the template-backed createDb on vt- roots.
+// SU-8/A: the retired-file move rides the same gated block, after the
+// reconcile — the two pins at the bottom hold that wiring (a dropped move
+// call or an option-less run both fail them).
 
 const FIXED_NOW = "2026-06-15T00:00:00.000Z";
 let counter = 0;
@@ -29,6 +32,8 @@ interface Fixture {
   root: string;
   db: Awaited<ReturnType<typeof createDb>>;
   charId: string;
+  /** The on-disk directory name (captured before any pass can move the text away). */
+  dir: string;
 }
 
 async function makeFixture(): Promise<Fixture> {
@@ -42,7 +47,7 @@ async function makeFixture(): Promise<Fixture> {
   const char = await characters.create({ name: "Wired Char", description: "store text", firstMessage: "hi" });
   const dir = (await registry.resolve(char.id)) as string;
   await folder.writeVtfFolder(dir, { ...toVtfContent(char), description: "folder text" }, char.id);
-  return { root, db, charId: char.id };
+  return { root, db, charId: char.id, dir };
 }
 
 function reconcileMarkers(db: Awaited<ReturnType<typeof createDb>>): string[] {
@@ -136,5 +141,38 @@ describe("boot data passes: the storage reconcile wiring (SU-3/B)", () => {
     expect(logs.some((line) => line.includes("not reconciled") && line.includes("characters/char_su3b_malformed"))).toBe(true);
     expect(logs.some((line) => line.includes(root))).toBe(false); // relative paths only
     expect(logs.some((line) => line.includes("junk") || line.includes("Malformed Char"))).toBe(false);
+  });
+
+  test("the wired run moves the retired files after the reconcile completes (SU-8)", async () => {
+    const fixture = await makeFixture();
+    await runBootDataPasses(fixture.db.$client, { storageReconcile: { dataDir: fixture.root } });
+    expect(reconcileMarkers(fixture.db)).toContain("storage_file_move_v1");
+    // The reconciled folder's text moved into a dated pre-unification backup
+    // folder (the pass dates it from the wall clock — the folder name is
+    // read from disk, not assumed from the test's clock).
+    const dir = fixture.dir;
+    expect(await Bun.file(join(fixture.root, STORAGE_FOLDERS.characters, dir, "profile.md")).exists()).toBe(false);
+    const backupsDir = join(fixture.root, "backups");
+    const entries = await readdir(backupsDir);
+    const moveFolders = entries.filter((name) => name.startsWith("pre-unification-"));
+    expect(moveFolders).toHaveLength(1);
+    expect(await Bun.file(join(backupsDir, moveFolders[0], STORAGE_FOLDERS.characters, dir, "profile.md")).exists()).toBe(true);
+  });
+
+  test("without the option the file move never runs and creates no backup folder (SU-8)", async () => {
+    const fixture = await makeFixture();
+    // The exposure state: a database whose reconcile COMPLETED, opened by a
+    // caller that passes no option (a script or diagnostic store open). The
+    // reconcile marker is seeded raw (the journal-cut helper's seeding form);
+    // under a broken option gate the move pass would run on it and land its
+    // own marker — which is exactly what this pin refuses.
+    fixture.db.$client
+      .prepare("INSERT INTO app_data_migrations (name, applied_at) VALUES ('storage_reconcile_v1', ?)")
+      .run(FIXED_NOW);
+    await runBootDataPasses(fixture.db.$client);
+    expect(reconcileMarkers(fixture.db)).not.toContain("storage_file_move_v1");
+    const backupsDir = join(fixture.root, "backups");
+    expect(await readdir(backupsDir).catch(() => [] as string[])).toEqual([]);
+    expect(await Bun.file(join(fixture.root, STORAGE_FOLDERS.characters, fixture.dir, "profile.md")).exists()).toBe(true);
   });
 });
