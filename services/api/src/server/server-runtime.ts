@@ -1,5 +1,4 @@
 import { mkdir } from "node:fs/promises";
-import { resolve } from "node:path";
 import { Hono } from "hono";
 import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { setTokenCountFn, setSeparatorSideFn } from "@vibe-tavern/prompt-pipeline";
@@ -84,7 +83,8 @@ import { resolveBuiltinSkillsRoot, resolveUserSkillsRoot } from "../domain/coaut
 import { configureLogDir } from "../shared/send-debug-log.js";
 import { createApp } from "./app-factory.js";
 import { addRuntimeTeardown, runRuntimeTeardowns, setRuntimeShutdownHook } from "./runtime-shutdown.js";
-import { createLoadingHandler } from "./loading-placeholder.js";
+import { createLoadingHandler, loadAlegreyaFont } from "./loading-placeholder.js";
+import { openBrowserOrPrintMessage } from "./server-launch.js";
 import { closeAllSocksBridges } from "../domain/providers/socks-bridge.js";
 import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
@@ -92,6 +92,8 @@ import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-st
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
 import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
+import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
+import { startRecoveryMode } from "./recovery-mode.js";
 import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
 import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
@@ -102,6 +104,13 @@ import { ensurePortAvailable } from "./server-port.js";
 
 export { apiNotReadyResponse } from "./loading-placeholder.js";
 export { serveErrorResponse } from "./serve-error.js";
+// Re-exported from recovery-app.ts / startup-failure.ts / recovery-mode.ts
+// (SU-11/A): the web dev server builds the same recovery state in-process;
+// importers keep their path (the BR-4 precedent above).
+export { createRecoveryApp } from "./recovery-app.js";
+export { describeStartupFailure } from "./startup-failure.js";
+export type { StartupProgress, StartupProgressEvent } from "./startup-failure.js";
+export { formatRecoveryModeLine } from "./recovery-mode.js";
 import { runStartupFileChecks } from "./startup-checks.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
@@ -132,6 +141,10 @@ export interface RuntimeAppConfig {
 	 *  itself; no on-disk web/ folder is required. Sourced from
 	 *  embedded-web-assets.ts. */
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
+	/** Progress reporter for a start that goes wrong: how far the attempt got
+	 *  (storage update state, store opened). The catch in startServerRuntime
+	 *  and the dev server turn the collected events into the recovery state. */
+	readonly onStartupProgress?: StartupProgress;
 }
 
 export interface ServerRuntimeConfig {
@@ -190,8 +203,10 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// (owner ruling 2026-12-04, approved): before the store opens — before the
 	// reconcile pass could write its first byte — the gate decides, AWAITED and
 	// never throwing into boot (BR-6's start-up pattern). Approved → the store
-	// open carries `{ storageReconcile }` into createDb's boot passes; denied →
-	// the pass does not run, nothing changes, and the reason is on this log.
+	// open carries `{ storageReconcile }` into createDb's boot passes. A denied
+	// gate refuses the start before the store opens — no restore point, no
+	// start (owner decision 2026-12-07): nothing is opened or changed, and the
+	// reason is on the boot log and in the recovery state.
 	const reconcileGate = await ensureStorageReconcileRestorePoint({
 		dataDir: config.dataDir,
 		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
@@ -201,6 +216,15 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 			else console.log(message);
 		},
 	});
+	if (reconcileGate.status === "denied") {
+		config.onStartupProgress?.({ type: "storage-update", state: "refused", restorePointPath: null });
+		throw new StartupRefusedError(reconcileGate.reason);
+	}
+	config.onStartupProgress?.({
+		type: "storage-update",
+		state: reconcileGate.mode === "already-reconciled" ? "not-needed" : "approved",
+		restorePointPath: reconcileGate.restorePointPath,
+	});
 
 	// Stores — the gate's decision rides on the construction as plain data
 	// (packages/db never imports services/api).
@@ -208,6 +232,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		config.dataDir,
 		reconcileGate.status === "approved" ? { storageReconcile: { dataDir: config.dataDir } } : undefined,
 	);
+	config.onStartupProgress?.({ type: "store-opened" });
 	// Conversion runs after readiness; physical compaction belongs to the next
 	// boot while the bind-first loading placeholder still owns all API traffic.
 	compactTraceStorageOnce(stores.db);
@@ -621,22 +646,10 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 
 	const tlsOptions = tlsConfig ? { tls: tlsConfig } : {};
 
-	let alegreyaFont: ArrayBuffer | null = null;
-	const fontCandidates = [
-		resolve(config.staticDir, 'fonts', 'Alegreya-VariableFont_wght.ttf'),
-		...(config.rootDir
-			? [resolve(config.rootDir, 'apps', 'web', 'public', 'fonts', 'Alegreya-VariableFont_wght.ttf')]
-			: []),
-	];
-	for (const candidate of fontCandidates) {
-		try {
-			const fontFile = Bun.file(candidate);
-			if (await fontFile.exists()) {
-				alegreyaFont = await fontFile.arrayBuffer();
-				break;
-			}
-		} catch { /* font file unreadable/missing — try next candidate, fall back to the default font */ }
-	}
+	// The Alegreya font exists solely to render the loading page — the loader
+	// lives in loading-placeholder.ts (moved at SU-11/A for the arch-gate's
+	// line cap).
+	const alegreyaFont = await loadAlegreyaFont(config);
 
 	// Mutable handler reference — swapped to the real Hono app once init
 	// completes. Using a closure (rather than Bun's server.reload) keeps
@@ -700,6 +713,13 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	// ─── Background initialization ────────────────────────────────────
 	// All heavy init runs AFTER the port is bound. The placeholder handler
 	// serves loading HTML + 503 for API routes until this completes.
+	// The collector records how far a failed attempt got — the catch cannot
+	// know otherwise, and the recovery state must tell the user truthfully
+	// whether their data was touched.
+	const startupEvents: StartupProgressEvent[] = [];
+	const collectStartupProgress: StartupProgress = (event) => {
+		startupEvents.push(event);
+	};
 	try {
 		const app = await createRuntimeApp({
 			mode: config.mode,
@@ -711,20 +731,33 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 			logsDir: config.logsDir,
 			extraDataDirs: config.extraDataDirs,
 			embeddedWebFiles: config.embeddedWebFiles,
+			onStartupProgress: collectStartupProgress,
 		});
 
 		// ─── Swap handler — real app is now serving all requests ───────
 		fetchHandler = (req, s) => app.fetch(req, s);
 	} catch (err) {
-		console.error(`${tag} Initialization failed:`, err);
-		// Serve a static error page instead of hanging on the loading
-		// placeholder forever. The process stays alive so the user can
-		// read the error in their browser; Ctrl+C still exits cleanly.
-		fetchHandler = () =>
-			new Response(STARTUP_ERROR_HTML, {
-				status: 500,
-				headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-			});
+		// Keep the boot log's failure line: a refused start is a decision
+		// (owner decision 2026-12-07), an accident is an error — both carry
+		// their reason here before recovery mode answers for them in the
+		// browser.
+		if (err instanceof StartupRefusedError) {
+			console.error(`${tag} Start refused:`, err);
+		} else {
+			console.error(`${tag} Initialization failed:`, err);
+		}
+		// Recovery mode: serve the app bundle plus the recovery state instead
+		// of hanging on the loading placeholder forever or dead-ending on a
+		// static page. The process stays alive; Ctrl+C still exits cleanly.
+		// Nothing may throw out of this catch — startRecoveryMode falls back
+		// to the static error page internally.
+		fetchHandler = await startRecoveryMode({
+			error: err,
+			events: startupEvents,
+			mode: config.mode,
+			staticDir: config.staticEnabled ? config.staticDir : undefined,
+			embeddedWebFiles: config.embeddedWebFiles,
+		});
 	}
 }
 
@@ -744,54 +777,9 @@ async function gracefulShutdown(server: Bun.Server<undefined>, tag: string): Pro
 	process.exit(0);
 }
 
-const STARTUP_ERROR_HTML = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vibe Tavern — Startup Failed</title>
-<style>
-  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-  body{
-    display:flex;align-items:center;justify-content:center;min-height:100vh;padding:2rem;
-    background:#141210;color:#d1d0ba;
-    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-  }
-  .wrap{text-align:center;max-width:480px}
-  .glyph{font-size:2.5rem;margin-bottom:1.25rem;opacity:.5}
-  h1{font-size:1.2rem;font-weight:500;margin-bottom:.75rem}
-  p{font-size:.95rem;line-height:1.6;color:#a3988f}
-  code{font-family:ui-monospace,"SF Mono",Monaco,monospace;font-size:.85rem;
-       background:#1f1d1a;padding:.15em .4em;border-radius:3px;color:#d1d0ba}
-</style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="glyph" aria-hidden="true">\u26A0\uFE0F</div>
-    <h1>Vibe Tavern failed to start</h1>
-    <p>Check the server console for error details. Press <code>Ctrl+C</code> to exit and try again.</p>
-  </div>
-</body>
-</html>`;
-
-function openBrowserOrPrintMessage(options: {
-	readonly mode: ServerRuntimeConfig["mode"];
-	readonly frontendAvailable: boolean;
-	readonly port: number;
-	readonly missingFrontendMessage: string;
-}): void {
-	const tag = `[${options.mode}]`;
-	if (options.frontendAvailable && process.env.VIBE_TAVERN_OPEN_BROWSER !== "0") {
-		const browserUrl = `http://127.0.0.1:${options.port}`;
-		console.log(`${tag} Opening browser at ${browserUrl}`);
-		const args =
-			process.platform === "win32" ? ["cmd", "/c", "start", "", browserUrl]
-			: process.platform === "darwin" ? ["open", browserUrl]
-			: ["xdg-open", browserUrl];
-		Bun.spawn(args, { stdout: "ignore", stderr: "ignore", stdin: "ignore", detached: true });
-	} else if (options.frontendAvailable) {
-		console.log(`${tag} Open http://127.0.0.1:${options.port} in your browser.`);
-	} else {
-		console.log(`${tag} ${options.missingFrontendMessage}`);
-	}
-}
+// STARTUP_ERROR_HTML moved to recovery-mode.ts (SU-11/A) — its only consumer
+// is the recovery-mode fallback, and this file sits near its 800-line
+// arch-gate cap, which is why the constant moved out instead of staying.
+// openBrowserOrPrintMessage and the Alegreya font loader moved out the same
+// way (server-launch.ts / loading-placeholder.ts) when the recovery wiring
+// pushed the file over the cap.

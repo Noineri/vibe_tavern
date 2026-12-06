@@ -5,10 +5,18 @@
  * its 800-line arch-gate cap, and these two exports are one cohesive
  * concern — serving the SPA. Importers keep their path through the
  * server-runtime re-exports (the TC-6 / startup-maintenance precedent).
+ *
+ * SU-11/A: the static-frontend block of app-factory.ts's createApp moved
+ * here VERBATIM as `mountStaticFrontend` — the real app and the recovery
+ * app must serve the SAME bundle with the SAME caching behavior, so the
+ * block is one function with two callers (one source, many consumers),
+ * not a second copy.
  */
 
 import { resolve } from "node:path";
-import { serveAssetFile } from "./static-conditional.js";
+import { serveStatic } from "hono/bun";
+import type { Context, Hono } from "hono";
+import { serveAssetFile, weakEtag, withStaticValidator } from "./static-conditional.js";
 
 /**
  * Where this process gets the frontend from, and whether it has one at all.
@@ -64,4 +72,100 @@ export function resolveStaticDirRoutes(config: {
 		routes[`/${name}/*`] = (request) => serveAssetFile(dir, `/${name}`, request);
 	}
 	return routes;
+}
+
+/**
+ * The static-frontend block of createApp, moved VERBATIM from app-factory.ts
+ * (SU-11/A) — extraction only: the `/` and `/index.html` document responder,
+ * serveStatic, the embedded lookup with the SPA fallback and the missing-asset
+ * 404, comments traveling with their code. The final `app.all("*", …)` 404
+ * catch-all stays with each caller.
+ */
+export async function mountStaticFrontend(
+	app: Hono,
+	deps: { readonly staticDir?: string; readonly embeddedWebFiles?: ReadonlyMap<string, Blob> },
+): Promise<void> {
+	// ─── Static frontend ─────────────────────────────────────────────────
+	// Two compatible modes:
+	//   1. Embedded (single-binary standalone): deps.embeddedWebFiles is a
+	//      non-empty map of URL pathname → the file's bytes inside the .exe.
+	//      No web/ folder on disk needed.
+	//   2. On-disk (classic standalone/installer): deps.staticDir points at a
+	//      web/ folder next to the binary; hono serveStatic serves it.
+	// Both can be active: serveStatic handles whatever it finds on disk first,
+	// the embedded map fills in any misses, then SPA fallback. This lets the
+	// build ship a self-contained .exe while still allowing a hot-swappable
+	// web/ folder for rapid frontend patches without recompiling.
+	//
+	// /assets/* and /fonts/* from disk are served before Hono by Bun routes
+	// (server-runtime.ts → serveAssetFile), which validate with an ETag. What reaches
+	// here is the embedded copy and index.html — neither has a file on disk to
+	// validate, so both carry a weak ETag built from their own bytes.
+
+	const hasEmbedded = (deps.embeddedWebFiles?.size ?? 0) > 0;
+	const hasDiskStatic = !!deps.staticDir
+		&& await Bun.file(resolve(deps.staticDir, "index.html")).exists();
+
+	if (hasEmbedded || hasDiskStatic) {
+		const staticDir = deps.staticDir;
+		const embeddedIndex = deps.embeddedWebFiles?.get("/index.html") ?? null;
+		const embeddedIndexHtml = embeddedIndex === null ? null : await embeddedIndex.text();
+
+		/** The SPA document, for `/`, `/index.html` and every deep link.
+		 *  Re-read from disk per request so a patched web/index.html still takes
+		 *  effect without a restart (previously only `/` did — deep links were
+		 *  answered from a startup snapshot, so the two disagreed), then tagged
+		 *  with a validator built from those bytes so a reload costs a 304. */
+		const respondWithIndex = async (c: Context): Promise<Response> => {
+			let html = embeddedIndexHtml;
+			if (hasDiskStatic && staticDir) {
+				const file = Bun.file(resolve(staticDir, "index.html"));
+				if (await file.exists()) html = await file.text();
+			}
+			if (html === null) return c.notFound();
+			const body = html;
+			return withStaticValidator(c.req.raw, weakEtag(body), () => c.html(body));
+		};
+
+		// Before serveStatic: it would answer `/` from disk without a validator.
+		app.get("/", respondWithIndex);
+		app.get("/index.html", respondWithIndex);
+
+		if (hasDiskStatic) {
+			// Serve built assets from disk: /assets/*, /fonts/*, etc.
+			app.use("/*", serveStatic({ root: staticDir }));
+		}
+
+		// Embedded files are immutable for the life of the binary, so each
+		// validator is computed once on first request and kept.
+		const embeddedEtags = new Map<string, string>();
+
+		// SPA fallback + embedded-file lookup + clear 404 for missing assets.
+		app.get("*", async (c) => {
+			const { pathname } = new URL(c.req.url);
+			// Embedded lookup (serves files baked into the .exe). Wins only when
+			// serveStatic above didn't finalize — i.e. disk static is absent or
+			// the file isn't on disk.
+			const embedded = deps.embeddedWebFiles?.get(pathname);
+			if (embedded) {
+				let etag = embeddedEtags.get(pathname);
+				if (etag === undefined) {
+					etag = weakEtag(new Uint8Array(await embedded.arrayBuffer()));
+					embeddedEtags.set(pathname, etag);
+				}
+				// Content-Type comes from the blob: Bun records each embedded
+				// file's MIME at compile time from its extension.
+				return withStaticValidator(c.req.raw, etag, () => new Response(embedded));
+			}
+			// Don't serve index.html for missing static assets — that returns
+			// HTML with MIME text/html, which the browser rejects as a module
+			// script ("Expected a JavaScript module ... got text/html"), masking
+			// a missing-bundle problem as a baffling frozen splash with no
+			// actionable console message.
+			if (pathname.startsWith("/assets/") || pathname.startsWith("/fonts/")) {
+				return c.text(`Asset not found: ${pathname}`, 404);
+			}
+			return respondWithIndex(c);
+		});
+	}
 }

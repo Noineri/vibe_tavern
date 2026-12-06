@@ -36,7 +36,9 @@ export function resolveRuntimeStorePaths(dataDir?: string): RuntimeStorePaths {
 /** The store-open decisions a caller can hand the boot. The storage-reconcile
  *  field is the restore-point gate's decision (see packages/db
  *  BootDataPassesOptions): present → the gated pass runs at the end of
- *  createDb; absent → it is skipped entirely (tests, scripts, a denied gate). */
+ *  createDb; absent → it is skipped entirely (tests, scripts). A denied gate
+ *  refuses the start before the store opens — no restore point, no start
+ *  (owner decision 2026-12-07) — so it never reaches this option. */
 export interface CreateRuntimeStoreOptions {
   readonly storageReconcile?: { readonly dataDir: string };
 }

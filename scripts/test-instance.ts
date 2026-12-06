@@ -20,7 +20,9 @@
  *              stray VIBE_TAVERN_DB_PATH cannot point it back at the live DB,
  *              and the quota poller off (the snapshot carries the owner's
  *              provider profiles — `--quota-polling` re-enables it);
- *           4. wait for `[prod] Application ready.`, print URL / PID / paths.
+ *           4. wait for `[prod] Application ready.` — a `Recovery mode:` log
+ *              line fails the wait at once (a refused start never becomes
+ *              ready); print URL / PID / paths.
  *   stop    kill the recorded PID (verified as the port's listener first —
  *           never by image name), then delete the instance dir.
  *   status  print the recorded instance and whether it is alive.
@@ -39,6 +41,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Database } from "bun:sqlite";
 import { PROVIDER_OAUTH_VAULT_DIRECTORY } from "../services/api/src/domain/providers/siwc/provider-oauth-vault.js";
+import { RECOVERY_MODE_MARKER } from "../services/api/src/server/startup-failure.js";
 
 const ROOT = resolve(import.meta.dir, "..");
 const DEFAULT_PORT = 8787;
@@ -400,6 +403,20 @@ async function start(opts: CliOptions, tempBase: string): Promise<void> {
 	for (;;) {
 		const log = await Bun.file(paths.logPath).text().catch(() => "");
 		if (log.includes(READY_MARKER)) break;
+		// SU-11/A: a refused or failed start enters recovery mode and never
+		// becomes ready — fail AT ONCE with the server's own recovery line
+		// instead of burning the whole timeout on "never became ready". The
+		// instance is left running on purpose (the timeout path's behavior) so
+		// the recovery state can be inspected.
+		const recoveryLine = log.split("\n").find((candidate) => candidate.includes(RECOVERY_MODE_MARKER));
+		if (recoveryLine !== undefined) {
+			throw new Error(
+				`The start was refused — ${recoveryLine.trim()}\n` +
+					`The instance is left running on purpose so the recovery state can be inspected (PID ${child.pid}).\n` +
+					`Log: ${paths.logPath}\n` +
+					`Stop it: "bun run test-instance stop --port ${opts.port}".`,
+			);
+		}
 		if (!isAlive(child.pid)) {
 			throw new Error(`Instance exited during startup. Log tail (${paths.logPath}):\n${log.split("\n").slice(-30).join("\n")}`);
 		}

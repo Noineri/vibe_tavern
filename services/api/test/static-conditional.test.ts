@@ -152,6 +152,27 @@ describe("static frontend responses", () => {
 		expect(patchedEtag).not.toBeNull();
 		expect(patchedEtag).not.toBe(staleEtag);
 	});
+
+	// SU-11/A characterization: the app's own serveStatic mount (not the Bun
+	// routes above) answers on-disk bundle files ahead of the SPA fallback,
+	// and a missing asset prefix stays a clear 404. The recovery app must
+	// inherit exactly this behavior through mountStaticFrontend.
+	test("an on-disk bundle file is served by the app's static middleware, ahead of the SPA fallback", async () => {
+		const staticDir = await webDirWith({
+			"index.html": "<main>app</main>",
+			"assets/app.js": "export const fromDisk = true;",
+		});
+		const app = await createApp({ runtime, staticDir });
+
+		const asset = await app.request("/assets/app.js");
+		expect(asset.status).toBe(200);
+		expect(asset.headers.get("content-type")).toContain("javascript");
+		expect(await asset.text()).toBe("export const fromDisk = true;");
+
+		const missing = await app.request("/assets/gone.js");
+		expect(missing.status).toBe(404);
+		expect(await missing.text()).toBe("Asset not found: /assets/gone.js");
+	});
 });
 
 describe("asset directory routes", () => {

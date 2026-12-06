@@ -210,3 +210,17 @@ export function createOriginGuardMiddleware(options: OriginGuardOptions): Middle
 		);
 	};
 }
+
+/**
+ * The origin guard as the apps configure it from the environment — ONE
+ * derivation of the two env reads (`VIBE_TAVERN_ALLOWED_ORIGINS`,
+ * `VIBE_TAVERN_EXTERNAL_HOST`). Mounted by the real app (app-factory.ts) and
+ * the recovery app (recovery-app.ts) alike, so a second hand-written copy of
+ * the same configuration can never drift (SU-11/A).
+ */
+export function createConfiguredOriginGuardMiddleware(): MiddlewareHandler {
+	return createOriginGuardMiddleware({
+		allowedOrigins: parseAllowedOrigins(process.env.VIBE_TAVERN_ALLOWED_ORIGINS),
+		allowedHost: normalizeExternalHost(process.env.VIBE_TAVERN_EXTERNAL_HOST),
+	});
+}

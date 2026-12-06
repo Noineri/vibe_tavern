@@ -21,7 +21,16 @@ import { readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import indexHtml from "./index.html";
-import { createRuntimeApp, apiNotReadyResponse, serveErrorResponse } from "@vibe-tavern/api/server-runtime";
+import {
+	createRuntimeApp,
+	createRecoveryApp,
+	describeStartupFailure,
+	formatRecoveryModeLine,
+	apiNotReadyResponse,
+	serveErrorResponse,
+	type StartupProgress,
+	type StartupProgressEvent,
+} from "@vibe-tavern/api/server-runtime";
 
 const PUBLIC_DIR = join(import.meta.dir, "public");
 const ROOT = resolve(import.meta.dir, "..", "..");
@@ -57,23 +66,41 @@ function resolvePublicRoutes(publicDir: string): Readonly<Record<string, PublicR
 let apiHandler: ApiHandler = () => apiNotReadyResponse();
 
 if (apiEnabled) {
+	// The same progress collector startServerRuntime keeps: on rejection it is
+	// what tells the recovery state truthfully how far the failed start got.
+	const startupEvents: StartupProgressEvent[] = [];
+	const collectStartupProgress: StartupProgress = (event) => {
+		startupEvents.push(event);
+	};
 	createRuntimeApp({
 		mode: "dev",
 		rootDir: ROOT,
 		dataDir: resolve(ROOT, "data"),
 		assetsDir: resolve(ROOT, "data", "assets"),
+		onStartupProgress: collectStartupProgress,
 	}).then(
 		(app) => {
 			apiHandler = (req, server) => app.fetch(req, server);
 		},
-		(err: unknown) => {
-			console.error("[dev] API initialization failed:", err);
-			const message = err instanceof Error ? err.message : String(err);
-			apiHandler = () =>
-				new Response(`API initialization failed: ${message}`, {
-					status: 500,
-					headers: { "Content-Type": "text/plain; charset=utf-8" },
-				});
+		async (err: unknown) => {
+			// Recovery mode (SU-11/A): the failed start answers with its reason
+			// instead of a dead 500 — API-only, the same state the packaged app
+			// serves (see recovery-mode.ts). The plain-text 500 below stays only
+			// as the fallback for when building the recovery app itself fails.
+			const failure = describeStartupFailure(err, startupEvents);
+			console.error(formatRecoveryModeLine("dev", failure));
+			try {
+				const recoveryApp = await createRecoveryApp({ failure });
+				apiHandler = (req, server) => recoveryApp.fetch(req, server);
+			} catch (buildError) {
+				console.error("[dev] Recovery app failed to build:", buildError);
+				const message = err instanceof Error ? err.message : String(err);
+				apiHandler = () =>
+					new Response(`API initialization failed: ${message}`, {
+						status: 500,
+						headers: { "Content-Type": "text/plain; charset=utf-8" },
+					});
+			}
 		},
 	);
 }

@@ -5,7 +5,10 @@
  * swapped out once boot completes (DB open, asset scan, provider probes).
  *
  * - `GET /health` and any `/api/*` path → HTTP 503 JSON so API clients and
- *   the polling script can detect "not ready yet" via `Retry-After`.
+ *   the polling script can detect "not ready yet" via `Retry-After`. When a
+ *   non-ok `/health` JSON body carries a `recovery` object, the start is
+ *   over (recovery mode, 503 forever) — the page reloads into it instead of
+ *   polling forever; only a retryable "still starting" 503 keeps polling.
  * - `/fonts/Alegreya-VariableFont_wght.ttf` → served from pre-loaded data
  *   (if provided) so the loading page renders in Alegreya, not a fallback.
  * - All other paths → HTTP 200 with a self-contained branded loading page
@@ -13,11 +16,44 @@
  *
  * @returns a Bun-style fetch handler usable as a server `fetch` option.
  */
+import { resolve } from "node:path";
+
 export interface LoadingHandlerOptions {
 	readonly alegreyaFont?: ArrayBuffer | null;
 }
 
 const ALEGREYA_FONT_PATH = '/fonts/Alegreya-VariableFont_wght.ttf';
+
+/**
+ * Pre-loads the Alegreya variable font the loading page renders in. Moved
+ * from server-runtime.ts at SU-11/A (the font exists solely for this page,
+ * so the loader lives beside it), with one named adaptation: the original
+ * loop assigned to a nullable local and broke out of it; this one returns
+ * the buffer directly and ends with `return null` where the original left
+ * the variable null. Behavior identical. Tries the built frontend's static
+ * dir first, then the repo's dev sources when a rootDir is known; null when
+ * no candidate is readable (the page falls back to the default font).
+ */
+export async function loadAlegreyaFont(config: {
+	readonly staticDir: string;
+	readonly rootDir?: string;
+}): Promise<ArrayBuffer | null> {
+	const fontCandidates = [
+		resolve(config.staticDir, 'fonts', 'Alegreya-VariableFont_wght.ttf'),
+		...(config.rootDir
+			? [resolve(config.rootDir, 'apps', 'web', 'public', 'fonts', 'Alegreya-VariableFont_wght.ttf')]
+			: []),
+	];
+	for (const candidate of fontCandidates) {
+		try {
+			const fontFile = Bun.file(candidate);
+			if (await fontFile.exists()) {
+				return await fontFile.arrayBuffer();
+			}
+		} catch { /* font file unreadable/missing — try next candidate, fall back to the default font */ }
+	}
+	return null;
+}
 
 /**
  * 503 response for API clients and health probes while the runtime
@@ -189,9 +225,15 @@ const LOADING_HTML = `<!DOCTYPE html>
   </script>
   <script>
     // Poll /health every 1s; when the server responds HTTP 200, reload into the real SPA.
+    // A non-ok answer whose JSON body carries a "recovery" object means the start is over
+    // (recovery mode, 503 forever) — reload into it too; only a retryable "still starting"
+    // 503 keeps this page polling.
     (function poll(){
       fetch('/health',{cache:'no-store'})
-        .then(function(r){if(r.ok)window.location.reload();})
+        .then(function(r){
+          if(r.ok){window.location.reload();return;}
+          r.json().then(function(body){if(body&&body.recovery)window.location.reload();}).catch(function(){});
+        })
         .catch(function(){})
         .finally(function(){setTimeout(poll,1000);});
     })();

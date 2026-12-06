@@ -114,7 +114,7 @@ Current passes:
 
 The two storage passes are **gated**: they run only when the caller passes the `storageReconcile` option to `createDb` — plain data carrying the pre-store restore-point gate's approval.
 The gate ([`services/api/src/server/storage-reconcile-gate.ts`](../services/api/src/server/storage-reconcile-gate.ts)) runs on every start, before any database connection exists, and writes a complete restore point — `backups/pre-unification-restore-point.vtbackup` plus a `.validated.json` marker, a full backup archive built with the backup units' own code — BEFORE the reconcile pass may write its first byte: no restore point, no migration.
-A denied start skips both passes, changes nothing, and reports the reason on the boot log; every test and script store construction without the option never runs them.
+A denied start is refused before the store opens — no restore point, no start (owner decision 2026-12-07): nothing is opened or changed, and the reason is on the boot log and in the recovery state; every test and script store construction without the option never runs the passes.
 
 ### Storage unification schema
 

@@ -9,8 +9,10 @@
  * never throwing into boot (every outcome is a value the caller logs and acts
  * on). `packages/db` may not import `services/api`, so the decision rides into
  * `createDb` as plain data: approved → the caller opens the store with
- * `{ storageReconcile: { dataDir } }`; denied → without it, and the pass never
- * runs, nothing changes, and the reason is on the boot log.
+ * `{ storageReconcile: { dataDir } }`. A denied gate refuses the start before
+ * the store opens — no restore point, no start (owner decision 2026-12-07):
+ * nothing is opened or changed, and the reason is on the boot log and in the
+ * recovery state.
  *
  * The restore point is a COMPLETE BR-3 full archive — database, API keys and
  * traces included, every included data-dir file — made with the backup units'
@@ -34,7 +36,9 @@
  * A fresh install (no database file yet) has nothing to restore: the gate
  * approves without an archive and the pass runs as its own no-op on the empty
  * database. A denied start reports the reason through the same console channel
- * the backup units use, every start, until the install is fixed.
+ * the backup units use, every start, until the install is fixed — and refuses
+ * the start before the store opens: nothing is opened or changed, and the
+ * reason is in the recovery state.
  */
 
 import { rename, rm, stat } from "node:fs/promises";
@@ -103,7 +107,7 @@ export async function ensureStorageReconcileRestorePoint(deps: StorageReconcileG
     // The belt under the never-throw contract (the BR-6 wrapper's discipline):
     // every expected outcome is already a value; this catches the unexpected.
     const reason = error instanceof Error ? error.message : String(error);
-    deps.log(`[storage] reconcile restore-point gate: denied — unexpected gate failure; the reconcile pass will NOT run.`, error);
+    deps.log(`[storage] reconcile restore-point gate: denied — unexpected gate failure; the start is refused before the store opens, nothing is opened or changed.`, error);
     return { status: "denied", reason };
   }
 }
@@ -182,7 +186,7 @@ async function runGate(deps: StorageReconcileGateDeps): Promise<StorageReconcile
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    deps.log(`[storage] reconcile restore-point gate: denied — the restore point could not be written or validated; the reconcile pass will NOT run.`, error);
+    deps.log(`[storage] reconcile restore-point gate: denied — the restore point could not be written or validated; the start is refused before the store opens, nothing is opened or changed.`, error);
     deps.log(`[storage] reconcile restore-point gate: reason: ${reason}`);
     return { status: "denied", reason };
   }

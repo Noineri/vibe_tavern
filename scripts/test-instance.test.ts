@@ -147,3 +147,29 @@ test("snapshotData: a source without a DB is an error, not an empty instance", a
 	const source = await tempDir();
 	await expect(snapshotData(source, join(await tempDir(), "data"))).rejects.toThrow("--fresh");
 });
+
+// SU-11/A: a rehearsal whose start is refused must fail AT ONCE on the
+// recovery-mode log marker — not with a "never became ready" timeout. The
+// marker literal lives in ONE place: startup-failure.ts (the import-free
+// home of the recovery vocabulary, so the script need not pull the server
+// module graph); recovery-mode.ts re-exports it for its own log line, and
+// test-instance.ts imports it from there. This pin reads all three sources
+// so none of that wiring can drift.
+test("the readiness loop fails on the recovery-mode marker test-instance.ts imports from startup-failure.ts", async () => {
+	const instanceSource = await Bun.file(join(import.meta.dir, "test-instance.ts")).text();
+	expect(instanceSource).toContain("RECOVERY_MODE_MARKER");
+	expect(instanceSource).toContain('from "../services/api/src/server/startup-failure.js"');
+
+	// The literal's home — its exact value is what the loop must find.
+	const failureSource = await Bun.file(join(import.meta.dir, "..", "services", "api", "src", "server", "startup-failure.ts")).text();
+	const exportLine = failureSource.match(/export const RECOVERY_MODE_MARKER = "([^"]+)"/);
+	expect(exportLine).not.toBeNull();
+	expect(exportLine![1]).toBe("Recovery mode:");
+
+	// recovery-mode.ts keeps re-exporting the one literal (its import binds
+	// it from the same startup-failure.js module) for its log line.
+	const modeSource = await Bun.file(join(import.meta.dir, "..", "services", "api", "src", "server", "recovery-mode.ts")).text();
+	expect(modeSource).toContain("export { RECOVERY_MODE_MARKER };");
+	expect(modeSource).toContain("RECOVERY_MODE_MARKER,");
+	expect(modeSource).toContain('from "./startup-failure.js"');
+});

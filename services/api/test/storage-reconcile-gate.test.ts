@@ -348,19 +348,23 @@ describe("storage reconcile restore-point gate (SU-3/B)", () => {
 
 describe("server-runtime placement — the gate decides (the source is the guarantee)", () => {
   // The pending-restore-wiring idiom: no test boots createRuntimeApp (a full
-  // boot needs tokenizer files and a real environment), so the ONE line that
-  // enforces «no restore point, no migration» on a real start is pinned at the
-  // source: the store open must carry the storageReconcile option ONLY under
-  // the approved gate outcome. An unconditional option (a restore-point
-  // failure silently ignored) or a dropped option (the pass never runs on any
-  // install) both fail this pin.
-  test("the store open carries the decision only under the approved gate", async () => {
+  // boot needs tokenizer files and a real environment), so the contract is
+  // pinned at the source: NO restore point, NO start (owner decision
+  // 2026-12-07) — between the awaited gate call and the store open the code
+  // throws StartupRefusedError on the denied outcome, and the store open
+  // still carries the storageReconcile option ONLY under the approved gate.
+  // A silently-ignored denial (the old skip-and-start) or a dropped option
+  // (the pass never runs on any install) both fail this pin.
+  test("a denied gate refuses the start before the store opens; the store open carries the decision only under the approved gate", async () => {
     const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
     const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     const gateCall = code.indexOf("await ensureStorageReconcileRestorePoint(");
     const storeCall = code.indexOf("await createRuntimeStore(");
     expect(gateCall).toBeGreaterThanOrEqual(0);
     expect(storeCall).toBeGreaterThan(gateCall); // the gate runs awaited, before the store opens
+    const between = code.slice(gateCall, storeCall);
+    expect(between).toContain('status === "denied"');
+    expect(between).toContain("StartupRefusedError");
     const callSite = code.slice(storeCall, code.indexOf(");", storeCall));
     expect(callSite).toContain('reconcileGate.status === "approved"');
     expect(callSite).toContain("storageReconcile");
