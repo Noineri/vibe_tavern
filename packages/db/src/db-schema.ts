@@ -865,10 +865,10 @@ export const chatSummaries = sqliteTable('chat_summaries', {
   excludeSummarized: integer('exclude_summarized').notNull().default(1),
   source: text('source').notNull().default('manual'),
   sortOrder: integer('sort_order').notNull().default(0),
-  // The summary's body text. Today it lives ONLY in data/summaries/<id>.md
-  // (chat-summary-store readText/writeText); STORAGE_UNIFICATION_PLAN moves it
-  // into this column — the store reads/writes it from Wave 3 on. Null = not
-  // reconciled yet.
+  // The summary's body text — its only copy; ChatSummaryStore reads and writes
+  // it and touches no file (SU-6/A). The file-era summaries/<id>.md copies were
+  // imported here by the reconcile pass and moved under backups/ by the
+  // retired-file pass. Null = a legacy row nothing has filled; it reads as ''.
   content: text('content'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),

@@ -82,10 +82,10 @@ export async function createStoreContainer(dbPath: string, dataDir?: string, opt
   // in HRF-6).
   const characterDirectory = new CharacterDirectoryRegistry(content);
   await characterDirectory.init();
-  // HRF-4: repair directories left at a stale name by an interrupted/failed
-  // rename (opaque-id dirs are skipped — HRF-5 migrates them). A consistent
-  // tree is a no-op; individual failures never hide data and are retried next
-  // startup, but must be visible to the operator.
+  // reconcile() is retired (STORAGE_UNIFICATION_PLAN SU-4/C1): a directory is
+  // found by its vt.storage_id, never by its basename, so a name left stale by
+  // an interrupted rename is left alone rather than renamed back. The call
+  // stays as the registry's boot-time boundary and answers an empty list.
   const directoryRepairs = await characterDirectory.reconcile();
   for (const repair of directoryRepairs) {
     if (repair.failed) {
