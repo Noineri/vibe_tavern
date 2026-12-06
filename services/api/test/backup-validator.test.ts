@@ -923,6 +923,17 @@ describe("data guards", () => {
 });
 
 describe("refuses anything that is not a backup", () => {
+	it("refuses plain non-archive bytes as not a backup", async () => {
+		// The reader carries the not_an_archive code for bytes that never were
+		// a zip; the validator files them under the contract's not_a_backup.
+		const staged = await stageArchive(randomUUID(), encode("definitely not a zip file, just text"));
+
+		const reason = await refuseReason(() => validate(staged.archivePath));
+
+		expect(reason).toBe("not_a_backup");
+		expect(await exists(staged.extractedDir)).toBe(false);
+	});
+
 	it("refuses a zip with neither a manifest nor a vibe-tavern.db at the legal roots", async () => {
 		const archive = zipSync({ "readme.txt": encode("just some files"), "photos/cat.png": new Uint8Array([1, 2, 3]) });
 		const staged = await stageArchive(randomUUID(), archive);

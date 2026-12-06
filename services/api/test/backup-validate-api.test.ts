@@ -24,7 +24,7 @@
 import { describe, it, expect, beforeAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import { Database } from "bun:sqlite";
@@ -33,6 +33,7 @@ import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes } from "../src/api/routes/backup.js";
 import { extractArchive } from "../src/server/archive-extract.js";
+import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { getCurrentVersion } from "../src/server/updater.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
@@ -353,13 +354,13 @@ describe("POST /api/backup/upload/validate — every refusal reason", () => {
 	});
 
 	it("refuses a structurally broken archive (corrupt_archive)", async () => {
-		// A valid zip cut off mid-entry: fflate's streaming inflater fails
-		// mid-stream with a RAW error (not ArchiveExtractError) — the mapping
-		// to the named corrupt_archive refusal is the validator's, and a
-		// hostile truncated archive must be a named 422, never a 500. (A cut
-		// past the central directory only would extract fine and land on
-		// corrupt_db; plain garbage passes through as an empty extraction and
-		// lands on not_a_backup.)
+		// A valid zip cut in half starts like a zip — the file's first bytes
+		// carry a zip signature — but has no end record, so the reader refuses
+		// it without a code; the mapping to the named corrupt_archive refusal
+		// is the validator's, and a hostile truncated archive must be a named
+		// 422, never a 500. (Every cut of a real zip reaches the end records
+		// wherever it falls and answers this pin's corrupt_archive; bytes that
+		// never were a zip at all answer not_a_backup, see the pin below.)
 		const valid = zipSync({ "vibe-tavern.db": encode("a small payload that compresses into a few bytes") });
 		const truncated = valid.slice(0, Math.floor(valid.byteLength / 2));
 		await expectRefusal(truncated, 422, "corrupt_archive");
@@ -367,6 +368,22 @@ describe("POST /api/backup/upload/validate — every refusal reason", () => {
 
 	it("refuses plain non-archive bytes as not a backup (not_a_backup)", async () => {
 		await expectRefusal(encode("definitely not a zip file, just text"), 422, "not_a_backup");
+	});
+
+	it("refuses an empty file as not a backup (not_a_backup)", async () => {
+		// An empty body cannot ride the production upload path — the chunk
+		// route refuses it (400) before anything is staged, its own contract —
+		// so the file is placed into the staging layout directly, exactly
+		// where a completed zero-byte upload would sit.
+		const uploadId = randomUUID();
+		const archivePath = stagedUploadArchivePath(dataDir, uploadId);
+		await mkdir(dirname(archivePath), { recursive: true });
+		await writeFile(archivePath, new Uint8Array(0));
+
+		const res = await validateBody({ uploadId });
+		expect(res.status).toBe(422);
+		const payload = await errorEnvelope(res);
+		expect(payload.error.details?.reason).toBe("not_a_backup");
 	});
 
 	it("refuses a manifest of the wrong shape (invalid_manifest)", async () => {

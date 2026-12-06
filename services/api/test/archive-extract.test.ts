@@ -8,14 +8,14 @@
  * and the zip fixtures from `fflate`'s `zipSync`.
  */
 
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { createGzip, gzipSync } from "node:zlib";
+import { createGzip, deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { zipSync } from "fflate";
+import { strToU8, Zip, ZipDeflate, ZipPassThrough, zipSync } from "fflate";
 import { pack } from "tar-stream";
 import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../src/server/archive-extract.js";
 
@@ -95,6 +95,231 @@ async function makeZip(name: string, files: Record<string, string>): Promise<str
 	for (const [k, v] of Object.entries(files)) payload[k] = enc.encode(v);
 	await writeFile(archivePath, zipSync(payload));
 	return archivePath;
+}
+
+/** An entry of a streamed zip: `stored` rides uncompressed (already-compressed media). */
+interface StreamedEntry {
+	readonly path: string;
+	readonly bytes: Uint8Array;
+	readonly stored: boolean;
+}
+
+/**
+ * Build a zip with fflate's STREAMING writer — the shape the backup pump emits.
+ * `zipSync` sizes every entry in its local header; the streaming writer cannot
+ * (the bytes are still arriving), so each entry's sizes travel in a trailing
+ * data descriptor instead.
+ */
+async function makeStreamedZip(name: string, entries: readonly StreamedEntry[]): Promise<string> {
+	const archivePath = join(root, name);
+	const sink = createWriteStream(archivePath);
+	const ended = new Promise<void>((resolvePromise, reject) => {
+		sink.on("finish", () => resolvePromise());
+		sink.on("error", reject);
+	});
+	const zip = new Zip((err, data, final) => {
+		if (err) {
+			sink.destroy(err);
+			return;
+		}
+		if (data.length > 0) sink.write(Buffer.from(data));
+		if (final) sink.end();
+	});
+	for (const entry of entries) {
+		const stream = entry.stored ? new ZipPassThrough(entry.path) : new ZipDeflate(entry.path, { level: 6 });
+		zip.add(stream);
+		for (let at = 0; at < entry.bytes.length; at += 256 * 1024) {
+			stream.push(entry.bytes.subarray(at, at + 256 * 1024), false);
+		}
+		stream.push(new Uint8Array(0), true);
+	}
+	zip.end();
+	await ended;
+	return archivePath;
+}
+
+/**
+ * A ZIP64 archive holding one STORED file. Its sizes and its directory's place
+ * travel in the format's 64-bit records; the 32-bit fields hold only the value
+ * that says "look in the wide field". Hand-built: no writer in this repo emits
+ * the shape for a file this small.
+ */
+async function makeZip64Archive(
+	name: string,
+	path: string,
+	bytes: Uint8Array,
+	options: {
+		/** The 64-bit end record's disk fields, for the multi-disk refusal. */
+		readonly thisDisk?: number;
+		readonly directoryDisk?: number;
+		/** Declare the central ZIP64 extra field smaller than one 64-bit value. */
+		readonly truncatedZip64Extra?: boolean;
+	} = {},
+): Promise<string> {
+	const size = BigInt(bytes.length);
+	const fileName = Buffer.from(path, "utf8");
+	const dataAt = 30 + fileName.length + 20;
+	const centralAt = dataAt + bytes.length;
+	const centralSize = 46 + fileName.length + (options.truncatedZip64Extra ? 4 : 28);
+	const zip64At = centralAt + centralSize;
+
+	const local = Buffer.alloc(30);
+	local.writeUInt32LE(0x04034b50, 0);
+	local.writeUInt16LE(45, 4);
+	local.writeUInt32LE(0xffffffff, 18);
+	local.writeUInt32LE(0xffffffff, 22);
+	local.writeUInt16LE(fileName.length, 26);
+	local.writeUInt16LE(20, 28);
+	const localExtra = Buffer.alloc(20);
+	localExtra.writeUInt16LE(0x0001, 0);
+	localExtra.writeUInt16LE(16, 2);
+	localExtra.writeBigUInt64LE(size, 4);
+	localExtra.writeBigUInt64LE(size, 12);
+
+	const central = Buffer.alloc(centralSize);
+	central.writeUInt32LE(0x02014b50, 0);
+	central.writeUInt16LE(45, 4);
+	central.writeUInt16LE(45, 6);
+	central.writeUInt32LE(0xffffffff, 20);
+	central.writeUInt32LE(0xffffffff, 24);
+	central.writeUInt16LE(fileName.length, 28);
+	central.writeUInt16LE(options.truncatedZip64Extra ? 4 : 28, 30);
+	central.writeUInt32LE(0xffffffff, 42);
+	fileName.copy(central, 46);
+	const extraAt = 46 + fileName.length;
+	if (options.truncatedZip64Extra) {
+		// The field claims a 4-byte value where each widened size needs 8.
+		central.writeUInt16LE(0x0001, extraAt);
+		central.writeUInt16LE(4, extraAt + 2);
+	} else {
+		central.writeUInt16LE(0x0001, extraAt);
+		central.writeUInt16LE(24, extraAt + 2);
+		central.writeBigUInt64LE(size, extraAt + 4);
+		central.writeBigUInt64LE(size, extraAt + 12);
+		central.writeBigUInt64LE(BigInt(0), extraAt + 20);
+	}
+
+	const zip64 = Buffer.alloc(56);
+	zip64.writeUInt32LE(0x06064b50, 0);
+	zip64.writeBigUInt64LE(BigInt(44), 4);
+	zip64.writeUInt32LE(options.thisDisk ?? 0, 16);
+	zip64.writeUInt32LE(options.directoryDisk ?? 0, 20);
+	zip64.writeBigUInt64LE(BigInt(1), 24);
+	zip64.writeBigUInt64LE(BigInt(1), 32);
+	zip64.writeBigUInt64LE(BigInt(centralSize), 40);
+	zip64.writeBigUInt64LE(BigInt(centralAt), 48);
+	const locator = Buffer.alloc(20);
+	locator.writeUInt32LE(0x07064b50, 0);
+	locator.writeBigUInt64LE(BigInt(zip64At), 8);
+	locator.writeUInt32LE(1, 16);
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0);
+	eocd.writeUInt16LE(0xffff, 10);
+	eocd.writeUInt32LE(0xffffffff, 12);
+	eocd.writeUInt32LE(0xffffffff, 16);
+
+	const archivePath = join(root, name);
+	await writeFile(archivePath, Buffer.concat([local, fileName, localExtra, Buffer.from(bytes), central, zip64, locator, eocd]));
+	return archivePath;
+}
+
+/** One entry for `makeRawZipArchive`: payload carried verbatim (method 0) or
+ *  pre-deflated (method 8). */
+interface RawZipEntrySpec {
+	readonly name: string;
+	/** The bytes as the archive carries them (already deflated for method 8). */
+	readonly bytes: Uint8Array;
+	readonly method: number;
+	/** The general-purpose flags verbatim (bit 0 is the encrypted flag). */
+	readonly flags?: number;
+	/** Field lies for the CENTRAL record; the local header always tells the
+	 *  truth. These are shapes no writer emits — exactly why they must be
+	 *  assembled by hand here. */
+	readonly declares?: {
+		readonly compressedSize?: number;
+		readonly uncompressedSize?: number;
+		readonly localOffset?: number;
+		readonly directorySize?: number;
+	};
+}
+
+/**
+ * Byte-level assembly of a one-entry archive whose record fields no writer
+ * lets you set — the hostile shapes below pin the reader against exactly these
+ * lies. Everything not overridden is written honestly, entry first, directory
+ * and end record trailing: the layout real archives have.
+ */
+async function makeRawZipArchive(name: string, spec: RawZipEntrySpec): Promise<string> {
+	const fileName = Buffer.from(spec.name, "utf8");
+	const declares = spec.declares ?? {};
+
+	const local = Buffer.alloc(30);
+	local.writeUInt32LE(0x04034b50, 0); // local header signature
+	local.writeUInt16LE(20, 4); // version needed to extract
+	local.writeUInt16LE(spec.flags ?? 0, 6); // general-purpose flags
+	local.writeUInt16LE(spec.method, 8); // compression method
+	local.writeUInt32LE(spec.bytes.length, 18); // the reader never reads the local header's size fields
+	local.writeUInt32LE(spec.bytes.length, 22); // the reader never reads the local header's size fields
+	local.writeUInt16LE(fileName.length, 26);
+	local.writeUInt16LE(0, 28); // no local extra field
+
+	const centralSize = 46 + fileName.length;
+	const central = Buffer.alloc(centralSize);
+	central.writeUInt32LE(0x02014b50, 0); // central directory signature
+	central.writeUInt16LE(20, 4);
+	central.writeUInt16LE(20, 6);
+	central.writeUInt16LE(spec.flags ?? 0, 8); // general-purpose flags
+	central.writeUInt16LE(spec.method, 10); // compression method
+	central.writeUInt32LE(declares.compressedSize ?? spec.bytes.length, 20);
+	central.writeUInt32LE(declares.uncompressedSize ?? spec.bytes.length, 24);
+	central.writeUInt16LE(fileName.length, 28);
+	central.writeUInt16LE(0, 30); // no central extra field
+	central.writeUInt16LE(0, 32); // no comment
+	central.writeUInt32LE(declares.localOffset ?? 0, 42); // the entry sits at the archive's start
+	fileName.copy(central, 46);
+
+	const centralAt = 30 + fileName.length + spec.bytes.length;
+	const eocd = Buffer.alloc(22);
+	eocd.writeUInt32LE(0x06054b50, 0); // end-of-central-directory signature
+	eocd.writeUInt16LE(1, 8); // one entry on this disk
+	eocd.writeUInt16LE(1, 10); // one entry in total
+	eocd.writeUInt32LE(declares.directorySize ?? centralSize, 12);
+	eocd.writeUInt32LE(centralAt, 16); // the directory follows the entry
+
+	const archivePath = join(root, name);
+	await writeFile(archivePath, Buffer.concat([local, fileName, Buffer.from(spec.bytes), central, eocd]));
+	return archivePath;
+}
+
+/** The zip data-descriptor signature: `PK` + `0x07 0x08`. */
+const DATA_DESCRIPTOR_SIGNATURE = Uint8Array.from([0x50, 0x4b, 0x07, 0x08]);
+
+/** How often the needle's byte sequence occurs in the haystack. */
+function occurrences(haystack: Uint8Array, needle: Uint8Array): number {
+	let hits = 0;
+	outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+		for (let j = 0; j < needle.length; j++) {
+			if (haystack[i + j] !== needle[j]) continue outer;
+		}
+		hits += 1;
+	}
+	return hits;
+}
+
+/**
+ * Media-like bytes: deterministic pseudo-random (an LCG — no Math.random, no
+ * crypto), so they do not compress. `signatureAt` below zero leaves the bytes
+ * alone; otherwise the data-descriptor signature is planted at that offset.
+ */
+function mediaBytes(size: number, signatureAt: number): Uint8Array {
+	const bytes = new Uint8Array(size);
+	let state = 20261206;
+	for (let i = 0; i < size; i++) {
+		state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+		bytes[i] = state >>> 24;
+	}
+	if (signatureAt >= 0) bytes.set(DATA_DESCRIPTOR_SIGNATURE, signatureAt);
+	return bytes;
 }
 
 async function read(rel: string): Promise<string> {
@@ -311,6 +536,17 @@ describe("extractArchive — .zip", () => {
 		await expect(extractArchive(archive, dest)).rejects.toThrow(/escapes the destination/);
 	});
 
+	it("refuses symlink entries instead of following them", async () => {
+		// A Unix maker records the file type in the top 16 bits of an entry's
+		// external attributes; 0xA000 is a symlink. The zip path now sees them,
+		// so it keeps the rule the tar path always had.
+		const archive = join(root, "link.zip");
+		await writeFile(archive, zipSync({ web: [strToU8("/etc"), { os: 3, attrs: (0o120777 << 16) >>> 0 }] }));
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/link entry/);
+		expect(await exists("web")).toBe(false);
+	});
+
 	it("writes a file large enough to exercise write backpressure", async () => {
 		const big = "x".repeat(4 * 1024 * 1024);
 		const archive = await makeZip("big.zip", { "web/big.txt": big, "web/small.txt": "s" });
@@ -352,6 +588,265 @@ describe("extractArchive — .zip", () => {
 		expect(Buffer.from(noise).equals(out)).toBe(true);
 		// An entry after the big one still lands: the stream did not stall.
 		expect(await read("after.txt")).toBe("still here");
+	});
+
+	// The storage-unification rehearsal on the owner's copy (2026-12-06) found
+	// the extractor cutting a STORED entry short: a streaming reader that has
+	// no size for the entry ends it at the first data-descriptor SIGNATURE it
+	// meets, and a media file can carry those four bytes by chance — one of her
+	// PNGs did, and the restore point failed its own validation. Both pins use
+	// the streaming writer's shape (sizes only in the data descriptor) and
+	// plant the signature inside the payload. Each first proves the planted
+	// signature really is in the archive, against a signature-free twin, so a
+	// writer change cannot turn the pin vacuous.
+	it("extracts a stored entry in full although its bytes contain the data-descriptor signature", async () => {
+		const entries = (bytes: Uint8Array): StreamedEntry[] => [
+			{ path: "assets/probe.png", bytes, stored: true },
+			{ path: "after.txt", bytes: new TextEncoder().encode("still here"), stored: true },
+		];
+		const bytes = mediaBytes(300 * 1024, 100_000);
+		const twin = await makeStreamedZip("sig-twin-stored.zip", entries(mediaBytes(300 * 1024, -1)));
+		const archive = await makeStreamedZip("sig-stored.zip", entries(bytes));
+		// Stored entries reach the archive verbatim: besides the real
+		// descriptors, the stream now carries the planted signature.
+		expect(occurrences(new Uint8Array(await readFile(archive)), DATA_DESCRIPTOR_SIGNATURE)).toBe(
+			occurrences(new Uint8Array(await readFile(twin)), DATA_DESCRIPTOR_SIGNATURE) + 1,
+		);
+
+		await extractArchive(archive, dest);
+
+		const out = await readFile(join(dest, "assets", "probe.png"));
+		expect(out.length).toBe(bytes.length);
+		expect(Buffer.from(bytes).equals(out)).toBe(true);
+		expect(await read("after.txt")).toBe("still here");
+	});
+
+	it("extracts a deflated entry in full although its compressed bytes contain the data-descriptor signature", async () => {
+		// The same bytes DEFLATED: incompressible input makes deflate fall back
+		// to stored blocks, so the signature survives compression verbatim.
+		const entries = (bytes: Uint8Array): StreamedEntry[] => [
+			{ path: "assets/probe.bin", bytes, stored: false },
+			{ path: "after.txt", bytes: new TextEncoder().encode("still here"), stored: true },
+		];
+		const bytes = mediaBytes(300 * 1024, 100_000);
+		const twin = await makeStreamedZip("sig-twin-deflated.zip", entries(mediaBytes(300 * 1024, -1)));
+		const archive = await makeStreamedZip("sig-deflated.zip", entries(bytes));
+		expect(occurrences(new Uint8Array(await readFile(archive)), DATA_DESCRIPTOR_SIGNATURE)).toBe(
+			occurrences(new Uint8Array(await readFile(twin)), DATA_DESCRIPTOR_SIGNATURE) + 1,
+		);
+
+		await extractArchive(archive, dest);
+
+		const out = await readFile(join(dest, "assets", "probe.bin"));
+		expect(out.length).toBe(bytes.length);
+		expect(Buffer.from(bytes).equals(out)).toBe(true);
+		expect(await read("after.txt")).toBe("still here");
+	});
+
+	it("reads a ZIP64 archive: the sizes and the directory's place sit in the 64-bit records", async () => {
+		const bytes = mediaBytes(64 * 1024, 40_000);
+		// The .vtbackup extension rides the same zip reader — the dispatch is part of the pin.
+		const archive = await makeZip64Archive("zip64.vtbackup", "assets/probe.bin", bytes);
+
+		await extractArchive(archive, dest);
+
+		const out = await readFile(join(dest, "assets", "probe.bin"));
+		expect(out.length).toBe(bytes.length);
+		expect(Buffer.from(bytes).equals(out)).toBe(true);
+	});
+
+	it("refuses a multi-disk ZIP64 archive, by either disk field of its 64-bit end record", async () => {
+		// The plain end record's disk numbers are checked; the 64-bit record
+		// carries its own pair, and a set spread over disks is just as unreadable.
+		const bytes = mediaBytes(64 * 1024, -1);
+		const thisDisk = await makeZip64Archive("zip64-disk1.zip", "assets/probe.bin", bytes, { thisDisk: 1 });
+		await expect(extractArchive(thisDisk, dest)).rejects.toThrow(/multi-disk/);
+		const directoryDisk = await makeZip64Archive("zip64-dirdisk.zip", "assets/probe.bin", bytes, { directoryDisk: 1 });
+		await expect(extractArchive(directoryDisk, dest)).rejects.toThrow(/multi-disk/);
+	});
+
+	it("refuses a deflated entry while streaming when it would inflate past the size its record declares", async () => {
+		// A central record is attacker-controlled: declaring 16 bytes over data
+		// that inflates to 64 KiB is the smallest decompression-bomb shape, and a
+		// reader that checks the size only after the write has already written
+		// every bomb byte to disk. The refusal must happen WHILE streaming, so
+		// whatever the sink leaves behind stays under the inflated size — the
+		// guard may refuse before the sink's first byte, in which case the file
+		// does not exist at all, which is short by any measure.
+		const archive = await makeRawZipArchive("bomb.zip", {
+			name: "bomb.bin",
+			bytes: deflateRawSync(new Uint8Array(64 * 1024)),
+			method: 8,
+			declares: { uncompressedSize: 16 },
+		});
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/inflates past the 16 bytes its record declares/);
+		const landed = await stat(join(dest, "bomb.bin")).then(
+			(s) => s.size,
+			() => 0,
+		);
+		// The guard forwards a chunk only while the running total stays within
+		// the declared size, so the file can never hold more than those 16 bytes.
+		expect(landed).toBeLessThanOrEqual(16);
+	});
+
+	// Malformed-record refusals, one pin per named branch of readZipDirectory
+	// and the zip plan; the builder above writes each lie by hand.
+	it("rejects bytes without an end-of-central-directory record", async () => {
+		// A download cut short loses the records the format keeps at the END;
+		// the reader says so — uncoded, the corrupt_archive shape — instead of
+		// guessing where an entry's data ends.
+		const honest = await makeZip("honest.zip", { "probe.bin": "payload" });
+		const whole = new Uint8Array(await readFile(honest));
+		await writeFile(join(root, "cut.zip"), whole.subarray(0, whole.length - 22));
+
+		await expect(extractArchive(join(root, "cut.zip"), dest)).rejects.toMatchObject({
+			constructor: ArchiveExtractError,
+			message: expect.stringMatching(/cut short/),
+			code: null,
+		});
+	});
+
+	it("names plain bytes that never were a zip (not_an_archive)", async () => {
+		// Text named .zip is a different refusal than an archive cut short:
+		// the reader carries the contract's not_an_archive code for it.
+		const archive = join(root, "text.zip");
+		await writeFile(archive, "definitely not a zip file, just text");
+
+		await expect(extractArchive(archive, dest)).rejects.toMatchObject({
+			constructor: ArchiveExtractError,
+			message: expect.stringMatching(/not a zip archive/),
+			code: "not_an_archive",
+		});
+	});
+
+	it("names an empty file the same way (not_an_archive)", async () => {
+		const archive = join(root, "empty.zip");
+		await writeFile(archive, "");
+
+		await expect(extractArchive(archive, dest)).rejects.toMatchObject({
+			constructor: ArchiveExtractError,
+			message: expect.stringMatching(/not a zip archive/),
+			code: "not_an_archive",
+		});
+	});
+
+	it("rejects a central directory whose size the end record lies about", async () => {
+		const archive = await makeRawZipArchive("lyingdir.zip", {
+			name: "probe.bin",
+			bytes: mediaBytes(2048, -1),
+			method: 0,
+			declares: { directorySize: 46 + 9 + 100 },
+		});
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/truncated or malformed/);
+	});
+
+	it("rejects an entry whose local header is not where the directory points, or lies outside the archive", async () => {
+		const misplaced = await makeRawZipArchive("misplaced.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("honest payload"),
+			method: 0,
+			declares: { localOffset: 2 },
+		});
+		await expect(extractArchive(misplaced, dest)).rejects.toThrow(/not where the directory points/);
+
+		const outside = await makeRawZipArchive("outside.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("honest payload"),
+			method: 0,
+			declares: { localOffset: 1_000_000 },
+		});
+		await expect(extractArchive(outside, dest)).rejects.toThrow(/lies outside the archive/);
+	});
+
+	it("rejects an entry whose declared data would run into the central directory", async () => {
+		// A deflated record, because a stored one with a single lying size is
+		// refused earlier, by the size-consistency check the pin below covers.
+		const archive = await makeRawZipArchive("overrun.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("short payload"),
+			method: 8,
+			declares: { compressedSize: 13 + 500 },
+		});
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/runs past the central directory/);
+	});
+
+	it("rejects a ZIP64 entry whose extra field ends inside a 64-bit value", async () => {
+		const archive = await makeZip64Archive("zip64-cutextra.zip", "assets/probe.bin", mediaBytes(1024, -1), {
+			truncatedZip64Extra: true,
+		});
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/extra field of entry #0 is truncated/);
+	});
+
+	it("refuses two names that normalize to one destination", async () => {
+		// `a/b` and `a\b` are spellings of one path, not two files: the second
+		// would silently overwrite the first on every platform.
+		const archive = await makeZip("dup-sep.zip", { "a/b.txt": "first", "a\\b.txt": "second" });
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/duplicate archive entry/);
+	});
+
+	it("refuses a file entry and a directory entry resolving to the same target", async () => {
+		// `x` and `x/` land on the same file system node either way round.
+		const fileSecond = await makeZip("dup-fd.zip", { "x": "file", "x/": "" });
+		await expect(extractArchive(fileSecond, dest)).rejects.toThrow(/duplicate archive entry/);
+		const directorySecond = await makeZip("dup-df.zip", { "x/": "", "x": "file" });
+		await expect(extractArchive(directorySecond, dest)).rejects.toThrow(/duplicate archive entry/);
+	});
+
+	it("refuses an unsupported compression method and an encrypted entry", async () => {
+		const method = await makeRawZipArchive("method12.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("carried verbatim"),
+			method: 12,
+		});
+		await expect(extractArchive(method, dest)).rejects.toThrow(/unsupported compression method 12/);
+
+		const encrypted = await makeRawZipArchive("encrypted.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("carried verbatim"),
+			method: 0,
+			flags: 0x0001,
+		});
+		await expect(extractArchive(encrypted, dest)).rejects.toThrow(/encrypted entry is not supported/);
+	});
+
+	it("writes a zero-byte file as an empty file", async () => {
+		const archive = await makeZip("empty-file.zip", { "empty.txt": "" });
+
+		await extractArchive(archive, dest);
+
+		expect((await stat(join(dest, "empty.txt"))).size).toBe(0);
+	});
+
+	it("creates the directory a trailing-slash entry names", async () => {
+		const archive = await makeZip("dir-entry.zip", { "assets/": "" });
+
+		await extractArchive(archive, dest);
+
+		expect((await stat(join(dest, "assets"))).isDirectory()).toBe(true);
+	});
+
+	it("extracts an archive with zero entries into an empty destination", async () => {
+		const archive = await makeZip("no-entries.zip", {});
+
+		await extractArchive(archive, dest);
+
+		expect(await readdir(dest)).toEqual([]);
+	});
+
+	it("refuses a stored entry whose record declares two different sizes", async () => {
+		const archive = await makeRawZipArchive("mismatch.zip", {
+			name: "probe.bin",
+			bytes: new TextEncoder().encode("twelve bytes"),
+			method: 0,
+			declares: { uncompressedSize: 24 },
+		});
+
+		await expect(extractArchive(archive, dest)).rejects.toThrow(/declares two different sizes/);
 	});
 
 	// CI evidence (run 34752093986, test-windows): Compress-Archive's cold

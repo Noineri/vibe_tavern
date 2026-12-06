@@ -425,13 +425,16 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 		} catch (error) {
 			// EVERY extraction failure is the archive's fault, whatever shape it
 			// surfaces in: ArchiveExtractError carries the coded refusals (path
-			// safety, duplicates), and fflate's mid-stream inflate errors — a
-			// truncated or corrupted entry — surface as RAW errors, not that
-			// class. A hostile archive must never become a 500: both shapes map
-			// to the named corrupt_archive refusal (the coded one when known).
+			// safety, duplicates, not_an_archive) and, without a code, every
+			// malformed record the reader names; an inflater's mid-stream error —
+			// a truncated or corrupted entry — surfaces as a RAW error, not that
+			// class. A hostile archive must never become a 500: a file that is
+			// not a zip at all is "not a backup" (not_a_backup), a zip that
+			// fails to extract is the named corrupt_archive refusal (the coded
+			// one when known).
 			if (error instanceof ArchiveExtractError) {
 				throw unprocessable("The uploaded archive could not be extracted safely.", {
-					reason: error.code ?? "corrupt_archive",
+					reason: error.code === "not_an_archive" ? "not_a_backup" : (error.code ?? "corrupt_archive"),
 					detail: error.message,
 				});
 			}

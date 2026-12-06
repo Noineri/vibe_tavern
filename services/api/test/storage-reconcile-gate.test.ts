@@ -14,6 +14,7 @@ import {
   createFileStore,
 } from "@vibe-tavern/db";
 import { ensureStorageReconcileRestorePoint } from "../src/server/storage-reconcile-gate.js";
+import { extractArchive } from "../src/server/archive-extract.js";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 
 // SU-3/B: the restore-point gate that runs BEFORE the store opens on every
@@ -275,6 +276,43 @@ describe("storage reconcile restore-point gate (SU-3/B)", () => {
     const outcome4 = await ensureStorageReconcileRestorePoint(deps4);
     expect(outcome4.status).toBe("approved");
     if (outcome4.status !== "approved" || outcome4.mode !== "reused") throw new Error("the recreated pair must count");
+  }, 120_000);
+
+  test("pin 5 — a stored media file carrying the zip data-descriptor signature does not block the restore point", async () => {
+    const fixture = await seedFixture();
+    // Found by the rehearsal on the owner's copy (2026-12-06): one of her PNGs
+    // carried the four bytes a streaming zip reader takes for the end of an
+    // entry. The extractor cut the file short, the validator refused the
+    // archive, and the gate denied the pass — on every start. The file rides
+    // STORED (already-compressed media), so its bytes reach the archive as
+    // they are; the real backup and the real validator run here.
+    await mkdir(join(fixture.root, "assets"), { recursive: true });
+    const media = new Uint8Array(300 * 1024);
+    let lcgState = 20261206;
+    for (let i = 0; i < media.length; i++) {
+      lcgState = (Math.imul(lcgState, 1664525) + 1013904223) >>> 0;
+      media[i] = lcgState >>> 24;
+    }
+    media.set(Uint8Array.from([0x50, 0x4b, 0x07, 0x08]), 100_000);
+    await Bun.write(join(fixture.root, "assets", "probe-media.png"), media);
+    const { deps, lines } = gateInput(fixture);
+    const outcome = await ensureStorageReconcileRestorePoint(deps);
+    expect(outcome.status).toBe("approved");
+    if (outcome.status !== "approved" || outcome.mode !== "created") {
+      throw new Error(`expected created, got ${JSON.stringify(outcome)}; gate log: ${lines.join(" | ")}`);
+    }
+    expect(lines.some((line) => line.includes("denied"))).toBe(false);
+
+    // What a restore would give back is the file whole.
+    const extracted = await mkdtemp(join(tmpdir(), "vt-su3b-gate-extract-"));
+    try {
+      await extractArchive(outcome.restorePointPath as string, extracted);
+      const restored = await readFile(join(extracted, "assets", "probe-media.png"));
+      expect(restored.length).toBe(media.length);
+      expect(Buffer.from(media).equals(restored)).toBe(true);
+    } finally {
+      await rm(extracted, { recursive: true, force: true });
+    }
   }, 120_000);
 
   test("a failed validation denies the pass and leaves no staged leftovers", async () => {
