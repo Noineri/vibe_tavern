@@ -382,7 +382,7 @@ describe("extractArchive — .zip", () => {
 				"-NonInteractive",
 				"-Command",
 				`Compress-Archive -Path '${join(src, "*")}' -DestinationPath '${archive}' -Force`,
-			], { stdout: "pipe", stderr: "pipe" });
+			], { stdout: "pipe", stderr: "pipe", windowsHide: true });
 			const code = await proc.exited;
 			if (code !== 0) {
 				throw new Error(`Compress-Archive failed (${code}): ${await new Response(proc.stderr).text()}`);

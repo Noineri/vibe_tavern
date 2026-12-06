@@ -25,7 +25,7 @@ async function windowsAcl(path: string, script: string) {
   if (!systemRoot) throw new Error("Windows test requires its native PowerShell");
   const child = Bun.spawn({
     cmd: [join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`],
-    env: { ...process.env, VT_VAULT_TEST_PATH: path }, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+    env: { ...process.env, VT_VAULT_TEST_PATH: path }, stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true,
   });
   const [body, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
   expect(code).toBe(0);
