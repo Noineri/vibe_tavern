@@ -692,7 +692,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				const providerId = settings.coauthorProviderId;
 				if (!providerId) throw coauthorModelRequired();
 
-				const bound = await this.providerProfileService.getProviderProfile(providerId);
+				const bound = await this.providerProfileService.getProviderProfileForActivity(providerId, "activity");
 				if (!bound) throw coauthorModelRequired();
 
 				const coauthorSettings = await this.stores.coauthorSettings.getByProviderId(providerId);

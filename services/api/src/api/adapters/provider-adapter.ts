@@ -208,12 +208,12 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	// (the domain resolver applies the Co-Author defaults), never an RP fallback.
 
 	reorderCoauthorProviderProfiles = async (updates: Array<{ id: string; sortOrder: number }>) => {
-		await Promise.all(updates.map((update) => this.getRequiredProviderProfile(update.id)));
+		await Promise.all(updates.map((update) => this.getRequiredStoredProfile(update.id)));
 		await this.stores.coauthorSettings.reorder(updates);
 	};
 
 	getCoauthorConnectionSettings = async (providerProfileId: string) => {
-		await this.getRequiredProviderProfile(providerProfileId);
+		await this.getRequiredStoredProfile(providerProfileId);
 		return this.stores.coauthorSettings.getByProviderId(providerProfileId);
 	};
 
@@ -223,7 +223,7 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	) => {
 		// Validation happens in the route (zValidator); re-checking the profile here
 		// keeps the adapter fail-closed regardless of the caller.
-		return this.getRequiredProviderProfile(providerProfileId).then(() =>
+		return this.getRequiredStoredProfile(providerProfileId).then(() =>
 			this.stores.coauthorSettings.upsert(providerProfileId, body),
 		);
 	};
@@ -319,15 +319,10 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 		return profile;
 	}
 
-	/**
-	 * The stored record for the SO-35 plan-aware seams. The service's
-	 * `getProviderProfile` keeps SO-14's blanket not-ready guard for every
-	 * caller that must not execute a plan profile; these seams ARE the
-	 * authorized plan surfaces and enforce readiness themselves through the
-	 * catalog's typed gate (the SO-33 execution seams read the store the same
-	 * way). For an API-key profile the two reads are behavior-identical — the
-	 * guard is a no-op there.
-	 */
+	/** Existence check for local Co-Author settings and plan-aware provider
+	 * operations. Settings never open a provider transport; operations that
+	 * do check the exact binding's readiness before a plan request. Keep the
+	 * API-key guard on draft probes via `getRequiredProviderProfile`. */
 	private async getRequiredStoredProfile(providerProfileId: string) {
 		const profile = await this.stores.providers.getById(providerProfileId);
 		if (!profile) {

@@ -11,7 +11,7 @@ export interface RpcErrorBody {
  *  status (e.g. the instruction-template auto-number retry on 409) can;
  *  everything else keeps treating it as a plain `Error` with a message. */
 export class RpcError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly providerCategory?: ProviderErrorCategory) {
     super(message);
     this.name = "RpcError";
   }
@@ -56,5 +56,6 @@ export function errorFromBody(errorBody: RpcErrorBody | null, status: number): E
     return new Error(TYPED_ERROR_SENTINELS[typed]);
   }
   const message = typeof error === "string" ? error : error?.message || `Request failed: ${status}`;
-  return new RpcError(message, status);
+  const category = typeof error === "object" && typeof error?.details?.category === "string" ? error.details.category : undefined;
+  return new RpcError(message, status, category);
 }

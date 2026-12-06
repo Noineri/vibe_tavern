@@ -47,10 +47,14 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bu
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import {
   CHATGPT_PLAN_ENDPOINT,
   COAUTHOR_TRANSPORT,
+  EventBus,
   GENERATION_MODE,
+  brandId,
+  type ChatId,
   PROVIDER_AUTH_KIND,
   PROVIDER_PLAN_BINDING_KIND,
   type StoredProviderProfileRecord,
@@ -62,19 +66,35 @@ import type { AccountPlanCallRegistry } from "../src/domain/providers/siwc/provi
 import type { ProviderOAuthCredentialRecord, ProviderOAuthVault } from "../src/domain/providers/siwc/provider-oauth-vault.js";
 import * as transport from "../src/domain/providers/provider-fetch-factory.js";
 import type { ProviderFetch } from "../src/domain/providers/provider-fetch-factory.js";
+import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import { createProviderOAuthAdapter } from "../src/api/adapters/provider-oauth-adapter.js";
+import { AssetService } from "../src/domain/asset/asset-service.js";
+import { ChatSummaryService } from "../src/domain/chat/chat-summary-service.js";
+import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
+import { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
+import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
+import { createApp } from "../src/server/app-factory.js";
 import { getActiveOpenAiPlanInvocation, setActiveOpenAiPlanInvocation, ProviderExecutionError } from "../src/infrastructure/ai/provider-execution-types.js";
 import type { ProviderExecutionInput } from "../src/infrastructure/ai/provider-execution-types.js";
 import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { streamProviderExecutor } from "../src/infrastructure/ai/stream-provider-executor.js";
 import { buildOneShotPrompt } from "../src/infrastructure/ai/one-shot-prompt.js";
 import { makeProviderProfileRow } from "./copilot-test-builders.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
+import { makeRuntimeApi } from "./routes-test-builders.js";
+import { testFetch } from "./test-fetch-seam.js";
+
+guardModelDiscovery("provider.invalid");
+
+const chatReplySchema = z.object({ messages: z.array(z.object({ id: z.string(), content: z.string() })) });
 
 // ─── Fixtures (fork #1 of openai-plan-model-wrapper.test.ts) ────────────────
 
 const ACCOUNT_ID = "acct_plan_1";
 const SYNTHETIC_TOKEN = "vt-synthetic-plan-token";
 const PLAN_MODEL = "gpt-5.2";
+const ORDINARY_FOLLOW_UP_MODEL = "google/gemini-4-carbon";
 const DECOY_KEY = "sk-decoy-never-used";
 
 /** A saved plan profile exactly as SO-14's route locks it: OpenAI preset,
@@ -563,6 +583,110 @@ for (const stream of [false, true]) {
     expect(requestedTokens).toEqual([]);
   });
 }
+
+async function withChatRoutes(run: (fixture: Awaited<ReturnType<typeof createChatRoutesFixture>>) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "vt-plan-exec-"));
+  const stores = await createStoreContainer(":memory:", root);
+  try {
+    await run(await createChatRoutesFixture(stores, root));
+  } finally {
+    stores.db.$client.close();
+  }
+}
+
+async function createChatRoutesFixture(stores: Awaited<ReturnType<typeof createStoreContainer>>, root: string) {
+  const plan = await stores.providers.create(makePlanProfile({ name: "Plan fixture", defaultModel: PLAN_MODEL, reasoningEffort: "high", streamResponse: false }));
+  const key = await stores.providers.create({ ...KEY_PROFILE, name: "Ordinary fixture", defaultModel: ORDINARY_FOLLOW_UP_MODEL, reasoningEffort: "auto" });
+  for (const profile of [plan, key]) {
+    const modelSlug = profile.defaultModel!;
+    await stores.providers.saveCachedModels(profile.id, [{ modelSlug, modelName: modelSlug, capabilities: { vision: false } }]);
+  }
+  await stores.providers.activate(plan.id);
+  await stores.uiSettings.ensureDefaults();
+  const preset = await stores.presets.ensureDefault();
+  const character = await stores.characters.create({ name: "Routing fixture", description: "Synthetic chat character." });
+  const events = new EventBus();
+  const profiles = createProviderProfileService(stores.providers, stores.proxies, events);
+  const runtime = new SessionRuntime(stores, { getActiveProviderProfile: profiles.resolveActiveProviderProfile });
+  const orchestrator = new LiveChatOrchestrator(runtime.chatRuntime, runtime.chatApp, new ProviderOrchestrator(profiles), events,
+    (id) => runtime.resolveChatModeStrategy(brandId<ChatId>(id)));
+  const adapter = new ChatAdapter(stores, runtime, orchestrator, new ChatSummaryService(stores, runtime, profiles), profiles,
+    new AssetService(join(root, "assets")), async () => null);
+  const app = await createApp({ runtime: makeRuntimeApi({ chat: adapter }) });
+  const post = (path: string, body: object) => app.request(`http://127.0.0.1/api/chats/${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }, { requestIP: () => ({ address: "127.0.0.1" }) });
+  const planWire = makeRecordingFetch(() => sseResponse([RESPONSE_CREATED, OUTPUT_ITEM_ADDED, textDelta("Plan reply."), RESPONSE_COMPLETED]));
+  const keyWire = keyProfileFetch();
+  resolveTransportWith(testFetch((input, init) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    if (url === `${CHATGPT_PLAN_ENDPOINT}/responses`) return planWire.fetch(input, init);
+    if (url === `${key.endpoint}/chat/completions`) return keyWire.fetch(input, init);
+    throw new Error(`Unexpected provider request: ${url}`);
+  }));
+  const { invocation, requestedTokens } = makeInvocation({});
+  setActiveOpenAiPlanInvocation(invocation);
+  return { stores, plan, key, profiles, runtime, preset, character, post, planWire, keyWire, requestedTokens };
+}
+
+it("switches from a persisted plan reply to ordinary follow-up and regeneration in the same RP chat", async () => {
+  await withChatRoutes(async ({ stores, key, profiles, preset, character, post, planWire, keyWire, requestedTokens }) => {
+    const chat = await stores.chats.createChat({ characterId: character.id, promptPresetId: preset.id, title: "Routing fixture" });
+    const first = await post(`${chat.id}/messages`, { content: "Start the scene." });
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toContain("application/json");
+    const saved = chatReplySchema.parse(await first.json());
+    const reply = saved.messages.at(-1);
+    if (!reply) throw new Error("Expected the persisted ChatGPT plan reply");
+    expect(reply.content).toBe("Plan reply.");
+    expect(planWire.requests).toHaveLength(1);
+    expect(parseCapturedBody(planWire.requests[0]!)).toMatchObject({ model: PLAN_MODEL, stream: true, store: false, reasoning: { effort: "high" } });
+
+    await profiles.activateProviderProfile(key.id);
+    const next = await post(`${chat.id}/messages`, { content: "Continue the scene." });
+    expect(next.status).toBe(200);
+    const regenerated = await post(`${chat.id}/messages/${reply.id}/regenerate`, {});
+    expect(regenerated.status).toBe(200);
+    const regeneratedBody = chatReplySchema.parse(await regenerated.json());
+    expect(regeneratedBody.messages).toContainEqual({ id: reply.id, content: "Reply" });
+    expect(requestedTokens).toEqual([ACCOUNT_ID]);
+    expect(planWire.requests).toHaveLength(1);
+    expect(keyWire.requests).toHaveLength(2);
+    for (const request of keyWire.requests) {
+      expect(request.url).toBe(`${key.endpoint}/chat/completions`);
+      expect(request.headers.get("authorization")).toBe(`Bearer ${KEY_PROFILE.apiKey}`);
+      expect(request.body.model).toBe(ORDINARY_FOLLOW_UP_MODEL);
+      expect(request.body).not.toHaveProperty("reasoning_effort");
+      expect(request.body).not.toHaveProperty("previous_response_id");
+    }
+    expect(keyWire.requests[0]?.body.messages).toContainEqual({ role: "assistant", content: "Plan reply." });
+    expect(JSON.stringify(keyWire.requests[1]?.body.messages)).not.toContain("Plan reply.");
+  });
+});
+
+it("Co-Author admits its explicit plan binding on both chat delivery paths, not the active RP key profile", async () => {
+  await withChatRoutes(async ({ stores, plan, key, profiles, runtime, character, post, planWire, keyWire, requestedTokens }) => {
+    await profiles.activateProviderProfile(key.id);
+    await stores.uiSettings.update({ coauthorProviderId: plan.id });
+    await stores.coauthorSettings.upsert(plan.id, { modelName: PLAN_MODEL, settings: { streamResponse: false } });
+    const { activeChat } = await runtime.chatLifecycle.createChatForCharacter(character.id, "coauthor");
+    const buffered = await post(`${activeChat.id}/messages`, { content: "Buffered Co-Author turn." });
+    expect(buffered.status).toBe(200);
+    expect(buffered.headers.get("content-type")).toContain("application/json");
+    const result = chatReplySchema.parse(await buffered.json());
+    expect(result.messages.map(({ content }) => content)).toContain("Plan reply.");
+    const streamed = await post(`${activeChat.id}/messages/stream`, { content: "Streamed Co-Author turn." });
+    expect(streamed.status).toBe(200);
+    const events = await streamed.text();
+    expect(events).toContain("event: text-delta");
+    expect(events).toContain("event: finish");
+    expect(requestedTokens).toEqual([ACCOUNT_ID, ACCOUNT_ID]);
+    expect(keyWire.requests).toEqual([]);
+    expect(planWire.requests.map(parseCapturedBody)).toMatchObject([
+      { model: PLAN_MODEL, stream: true, store: false }, { model: PLAN_MODEL, stream: true, store: false },
+    ]);
+  });
+});
 
 // ─── Composition flagship: the SO-24 adapter installs the one plan transport ─
 

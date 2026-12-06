@@ -1,8 +1,9 @@
-import { PROVIDER_AUTH_KIND, type ChatMode } from "@vibe-tavern/domain";
+import { PROVIDER_AUTH_KIND, resolveCoauthorGenerationSettings, type ChatMode } from "@vibe-tavern/domain";
 import type { ProviderProfileRecord } from "../api/types.js";
 import { useCoauthorBindingState } from "../hooks/use-coauthor-provider-binding.js";
 import { getT } from "../i18n/locale-helpers.js";
 import { resolveCoauthorBinding } from "./coauthor-provider-binding.js";
+import { resolveActiveModelEffectiveProfile } from "./effective-provider-profile.js";
 import { capturePlanRecoveryTarget } from "./provider-plan-presentation.js";
 import { useBootstrapStore } from "../stores/api-actions/bootstrap-actions.js";
 import { useProviderDataStore } from "../stores/provider-data-store.js";
@@ -25,10 +26,16 @@ export function useChatGenerationRoute() {
   const coauthor = useCoauthorBindingState();
   const streamResponse = useProviderStore(({ connection }) => connection.streamResponse);
   const profile = mode === "coauthor" ? coauthor.profile : rpProfile;
+  // This selects the browser delivery route, not the plan's required upstream SSE.
+  const planStreamResponse = useProviderDataStore(({ coauthorSettingsByProfile, modelSettingsByProfile }) => {
+    if (profile?.authorization?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return undefined;
+    return mode === "coauthor"
+      ? resolveCoauthorGenerationSettings(coauthorSettingsByProfile[profile.id]?.settings).streamResponse
+      : resolveActiveModelEffectiveProfile(profile, profile.defaultModel, modelSettingsByProfile[profile.id]).streamResponse;
+  });
   return {
     canSendViaActiveProfile: mode === "coauthor" ? coauthor.isReady : Boolean(rpProfile?.defaultModel),
-    // A plan always streams; an old API-key preference is dormant on this route.
-    streamResponse: streamResponse || profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan,
+    streamResponse: planStreamResponse ?? streamResponse,
   };
 }
 

@@ -149,7 +149,7 @@ async function makeEnvironment() {
   const providerProfiles = strictTestDouble<ProviderProfileService>({
     resolveActiveProviderProfile: async () => null,
     getProviderModelSettings: async () => null,
-    getProviderProfile: async (id) => stores.providers.getById(id),
+    getProviderProfileForActivity: async (id) => stores.providers.getById(id),
   }, "ProviderProfileService (coauthor editor transport)");
   const chat = new ChatAdapter(
     stores,

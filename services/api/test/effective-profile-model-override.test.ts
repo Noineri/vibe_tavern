@@ -69,7 +69,7 @@ function makeProfileService(opts: {
   const service = strictTestDouble<ProviderProfileService>(
     {
       resolveActiveProviderProfile: async () => base,
-      getProviderProfile: async (id) => opts.profilesById?.[id] ?? null,
+      getProviderProfileForActivity: async (id) => opts.profilesById?.[id] ?? null,
       getProviderModelSettings: async (_providerProfileId, modelId) => {
         requestedFor.push(modelId);
         const overlay = opts.overlays?.[modelId];
