@@ -23,6 +23,7 @@ import { sql } from "drizzle-orm";
 import type { Database } from "bun:sqlite";
 
 import { createDb, type AppDb } from "../src/db-connection.js";
+import { splitMigrationStatements } from "../src/db-migration-repair.js";
 
 const DRIZZLE_DIR = resolve(import.meta.dir, "..", "drizzle");
 
@@ -310,6 +311,13 @@ describe("SU-2: the storage reconcile columns exist after the real migration", (
     // rewrite (the unit's constraint).
     expect(migrationSql).not.toMatch(/DROP\s+(?:TABLE|COLUMN)/i);
     expect(migrationSql).not.toMatch(/CREATE\s+TABLE/i);
+    // The three additions are the file's whole content: an extra statement
+    // (another ADD, an index, a data rewrite) cannot ride along unnoticed.
+    expect(splitMigrationStatements(migrationSql).map((statement) => statement.trim())).toEqual([
+      "ALTER TABLE `character_versions` ADD `content_json` text",
+      "ALTER TABLE `characters` ADD `st_original_json` text",
+      "ALTER TABLE `chat_summaries` ADD `content` text",
+    ]);
 
     const idx = journal.entries.findIndex((candidate) => candidate.tag === entry.tag);
     expect(idx).toBeGreaterThan(0);
