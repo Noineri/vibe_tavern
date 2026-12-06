@@ -108,6 +108,11 @@ export class CharacterStore {
   async getById(id: string): Promise<Character | null> {
     const row = await this.db.select().from(characters).where(eq(characters.id, id)).get();
     if (!row) return null;
+    // SU-10/B: re-establish a first-write reservation a restart forgot, so a
+    // character whose folder does not exist yet keeps its display-derived
+    // directory name for the first media write (and every later read). A
+    // no-op when a mapping or reservation already acts as the name.
+    if (this.registry) await this.registry.ensureReservation(id, row.name);
     const char = this.mapRow(row);
     const folderName = await this.resolveDirectory(id);
 
@@ -657,12 +662,14 @@ export class CharacterStore {
 
   /**
    * Resolve the on-disk directory name for a character via the filesystem
-   * registry (HUMAN_READABLE_FOLDERS). Falls back to the opaque id when the
-   * registry is absent (unit tests without a registry) or the character has no
-   * directory and no reservation yet. Every internal `this.folder.*` call
-   * awaits this, so it is the single place that turns a characterId into an
-   * on-disk directory name; `CharacterFolder` / `ContentStore` stay
-   * path-ignorant and receive the resolved name as their `id` arg.
+   * registry (HUMAN_READABLE_FOLDERS). The opaque-id fallback now serves two
+   * shapes: the no-registry unit-test mode, and a character nothing has
+   * reserved — a raw row no store ever created through the registry (getById
+   * re-reserves every real character's name before this resolve runs). Every
+   * internal `this.folder.*` call awaits this, so it is the single place that
+   * turns a characterId into an on-disk directory name; `CharacterFolder` /
+   * `ContentStore` stay path-ignorant and receive the resolved name as their
+   * `id` arg.
    */
   private async resolveDirectory(id: string): Promise<string> {
     if (!this.registry) return id;

@@ -36,16 +36,23 @@ async function setup() {
   return { dataRoot, db, content, characterFolder, characters, versions };
 }
 
-async function setupWithRegistry() {
-  const dataRoot = await mkdtemp(join(tmpdir(), "vt-versionstore-hrf4-test-"));
-  const db = await createDb(join(dataRoot, "test.db"));
+// Builds the full store set on an EXISTING data root + open DB — the
+// "restart" shape (a second ContentStore + registry + stores over the same
+// install); parameterized so the restart pins need no copied setup.
+async function buildStores(dataRoot: string, db: AppDb) {
   const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
   const characterFolder = new CharacterFolder(content);
   const registry = new CharacterDirectoryRegistry(content);
   await registry.init();
   const characters = new CharacterStore(db, { folder: characterFolder, registry, clock, idGenerator: idGen });
   const versions = new VersionStore(db, { clock, idGenerator: idGen, folder: characterFolder, registry });
-  return { dataRoot, db, content, characterFolder, registry, characters, versions };
+  return { content, characterFolder, registry, characters, versions };
+}
+
+async function setupWithRegistry() {
+  const dataRoot = await mkdtemp(join(tmpdir(), "vt-versionstore-hrf4-test-"));
+  const db = await createDb(join(dataRoot, "test.db"));
+  return { dataRoot, db, ...(await buildStores(dataRoot, db)) };
 }
 
 // The version's own document — the raw `character_versions.content_json`
@@ -285,6 +292,46 @@ describe("VersionStore — DB-only version documents (STORAGE_UNIFICATION_PLAN S
     expect(await registry.resolve(char.id)).toBe("silvius-aggressive");
     expect((await characters.getById(char.id))?.name).toBe("Silvius Aggressive");
     expect((await characters.getById(char.id))?.description).toBe("aggressive body");
+  });
+
+  // SU-10/B: after a restart the folder's identity file (not profile.md,
+  // which the file move took) is what lets setActive resolve and rename a
+  // materialized folder; a character without a folder switches without the
+  // pre-SU-10 "has no directory" failure.
+  test("after a restart, setActive renames a materialized folder by its identity file", async () => {
+    const { dataRoot, db, content, characters, versions } = await setupWithRegistry();
+    const char = await characters.create({ name: "Silvius", description: "base body", firstMessage: "Greetings" });
+    const base = await versions.ensureBaseVersion(char.id);
+    await versions.createVersion(char.id, "Aggressive");
+    // The active branch renames the character; a media write materializes the
+    // folder at the new name (its identity file stamped by the write listener).
+    await characters.update(char.id, { name: "Silvius Aggressive" });
+    await content.writeBinary(STORAGE_FOLDERS.characters, "silvius-aggressive", "avatar.png", new Uint8Array([1, 2, 3]));
+
+    // Restart: fresh stores over the same root and DB.
+    const fresh = await buildStores(dataRoot, db);
+
+    // Activating Base materializes the Base document — whose display name is
+    // "Silvius" — so the registry resolves the folder through its identity
+    // file and renames it.
+    await fresh.versions.setActive(char.id, base.id);
+    expect(await fresh.registry.resolve(char.id)).toBe("silvius");
+    expect(await fresh.content.readBinary(STORAGE_FOLDERS.characters, "silvius", "avatar.png")).not.toBeNull();
+    expect(await fresh.content.entityFolderExists(STORAGE_FOLDERS.characters, "silvius-aggressive")).toBe(false);
+  });
+
+  test("after a restart, setActive does not throw for a character without a folder", async () => {
+    const { dataRoot, db, characters, versions } = await setupWithRegistry();
+    const char = await characters.create({ name: "Bea", description: "d", firstMessage: "f" });
+    const base = await versions.ensureBaseVersion(char.id);
+    await versions.createVersion(char.id, "Second"); // active; no folder ever existed
+
+    // Restart: the in-memory reservation is forgotten.
+    const fresh = await buildStores(dataRoot, db);
+
+    // The switch re-reserves the document-derived name instead of throwing.
+    await fresh.versions.setActive(char.id, base.id);
+    expect(await fresh.registry.resolve(char.id)).toBe("bea");
   });
 
   test("operations run without text files: a character folder that is absent behaves like no folder at all", async () => {

@@ -107,6 +107,7 @@ Current passes:
   Completion marker `storage_reconcile_v1`; per-item progress in `storage_reconcile_progress`.
 - **Retired-file move** (`storage-file-move.ts`, after the reconcile) — peeks at the `storage_reconcile_v1` marker and does nothing when the reconcile has not finished, then moves the retired text files — the character text files, whole `versions/<id>/` folders, `summaries/<id>.md`, and the persona/lorebook/script/preset mirror JSON files — into `<dataDir>/backups/pre-unification-<date>/`.
   Every move is a rename on the same volume: structure kept, media untouched, nothing deleted.
+  Before the first move the pass writes the identity file `.vt-storage-id` (the character's storage id as one line of plain text) into every character folder it can resolve, held-back folders included — `profile.md`, which carried the folder's identity until now, is one of the files that leave.
   A file whose content never verifiably reached the database is held back in place and reported.
   Completion marker `storage_file_move_v1`; the per-install destination date is fixed in `storage_file_move_state` so a resume cannot split the backup across two folders.
 

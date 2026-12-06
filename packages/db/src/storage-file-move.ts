@@ -82,6 +82,13 @@ import { CharacterDirectoryRegistry } from './stores/character-directory-registr
  *   no delete, no overwrite; files the enumeration does not name (media,
  *   legacy flat files, anything a user dropped beside the text set) are never
  *   touched and never examined.
+ * - **One new file per resolvable character folder, before anything moves.**
+ *   SU-10/B: `profile.md`, which carried a character folder's identity until
+ *   now, is one of the files that leave — so the enumeration phase first
+ *   writes the one-line `.vt-storage-id` identity file (the owner's storage
+ *   id) into every character folder the registry can resolve, held-back
+ *   folders included: one uniform rule. The pass still changes no database
+ *   content and still moves by rename only; nothing else on disk is written.
  * - **No database content changes.** The pass writes its marker and the
  *   destination state row and nothing else — no entity table is touched.
  * - **Counts and relative paths only** in the report — data-dir-relative
@@ -275,6 +282,11 @@ export async function moveRetiredStorageFiles(input: StorageFileMoveInput): Prom
   for (const row of characterRows) {
     const dirName = await dirFor(row.id);
     if (dirName === null) continue; // an unresolvable folder is unreachable — left alone, never named
+    // SU-10/B: stamp the identity file in the enumeration phase — before the
+    // first move — because profile.md, which carried the folder's identity,
+    // is one of the files that leave. Held-back folders get it too: one
+    // uniform rule for every character folder the pass can resolve.
+    await registry.ensureIdentityMarker(dirName);
     const folderRel = `${STORAGE_FOLDERS.characters}/${dirName}`;
     const leafRel = (leaf: string) => `${folderRel}/${leaf}`;
     if (reconcileSettled(`character:${row.id}`)) {

@@ -11,7 +11,7 @@ import { createFileStore, STORAGE_FOLDERS, type FileStore } from "../src/file-st
 import { CharacterStore, type Character, type CreateCharacterData } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
 import { VersionStore } from "../src/stores/version-store.js";
-import { CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
+import { CHARACTER_IDENTITY_FILE, CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
 import { toVtfContent } from "../src/stores/character-projection.js";
 import { reconcileStorageIntoDb, type StorageReconcileStats } from "../src/storage-reconcile.js";
 import { parseProfileMd } from "../src/vtf/profile-md.js";
@@ -733,15 +733,22 @@ describe("CharacterStore — field-preservation drift guard (ERA-2)", () => {
 });
 
 describe("CharacterStore ↔ CharacterDirectoryRegistry (HUMAN_READABLE_FOLDERS HRF-3d)", () => {
-	async function setupWithRegistry() {
-		const dataRoot = await mkdtemp(join(tmpdir(), "vt-charstore-reg-"));
-		const db = await createDb(join(dataRoot, "test.db"));
+	// Builds the full store set on an EXISTING data root + open DB — the
+	// "restart" shape: a second ContentStore + registry + stores over the same
+	// install (parameterized so the restart pins below need no copied setup).
+	async function buildStores(dataRoot: string, db: Awaited<ReturnType<typeof createDb>>) {
 		const content = new ContentStore({ fileStore: createFileStore(dataRoot) });
 		const folder = new CharacterFolder(content);
 		const registry = new CharacterDirectoryRegistry(content);
 		await registry.init();
 		const store = new CharacterStore(db, { folder, registry, clock: fixedClock, idGenerator: idGen });
-		return { dataRoot, db, content, folder, registry, store };
+		return { content, folder, registry, store };
+	}
+
+	async function setupWithRegistry() {
+		const dataRoot = await mkdtemp(join(tmpdir(), "vt-charstore-reg-"));
+		const db = await createDb(join(dataRoot, "test.db"));
+		return { dataRoot, db, ...(await buildStores(dataRoot, db)) };
 	}
 
 	test("resolveFolderName delegates to the registry and follows a directory rename", async () => {
@@ -776,6 +783,63 @@ describe("CharacterStore ↔ CharacterDirectoryRegistry (HUMAN_READABLE_FOLDERS 
 		const { store } = await setup(); // no registry
 		const char = await store.create({ name: "Andrea", description: "x" });
 		expect(await store.resolveFolderName(char.id)).toBe(char.id);
+	});
+
+	// SU-10/B: the supervisor's rehearsal defect — after profile.md left the
+	// folders, a media-materialized folder resolved for nothing and every save
+	// or named-version switch answered HTTP 500. The identity file keeps the
+	// folder owned across a restart; a folder-less character keeps a name via
+	// the read path's re-reservation.
+	test("a folder materialized by a media write resolves after a restart (identity file)", async () => {
+		const { dataRoot, db, content, store } = await setupWithRegistry();
+		const char = await store.create({ name: "Andrea", description: "x" });
+		// The first media write materializes the folder — and the registry's
+		// folder-write listener stamps its identity file (SU-10/B).
+		await content.writeBinary(CHARS, "andrea", "avatar.png", new Uint8Array([1, 2, 3]));
+
+		// Restart: fresh stores over the SAME data root and DB.
+		const fresh = await buildStores(dataRoot, db);
+		expect(await fresh.store.resolveFolderName(char.id)).toBe("andrea");
+
+		// Saving the restarted character renames the folder — resolved through
+		// the identity file, no profile.md involved.
+		await fresh.store.update(char.id, { name: "Andrea Storm" });
+		expect(await fresh.store.resolveFolderName(char.id)).toBe("andrea-storm");
+		expect(await fresh.content.readBinary(CHARS, "andrea-storm", "avatar.png")).not.toBeNull();
+		expect(await fresh.content.entityFolderExists(CHARS, "andrea")).toBe(false);
+	});
+
+	test("a character without any folder saves after a restart (re-reserved name)", async () => {
+		const { dataRoot, db, store } = await setupWithRegistry();
+		const char = await store.create({ name: "Bea", description: "x" });
+		expect(await store.resolveFolderName(char.id)).toBe("bea");
+
+		// Restart: the reservation was in-memory only and is forgotten.
+		const fresh = await buildStores(dataRoot, db);
+
+		// Before SU-10/B this threw ("has no directory") — the update now
+		// resolves against a freshly reserved name and lands the row write.
+		await fresh.store.update(char.id, { name: "New Name", description: "y" });
+		expect(await fresh.store.resolveFolderName(char.id)).toBe("new-name");
+	});
+
+	test("getById re-reserves a restart-forgotten name so the first media write lands at the display-derived folder", async () => {
+		const { dataRoot, db, content, store } = await setupWithRegistry();
+		const char = await store.create({ name: "Bea", description: "x" });
+
+		// Restart: the reservation was in-memory only.
+		const fresh = await buildStores(dataRoot, db);
+
+		// The read re-establishes the reservation (getById → ensureReservation).
+		await fresh.store.getById(char.id);
+		expect(await fresh.store.resolveFolderName(char.id)).toBe("bea");
+		// ... so the first media write after the restart materializes the folder
+		// at the display-derived name, owned by its identity file — not at the
+		// opaque-id fallback.
+		await fresh.content.writeBinary(CHARS, "bea", "avatar.png", new Uint8Array([1, 2, 3]));
+		expect(await fresh.content.entityFolderExists(CHARS, "bea")).toBe(true);
+		expect(await fresh.registry.resolve(char.id)).toBe("bea");
+		expect(await Bun.file(join(dataRoot, CHARS, "bea", CHARACTER_IDENTITY_FILE)).text()).toBe(`${char.id}\n`);
 	});
 });
 

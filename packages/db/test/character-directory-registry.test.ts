@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS, type FileStore } from "../src/file-store.js";
 import {
+  CHARACTER_IDENTITY_FILE,
   CharacterDirectoryRegistry,
   DuplicateStorageIdError,
   sanitizeDirectoryName,
@@ -71,6 +72,15 @@ async function writeCharDirNamed(
       ? serializeProfileMd({ profile: profileNamed(charName), storageId })
       : serializeProfileMd({ profile: profileNamed(charName) });
   await content.writeEntityTextFile(CHARS, dirName, "profile.md", profileText);
+}
+
+/**
+ * Write the identity file straight to disk — out-of-band on purpose: no
+ * ContentStore write (no listener run, no text-cache entry), the exact shape
+ * a pre-existing install's folder or the file-move pass leaves behind.
+ */
+async function writeIdentityMarker(dataRoot: string, dirName: string, storageId: string): Promise<void> {
+  await Bun.write(join(dataRoot, CHARS, dirName, CHARACTER_IDENTITY_FILE), `${storageId}\n`);
 }
 
 describe("CharacterDirectoryRegistry", () => {
@@ -535,5 +545,188 @@ describe("CharacterDirectoryRegistry.reconcile (SU-4/C contract 4: renames nothi
     expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
     // Later mutations are unaffected by the retired pass.
     expect(await registry.ensureDirectory("char_2", "Bea")).toBe("bea");
+  });
+});
+
+// SU-10/B: a character folder carries its identity in a one-line
+// `.vt-storage-id` file, so a folder keeps resolving after profile.md leaves
+// (the SU-8 file move takes it) and a folder created by a media write is
+// owned from its first file. The profile's vt.storage_id still wins where
+// both exist.
+describe("CharacterDirectoryRegistry identity file (.vt-storage-id, SU-10/B)", () => {
+  test("a folder holding only media and the identity file resolves by it after init()", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await content.writeBinary(CHARS, "andrea", "avatar.png", new Uint8Array([1, 2, 3]));
+    await writeIdentityMarker(dataRoot, "andrea", "char_1");
+
+    await registry.init();
+
+    expect(await registry.resolve("char_1")).toBe("andrea");
+    // The media is readable through the resolved folder.
+    expect(await content.readBinary(CHARS, "andrea", "avatar.png")).not.toBeNull();
+  });
+
+  test("a profile's vt.storage_id wins where both it and the identity file are present", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await writeCharDir(content, "andrea", "char_profile");
+    await writeIdentityMarker(dataRoot, "andrea", "char_marker");
+
+    await registry.init();
+
+    expect(await registry.resolve("char_profile")).toBe("andrea");
+    // The marker's id is NOT a second mapping — the profile owns the folder.
+    expect(await registry.resolve("char_marker")).toBeNull();
+  });
+
+  test("two folders carrying the same identity file throw DuplicateStorageIdError", async () => {
+    const { dataRoot, registry } = await setup();
+    await writeIdentityMarker(dataRoot, "andrea", "char_dup");
+    await writeIdentityMarker(dataRoot, "andrea-copy", "char_dup");
+
+    await expect(registry.init()).rejects.toBeInstanceOf(DuplicateStorageIdError);
+    try {
+      await registry.scan();
+    } catch (e) {
+      const err = e as DuplicateStorageIdError;
+      expect(err.storageId).toBe("char_dup");
+      expect(err.directories.sort()).toEqual(["andrea", "andrea-copy"]);
+    }
+  });
+
+  test("a blank identity file leaves the folder on the by-name mapping", async () => {
+    const { dataRoot, registry } = await setup();
+    await Bun.write(join(dataRoot, CHARS, "char_blank", CHARACTER_IDENTITY_FILE), "   \n");
+
+    await registry.init();
+
+    expect(await registry.resolve("char_blank")).toBe("char_blank");
+  });
+
+  test("ensureIdentityMarker writes the owner's id for a mapped folder and a reserved name; false for unknown and on a second call", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await writeCharDir(content, "andrea", "char_1");
+    await registry.init();
+
+    // Mapped folder: the marker holds the owner's id and one trailing newline.
+    expect(await registry.ensureIdentityMarker("andrea")).toBe(true);
+    expect(await Bun.file(join(dataRoot, CHARS, "andrea", CHARACTER_IDENTITY_FILE)).text()).toBe("char_1\n");
+    // Second call: the file was already there — false, content untouched.
+    expect(await registry.ensureIdentityMarker("andrea")).toBe(false);
+    expect(await Bun.file(join(dataRoot, CHARS, "andrea", CHARACTER_IDENTITY_FILE)).text()).toBe("char_1\n");
+
+    // Reserved name (no folder yet): the marker materializes the folder at
+    // the reserved name, owned before its first media write.
+    expect(await registry.ensureDirectory("char_2", "Oliver")).toBe("oliver");
+    expect(await registry.ensureIdentityMarker("oliver")).toBe(true);
+    expect(await Bun.file(join(dataRoot, CHARS, "oliver", CHARACTER_IDENTITY_FILE)).text()).toBe("char_2\n");
+
+    // Unknown directory: no owner is known — false, nothing created.
+    expect(await registry.ensureIdentityMarker("mystery")).toBe(false);
+    expect(await Bun.file(join(dataRoot, CHARS, "mystery", CHARACTER_IDENTITY_FILE)).exists()).toBe(false);
+  });
+
+  test("a write into a character folder through the content store stamps the identity first", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await registry.init();
+    expect(await registry.ensureDirectory("char_1", "Andrea")).toBe("andrea");
+
+    // The first media write into the reserved folder (the AssetService shape).
+    await content.writeBinary(CHARS, "andrea", "avatar.png", new Uint8Array([1, 2, 3]));
+
+    const marker = await Bun.file(join(dataRoot, CHARS, "andrea", CHARACTER_IDENTITY_FILE)).text();
+    expect(marker.trim()).toBe("char_1");
+    // Media and identity coexist in the same folder.
+    expect(await content.readBinary(CHARS, "andrea", "avatar.png")).not.toBeNull();
+  });
+
+  test("the folder-write listener runs BEFORE the data write", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await registry.init();
+    await registry.ensureDirectory("char_1", "Andrea");
+
+    let targetExistedDuringListener = true;
+    const remove = content.onEntityFolderWrite(async (folder, dirName) => {
+      if (folder === CHARS && dirName === "andrea") {
+        targetExistedDuringListener = await Bun.file(join(dataRoot, CHARS, "andrea", "avatar.png")).exists();
+      }
+    });
+    try {
+      await content.writeBinary(CHARS, "andrea", "avatar.png", new Uint8Array([1]));
+    } finally {
+      remove();
+    }
+
+    // At listener time the target file did not exist yet — the listener runs
+    // first, so a crash after it can never leave an unowned folder.
+    expect(targetExistedDuringListener).toBe(false);
+    expect(await Bun.file(join(dataRoot, CHARS, "andrea", "avatar.png")).exists()).toBe(true);
+  });
+
+  test("renameForDisplayName reserves a name for a character with no directory and no reservation instead of throwing", async () => {
+    const { content, registry } = await setup();
+    await registry.init();
+
+    const name = await registry.renameForDisplayName("char_9", "Andrea");
+
+    expect(name).toBe("andrea");
+    expect(await registry.resolve("char_9")).toBe("andrea");
+    // Nothing materialized — the reservation is in-memory until the first
+    // media write lands.
+    expect(await content.entityFolderExists(CHARS, "andrea")).toBe(false);
+  });
+
+  test("a rename carries the identity file along", async () => {
+    const { dataRoot, content, registry } = await setup();
+    await writeCharDir(content, "old-name", "char_1");
+    await registry.init();
+    expect(await registry.ensureIdentityMarker("old-name")).toBe(true);
+
+    await registry.renameDirectory("char_1", "new-name");
+
+    // The marker rode the rename with the folder, still naming its owner.
+    expect(await Bun.file(join(dataRoot, CHARS, "new-name", CHARACTER_IDENTITY_FILE)).text()).toBe("char_1\n");
+    expect(await Bun.file(join(dataRoot, CHARS, "old-name", CHARACTER_IDENTITY_FILE)).exists()).toBe(false);
+    expect(await registry.resolve("char_1")).toBe("new-name");
+
+    // A folder that reached a rename without a marker gets one under its new
+    // name (a pre-SU-10 install shape).
+    const second = await setup();
+    await writeCharDir(second.content, "old-two", "char_2");
+    await second.registry.init();
+    await second.registry.renameDirectory("char_2", "new-two");
+    expect(await Bun.file(join(second.dataRoot, CHARS, "new-two", CHARACTER_IDENTITY_FILE)).text()).toBe("char_2\n");
+  });
+
+  test("ensureReservation reserves once and never over a mapping", async () => {
+    const { content, registry } = await setup();
+    await registry.init();
+
+    await registry.ensureReservation("char_1", "Andrea");
+    expect(await registry.resolve("char_1")).toBe("andrea");
+    // A second call with a different display name does not overwrite.
+    await registry.ensureReservation("char_1", "Bea");
+    expect(await registry.resolve("char_1")).toBe("andrea");
+
+    // A character with a confirmed mapping keeps it — no reservation shadow.
+    await writeCharDir(content, "mapped", "char_2");
+    await registry.init();
+    await registry.ensureReservation("char_2", "Different Name");
+    expect(await registry.resolve("char_2")).toBe("mapped");
+  });
+
+  test("the identity is read from disk, never from the text cache", async () => {
+    const { dataRoot, content, registry } = await setup();
+    // Warm the ContentStore text cache for the marker leaf.
+    await content.writeEntityTextFile(CHARS, "andrea", CHARACTER_IDENTITY_FILE, "char_1\n");
+    expect(await content.readEntityTextFile(CHARS, "andrea", CHARACTER_IDENTITY_FILE)).toBe("char_1\n");
+    // Replace the file out-of-band — the cache now holds a stale identity.
+    await Bun.write(join(dataRoot, CHARS, "andrea", CHARACTER_IDENTITY_FILE), "char_9\n");
+
+    await registry.scan();
+
+    // The scan answered the DISK value: the same folder name's previous
+    // cache entry (which could name a previous owner) was never consulted.
+    expect(await registry.resolve("char_9")).toBe("andrea");
+    expect(await registry.resolve("char_1")).toBeNull();
   });
 });

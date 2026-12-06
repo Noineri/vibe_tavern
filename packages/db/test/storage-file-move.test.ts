@@ -1,6 +1,7 @@
 import { describe, expect, test, beforeAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "drizzle-orm";
@@ -11,7 +12,7 @@ import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { CharacterStore } from "../src/stores/character-store.js";
 import { CharacterFolder } from "../src/stores/character-folder.js";
-import { CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
+import { CHARACTER_IDENTITY_FILE, CharacterDirectoryRegistry } from "../src/stores/character-directory-registry.js";
 import { VersionStore } from "../src/stores/version-store.js";
 import { ChatStore } from "../src/stores/chat-store.js";
 import { ChatSummaryStore } from "../src/stores/chat-summary-store.js";
@@ -202,6 +203,8 @@ interface MainFixture {
   root: string;
   dbPath: string;
   dirs: { full: string; held: string; ver: string; badOrig: string };
+  /** The character id each fixture folder belongs to (identity-file content pins). */
+  ids: { full: string; held: string; ver: string; badOrig: string };
   versionIds: { heldBase: string; verBase: string; verSecond: string };
   summaries: { moved: string; unreadable: string; storeOnly: string };
   mirrorIds: { persona: string; lorebook: string; script: string; preset: string };
@@ -309,6 +312,7 @@ async function buildMainFixture(): Promise<MainFixture> {
     root,
     dbPath,
     dirs: { full: fullDir, held: heldDir, ver: verDir, badOrig: badOrigDir },
+    ids: { full: fullChar.id, held: heldId, ver: verChar.id, badOrig: badOrigChar.id },
     versionIds: { heldBase: heldBase.id, verBase: verBase.id, verSecond: verSecond.id },
     summaries: { moved: sMoved.id, unreadable: sUnreadable.id, storeOnly: sStoreOnly.id },
     mirrorIds: { persona: persona.id, lorebook: lorebook.id, script: script.id, preset: preset.id },
@@ -343,7 +347,7 @@ describe("storage file move pass (SU-8)", () => {
   });
 
   test("moves every reconciled retired text file under the dated backup folder; media stays byte-identical", async () => {
-    const { root, dbPath, dirs, versionIds, summaries, mirrorIds, beforeTree } = fixture;
+    const { root, dbPath, dirs, ids, versionIds, summaries, mirrorIds, beforeTree } = fixture;
     const stats = await runMove(dbPath, root, { now: fixedNowFn });
     if (stats === null) throw new Error("the move pass refused to run after a completed reconcile");
 
@@ -438,9 +442,30 @@ describe("storage file move pass (SU-8)", () => {
       if (beforeTree.has(rel)) expect(afterTree.get(rel), `${rel} is byte-identical`).toBe(beforeTree.get(rel));
     }
 
-    // Nothing else appeared in the data dir except the backup subtree; the
-    // DB file's bytes may change (the pass's own marker + destination state
-    // are the expected writes — entity rows are pinned separately below).
+    // SU-10/B: after the pass the identity file exists in each of the four
+    // fixture folders that hold a character, each naming its owner — the
+    // folders the pass can resolve get it in the enumeration phase, held-back
+    // ones included. (The seeding writes already stamped the three folders
+    // the listener had an owner for, so exactly the identity files absent
+    // before the pass are new.)
+    const markerRel = (dir: string) => `${CHARS}/${dir}/${CHARACTER_IDENTITY_FILE}`;
+    const markerOwners: Array<[string, string]> = [
+      [dirs.full, ids.full],
+      [dirs.badOrig, ids.badOrig],
+      [dirs.ver, ids.ver],
+      [dirs.held, ids.held],
+    ];
+    const newMarkers: string[] = [];
+    for (const [dir, id] of markerOwners) {
+      expect(await Bun.file(join(root, markerRel(dir))).exists(), `${markerRel(dir)} exists`).toBe(true);
+      expect(await Bun.file(join(root, markerRel(dir))).text(), `identity of ${dir}`).toBe(`${id}\n`);
+      if (!beforeTree.has(markerRel(dir))) newMarkers.push(markerRel(dir));
+    }
+
+    // Nothing else appeared in the data dir except the backup subtree and the
+    // identity files the pass wrote; the DB file's bytes may change (the
+    // pass's own marker + destination state are the expected writes — entity
+    // rows are pinned separately below).
     const isDbFile = (key: string) => key === "vibe-tavern.db" || key.endsWith("-wal") || key.endsWith("-shm");
     const beforeData = sortedRel([...beforeTree.keys()].filter((key) => !isDbFile(key)));
     const afterData = sortedRel([...afterTree.keys()].filter((key) => !isDbFile(key)));
@@ -448,6 +473,7 @@ describe("storage file move pass (SU-8)", () => {
     const expectedAfterData = sortedRel([
       ...beforeData.filter((key) => !consumed.includes(key)),
       ...sortedRel(backupKeys).map((key) => backupPrefix + key),
+      ...newMarkers,
     ]);
     expect(afterData).toEqual(expectedAfterData);
 
@@ -491,7 +517,14 @@ describe("storage file move pass (SU-8)", () => {
     const firstRun = runMove(dbPath, root, {
       now: fixedNowFn,
       crashAfterItem: (itemPath) => {
-        if (itemPath === `${CHARS}/${dir}/extensions.json`) throw new Error("simulated crash mid-move");
+        if (itemPath === `${CHARS}/${dir}/extensions.json`) {
+          // SU-10/B: the identity file was written in the enumeration phase —
+          // before the first move — so it already exists at the crash seam.
+          if (!existsSync(join(root, CHARS, dir, CHARACTER_IDENTITY_FILE))) {
+            throw new Error("identity file missing at the crash seam — it must precede the first move");
+          }
+          throw new Error("simulated crash mid-move");
+        }
       },
     });
     await expect(firstRun).rejects.toThrow("simulated crash mid-move");
@@ -525,6 +558,46 @@ describe("storage file move pass (SU-8)", () => {
     // A third run is a no-op.
     const third = await runMove(dbPath, root, { now: () => new Date(LATER_NOW) });
     expect(third).toBeNull();
+  }, 120_000);
+
+  test("an install-shape folder (profile.md identity, no identity file) ends owned: the pass stamps the marker before profile.md leaves", async () => {
+    // The shape an install has BEFORE SU-10/B: profile.md carries the folder's
+    // identity, media lives beside it, and no identity file exists.
+    const root = await mkdtemp(join(tmpdir(), "vt-su8move-idfile-"));
+    const dbPath = join(root, "vibe-tavern.db");
+    const db = await createDb(dbPath);
+    const stores = await makeStores(root, db);
+    const char = await stores.characters.create({ name: "Andrea", description: "pre-su10", firstMessage: "hey" });
+    const dir = (await stores.registry.resolve(char.id)) as string;
+    await stores.folder.writeVtfFolder(dir, toVtfContent(char), char.id);
+    await stores.content.writeBinary(CHARS, dir, "avatar.png", PNG_BYTES);
+    // Delete the identity file out-of-band: the folder-write listener stamped
+    // it during the seeding writes above, but no install BEFORE this unit had
+    // one — this deletion is what puts the fixture in that pre-unit shape.
+    const markerPath = join(root, CHARS, dir, CHARACTER_IDENTITY_FILE);
+    expect(await Bun.file(markerPath).exists()).toBe(true);
+    await rm(markerPath);
+    db.$client.exec("PRAGMA journal_mode = DELETE");
+    db.$client.close();
+    await runReconcile(dbPath, root);
+
+    const stats = await runMove(dbPath, root, { now: fixedNowFn });
+    if (stats === null) throw new Error("the move pass refused to run after a completed reconcile");
+
+    // The pass wrote the identity file (holding the character's id) before
+    // the first move; profile.md left for the backup.
+    expect(await Bun.file(markerPath).text()).toBe(`${char.id}\n`);
+    expect(await Bun.file(join(root, CHARS, dir, "profile.md")).exists()).toBe(false);
+    expect(stats.moved).toContain(`${CHARS}/${dir}/profile.md`);
+
+    // A FRESH registry on the same data root resolves the character to its
+    // original folder through the identity file — the supervisor's rehearsal
+    // defect (0 of 71 characters resolvable after the move), fixed — and the
+    // avatar is readable there.
+    const freshRegistry = new CharacterDirectoryRegistry(new ContentStore({ fileStore: createFileStore(root) }));
+    await freshRegistry.init();
+    expect(await freshRegistry.resolve(char.id)).toBe(dir);
+    expect(await stores.content.readBinary(CHARS, dir, "avatar.png")).not.toBeNull();
   }, 120_000);
 
   test("a destination collision never overwrites the backup — the file is held back and named", async () => {

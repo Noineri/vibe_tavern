@@ -13,6 +13,15 @@ export interface WriteEntityOptions {
 }
 
 /**
+ * A listener notified before the first file write into an entity folder.
+ * SU-10/B (STORAGE_UNIFICATION_PLAN): a folder's identity must exist before
+ * its first file does, so a crash between the two never leaves a folder
+ * without an owner — the character-directory registry stamps
+ * `.vt-storage-id` through this hook.
+ */
+export type EntityFolderWriteListener = (folder: StorageFolder, dirName: string) => Promise<void>;
+
+/**
  * Coordination layer between entity stores and file I/O.
  *
  * Handles file paths, hashing, in-memory caching, and the flat-file
@@ -29,9 +38,34 @@ export class ContentStore {
 	private readonly _fileStore: FileStore;
 	private readonly cache = new Map<string, { hash: string; data: unknown }>();
 	private readonly textCache = new Map<string, { hash: string; text: string }>();
+	private readonly entityFolderWriteListeners = new Set<EntityFolderWriteListener>();
 
 	constructor(config: ContentStoreConfig) {
 		this._fileStore = config.fileStore;
+	}
+
+	/**
+	 * Subscribe to entity-folder writes: the listener runs BEFORE any path is
+	 * resolved or written by writeEntityFile, writeBinary, or
+	 * writeEntityTextFile — a folder's identity must exist before its first
+	 * file does, so a crash between the two never leaves a folder without an
+	 * owner (SU-10/B: the character-directory registry stamps
+	 * `.vt-storage-id` here). Reads, deletes, renames, and the legacy
+	 * flat-layout methods never notify. Returns the function that removes the
+	 * listener again.
+	 */
+	onEntityFolderWrite(listener: EntityFolderWriteListener): () => void {
+		this.entityFolderWriteListeners.add(listener);
+		return () => {
+			this.entityFolderWriteListeners.delete(listener);
+		};
+	}
+
+	/** Await every registered folder-write listener in order. */
+	private async notifyEntityFolderWrite(folder: StorageFolder, dirName: string): Promise<void> {
+		for (const listener of this.entityFolderWriteListeners) {
+			await listener(folder, dirName);
+		}
 	}
 
 	private cacheKey(folder: StorageFolder, entityId: string): string {
@@ -166,6 +200,7 @@ export class ContentStore {
 	 * data/{folder}/{entityId}/{name}.json. Atomic (tmp→rename). Returns hash.
 	 */
 	async writeEntityFile(folder: StorageFolder, entityId: string, name: string, data: unknown): Promise<string> {
+		await this.notifyEntityFolderWrite(folder, entityId);
 		const path = this.resolveLeafPath(folder, entityId, `${name}.json`);
 		const hash = hashCanonicalJson(data);
 		await this._fileStore.writeJson(path, data);
@@ -194,6 +229,7 @@ export class ContentStore {
 	 * `leafName` includes the extension, e.g. "avatar.png". Returns the path.
 	 */
 	async writeBinary(folder: StorageFolder, entityId: string, leafName: string, data: Uint8Array): Promise<string> {
+		await this.notifyEntityFolderWrite(folder, entityId);
 		const path = this.resolveLeafPath(folder, entityId, leafName);
 		await this._fileStore.writeBinary(path, data);
 		return path;
@@ -234,6 +270,7 @@ export class ContentStore {
 	 * the stored text. Byte-faithful: writes `text` exactly as given.
 	 */
 	async writeEntityTextFile(folder: StorageFolder, entityId: string, leafName: string, text: string): Promise<string> {
+		await this.notifyEntityFolderWrite(folder, entityId);
 		const path = this.resolveLeafPath(folder, entityId, leafName);
 		const hash = this.hashText(text);
 		await mkdir(dirname(path), { recursive: true });

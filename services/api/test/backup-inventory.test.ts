@@ -25,6 +25,7 @@ import {
 	type DataDirExclusion,
 	type SchemaTableFacts,
 } from "../src/domain/backup/backup-inventory.js";
+import { matchingDataDirExclusion, walkDataDir } from "../src/domain/backup/backup-service.js";
 
 let dataRoot = "";
 let dbPath = "";
@@ -105,6 +106,18 @@ describe("backup inventory guard — live schema", () => {
 			expect(exclusion.entry).not.toContain("..");
 			expect(exclusion.reason.length).toBeGreaterThan(0);
 		}
+	});
+
+	// SU-10/B: the character identity file `.vt-storage-id` is a regular file
+	// inside character folders and must ride every backup — the exclusion list
+	// is inclusion-by-default, so this pin arms against a future exclusion
+	// that would leave every backed-up folder unowned after a restore.
+	it("carries the character identity file — .vt-storage-id is not excluded from backups", async () => {
+		const idRoot = await mkdtemp(join(tmpdir(), "vt-backup-idfile-"));
+		await Bun.write(join(idRoot, "characters", "andrea", ".vt-storage-id"), "char_1\n");
+		const walked = await walkDataDir(idRoot);
+		expect(walked.files).toContain("characters/andrea/.vt-storage-id");
+		expect(matchingDataDirExclusion("characters/andrea/.vt-storage-id")).toBeNull();
 	});
 });
 

@@ -252,3 +252,74 @@ describe("ContentStore removed text/JSON surface (SU-6/C)", () => {
 		expect("exists" in content).toBe(false);
 	});
 });
+
+// SU-10/B: the folder-write listener — the hook the character-directory
+// registry uses to stamp a folder's identity file BEFORE the folder's first
+// file exists, so a crash between the two never leaves a folder without an
+// owner. Exactly the three folder-materializing writes notify; every read,
+// delete, rename, and legacy flat-layout method stays silent.
+describe("ContentStore onEntityFolderWrite (SU-10/B)", () => {
+	test("fires for writeEntityFile, writeBinary and writeEntityTextFile with (folder, dirName), once each", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-cs-test-"));
+		const content = new ContentStore({ fileStore: createFileStore(dir) });
+		const calls: Array<[string, string]> = [];
+		content.onEntityFolderWrite(async (folder, dirName) => {
+			calls.push([folder, dirName]);
+		});
+
+		await content.writeEntityFile(CHARS, "char_1", "card", { a: 1 });
+		await content.writeBinary(CHARS, "char_1", "avatar.png", new Uint8Array([1]));
+		await content.writeEntityTextFile(CHARS, "char_1", "profile.md", "text");
+
+		expect(calls).toEqual([
+			[CHARS, "char_1"],
+			[CHARS, "char_1"],
+			[CHARS, "char_1"],
+		]);
+	});
+
+	test("does not fire for reads, deletes, renameEntityFolder, or the flat-layout writeEntity/deleteEntity", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-cs-test-"));
+		const content = new ContentStore({ fileStore: createFileStore(dir) });
+		const calls: Array<[string, string]> = [];
+		content.onEntityFolderWrite(async (folder, dirName) => {
+			calls.push([folder, dirName]);
+		});
+
+		// Seed folder-resident and flat files (these writes DO notify — the
+		// pins below start from the seeded state with a cleared record).
+		await content.writeEntityFile(CHARS, "char_1", "card", { a: 1 });
+		await content.writeEntityTextFile(CHARS, "char_1", "profile.md", "text");
+		await content.writeBinary(CHARS, "char_1", "avatar.png", new Uint8Array([1]));
+		await content.writeEntity(CHARS, "flat_1", { legacy: true });
+		calls.length = 0;
+
+		await content.readEntityFile(CHARS, "char_1", "card");
+		await content.readEntityTextFile(CHARS, "char_1", "profile.md");
+		await content.readBinary(CHARS, "char_1", "avatar.png");
+		await content.readEntity(CHARS, "flat_1");
+		await content.deleteBinary(CHARS, "char_1", "avatar.png");
+		await content.deleteEntityFolder(CHARS, "char_1");
+		await content.deleteEntity(CHARS, "flat_1");
+		// A real rename of an existing folder (not just the absent-source no-op).
+		await content.writeEntityTextFile(CHARS, "char_2", "profile.md", "x");
+		calls.length = 0;
+		await content.renameEntityFolder(CHARS, "char_2", "char_2b");
+
+		expect(calls).toEqual([]);
+	});
+
+	test("the returned function removes the listener", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-cs-test-"));
+		const content = new ContentStore({ fileStore: createFileStore(dir) });
+		const calls: Array<[string, string]> = [];
+		const remove = content.onEntityFolderWrite(async (folder, dirName) => {
+			calls.push([folder, dirName]);
+		});
+
+		remove();
+		await content.writeBinary(CHARS, "char_1", "avatar.png", new Uint8Array([1]));
+
+		expect(calls).toEqual([]);
+	});
+});
