@@ -41,6 +41,7 @@ createDb(dbPath)
   ├─ migrate(db, { migrationsFolder })  ← drizzle-orm migrator runs pending SQL
   │     └─ on partial-state failure: healPartialMigrations() then retry
   ├─ repairMissingTables() + ensureAlterColumns()   ← post-migration integrity pass
+  ├─ runBootDataPasses()                ← one-shot JS data passes (see below)
   │
   └─ PRAGMA foreign_keys = ON           ← restored for normal app queries
 ```
@@ -88,6 +89,35 @@ Both stampers are conservative: they only pre-stamp a migration when *all* the t
 After `migrate()`, two passes run:
 - **`repairMissingTables()`** — recreates any table that should exist but doesn't.
 - **`ensureAlterColumns()`** — a pre-flight that adds columns the schema expects but a migration didn't stamp cleanly. If this itself left partial state, the `migrate()` retry path calls `healPartialMigrations()`, which splits unstamped migrations into individual statements and tolerates "already exists" / "duplicate column" errors.
+
+---
+
+## Boot data passes (one-shot JS migrations)
+
+Some changes cannot be a SQL migration: they need the app's own readers, per-item decisions, or file I/O.
+These run as one-shot TypeScript passes at the end of `createDb()` (`runBootDataPasses`, [`packages/db/src/boot-data-passes.ts`](../packages/db/src/boot-data-passes.ts)), after every schema pass, so all tables and columns exist.
+Each pass is idempotent and crash-resumable and carries its own completion marker in the `app_data_migrations` table; a crash mid-pass just re-runs it on the next boot.
+
+Current passes:
+
+- **Trace chunk dedup** (`trace-chunk-migration.ts`) — rewrites legacy `prompt_traces` payload rows into the shared compressed block store, then VACUUMs.
+- **Trace variant backfill** (`trace-variant-backfill.ts`) — links legacy prompt traces to the swipe that produced them.
+- **Storage reconcile** (`storage-reconcile.ts`, storage unification) — copies the file-side text into the database, which from then on is the only copy of all text: each character's folder content is written over the row's content fields (the folder is what the app showed, so a folder that parses wins), `original.json` lands in `characters.st_original_json`, each named version's own document set lands in `character_versions.content_json`, and each summary's `.md` text lands verbatim in `chat_summaries.content`.
+  A file that exists but does not parse never overwrites the database — its path is logged and reported, and the item counts as not reconciled.
+  Completion marker `storage_reconcile_v1`; per-item progress in `storage_reconcile_progress`.
+- **Retired-file move** (`storage-file-move.ts`, after the reconcile) — peeks at the `storage_reconcile_v1` marker and does nothing when the reconcile has not finished, then moves the retired text files — the character text files, whole `versions/<id>/` folders, `summaries/<id>.md`, and the persona/lorebook/script/preset mirror JSON files — into `<dataDir>/backups/pre-unification-<date>/`.
+  Every move is a rename on the same volume: structure kept, media untouched, nothing deleted.
+  A file whose content never verifiably reached the database is held back in place and reported.
+  Completion marker `storage_file_move_v1`; the per-install destination date is fixed in `storage_file_move_state` so a resume cannot split the backup across two folders.
+
+The two storage passes are **gated**: they run only when the caller passes the `storageReconcile` option to `createDb` — plain data carrying the pre-store restore-point gate's approval.
+The gate ([`services/api/src/server/storage-reconcile-gate.ts`](../services/api/src/server/storage-reconcile-gate.ts)) runs on every start, before any database connection exists, and writes a complete restore point — `backups/pre-unification-restore-point.vtbackup` plus a `.validated.json` marker, a full backup archive built with the backup units' own code — BEFORE the reconcile pass may write its first byte: no restore point, no migration.
+A denied start skips both passes, changes nothing, and reports the reason on the boot log; every test and script store construction without the option never runs them.
+
+### Storage unification schema
+
+The text-in-the-DB move also landed two generated migrations: `0146` added the three text columns (`characters.st_original_json`, `chat_summaries.content`, `character_versions.content_json`), and `0147` dropped the file-tracking columns — `has_file_on_disk` from six tables and `content_hash` from seven — which tracked text files the stores no longer write.
+With them gone the schema carries no per-entity file bookkeeping: entity rows and the three text columns are the whole text model, and the data dir holds media (avatars, galleries, assets, generated images, audio) plus the two file-canonical stores, co-author skills (`data/coauthor/skills/`) and user themes (`data/themes/<id>.css`), which never had a database copy.
 
 ---
 

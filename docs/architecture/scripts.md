@@ -246,12 +246,14 @@ Editor tabs (`listByScope`) read links for character/persona scopes too, so a sc
 
 ### Database schema (`packages/db/src/db-schema.ts`)
 
-- **`scripts`** — the script rows. Indexed on `characterId`, `personaId`, `chatId`, `scopeType`.
+- **`scripts`** — the script rows. Indexed on `chatId`, `scopeType`, and `scriptKind` (the `characterId` / `personaId` home-FK columns were dropped by migration 0107 — owner binding is `script_links` only).
 - **`script_links`** — M:N junction (see above). Indexed on `(targetType, targetId)` and `scriptId`.
 
-### Dual-write to disk
+### Storage: the database row only
 
-`ScriptStore` dual-writes every script as a canonical JSON file under `data/scripts/` (via `ContentStore.writeEntity`). The `has_file_on_disk` / `content_hash` columns track the file. Reads lazy-migrate: if `has_file_on_disk === 0`, the store regenerates the file from the DB row. This mirrors the lorebook / character dual-write pattern.
+A script lives only in its `scripts` row — the `code` column is the single copy of the source, never written to disk.
+The storage unification ended the former mirror write (every script used to be re-written as a canonical JSON file under `data/scripts/`): the store no longer writes text files, the `has_file_on_disk` / `content_hash` tracking columns are dropped (migration 0147), and the retired mirror files were moved untouched to `data/backups/pre-unification-<date>/` by the one-shot file-move pass.
+Files stay on the import/export path only: the `{ code, script }` JSON shape is an import format, not storage.
 
 ### Per-chat state round-trip
 

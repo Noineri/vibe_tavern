@@ -158,6 +158,8 @@ The remaining audited divergence is min-activations and recursion interleaving: 
 `LorebookImportModal` handles standalone imports and the embedded-card choice.
 
 The database keeps lorebook containers in `lorebooks`, entries in `lore_entries`, and additional character/persona bindings in `lorebook_links`.
+Lorebook and entry text lives only in the database — there is no file copy; ST JSON files are import/export formats, not storage.
+The lorebook mirror files the store once wrote (`lorebooks/<id>.json`) were retired by the storage unification: the store no longer writes them, and the leftovers were moved untouched to `data/backups/pre-unification-<date>/` by the one-shot file-move pass.
 Timed activation state belongs to `chat_branches.lore_activation_state_json`.
 Prompt traces retain activated lore details and per-book overflow data for the completed turn.
 

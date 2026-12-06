@@ -92,7 +92,7 @@ Duplicate a character with a new ID.
 
 ### Character versions
 
-Folder-snapshot branching for a character (VTF Phase 3). Each version is a snapshot of the character's folder; activating a version swaps the live character data.
+Named versions of a character. Each version keeps its own text document in the database (`character_versions.content_json`); activating a version materializes that document onto the live character row in one transaction — no folder snapshots, no file swaps (formerly folder snapshots, VTF Phase 3; ended by the storage unification).
 
 | Endpoint | Body | Response |
 |----------|------|----------|

@@ -815,3 +815,26 @@ Legacy full-list APIs, custom transports without `feed`, and every model-context
 **Evidence:** `agent-feed-performance.test.tsx` (10k-record threads served/mounted in bounded pages, no per-token history rebuilds, reference-retaining refreshes, 50-item detail slices under the cache budget), plus the reconcile/lifecycle/feedback/boundary/lazy-detail/epoch/store/route suites named in the plan's Execution log.
 
 **Revisit trigger:** The owner's long-RP session check (release acceptance) — surviving degradation triggers the AFP-19 targeted profile and an owner-approved bounded fix, never an unprofiled rewrite; page eviction or multi-client feed sync would be a new memory/ownership decision.
+
+## AD-032: Text in the Database, Media in Files
+
+**Context:** Character, persona, lorebook, script, preset, and summary text was written twice — to the database AND to files under the data dir — and which copy won on a disagreement differed per entity: a character's folder overrode its row on read, summary text lived only in `.md` files, and the other stores wrote mirror files their reads ignored. The double write's cost was consistency, not space (~2.5 MB of text next to ~240 MB of media on the reference install).
+
+**Options considered:**
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Files canonical, DB holds links only | The database stores just file associations | Loses transactional consistency across writers; per-entity "which copy wins" divergence stays; external file editing is not a goal |
+| **DB canonical, files for media** | Every text has exactly one copy — a database column; the data dir keeps media only | One-shot data migration needed to reconcile the existing two copies before the file writes stop |
+
+**Decision:** The database is the single source of truth for all text. Owner decision (2026-09-30, recorded in `STORAGE_UNIFICATION_PLAN.md` in the plan repo — her words are there verbatim: text in the DB plus the automatic backups, the single-file risk answered by backup automation): entity rows carry the text, with three dedicated columns for the pieces that had none (`characters.st_original_json` for the lossless SillyTavern round-trip payload, `chat_summaries.content` for summary text, `character_versions.content_json` for each named version's document). The data dir holds media only — avatars, galleries, assets, generated images, audio. Two stores stay files deliberately because they never had a database copy and therefore no double write to end: co-author skills (`data/coauthor/skills/`) and user themes (`data/themes/<id>.css`).
+
+**Rationale:**
+- One copy per text ends the divergence: every write is transactional and every reader sees the same bytes, including across the named-version switch (the active row and the version document update in one transaction).
+- The automatic backups (`DATA_BACKUP_RESTORE_PLAN`) carry the database — keys and traces included — plus the data-dir files, so DB-only text is not a single-point risk.
+- The migration is honest about the old copies: a one-shot reconcile pass (with a complete restore point taken before its first write) copies in what the app actually showed — the folder for characters, the `.md` for summaries, nothing for personas/lorebooks/scripts/presets, whose database rows were already authoritative — and a file that exists but does not parse never overwrites the database.
+- No user file is deleted: the retired text files move to `data/backups/pre-unification-<date>/`, structure kept.
+
+**Trade-off:** Text is no longer hand-editable as files on disk. Accepted: external file editing is explicitly not a goal (the built-in co-author covers in-place editing), and VTF, ST JSON, and PNG cards remain import/export formats, not storage.
+
+**Evidence:** `STORAGE_UNIFICATION_PLAN.md` (plan repo); the boot passes `packages/db/src/storage-reconcile.ts` and `packages/db/src/storage-file-move.ts` with their suites; the store suites at the same read boundaries after the file writes stopped; the restore-point gate `services/api/src/server/storage-reconcile-gate.ts`.

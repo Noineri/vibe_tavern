@@ -865,11 +865,8 @@ When `contextBudget` is set and history exceeds budget:
 
 Chat summaries are stored as **ranged records** — each covers a specific message range (e.g. T1–T40) within a chat branch.
 
-**Storage split:**
-- **Metadata** → SQLite `chat_summaries` table (range, toggles, source, timestamps)
-- **Text content** → `.md` files under `data/summaries/{id}.md` via `ContentStore`
-
-**Why split:** Summary text can be very long (thousands of tokens). SQLite text columns handle it, but `.md` files are easier to browse, backup, and edit manually. The split also avoids bloating the DB for a data type that's read-heavy and rarely queried by content.
+**Storage:** the whole record lives in one `chat_summaries` row — range, toggles, source, timestamps, and the summary text itself in the `content` column.
+The database is the single copy of summary text; the former `.md` files under `data/summaries/` were retired by the storage unification (moved untouched to `data/backups/pre-unification-<date>/` by the one-shot file-move pass) and nothing reads or writes them anymore.
 
 ### Exclusion Filtering
 

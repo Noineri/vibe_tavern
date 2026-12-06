@@ -29,7 +29,7 @@ bun run test-instance stop               # kill by recorded PID, delete the temp
 1. **Refuses unsafe states**: port 8788; a port that is already listening (the owning PID is printed — it is never killed); an instance already recorded and alive on that port.
 2. **Snapshots the data** into `<VIBE_TAVERN_TEST_TEMP_BASE ?? %TEMP%>/vibe-tavern-test-instance-<port>/data/`:
    - the DB through a read-only `bun:sqlite` handle and `VACUUM INTO` — a transactionally consistent copy including committed WAL frames (a plain copy of a WAL-mode DB can be torn);
-   - every other entry of the source dir by recursive copy — the file-store folders (`characters/`, `personas/`, `lorebooks/`, `assets/`, …) are the source of truth for card content, so a DB-only copy is a broken instance;
+   - every other entry of the source dir by recursive copy — the database holds all text, but the data-dir folders still hold the media the app serves (avatars, galleries, assets, generated images, audio) plus the file-canonical co-author skills and user themes, so a DB-only copy is a broken instance;
    - excluding the `*-model-cache` directories (TTS/STT re-download on demand) and the private `local-provider-auth/` vault.
    ChatGPT plan profiles may be present in the copied database, but their local sign-in credentials and OAuth host identity are never copied.
    The folder copy is not atomic with the DB copy; a write the owner makes mid-snapshot can be half-reflected. That is acceptable for a test instance.
