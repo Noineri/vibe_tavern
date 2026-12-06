@@ -208,7 +208,6 @@ export function makeChatSummaryRow(
 		excludeSummarized: true,
 		source: "auto",
 		sortOrder: 0,
-		contentHash: null,
 		createdAt: EPOCH,
 		updatedAt: EPOCH,
 		...over,

@@ -125,11 +125,12 @@ describe("CharacterStore folder storage (B1)", () => {
 	test("getById on a legacy flat-file row keeps the file as an untouched orphan (SU-4/C)", async () => {
 		const { dataRoot, db, content, store } = await setup();
 
-		// Simulate a pre-folder-layout character: DB row with hasFileOnDisk=0 and
-		// a legacy flat {id}.{slug}.json on disk (no folder).
+		// Simulate a pre-folder-layout character: a DB row and a legacy flat
+		// {id}.{slug}.json on disk (no folder).
 		const id = "char_legacy_1";
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			 VALUES (${id}, ${"Legacy Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 0, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			 VALUES (${id}, ${"Legacy Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${fixedClock.now()}, ${fixedClock.now()})`);
+		const rowBefore = db.select().from(charactersTable).where(eq(charactersTable.id, id)).get();
 		// write the legacy flat file via the legacy method (slugified name)
 		await content.writeEntity(CHARS, id, { spec: "chara_card_v3", data: { name: "Legacy Hero" } }, { displayName: "Legacy Hero" });
 		const legacyFiles = await listCharFiles(dataRoot, id);
@@ -137,27 +138,21 @@ describe("CharacterStore folder storage (B1)", () => {
 		expect(legacyFile).toBeDefined();
 		const legacyPath = join(dataRoot, CHARS, legacyFile!);
 
-		// The read is row-only: no folder, no card.json, no stamps. The flat file
-		// stays an untouched orphan (copy-forward ended; nothing is deleted).
+		// The read is row-only: no folder, no card.json, no row write. The flat
+		// file stays an untouched orphan (copy-forward ended; nothing is deleted).
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Legacy Hero");
 		await expect(stat(join(dataRoot, CHARS, id))).rejects.toThrow();
 		expect(await Bun.file(legacyPath).text()).toContain("Legacy Hero");
-
-		const row = db
-			.select({ has_file_on_disk: charactersTable.hasFileOnDisk, content_hash: charactersTable.contentHash })
-			.from(charactersTable)
-			.where(eq(charactersTable.id, id))
-			.get();
-		expect(row?.has_file_on_disk).toBe(0);
-		expect(row?.content_hash).toBeNull();
+		// The read wrote nothing: the row is byte-stable across it.
+		expect(db.select().from(charactersTable).where(eq(charactersTable.id, id)).get()).toEqual(rowBefore);
 	});
 
-	test("getById on a hasFileOnDisk=0 row with no files writes nothing (SU-4/C)", async () => {
+	test("getById on a legacy row with no files writes nothing (SU-4/C)", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "char_orphan_1";
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			 VALUES (${id}, ${"Orphan Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 0, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			 VALUES (${id}, ${"Orphan Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${fixedClock.now()}, ${fixedClock.now()})`);
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Orphan Hero");
 		// Nothing was created anywhere — not even the characters root.
@@ -234,8 +229,8 @@ describe("CharacterStore folder storage (B1)", () => {
 		const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 		await Bun.write(join(dataRoot, "assets", `${assetId}.png`), bytes);
 		// DB row: legacy avatar via avatarAssetId, avatarExt null, card on disk
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, avatar_asset_id, avatar_ext, created_at, updated_at)
-			 VALUES (${id}, ${"Ava Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, ${assetId}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, avatar_asset_id, avatar_ext, created_at, updated_at)
+			 VALUES (${id}, ${"Ava Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${assetId}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
 
 		const fetched = await store.getById(id);
 		expect(fetched?.avatarExt).toBe("png");
@@ -263,8 +258,8 @@ describe("CharacterStore folder storage (B1)", () => {
 	test("getById leaves avatarAssetId as-is when the flat asset is missing (no throw)", async () => {
 		const { db, store } = await setup();
 		const id = "char_ava_2";
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, avatar_asset_id, avatar_ext, created_at, updated_at)
-			 VALUES (${id}, ${"NoAva Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, ${"asset_gone"}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, avatar_asset_id, avatar_ext, created_at, updated_at)
+			 VALUES (${id}, ${"NoAva Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${"asset_gone"}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
 
 		const fetched = await store.getById(id);
 		expect(fetched?.avatarExt).toBeNull();
@@ -435,8 +430,8 @@ describe("CharacterStore — characterization (refactor safety net + coverage)",
 	test("applyVtfContentOverride: when profile.md is absent, the DB row wins (fallback)", async () => {
 		const { db, content, store } = await setup();
 		const created = await store.create({ name: "Aria", description: "vtf desc" });
-		// Remove the whole folder via ContentStore (evicts the text cache too) but
-		// leave hasFileOnDisk=1 so no card re-migration fires. profile.md is gone.
+		// Remove the whole folder via ContentStore (evicts the text cache too) —
+		// profile.md is gone and the read must fall back to the row alone.
 		await content.deleteEntityFolder(CHARS, created.id);
 		await db.run(sql`UPDATE characters SET description = ${"db desc"} WHERE id = ${created.id}`);
 		const fetched = await store.getById(created.id);
@@ -452,8 +447,8 @@ describe("CharacterStore — characterization (refactor safety net + coverage)",
 		const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 		await Bun.write(join(dataRoot, "assets", `${assetId}.png`), bytes);
 		// DB row: legacy FULL avatar via avatarFullAssetId, avatarFullExt null, card on disk.
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, avatar_full_asset_id, avatar_full_ext, created_at, updated_at)
-			 VALUES (${id}, ${"FullAva Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, ${assetId}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, avatar_full_asset_id, avatar_full_ext, created_at, updated_at)
+			 VALUES (${id}, ${"FullAva Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${assetId}, NULL, ${fixedClock.now()}, ${fixedClock.now()})`);
 
 		const fetched = await store.getById(id);
 		expect(fetched?.avatarFullExt).toBe("png");
@@ -1204,10 +1199,10 @@ describe("CharacterStore data integrity across rename (HUMAN_READABLE_FOLDERS HR
 // CharacterFolder behind the store's back, so the ContentStore text cache
 // stays cold and the reads hit the real files.
 describe("CharacterStore — storage-unification pins (SU-4/A: the character row is what the application shows)", () => {
-	/** Seed a fully-populated character row directly in the DB (hasFileOnDisk=1, steady state). */
+	/** Seed a fully-populated character row directly in the DB (steady state). */
 	async function insertFullContentRow(db: Awaited<ReturnType<typeof setup>>["db"], id: string): Promise<void> {
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, default_scenario, first_message, mes_example, mes_example_mode, mes_example_depth, alternate_greetings_json, post_history_instructions, creator_notes, depth_prompt, depth_prompt_depth, depth_prompt_role, system_prompt, tags_json, extensions_json, has_file_on_disk, created_at, updated_at)
-			VALUES (${id}, ${"Row Name"}, ${"row description"}, ${"row personality"}, ${"row scenario"}, ${"row first message"}, ${"row examples"}, ${"once"}, 9, ${JSON.stringify(["row alt"])}, ${"row post-history"}, ${"row notes"}, ${"row depth prompt"}, 8, ${"system"}, ${"row system prompt"}, ${JSON.stringify(["row-tag"])}, ${JSON.stringify({ rowOnly: "keep" })}, 1, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, default_scenario, first_message, mes_example, mes_example_mode, mes_example_depth, alternate_greetings_json, post_history_instructions, creator_notes, depth_prompt, depth_prompt_depth, depth_prompt_role, system_prompt, tags_json, extensions_json, created_at, updated_at)
+			VALUES (${id}, ${"Row Name"}, ${"row description"}, ${"row personality"}, ${"row scenario"}, ${"row first message"}, ${"row examples"}, ${"once"}, 9, ${JSON.stringify(["row alt"])}, ${"row post-history"}, ${"row notes"}, ${"row depth prompt"}, 8, ${"system"}, ${"row system prompt"}, ${JSON.stringify(["row-tag"])}, ${JSON.stringify({ rowOnly: "keep" })}, ${fixedClock.now()}, ${fixedClock.now()})`);
 	}
 
 	/** Assert the character shows exactly the seeded row's content (the row is what is shown). */
@@ -1459,12 +1454,12 @@ describe("CharacterStore — storage-unification pins (SU-4/A: the character row
 // Storage Unification SU-4/C: no character text is written to the folder.
 // create/update/duplicate write the row alone — plus the active version's
 // content_json in the SAME synchronous transaction, the invariant SU-4v
-// materializes from; a failed write leaves both unchanged. Nothing stamps
-// content_hash or has_file_on_disk anymore (the columns themselves stay until
-// SU-7), the lazy card migration is gone, and migrateToVtf is retired. Media
-// keeps its folder naming through the registry's first-write reservation: a
-// brand-new character's directory does not exist on disk until its first
-// media write materializes it at the reserved, display-derived name.
+// materializes from; a failed write leaves both unchanged. The retired folder
+// bookkeeping is stamped by nothing (its columns drop in SU-7), the lazy card
+// migration is gone, and migrateToVtf is retired. Media keeps its folder
+// naming through the registry's first-write reservation: a brand-new
+// character's directory does not exist on disk until its first media write
+// materializes it at the reserved, display-derived name.
 describe("CharacterStore — SU-4/C pins (no character text is written to the folder)", () => {
 	async function setupWithRegistry() {
 		const dataRoot = await mkdtemp(join(tmpdir(), "vt-su4c-reg-"));
@@ -1476,30 +1471,23 @@ describe("CharacterStore — SU-4/C pins (no character text is written to the fo
 		return { dataRoot, db, content, registry, store };
 	}
 
-	/** Raw dump of the two folder-tracking stamps on a character row. */
-	function stampsOf(db: Awaited<ReturnType<typeof setup>>["db"], id: string): { hash: string | null; flag: number } {
-		const stamped = db
-			.select({ hash: charactersTable.contentHash, flag: charactersTable.hasFileOnDisk })
-			.from(charactersTable)
-			.where(eq(charactersTable.id, id))
-			.get();
-		return { hash: stamped?.hash ?? null, flag: stamped?.flag ?? 0 };
+	/** Raw full-row dump — the witness that an operation changed nothing. */
+	function rowSnapshot(db: Awaited<ReturnType<typeof setup>>["db"], id: string) {
+		return db.select().from(charactersTable).where(eq(charactersTable.id, id)).get();
 	}
 
-	test("create writes no character text to the folder and stamps nothing", async () => {
+	test("create writes no character text to the folder and no bookkeeping row write", async () => {
 		const { dataRoot, db, store } = await setup();
 		const created = await store.create({ name: "Aria", description: "storm mage", firstMessage: "Hi!" });
 
 		// No directory exists for the character — no profile.md, no greetings, no card.
 		await expect(stat(join(dataRoot, CHARS, created.id))).rejects.toThrow();
-		// The row is the content, as written.
+		// The row is the content, as written — a follow-up read writes nothing.
 		expect(created.description).toBe("storm mage");
 		expect((await store.getById(created.id))?.description).toBe("storm mage");
-		// The text hash and the file flag tracked the retired folder write;
-		// nothing stamps them (the columns themselves stay until SU-7).
-		const stamped = stampsOf(db, created.id);
-		expect(stamped.hash).toBeNull();
-		expect(stamped.flag).toBe(0);
+		const snapshot = rowSnapshot(db, created.id);
+		expect((await store.getById(created.id))?.description).toBe("storm mage");
+		expect(rowSnapshot(db, created.id)).toEqual(snapshot);
 	});
 
 	test("update and duplicate write no character text either", async () => {
@@ -1557,37 +1545,37 @@ describe("CharacterStore — SU-4/C pins (no character text is written to the fo
 		expect((await store.getById(created.id))?.description).toBe("v1");
 	});
 
-	test("migrateToVtf is retired: writes nothing and stamps nothing", async () => {
+	test("migrateToVtf is retired: writes nothing anywhere", async () => {
 		const { dataRoot, db, store } = await setup();
 		const created = await store.create({ name: "Silvius", description: "body" });
+		const snapshot = rowSnapshot(db, created.id);
 
 		const hash = await store.migrateToVtf(created.id, { force: true });
 		expect(hash).toBeNull();
 		await expect(stat(join(dataRoot, CHARS, created.id))).rejects.toThrow();
-		const stamped = stampsOf(db, created.id);
-		expect(stamped.hash).toBeNull();
-		expect(stamped.flag).toBe(0);
+		// The retired migration wrote nothing: the row is byte-stable across it.
+		expect(rowSnapshot(db, created.id)).toEqual(snapshot);
 	});
 
-	test("getById writes nothing for a hasFileOnDisk=0 row (the lazy card migration is gone)", async () => {
+	test("getById writes nothing for a pre-folder-layout row (the lazy card migration is gone)", async () => {
 		const { dataRoot, db, content, store } = await setup();
 		const id = "char_su4c_nocard";
 		// A pre-folder-layout row with a legacy flat file on disk.
-		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			VALUES (${id}, ${"Legacy Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', 0, ${fixedClock.now()}, ${fixedClock.now()})`);
+		await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			VALUES (${id}, ${"Legacy Hero"}, '', NULL, '[]', '{}', '[]', 'always', 4, 'active', ${fixedClock.now()}, ${fixedClock.now()})`);
 		await content.writeEntity(CHARS, id, { spec: "chara_card_v3", data: { name: "Legacy Hero" } }, { displayName: "Legacy Hero" });
 		const flat = (await listCharFiles(dataRoot, id)).find((f) => f.startsWith(`${id}.`) && f.endsWith(".json"));
 		expect(flat).toBeDefined();
+		const snapshot = rowSnapshot(db, id);
 
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Legacy Hero");
 		// The legacy flat file stays an untouched orphan (copy-forward ended;
-		// nothing is deleted), and no folder/card.json materialized.
+		// nothing is deleted), no folder/card.json materialized, and the read
+		// wrote nothing: the row is byte-stable across it.
 		expect(await Bun.file(join(dataRoot, CHARS, flat!)).text()).toContain("Legacy Hero");
 		await expect(stat(join(dataRoot, CHARS, id))).rejects.toThrow();
-		const stamped = stampsOf(db, id);
-		expect(stamped.hash).toBeNull();
-		expect(stamped.flag).toBe(0);
+		expect(rowSnapshot(db, id)).toEqual(snapshot);
 	});
 
 	test("a brand-new character's directory naming survives without profile.md (first-write reservation)", async () => {

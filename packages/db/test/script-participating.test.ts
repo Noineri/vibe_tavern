@@ -28,8 +28,8 @@ async function setup() {
 	const db = await createDb(":memory:");
 	const store = new ScriptStore(db, { content: null, clock: fixedClock, idGenerator: idGen });
 	await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_1', 'C', '2026-01-01', '2026-01-01')`);
-	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_9', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
-	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_other', 'PO', '', 0, 0, '2026-01-01', '2026-01-01')`);
+	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_9', 'P', '', 0, '2026-01-01', '2026-01-01')`);
+	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_other', 'PO', '', 0, '2026-01-01', '2026-01-01')`);
 	await db.run(sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_x', 'char_1', 'branch_x', 'T', '2026-01-01', '2026-01-01')`);
 	await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_other', 'CO', '2026-01-01', '2026-01-01')`);
 	return { store };

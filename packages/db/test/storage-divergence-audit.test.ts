@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 
 import { createDb } from "../src/db-connection.js";
-import { characters as charactersTable, personas as personasTable } from "../src/db-schema.js";
+import { characters as charactersTable, chatSummaries } from "../src/db-schema.js";
 import { ContentStore } from "../src/content-store.js";
 import { createFileStore, STORAGE_FOLDERS } from "../src/file-store.js";
 import { CharacterStore } from "../src/stores/character-store.js";
@@ -149,11 +149,34 @@ async function buildFixture(): Promise<Fixture> {
 	const sMalformed = await summaries.create({ chatId: chat.id, branchId, content: "unreadable after this", summarizedFrom: 31, summarizedTo: 40 });
 	await rm(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`), { force: true });
 	await mkdir(join(dataRoot, STORAGE_FOLDERS.summaries, `${sMalformed.id}.md`));
+	// The content-truth fixture: the row's content matches its file while no
+	// hash stamp exists. The store stops stamping in SU-7/R, so this is the
+	// steady shape of every store-created row until SU-8 moves the file —
+	// the audit must read it from the CONTENT (equal here), which the retired
+	// stamp comparison could not answer. Omitting the column from the typed
+	// insert leaves it NULL; the statement names no stamp column.
+	const sNoStampId = "chat_summary_sdua_nostamp";
+	db.insert(chatSummaries).values({
+		id: sNoStampId,
+		chatId: chat.id,
+		branchId,
+		label: "",
+		summarizedFrom: 41,
+		summarizedTo: 50,
+		includeInContext: 1,
+		excludeSummarized: 1,
+		source: "manual",
+		sortOrder: 4,
+		content: "unstamped body\n",
+		createdAt: FIXED_NOW,
+		updatedAt: FIXED_NOW,
+	}).run();
+	await Bun.write(join(dataRoot, STORAGE_FOLDERS.summaries, `${sNoStampId}.md`), "unstamped body\n");
 
-	// ── Mirrored stores: persona equal, lorebook differs ─────────────────────
-	// SU-5/A: personas.create no longer writes the mirror or stamps the hash —
-	// seed the equal-class mirror (file + content_hash stamp) directly, the
-	// exact on-disk/row shape the dual-write era's create produced.
+	// ── Mirrored stores: two present mirrors, nothing compares them ──────────
+	// SU-5/A: personas.create no longer writes the mirror — seed the leftover
+	// file directly. Its bytes even match the row, pinning that the audit
+	// flags ANY present mirror `differs` (nothing compares them anymore).
 	const eqPersona = await personas.create({ name: "Mirror Keeper", description: "db desc" });
 	const eqFileData = { name: "Mirror Keeper", description: "db desc", pronouns: null, pronounForms: null };
 	await mkdir(join(dataRoot, STORAGE_FOLDERS.personas, eqPersona.id), { recursive: true });
@@ -161,11 +184,6 @@ async function buildFixture(): Promise<Fixture> {
 		join(dataRoot, STORAGE_FOLDERS.personas, eqPersona.id, "persona.json"),
 		JSON.stringify(eqFileData),
 	);
-	await db
-		.update(personasTable)
-		.set({ contentHash: content.hashContent(eqFileData) })
-		.where(eq(personasTable.id, eqPersona.id))
-		.run();
 	const diffLorebook = await lorebooks.createLorebook({ name: "LB", scopeType: "global" });
 	await Bun.write(
 		join(dataRoot, STORAGE_FOLDERS.lorebooks, `${diffLorebook.id}.json`),
@@ -193,8 +211,8 @@ async function buildFixture(): Promise<Fixture> {
 			readableB: fourth.id,
 			missing: fifth.id,
 		},
-		summaries: { equal: sEqual.id, differs: sDiffers.id, missing: sMissing.id, malformed: sMalformed.id },
-		personas: { equal: eqPersona.id },
+		summaries: { equal: sEqual.id, differs: sDiffers.id, missing: sMissing.id, malformed: sMalformed.id, noStamp: sNoStampId },
+		personas: { leftover: eqPersona.id },
 		lorebooks: { differs: diffLorebook.id },
 	};
 }
@@ -261,18 +279,37 @@ describe("storage divergence audit (SU-1)", () => {
 
 	test("classifies summaries: equal / differs / file-missing / malformed", () => {
 		const summaries = report.entities.summaries;
-		expect(summaries.total).toBe(4);
-		expect(summaries.counts).toEqual({ equal: 1, differs: 1, "file-missing": 1, malformed: 1, degenerate: 0 });
-		expect(summaries.samples.equal).toEqual([`summaries/${fixture.summaries.equal}.md`]);
+		expect(summaries.total).toBe(5);
+		expect(summaries.counts).toEqual({ equal: 2, differs: 1, "file-missing": 1, malformed: 1, degenerate: 0 });
+		expect(summaries.samples.equal).toEqual(
+			[`summaries/${fixture.summaries.equal}.md`, `summaries/${fixture.summaries.noStamp}.md`].sort(),
+		);
 		expect(summaries.samples.differs).toEqual([`summaries/${fixture.summaries.differs}.md`]);
 		expect(summaries.samples["file-missing"]).toEqual([`summaries/${fixture.summaries.missing}.md`]);
 		expect(summaries.samples.malformed).toEqual([`summaries/${fixture.summaries.malformed}.md`]);
 	});
 
-	test("classifies the mirrored stores: persona equal, lorebook differs (information only)", () => {
+	test("a file matching the row's content reads equal with no stamp present — the comparison is the content itself", () => {
+		// SU-7/R: the store stopped stamping the hash, so every store-created
+		// row until SU-8's file move has content but no stamp. The audit reads
+		// the row's `content` against the file text directly — a stamp-based
+		// comparison would flag this row `differs` (unverifiable), which would
+		// be a lie: the two copies agree.
+		const summaries = report.entities.summaries;
+		expect(summaries.samples.equal).toContain(`summaries/${fixture.summaries.noStamp}.md`);
+		expect(summaries.samples.differs).not.toContain(`summaries/${fixture.summaries.noStamp}.md`);
+	});
+
+	test("classifies the mirrored stores: any present mirror flags differs — nothing compares it anymore (information only)", () => {
+		// SU-7/R: the comparable hash stamp is gone, so the audit cannot verify a
+		// mirror's content — the DB row is authoritative and every mirror file
+		// still on disk is a leftover SU-8 moves. Presence decides: a present
+		// readable mirror reads `differs` even when its bytes match the row
+		// (nothing compares them), a lost one reads `file-missing`.
 		expect(report.entities.personas.total).toBe(1);
-		expect(report.entities.personas.counts.equal).toBe(1);
-		expect(report.entities.personas.samples.equal).toEqual([`personas/${fixture.personas.equal}/persona.json`]);
+		expect(report.entities.personas.counts.differs).toBe(1);
+		expect(report.entities.personas.counts.equal).toBe(0);
+		expect(report.entities.personas.samples.differs).toEqual([`personas/${fixture.personas.leftover}/persona.json`]);
 
 		expect(report.entities.lorebooks.total).toBe(1);
 		expect(report.entities.lorebooks.counts.differs).toBe(1);

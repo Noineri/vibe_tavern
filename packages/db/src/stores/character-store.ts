@@ -113,10 +113,9 @@ export class CharacterStore {
 
     // SU-4/C (STORAGE_UNIFICATION_PLAN Wave 3): the lazy CARD migration is
     // gone — character text is no longer written to the folder, and nothing
-    // stamps content_hash / has_file_on_disk anymore (the columns themselves
-    // stay until SU-7). A pre-folder-layout row's legacy flat file stays an
-    // untouched orphan (copy-forward ended; nothing is deleted); the row is
-    // the content, reconciled by SU-3.
+    // stamps the retired folder bookkeeping. A pre-folder-layout row's legacy
+    // flat file stays an untouched orphan (copy-forward ended; nothing is
+    // deleted); the row is the content, reconciled by SU-3.
 
     // Avatar lazy migration (B4): legacy flat avatar (avatarAssetId set,
     // avatarExt null) → copy into {id}/avatar.{ext} and persist the ext.

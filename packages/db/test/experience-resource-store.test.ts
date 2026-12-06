@@ -34,7 +34,7 @@ async function seedParents(db: AppDb) {
     sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_1', 'Hero', '2026-01-01', '2026-01-01')`,
   );
   await db.run(
-    sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_1', 'Player', '', 0, 0, '2026-01-01', '2026-01-01')`,
+    sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_1', 'Player', '', 0, '2026-01-01', '2026-01-01')`,
   );
   await db.run(
     sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_1', 'char_1', 'branch_1', 'Test', '2026-01-01', '2026-01-01')`,
@@ -254,7 +254,7 @@ describe("ExperienceResourceStore — chat configs (one per chat)", () => {
     // persona_2 is referenced ONLY by the config pointer — deleting it must
     // null the pointer, not cascade the config away (personas has no cascade
     // from chats, unlike characters).
-    await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_2', 'Side', '', 0, 0, '2026-01-01', '2026-01-01')`);
+    await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_2', 'Side', '', 0, '2026-01-01', '2026-01-01')`);
     const before = await store.updateConfig("chat_1", { contextSourcePersonaId: "persona_2" });
     await db.run(sql`DELETE FROM personas WHERE id = 'persona_2'`);
     // Use the non-creating reader so a deleted-and-recreated row cannot pass.

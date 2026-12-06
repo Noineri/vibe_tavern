@@ -49,8 +49,8 @@ async function setupLegacyChar(
 		// Root-level legacy flat card (pre-folder-layout).
 		await Bun.write(join(dataRoot, CHARS, `${id}.json`), JSON.stringify({ name, description: "legacy flat" }));
 	}
-	await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-		 VALUES (${id}, ${name}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+	await db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+		 VALUES (${id}, ${name}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
 }
 
 async function setup() {
@@ -94,8 +94,8 @@ describe("HRF-5 migrateToReadableFolders", () => {
 		// Two legacy flat variants side by side.
 		await Bun.write(join(dataRoot, CHARS, `${id}.json`), JSON.stringify({ name: "Dual Flat", v: 1 }));
 		await Bun.write(join(dataRoot, CHARS, `${id}.Dual-Flat.json`), JSON.stringify({ name: "Dual Flat", v: 2 }));
-		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			 VALUES (${"char_dual"}, ${"Dual Flat"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			 VALUES (${"char_dual"}, ${"Dual Flat"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
 		const backupDir = join(dataRoot, "backups", "legacy");
 
 		const report = await migrateToReadableFolders(stores, { backupDir });
@@ -206,8 +206,8 @@ describe("HRF-5 migrateToReadableFolders", () => {
 		const dir = join(dataRoot, CHARS, "modern");
 		await mkdir(dir, { recursive: true });
 		await Bun.write(join(dir, "profile.md"), serializeProfileMd({ profile: profileNamed("Modern"), storageId: "char_modern" }));
-		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			 VALUES (${"char_modern"}, ${"Modern"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			 VALUES (${"char_modern"}, ${"Modern"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
 
 		const snapshotTree = async () => {
 			const root = join(dataRoot, CHARS);
@@ -276,8 +276,8 @@ describe("HRF-5 migrateToReadableFolders", () => {
 			"",
 		].join("\n");
 		await Bun.write(join(dir, "profile.md"), authored);
-		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, has_file_on_disk, created_at, updated_at)
-			 VALUES (${"char_custom"}, ${"Custom"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+		await stores.db.run(sql`INSERT INTO characters (id, name, description, personality_summary, alternate_greetings_json, extensions_json, tags_json, mes_example_mode, mes_example_depth, status, created_at, updated_at)
+			 VALUES (${"char_custom"}, ${"Custom"}, 'desc', NULL, '[]', '{}', '[]', 'always', 4, 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
 
 		await migrateToReadableFolders(stores);
 

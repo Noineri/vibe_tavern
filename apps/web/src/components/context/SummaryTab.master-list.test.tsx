@@ -42,7 +42,6 @@ function makeSummary(overrides: Partial<ChatSummaryRecord> = {}): ChatSummaryRec
     excludeSummarized: true,
     source: "manual",
     sortOrder: 0,
-    contentHash: null,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z",
     ...overrides,

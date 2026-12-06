@@ -1,11 +1,13 @@
 /**
- * One-shot migration: convert every character's on-disk storage to the VTF
- * folder format (profile.md + instructions.json + extensions.json + greetings/).
+ * RETIRED one-shot migration: historically it converted every character's
+ * on-disk storage to the VTF folder format (profile.md + instructions.json +
+ * extensions.json + greetings/) and stamped the folder bookkeeping. Kept as a
+ * historical entry point only: since the storage unification (SU-4/C) the
+ * stores write character text to the database alone and `migrateToVtf` answers
+ * null without writing anything, so a run reports every character as skipped.
  *
- * Reuses `CharacterStore.migrateToVtf` (reads the full content via getById,
- * writes the VTF folder, stamps content_hash + has_file_on_disk). Idempotent:
- * characters that already have a profile.md are skipped. Legacy `card.json` /
- * flat files are left in place (copy-forward); `getById` prefers `profile.md`.
+ * Idempotent: characters that already have a profile.md are skipped. Legacy
+ * `card.json` / flat files are left in place (copy-forward).
  *
  * Usage:
  *   bun run scripts/migrate-cards-to-vtf.ts               # migrate (default DB)

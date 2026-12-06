@@ -35,8 +35,8 @@ function makeLoaders(overrides?: Partial<{
   skillCatalog: import("../src/domain/coauthor/skills/skill-scanner.js").SkillCatalogEntry[];
 }>): ChatModeAssembleLoaders {
   // The complete stored character row, built through the standing row
-  // builder (the erased literal carried two non-column members —
-  // `avatarCrop`/`hasFileOnDisk` — the cast silently dropped; every field
+  // builder (the erased literal carried two members that were not columns
+  // at all — the cast silently dropped them; every field
   // the assembly reads keeps its fixture value).
   const character = makeCharacterRow("char_test", {
     name: "Test",

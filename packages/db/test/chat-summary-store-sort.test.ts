@@ -223,7 +223,6 @@ describe("ChatSummaryStore text — storage-unification pin (text lives in chat_
       excludeSummarized: 1,
       source: "manual",
       sortOrder: 0,
-      contentHash: null,
       content: null,
       createdAt: FIXED_NOW,
       updatedAt: FIXED_NOW,

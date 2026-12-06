@@ -336,33 +336,27 @@ describe("PresetStore — storage-unification characterization (pins today's rea
 
 // Storage Unification SU-5/A (STORAGE_UNIFICATION_PLAN wave 3): the DB is the
 // only store for preset text — create/update/duplicate/getById write NO
-// promptPresets/<id>.json, and the hash/flag stamps that tracked the mirror
-// write stay unset (the columns themselves drop in SU-7). Reads do not change.
+// promptPresets/<id>.json, and the mirror-write bookkeeping is stamped by
+// nothing (its columns drop in SU-7). Reads do not change.
 describe("PresetStore — storage-unification SU-5/A (no mirror writes)", () => {
   beforeEach(() => {
     clockTick = 0;
     idCounters = new Map();
   });
 
-  test("create writes no mirror file and stamps nothing", async () => {
-    const { dataRoot, db, store } = await createMirrorStore();
+  test("create writes no mirror file", async () => {
+    const { dataRoot, store } = await createMirrorStore();
     const created = await store.create({ name: "Solo", systemPrompt: "keep" });
 
     expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${created.id}.json`)).exists()).toBe(false);
-    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, created.id)).get();
-    expect(row?.hasFileOnDisk).toBe(0);
-    expect(row?.contentHash).toBeNull();
   });
 
   test("duplicate writes no mirror file for the copy", async () => {
-    const { dataRoot, db, store } = await createMirrorStore();
+    const { dataRoot, store } = await createMirrorStore();
     const original = await store.create({ name: "Original", systemPrompt: "keep" });
     const copy = await store.duplicate(original.id);
 
     expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${copy.id}.json`)).exists()).toBe(false);
-    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, copy.id)).get();
-    expect(row?.hasFileOnDisk).toBe(0);
-    expect(row?.contentHash).toBeNull();
   });
 
   test("update writes no mirror file", async () => {
@@ -377,23 +371,20 @@ describe("PresetStore — storage-unification SU-5/A (no mirror writes)", () => 
     expect(fetched?.systemPrompt).toBe("new prompt");
 
     expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${id}.json`)).exists()).toBe(false);
-    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get();
-    expect(row?.hasFileOnDisk).toBe(0);
-    expect(row?.contentHash).toBeNull();
   });
 
-  test("getById on a row with has_file_on_disk=0 writes nothing", async () => {
+  test("getById on a seeded row writes nothing", async () => {
     const { dataRoot, db, store } = await createMirrorStore();
     const id = "preset_seed_lazy";
     await db.run(sql`INSERT INTO prompt_presets (id, name, created_at, updated_at)
       VALUES (${id}, 'Seeded', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
+    const rowBefore = await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get();
 
     const fetched = await store.getById(id);
     expect(fetched?.name).toBe("Seeded");
 
     expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.promptPresets, `${id}.json`)).exists()).toBe(false);
-    const row = await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get();
-    expect(row?.hasFileOnDisk).toBe(0);
-    expect(row?.contentHash).toBeNull();
+    // The read wrote nothing: the row is byte-stable across it.
+    expect(await db.select().from(presetsTable).where(eq(presetsTable.id, id)).get()).toEqual(rowBefore);
   });
 });

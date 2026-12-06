@@ -135,12 +135,13 @@ export class CharacterFolder {
   // ─── Legacy card.json migration (read-time self-healing FS mechanics) ───
 
   /**
-   * Card-migration FS mechanics for `getById`'s `!hasFileOnDisk` gate: if a
+   * Card-migration FS mechanics, retired from the read path in SU-4/C: if a
    * legacy flat file exists, copy it forward into `{id}/card.json` and hash it;
    * otherwise write a fresh `card.json` from the supplied fallback (the store's
-   * V3-shaped projection of the DB row). Either way returns the card's hash so
-   * the store can stamp `{ contentHash, hasFileOnDisk: 1 }`. The store owns the
-   * gate and the DB stamp; this method owns the file.
+   * V3-shaped projection of the DB row). Either way returns the card's hash —
+   * the caller once stamped it beside the folder-tracking columns; the store's
+   * gate and stamp are gone and no production caller remains. Kept for the
+   * character-folder boundary tests.
    */
   async ensureCardFile(id: string, fallbackCardJson: Record<string, unknown>): Promise<string> {
     const migrated = await this.content.migrateFlatToFolder(FOLDER, id, 'card');

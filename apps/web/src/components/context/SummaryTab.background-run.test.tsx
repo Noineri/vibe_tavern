@@ -58,7 +58,7 @@ function summary(id = "old", chatId = "chat"): ChatSummaryRecord {
   return {
     id, chatId, branchId: "branch", label: id, content: `${id} memory`,
     summarizedFrom: 1, summarizedTo: 3, includeInContext: true, excludeSummarized: true,
-    source: "manual", sortOrder: 0, contentHash: null, createdAt: "2026-10-29", updatedAt: "2026-10-29",
+    source: "manual", sortOrder: 0, createdAt: "2026-10-29", updatedAt: "2026-10-29",
   };
 }
 const props = {

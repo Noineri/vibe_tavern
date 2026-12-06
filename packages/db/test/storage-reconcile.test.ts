@@ -44,8 +44,6 @@ interface CharacterRowDump {
   st_original_json: string | null;
   status: string;
   updated_at: string;
-  content_hash: string | null;
-  has_file_on_disk: number;
 }
 
 interface VersionRowDump {
@@ -345,11 +343,6 @@ describe("storage reconcile pass (SU-3)", () => {
     // Exactly the seventeen content fields — no metadata, media or status writes.
     expect(diff.updated_at).toBe(FIXED_NOW);
     expect(diff.status).toBe("active");
-    // SU-4/C: nothing stamps the folder-tracking columns anymore (the pass
-    // never did; the store stopped at the write stop). The columns themselves
-    // stay until SU-7.
-    expect(diff.content_hash).toBeNull();
-    expect(diff.has_file_on_disk).toBe(0);
     expect(rowOf(rows.characters, ids.eq).description).toBe("steady");
     expect(rowOf(rows.characters, ids.noFolder).description).toBe("gone");
     expect(rowOf(rows.characters, ids.malformed).description).toBe("junk");

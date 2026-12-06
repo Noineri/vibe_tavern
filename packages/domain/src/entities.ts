@@ -2201,7 +2201,6 @@ export interface ChatSummary {
   excludeSummarized: boolean;
   source: ChatSummarySource;
   sortOrder: number;
-  contentHash: string | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }

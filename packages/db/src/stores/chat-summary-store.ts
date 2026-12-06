@@ -15,7 +15,6 @@ export interface ChatSummary {
   excludeSummarized: boolean;
   source: 'manual' | 'auto';
   sortOrder: number;
-  contentHash: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,9 +54,8 @@ type ChatSummaryInsert = typeof chatSummaries.$inferInsert;
  * so the text a user saw before the move is byte-identical after it — the
  * reconcile pass copied the file text verbatim, newline included. A NULL
  * column (a legacy row the pass has not filled) reads as '' — the old
- * missing-file read. contentHash keeps the file-era semantics: sha256 of the
- * UTF-8 bytes of the STORED text, so stamps written before the move stay
- * comparable (the divergence audit reads them until SU-7/SU-8).
+ * missing-file read. SU-7/R: the file-era hash stamp is gone — the content
+ * column is the text's only canonical copy and nothing compares a stamp.
  */
 export class ChatSummaryStore {
   private readonly db: AppDb;
@@ -100,7 +98,6 @@ export class ChatSummaryStore {
     const id = this.idGen.next('chat_summary');
     const now = this.clock.now();
     const content = withStoredNewline(data.content ?? '');
-    const contentHash = hashStoredText(content);
 
     // SUM-3: new summaries land at the END of the branch's list until
     // manually reordered. sortOrder auto-increments past the current
@@ -128,7 +125,6 @@ export class ChatSummaryStore {
       excludeSummarized: (data.excludeSummarized ?? true) ? 1 : 0,
       source: data.source ?? 'manual',
       sortOrder,
-      contentHash,
       content,
       createdAt: now,
       updatedAt: now,
@@ -147,9 +143,7 @@ export class ChatSummaryStore {
     if (data.excludeSummarized !== undefined) values.excludeSummarized = data.excludeSummarized ? 1 : 0;
     if (data.sortOrder !== undefined) values.sortOrder = data.sortOrder;
     if (data.content !== undefined) {
-      const content = withStoredNewline(data.content);
-      values.content = content;
-      values.contentHash = hashStoredText(content);
+      values.content = withStoredNewline(data.content);
     }
 
     const [row] = await this.db.update(chatSummaries).set(values).where(eq(chatSummaries.id, id)).returning();
@@ -158,10 +152,9 @@ export class ChatSummaryStore {
   }
 
   async updateContent(id: string, text: string): Promise<void> {
-    const content = withStoredNewline(text);
     await this.db
       .update(chatSummaries)
-      .set({ content, contentHash: hashStoredText(content), updatedAt: this.clock.now() })
+      .set({ content: withStoredNewline(text), updatedAt: this.clock.now() })
       .where(eq(chatSummaries.id, id))
       .run();
   }
@@ -203,7 +196,6 @@ export class ChatSummaryStore {
       excludeSummarized: row.excludeSummarized === 1,
       source: row.source === 'auto' ? 'auto' : 'manual',
       sortOrder: row.sortOrder,
-      contentHash: row.contentHash,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -218,11 +210,6 @@ export class ChatSummaryStore {
  */
 function withStoredNewline(text: string): string {
   return text.endsWith('\n') ? text : `${text}\n`;
-}
-
-/** sha256 hex of the UTF-8 bytes of the stored text — the file-era contentHash rule. */
-function hashStoredText(text: string): string {
-  return new Bun.CryptoHasher('sha256').update(new TextEncoder().encode(text)).digest('hex');
 }
 
 function normalizeFrom(value: number): number {

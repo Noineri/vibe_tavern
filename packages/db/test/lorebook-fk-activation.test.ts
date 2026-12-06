@@ -33,7 +33,7 @@ async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "vt-lore-fkfix-"));
   const db = await createDb(join(dir, "test.db"));
   const store = new LorebookStore(db, { clock, idGenerator: idGen, content: null });
-  await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_X', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
+  await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_X', 'P', '', 0, '2026-01-01', '2026-01-01')`);
   await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_X', 'C', '2026-01-01', '2026-01-01')`);
   await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_Y', 'CY', '2026-01-01', '2026-01-01')`);
   await db.run(sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_X', 'char_X', 'branch_X', 'T', '2026-01-01', '2026-01-01')`);

@@ -28,7 +28,7 @@ import type { ChatSummaryRecord } from "../../api/types.js";
 describe("upsertSummary — archive list ordering", () => {
 	const base = (over: Partial<ChatSummaryRecord> = {}): ChatSummaryRecord => ({
 		id: "x", chatId: "c", branchId: "b", label: "L", content: "", summarizedFrom: 1, summarizedTo: 1,
-		includeInContext: true, excludeSummarized: true, source: "manual", sortOrder: 0, contentHash: null,
+		includeInContext: true, excludeSummarized: true, source: "manual", sortOrder: 0,
 		createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", ...over,
 	});
 

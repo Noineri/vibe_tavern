@@ -806,9 +806,8 @@ export class LorebookStore {
   }
 
   // SU-5/B: the dual-write helpers (syncFile / toFilePayload) are gone — the
-  // rows are the whole book, and the content_hash / has_file_on_disk stamps
-  // that tracked the mirror write are written by nothing (the columns drop in
-  // SU-7).
+  // rows are the whole book, and the mirror-write bookkeeping stamps are
+  // written by nothing (their columns drop in SU-7).
 
   // ─── Row mappers ───────────────────────────────────────────────────────────
 

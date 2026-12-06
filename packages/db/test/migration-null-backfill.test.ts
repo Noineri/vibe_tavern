@@ -23,9 +23,12 @@ import { createDb } from "../src/db-connection.js";
  *
  * The synthetic migrations folder mirrors the incident's exact shape: the
  * real squashed baseline (0000), a lore_entries rebuild (0001) that tightens
- * `content_hash` (nullable in the baseline) to `DEFAULT '' NOT NULL`, and a
- * trivial later migration (0002) that plays the role of 0060 — the simple
- * migration whose heal-stamp stranded the rebuild.
+ * a nullable column (the original incident tightened the lorebooks' retired
+ * mirror bookkeeping column; `scan_depth_override` stands in — nullable in
+ * the baseline, no default, untouched by the storage-unification column
+ * drops) to `DEFAULT 0 NOT NULL`, and a trivial later migration (0002) that
+ * plays the role of 0060 — the simple migration whose heal-stamp stranded
+ * the rebuild.
  */
 
 const W0 = 1_700_000_000_000;
@@ -33,18 +36,21 @@ const W1 = W0 + 1_000;
 const W2 = W1 + 1_000;
 const REBUILD_TAG = "0001_rebuild_lore_nulls";
 const MARKER_TAG = "0002_synthetic_marker";
+const TIGHTENED_COLUMN = "scan_depth_override";
 
 /** Derive the synthetic lore_entries rebuild from the real baseline: same
- *  columns, but `content_hash` tightened from nullable to DEFAULT '' NOT NULL.
- *  Derived at runtime (not copy-pasted) so the test tracks baseline drift. */
+ *  columns, but `scan_depth_override` tightened from nullable to
+ *  DEFAULT 0 NOT NULL. Derived at runtime (not copy-pasted) so the test
+ *  tracks baseline drift. */
 function deriveRebuildSql(baselineSql: string): string {
   const block = baselineSql.match(/CREATE TABLE `lore_entries` \(([\s\S]*?)\n\);/);
   if (!block) throw new Error("baseline lore_entries block not found");
   const body = block[1];
   const columns = [...body.matchAll(/^\t`(\w+)`/gm)].map((m) => m[1]);
   if (columns.length < 10) throw new Error(`unexpected baseline column count: ${columns.length}`);
-  if (!columns.includes("content_hash")) throw new Error("content_hash missing from baseline");
-  const rebuiltBody = body.replace("`content_hash` text", "`content_hash` text DEFAULT '' NOT NULL");
+  if (!columns.includes(TIGHTENED_COLUMN)) throw new Error(`${TIGHTENED_COLUMN} missing from baseline`);
+  const tightened = "`" + TIGHTENED_COLUMN + "` integer";
+  const rebuiltBody = body.replace(tightened, `${tightened} DEFAULT 0 NOT NULL`);
   const colList = columns.map((c) => "`" + c + "`").join(", ");
   return [
     "PRAGMA foreign_keys=OFF;",
@@ -104,12 +110,12 @@ function openRaw(dbPath: string): Database {
   return new Database(dbPath);
 }
 
-function contentHashInfo(dbPath: string): { notnull: number; nullCount: number; total: number } {
+function tightenedColumnInfo(dbPath: string): { notnull: number; nullCount: number; total: number } {
   const db = new Database(dbPath, { readonly: true });
   try {
     const col = (db.query("PRAGMA table_info(lore_entries)").all() as { name: string; notnull: number }[])
-      .find((c) => c.name === "content_hash");
-    const nullCount = (db.query("SELECT COUNT(*) as n FROM lore_entries WHERE content_hash IS NULL").get() as { n: number }).n;
+      .find((c) => c.name === TIGHTENED_COLUMN);
+    const nullCount = (db.query(`SELECT COUNT(*) as n FROM lore_entries WHERE ${TIGHTENED_COLUMN} IS NULL`).get() as { n: number }).n;
     const total = (db.query("SELECT COUNT(*) as n FROM lore_entries").get() as { n: number }).n;
     return { notnull: col ? Number(col.notnull) : -1, nullCount, total };
   } finally {
@@ -127,7 +133,7 @@ function stampCount(dbPath: string, hash: string): number {
 }
 
 /** Build a pre-rebuild DB (baseline schema only) holding one lorebook entry
- *  whose content_hash is NULL — the legacy-NULL state that kills the rebuild. */
+ *  whose tightened column is NULL — the legacy-NULL state that kills the rebuild. */
 /** Insert one lorebook + one entry with RAW SQL (the LorebookStore writes
  *  post-baseline columns that folderBase's baseline-only lorebooks lacks —
  *  raw keeps the fixture pinned to exactly the legacy shape under test). */
@@ -141,11 +147,11 @@ async function buildLegacyNullDb(dbPath: string, folders: SyntheticFolders): Pro
   raw.run(
     "INSERT INTO lore_entries (id, lorebook_id, title, created_at, updated_at) VALUES ('le1', 'lb1', 'legacy', '2026-09-04', '2026-09-04')",
   );
-  raw.run("UPDATE lore_entries SET content_hash = NULL");
+  raw.run(`UPDATE lore_entries SET ${TIGHTENED_COLUMN} = NULL`);
   raw.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   raw.close();
-  expect(contentHashInfo(dbPath).nullCount).toBe(1);
-  expect(contentHashInfo(dbPath).total).toBe(1);
+  expect(tightenedColumnInfo(dbPath).nullCount).toBe(1);
+  expect(tightenedColumnInfo(dbPath).total).toBe(1);
 }
 
 describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
@@ -158,8 +164,8 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
     // Without the pre-backfill this createDb throws NOT NULL constraint failed.
     const db = await createDb(dbPath, folders.folderFull);
 
-    // The rebuild applied: column tightened, legacy NULL backfilled to ''.
-    const info = contentHashInfo(dbPath);
+    // The rebuild applied: column tightened, legacy NULL backfilled to 0.
+    const info = tightenedColumnInfo(dbPath);
     expect(info.notnull).toBe(1);
     expect(info.nullCount).toBe(0);
     expect(info.total).toBe(1);
@@ -169,12 +175,12 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
 
     const probe = new Database(dbPath, { readonly: true });
     try {
-      const rows = probe.query("SELECT id, title, content_hash FROM lore_entries ORDER BY id").all() as Array<{
+      const rows = probe.query(`SELECT id, title, ${TIGHTENED_COLUMN} FROM lore_entries ORDER BY id`).all() as Array<{
         id: string;
         title: string;
-        content_hash: string;
+        scan_depth_override: number;
       }>;
-      expect(rows).toEqual([{ id: "le1", title: "legacy", content_hash: "" }]);
+      expect(rows).toEqual([{ id: "le1", title: "legacy", scan_depth_override: 0 }]);
     } finally {
       probe.close();
     }
@@ -198,7 +204,7 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
     // the gap-repair must close it. No throw, data preserved.
     const db = await createDb(dbPath, folders.folderFull);
 
-    const info = contentHashInfo(dbPath);
+    const info = tightenedColumnInfo(dbPath);
     expect(info.notnull).toBe(1);
     expect(info.nullCount).toBe(0);
     expect(info.total).toBe(1); // the entry survived the repair
@@ -207,12 +213,12 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
     db.$client.close();
     const probe = new Database(dbPath, { readonly: true });
     try {
-      const rows = probe.query("SELECT id, title, content_hash FROM lore_entries ORDER BY id").all() as Array<{
+      const rows = probe.query(`SELECT id, title, ${TIGHTENED_COLUMN} FROM lore_entries ORDER BY id`).all() as Array<{
         id: string;
         title: string;
-        content_hash: string;
+        scan_depth_override: number;
       }>;
-      expect(rows).toEqual([{ id: "le1", title: "legacy", content_hash: "" }]);
+      expect(rows).toEqual([{ id: "le1", title: "legacy", scan_depth_override: 0 }]);
     } finally {
       probe.close();
     }
@@ -233,7 +239,7 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
     raw.run(
       "INSERT INTO lore_entries (id, lorebook_id, title, created_at, updated_at) VALUES ('le2', 'lb2', 'healthy', '2026-09-04', '2026-09-04')",
     );
-    raw.run("UPDATE lore_entries SET content_hash = 'keepme'");
+    raw.run(`UPDATE lore_entries SET ${TIGHTENED_COLUMN} = 7`);
     raw.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     raw.close();
     expect(stampCount(dbPath, folders.rebuildHash)).toBe(1);
@@ -245,9 +251,9 @@ describe("createDb rebuild NULL pre-repair + gap-repair (0059 class)", () => {
     again.$client.close();
 
     const probe = new Database(dbPath, { readonly: true });
-    const kept = probe.query("SELECT content_hash FROM lore_entries WHERE title = 'healthy'").get() as { content_hash: string };
+    const kept = probe.query(`SELECT ${TIGHTENED_COLUMN} FROM lore_entries WHERE title = 'healthy'`).get() as { scan_depth_override: number };
     probe.close();
-    expect(kept.content_hash).toBe("keepme");
+    expect(kept.scan_depth_override).toBe(7);
     expect(stampCount(dbPath, folders.rebuildHash)).toBe(1);
   });
 });

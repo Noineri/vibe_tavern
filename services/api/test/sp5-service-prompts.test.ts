@@ -90,7 +90,7 @@ describe("SP-5 coauthor base honors profile", () => {
 
     // Annotated against the REAL loaders seam; rows are the standing complete
     // row builders (the old erased literals were partial AND carried
-    // nonexistent members — hasFileOnDisk / avatarCrop — nothing reads them;
+    // two nonexistent members that were never columns — nothing reads them;
     // assembleCoauthorPrompt reads only chat.coauthorModuleId/activeBranchId
     // and character.id). promptService is a strict double: the coauthor base
     // path never reads it.

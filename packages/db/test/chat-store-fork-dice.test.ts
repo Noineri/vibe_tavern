@@ -85,7 +85,7 @@ describe("ChatStore.forkBranch — bound Dice clone (DICE-B12)", () => {
 		}).run();
 		db.insert(schema.personas).values({
 			id: "persona_1", name: "Player", description: "",
-			defaultForNewChats: 0, hasFileOnDisk: 0,
+			defaultForNewChats: 0,
 			createdAt: FIXED_NOW, updatedAt: FIXED_NOW,
 		}).run();
 		db.insert(schema.chats).values({

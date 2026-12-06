@@ -14,7 +14,10 @@
  *                    non-degenerate content; there is no DB copy to compare).
  *                    For characters, null and the empty string are the same
  *                    content: the row stores '' where the reader answers null.
- *   `differs`      — both sides present, content disagrees.
+ *   `differs`      — both sides present, content disagrees (for mirrors: a
+ *                    readable mirror is still on disk — nothing compares a
+ *                    mirror anymore, so any present one is a leftover the
+ *                    file-move pass retires).
  *   `file-missing` — the row exists, the file copy does not.
  *   `malformed`    — the file copy is present but the app's own reader fails
  *                    on it (or returns null for a present folder).
@@ -27,9 +30,11 @@
  * characters via `CharacterDirectoryRegistry` + `CharacterFolder.readVtfOverride`
  * + `mergeVtfContent`/`mapCharacterRow` (the store's exact read path), version
  * folders via `CharacterFolder.readEntriesAt` + `parseCharacterFolder`,
- * summaries via `ContentStore.readText`, mirrors via `readEntity`/`readEntityFile`
- * against the row's stamped `content_hash` (written by the app's own dual-write,
- * read here for the first time — information only, the DB wins for mirrors).
+ * summaries via `ContentStore.readText` against the row's `content` column
+ * (the text's only canonical copy since SU-6), mirrors via `readEntity`/
+ * `readEntityFile` presence alone — since SU-7/R nothing compares a mirror:
+ * the row is authoritative and every mirror still on disk is a leftover the
+ * file-move pass retires (information only, the DB wins for mirrors).
  *
  * Read-only, strictly: the DB is opened through a raw `bun:sqlite` READ-ONLY
  * connection wrapped in drizzle for typed selects — NEVER through `createDb`
@@ -60,7 +65,6 @@ import type { AppDb } from "./db-connection.js";
 import { ContentStore } from "./content-store.js";
 import {
 	createFileStore,
-	hashCanonicalJson,
 	STORAGE_FOLDERS,
 	type FileStore,
 	type StorageFolder,
@@ -224,7 +228,7 @@ async function auditInactiveVersions(db: AppDb, ctx: AuditContext, rec: EntityRe
 
 async function auditSummaries(db: AppDb, ctx: AuditContext, rec: EntityRecorder): Promise<number> {
 	const rows = await db
-		.select({ id: chatSummaries.id, contentHash: chatSummaries.contentHash })
+		.select({ id: chatSummaries.id, content: chatSummaries.content })
 		.from(chatSummaries)
 		.all();
 	for (const row of rows) {
@@ -236,22 +240,24 @@ async function auditSummaries(db: AppDb, ctx: AuditContext, rec: EntityRecorder)
 			rec.record((await ctx.fileStore.pathExists(path)) ? 'malformed' : 'file-missing', rel);
 			continue;
 		}
-		// The row's content_hash was stamped by the app's own writeText; a
-		// mismatch (or a null stamp) means the file moved since the store last
-		// wrote it. Reported as differs — the file is today's only text copy,
-		// so this flags external edits for the reconcile pass to honor.
-		rec.record(row.contentHash !== null && row.contentHash === ctx.content.hashText(text) ? 'equal' : 'differs', rel);
+		// The row's `content` column is the text's canonical copy since SU-6,
+		// and the comparison is the content itself: a leftover file that still
+		// matches the row reads equal, one that moved since the reconcile pass
+		// wrote the column (or a legacy row the pass has not filled) reads
+		// differs — flagged for the file-move pass to retire.
+		rec.record(row.content !== null && row.content === text ? 'equal' : 'differs', rel);
 	}
 	return rows.length;
 }
 
 /**
  * One mirrored store (personas / lorebooks / scripts / presets): the DB row is
- * authoritative and the file is a write-only mirror, so the comparison is
- * information only. `equal` = the file's canonical-JSON hash matches the row's
- * stamped `content_hash` (both written by the app's own dual-write);
- * `malformed` = the mirror file exists but the app's own reader cannot parse it;
- * `differs` covers everything else that is present but unverifiable/mismatched.
+ * authoritative and the file is a write-only mirror, so the classification is
+ * information only. Nothing compares the mirror anymore — the dual-write that
+ * stamped the comparable hash is gone — so presence decides: `malformed` = the
+ * mirror file exists but the app's own reader cannot parse it; `differs` = a
+ * present readable mirror, i.e. a leftover the file-move pass retires;
+ * `file-missing` = no mirror on disk (the steady state after the move).
  */
 async function auditMirrorStore(
 	db: AppDb,
@@ -262,7 +268,7 @@ async function auditMirrorStore(
 	leafName: string | null,
 ): Promise<number> {
 	const rows = await db
-		.select({ id: table.id, contentHash: table.contentHash })
+		.select({ id: table.id })
 		.from(table)
 		.all();
 	for (const row of rows) {
@@ -277,7 +283,7 @@ async function auditMirrorStore(
 			rec.record((await ctx.fileStore.pathExists(path)) ? 'malformed' : 'file-missing', rel);
 			continue;
 		}
-		rec.record(row.contentHash !== null && row.contentHash === hashCanonicalJson(data) ? 'equal' : 'differs', rel);
+		rec.record('differs', rel);
 	}
 	return rows.length;
 }

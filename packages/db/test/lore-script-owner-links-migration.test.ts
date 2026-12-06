@@ -219,8 +219,8 @@ async function buildPreMigrationFolder(): Promise<string> {
 async function seedPreMigrationDatabase(db: AppDb): Promise<void> {
   await db.run(`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('${CHAR_A}', 'Alice', '2026-01-01', '2026-01-01')`);
   await db.run(`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('${CHAR_B}', 'Bob', '2026-01-01', '2026-01-01')`);
-  await db.run(`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('${PERSONA_P}', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
-  await db.run(`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('${PERSONA_Q}', 'Q', '', 0, 0, '2026-01-01', '2026-01-01')`);
+  await db.run(`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('${PERSONA_P}', 'P', '', 0, '2026-01-01', '2026-01-01')`);
+  await db.run(`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('${PERSONA_Q}', 'Q', '', 0, '2026-01-01', '2026-01-01')`);
   await db.run(`INSERT INTO chats (id, character_id, persona_id, active_branch_id, title, created_at, updated_at) VALUES ('${CHAT_1}', '${CHAR_A}', '${PERSONA_P}', 'b1', 'T1', '2026-01-01', '2026-01-01')`);
   await db.run(`INSERT INTO chats (id, character_id, persona_id, active_branch_id, title, created_at, updated_at) VALUES ('${CHAT_2}', '${CHAR_B}', '${PERSONA_Q}', 'b2', 'T2', '2026-01-01', '2026-01-01')`);
   await db.run(`INSERT INTO chats (id, character_id, persona_id, active_branch_id, title, created_at, updated_at) VALUES ('${CHAT_3}', '${CHAR_A}', NULL, 'b3', 'T3', '2026-01-01', '2026-01-01')`);

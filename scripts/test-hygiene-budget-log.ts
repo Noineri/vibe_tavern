@@ -195,7 +195,7 @@
 	// with undefined now provided inert (peekPendingPresetName → null,
 	// persistCoauthorReview → no-op — observable-identical); sp5 loaders →
 	// the standing makeChatRow / makeCharacterRow rows (the erased character
-	// literal carried NONEXISTENT members hasFileOnDisk / avatarCrop —
+	// literal carried two NONEXISTENT members that were never columns —
 	// nothing reads them; assembleCoauthorPrompt reads only
 	// chat.coauthorModuleId/activeBranchId and character.id) and its
 	// promptService → strictTestDouble (grep-proven unread), chatId →

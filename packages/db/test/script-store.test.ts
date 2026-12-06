@@ -23,7 +23,7 @@ async function setup(clock: StoreClock = fixedClock) {
 	// FK parents (scripts reference characters + personas; the chat FK is
 	// exercised by the setScope chat transition).
 	await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_1', 'C', '2026-01-01', '2026-01-01')`);
-	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_9', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
+	await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_9', 'P', '', 0, '2026-01-01', '2026-01-01')`);
 	await db.run(sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_x', 'char_1', 'branch_x', 'T', '2026-01-01', '2026-01-01')`);
 	return { dataRoot, store, db, content };
 }
@@ -415,18 +415,14 @@ describe("ScriptStore content parity (DICE-B2, DB-only since SU-5/A)", () => {
 // ─── Storage Unification SU-5/A: no mirror writes ───────────────────────────
 //
 // The DB is the only store for script text. create/update/setScope/getById
-// write NO scripts/<id>.json, and the hash/flag stamps that tracked the
-// mirror write stay unset (the columns themselves drop in SU-7). Reads do
-// not change.
+// write NO scripts/<id>.json, and the mirror-write bookkeeping is stamped by
+// nothing (its columns drop in SU-7). Reads do not change.
 describe("ScriptStore storage-unification (SU-5/A): no mirror writes", () => {
-	test("create writes no mirror file and stamps nothing", async () => {
-		const { dataRoot, db, store } = await setup();
+	test("create writes no mirror file", async () => {
+		const { dataRoot, store } = await setup();
 		const s = await store.create({ name: "Fate", scopeType: "global", scriptKind: "dice" });
 
 		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${s.id}.json`)).exists()).toBe(false);
-		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, s.id)).get();
-		expect(row?.hasFileOnDisk).toBe(0);
-		expect(row?.contentHash).toBeNull();
 	});
 
 	test("update writes no mirror file", async () => {
@@ -439,9 +435,6 @@ describe("ScriptStore storage-unification (SU-5/A): no mirror writes", () => {
 		expect((await store.getById(id))?.name).toBe("Renamed");
 
 		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
-		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
-		expect(row?.hasFileOnDisk).toBe(0);
-		expect(row?.contentHash).toBeNull();
 	});
 
 	test("setScope writes no mirror file", async () => {
@@ -454,24 +447,21 @@ describe("ScriptStore storage-unification (SU-5/A): no mirror writes", () => {
 		expect((await store.getById(id))?.scopeType).toBe("global");
 
 		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
-		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
-		expect(row?.hasFileOnDisk).toBe(0);
-		expect(row?.contentHash).toBeNull();
 	});
 
-	test("getById on a row with has_file_on_disk=0 writes nothing", async () => {
+	test("getById on a seeded row writes nothing", async () => {
 		const { dataRoot, db, store } = await setup();
 		const id = "script_seed_lazy";
 		await db.run(sql`INSERT INTO scripts (id, name, created_at, updated_at)
 			VALUES (${id}, 'Seeded', '2026-01-01', '2026-01-01')`);
+		const rowBefore = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
 
 		const fetched = await store.getById(id);
 		expect(fetched?.name).toBe("Seeded");
 
 		expect(await Bun.file(join(dataRoot, STORAGE_FOLDERS.scripts, `${id}.json`)).exists()).toBe(false);
-		const row = await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get();
-		expect(row?.hasFileOnDisk).toBe(0);
-		expect(row?.contentHash).toBeNull();
+		// The read wrote nothing: the row is byte-stable across it.
+		expect(await db.select().from(scriptsTable).where(eq(scriptsTable.id, id)).get()).toEqual(rowBefore);
 	});
 });
 

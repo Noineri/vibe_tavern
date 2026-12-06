@@ -72,7 +72,7 @@ describe("LorebookStore.listLorebooksByScope", () => {
       content: null,
     });
     await db.run(sql`INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_arachnid', 'C', '2026-01-01', '2026-01-01')`);
-    await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, has_file_on_disk, created_at, updated_at) VALUES ('persona_1', 'P', '', 0, 0, '2026-01-01', '2026-01-01')`);
+    await db.run(sql`INSERT INTO personas (id, name, description, default_for_new_chats, created_at, updated_at) VALUES ('persona_1', 'P', '', 0, '2026-01-01', '2026-01-01')`);
     await db.run(sql`INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_1', 'char_arachnid', 'branch_1', 'T', '2026-01-01', '2026-01-01')`);
 
     // Regression pin (owner-reported 2026-09-09): the sidebar's Bound tab
@@ -1034,29 +1034,22 @@ describe("LorebookStore — storage-unification SU-5/B (no mirror writes)", () =
     return { dir, db, store };
   }
 
-  /** Raw-seed a book row so a write-path pin is isolated from
-   *  createLorebook's own red (has_file_on_disk defaults 0, content_hash NULL). */
+  /** Raw-seed a book row so a write-path pin is isolated from createLorebook's own behavior. */
   async function seedBook(db: AppDb, id: string): Promise<void> {
     await db.run(sql`INSERT INTO lorebooks (id, name, scope_type, created_at, updated_at)
       VALUES (${id}, 'Seeded', 'global', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`);
   }
 
-  async function rowStamps(db: AppDb, id: string) {
-    return db
-      .select({ h: lorebooksTable.hasFileOnDisk, ch: lorebooksTable.contentHash })
-      .from(lorebooksTable)
-      .where(eq(lorebooksTable.id, id))
-      .get();
+  /** Raw full-row dump — the witness that a read changed nothing. */
+  async function rowSnapshot(db: AppDb, id: string) {
+    return db.select().from(lorebooksTable).where(eq(lorebooksTable.id, id)).get();
   }
 
-  test("createLorebook writes no mirror file and stamps nothing", async () => {
-    const { dir, db, store } = await mkMirrorStore();
+  test("createLorebook writes no mirror file", async () => {
+    const { dir, store } = await mkMirrorStore();
     const created = await store.createLorebook({ name: "Solo", scopeType: "global" });
 
     expect(await Bun.file(join(dir, STORAGE_FOLDERS.lorebooks, `${created.id}.json`)).exists()).toBe(false);
-    const stamps = await rowStamps(db, created.id);
-    expect(stamps?.h).toBe(0);
-    expect(stamps?.ch).toBeNull();
   });
 
   test("updateLorebook writes no mirror file", async () => {
@@ -1068,9 +1061,6 @@ describe("LorebookStore — storage-unification SU-5/B (no mirror writes)", () =
     expect((await store.getLorebook(id))?.name).toBe("Renamed");
 
     expect(await Bun.file(join(dir, STORAGE_FOLDERS.lorebooks, `${id}.json`)).exists()).toBe(false);
-    const stamps = await rowStamps(db, id);
-    expect(stamps?.h).toBe(0);
-    expect(stamps?.ch).toBeNull();
   });
 
   test("entry writes and deletes write no mirror file", async () => {
@@ -1091,24 +1081,20 @@ describe("LorebookStore — storage-unification SU-5/B (no mirror writes)", () =
     await store.createEntry(id, { title: "Harbor", content: "Salt and rope." });
     await store.deleteAllEntries(id);
     expect(await Bun.file(mirrorPath).exists()).toBe(false);
-
-    const stamps = await rowStamps(db, id);
-    expect(stamps?.h).toBe(0);
-    expect(stamps?.ch).toBeNull();
   });
 
-  test("getLorebook on a row with has_file_on_disk=0 writes nothing", async () => {
+  test("getLorebook on a seeded row writes nothing", async () => {
     const { dir, db, store } = await mkMirrorStore();
     const id = "lorebook_seed_lazy";
     await seedBook(db, id);
+    const before = await rowSnapshot(db, id);
 
     const fetched = await store.getLorebook(id);
     expect(fetched?.name).toBe("Seeded");
 
     expect(await Bun.file(join(dir, STORAGE_FOLDERS.lorebooks, `${id}.json`)).exists()).toBe(false);
-    const stamps = await rowStamps(db, id);
-    expect(stamps?.h).toBe(0);
-    expect(stamps?.ch).toBeNull();
+    // The read wrote nothing: the row is byte-stable across it.
+    expect(await rowSnapshot(db, id)).toEqual(before);
   });
 
   test("applyCoauthorLoreDraft writes no mirror file", async () => {
@@ -1128,8 +1114,5 @@ describe("LorebookStore — storage-unification SU-5/B (no mirror writes)", () =
     expect((await store.getLorebook("lorebook_draft1"))?.name).toBe("World Lore");
 
     expect(await Bun.file(join(dir, STORAGE_FOLDERS.lorebooks, "lorebook_draft1.json")).exists()).toBe(false);
-    const stamps = await rowStamps(db, "lorebook_draft1");
-    expect(stamps?.h).toBe(0);
-    expect(stamps?.ch).toBeNull();
   });
 });
