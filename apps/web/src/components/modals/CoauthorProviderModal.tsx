@@ -98,7 +98,8 @@ export function CoauthorProviderModal({ isOpen, onClose, onOpenProviderModal }: 
   useEffect(() => {
     setForm(null);
     setBaseline(null);
-    if (!savedId || !savedPreset) return;
+    // An empty preset ID is valid for a custom connection.
+    if (!savedId || savedPreset === undefined) return;
     let cancelled = false;
     void loadCoauthorConnectionSettingsAction(savedId).then((row) => {
       if (cancelled) return;

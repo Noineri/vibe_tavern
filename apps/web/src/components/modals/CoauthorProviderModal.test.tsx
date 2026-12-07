@@ -160,6 +160,36 @@ describe("CoauthorProviderModal", () => {
     await waitFor(() => expect(view.baseElement.textContent).toContain("one-model"));
   });
 
+  it("opens the editor for custom connections with no preset, with or without a saved Co-Author model", async () => {
+    setBinding("builtin");
+    loadCoauthorConnectionSettingsAction.mockImplementation(async (id) =>
+      id === "custom" ? makeRow(id, "saved-model") : null);
+    const custom = wireProviderProfile({
+      id: "custom", name: "Custom connection", providerPreset: "", defaultModel: "default-model",
+      cachedModels: {
+        cachedAt: "2026-01-01T00:00:00.000Z",
+        models: [{ id: "saved-model", label: "Saved Co-Author model" }, { id: "default-model", label: "Profile default model" }],
+      },
+    });
+    useProviderDataStore.setState({ profiles: [
+      makeProfile("builtin", "Preset connection", { defaultModel: "tool-model" }),
+      custom,
+      { ...custom, id: "new-custom", name: "New custom connection" },
+    ] });
+    const view = renderModal();
+    await waitFor(() => expect(view.getByRole("button", { name: /Tool Model/ })).toBeTruthy());
+    const profileList = within(view.getByText("profiles_label").parentElement!);
+
+    fireEvent.pointerDown(profileList.getByText("Custom connection"));
+    await waitFor(() => expect(view.getByRole("button", { name: "Saved Co-Author model" })).toBeTruthy());
+    expect(view.getByText("sampler_basic_settings")).toBeTruthy();
+    expect(view.queryByText("loading")).toBeNull();
+
+    fireEvent.pointerDown(profileList.getByText("New custom connection"));
+    await waitFor(() => expect(view.getByRole("button", { name: "Profile default model" })).toBeTruthy());
+    expect(view.getByRole("button", { name: "coauthor.provider.use_for_coauthor" }).hasAttribute("disabled")).toBe(false);
+  });
+
   it("places ordered profiles first and keeps unordered profiles in RP order", async () => {
     setBinding("p1");
     useProviderDataStore.setState({
