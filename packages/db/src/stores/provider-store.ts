@@ -1,4 +1,4 @@
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS, resolveProviderAuthorization, type CoauthorTransport, type GenerationMode, type ProviderAuthorization, type StoredProviderProfileWithAuthorization, type ProviderProxyMode, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderGenerationFormat, type PhraseRepPen, type ThinkingMode } from '@vibe-tavern/domain';
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS, resolveProviderAuthorization, type CoauthorTransport, type GenerationMode, type OpenRouterModelPreferences, type ProviderAuthorization, type StoredProviderProfileWithAuthorization, type ProviderProxyMode, type ModelFavoriteScope, type ModelSettingsOverlay, type ProviderGenerationFormat, type PhraseRepPen, type ThinkingMode } from '@vibe-tavern/domain';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { ModelCapabilities } from '@vibe-tavern/domain';
 import { providerProfiles, cachedModels, providerModelFavorites, providerModelSettings } from '../db-schema.js';
@@ -6,6 +6,7 @@ import type { AppDb } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { mapCachedModelRow, type CachedModel } from './provider-cache-row.js';
 import { authorizationColumns, readAuthorization } from './provider-oauth-store.js';
+import { generateKeyRevision, parseOpenRouterModelPreferences, serializeOpenRouterModelPreferences, stripOpenRouterWarmingOptIn, updateProviderWithCredentialCheck } from './provider-openrouter-storage.js';
 
 export type { CachedModel } from './provider-cache-row.js';
 
@@ -19,7 +20,12 @@ function safeParseJson<T>(value: string | null | undefined): T {
 // ─── Return types ─────────────────────────────────────────────────────────────
 
 /** Store-level profile with non-secret authorization and the persisted RP list order. */
-export type ProviderProfile = StoredProviderProfileWithAuthorization & { sortOrder?: number };
+/** Store-level profile with non-secret authorization, persisted RP list order, and server-internal OpenRouter metadata. */
+export type ProviderProfile = StoredProviderProfileWithAuthorization & {
+  sortOrder?: number;
+  openRouterModelPreferences?: OpenRouterModelPreferences;
+  keyRevision?: string;
+};
 
 export interface FavoriteModel {
   id: string;
@@ -102,6 +108,8 @@ export interface CreateProviderData {
   tokenPadding?: number;
   /** Per-model binding toggle — when true, sampler/context edits route to a per-model overlay. */
   bindPerModel?: boolean;
+  /** Sparse per-model OpenRouter preferences; independent of bindPerModel and sampler overlays. */
+  openRouterModelPreferences?: OpenRouterModelPreferences;
   /** Model-list display prefs (MODEL_LIST_FILTERS) — pure UI, no backend logic. */
   modelFreeOnly?: boolean;
   modelGroupByOwner?: boolean;
@@ -187,6 +195,7 @@ export class ProviderStore {
         endpoint: data.endpoint,
         apiKey: data.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan ? null : (data.apiKey ?? null),
         ...authorizationColumns(resolveProviderAuthorization(data.authorization)),
+        keyRevision: generateKeyRevision(),
         defaultModel: data.defaultModel ?? null,
         contextBudget: data.contextBudget ?? PROVIDER_PROFILE_GENERATION_DEFAULTS.contextBudget,
         maxTokens: data.maxTokens ?? PROVIDER_PROFILE_GENERATION_DEFAULTS.maxTokens,
@@ -234,6 +243,7 @@ export class ProviderStore {
         pinContextBudget: data.pinContextBudget ?? PROVIDER_PROFILE_GENERATION_DEFAULTS.pinContextBudget,
         tokenPadding: data.tokenPadding ?? 0,
         bindPerModel: data.bindPerModel ?? false,
+        openRouterModelPreferencesJson: data.openRouterModelPreferences !== undefined ? serializeOpenRouterModelPreferences(data.openRouterModelPreferences) : '{}',
         modelFreeOnly: data.modelFreeOnly ?? false,
         modelGroupByOwner: data.modelGroupByOwner ?? false,
         proxyMode: data.proxyMode ?? 'inherit',
@@ -308,6 +318,7 @@ export class ProviderStore {
     if (data.pinContextBudget !== undefined) values.pinContextBudget = data.pinContextBudget;
     if (data.tokenPadding !== undefined) values.tokenPadding = data.tokenPadding;
     if (data.bindPerModel !== undefined) values.bindPerModel = data.bindPerModel;
+    if (data.openRouterModelPreferences !== undefined) values.openRouterModelPreferencesJson = serializeOpenRouterModelPreferences(data.openRouterModelPreferences);
     if (data.modelFreeOnly !== undefined) values.modelFreeOnly = data.modelFreeOnly;
     if (data.modelGroupByOwner !== undefined) values.modelGroupByOwner = data.modelGroupByOwner;
     if (data.proxyMode !== undefined) values.proxyMode = data.proxyMode;
@@ -316,13 +327,14 @@ export class ProviderStore {
     if (data.samplerSetId !== undefined) values.samplerSetId = data.samplerSetId ?? null;
     if (data.generationFormat !== undefined) values.generationFormatJson = data.generationFormat ? JSON.stringify(data.generationFormat) : '';
 
-    // A previously saved API key remains dormant during plan use, including across unrelated edits.
-    const apiKeyWrite = data.apiKey === undefined || data.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan
-      ? {}
-      : { apiKey: data.authorization ? data.apiKey : sql`CASE WHEN ${providerProfiles.authKind} = ${PROVIDER_AUTH_KIND.apiKey} THEN ${data.apiKey} ELSE ${providerProfiles.apiKey} END` };
+    // A previously saved API key remains dormant during plan use; rotate keyRevision only on real credential changes.
+    if (data.apiKey !== undefined || data.authorization !== undefined) {
+      return this.mapRow(updateProviderWithCredentialCheck(this.db, id, values, { apiKey: data.apiKey, authorization: data.authorization }));
+    }
+    // Fast path: no credential fields supplied, so keyRevision stays untouched.
     const [row] = await this.db
       .update(providerProfiles)
-      .set({ ...values, ...apiKeyWrite })
+      .set(values)
       .where(eq(providerProfiles.id, id))
       .returning();
 
@@ -398,6 +410,7 @@ export class ProviderStore {
         endpoint: original.endpoint,
         apiKey: original.authKind === PROVIDER_AUTH_KIND.apiKey ? original.apiKey : null,
         ...authorizationColumns(readAuthorization(original)),
+        keyRevision: generateKeyRevision(),
         defaultModel: original.defaultModel,
         contextBudget: original.contextBudget,
         maxTokens: original.maxTokens,
@@ -445,6 +458,7 @@ export class ProviderStore {
         pinContextBudget: original.pinContextBudget,
         tokenPadding: original.tokenPadding,
         bindPerModel: original.bindPerModel,
+        openRouterModelPreferencesJson: serializeOpenRouterModelPreferences(stripOpenRouterWarmingOptIn(parseOpenRouterModelPreferences(original.openRouterModelPreferencesJson))),
         modelFreeOnly: original.modelFreeOnly,
         modelGroupByOwner: original.modelGroupByOwner,
         proxyMode: original.proxyMode,
@@ -694,11 +708,13 @@ export class ProviderStore {
       endpoint: row.endpoint,
       apiKey: authorization.authKind === PROVIDER_AUTH_KIND.apiKey ? row.apiKey : null,
       authorization,
+      keyRevision: row.keyRevision || 'rev_legacy',
       defaultModel: row.defaultModel,
       contextBudget: row.contextBudget,
       pinContextBudget: row.pinContextBudget,
       tokenPadding: row.tokenPadding,
       bindPerModel: row.bindPerModel,
+      openRouterModelPreferences: parseOpenRouterModelPreferences(row.openRouterModelPreferencesJson),
       modelFreeOnly: row.modelFreeOnly,
       modelGroupByOwner: row.modelGroupByOwner,
       maxTokens: row.maxTokens,

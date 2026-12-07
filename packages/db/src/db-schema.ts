@@ -1124,6 +1124,8 @@ export const providerProfiles = sqliteTable('provider_profiles', {
   // Not foreign keys: signed-out, revoked, or foreign/restored bindings must keep their exact target.
   oauthAccountId: text('oauth_account_id'),
   oauthLinkId: text('oauth_link_id'),
+  // Server-only opaque credential revision for quota/free-counter isolation; never returned to clients.
+  keyRevision: text('key_revision').notNull().default('rev_legacy'),
   defaultModel: text('default_model'),
   contextBudget: integer('context_budget'),
   pinContextBudget: integer('pin_context_budget', { mode: 'boolean' }).notNull().default(false),
@@ -1133,6 +1135,9 @@ export const providerProfiles = sqliteTable('provider_profiles', {
   /** When true, sampler/context edits in the modal write to a per-model overlay
    *  (providerModelSettings) instead of the profile base. See resolveEffectiveSettings. */
   bindPerModel: integer('bind_per_model', { mode: 'boolean' }).notNull().default(false),
+  /** Sparse per-model OpenRouter preferences (route pin, explicit cache, warning, warming);
+   *  independent of bindPerModel and providerModelSettings sampler overlays. */
+  openRouterModelPreferencesJson: text('openrouter_model_preferences_json').notNull().default('{}'),
   // Model-list display prefs (MODEL_LIST_FILTERS). Pure UI — no backend logic reads these;
   // they round-trip to the selectors via the profile record.
   modelFreeOnly: integer('model_free_only', { mode: 'boolean' }).notNull().default(false),
