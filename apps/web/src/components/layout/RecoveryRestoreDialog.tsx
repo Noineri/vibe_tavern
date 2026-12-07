@@ -1,0 +1,339 @@
+/**
+ * The restore dialog (SU-11/C2 — owner-approved copy of 2026-12-07): the
+ * second step behind the recovery screen's restore-from-a-backup button.
+ * The server side is SU-11/B1/B2 (the list, the guarded restore, the exit
+ * for restart); this dialog is its UI. A restore is the heaviest thing the
+ * recovery screen can do: nothing here may be a surprise after the click —
+ * the list says what each archive holds BEFORE the choice, and the
+ * confirmation names the consequences, including the easy-to-miss one: a
+ * restore saves the data but does not guarantee that THIS version of the
+ * app starts.
+ *
+ * fork #1 of provider-helper-setup's dual-mode overlay shell (one
+ * `overlayBody` on the shared ScrollArea lane, `<BottomSheet>` on a phone and
+ * `<Modal>` + `modalPanelCls` on a desktop — the body is one element rendered
+ * into either shell). Deviations from the exemplar, all deliberate: the
+ * subtitle lives INSIDE the scroll region (it is part of the one shared
+ * body, not the exemplar's screen-reader-only description); a pinned footer
+ * sits below the scroll region (the modal-helpers.ts sanctioned
+ * pinned-footer shape — the exemplar scrolls its buttons away); and the
+ * confirmation is the DestructiveConfirmModal stacked above the shell (the
+ * StoryCardDialog idiom — the restore REPLACES the data, so the destructive
+ * canon owns the choice).
+ *
+ * One state machine: loading → list | empty | listFailed → confirm →
+ * staging → done | failed. The failed state's back button RE-READS the list
+ * (the server may have archived something new). Every closing gesture (the
+ * shells' Escape, backdrop, swipe) is ignored while the archive is being
+ * checked and after it is staged — there is nothing to go back to: the app
+ * is about to close. The component draws only: it decides nothing about the
+ * server — the list and the staging go through the recovery seam's
+ * discriminated results, and the status (the update's copy by name and the
+ * action token) arrives through props.
+ */
+
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
+import { fetchRecoveryBackups, stageRecoveryRestore } from "../../api/recovery-api.js";
+import { useIsMobile } from "../../hooks/use-mobile.js";
+import { useT } from "../../i18n/context.js";
+import { getLocale } from "../../i18n/locale-helpers.js";
+import { cn } from "../../lib/cn.js";
+import { formatBytes } from "../../lib/format-bytes.js";
+import { BottomSheet } from "../shared/BottomSheet.js";
+import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";
+import { Icons } from "../shared/icons.js";
+import { Modal } from "../shared/Modal.js";
+import { modalPanelCls } from "../shared/modal-helpers.js";
+import { ScrollArea } from "../shared/scroll-area.js";
+
+type Archive = RecoveryBackupsResponse["backups"][number];
+
+export interface RecoveryRestoreDialogProps {
+	readonly open: boolean;
+	readonly onClose: () => void;
+	/** The recovery status: the update's copy (`failure.restorePointPath`) and the action token. */
+	readonly recovery: RecoveryStatusResponse["recovery"];
+}
+
+/**
+ * The dialog's phases, in flow order. `list` and `confirm` both show the
+ * rows (the confirmation stacks above them); `staging`/`done` are the
+ * unclosable end states.
+ */
+type Phase =
+	| { readonly kind: "loading" }
+	| { readonly kind: "list" }
+	| { readonly kind: "empty" }
+	| { readonly kind: "listFailed" }
+	| { readonly kind: "confirm" }
+	| { readonly kind: "staging" }
+	| { readonly kind: "done" }
+	| { readonly kind: "failed"; readonly message: string | null };
+
+/** Static literals only — never a dynamic key (i18n extraction). */
+const IDENTITY_KEYS = {
+	updatePoint: "recovery_backup_update_point",
+	preRestore: "recovery_backup_pre_restore",
+} as const;
+
+const CONTENT_KEYS = {
+	full: "recovery_backup_full",
+	dbOnly: "recovery_backup_db_only",
+	unknown: "recovery_backup_unknown_content",
+} as const;
+
+/** The modal footer pair (AvatarCropModal canon): cancel / confirm. */
+const CANCEL_CLS =
+	"h-[37px] cursor-pointer rounded-md bg-transparent py-0 px-4 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 transition-all hover:text-t1";
+const CONFIRM_CLS =
+	"h-[37px] cursor-pointer rounded-md bg-accent py-0 px-[21px] font-ui text-[calc(var(--ui-fs)-2px)] font-medium text-on-accent transition-all hover:brightness-110 disabled:opacity-50";
+
+/** The archive's own NAME from the status's restore-point path — the path's
+ * last segment. The server builds the path with `join` onto the data dir, so
+ * both separators occur on the wire. */
+function archiveNameOfRestorePoint(path: string): string {
+	const segments = path.split(/[\\/]/);
+	return segments[segments.length - 1] ?? "";
+}
+
+/**
+ * What a row says about its content, by the facts the list and the status
+ * give — the approved rules in their order of precedence: the update's own
+ * copy wins BY NAME (the wire kind cannot tell it apart), then a pre-restore
+ * copy by kind, then the automatic backups (database alone, without
+ * pictures), and anything else is checked only when chosen.
+ */
+function rowIdentity(
+	archive: Archive,
+	restorePointName: string | null,
+): { readonly identityKey: keyof typeof IDENTITY_KEYS | null; readonly contentKey: keyof typeof CONTENT_KEYS } {
+	if (restorePointName !== null && archive.name === restorePointName) {
+		return { identityKey: "updatePoint", contentKey: "full" };
+	}
+	if (archive.kind === "pre-restore") return { identityKey: "preRestore", contentKey: "full" };
+	if (archive.kind === "auto-backup") return { identityKey: null, contentKey: "dbOnly" };
+	return { identityKey: null, contentKey: "unknown" };
+}
+
+/** The row's date and time in the user's locale — a bad timestamp shows raw,
+ * never "Invalid Date" (formatTraceTimestamp's fallback). */
+function formatArchiveDate(iso: string): string {
+	const date = new Date(iso);
+	return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(getLocale());
+}
+
+export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryRestoreDialogProps) {
+	const { t } = useT();
+	const mobile = useIsMobile();
+	const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+	const [backups, setBackups] = useState<readonly Archive[]>([]);
+	const [chosenName, setChosenName] = useState<string | null>(null);
+	// Only the LATEST load may paint: a slow answer from a closed dialog must
+	// never overwrite a reopened one's fresh list.
+	const loadSeq = useRef(0);
+
+	const restorePointPath = recovery.failure.restorePointPath;
+	const restorePointName = restorePointPath === null ? null : archiveNameOfRestorePoint(restorePointPath);
+
+	const loadList = useCallback(async () => {
+		const seq = ++loadSeq.current;
+		setPhase({ kind: "loading" });
+		const result = await fetchRecoveryBackups();
+		if (seq !== loadSeq.current) return;
+		if (result.kind === "refused") {
+			setPhase({ kind: "listFailed" });
+			return;
+		}
+		setBackups(result.backups);
+		if (result.backups.length === 0) {
+			setPhase({ kind: "empty" });
+			return;
+		}
+		// The update's own copy is the one chosen by default; otherwise the
+		// restore button waits.
+		const updateCopy =
+			restorePointName === null ? undefined : result.backups.find((archive) => archive.name === restorePointName);
+		setChosenName(updateCopy?.name ?? null);
+		setPhase({ kind: "list" });
+	}, [restorePointName]);
+
+	// Fresh list on every open — archives can appear while the dialog was shut.
+	useEffect(() => {
+		if (open) void loadList();
+	}, [open, loadList]);
+
+	const chosen = chosenName === null ? undefined : backups.find((archive) => archive.name === chosenName);
+
+	const confirmRestore = (): void => {
+		if (chosen === undefined) return;
+		const name = chosen.name;
+		setPhase({ kind: "staging" });
+		void stageRecoveryRestore(recovery.actionToken, name).then((result) => {
+			if (result.kind === "staged") {
+				setPhase({ kind: "done" });
+			} else {
+				setPhase({ kind: "failed", message: result.message });
+			}
+		});
+	};
+
+	// Nothing to go back to once the staging started or completed: the app is
+	// about to close. Every closing gesture routes through here (and the
+	// sheet's `dirty` snaps its swipe back instead of animating a close).
+	const locked = phase.kind === "staging" || phase.kind === "done";
+	const requestClose = (): void => {
+		if (locked) return;
+		onClose();
+	};
+
+	const rows = backups.map((archive) => {
+		const identity = rowIdentity(archive, restorePointName);
+		const chosenRow = chosenName === archive.name;
+		return (
+			<button
+				type="button"
+				key={archive.name}
+				role="radio"
+				aria-checked={chosenRow}
+				onClick={() => setChosenName(archive.name)}
+				// The full row is the target (a phone's thumb); title and details wrap, never truncate.
+				className="flex min-h-11 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-1px)] text-t2 transition-colors hover:bg-s2 active:bg-s3"
+			>
+				<span className="flex w-5 shrink-0 justify-center text-accent-t">{chosenRow && <Icons.Check />}</span>
+				<span className="flex min-w-0 flex-col gap-0.5">
+					{identity.identityKey !== null && (
+						<span className="font-medium text-t1">{t(IDENTITY_KEYS[identity.identityKey])}</span>
+					)}
+					<span>
+						{formatArchiveDate(archive.modifiedAt)}
+						{" · "}
+						{formatBytes(archive.size)}
+					</span>
+					<span className="text-[calc(var(--ui-fs)-2px)] text-t3">{t(CONTENT_KEYS[identity.contentKey])}</span>
+				</span>
+			</button>
+		);
+	});
+
+	let phaseBody: ReactNode;
+	switch (phase.kind) {
+		case "loading":
+			phaseBody = <p role="status">{t("recovery_restore_list_loading")}</p>;
+			break;
+		case "empty":
+			phaseBody = <p role="status">{t("recovery_restore_list_empty")}</p>;
+			break;
+		case "listFailed":
+			phaseBody = <p role="status">{t("recovery_restore_list_failed")}</p>;
+			break;
+		case "staging":
+			phaseBody = <p role="status">{t("recovery_staging")}</p>;
+			break;
+		case "done":
+			phaseBody = (
+				<>
+					<p className="font-medium text-t1">{t("recovery_done_title")}</p>
+					<p>{t("recovery_done_body")}</p>
+				</>
+			);
+			break;
+		case "failed":
+			phaseBody = (
+				<>
+					<p className="font-medium text-t1">{t("recovery_failed_title")}</p>
+					<p>{t("recovery_failed_body", { reason: phase.message ?? t("recovery_cause_unknown") })}</p>
+				</>
+			);
+			break;
+		default:
+			phaseBody = (
+				<div role="radiogroup" aria-label={t("recovery_restore_dialog_subtitle")}>
+					{rows}
+				</div>
+			);
+	}
+
+	// ONE body for both shells: the subtitle (the dialog's purpose) and the phase's content on the shared scroll lane.
+	const overlayBody = (
+		<ScrollArea
+			scrollbarSize="thin"
+			className={mobile ? "max-h-[50vh]" : "max-h-[60dvh]"}
+			contentClassName={mobile ? "px-4 pb-2 pt-1" : "p-4 sm:p-5"}
+			viewportProps={mobile ? { className: "overscroll-contain" } : undefined}
+		>
+			<div className="flex flex-col gap-2 font-ui text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t2">
+				<p className="text-[calc(var(--ui-fs)-2px)] text-t3">{t("recovery_restore_dialog_subtitle")}</p>
+				{phaseBody}
+			</div>
+		</ScrollArea>
+	);
+
+	// Pinned below the scroll region: Cancel, or Cancel + the waiting
+	// Restore (recovery_restore_choose); the failed state's single button
+	// re-reads the list; no footer at all while checking or done (nothing is
+	// clickable).
+	const footer =
+		locked ? null : (
+			<div className="flex flex-wrap items-center justify-end gap-2.5 px-4 pb-4 sm:px-5 sm:pb-5">
+				{phase.kind === "failed" ? (
+					<button type="button" className={CANCEL_CLS} onClick={() => void loadList()}>
+						{t("back")}
+					</button>
+				) : (
+					<>
+						<button type="button" className={CANCEL_CLS} onClick={onClose}>
+							{t("cancel")}
+						</button>
+						{(phase.kind === "list" || phase.kind === "confirm") && (
+							<button
+								type="button"
+								className={CONFIRM_CLS}
+								disabled={chosenName === null}
+								onClick={() => setPhase({ kind: "confirm" })}
+							>
+								{t("recovery_restore_choose")}
+							</button>
+						)}
+					</>
+				)}
+			</div>
+		);
+
+	if (!open) return null;
+
+	const shell = mobile ? (
+		<BottomSheet open onClose={requestClose} title={t("recovery_restore_dialog_title")} dirty={locked}>
+			{overlayBody}
+			{footer}
+		</BottomSheet>
+	) : (
+		<Modal
+			open
+			onClose={requestClose}
+			title={t("recovery_restore_dialog_title")}
+			description={t("recovery_restore_dialog_subtitle")}
+		>
+			<div className={cn(modalPanelCls, "flex w-[min(560px,calc(100vw-32px))] flex-col")}>
+				<h2 className="px-5 pt-4 font-ui font-semibold text-t1">{t("recovery_restore_dialog_title")}</h2>
+				{overlayBody}
+				{footer}
+			</div>
+		</Modal>
+	);
+
+	return (
+		<>
+			{shell}
+			{phase.kind === "confirm" && chosen !== undefined && (
+				<DestructiveConfirmModal
+					title={t("recovery_confirm_title", { date: formatArchiveDate(chosen.modifiedAt) })}
+					body={t("recovery_confirm_body")}
+					confirmLabel={t("recovery_restore_choose")}
+					onConfirm={confirmRestore}
+					onCancel={() => setPhase({ kind: "list" })}
+				/>
+			)}
+		</>
+	);
+}

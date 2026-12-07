@@ -1,0 +1,586 @@
+/**
+ * RecoveryRestoreDialog tests (SU-11/C2): pins the restore dialog's approved
+ * flow against the real seam (the fetch boundary is mocked, everything under
+ * it — client.js's apiFetch, recovery-api.js, the dialog — runs real):
+ *   - the loading line while the list is in flight;
+ *   - the list in the server's order, each row with its date (the user's
+ *     locale), size and content line — one row per content rule (the
+ *     update's own copy by name, a pre-restore copy by kind, an auto-backup,
+ *     anything else);
+ *   - the update's own copy chosen by default and nothing chosen without it;
+ *   - the Restore button disabled until a row is chosen;
+ *   - Cancel and Escape close it (Escape is the control that proves the
+ *     dispatch works under happy-dom — the locked counterparts below lean on
+ *     it);
+ *   - the DestructiveConfirmModal confirmation carries the chosen row's date
+ *     in its title and the approved five-sentence body; Cancel returns to the
+ *     list without re-reading it;
+ *   - confirming stages exactly once with the chosen name and shows the busy
+ *     line with nothing clickable; the dialog cannot be closed while the
+ *     archive is checked or after it is staged;
+ *   - 200 → the done notice with no buttons; a refusal → the failed notice
+ *     with the server's message (the cause-unknown text when the server
+ *     names none) and the back button returning to a RE-READ list;
+ *   - an empty list and a failed list show their one line;
+ *   - the dual-mode shell: the canon Modal panel on desktop, the BottomSheet
+ *     with the same body on a phone (the flippable useIsMobile mock — the
+ *     character-filter-picker pattern; a DOM test cannot drive real viewports).
+ *
+ * i18n: the shared co-load seam with the dialog keys registered for
+ * interpolation — the rendered strings are the bundled EN templates (the
+ * owner-approved copy), everything else echoes raw keys.
+ */
+
+// hygiene:allow-abs-path-inputs — the fixtures QUOTE absolute paths as input
+// data (the status's restorePointPath is a data-dir-joined path on the wire,
+// Windows-separators included); the dialog string-compares the last segment,
+// it never opens them.
+
+import { afterAll, afterEach, describe, expect, it, jest, mock } from "bun:test";
+
+
+const { useDomEnv } = await import("../../../test/dom-env.js");
+useDomEnv();
+
+const { installI18nContextSeam } = await import("../../../test/i18n-context-seam.js");
+installI18nContextSeam({
+	interpolateKeys: [
+		"recovery_restore_dialog_title",
+		"recovery_restore_dialog_subtitle",
+		"recovery_backup_update_point",
+		"recovery_backup_pre_restore",
+		"recovery_backup_full",
+		"recovery_backup_db_only",
+		"recovery_backup_unknown_content",
+		"recovery_restore_list_loading",
+		"recovery_restore_list_empty",
+		"recovery_restore_list_failed",
+		"recovery_restore_choose",
+		"recovery_confirm_title",
+		"recovery_confirm_body",
+		"recovery_staging",
+		"recovery_done_title",
+		"recovery_done_body",
+		"recovery_failed_title",
+		"recovery_failed_body",
+		// Reused pre-existing keys the dialog renders.
+		"cancel",
+		"back",
+		"recovery_cause_unknown",
+	],
+});
+
+// The phone/desktop split — the flippable useIsMobile mock (the
+// character-filter-picker / message-ai-editor-controls pattern). Loads BEFORE
+// the component import so the dialog's shells resolve the mocked hook.
+const realMobileHook = await import("../../hooks/use-mobile.js");
+let __isMobile = false;
+mock.module("../../hooks/use-mobile.js", () => ({
+	...realMobileHook,
+	useIsMobile: () => __isMobile,
+}));
+
+// RTL loads AFTER the DOM registration (see the dom-env contract).
+const { render, fireEvent, act, waitFor, within } = await import("@testing-library/react");
+const { RecoveryRestoreDialog } = await import("./RecoveryRestoreDialog.js");
+const { formatBytes } = await import("../../lib/format-bytes.js");
+
+import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
+
+type RecoveryInfo = RecoveryStatusResponse["recovery"];
+type FailureInfo = RecoveryInfo["failure"];
+type Archive = RecoveryBackupsResponse["backups"][number];
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+const UPDATE_POINT_NAME = "pre-unification-restore-point.vtbackup";
+/** The status's restorePointPath (the real server joins it onto the data dir — absolute on Windows; the LAST SEGMENT is the contract). */
+const RESTORE_POINT_PATH = "C:\\vt\\data\\backups\\pre-unification-restore-point.vtbackup";
+const FULL_SIZE = 314572800;
+const DB_SIZE = 1572864;
+
+function makeFailure(overrides: Partial<FailureInfo> = {}): FailureInfo {
+	return {
+		stage: "boot",
+		storageUpdate: "approved",
+		storeOpened: true,
+		restorePointPath: RESTORE_POINT_PATH,
+		reason: "the update stopped halfway: EIO",
+		errorName: "Error",
+		cause: "unknown",
+		...overrides,
+	};
+}
+
+function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
+	return {
+		failure: makeFailure(),
+		appVersion: "1.2.3",
+		bootStartedAt: "2026-12-07T10:00:00.000Z",
+		actionToken: "token-abc",
+		lastRestore: null,
+		...overrides,
+	};
+}
+
+function makeArchive(name: string, kind: Archive["kind"], modifiedAt: string, size: number): Archive {
+	return { name, size, modifiedAt, kind };
+}
+
+const UPDATE_POINT = makeArchive(UPDATE_POINT_NAME, "other", "2026-12-07T09:00:00.000Z", FULL_SIZE);
+const PRE_RESTORE = makeArchive("pre-restore-20261206-120000.vtbackup", "pre-restore", "2026-12-06T12:00:00.000Z", FULL_SIZE);
+const AUTO_BACKUP = makeArchive("auto-backup-20261205-090000.vtbackup", "auto-backup", "2026-12-05T09:00:00.000Z", DB_SIZE);
+const OTHER = makeArchive("manual-backup-20261204.vtbackup", "other", "2026-12-04T09:00:00.000Z", DB_SIZE);
+const LATER_ARCHIVE = makeArchive("auto-backup-20261208-090000.vtbackup", "auto-backup", "2026-12-08T09:00:00.000Z", DB_SIZE);
+
+/** The row's date the way the dialog must show it — the same locale call the dialog makes (no timezone-dependent literal). */
+function dateOf(archive: Archive): string {
+	return new Date(archive.modifiedAt).toLocaleString("en");
+}
+
+// The bundled EN templates the seam renders (the owner-approved copy).
+const COPY = {
+	title: "Restore from a backup",
+	subtitle: "Choose a backup. Your data returns to the moment it was made.",
+	identityUpdatePoint: "The copy made before this update",
+	identityPreRestore: "A copy made before a restore",
+	contentFull: "Everything: the database and the pictures",
+	contentDbOnly: "Database only: characters, chats, settings. Pictures stay as they are.",
+	contentUnknown: "What it holds is checked when it is chosen",
+	loading: "Loading the list of backups…",
+	empty: "There is no backup in the backups folder.",
+	listFailed: "The list of backups could not be read. Close this window and try again.",
+	restoreChoose: "Restore",
+	staging: "Checking the backup… This can take a couple of minutes.",
+	doneTitle: "Done",
+	doneBody: "The app will close — start it again and it will bring your data back from the backup.",
+	failedTitle: "It did not work",
+	causeUnknown: "a technical error occurred",
+	confirmTitle: (date: string): string => `Restore the data from the backup of ${date}?`,
+	cancel: "Cancel",
+	back: "← Back",
+} as const;
+
+const CONFIRM_BODY =
+	"Your data returns to the state it was in when this backup was made. Everything you did after that will not appear in the app. The current data is not deleted — it moves into the backups folder inside the data folder. This does not guarantee that the current version will start: if the error repeats, this screen returns — then use the previous version of the app. After the restore the app closes — start it again.";
+
+// ── Fetch harness (the recovery-api.test.ts mockFetch pattern) ───────────────
+
+const originalFetch = globalThis.fetch;
+
+type FetchImplementation = (
+	input: Parameters<typeof fetch>[0],
+	init?: Parameters<typeof fetch>[1],
+) => ReturnType<typeof fetch>;
+
+function mockFetch(implementation: FetchImplementation): typeof fetch {
+	return Object.assign(mock<FetchImplementation>(implementation), {
+		preconnect: originalFetch.preconnect,
+	});
+}
+
+afterEach(() => {
+	globalThis.fetch = originalFetch;
+	jest.restoreAllMocks();
+	__isMobile = false;
+});
+
+afterAll(() => {
+	globalThis.fetch = originalFetch;
+});
+
+function jsonResponse(body: unknown, status: number): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+function listResponse(backups: Archive[], status = 200): Response {
+	return jsonResponse({ backups }, status);
+}
+
+// ── Render helpers ───────────────────────────────────────────────────────────
+
+type View = ReturnType<typeof render>;
+
+function renderDialog(recovery: RecoveryInfo, onClose: () => void = () => {}) {
+	return render(<RecoveryRestoreDialog open onClose={onClose} recovery={recovery} />);
+}
+
+/** The dialog portals to document.body — every text assertion reads the body, never view.container. */
+function bodyText(): string {
+	return document.body.textContent ?? "";
+}
+
+function radioRows(view: View): HTMLElement[] {
+	return view.getAllByRole("radio") as HTMLElement[];
+}
+
+/** All dialogs Radix has mounted (the main shell and, when open, the confirm modal). */
+function dialogs(): HTMLElement[] {
+	return [...document.querySelectorAll<HTMLElement>("[role='dialog']")];
+}
+
+/** The DestructiveConfirmModal's dialog — found by its title (the only dialog carrying the confirm copy). */
+function confirmDialog(date: string): HTMLElement {
+	const el = dialogs().find((node) => node.textContent?.includes(COPY.confirmTitle(date)));
+	if (el === undefined) throw new Error("the confirmation dialog is not open");
+	return el;
+}
+
+/** Renders the dialog and waits until the list phase settles: rows when the list has them, the empty line when not. */
+async function openAtList(
+	recovery: RecoveryInfo,
+	backups: Archive[],
+	onClose: () => void = () => {},
+): Promise<View> {
+	globalThis.fetch = mockFetch(async (input) => {
+		const url = String(input);
+		if (url.endsWith("/api/recovery/backups")) return listResponse(backups);
+		throw new TypeError(`unexpected fetch in this test: ${url}`);
+	});
+	const view = renderDialog(recovery, onClose);
+	if (backups.length === 0) {
+		await waitFor(() => expect(bodyText()).toContain(COPY.empty));
+	} else {
+		await waitFor(() => expect(view.getAllByRole("radio").length).toBe(backups.length));
+	}
+	return view;
+}
+
+// ── The list ─────────────────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog the restore list", () => {
+	it("shows the loading line while the list is in flight, then the rows", async () => {
+		let releaseList!: () => void;
+		const parked = new Promise<Response>((resolve) => {
+			releaseList = () => resolve(listResponse([UPDATE_POINT]));
+		});
+		globalThis.fetch = mockFetch(async () => parked);
+
+		const view = renderDialog(makeRecovery());
+
+		expect(bodyText()).toContain(COPY.loading);
+
+		await act(async () => {
+			releaseList();
+			await parked;
+		});
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+	});
+
+	it("renders the server's order with each row's date, size and content line — one row per content rule", async () => {
+		// The default fixture names UPDATE_POINT as the update's own copy — the
+		// name rule (this row's identity and "full" content) needs it; the
+		// default choice it brings is asserted here too.
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP, OTHER]);
+
+		expect(view.getByRole("radiogroup")).toBeTruthy();
+		const rows = radioRows(view);
+		expect(rows).toHaveLength(4);
+
+		// Server order, newest first.
+		expect(rows[0]?.textContent).toContain(COPY.identityUpdatePoint);
+		expect(rows[0]?.textContent).toContain(COPY.contentFull);
+		expect(rows[1]?.textContent).toContain(COPY.identityPreRestore);
+		expect(rows[1]?.textContent).toContain(COPY.contentFull);
+		expect(rows[2]?.textContent).toContain(COPY.contentDbOnly);
+		expect(rows[3]?.textContent).toContain(COPY.contentUnknown);
+
+		// Every row carries its date (the user's locale) and its size.
+		for (const [index, archive] of [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP, OTHER].entries()) {
+			expect(rows[index]?.textContent).toContain(dateOf(archive));
+			expect(rows[index]?.textContent).toContain(formatBytes(archive.size));
+		}
+		// The update's own copy comes chosen by default, nothing else is.
+		expect(rows[0]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("false");
+	});
+
+	it("chooses the update's own copy by default", async () => {
+		const view = await openAtList(makeRecovery(), [AUTO_BACKUP, UPDATE_POINT, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		expect(rows[0]?.getAttribute("aria-checked")).toBe("false");
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows[2]?.getAttribute("aria-checked")).toBe("false");
+
+		const restore = view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement;
+		expect(restore.disabled).toBe(false);
+	});
+
+	it("chooses nothing when the status names no restore point, and the restore button waits", async () => {
+		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [
+			UPDATE_POINT,
+			AUTO_BACKUP,
+		]);
+
+		for (const row of radioRows(view)) expect(row.getAttribute("aria-checked")).toBe("false");
+		const restore = view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement;
+		expect(restore.disabled).toBe(true);
+	});
+
+	it("chooses nothing when the named archive is absent from the list", async () => {
+		const view = await openAtList(
+			makeRecovery({ failure: makeFailure({ restorePointPath: "C:\\vt\\data\\backups\\gone.vtbackup" }) }),
+			[AUTO_BACKUP],
+		);
+
+		for (const row of radioRows(view)) expect(row.getAttribute("aria-checked")).toBe("false");
+		expect((view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it("a row can be chosen, which arms the restore button", async () => {
+		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [
+			AUTO_BACKUP,
+			OTHER,
+		]);
+
+		const restore = view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement;
+		expect(restore.disabled).toBe(true);
+
+		fireEvent.click(radioRows(view)[1]!);
+		expect(radioRows(view)[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(radioRows(view)[0]?.getAttribute("aria-checked")).toBe("false");
+		expect(restore.disabled).toBe(false);
+	});
+});
+
+// ── Closing gestures ─────────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog closing gestures", () => {
+	it("Cancel closes it", async () => {
+		const onClose = mock(() => {});
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT], onClose);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.cancel }));
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("Escape closes it while the list is shown (the dispatch the locked states gate on)", async () => {
+		const onClose = mock(() => {});
+		await openAtList(makeRecovery(), [UPDATE_POINT], onClose);
+
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+});
+
+// ── The confirmation ─────────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog the confirmation", () => {
+	it("carries the chosen row's date in its title and the approved body, on the destructive canon", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP]);
+
+		fireEvent.click(radioRows(view)[1]!);
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+
+		const confirmation = confirmDialog(dateOf(AUTO_BACKUP));
+		expect(confirmation.textContent).toContain(COPY.confirmTitle(dateOf(AUTO_BACKUP)));
+		expect(confirmation.textContent).toContain(CONFIRM_BODY);
+		const confirmButton = within(confirmation).getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement;
+		expect(confirmButton.className).toContain("bg-danger");
+	});
+
+	it("Cancel returns to the list without re-reading it", async () => {
+		let listReads = 0;
+		globalThis.fetch = mockFetch(async (input) => {
+			if (String(input).endsWith("/api/recovery/backups")) {
+				listReads += 1;
+				return listResponse([UPDATE_POINT, AUTO_BACKUP]);
+			}
+			throw new TypeError("no restore expected");
+		});
+		const view = renderDialog(makeRecovery());
+		await waitFor(() => expect(radioRows(view)).toHaveLength(2));
+
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		fireEvent.click(within(confirmDialog(dateOf(UPDATE_POINT))).getByRole("button", { name: COPY.cancel }));
+
+		expect(radioRows(view)).toHaveLength(2);
+		expect(listReads).toBe(1);
+	});
+});
+
+// ── Staging ──────────────────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog staging", () => {
+	function stageParked(): { parked: Promise<Response>; release: (response: Response) => void; bodies: string[] } {
+		let release!: (response: Response) => void;
+		const parked = new Promise<Response>((resolve) => {
+			release = resolve;
+		});
+		const bodies: string[] = [];
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			if (url.endsWith("/api/recovery/backups")) return listResponse([AUTO_BACKUP]);
+			if (url.endsWith("/api/recovery/restore")) {
+				bodies.push(String(init?.body));
+				return parked;
+			}
+			throw new TypeError(`unexpected fetch: ${url}`);
+		});
+		return { parked, release, bodies };
+	}
+
+	async function stageInFlight(): Promise<{
+		view: View;
+		parked: Promise<Response>;
+		release: (response: Response) => void;
+		bodies: string[];
+		spiedClose: ReturnType<typeof mock>;
+	}> {
+		const harness = stageParked();
+		const spiedClose = mock(() => {});
+		const view = renderDialog(makeRecovery(), spiedClose);
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+
+		// Choose the only row, then ask for the restore.
+		fireEvent.click(radioRows(view)[0]!);
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		await act(async () => {
+			fireEvent.click(within(confirmDialog(dateOf(AUTO_BACKUP))).getByRole("button", { name: COPY.restoreChoose }));
+		});
+
+		expect(harness.bodies).toEqual([JSON.stringify({ name: AUTO_BACKUP.name })]);
+		return { ...harness, view, spiedClose };
+	}
+
+	it("shows the busy line with nothing clickable, and stages exactly once with the chosen name", async () => {
+		const { view } = await stageInFlight();
+
+		expect(bodyText()).toContain(COPY.staging);
+		expect(document.querySelectorAll("button")).toHaveLength(0);
+	});
+
+	it("cannot be closed while the archive is being checked", async () => {
+		const { view, spiedClose } = await stageInFlight();
+
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		expect(spiedClose).not.toHaveBeenCalled();
+		expect(bodyText()).toContain(COPY.staging);
+	});
+
+	it("a 200 brings the done notice with no buttons, and still cannot be closed", async () => {
+		const { view, parked, release, spiedClose } = await stageInFlight();
+
+		await act(async () => {
+			release(jsonResponse({ restartRequired: true, name: AUTO_BACKUP.name, kind: "db-only", createdAt: null }, 200));
+			await parked;
+		});
+
+		expect(bodyText()).toContain(COPY.doneTitle);
+		expect(bodyText()).toContain(COPY.doneBody);
+		expect(document.querySelectorAll("button")).toHaveLength(0);
+
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		expect(spiedClose).not.toHaveBeenCalled();
+	});
+
+	it("a refusal shows the server's message and its back button returns to a RE-READ list", async () => {
+		const { view, parked, release } = await stageInFlight();
+		let listReads = 0;
+		let currentBackups: Archive[] = [AUTO_BACKUP];
+		globalThis.fetch = mockFetch(async (input) => {
+			if (String(input).endsWith("/api/recovery/backups")) {
+				listReads += 1;
+				return listResponse(currentBackups);
+			}
+			throw new TypeError("no second restore expected");
+		});
+
+		await act(async () => {
+			release(
+				jsonResponse({ error: { kind: "Conflict", message: "the archive is damaged: checksum mismatch" } }, 409),
+			);
+			await parked.catch(() => undefined);
+		});
+
+		expect(bodyText()).toContain(COPY.failedTitle);
+		expect(bodyText()).toContain("the archive is damaged: checksum mismatch");
+		expect(bodyText()).toContain("Choose another backup or write to the developer, attaching the error description.");
+
+		currentBackups = [LATER_ARCHIVE, AUTO_BACKUP];
+		await act(async () => {
+			fireEvent.click(view.getByRole("button", { name: COPY.back }));
+		});
+
+		await waitFor(() => expect(radioRows(view)).toHaveLength(2));
+		// The counter belongs to the re-read mock alone (the FIRST read ran
+		// through stageInFlight's own harness mock) — 1 here means the back
+		// button really fetched again.
+		expect(listReads).toBe(1);
+		expect(radioRows(view)[0]?.textContent).toContain(dateOf(LATER_ARCHIVE));
+	});
+
+	it("a refusal without a message takes the cause-unknown text", async () => {
+		const { view, parked, release } = await stageInFlight();
+
+		await act(async () => {
+			release(jsonResponse({ error: { kind: "Internal" } }, 500));
+			await parked.catch(() => undefined);
+		});
+
+		expect(bodyText()).toContain(COPY.causeUnknown);
+	});
+});
+
+// ── Degenerate lists ─────────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog degenerate lists", () => {
+	it("an empty list shows its one line, and Cancel closes it", async () => {
+		const onClose = mock(() => {});
+		const view = await openAtList(makeRecovery(), [], onClose);
+
+		expect(bodyText()).toContain(COPY.empty);
+		fireEvent.click(view.getByRole("button", { name: COPY.cancel }));
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("a failed list shows its one line, and Cancel closes it", async () => {
+		const onClose = mock(() => {});
+		globalThis.fetch = mockFetch(async () => jsonResponse({ error: { kind: "Internal", message: "boom" } }, 500));
+		const view = renderDialog(makeRecovery(), onClose);
+		await waitFor(() => expect(bodyText()).toContain(COPY.listFailed));
+
+		fireEvent.click(view.getByRole("button", { name: COPY.cancel }));
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+});
+
+// ── The dual-mode shell ──────────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog the phone/desktop split", () => {
+	it("closed means nothing rendered", () => {
+		const view = render(<RecoveryRestoreDialog open={false} onClose={() => {}} recovery={makeRecovery()} />);
+		expect(view.container.textContent).toBe("");
+		expect(document.querySelector("[role='dialog']")).toBeNull();
+	});
+
+	it("desktop: the canon Modal panel (modalPanelCls) with the same body", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT]);
+
+		const panel = document.querySelector("[role='dialog'] .glass-blur-under");
+		expect(panel).toBeTruthy();
+		expect(panel?.className.split(" ")).toContain("rounded-xl");
+		// The list scrolls inside the dialog (the shared ScrollArea lane).
+		expect(document.querySelector("[role='dialog'] [data-scroll-area]")).toBeTruthy();
+		expect(view.getByRole("radiogroup")).toBeTruthy();
+	});
+
+	it("phone: the BottomSheet chrome with the same body", async () => {
+		__isMobile = true;
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT]);
+
+		expect(document.querySelector(".bs-popup")).toBeTruthy();
+		expect(view.getByRole("radiogroup")).toBeTruthy();
+		expect(view.getByText(COPY.subtitle)).toBeTruthy();
+	});
+});

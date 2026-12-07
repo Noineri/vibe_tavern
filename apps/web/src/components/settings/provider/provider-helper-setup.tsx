@@ -1,3 +1,8 @@
+/**
+ * forks: 1 — RecoveryRestoreDialog (components/layout/RecoveryRestoreDialog.tsx):
+ * the dual-mode overlay shell (one overlayBody on the shared ScrollArea lane,
+ * <BottomSheet> on a phone and <Modal> + modalPanelCls on a desktop).
+ */
 import { useEffect, useId, useRef, useState } from "react";
 import type { ProviderOAuthAccountSummary, ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { siwcLocalHelperConnectSchema } from "@vibe-tavern/api-contracts";

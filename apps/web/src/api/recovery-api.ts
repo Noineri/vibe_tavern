@@ -1,9 +1,10 @@
 /**
- * The recovery screen's fetch seam (SU-11/C1): the two calls the recovery
- * screen makes to the recovery-mode server (services/api/src/server/
+ * The recovery screen's fetch seam (SU-11/C1): the calls the recovery UI
+ * makes to the recovery-mode server (services/api/src/server/
  * recovery-app.ts), through THE api seam (client.ts's apiFetch — never a
- * bare fetch). The restore calls (backups list, restore staging) belong to
- * the next unit (SU-11/C2) and are deliberately absent.
+ * bare fetch). SU-11/C2 added the restore dialog's two calls: the backups
+ * list ({@link fetchRecoveryBackups}) and the restore staging
+ * ({@link stageRecoveryRestore}).
  *
  * Recovery mode never answers 401 (the database is never opened, so there is
  * no access password to check — the routes answer a non-local peer 403), so
@@ -13,17 +14,18 @@
  * failed request is a state to draw ("the server did not answer"), not an
  * exception to propagate.
  *
- * The status contract is a TypeScript interface on the API side
- * (`RecoveryStatusResponse`, re-exported from @vibe-tavern/api) — the ONE
- * declaration, never redeclared or re-zodded here. At runtime the body is
- * guarded by {@link isRecoveryStatusResponse} over exactly the fields the
- * screen reads; a 200 that does not pass (including the ready app's SPA
- * document answering an unknown /api path with a 200 once a retry has
- * succeeded) is `kind: "none"` — the status code alone is never trusted.
+ * The contracts are TypeScript interfaces on the API side
+ * (`RecoveryStatusResponse` and `RecoveryBackupsResponse`, re-exported from
+ * @vibe-tavern/api) — the ONE declaration, never redeclared or re-zodded
+ * here. At runtime each body is guarded by a named type predicate over
+ * exactly the fields the UI reads; a 200 that does not pass (including the
+ * ready app's SPA document answering an unknown /api path with a 200 once a
+ * retry has succeeded) is the refusal/none result — the status code alone is
+ * never trusted.
  */
 
-import { RECOVERY_TOKEN_HEADER } from "@vibe-tavern/api-contracts";
-import type { RecoveryStatusResponse } from "@vibe-tavern/api";
+import { RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema } from "@vibe-tavern/api-contracts";
+import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
 import { apiFetch } from "./client.js";
 
 export type RecoveryStatusResult =
@@ -32,6 +34,14 @@ export type RecoveryStatusResult =
 	| { readonly kind: "none" };
 
 export type RecoveryRetryResult = "accepted" | "refused";
+
+export type RecoveryBackupsResult =
+	| { readonly kind: "list"; readonly backups: RecoveryBackupsResponse["backups"] }
+	| { readonly kind: "refused" };
+
+export type RecoveryRestoreStageResult =
+	| { readonly kind: "staged" }
+	| { readonly kind: "refused"; readonly message: string | null };
 
 /**
  * Runtime guard over the status contract's fields the screen reads: the
@@ -145,4 +155,92 @@ export async function retryRecovery(token: string): Promise<RecoveryRetryResult>
 		if (reason === "retry_in_progress") return "accepted";
 	}
 	return "refused";
+}
+
+/**
+ * Runtime guard over the backups list contract: a `backups` array whose
+ * items each carry the four fields the dialog reads — name, size,
+ * modifiedAt, kind (one of the list's three). Field-by-field, never a blind
+ * cast — a list this build cannot trust must fall back to the failed-list
+ * line, not paint half-usable rows.
+ */
+export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBackupsResponse {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const candidate = value as Partial<RecoveryBackupsResponse>;
+	const backups: unknown = candidate.backups;
+	if (!Array.isArray(backups)) return false;
+	const kinds: readonly string[] = ["auto-backup", "pre-restore", "other"];
+	for (const item of backups) {
+		if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+		const archive = item as Record<string, unknown>;
+		if (typeof archive["name"] !== "string" || archive["name"] === "") return false;
+		if (typeof archive["size"] !== "number" || !Number.isFinite(archive["size"])) return false;
+		if (typeof archive["modifiedAt"] !== "string") return false;
+		if (typeof archive["kind"] !== "string" || !kinds.includes(archive["kind"])) return false;
+	}
+	return true;
+}
+
+/**
+ * `GET /api/recovery/backups` — what can be staged from the backups folder
+ * right now, newest first, NOT validated by the server (the chosen archive
+ * is validated in full when it is staged). The route demands the LOCAL PEER
+ * only and reads no token, so the call sends none. A 403 (a remote viewer),
+ * a 5xx, a network error and a body that is not the contract's shape are all
+ * `kind: "refused"` — the dialog's failed-list line, never a thrown error.
+ */
+export async function fetchRecoveryBackups(): Promise<RecoveryBackupsResult> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/recovery/backups");
+	} catch {
+		// A network error (the server is down mid-restart) is "no answer".
+		return { kind: "refused" };
+	}
+	if (!response.ok) return { kind: "refused" };
+	let parsed: unknown;
+	try {
+		parsed = await response.json();
+	} catch {
+		// Not JSON at all — e.g. the READY app's SPA document answering an
+		// unknown /api path with a 200.
+		return { kind: "refused" };
+	}
+	if (!isRecoveryBackupsResponse(parsed)) return { kind: "refused" };
+	return { kind: "list", backups: parsed.backups };
+}
+
+/**
+ * `POST /api/recovery/restore` — stage the named archive for the
+ * replace-restore swap at the next start. The token rides
+ * RECOVERY_TOKEN_HEADER; the name rides the contract's request schema
+ * (`recoveryRestoreRequestSchema`) — a name the schema refuses never leaves
+ * the dialog (the refusal answers before any fetch). On 200 the staging
+ * completed and the server schedules its own exit (`kind: "staged"`);
+ * otherwise the server's `error.message` rides back as the failed notice's
+ * reason — null when the body carries none, so the dialog takes the
+ * cause-unknown text.
+ */
+export async function stageRecoveryRestore(token: string, name: string): Promise<RecoveryRestoreStageResult> {
+	const parsed = recoveryRestoreRequestSchema.safeParse({ name });
+	if (!parsed.success) return { kind: "refused", message: null };
+	let response: Response;
+	try {
+		response = await apiFetch("/api/recovery/restore", {
+			method: "POST",
+			headers: { [RECOVERY_TOKEN_HEADER]: token, "Content-Type": "application/json" },
+			body: JSON.stringify(parsed.data),
+		});
+	} catch {
+		return { kind: "refused", message: null };
+	}
+	if (response.ok) return { kind: "staged" };
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return { kind: "refused", message: null };
+	}
+	const message = (body as { error?: { message?: unknown } } | null)?.error?.message;
+	return { kind: "refused", message: typeof message === "string" && message !== "" ? message : null };
 }

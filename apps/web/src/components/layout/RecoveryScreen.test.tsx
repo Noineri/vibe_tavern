@@ -395,6 +395,15 @@ describe("RecoveryScreen restore button", () => {
 		const withoutRestore = renderLocal(mockScenarioRecovery());
 		expect(withoutRestore.queryByRole("button", { name: COPY.restoreButton })).toBeNull();
 	});
+
+	test("clicking it asks the parent to open the restore dialog (SU-11/C2 wiring)", () => {
+		const onRestore = mock(() => {});
+		const view = renderLocal(mockScenarioRecovery(), { onRestore });
+
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreButton }));
+
+		expect(onRestore).toHaveBeenCalledTimes(1);
+	});
 });
 
 // ── Remote variant ───────────────────────────────────────────────────────────

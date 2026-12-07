@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { useVibeTavernApp } from "./hooks/use-vibe-tavern-app.js";
 import { useT } from "./i18n/context.js";
 import { retryRecovery } from "./api/recovery-api.js";
 import { AppShell } from "./components/layout/AppShell.js";
 import { FloatingGalleryViewers } from "./components/build/editors/FloatingGalleryViewers.js";
+import { RecoveryRestoreDialog } from "./components/layout/RecoveryRestoreDialog.js";
 import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
 import { TooltipProvider } from "./components/shared/Tooltip.js";
 import { Logo } from "./components/shared/Logo.js";
@@ -13,6 +15,8 @@ export function App() {
   const { isLoading, loadError, recoveryState, retryLoad } = useVibeTavernApp();
   const sessionRevoked = useSessionStore((s) => s.revoked);
   const resetSession = useSessionStore((s) => s.reset);
+  // The restore dialog's open state (SU-11/C2) — the recovery screen's button opens it.
+  const [restoreOpen, setRestoreOpen] = useState(false);
 
   // forks: 1 — RecoveryScreen
   if (sessionRevoked) {
@@ -41,13 +45,23 @@ export function App() {
   // Recovery mode (SU-11/C1): the server refused or failed its start and
   // says so through /api/recovery/status — the honest screen replaces the
   // generic error. A remote viewer (the 403 answer) gets the notice only.
+  // SU-11/C2 wires the second step: the screen's button opens the restore
+  // dialog (rendered here, always mounted — it draws nothing while closed).
   if (recoveryState.kind === "recovery") {
     return (
-      <RecoveryScreen
-        kind="recovery"
-        recovery={recoveryState.status.recovery}
-        onRetry={async () => (await retryRecovery(recoveryState.status.recovery.actionToken)) === "accepted"}
-      />
+      <>
+        <RecoveryScreen
+          kind="recovery"
+          recovery={recoveryState.status.recovery}
+          onRetry={async () => (await retryRecovery(recoveryState.status.recovery.actionToken)) === "accepted"}
+          onRestore={() => setRestoreOpen(true)}
+        />
+        <RecoveryRestoreDialog
+          open={restoreOpen}
+          onClose={() => setRestoreOpen(false)}
+          recovery={recoveryState.status.recovery}
+        />
+      </>
     );
   }
   if (recoveryState.kind === "remote") {
