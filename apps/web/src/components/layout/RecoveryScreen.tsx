@@ -1,0 +1,313 @@
+/**
+ * The recovery screen (SU-11/C1 — owner-approved copy of 2026-12-07): drawn
+ * from the recovery status the server reports while the app cannot start.
+ * The user here is not technical and has just seen the app refuse to start,
+ * afraid the characters and chats are gone — the screen's first job is to
+ * calm that fear truthfully ("your data was not touched"), the second to say
+ * what to do, cheapest safe step first.
+ *
+ * fork #1 of the session-revoked screen (app.tsx): the same full-screen
+ * centered column, the <Logo>, the title and description classes, and the
+ * api-save-btn retry button. Several paragraphs and up to two buttons
+ * replace the sibling's one paragraph and one button; the steps list, the
+ * copy action and the details disclosure are this screen's additions.
+ *
+ * Named deviation from the sibling's root: the sibling is `h-screen
+ * overflow-hidden` with `justify-center` on the flex parent — a centered
+ * flex column taller than the viewport clips at BOTH ends and nothing can
+ * scroll (supervisor-measured 2026-12-07: with the details open the title
+ * and the data line vanished). The deviation is exactly two classes plus the
+ * centering: the root keeps the sibling's `h-screen` box but carries
+ * `overflow-y-auto` instead of `overflow-hidden`, and the column centers
+ * through AUTO MARGINS on itself (`my-auto`) instead of `justify-center` on
+ * the parent — when the column is taller than the root, the margins collapse
+ * to zero and the ROOT scrolls (it is the scroll box: this app's document
+ * never scrolls — styles.css sets `html, body { height: 100%; overflow:
+ * hidden }` — and `min-h-screen` would only be a floor, making the root grow
+ * with its content so it never overflows itself; measured live, do not
+ * "simplify" it back). Centered while it fits, fully reachable by scrolling
+ * when it does not. The remote variant obeys the same law. The two-step list
+ * is a LEFT-ALIGNED block inside the centered column (numbers outside,
+ * wrapped lines aligned with the text — the approved layout), while the
+ * paragraphs keep the sibling's centered text.
+ *
+ * The component draws only: it fetches nothing and decides nothing about
+ * the server — the status arrives through props and the retry decision
+ * through the onRetry callback (accepted → this screen reloads, the server
+ * has already put its loading page back; refused → the line under the
+ * steps). The restore dialog belongs to the next unit (SU-11/C2) — the
+ * button renders only when onRestore is given, and app.tsx does not pass it
+ * yet (no dead button).
+ */
+
+import { useState } from "react";
+import type { RecoveryStatusResponse } from "@vibe-tavern/api";
+import { useT, type TFunc } from "../../i18n/context.js";
+import { copyText } from "../../lib/clipboard.js";
+import { cn } from "../../lib/cn.js";
+import { codeQuoteCls } from "../../lib/field-tokens.js";
+import { Logo } from "../shared/Logo.js";
+import { Icons } from "../shared/icons.js";
+import { AnimatedDisclosure } from "../shared/AnimatedDisclosure.js";
+
+export type RecoveryScreenProps =
+	| {
+			readonly kind: "recovery";
+			readonly recovery: RecoveryStatusResponse["recovery"];
+			/** Accepted → the page reloads (the server put its loading page back); refused → the line under the steps. */
+			readonly onRetry: () => Promise<boolean>;
+			/** The restore dialog is the next unit (SU-11/C2); the button renders only when given. */
+			readonly onRestore?: () => void;
+	  }
+	| { readonly kind: "remote" };
+
+/** The cause code's plain-words key — static literals, never a dynamic key (i18n extraction). */
+const CAUSE_KEYS = {
+	disk_full: "recovery_cause_disk_full",
+	access_denied: "recovery_cause_access_denied",
+	file_locked: "recovery_cause_file_locked",
+	database_damaged: "recovery_cause_database_damaged",
+	unknown: "recovery_cause_unknown",
+} as const;
+
+const STAGE_KEYS = {
+	"restore-point": "recovery_stage_restore_point",
+	boot: "recovery_stage_boot",
+} as const;
+
+const UPDATE_KEYS = {
+	"not-reached": "recovery_update_not_reached",
+	refused: "recovery_update_refused",
+	approved: "recovery_update_approved",
+	"not-needed": "recovery_update_not_needed",
+} as const;
+
+/** Step 1 per cause while the retry button exists (the store was not opened). */
+const RETRY_STEP_KEYS = {
+	disk_full: "recovery_step_retry_disk_full",
+	access_denied: "recovery_step_retry_access_denied",
+	file_locked: "recovery_step_retry_file_locked",
+	unknown: "recovery_step_retry_unknown",
+} as const;
+
+/**
+ * Does the recorded restore outcome belong to THIS start? — the ONE instant
+ * comparison (`Date.parse`, never strings; NaN-safe): `finishedAt` not
+ * before `bootStartedAt`. `dataLine` and the copied error report both call
+ * it, so the screen and the report can never disagree about which start an
+ * outcome belongs to.
+ */
+function restoreOfThisStart(recovery: RecoveryStatusResponse["recovery"]): boolean {
+	const { lastRestore, bootStartedAt } = recovery;
+	if (lastRestore === null) return false;
+	const finishedAt = Date.parse(lastRestore.finishedAt);
+	const bootStarted = Date.parse(bootStartedAt);
+	return !Number.isNaN(finishedAt) && !Number.isNaN(bootStarted) && finishedAt >= bootStarted;
+}
+
+/**
+ * Whether the data was touched — in the design's order of precedence.
+ */
+function dataLine(recovery: RecoveryStatusResponse["recovery"], t: TFunc): string {
+	const { failure, lastRestore } = recovery;
+	if (lastRestore !== null && restoreOfThisStart(recovery)) {
+		if (lastRestore.status === "applied") return t("recovery_restore_applied_again");
+		// A null reason takes the cause-unknown text.
+		const reason = lastRestore.reason ?? t(CAUSE_KEYS.unknown);
+		return t("recovery_restore_not_applied", { reason });
+	}
+	if (!failure.storeOpened) return t("recovery_data_untouched");
+	if (failure.storageUpdate === "approved") return t("recovery_data_update_interrupted");
+	return t("recovery_data_opened");
+}
+
+/**
+ * The two steps. Step 1 follows the cause — for `database_damaged` it is
+ * the restore, not the retry; with the store opened a same-process retry is
+ * not safe, so step 1 is starting the app again. Step 2 is the report step:
+ * the after-restore wording when step 1 was the restore, the
+ * restore-or-report wording when step 1 is the restart.
+ */
+function steps(failure: RecoveryStatusResponse["recovery"]["failure"], t: TFunc): [string, string] {
+	if (failure.cause === "database_damaged") {
+		return [t("recovery_step_restore"), t("recovery_step_report_after_restore")];
+	}
+	if (failure.storeOpened) {
+		return [t("recovery_step_restart"), t("recovery_step_restore_or_report")];
+	}
+	return [t(RETRY_STEP_KEYS[failure.cause]), t("recovery_step_report")];
+}
+
+/**
+ * The copied error description — plain text, one block, pasted into a
+ * message to the developer. The labels are translated; the values (codes,
+ * names) stay technical. The first line names the app version (`unknown`
+ * when the server reports none) and the screen's title.
+ */
+function buildErrorReport(
+	recovery: RecoveryStatusResponse["recovery"],
+	title: string,
+	t: TFunc,
+): string {
+	const { failure, appVersion, lastRestore } = recovery;
+	const lines = [
+		`Vibe Tavern ${appVersion ?? t("experience_effect_status_unknown")} — ${title}`,
+		t("recovery_report_cause", { cause: t(CAUSE_KEYS[failure.cause]), code: failure.cause }),
+		t("recovery_report_stage", { stage: t(STAGE_KEYS[failure.stage]) }),
+		t("recovery_report_update", { state: t(UPDATE_KEYS[failure.storageUpdate]) }),
+		t("recovery_report_store_opened", {
+			answer: failure.storeOpened ? t("cc_lore_constant_on") : t("cc_lore_constant_off"),
+		}),
+		t("recovery_report_error", { name: failure.errorName, reason: failure.reason }),
+	];
+	// Only an outcome of THIS start may stand under "the restore at this
+	// start" — the same instant comparison the data line makes. An applied
+	// restore records reason: null — the status alone, through the status-only
+	// sentence (the approved sentence without its reason part).
+	if (lastRestore !== null && restoreOfThisStart(recovery)) {
+		lines.push(
+			lastRestore.reason !== null
+				? t("recovery_report_restore", { status: lastRestore.status, reason: lastRestore.reason })
+				: t("recovery_report_restore_status_only", { status: lastRestore.status }),
+		);
+	}
+	return lines.join("\n");
+}
+
+export function RecoveryScreen(props: RecoveryScreenProps) {
+	const { t } = useT();
+	const [retryInFlight, setRetryInFlight] = useState(false);
+	const [retryFailed, setRetryFailed] = useState(false);
+	const [detailsOpen, setDetailsOpen] = useState(false);
+	const [copied, setCopied] = useState(false);
+	const [copyFailed, setCopyFailed] = useState(false);
+
+	if (props.kind === "remote") {
+		// Another device reached the server: a notice only — details and
+		// recovery live on the machine the server runs on. The same scroll law
+		// as the local screen: nothing clipped, in any language.
+		return (
+			<div className="flex h-screen overflow-y-auto bg-bg text-t1 font-ui">
+				<main className="flex min-w-0 flex-1 flex-col items-center">
+					<div className="my-auto" style={{ display: "grid", gap: 12, maxWidth: 420, padding: 24, textAlign: "center" }}>
+						<Logo className="h-[80px] w-[80px] mx-auto" />
+						<div className="build-section-title">{t("recovery_remote_title")}</div>
+						<div className="build-section-sub">{t("recovery_remote_body")}</div>
+					</div>
+				</main>
+			</div>
+		);
+	}
+
+	const recovery = props.recovery;
+	const failure = recovery.failure;
+	const causeText = t(CAUSE_KEYS[failure.cause]);
+	const title = failure.storageUpdate === "approved" ? t("recovery_title_update_failed") : t("recovery_title_start_failed");
+	const whatHappened =
+		failure.stage === "restore-point"
+			? t("recovery_what_refused", { cause: causeText })
+			: failure.storageUpdate === "approved"
+				? t("recovery_what_update_failed", { cause: causeText })
+				: t("recovery_what_failed", { cause: causeText });
+	const dataText = dataLine(recovery, t);
+	const [step1, step2] = steps(failure, t);
+	// The retry exists only while the store was never opened — with it opened,
+	// a same-process retry is not safe and step 1 says to start the app again.
+	const showRetry = failure.storeOpened === false;
+
+	const handleRetry = (): void => {
+		setRetryFailed(false);
+		setRetryInFlight(true);
+		void props.onRetry().then(
+			(accepted) => {
+				if (accepted) {
+					// The server has already put its loading page back; the reload
+					// carries the user into the app or into this screen again.
+					window.location.reload();
+					return;
+				}
+				setRetryInFlight(false);
+				setRetryFailed(true);
+			},
+			() => {
+				// A rejected callback must not leave the button disabled forever —
+				// the refusal line is the honest answer either way.
+				setRetryInFlight(false);
+				setRetryFailed(true);
+			},
+		);
+	};
+
+	const handleCopy = (): void => {
+		void copyText(buildErrorReport(recovery, title, t)).then((result) => {
+			if (result.ok) {
+				setCopied(true);
+				setCopyFailed(false);
+			} else {
+				setCopyFailed(true);
+				setCopied(false);
+			}
+		});
+	};
+
+	return (
+		<div className="flex h-screen overflow-y-auto bg-bg text-t1 font-ui">
+			<main className="flex min-w-0 flex-1 flex-col items-center">
+				<div className="my-auto" style={{ display: "grid", gap: 12, maxWidth: 420, padding: 24, textAlign: "center" }}>
+					<Logo className="h-[80px] w-[80px] mx-auto" />
+					<div className="build-section-title">{title}</div>
+					<div className="build-section-sub">{whatHappened}</div>
+					<div className="build-section-sub">{dataText}</div>
+					<div className="build-section-sub">{t("recovery_what_to_do")}</div>
+					<ol className="mx-auto my-0 w-fit list-decimal pl-10 pr-0 text-left text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t2">
+						<li>{step1}</li>
+						<li>{step2}</li>
+					</ol>
+					{retryFailed && (
+						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{t("recovery_retry_failed")}</div>
+					)}
+					{(showRetry || props.onRestore !== undefined) && (
+						<div className="flex flex-wrap items-center justify-center gap-3">
+							{showRetry && (
+								<button className="api-save-btn" onClick={handleRetry} disabled={retryInFlight}>
+									{t("retry")}
+								</button>
+							)}
+							{props.onRestore !== undefined && (
+								<button
+									className="h-11 cursor-pointer rounded-md border border-border bg-transparent px-4 font-ui text-[calc(var(--ui-fs)-1px)] text-t3 transition-colors duration-150 hover:text-t1"
+									onClick={props.onRestore}
+								>
+									{t("recovery_restore_button")}
+								</button>
+							)}
+						</div>
+					)}
+					<div className="flex flex-wrap items-center justify-center gap-4">
+						<button
+							className="cursor-pointer font-ui text-[calc(var(--ui-fs)-1px)] text-t3 transition-colors duration-150 hover:text-t1"
+							onClick={handleCopy}
+						>
+							{t("recovery_copy_error")}
+						</button>
+						<button
+							className="flex cursor-pointer items-center gap-1.5 font-ui text-[calc(var(--ui-fs)-1px)] text-t3 transition-colors duration-150 hover:text-t1"
+							aria-expanded={detailsOpen}
+							onClick={() => setDetailsOpen((open) => !open)}
+						>
+							<span className={cn("transition-transform", detailsOpen && "rotate-90")}>
+								<Icons.Caret direction="r" />
+							</span>
+							{t("recovery_details")}
+						</button>
+					</div>
+					{copied && <div className="font-ui text-[calc(var(--ui-fs)-2px)] text-t3">{t("copied")}</div>}
+					{copyFailed && <div className="font-ui text-[calc(var(--ui-fs)-2px)] text-danger">{t("stt_local_copy_failed")}</div>}
+					<AnimatedDisclosure open={detailsOpen}>
+						<div className={cn(codeQuoteCls, "text-left")}>{`${failure.errorName}\n${failure.reason}`}</div>
+					</AnimatedDisclosure>
+				</div>
+			</main>
+		</div>
+	);
+}

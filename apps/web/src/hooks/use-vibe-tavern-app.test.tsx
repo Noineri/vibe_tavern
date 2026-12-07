@@ -1,0 +1,203 @@
+/**
+ * useVibeTavernApp recovery-mode tests (SU-11/C1): when the bootstrap fails,
+ * the hook asks the server whether this start is in recovery mode BEFORE the
+ * generic error may show:
+ *   - a recovery status answers → the hook exposes the recovery state (the
+ *     full status payload for the screen);
+ *   - a 403 (recovery mode seen from another device) → the remote state;
+ *   - `none` (a 404/5xx, or a ready server answering the SPA document) → the
+ *     generic error with today's message, unchanged;
+ *   - while the status request is in flight the hook is in the checking
+ *     phase — the generic error must not flash first.
+ * The failure is driven at the network seam (globalThis.fetch, restored
+ * after each test and after the file); every other layer runs real.
+ */
+
+import { afterAll, afterEach, describe, expect, jest, mock, test } from "bun:test";
+
+const { useDomEnv } = await import("../../test/dom-env.js");
+useDomEnv();
+
+const { render, cleanup, waitFor, act } = await import("@testing-library/react");
+
+const { useProviderStore, useChatStore } = await import("../stores/index.js");
+const { useBootstrapStore } = await import("../stores/api-actions/bootstrap-actions.js");
+const { useUserThemesStore } = await import("../stores/user-themes-store.js");
+const { useInterfaceSettingsStore } = await import("../stores/interface-settings-store.js");
+
+const { useVibeTavernApp } = await import("./use-vibe-tavern-app.js");
+
+// ── Global state: fetch seam + the stores the hook touches on a failed load ──
+
+const originalFetch = globalThis.fetch;
+const originalProvider = useProviderStore.getState();
+const originalBootstrap = useBootstrapStore.getState();
+const originalChat = useChatStore.getState();
+const originalThemes = useUserThemesStore.getState();
+const originalInterfaceSettings = useInterfaceSettingsStore.getState();
+
+type FetchImplementation = (
+	input: Parameters<typeof fetch>[0],
+	init?: Parameters<typeof fetch>[1],
+) => ReturnType<typeof fetch>;
+
+function urlOf(input: Parameters<typeof fetch>[0]): string {
+	if (typeof input === "string") return input;
+	if (input instanceof URL) return input.href;
+	return input.url;
+}
+
+function jsonResponse(body: unknown, status: number): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+interface FetchHandler {
+	readonly match: (url: string) => boolean;
+	readonly respond: () => Promise<Response> | Response;
+}
+
+function installFetch(handlers: readonly FetchHandler[]): void {
+	globalThis.fetch = Object.assign(
+		mock<FetchImplementation>(async (input) => {
+			const url = urlOf(input);
+			const handler = handlers.find((candidate) => candidate.match(url));
+			if (handler === undefined) throw new Error(`unexpected fetch in test: ${url}`);
+			return handler.respond();
+		}),
+		{ preconnect: originalFetch.preconnect },
+	);
+}
+
+/** The ordinary companion answers: the theme listing fails harmlessly, the
+ *  bootstrap and the personas list fail with THE SAME body so the rejection
+ *  message is deterministic whichever of the two settles first. */
+const BOOTSTRAP_FAILURE_MESSAGE = "the start failed";
+const COMPANION_HANDLERS: readonly FetchHandler[] = [
+	{ match: (url) => url.includes("/api/user-themes"), respond: () => jsonResponse({ error: "Route not found" }, 404) },
+	{
+		match: (url) => url.includes("/api/bootstrap") || url.includes("/api/personas"),
+		respond: () => jsonResponse({ error: { message: BOOTSTRAP_FAILURE_MESSAGE } }, 500),
+	},
+];
+const STATUS_500: FetchHandler = {
+	match: (url) => url.includes("/api/recovery/status"),
+	respond: () => jsonResponse({ error: "not ready" }, 500),
+};
+
+afterEach(() => {
+	cleanup();
+	globalThis.fetch = originalFetch;
+});
+
+afterAll(() => {
+	useProviderStore.setState(originalProvider, true);
+	useBootstrapStore.setState(originalBootstrap, true);
+	useChatStore.setState(originalChat, true);
+	useUserThemesStore.setState(originalThemes, true);
+	useInterfaceSettingsStore.setState(originalInterfaceSettings, true);
+	globalThis.fetch = originalFetch;
+});
+
+// ── The probe ────────────────────────────────────────────────────────────────
+
+function Probe() {
+	const state = useVibeTavernApp();
+	const kind = state.recoveryState?.kind ?? "missing";
+	return (
+		<div>
+			<output data-testid="phase">{kind}</output>
+			<output data-testid="loading">{String(state.isLoading)}</output>
+			<output data-testid="error">{state.loadError}</output>
+		</div>
+	);
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+/** Wire-shaped status body exactly as recovery-app.ts serves it (SU-11/B3 shape). */
+const VALID_STATUS = {
+	ok: false,
+	recovery: {
+		failure: {
+			stage: "restore-point",
+			storageUpdate: "refused",
+			storeOpened: false,
+			restorePointPath: null,
+			reason: "the restore point could not be written: ENOSPC",
+			errorName: "StartupRefusedError",
+			cause: "disk_full",
+		},
+		appVersion: "1.2.3",
+		bootStartedAt: "2026-12-07T10:00:00.000Z",
+		actionToken: "token-abc",
+		lastRestore: null,
+	},
+};
+
+describe("useVibeTavernApp recovery mode", () => {
+	test("a failed bootstrap with a recovery status exposes the recovery state, not the generic error", async () => {
+		installFetch([
+			...COMPANION_HANDLERS,
+			{ match: (url) => url.includes("/api/recovery/status"), respond: () => jsonResponse(VALID_STATUS, 200) },
+		]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("recovery"));
+
+		expect(view.getByTestId("loading").textContent).toBe("false");
+		expect(view.getByTestId("error").textContent).toBe("");
+	});
+
+	test("a failed bootstrap with a 403 (recovery seen from another device) exposes the remote state", async () => {
+		installFetch([
+			...COMPANION_HANDLERS,
+			{
+				match: (url) => url.includes("/api/recovery/status"),
+				respond: () => jsonResponse({ error: { kind: "Forbidden", message: "local peers only" } }, 403),
+			},
+		]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("remote"));
+
+		expect(view.getByTestId("error").textContent).toBe("");
+	});
+
+	test("a failed bootstrap with no recovery answer (none) shows today's generic error message", async () => {
+		installFetch([...COMPANION_HANDLERS, STATUS_500]);
+
+		const view = render(<Probe />);
+		await waitFor(() => expect(view.getByTestId("error").textContent).toBe(BOOTSTRAP_FAILURE_MESSAGE));
+
+		expect(view.getByTestId("phase").textContent).toBe("idle");
+	});
+
+	test("while the recovery probe is in flight the hook stays in the checking phase — no generic flash", async () => {
+		let releaseStatus!: (response: Response) => void;
+		const parkedStatus = new Promise<Response>((resolve) => {
+			releaseStatus = resolve;
+		});
+		installFetch([
+			...COMPANION_HANDLERS,
+			{ match: (url) => url.includes("/api/recovery/status"), respond: () => parkedStatus },
+		]);
+
+		const view = render(<Probe />);
+		// The bootstrap has failed and the status request is still parked: the
+		// checking phase holds, neither the recovery screen nor the generic
+		// error is shown yet.
+		await waitFor(() => expect(view.getByTestId("phase").textContent).toBe("checking"));
+		expect(view.getByTestId("loading").textContent).toBe("false");
+		expect(view.getByTestId("error").textContent).toBe("");
+
+		await act(async () => {
+			releaseStatus(jsonResponse({ error: "not ready" }, 404));
+			await parkedStatus;
+		});
+		await waitFor(() => expect(view.getByTestId("error").textContent).toBe(BOOTSTRAP_FAILURE_MESSAGE));
+		expect(view.getByTestId("phase").textContent).toBe("idle");
+	});
+});

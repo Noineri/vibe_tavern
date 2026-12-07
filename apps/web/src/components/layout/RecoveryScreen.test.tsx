@@ -1,0 +1,632 @@
+/**
+ * RecoveryScreen tests (SU-11/C1): one test per fact combination of the
+ * approved design — the three title/what-happened pairs, the five cause
+ * codes landing in the sentence, the four data lines in their order of
+ * precedence (a lastRestore older than bootStartedAt is ignored), retry iff
+ * storeOpened === false, the step pair per cause and for the opened-store
+ * case, the restore button only with onRestore, the remote variant without
+ * buttons, the details disclosure (aria-expanded + wrapped reason), the
+ * copied error report (version, title, cause, stage, reason, restore) and
+ * the retry button's in-flight disable + refusal line.
+ *
+ * i18n: the shared co-load seam with the recovery keys registered for
+ * interpolation — the rendered strings are the bundled EN templates (the
+ * owner-approved copy), everything else echoes raw keys. Copy goes through
+ * the shared copyText helper, mocked here (the observable boundary, as in
+ * ExperiencePlayground.test.tsx).
+ */
+
+import { afterEach, describe, expect, mock, test } from "bun:test";
+
+const { useDomEnv } = await import("../../../test/dom-env.js");
+useDomEnv();
+
+const { installI18nContextSeam } = await import("../../../test/i18n-context-seam.js");
+installI18nContextSeam({
+	interpolateKeys: [
+		"recovery_title_start_failed",
+		"recovery_title_update_failed",
+		"recovery_what_refused",
+		"recovery_what_update_failed",
+		"recovery_what_failed",
+		"recovery_cause_disk_full",
+		"recovery_cause_access_denied",
+		"recovery_cause_file_locked",
+		"recovery_cause_database_damaged",
+		"recovery_cause_unknown",
+		"recovery_data_untouched",
+		"recovery_data_update_interrupted",
+		"recovery_data_opened",
+		"recovery_restore_applied_again",
+		"recovery_restore_not_applied",
+		"recovery_what_to_do",
+		"recovery_step_retry_disk_full",
+		"recovery_step_retry_access_denied",
+		"recovery_step_retry_file_locked",
+		"recovery_step_retry_unknown",
+		"recovery_step_restart",
+		"recovery_step_restore",
+		"recovery_step_report",
+		"recovery_step_report_after_restore",
+		"recovery_step_restore_or_report",
+		"recovery_restore_button",
+		"recovery_copy_error",
+		"recovery_details",
+		"recovery_remote_title",
+		"recovery_remote_body",
+		"recovery_retry_failed",
+		"recovery_report_cause",
+		"recovery_report_stage",
+		"recovery_stage_restore_point",
+		"recovery_stage_boot",
+		"recovery_report_update",
+		"recovery_update_not_reached",
+		"recovery_update_refused",
+		"recovery_update_approved",
+		"recovery_update_not_needed",
+		"recovery_report_store_opened",
+		"recovery_report_error",
+		"recovery_report_restore",
+		"recovery_report_restore_status_only",
+		// Reused pre-existing keys the screen renders.
+		"retry",
+		"copied",
+		"cc_lore_constant_on",
+		"cc_lore_constant_off",
+		"stt_local_copy_failed",
+		"experience_effect_status_unknown",
+	],
+});
+
+// The copy seam goes in BEFORE the component import (mock.module ordering).
+const realClipboard = await import("../../lib/clipboard.js");
+const copyText = mock((_text: string): Promise<import("../../lib/clipboard.js").CopyResult> =>
+	Promise.resolve({ ok: true }),
+);
+mock.module("../../lib/clipboard.js", () => ({
+	...realClipboard,
+	copyText,
+}));
+
+const { render, fireEvent, waitFor, act } = await import("@testing-library/react");
+const { RecoveryScreen } = await import("./RecoveryScreen.js");
+
+import type { RecoveryStatusResponse } from "@vibe-tavern/api";
+
+type RecoveryInfo = RecoveryStatusResponse["recovery"];
+type FailureInfo = RecoveryInfo["failure"];
+type LastRestoreInfo = NonNullable<RecoveryInfo["lastRestore"]>;
+
+afterEach(() => {
+	copyText.mockClear();
+	copyText.mockImplementation(async () => ({ ok: true }));
+});
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+const BOOT_STARTED_AT = "2026-12-07T10:00:00.000Z";
+const OLDER_THAN_BOOT = "2026-12-07T09:00:00.000Z";
+const TECH_REASON = "the restore point could not be written: ENOSPC";
+
+function makeFailure(overrides: Partial<FailureInfo> = {}): FailureInfo {
+	return {
+		stage: "restore-point",
+		storageUpdate: "refused",
+		storeOpened: false,
+		restorePointPath: null,
+		reason: TECH_REASON,
+		errorName: "StartupRefusedError",
+		cause: "disk_full",
+		...overrides,
+	};
+}
+
+function makeLastRestore(overrides: Partial<LastRestoreInfo> = {}): LastRestoreInfo {
+	return {
+		resultVersion: 1,
+		status: "applied",
+		mode: "replace",
+		nonce: null,
+		restorePoint: null,
+		reason: null,
+		detail: null,
+		movedAsideDir: "replaced-1",
+		appliedCount: 3,
+		finishedAt: BOOT_STARTED_AT,
+		...overrides,
+	};
+}
+
+function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
+	return {
+		failure: makeFailure(),
+		appVersion: "1.2.3",
+		bootStartedAt: BOOT_STARTED_AT,
+		actionToken: "token-abc",
+		lastRestore: null,
+		...overrides,
+	};
+}
+
+/** The approved disk_full refusal — the design mock's exact scenario. */
+function mockScenarioRecovery(): RecoveryInfo {
+	return makeRecovery();
+}
+
+// ── Render helpers ───────────────────────────────────────────────────────────
+
+const retryAccepted = (): Promise<boolean> => Promise.resolve(true);
+
+function renderLocal(
+	recovery: RecoveryInfo,
+	options: { onRetry?: () => Promise<boolean>; onRestore?: () => void } = {},
+) {
+	return render(
+		<RecoveryScreen
+			kind="recovery"
+			recovery={recovery}
+			onRetry={options.onRetry ?? retryAccepted}
+			onRestore={options.onRestore}
+		/>,
+	);
+}
+
+function renderRemote() {
+	return render(<RecoveryScreen kind="remote" />);
+}
+
+function textOf(view: { container: HTMLElement }): string {
+	return view.container.textContent ?? "";
+}
+
+// The bundled EN templates the seam renders (the owner-approved copy).
+const COPY = {
+	titleStart: "Vibe Tavern could not start",
+	titleUpdate: "The data update could not finish",
+	cause: {
+		disk_full: "there is not enough space on the disk",
+		access_denied: "the app has no access to its data folder",
+		file_locked: "a data file is held by another program",
+		database_damaged: "the database file is damaged",
+		unknown: "a technical error occurred",
+	},
+	whatRefused: "Before it updates your data, the app makes a backup. This time that did not work:",
+	whatUpdateFailed: "The update began but stopped with an error:",
+	whatFailed: "The app stopped with an error:",
+	dataUntouched: "Your data was not touched.",
+	dataUpdateInterrupted: "The data update began and stopped halfway.",
+	dataOpened: "The app opened your data but stopped during startup.",
+	restoreAppliedAgain: "The data was restored from the backup, but the update stopped again on the same error.",
+	restoreNotApplied: "The restore at this start did not go through:",
+	whatToDo: "What to do:",
+	stepRetryDiskFull: "Free up space on the disk and press Retry.",
+	stepRetryAccessDenied: "Let the app access its data folder (check your antivirus) and press Retry.",
+	stepRetryFileLocked: "Close the program that holds the data file and press Retry.",
+	stepRetryUnknown: "Press Retry — if the failure was a random one, it will not happen again.",
+	stepRestart: "Start the app again — if the failure was a random one, it will not happen again.",
+	stepRestore: "The database file is damaged — restore your data from a backup",
+	stepReport: "If that does not help, write to the developer and attach the error description",
+	stepReportAfterRestore: "If that does not work, write to the developer and attach the error description",
+	stepRestoreOrReport: "If the error stays, restore your data from a backup or write to the developer",
+	restoreButton: "Restore from a backup…",
+	copyButton: "Copy error description",
+	details: "Details",
+	remoteTitle: "Vibe Tavern did not start",
+	remoteBody: "Details and recovery are on the device where Vibe Tavern is installed.",
+	retryFailed: "Could not try again. Start the app again.",
+	copied: "Copied",
+	copyFailed: "Copy failed",
+	reportCause: (cause: string, code: string): string => `Cause: ${cause} (${code})`,
+	reportStageRestorePoint: "Stage: the update could not be prepared",
+	reportStageBoot: "Stage: a failure while starting",
+	reportUpdateRefused: "Storage update: the update was not started",
+	reportUpdateNotReached: "Storage update: the update was not reached",
+	reportUpdateApproved: "Storage update: the update was started",
+	reportDataOpenedNo: "Data opened: No",
+	reportDataOpenedYes: "Data opened: Yes",
+	reportError: (name: string, reason: string): string => `Error (${name}): ${reason}`,
+	reportRestore: (status: string, reason: string): string => `The restore at this start: ${status} — ${reason}`,
+	reportRestoreStatusOnly: (status: string): string => `The restore at this start: ${status}`,
+} as const;
+
+// ── Titles and what-happened ─────────────────────────────────────────────────
+
+describe("RecoveryScreen titles and what-happened", () => {
+	test("the approved disk_full refusal: start title, refused sentence, untouched data", () => {
+		const view = renderLocal(mockScenarioRecovery(), { onRestore: () => {} });
+
+		expect(textOf(view)).toContain(COPY.titleStart);
+		expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause.disk_full}.`);
+		expect(textOf(view)).toContain(COPY.dataUntouched);
+		expect(textOf(view)).toContain(COPY.whatToDo);
+	});
+
+	test("an approved update that then failed: update title and update-failed sentence", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "approved", storeOpened: true }) }));
+
+		expect(textOf(view)).toContain(COPY.titleUpdate);
+		expect(textOf(view)).toContain(`${COPY.whatUpdateFailed} ${COPY.cause.disk_full}.`);
+	});
+
+	test("any other failure: start title and the plain stopped sentence", () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "not-needed", storeOpened: true, cause: "unknown" }) }),
+		);
+
+		expect(textOf(view)).toContain(COPY.titleStart);
+		expect(textOf(view)).toContain(`${COPY.whatFailed} ${COPY.cause.unknown}.`);
+	});
+});
+
+// ── Cause codes ──────────────────────────────────────────────────────────────
+
+describe("RecoveryScreen cause codes", () => {
+	for (const cause of ["disk_full", "access_denied", "file_locked", "database_damaged", "unknown"] as const) {
+		test(`${cause} lands in the what-happened sentence`, () => {
+			const view = renderLocal(makeRecovery({ failure: makeFailure({ cause }) }));
+			expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause[cause]}.`);
+		});
+	}
+});
+
+// ── Data lines, in their order of precedence ─────────────────────────────────
+
+describe("RecoveryScreen data lines", () => {
+	test("a lastRestore of THIS start recorded as applied: the restore came back around", () => {
+		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "applied" }) }));
+		expect(textOf(view)).toContain(COPY.restoreAppliedAgain);
+		expect(textOf(view)).not.toContain(COPY.dataUntouched);
+	});
+
+	test("a lastRestore of THIS start with a reason: the restore did not go through, naming it", () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+		);
+		expect(textOf(view)).toContain(`${COPY.restoreNotApplied} swap_failed.`);
+	});
+
+	test("a lastRestore of THIS start with a null reason: the restore did not go through, cause-unknown text", () => {
+		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: null }) }));
+		expect(textOf(view)).toContain(`${COPY.restoreNotApplied} ${COPY.cause.unknown}.`);
+	});
+
+	test("a rolled-back lastRestore of THIS start: the restore did not go through", () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ status: "rolled-back", reason: "swap_failed" }) }),
+		);
+		expect(textOf(view)).toContain(COPY.restoreNotApplied);
+	});
+
+	test("a lastRestore older than bootStartedAt is ignored: the store-not-opened line wins", () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ finishedAt: OLDER_THAN_BOOT, status: "applied" }) }),
+		);
+		expect(textOf(view)).toContain(COPY.dataUntouched);
+		expect(textOf(view)).not.toContain(COPY.restoreAppliedAgain);
+	});
+
+	test("no lastRestore with the store not opened: the data was not touched", () => {
+		const view = renderLocal(mockScenarioRecovery());
+		expect(textOf(view)).toContain(COPY.dataUntouched);
+	});
+
+	test("no lastRestore, store opened, update approved: the update stopped halfway", () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "approved", storeOpened: true }) }),
+		);
+		expect(textOf(view)).toContain(COPY.dataUpdateInterrupted);
+	});
+
+	test("no lastRestore, store opened, update not approved: the app opened the data", () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "not-needed", storeOpened: true, cause: "unknown" }) }),
+		);
+		expect(textOf(view)).toContain(COPY.dataOpened);
+	});
+});
+
+// ── Retry button ─────────────────────────────────────────────────────────────
+
+describe("RecoveryScreen retry button", () => {
+	test("present when the store was not opened", () => {
+		const view = renderLocal(mockScenarioRecovery());
+		expect(view.getByRole("button", { name: "Retry" })).toBeTruthy();
+	});
+
+	test("absent when the store was opened", () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "approved", storeOpened: true }) }),
+		);
+		expect(view.queryByRole("button", { name: "Retry" })).toBeNull();
+	});
+});
+
+// ── Step pairs ───────────────────────────────────────────────────────────────
+
+describe("RecoveryScreen steps", () => {
+	test("disk_full: free up space, then the report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "disk_full" }) }));
+		expect(textOf(view)).toContain(COPY.stepRetryDiskFull);
+		expect(textOf(view)).toContain(COPY.stepReport);
+	});
+
+	test("access_denied: grant access, then the report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "access_denied" }) }));
+		expect(textOf(view)).toContain(COPY.stepRetryAccessDenied);
+		expect(textOf(view)).toContain(COPY.stepReport);
+	});
+
+	test("file_locked: close the holding program, then the report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "file_locked" }) }));
+		expect(textOf(view)).toContain(COPY.stepRetryFileLocked);
+		expect(textOf(view)).toContain(COPY.stepReport);
+	});
+
+	test("unknown cause: press retry, then the report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "unknown" }) }));
+		expect(textOf(view)).toContain(COPY.stepRetryUnknown);
+		expect(textOf(view)).toContain(COPY.stepReport);
+	});
+
+	test("database_damaged: the restore is step 1, with the after-restore report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "database_damaged" }) }));
+		expect(textOf(view)).toContain(COPY.stepRestore);
+		expect(textOf(view)).toContain(COPY.stepReportAfterRestore);
+		expect(textOf(view)).not.toContain(COPY.stepRetryDiskFull);
+	});
+
+	test("store opened (no retry): start the app again, then restore-or-report", () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "not-needed", storeOpened: true, cause: "unknown" }) }),
+		);
+		expect(textOf(view)).toContain(COPY.stepRestart);
+		expect(textOf(view)).toContain(COPY.stepRestoreOrReport);
+	});
+});
+
+// ── Restore button ───────────────────────────────────────────────────────────
+
+describe("RecoveryScreen restore button", () => {
+	test("rendered only when onRestore is given", () => {
+		const withRestore = renderLocal(mockScenarioRecovery(), { onRestore: () => {} });
+		expect(withRestore.getByRole("button", { name: COPY.restoreButton })).toBeTruthy();
+		withRestore.unmount();
+
+		const withoutRestore = renderLocal(mockScenarioRecovery());
+		expect(withoutRestore.queryByRole("button", { name: COPY.restoreButton })).toBeNull();
+	});
+});
+
+// ── Remote variant ───────────────────────────────────────────────────────────
+
+describe("RecoveryScreen remote variant", () => {
+	test("shows its two sentences and no buttons", () => {
+		const view = renderRemote();
+		expect(textOf(view)).toContain(COPY.remoteTitle);
+		expect(textOf(view)).toContain(COPY.remoteBody);
+		expect(textOf(view)).not.toContain(COPY.titleStart);
+		expect(view.container.querySelectorAll("button")).toHaveLength(0);
+	});
+});
+
+// ── Details disclosure ───────────────────────────────────────────────────────
+
+describe("RecoveryScreen details disclosure", () => {
+	test("starts collapsed, reveals the technical reason, and toggles aria-expanded", async () => {
+		const view = renderLocal(mockScenarioRecovery());
+		const toggle = view.getByRole("button", { name: COPY.details }) as HTMLButtonElement;
+
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(textOf(view)).not.toContain(TECH_REASON);
+
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(textOf(view)).toContain(TECH_REASON);
+		expect(textOf(view)).toContain("StartupRefusedError");
+
+		fireEvent.click(toggle);
+		// The state flips synchronously; the body's exit animation (the shared
+		// AnimatedDisclosure, 0.25s) removes the text — wait for it, no sleeps.
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		await waitFor(() => expect(textOf(view)).not.toContain(TECH_REASON));
+	});
+});
+
+// ── Copied error report ──────────────────────────────────────────────────────
+
+describe("RecoveryScreen copied error report", () => {
+	test("writes the plain-text report — version, title, cause, stage, update state, data opened, error — and shows Copied", async () => {
+		const view = renderLocal(mockScenarioRecovery());
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain("Vibe Tavern 1.2.3 — Vibe Tavern could not start");
+		expect(report).toContain(COPY.reportCause(COPY.cause.disk_full, "disk_full"));
+		expect(report).toContain(COPY.reportStageRestorePoint);
+		expect(report).toContain(COPY.reportUpdateRefused);
+		expect(report).toContain(COPY.reportDataOpenedNo);
+		expect(report).toContain(COPY.reportError("StartupRefusedError", TECH_REASON));
+		expect(report).not.toContain("The restore at this start");
+
+		await waitFor(() => expect(textOf(view)).toContain(COPY.copied));
+	});
+
+	test("names the boot stage and the approved update in the report", async () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "approved", storeOpened: true }) }),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportStageBoot);
+		expect(report).toContain(COPY.reportUpdateApproved);
+		expect(report).toContain(COPY.reportDataOpenedYes);
+	});
+
+	test("includes this start's restore outcome in the report", async () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportRestore("failed", "swap_failed"));
+	});
+
+	test("an outcome of an EARLIER start stands under no restore label in the report", async () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ status: "applied", finishedAt: OLDER_THAN_BOOT }) }),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).not.toContain("The restore at this start");
+	});
+
+	test("an applied restore (reason null) renders the status alone — no literal null", async () => {
+		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "applied", reason: null }) }));
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportRestoreStatusOnly("applied"));
+		expect(report).not.toContain("null");
+	});
+
+	test("falls back to the unknown word when the server reports no version", async () => {
+		const view = renderLocal(makeRecovery({ appVersion: null }));
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain("Vibe Tavern Unknown —");
+	});
+
+	test("shows the failure line when the copy is rejected", async () => {
+		copyText.mockImplementation(async () => ({ ok: false, error: "rejected" }));
+		const view = renderLocal(mockScenarioRecovery());
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(textOf(view)).toContain(COPY.copyFailed));
+		expect(textOf(view)).not.toContain(COPY.copied);
+	});
+});
+
+// ── Scroll and layout contract (supervisor audit 2026-12-07) ────────────────
+// A DOM test cannot measure layout, so the contract is pinned by the rendered
+// class names. The app's document never scrolls — styles.css sets
+// `html, body { height: 100%; overflow: hidden }` — so the screen's root
+// must be the scroll box itself: EXACTLY the viewport tall (`h-screen`,
+// the box every full screen of this app lives in) with `overflow-y-auto`
+// (the deviation from the sibling's `overflow-hidden`), the column centered
+// through auto margins that collapse to zero on overflow, and no
+// overflow-hidden / justify-center left to clip or trap the column.
+// `min-h-screen` is a measured NO: a floor only makes the root grow with its
+// content, so it never overflows itself and never scrolls.
+
+describe("RecoveryScreen scroll and layout contract", () => {
+	test("the local screen: h-screen scroll-box root, auto-margin column, no clipping classes", () => {
+		const view = renderLocal(mockScenarioRecovery());
+
+		const root = view.container.firstElementChild as HTMLElement;
+		expect(root.className.split(" ")).toContain("h-screen");
+		expect(root.className).toContain("overflow-y-auto");
+		expect(root.className.split(" ")).not.toContain("overflow-hidden");
+		expect(root.className.split(" ")).not.toContain("min-h-screen");
+
+		const main = root.firstElementChild as HTMLElement;
+		expect(main.className).not.toContain("justify-center");
+		expect(main.className).not.toContain("overflow-hidden");
+
+		const column = main.firstElementChild as HTMLElement;
+		expect(column.className).toContain("my-auto");
+	});
+
+	test("the remote variant obeys the same scroll contract", () => {
+		const view = renderRemote();
+
+		const root = view.container.firstElementChild as HTMLElement;
+		expect(root.className.split(" ")).toContain("h-screen");
+		expect(root.className).toContain("overflow-y-auto");
+		expect(root.className.split(" ")).not.toContain("overflow-hidden");
+		expect(root.className.split(" ")).not.toContain("min-h-screen");
+
+		const main = root.firstElementChild as HTMLElement;
+		expect(main.className).not.toContain("justify-center");
+
+		const column = main.firstElementChild as HTMLElement;
+		expect(column.className).toContain("my-auto");
+	});
+
+	test("the two steps are a left-aligned block: numbers outside, wrapped lines aligned with the text, centered as a block", () => {
+		const view = renderLocal(mockScenarioRecovery());
+
+		const list = view.container.querySelector("ol") as HTMLOListElement;
+		expect(list.className).toContain("text-left");
+		expect(list.className).toContain("pl-10");
+		expect(list.className).toContain("mx-auto");
+		expect(list.className).toContain("w-fit");
+		expect(list.className).not.toContain("list-inside");
+	});
+});
+
+// ── Retry flow ───────────────────────────────────────────────────────────────
+
+describe("RecoveryScreen retry flow", () => {
+	test("disables while the retry is in flight and shows the failure line on refused", async () => {
+		let release!: (accepted: boolean) => void;
+		const inFlight = new Promise<boolean>((resolve) => {
+			release = resolve;
+		});
+		const onRetry = mock(() => inFlight);
+		const view = renderLocal(mockScenarioRecovery(), { onRetry });
+
+		const retryButton = view.getByRole("button", { name: "Retry" }) as HTMLButtonElement;
+		expect(retryButton.disabled).toBe(false);
+
+		fireEvent.click(retryButton);
+		expect(onRetry).toHaveBeenCalledTimes(1);
+		expect(retryButton.disabled).toBe(true);
+		expect(textOf(view)).not.toContain(COPY.retryFailed);
+
+		await act(async () => {
+			release(false);
+			await inFlight;
+		});
+
+		expect(textOf(view)).toContain(COPY.retryFailed);
+		expect(retryButton.disabled).toBe(false);
+	});
+
+	test("a rejected onRetry clears the in-flight state and shows the failure line", async () => {
+		let reject!: (error: Error) => void;
+		const rejecting = new Promise<boolean>((_resolve, fail) => {
+			reject = fail;
+		});
+		const onRetry = mock(() => rejecting);
+		const view = renderLocal(mockScenarioRecovery(), { onRetry });
+
+		const retryButton = view.getByRole("button", { name: "Retry" }) as HTMLButtonElement;
+		fireEvent.click(retryButton);
+		expect(retryButton.disabled).toBe(true);
+
+		await act(async () => {
+			reject(new Error("the retry request exploded"));
+			await rejecting.catch(() => undefined);
+		});
+
+		expect(textOf(view)).toContain(COPY.retryFailed);
+		expect(retryButton.disabled).toBe(false);
+	});
+});

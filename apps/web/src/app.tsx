@@ -1,17 +1,20 @@
 import { useVibeTavernApp } from "./hooks/use-vibe-tavern-app.js";
 import { useT } from "./i18n/context.js";
+import { retryRecovery } from "./api/recovery-api.js";
 import { AppShell } from "./components/layout/AppShell.js";
 import { FloatingGalleryViewers } from "./components/build/editors/FloatingGalleryViewers.js";
+import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
 import { TooltipProvider } from "./components/shared/Tooltip.js";
 import { Logo } from "./components/shared/Logo.js";
 import { useSessionStore } from "./stores/session-store.js";
 
 export function App() {
   const { t } = useT();
-  const { isLoading, loadError, retryLoad } = useVibeTavernApp();
+  const { isLoading, loadError, recoveryState, retryLoad } = useVibeTavernApp();
   const sessionRevoked = useSessionStore((s) => s.revoked);
   const resetSession = useSessionStore((s) => s.reset);
 
+  // forks: 1 — RecoveryScreen
   if (sessionRevoked) {
     return (
       <div className="flex h-screen overflow-hidden bg-bg text-t1 font-ui">
@@ -35,7 +38,25 @@ export function App() {
     );
   }
 
-  if (isLoading) {
+  // Recovery mode (SU-11/C1): the server refused or failed its start and
+  // says so through /api/recovery/status — the honest screen replaces the
+  // generic error. A remote viewer (the 403 answer) gets the notice only.
+  if (recoveryState.kind === "recovery") {
+    return (
+      <RecoveryScreen
+        kind="recovery"
+        recovery={recoveryState.status.recovery}
+        onRetry={async () => (await retryRecovery(recoveryState.status.recovery.actionToken)) === "accepted"}
+      />
+    );
+  }
+  if (recoveryState.kind === "remote") {
+    return <RecoveryScreen kind="remote" />;
+  }
+
+  // While the recovery status request is in flight the loading screen stays
+  // up — the generic error must not flash first.
+  if (isLoading || recoveryState.kind === "checking") {
     return (
       <div className="flex h-screen overflow-hidden bg-bg text-t1 font-ui">
         <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-hidden">
