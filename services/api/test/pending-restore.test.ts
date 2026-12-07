@@ -28,7 +28,7 @@
  * and files — is the success case itself.
  */
 import { describe, it, expect } from "bun:test";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -39,7 +39,7 @@ import { extractArchive } from "../src/server/archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/backup-service.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
-import { pendingRestoreMarkerPath, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { pendingRestoreMarkerPath, stageRecoveryRestore, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
@@ -240,8 +240,13 @@ function readRows(dbFilePath: string): { apiKey: string | null; characterName: s
 
 /** Stage one install's state into another install's staging tree through the
  *  REAL upstream pipeline (BR-3 create → BR-4 layout → stage A staging) and
- *  return the marker the hook will consume. */
-async function stageInstallInto(source: InstallFixture, target: InstallFixture): Promise<PendingRestoreMarker> {
+ *  return the marker the hook will consume. The marker is a ROUTE-staged
+ *  one, so its restore point is always a string — only a recovery marker's
+ *  is null (SU-11/B). */
+async function stageInstallInto(
+	source: InstallFixture,
+	target: InstallFixture,
+): Promise<PendingRestoreMarker & { readonly restorePoint: string }> {
 	const uploadId = randomUUID();
 	await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
 	const created = await createVtBackup({
@@ -258,6 +263,31 @@ async function stageInstallInto(source: InstallFixture, target: InstallFixture):
 		dbPath: target.dbPath,
 		mode: "replace",
 		vtVersion: VT_VERSION,
+		readRunningMigrationJournal: target.readRunningMigrationJournal,
+		log: () => {},
+	});
+	return JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker & {
+		readonly restorePoint: string;
+	};
+}
+
+/** Stage one install's state as a RECOVERY restore into another install: the
+ *  archive is placed directly in the target's backups/ (in recovery mode the
+ *  upload API is not running — archives already in backups/ are all there
+ *  is) and staged through `stageRecoveryRestore` — origin recovery,
+ *  restorePoint null. Returns the marker the hook will consume. */
+async function stageRecoveryInto(source: InstallFixture, target: InstallFixture, archiveName: string): Promise<PendingRestoreMarker> {
+	const created = await createVtBackup({
+		dataDir: source.dataDir,
+		dbPath: source.dbPath,
+		vtVersion: VT_VERSION,
+		secretsIncluded: true,
+		tracesIncluded: true,
+	});
+	await writeArchiveToFile(created.archive, join(target.backupsDir, archiveName));
+	await stageRecoveryRestore({
+		archiveName,
+		dataDir: target.dataDir,
 		readRunningMigrationJournal: target.readRunningMigrationJournal,
 		log: () => {},
 	});
@@ -938,5 +968,155 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(join(asideDir, "summaries", "fresh-note.json"))).toBe(false);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+});
+
+describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
+	const RECOVERY_ARCHIVE = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+
+	it("a recovery-staged marker applies at the next start: restorePoint null, items in place, the old install aside", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		expect(marker.origin).toBe("recovery");
+		expect(marker.restorePoint).toBeNull();
+
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+
+		// The result carries NO restore point — a recovery restore has none.
+		expect(outcome.restorePoint).toBeNull();
+		// The rows and files are the source install's.
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect([...(await fileHashes(target, INCOMING_ITEMS)).entries()].sort()).toEqual([...incomingHashes.entries()].sort());
+		// The old install sits complete in the replaced folder; the staged
+		// archive the recovery started from is untouched in backups/.
+		const asideDirName = outcome.movedAsideDir;
+		if (asideDirName === null) throw new Error("applied outcome carries no replaced folder");
+		expect(await isFile(join(target.backupsDir, asideDirName, "characters", "b-only.json"))).toBe(true);
+		expect(readRows(join(target.backupsDir, asideDirName, SNAPSHOT_ARCHIVE_NAME)).apiKey).toBe(API_KEYS.B);
+		expect(await isFile(join(target.backupsDir, RECOVERY_ARCHIVE))).toBe(true);
+		// Success cleanup: the marker is gone.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		// The recorded result repeats the recovery shape.
+		const result = await readResult(target);
+		expect(result.status).toBe("applied");
+		expect(result.restorePoint).toBeNull();
+		expect(result.nonce).toBe(marker.nonce);
+	});
+
+	it("a marker this build cannot trust refuses as corrupt_marker and is never removed", async () => {
+		// (a) restorePoint null WITHOUT the recovery origin: no swap contract
+		// this build knows writes that shape — a corrupt marker, never removed.
+		const sourceA = await makeInstall("A");
+		const targetA = await makeInstall("B");
+		const markerA = await stageRecoveryInto(sourceA, targetA, RECOVERY_ARCHIVE);
+		const stripped: Record<string, unknown> = { ...markerA };
+		delete stripped["origin"];
+		stripped["restorePoint"] = null;
+		await writeFile(pendingRestoreMarkerPath(targetA.dataDir), `${JSON.stringify(stripped, null, 2)}\n`, "utf-8");
+		const filesBeforeA = await fileHashes(targetA, [...targetA.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(targetA.dbPath);
+		const outcomeA = expectStatus(await runHook(targetA), "failed");
+		expect(outcomeA.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(targetA.dataDir))).toBe(true);
+		// Nothing moved: the files are in place, no replaced folder exists,
+		// the staged extraction still waits.
+		expect(await fileHashes(targetA, [...targetA.files.keys()])).toEqual(filesBeforeA);
+		expect((await readdir(targetA.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect(await exists(join(targetA.dataDir, ...markerA.extractionDir.split("/")))).toBe(true);
+
+		// (b) an origin that is neither absent nor "recovery" — corrupt even
+		// with a legal string restore point on an otherwise staged marker.
+		const sourceB = await makeInstall("A");
+		const targetB = await makeInstall("B");
+		const markerB = await stageInstallInto(sourceB, targetB);
+		const crafted: Record<string, unknown> = { ...markerB, origin: "migrating" };
+		await writeFile(pendingRestoreMarkerPath(targetB.dataDir), `${JSON.stringify(crafted, null, 2)}\n`, "utf-8");
+		const filesBeforeB = await fileHashes(targetB, [...targetB.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(targetB.dbPath);
+		const outcomeB = expectStatus(await runHook(targetB), "failed");
+		expect(outcomeB.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(targetB.dataDir))).toBe(true);
+		expect(await fileHashes(targetB, [...targetB.files.keys()])).toEqual(filesBeforeB);
+		expect(await exists(join(targetB.dataDir, ...markerB.extractionDir.split("/")))).toBe(true);
+	});
+
+	it("a recovery swap's rename-back failure has NO fallback: failed / recovery_incomplete, marker kept, no .tmp-restore-item-*, next run resumes", async () => {
+		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
+		const target = await makeInstall("B");
+		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraTargetAbs = join(target.dataDir, "characters", "mira.json");
+		const miraStagedAbs = join(target.dataDir, ...marker.extractionDir.split("/"), "characters", "mira.json");
+		const lateTargetAbs = join(target.dataDir, "summaries", "late.json");
+		const stagedMiraBytes = new Uint8Array(await readFile(miraStagedAbs));
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(
+			await runHook(target, {
+				now: () => FIXED_NOW,
+				rename: async (from, to) => {
+					// Fail mira's rename-BACK (target → extraction) only; fail a
+					// later item's forward into-place rename (the trigger that
+					// sends the swap into rollback with mira already swapped).
+					if (from === miraTargetAbs && to === miraStagedAbs) throw new Error("injected rename-back failure");
+					if (to === lateTargetAbs) throw new Error("injected forward failure on a later item");
+					// A REAL rename for every other move (the existing idiom).
+					await rename(from, to);
+				},
+			}),
+			"failed",
+		);
+		expect(outcome.reason).toBe("recovery_incomplete");
+		expect(outcome.detail).toContain("injected forward failure");
+		// The fallback's failure is the recorded recovery failure: a recovery
+		// restore has no restore point to fall back to.
+		expect(outcome.detail).toContain("no restore point to fall back to");
+		expect(outcome.detail).toContain("characters/mira.json");
+
+		// No `.tmp-restore-item-*` folder was ever created — the recovery
+		// fallback refuses before any extraction root is made.
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith(".tmp-restore-item-"))).toEqual([]);
+
+		// The marker STAYS — the origin survives the rewrite, the journal is
+		// reduced to exactly the item still swapped in place.
+		const markerAfter = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+		expect(markerAfter.origin).toBe("recovery");
+		expect(markerAfter.restorePoint).toBeNull();
+		expect(markerAfter.journal).toEqual([{ path: "characters/mira.json", kind: "swapped" }]);
+
+		// The next start resumes FORWARD to the restored install.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
+		expect(await exists(lateTargetAbs)).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a recovery marker whose staged database is missing refuses staged_db_missing, as for any marker", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		await rm(join(target.dataDir, ...marker.extractionDir.split("/"), SNAPSHOT_ARCHIVE_NAME), { force: true });
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("staged_db_missing");
+		// A FRESH marker that cannot drive a swap is removed (nothing moved),
+		// and the install still runs on its own database.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
 	});
 });

@@ -130,6 +130,14 @@ function parseAutoBackupTimestamp(name: string): number | null {
 	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
 }
 
+/** True when this whole name is one of THIS module's automatic-backup files
+ *  (`auto-<timestamp>.vtbackup`) — exported for the recovery screen's
+ *  restorable-archive listing (SU-11/B), which classifies by name through
+ *  the ONE pattern instead of restating it. */
+export function isAutoBackupName(name: string): boolean {
+	return AUTO_BACKUP_NAME_PATTERN.test(name);
+}
+
 /**
  * Run one automatic-backup check. Never throws: every outcome — skipped
  * (disabled / fresh / busy), written, or failed — comes back as a value,

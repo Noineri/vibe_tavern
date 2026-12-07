@@ -43,6 +43,18 @@
  * recovers (its journal degrades to empty and the existence logic re-derives
  * everything).
  *
+ * The recovery variant (SU-11/B): a marker with `origin: "recovery"` and
+ * `restorePoint: null` was staged by `stageRecoveryRestore` from an archive
+ * already in `backups/` while the app could not start — no restore-point
+ * archive exists BY DEFINITION, and the replaced folder is the only copy of
+ * the replaced state. The swap itself is unchanged; what is weaker is the
+ * rollback's fallback: `restoreItemFromRestorePoint` refuses at once (there
+ * is nothing to fall back to, and no recovery root is even created), the
+ * item is recorded as a recovery failure, and the outcome is the existing
+ * partial-recovery path — `failed`, reason `recovery_incomplete`, the
+ * marker kept with the reduced journal, the next start resuming forward to
+ * the restored install.
+ *
  * On failure: roll back through the journal in reverse — the staged content
  * moves back into the extraction, the old content (plus DB sidecars) moves
  * back into place, moved-aside extras return; where a rename-back fails, the
@@ -59,20 +71,19 @@
  */
 
 import { mkdir, rename as fsRename, rm, stat } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
-import { isSafeRelativeEntryPath, walkFiles } from "../domain/backup/backup-validator.js";
+import { walkFiles } from "../domain/backup/backup-validator.js";
 import {
-	isReplacedDirName,
-	isRestorePointName,
 	pendingRestoreMarkerPath,
 	writeMarker,
 	type PendingRestoreJournalEntry,
 	type PendingRestoreMarker,
 	type ReplaceRestoreMode,
 } from "../domain/backup/restore-service.js";
-import { backupTimestamp, type AutoBackupLog } from "../domain/backup/auto-backup-service.js";
+import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restore-marker-gate.js";
+import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -133,31 +144,6 @@ export interface ApplyPendingRestoreInput {
 	readonly rename?: (from: string, to: string) => Promise<void>;
 }
 
-/** The parsed marker plus its swap progress, as the hook consumes them. */
-interface MarkerFacts {
-	readonly dataDirAbs: string;
-	readonly marker: PendingRestoreMarker;
-	readonly extractionAbs: string;
-	readonly scopeRoot: string;
-	readonly restorePointPath: string;
-	readonly replacedDirName: string;
-	readonly replacedDirAbs: string;
-	readonly journal: PendingRestoreJournalEntry[];
-	/** The staged item list — the marker's persisted set when the swap has
-	 *  begun, the fresh walk of the extraction otherwise. */
-	readonly stagedItems: readonly string[];
-	/** True when the marker carries swap progress (the swap has begun) — a
-	 *  begun swap's marker is never removed, whatever goes wrong. */
-	readonly swapStarted: boolean;
-}
-
-/** A refusal waiting to be recorded (no side effects at gate time). */
-interface GateRefusal {
-	readonly reason: string;
-	readonly detail: string;
-	readonly removeMarker: boolean;
-}
-
 // ─── Paths ───────────────────────────────────────────────────────────────────
 
 /** The restore result file's absolute path for this install. */
@@ -212,19 +198,6 @@ const isFile = (path: string): Promise<boolean> =>
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * One data-dir-relative forward-slash marker path as an absolute path, or
- * null when the value is not a safe relative path. The marker is
- * server-written, but it is read back as data — this guard keeps every path
- * it names inside the install before anything is moved.
- */
-function safeDataDirPath(dataDir: string, relativePath: string): string | null {
-	if (relativePath.length === 0 || relativePath.includes("\\")) return null;
-	const segments = relativePath.split("/");
-	if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) return null;
-	return join(dataDir, ...segments);
 }
 
 // ─── The hook ────────────────────────────────────────────────────────────────
@@ -293,7 +266,14 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	// are gone from the extraction, so a resumed run must not re-derive the
 	// set from what is left there.
 	const stagedDbAbs = join(gated.facts.scopeRoot, SNAPSHOT_ARCHIVE_NAME);
-	if (!(await isFile(gated.facts.restorePointPath))) {
+	// The restore-point refusal applies to a STRING restore point only — a
+	// recovery marker (null) has no restore point by definition; its missing
+	// fallback is handled per item by the rollback's recovery-failure path.
+	if (
+		gated.facts.marker.restorePoint !== null &&
+		gated.facts.restorePointPath !== null &&
+		!(await isFile(gated.facts.restorePointPath))
+	) {
 		return await recordRefusal(input, dataDir, now, gated.facts.marker, {
 			reason: "restore_point_missing",
 			detail: gated.facts.marker.restorePoint,
@@ -405,134 +385,6 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	});
 	input.log(`[restore] pending replace restore applied: ${result.appliedCount} item(s) swapped, old install in ${facts.replacedDirName}`);
 	return result;
-}
-
-// ─── Marker gating ───────────────────────────────────────────────────────────
-
-/**
- * Gate the parsed marker into typed facts — no side effects; every refusal
- * comes back as a descriptor for the caller to record. Removal policy:
- * a marker whose swap has begun is never removed (the next start's recovery
- * needs it); a fresh marker that cannot drive a swap is removed (nothing was
- * ever moved); a marker this build does not understand is never removed.
- */
-function gateMarker(
-	dataDir: string,
-	now: () => Date,
-	parsed: unknown,
-): { readonly facts: MarkerFacts } | { readonly refusal: GateRefusal } {
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		return { refusal: { reason: "corrupt_marker", detail: "not an object", removeMarker: false } };
-	}
-	const record = parsed as Record<string, unknown>;
-	if (record["markerVersion"] !== 1) {
-		return { refusal: { reason: "unsupported_marker_version", detail: String(record["markerVersion"]), removeMarker: false } };
-	}
-	if (record["mode"] !== "replace") {
-		// The seam BR-8 widens: this build never removes a marker whose mode
-		// it does not implement — a newer VT may have written it mid-swap.
-		return { refusal: { reason: "unsupported_restore_mode", detail: String(record["mode"]), removeMarker: false } };
-	}
-	const kind = record["kind"];
-	if (kind !== undefined && kind !== "full" && kind !== "db-only") {
-		return { refusal: { reason: "unsupported_marker_kind", detail: String(kind), removeMarker: false } };
-	}
-	if (
-		typeof record["extractionDir"] !== "string" ||
-		typeof record["rootPrefix"] !== "string" ||
-		typeof record["restorePoint"] !== "string"
-	) {
-		return { refusal: { reason: "corrupt_marker", detail: "missing string fields", removeMarker: false } };
-	}
-	const extractionAbs = safeDataDirPath(dataDir, record["extractionDir"]);
-	const stagingRootAbs = resolve(dataDir, "backups", "staging");
-	if (
-		extractionAbs === null ||
-		!extractionAbs.startsWith(resolve(dataDir, "backups") + sep) ||
-		!extractionAbs.startsWith(stagingRootAbs + sep)
-	) {
-		return { refusal: { reason: "unsafe_marker_path", detail: String(record["extractionDir"]), removeMarker: false } };
-	}
-	const rootPrefix = record["rootPrefix"];
-	if (rootPrefix !== "" && (rootPrefix.includes("/") || rootPrefix.includes("\\") || rootPrefix === "." || rootPrefix === "..")) {
-		return { refusal: { reason: "unsafe_marker_path", detail: `rootPrefix ${rootPrefix}`, removeMarker: false } };
-	}
-	if (!isRestorePointName(record["restorePoint"])) {
-		return { refusal: { reason: "unsafe_marker_path", detail: `restorePoint ${record["restorePoint"]}`, removeMarker: false } };
-	}
-
-	// Progress fields — advisory (see the module doc): a damaged journal
-	// degrades to empty, a damaged folder name to a fresh one; the per-item
-	// existence logic re-derives the truth either way. A path the marker
-	// names as a STRING is different: it is about to be joined into a move
-	// target, so every one of them must pass the ONE entry-path shape rule
-	// before the first move (BR-6b/B) — a traversal, backslash, NUL,
-	// drive-qualified or absolute spelling is a crafted marker and refuses as
-	// unsafe_marker_path, under that reason's existing keep policy. A
-	// non-string path stays damage (it degrades as documented and can never
-	// reach a mover). The replaced folder must match the whole name this
-	// module itself writes — never anything else that merely starts with
-	// `replaced-`.
-	const rawReplacedDir = record["replacedDir"];
-	if (typeof rawReplacedDir === "string" && !isReplacedDirName(rawReplacedDir)) {
-		return { refusal: { reason: "unsafe_marker_path", detail: `replacedDir ${rawReplacedDir}`, removeMarker: false } };
-	}
-	const replacedDirName = typeof rawReplacedDir === "string" ? rawReplacedDir : `replaced-${backupTimestamp(now())}`;
-	const journal: PendingRestoreJournalEntry[] = [];
-	if (Array.isArray(record["journal"])) {
-		for (const entry of record["journal"]) {
-			if (typeof entry !== "object" || entry === null) continue;
-			const candidate = entry as Record<string, unknown>;
-			if (typeof candidate["path"] !== "string") continue;
-			if (!isSafeRelativeEntryPath(candidate["path"])) {
-				return { refusal: { reason: "unsafe_marker_path", detail: `journal path ${candidate["path"]}`, removeMarker: false } };
-			}
-			if (candidate["kind"] !== "swapped" && candidate["kind"] !== "moved-aside") continue;
-			journal.push({ path: candidate["path"], kind: candidate["kind"] });
-		}
-	}
-	const swapStarted = record["replacedDir"] !== undefined || record["journal"] !== undefined;
-	if (Array.isArray(record["staged"])) {
-		for (const entry of record["staged"]) {
-			if (typeof entry !== "string") continue;
-			if (!isSafeRelativeEntryPath(entry)) {
-				return { refusal: { reason: "unsafe_marker_path", detail: `staged entry ${entry}`, removeMarker: false } };
-			}
-		}
-	}
-	const stagedList = Array.isArray(record["staged"])
-		? record["staged"].filter((entry): entry is string => typeof entry === "string")
-		: undefined;
-
-	const marker: PendingRestoreMarker = {
-		markerVersion: 1,
-		mode: "replace",
-		kind,
-		uploadId: typeof record["uploadId"] === "string" ? record["uploadId"] : "",
-		extractionDir: record["extractionDir"],
-		rootPrefix,
-		restorePoint: record["restorePoint"],
-		nonce: typeof record["nonce"] === "string" ? record["nonce"] : "",
-		stagedAt: typeof record["stagedAt"] === "string" ? record["stagedAt"] : "",
-		replacedDir: replacedDirName,
-		staged: stagedList,
-		journal,
-	};
-
-	return {
-		facts: {
-			dataDirAbs: dataDir,
-			marker,
-			extractionAbs,
-			scopeRoot: rootPrefix === "" ? extractionAbs : join(extractionAbs, rootPrefix),
-			restorePointPath: join(dataDir, "backups", marker.restorePoint),
-			replacedDirName,
-			replacedDirAbs: join(dataDir, "backups", replacedDirName),
-			journal,
-			stagedItems: stagedList ?? [],
-			swapStarted,
-		},
-	};
 }
 
 // ─── The item swap ───────────────────────────────────────────────────────────
@@ -717,7 +569,9 @@ async function rollBackAndRecord(
  * journal's rename-back cannot. The restore point is this unit's own archive
  * (BR-3's layout: every item at the archive root, forward slashes), extracted
  * through the ONE extractor into a `.tmp-` folder under `backups/`, then the
- * item renamed into place.
+ * item renamed into place. A recovery marker (restorePoint null) has no
+ * fallback: this throws at once, BEFORE any recovery root is created — the
+ * caller records the item as a recovery failure.
  */
 async function restoreItemFromRestorePoint(
 	_input: ApplyPendingRestoreInput,
@@ -726,10 +580,14 @@ async function restoreItemFromRestorePoint(
 	targetAbs: string,
 	move: (from: string, to: string) => Promise<void>,
 ): Promise<void> {
+	const restorePointPath = facts.restorePointPath;
+	if (restorePointPath === null) {
+		throw new Error(`the recovery restore has no restore point to fall back to for ${entry.path}`);
+	}
 	const tempRoot = join(facts.dataDirAbs, "backups", `.tmp-restore-item-${crypto.randomUUID()}`);
 	try {
 		await mkdir(tempRoot, { recursive: true });
-		await extractArchive(facts.restorePointPath, tempRoot);
+		await extractArchive(restorePointPath, tempRoot);
 		const source = join(tempRoot, ...entry.path.split("/"));
 		if (!(await isFile(source))) {
 			throw new Error(`the restore point does not carry ${entry.path}`);
