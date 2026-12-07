@@ -26,6 +26,7 @@ import {
 	createRecoveryApp,
 	describeStartupFailure,
 	formatRecoveryModeLine,
+	getCurrentVersion,
 	apiNotReadyResponse,
 	serveErrorResponse,
 	readJournalFromFile,
@@ -74,17 +75,31 @@ if (apiEnabled) {
 	const collectStartupProgress: StartupProgress = (event) => {
 		startupEvents.push(event);
 	};
-	createRuntimeApp({
-		mode: "dev",
-		rootDir: ROOT,
-		dataDir: resolve(ROOT, "data"),
-		assetsDir: resolve(ROOT, "data", "assets"),
-		onStartupProgress: collectStartupProgress,
-	}).then(
-		(app) => {
+	// When THIS process began its start (SU-11/B3), ISO UTC — the dev server
+	// captures it where it begins, the same fact the packaged app carries.
+	const bootStartedAt = new Date().toISOString();
+	const dataDir = resolve(ROOT, "data");
+
+	// The ONE start attempt, runnable again by the recovery screen's retry
+	// button (SU-11/B3) — the same shape as startServerRuntime's attempt: the
+	// not-ready handler goes back FIRST (the browser's reload after the
+	// retry's 202 must never land on the recovery app with the old failure),
+	// the collected events empty, then createRuntimeApp runs again; a second
+	// failure rebuilds the recovery app with the NEW failure and the SAME
+	// actions, so a second retry stays possible.
+	async function runStartAttempt(): Promise<void> {
+		apiHandler = () => apiNotReadyResponse();
+		startupEvents.length = 0;
+		try {
+			const app = await createRuntimeApp({
+				mode: "dev",
+				rootDir: ROOT,
+				dataDir,
+				assetsDir: resolve(ROOT, "data", "assets"),
+				onStartupProgress: collectStartupProgress,
+			});
 			apiHandler = (req, server) => app.fetch(req, server);
-		},
-		async (err: unknown) => {
+		} catch (err) {
 			// Recovery mode (SU-11/A): the failed start answers with its reason
 			// instead of a dead 500 — API-only, the same state the packaged app
 			// serves (see recovery-mode.ts). The plain-text 500 below stays only
@@ -92,15 +107,15 @@ if (apiEnabled) {
 			const failure = describeStartupFailure(err, startupEvents);
 			console.error(formatRecoveryModeLine("dev", failure));
 			try {
-				// The restore action's seams (SU-11/B2): the same actions the prod
-				// wiring hands over, with the dev server's own stop seam —
-				// stopRuntimeServer has no hook registered in this process, so the
-				// dev server stops its own listener instead.
+				// The action seams (SU-11/B2) with the retry (SU-11/B3): the same
+				// actions the prod wiring hands over, with the dev server's own
+				// stop seam — stopRuntimeServer has no hook registered in this
+				// process, so the dev server stops its own listener instead.
 				const recoveryApp = await createRecoveryApp({
 					failure,
 					actions: {
-						dataDir: resolve(ROOT, "data"),
-						readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(resolve(ROOT, "data")).dbPath),
+						dataDir,
+						readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(dataDir).dbPath),
 						stopServer: () => {
 							server.stop(true);
 							return true;
@@ -110,7 +125,10 @@ if (apiEnabled) {
 							if (error !== undefined) console.error(message, error);
 							else console.log(message);
 						},
+						retry: () => runStartAttempt(),
 					},
+					appVersion: getCurrentVersion(),
+					bootStartedAt,
 				});
 				apiHandler = (req, server) => recoveryApp.fetch(req, server);
 			} catch (buildError) {
@@ -122,8 +140,9 @@ if (apiEnabled) {
 						headers: { "Content-Type": "text/plain; charset=utf-8" },
 					});
 			}
-		},
-	);
+		}
+	}
+	void runStartAttempt();
 }
 
 function handleApiRequest(

@@ -55,8 +55,12 @@ export function formatRecoveryModeLine(mode: string, failure: StartupFailure): s
  * path — stopRuntimeServer is what shutdownAfterUpdate awaits (the listener
  * hook, the runtime teardowns, the SOCKS bridges). The console logger is the
  * backup units' wiring idiom (the adapter's and the boot passes' shape).
+ *
+ * `retry` (SU-11/B3) is NOT here: running the start again is the WIRING's own
+ * way — the caller spreads these seams and attaches the retry that calls its
+ * attempt function (`{ ...runtimeRecoveryActions(config), retry }`).
  */
-export function runtimeRecoveryActions(config: { readonly dataDir: string }): RecoveryActions {
+export function runtimeRecoveryActions(config: { readonly dataDir: string }): Omit<RecoveryActions, "retry"> {
 	return {
 		dataDir: config.dataDir,
 		readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(config.dataDir).dbPath),
@@ -75,14 +79,20 @@ export async function startRecoveryMode(input: {
 	readonly mode: string;
 	readonly staticDir?: string;
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
-	/** The restore action's seams (SU-11/B2) — absent: the read-only SU-11/A app. */
+	/** The action seams incl. the retry (SU-11/B2/B3) — absent: the read-only SU-11/A app. */
 	readonly actions?: RecoveryActions;
+	/** The running server's version (SU-11/B3) — the copied error description names it. */
+	readonly appVersion: string | null;
+	/** ISO UTC: when THIS process began its start (SU-11/B3) — how the screen tells a recorded restore outcome belongs to THIS start. */
+	readonly bootStartedAt: string;
 }): Promise<(req: Request, server: Bun.Server<undefined>) => Response | Promise<Response>> {
 	const failure = describeStartupFailure(input.error, input.events);
 	console.error(formatRecoveryModeLine(input.mode, failure));
 	try {
 		const app = await createRecoveryApp({
 			failure,
+			appVersion: input.appVersion,
+			bootStartedAt: input.bootStartedAt,
 			staticDir: input.staticDir,
 			embeddedWebFiles: input.embeddedWebFiles,
 			actions: input.actions,

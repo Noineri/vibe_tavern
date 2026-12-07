@@ -6,7 +6,7 @@ import { Hono } from "hono";
 
 import { createDb } from "@vibe-tavern/db";
 
-import { createRecoveryApp, RECOVERY_BACKUPS_PATH, RECOVERY_RESTORE_PATH, RECOVERY_STATUS_PATH, type RecoveryActions } from "../src/server/recovery-app.js";
+import { createRecoveryApp, recoveryErrorResponse, RECOVERY_BACKUPS_PATH, RECOVERY_RESTORE_PATH, RECOVERY_RETRY_PATH, RECOVERY_STATUS_PATH, type RecoveryActions } from "../src/server/recovery-app.js";
 import { createConfiguredOriginGuardMiddleware } from "../src/server/request-origin-guard.js";
 import type { StartupFailure } from "../src/server/startup-failure.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
@@ -14,6 +14,8 @@ import { pendingRestoreResultPath } from "../src/server/pending-restore.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
+import { unauthorized } from "../src/shared/errors.js";
+import { RECOVERY_TOKEN_HEADER } from "@vibe-tavern/api-contracts";
 
 // SU-11/A: the recovery app — what a refused or failed start serves instead
 // of a dead end. The same bundle plus ONE read-only endpoint that says what
@@ -27,7 +29,13 @@ const failure: StartupFailure = {
 	restorePointPath: null,
 	reason: "the restore point could not be written or validated",
 	errorName: "StartupRefusedError",
+	cause: "unknown",
 };
+
+// SU-11/B3: the copy button's facts, required on every recovery app — the
+// running version (through getCurrentVersion, the backup manifest's source)
+// and when THIS process began its start.
+const bootDeps = { appVersion: "1.5.2-test" as string | null, bootStartedAt: "2026-12-07T09:00:00.000Z" };
 
 const temporaryDirectories: string[] = [];
 
@@ -51,9 +59,59 @@ function embeddedMap(files: Record<string, string>): ReadonlyMap<string, Blob> {
 	return map;
 }
 
+// ─── Shared action-endpoint fixtures (SU-11/B2 restore, SU-11/B3 retry) ────
+//
+// One copy, two consumers: the token, the peer headers, the fake actions and
+// the empty data dir are the same fixtures both describes speak through.
+
+const TOKEN = "b2-recovery-test-token";
+const LOCAL_PEER = "127.0.0.1";
+const REMOTE_PEER = "203.0.113.9";
+
+const localHeaders = (): Record<string, string> => ({ "x-test-peer": LOCAL_PEER });
+const remoteHeaders = (): Record<string, string> => ({ "x-test-peer": REMOTE_PEER });
+
+interface RecordedActions {
+	actions: RecoveryActions;
+	/** The shutdown runs captured by the injected scheduleShutdown. */
+	scheduled: Array<() => Promise<void>>;
+}
+
+function fakeActions(dataDir: string, overrides: Partial<RecoveryActions> = {}): RecordedActions {
+	const scheduled: Array<() => Promise<void>> = [];
+	const actions: RecoveryActions = {
+		dataDir,
+		readRunningMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 42 }),
+		stopServer: () => true,
+		exit: () => {},
+		log: () => {},
+		peerAddress: (request) => request.headers.get("x-test-peer") ?? REMOTE_PEER,
+		createToken: () => TOKEN,
+		scheduleShutdown: (run) => {
+			scheduled.push(run);
+		},
+		retry: async () => {},
+		...overrides,
+	};
+	return { actions, scheduled };
+}
+
+/** An empty data dir: every "nothing happened" observation reads true.
+ *  The roots here are NOT registered for the afterEach rm (the SU-11/A
+ *  helper's discipline): fixtures that ran the staging open DB file
+ *  handles that Windows cannot unlink under them — the restore suites'
+ *  rule applies (restore-stage.test.ts), and the test:file wrapper's
+ *  private TEMP root sweep owns the `vt-`-prefixed leftovers. */
+async function emptyDataDir(): Promise<string> {
+	const root = await mkdtemp(join(tmpdir(), "vt-recovery-b2-"));
+	const dataDir = join(root, "data");
+	await mkdir(dataDir, { recursive: true });
+	return dataDir;
+}
+
 describe("recovery app (SU-11/A)", () => {
 	test("/health answers 503 with the recovery shape, no-store, and NO Retry-After", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const res = await app.request("/health");
 		expect(res.status).toBe(503);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -68,15 +126,15 @@ describe("recovery app (SU-11/A)", () => {
 	});
 
 	test("/api/recovery/status answers 200 with the failure verbatim", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const res = await app.request(RECOVERY_STATUS_PATH);
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
-		expect(await res.json()).toEqual({ ok: false, recovery: { failure } });
+		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt } });
 	});
 
 	test("every other API request, any method, answers the not-ready 503", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const post = await app.request("/api/characters", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -98,7 +156,7 @@ describe("recovery app (SU-11/A)", () => {
 
 	test("/ and a deep link answer the app bundle from the scratch static directory", async () => {
 		const staticDir = await scratchStaticDir();
-		const app = await createRecoveryApp({ failure, staticDir });
+		const app = await createRecoveryApp({ ...bootDeps, failure, staticDir });
 		for (const path of ["/", "/chats/chat_1"]) {
 			const res = await app.request(path);
 			expect(res.status, path).toBe(200);
@@ -108,7 +166,7 @@ describe("recovery app (SU-11/A)", () => {
 
 	test("a missing asset is a 404, never the SPA document", async () => {
 		const staticDir = await scratchStaticDir();
-		const app = await createRecoveryApp({ failure, staticDir });
+		const app = await createRecoveryApp({ ...bootDeps, failure, staticDir });
 		const res = await app.request("/assets/missing.js");
 		expect(res.status).toBe(404);
 		expect(await res.text()).toBe("Asset not found: /assets/missing.js");
@@ -116,6 +174,7 @@ describe("recovery app (SU-11/A)", () => {
 
 	test("the embedded-only variant serves /index.html from the map", async () => {
 		const app = await createRecoveryApp({
+			...bootDeps,
 			failure,
 			embeddedWebFiles: embeddedMap({ "/index.html": "<main>embedded</main>" }),
 		});
@@ -125,7 +184,7 @@ describe("recovery app (SU-11/A)", () => {
 	});
 
 	test("the API-only variant answers / with the JSON 404", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const res = await app.request("/");
 		expect(res.status).toBe(404);
 		expect(await res.json()).toEqual({ error: "Route not found: GET /" });
@@ -142,14 +201,14 @@ describe("recovery app (SU-11/A)", () => {
 
 		// …then require the recovery app to give the identical answer.
 		const staticDir = await scratchStaticDir();
-		const app = await createRecoveryApp({ failure, staticDir });
+		const app = await createRecoveryApp({ ...bootDeps, failure, staticDir });
 		const res = await app.request(RECOVERY_STATUS_PATH, { headers: { Origin: "http://foreign.example" } });
 		expect(res.status).toBe(reference.status);
 		expect(await res.json()).toEqual(referenceBody);
 	});
 
 	test("the catch-all answers unknown non-API paths with the route-not-found JSON", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const res = await app.request("/nowhere");
 		expect(res.status).toBe(404);
 		expect(await res.json()).toEqual({ error: "Route not found: GET /nowhere" });
@@ -166,50 +225,7 @@ describe("recovery app (SU-11/A)", () => {
 // archive of a template-backed install with the restore suites' own code.
 
 describe("recovery endpoints — the restore action, its guard, and the exit (SU-11/B2)", () => {
-	const TOKEN = "b2-recovery-test-token";
-	const LOCAL_PEER = "127.0.0.1";
-	const REMOTE_PEER = "203.0.113.9";
 	const ARCHIVE_NAME = "auto-2026-12-01T00-00-00-000Z.vtbackup";
-
-	const localHeaders = (): Record<string, string> => ({ "x-test-peer": LOCAL_PEER });
-	const remoteHeaders = (): Record<string, string> => ({ "x-test-peer": REMOTE_PEER });
-
-	interface RecordedActions {
-		actions: RecoveryActions;
-		/** The shutdown runs captured by the injected scheduleShutdown. */
-		scheduled: Array<() => Promise<void>>;
-	}
-
-	function fakeActions(dataDir: string, overrides: Partial<RecoveryActions> = {}): RecordedActions {
-		const scheduled: Array<() => Promise<void>> = [];
-		const actions: RecoveryActions = {
-			dataDir,
-			readRunningMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 42 }),
-			stopServer: () => true,
-			exit: () => {},
-			log: () => {},
-			peerAddress: (request) => request.headers.get("x-test-peer") ?? REMOTE_PEER,
-			createToken: () => TOKEN,
-			scheduleShutdown: (run) => {
-				scheduled.push(run);
-			},
-			...overrides,
-		};
-		return { actions, scheduled };
-	}
-
-	/** An empty data dir: every "nothing happened" observation reads true.
-	 *  The roots here are NOT registered for the afterEach rm (the SU-11/A
-	 *  helper's discipline): fixtures that ran the staging open DB file
-	 *  handles that Windows cannot unlink under them — the restore suites'
-	 *  rule applies (restore-stage.test.ts), and the test:file wrapper's
-	 *  private TEMP root sweep owns the `vt-`-prefixed leftovers. */
-	async function emptyDataDir(): Promise<string> {
-		const root = await mkdtemp(join(tmpdir(), "vt-recovery-b2-"));
-		const dataDir = join(root, "data");
-		await mkdir(dataDir, { recursive: true });
-		return dataDir;
-	}
 
 	/** A template-backed install with ONE real archive of itself in backups/,
 	 *  built with the restore suites' own create pipeline and writer. */
@@ -229,11 +245,11 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a local status answers the failure, the action token, and lastRestore null without a result file", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
-		expect(await res.json()).toEqual({ ok: false, recovery: { failure, actionToken: TOKEN, lastRestore: null } });
+		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, actionToken: TOKEN, lastRestore: null } });
 	});
 
 	test("the status carries the recorded last restore when a result file exists", async () => {
@@ -253,7 +269,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		};
 		await Bun.write(pendingRestoreResultPath(dataDir), JSON.stringify(recorded));
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
 		expect(res.status).toBe(200);
 		const body = await res.json() as { recovery: { lastRestore: object } };
@@ -263,7 +279,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a non-local status is a 403 Forbidden whose body carries no token — never a 401", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_STATUS_PATH, { headers: remoteHeaders() });
 		expect(res.status).toBe(403);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -281,7 +297,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		await Bun.write(join(backupsDir, "notes.txt"), "not a backup");
 		await Bun.write(join(backupsDir, ".tmp-hidden.vtbackup"), "temp file");
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_BACKUPS_PATH, { headers: localHeaders() });
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -293,7 +309,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("the backups list is local-only", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_BACKUPS_PATH, { headers: remoteHeaders() });
 		expect(res.status).toBe(403);
 		expect((await res.json() as { error: { kind: string } }).error.kind).toBe("Forbidden");
@@ -302,10 +318,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a non-local restore is refused before the staging is ever called", async () => {
 		const { dataDir } = await dataDirWithArchive();
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_RESTORE_PATH, {
 			method: "POST",
-			headers: { ...remoteHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+			headers: { ...remoteHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: ARCHIVE_NAME }),
 		});
 		expect(res.status).toBe(403);
@@ -316,10 +332,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a restore without a token or with a wrong token is refused", async () => {
 		const { dataDir } = await dataDirWithArchive();
 		const { actions } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		for (const token of [undefined, "wrong-token"]) {
 			const headers: Record<string, string> = { ...localHeaders(), "Content-Type": "application/json" };
-			if (token !== undefined) headers["X-VT-Recovery-Token"] = token;
+			if (token !== undefined) headers[RECOVERY_TOKEN_HEADER] = token;
 			const res = await app.request(RECOVERY_RESTORE_PATH, { method: "POST", headers, body: JSON.stringify({ name: ARCHIVE_NAME }) });
 			expect(res.status, token ?? "missing token").toBe(403);
 		}
@@ -329,7 +345,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a malformed restore body is the named 400", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions, scheduled } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const bodies = [
 			"not json",
 			"",
@@ -341,7 +357,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		for (const body of bodies) {
 			const res = await app.request(RECOVERY_RESTORE_PATH, {
 				method: "POST",
-				headers: { ...localHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+				headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 				body,
 			});
 			expect(res.status, body).toBe(400);
@@ -353,10 +369,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("an unknown archive name answers the staging's 404 with its reason, and never schedules the exit", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions, scheduled } = fakeActions(dataDir);
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_RESTORE_PATH, {
 			method: "POST",
-			headers: { ...localHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: "absent-2026-12-01T00-00-00-000Z.vtbackup" }),
 		});
 		expect(res.status).toBe(404);
@@ -386,10 +402,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 				return { lastCreatedAt: 1_000, appliedMigrationCount: 42 };
 			},
 		});
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const init = {
 			method: "POST",
-			headers: { ...localHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: ARCHIVE_NAME }),
 		};
 		const held = app.request(RECOVERY_RESTORE_PATH, init);
@@ -409,10 +425,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("a successful restore stages for real, answers the staged shape, and schedules the exit exactly once", async () => {
 		const { dataDir, dbPath } = await dataDirWithArchive();
 		const { actions, scheduled } = fakeActions(dataDir, { readRunningMigrationJournal: readJournalFromFile(dbPath) });
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_RESTORE_PATH, {
 			method: "POST",
-			headers: { ...localHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: ARCHIVE_NAME }),
 		});
 		expect(res.status).toBe(200);
@@ -443,10 +459,10 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 				scheduled.run = run;
 			},
 		});
-		const app = await createRecoveryApp({ failure, actions });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const res = await app.request(RECOVERY_RESTORE_PATH, {
 			method: "POST",
-			headers: { ...localHeaders(), "X-VT-Recovery-Token": TOKEN, "Content-Type": "application/json" },
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: ARCHIVE_NAME }),
 		});
 		expect(res.status).toBe(200);
@@ -466,8 +482,8 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	test("each app instance answers with its own random token, and the status's token opens the restore gate", async () => {
 		const firstDir = await emptyDataDir();
 		const secondDir = await emptyDataDir();
-		const first = await createRecoveryApp({ failure, actions: fakeActions(firstDir, { createToken: undefined }).actions });
-		const second = await createRecoveryApp({ failure, actions: fakeActions(secondDir, { createToken: undefined }).actions });
+		const first = await createRecoveryApp({ ...bootDeps, failure, actions: fakeActions(firstDir, { createToken: undefined }).actions });
+		const second = await createRecoveryApp({ ...bootDeps, failure, actions: fakeActions(secondDir, { createToken: undefined }).actions });
 		const tokenA = (await (await first.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json() as { recovery: { actionToken: string } }).recovery.actionToken;
 		const tokenB = (await (await second.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json() as { recovery: { actionToken: string } }).recovery.actionToken;
 		expect(typeof tokenA).toBe("string");
@@ -478,7 +494,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		// request gets past the token check into the staging's own refusal.
 		const res = await second.request(RECOVERY_RESTORE_PATH, {
 			method: "POST",
-			headers: { ...localHeaders(), "X-VT-Recovery-Token": tokenB, "Content-Type": "application/json" },
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: tokenB, "Content-Type": "application/json" },
 			body: JSON.stringify({ name: "absent-2026-12-01T00-00-00-000Z.vtbackup" }),
 		});
 		expect(res.status).toBe(404);
@@ -486,14 +502,241 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 	});
 
 	test("without actions the app is SU-11/A exactly: the status is read-only, the new routes fall through to the 503", async () => {
-		const app = await createRecoveryApp({ failure });
+		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const status = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
 		expect(status.status).toBe(200);
-		expect(await status.json()).toEqual({ ok: false, recovery: { failure } });
+		expect(await status.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt } });
 		const backups = await app.request(RECOVERY_BACKUPS_PATH, { headers: localHeaders() });
 		expect(backups.status).toBe(503);
 		const restore = await app.request(RECOVERY_RESTORE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 		expect(restore.status).toBe(503);
 		expect(await restore.json()).toEqual({ ok: false, service: "vibe-tavern-api", error: "Server is still starting up" });
+		// SU-11/B3: no actions — no retry route either; it falls through the same way.
+		const retry = await app.request(RECOVERY_RETRY_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+		expect(retry.status).toBe(503);
+		expect(await retry.json()).toEqual({ ok: false, service: "vibe-tavern-api", error: "Server is still starting up" });
+	});
+});
+
+// ─── SU-11/B3: the retry action and the copy button's facts ────────────────
+//
+// The recovery screen's retry button («try the start again») and the status
+// payload that names the cause by its stable code plus the version and boot
+// time a copied error description needs. Same discipline as the restore
+// describe above: app.request with an injected peerAddress, a fake retry the
+// test controls, and gates read in the order the route checks them.
+
+describe("recovery endpoints — the retry action (SU-11/B3)", () => {
+	// The existing `failure` fixture is retryable by construction: its failed
+	// attempt never opened the store, so nothing was created or touched and
+	// running the start again changes nothing but the outcome.
+	const OPENED_FAILURE: StartupFailure = {
+		stage: "boot",
+		storageUpdate: "approved",
+		storeOpened: true,
+		restorePointPath: "backups/pre-unification-restore-point.vtbackup",
+		reason: "seed failed",
+		errorName: "Error",
+		cause: "unknown",
+	};
+
+	const retryInit = (): RequestInit => ({
+		method: "POST",
+		headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN },
+	});
+
+	test("a retryable failure answers 202 accepted and calls the retry exactly once; a never-resolving retry does not hold the answer", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return new Promise<void>(() => {}); // never resolves — the answer must not wait on it
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(res.status).toBe(202);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await res.json()).toEqual({ accepted: true });
+		expect(calls).toBe(1);
+	});
+
+	test("a retry whose request carries a body is answered the same way — the body is not read", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return new Promise<void>(() => {});
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, {
+			...retryInit(),
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+			body: JSON.stringify({ unexpected: true }),
+		});
+		expect(res.status).toBe(202);
+		expect(await res.json()).toEqual({ accepted: true });
+		expect(calls).toBe(1);
+	});
+
+	test("a failure that already opened the store answers the named 409 and never calls the retry", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return Promise.resolve();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure: OPENED_FAILURE, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(res.status).toBe(409);
+		const body = await res.json() as { error: { kind: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Conflict");
+		expect(body.error.details.reason).toBe("retry_not_safe");
+		expect(calls).toBe(0);
+	});
+
+	test("a non-local retry is a 403 and never calls the retry", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return Promise.resolve();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, { method: "POST", headers: { ...remoteHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN } });
+		expect(res.status).toBe(403);
+		expect((await res.json() as { error: { kind: string } }).error.kind).toBe("Forbidden");
+		expect(calls).toBe(0);
+	});
+
+	test("a retry without a token or with a wrong token is a 403 and never calls the retry", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return Promise.resolve();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		for (const token of [undefined, "wrong-token"]) {
+			const headers: Record<string, string> = { ...localHeaders() };
+			if (token !== undefined) headers[RECOVERY_TOKEN_HEADER] = token;
+			const res = await app.request(RECOVERY_RETRY_PATH, { method: "POST", headers });
+			expect(res.status, token ?? "missing token").toBe(403);
+		}
+		expect(calls).toBe(0);
+	});
+
+	test("a retry already in flight answers the named 409; the held retry is running exactly once", async () => {
+		const dataDir = await emptyDataDir();
+		let calls = 0;
+		let releaseFirst: () => void = () => {};
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				return calls === 1 ? firstGate : Promise.resolve();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const first = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(first.status).toBe(202);
+		const second = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(second.status).toBe(409);
+		const body = await second.json() as { error: { kind: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Conflict");
+		expect(body.error.details.reason).toBe("retry_in_progress");
+		expect(calls).toBe(1);
+		releaseFirst();
+	});
+
+	test("a retry whose promise rejects is logged through the actions' log, never left unhandled", async () => {
+		const dataDir = await emptyDataDir();
+		const injected = new Error("retry crashed");
+		const logged: Array<{ message: string; error: unknown }> = [];
+		let loggedOnce: () => void = () => {};
+		const logSignal = new Promise<void>((resolve) => {
+			loggedOnce = resolve;
+		});
+		let calls = 0;
+		let secondCallStarted: () => void = () => {};
+		const secondCallSignal = new Promise<void>((resolve) => {
+			secondCallStarted = resolve;
+		});
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				if (calls === 2) secondCallStarted();
+				return calls === 1 ? Promise.reject(injected) : Promise.resolve();
+			},
+			log: (message, error) => {
+				logged.push({ message, error });
+				loggedOnce();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(res.status).toBe(202);
+		// Deterministic: the route's catch ran, the failure went to the log.
+		await logSignal;
+		expect(logged.length).toBe(1);
+		expect(logged[0].message).toContain("retried start failed");
+		expect(logged[0].error).toBe(injected);
+		// The in-flight flag cleared with the settled retry: the route accepts
+		// again and the second retry actually runs (bounded drain — the flag
+		// clears on the microtask queue this loop keeps yielding to).
+		let again = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		for (let spins = 0; again.status !== 202 && spins < 100; spins += 1) {
+			again = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		}
+		expect(again.status).toBe(202);
+		await secondCallSignal;
+		expect(calls).toBe(2);
+	});
+
+	test("the status carries the cause and the copy button's version and boot time", async () => {
+		const dataDir = await emptyDataDir();
+		const classifiedFailure: StartupFailure = {
+			...failure,
+			reason: "EPERM: operation not permitted, rename 'data' -> 'data.new'",
+			cause: "access_denied",
+		};
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure: classifiedFailure, actions });
+		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
+		expect(res.status).toBe(200);
+		const body = await res.json() as { recovery: { failure: StartupFailure; appVersion: string | null; bootStartedAt: string } };
+		expect(body.recovery.failure.cause).toBe("access_denied");
+		expect(body.recovery.appVersion).toBe(bootDeps.appVersion);
+		expect(body.recovery.bootStartedAt).toBe(bootDeps.bootStartedAt);
+	});
+
+	test("a DomainError of the Unauthorized kind answers 403 with its own body — the recovery routes never answer 401", async () => {
+		// The web's single fetch seam reads a 401 from our API as a dead mobile
+		// token and raises the "session revoked" screen — so the mapping itself
+		// is pinned through a probe app registered with the SAME function the
+		// recovery app's onError hands every route to (no recovery route can
+		// throw an unauthorized error today; if one ever does, this holds).
+		const probe = new Hono();
+		probe.onError(recoveryErrorResponse);
+		probe.get("/boom", () => {
+			throw unauthorized("token semantics do not apply in recovery mode");
+		});
+		const res = await probe.request("/boom");
+		expect(res.status).toBe(403);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		const body = await res.json() as { error: { kind: string; message: string } };
+		expect(body.error.kind).toBe("Unauthorized");
+		expect(body.error.message).toBe("token semantics do not apply in recovery mode");
 	});
 });

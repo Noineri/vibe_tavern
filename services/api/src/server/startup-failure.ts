@@ -34,6 +34,75 @@ export type StartupProgressEvent =
 
 export type StartupProgress = (event: StartupProgressEvent) => void;
 
+/** Why a start failed, in the terms the recovery screen speaks: a stable code
+ *  the screen translates (its locale data holds the sentences); `unknown`
+ *  keeps the technical reason as the only explanation. */
+export type StartupCause = "disk_full" | "access_denied" | "file_locked" | "database_damaged" | "unknown";
+
+/**
+ * The cause checks in THEIR order — the order of the checks is the answer's
+ * precedence: a message can carry two codes, and a lock or damage is the more
+ * specific fact than a refused permission (SU-11/B3). `disk_full` leads
+ * because nothing else matters when the disk cannot take a byte. Patterns are
+ * matched case-insensitively against the reason text.
+ */
+const STARTUP_CAUSE_CHECKS: readonly { readonly cause: StartupCause; readonly patterns: readonly string[] }[] = [
+	{ cause: "disk_full", patterns: ["ENOSPC", "no space left on device"] },
+	{
+		cause: "file_locked",
+		patterns: [
+			"EBUSY",
+			"ETXTBSY",
+			"SQLITE_BUSY",
+			"being used by another process",
+			"resource busy",
+			"database is locked",
+		],
+	},
+	{
+		cause: "database_damaged",
+		patterns: [
+			"SQLITE_CORRUPT",
+			"SQLITE_NOTADB",
+			"database disk image is malformed",
+			"file is not a database",
+		],
+	},
+	{
+		cause: "access_denied",
+		patterns: [
+			"EACCES",
+			"EPERM",
+			"EROFS",
+			"permission denied",
+			"operation not permitted",
+			"access is denied",
+		],
+	},
+];
+
+/**
+ * Names a failure's cause from the reason text — the error message as the log
+ * prints it (Node's file errors lead with their code). The ONE classifier:
+ * the screen, the log and the copied error description must all name the same
+ * cause, and three hand-written readings of the same message would drift.
+ *
+ * The checks run in {@link STARTUP_CAUSE_CHECKS}' order. Matching is
+ * case-insensitive and never throws, for any input; an empty reason is
+ * `unknown`. `errorName` rides along as part of the input shape (a failure
+ * already carries both fields) — today's causes all live in the message text,
+ * so the name naming a code alone does not classify.
+ */
+export function classifyStartupCause(input: { readonly reason: string; readonly errorName: string }): StartupCause {
+	const reason = typeof input?.reason === "string" ? input.reason : "";
+	if (reason === "") return "unknown";
+	const haystack = reason.toLowerCase();
+	for (const check of STARTUP_CAUSE_CHECKS) {
+		if (check.patterns.some((pattern) => haystack.includes(pattern.toLowerCase()))) return check.cause;
+	}
+	return "unknown";
+}
+
 export interface StartupFailure {
 	/** "restore-point": the start was refused before anything was opened. "boot": the start failed while running. */
 	readonly stage: "restore-point" | "boot";
@@ -47,6 +116,8 @@ export interface StartupFailure {
 	readonly reason: string;
 	/** The error's class name (for a bug report). */
 	readonly errorName: string;
+	/** Why the start failed, in the recovery screen's stable codes — {@link classifyStartupCause}'s answer for the reason. */
+	readonly cause: StartupCause;
 }
 
 /**
@@ -69,19 +140,25 @@ export function describeStartupFailure(error: unknown, events: readonly StartupP
 			restorePointPath: null,
 			reason: error.reason,
 			errorName: error.name,
+			// A refusal's reason is the gate's error message — classified the
+			// same way as any boot failure's (SU-11/B3).
+			cause: classifyStartupCause({ reason: error.reason, errorName: error.name }),
 		};
 	}
 	const storageUpdates = events.filter(
 		(event): event is Extract<StartupProgressEvent, { type: "storage-update" }> => event.type === "storage-update",
 	);
 	const lastStorageUpdate = storageUpdates[storageUpdates.length - 1] ?? null;
+	const reason = reasonOf(error);
+	const errorName = errorNameOf(error);
 	return {
 		stage: "boot",
 		storageUpdate: lastStorageUpdate?.state ?? "not-reached",
 		storeOpened: events.some((event) => event.type === "store-opened"),
 		restorePointPath: lastStorageUpdate?.restorePointPath ?? null,
-		reason: reasonOf(error),
-		errorName: errorNameOf(error),
+		reason,
+		errorName,
+		cause: classifyStartupCause({ reason, errorName }),
 	};
 }
 

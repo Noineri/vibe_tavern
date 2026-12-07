@@ -84,7 +84,8 @@ import { configureLogDir } from "../shared/send-debug-log.js";
 import { createApp } from "./app-factory.js";
 import { addRuntimeTeardown, runRuntimeTeardowns, setRuntimeShutdownHook } from "./runtime-shutdown.js";
 import { createLoadingHandler, loadAlegreyaFont } from "./loading-placeholder.js";
-import { openBrowserOrPrintMessage } from "./server-launch.js";
+import { logProdStartBanner, openBrowserOrPrintMessage } from "./server-launch.js";
+import type { RecoveryActions } from "./recovery-app.js";
 import { closeAllSocksBridges } from "../domain/providers/socks-bridge.js";
 import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
@@ -101,6 +102,9 @@ import { getCurrentVersion } from "./updater.js";
 // Port pre-check cluster — extracted when TC-6's wiring pushed this file over
 // the 800-line arch-gate cap (extraction, never compression — see server-port.ts).
 import { ensurePortAvailable } from "./server-port.js";
+// The signal-driven graceful shutdown — extracted at SU-11/B3 (the retry
+// wiring pushed the file over the cap; same remedy, see server-shutdown.ts).
+import { registerShutdownSignalHandlers } from "./server-shutdown.js";
 
 export { apiNotReadyResponse } from "./loading-placeholder.js";
 export { serveErrorResponse } from "./serve-error.js";
@@ -116,6 +120,9 @@ export { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-sto
 export { describeStartupFailure } from "./startup-failure.js";
 export type { StartupProgress, StartupProgressEvent } from "./startup-failure.js";
 export { formatRecoveryModeLine } from "./recovery-mode.js";
+// The running version (SU-11/B3): the web dev server fills the recovery
+// status's appVersion through the same function the backup manifest uses.
+export { getCurrentVersion } from "./updater.js";
 import { runStartupFileChecks } from "./startup-checks.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
@@ -630,15 +637,18 @@ export { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend
 
 export async function startServerRuntime(config: ServerRuntimeConfig): Promise<void> {
 	const tag = `[${config.mode}]`;
+	// When THIS process began its start (SU-11/B3), ISO UTC — the recovery
+	// status carries it so the screen can tell whether a recorded restore
+	// outcome (backups/restore-result.json) belongs to THIS start.
+	const bootStartedAt = new Date().toISOString();
 	const tlsConfig = resolveTlsConfig();
 	const siwcHeadlessPort = readSiwcHeadlessPort(process.env.VIBE_TAVERN_SIWC_HELPER_PORT, config.port);
 
-	console.log(`${tag} Starting Vibe Tavern...`);
-	if (config.rootDir) console.log(`${tag} Root: ${config.rootDir}`);
-	console.log(`${tag} Data: ${config.dataDir}`);
 	const frontend = resolveFrontendSource(config);
-	console.log(`${tag} Static: ${frontend.label}`);
-	console.log(`${tag} Host: ${config.host}:${config.port}`);
+	logProdStartBanner({
+		mode: config.mode, rootDir: config.rootDir, dataDir: config.dataDir,
+		staticLabel: frontend.label, host: config.host, port: config.port,
+	});
 
 	// ─── Early bind ───────────────────────────────────────────────────
 	// Bind the port immediately with a loading placeholder so the user's
@@ -658,11 +668,14 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 
 	// Mutable handler reference — swapped to the real Hono app once init
 	// completes. Using a closure (rather than Bun's server.reload) keeps
-	// the swap atomic and avoids the reported reload() bugs.
+	// the swap atomic and avoids the reported reload() bugs. The loading
+	// handler is kept by reference: every start attempt (SU-11/B3) swaps it
+	// BACK in before re-running the start.
+	const loadingHandler = createLoadingHandler({ alegreyaFont });
 	let fetchHandler: (
 		req: Request,
 		server: Bun.Server<undefined>,
-	) => Response | Promise<Response> = createLoadingHandler({ alegreyaFont });
+	) => Response | Promise<Response> = loadingHandler;
 
 	const server = Bun.serve({
 		routes: resolveStaticDirRoutes(config),
@@ -683,12 +696,7 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 		console.log(`${tag} TLS enabled.`);
 	}
 
-	if (siwcHeadlessPort === undefined) openBrowserOrPrintMessage({
-		mode: config.mode,
-		frontendAvailable: frontend.available,
-		port: config.port,
-		missingFrontendMessage: config.missingFrontendMessage,
-	});
+	if (siwcHeadlessPort === undefined) openBrowserOrPrintMessage({ mode: config.mode, frontendAvailable: frontend.available, port: config.port, missingFrontendMessage: config.missingFrontendMessage });
 
 	// Let the updater release the port without reaching into runtime internals.
 	// The hook is async and awaited by `stopRuntimeServer` (and thus by
@@ -700,20 +708,10 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 		await closeAllSocksBridges();
 	});
 
-	// Register shutdown handlers early so Ctrl+C works even during init. The
-	// guard makes signal-driven shutdown idempotent: a second SIGINT/SIGTERM
-	// while the first cleanup is still in flight cannot launch overlapping
-	// teardown or a duplicate exit.
-	let isShuttingDown = false;
-	const handleShutdownSignal = (signal: string): void => {
-		console.log(`\n${tag} Received ${signal}, shutting down...`);
-		if (isShuttingDown) return;
-		isShuttingDown = true;
-		void gracefulShutdown(server, tag);
-	};
-	for (const signal of config.shutdownSignals ?? ["SIGINT", "SIGTERM"]) {
-		process.on(signal, () => handleShutdownSignal(signal));
-	}
+	// Register shutdown handlers early so Ctrl+C works even during init — the
+	// guard makes signal-driven shutdown idempotent (server-shutdown.ts, the
+	// SU-11/B3 extraction).
+	registerShutdownSignalHandlers(server, tag, config.shutdownSignals);
 
 	// ─── Background initialization ────────────────────────────────────
 	// All heavy init runs AFTER the port is bound. The placeholder handler
@@ -725,64 +723,71 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 	const collectStartupProgress: StartupProgress = (event) => {
 		startupEvents.push(event);
 	};
-	try {
-		const app = await createRuntimeApp({
-			mode: config.mode,
-			siwcHeadlessPort,
-			rootDir: config.rootDir,
-			dataDir: config.dataDir,
-			assetsDir: config.assetsDir,
-			staticDir: config.staticEnabled ? config.staticDir : undefined,
-			logsDir: config.logsDir,
-			extraDataDirs: config.extraDataDirs,
-			embeddedWebFiles: config.embeddedWebFiles,
-			onStartupProgress: collectStartupProgress,
-		});
+	// The recovery actions exist BEFORE the first attempt runs (SU-11/B3): the
+	// recovery app built by the first failure already carries the retry that
+	// calls runStartAttempt again — a function declaration and a const it
+	// reads is the plain way. The base seams come from recovery-mode.ts (the
+	// recovery concern's home, next to the app they serve).
+	const recoveryActions: RecoveryActions = { ...runtimeRecoveryActions(config), retry: runStartAttempt };
 
-		// ─── Swap handler — real app is now serving all requests ───────
-		fetchHandler = (req, s) => app.fetch(req, s);
-	} catch (err) {
-		// Keep the boot log's failure line: a refused start is a decision
-		// (owner decision 2026-12-07), an accident is an error — both carry
-		// their reason here before recovery mode answers for them in the
-		// browser.
-		if (err instanceof StartupRefusedError) {
-			console.error(`${tag} Start refused:`, err);
-		} else {
-			console.error(`${tag} Initialization failed:`, err);
+	// The ONE start attempt, runnable again by the recovery screen's retry
+	// button (SU-11/B3). Safe to re-run exactly while the store never opened:
+	// before that, the start only creates directories, runs idempotent file
+	// checks, applies a pending restore if one is staged and runs the gate —
+	// each written to be run again (they run on every start); nothing has been
+	// created that would be created twice. The order inside is the unit's
+	// core: the loading handler goes BACK first (the browser's reload after
+	// the retry's 202 must never land on the recovery app with the old
+	// failure), the collected events empty (the new attempt reports its own),
+	// then the same createRuntimeApp call as before.
+	async function runStartAttempt(): Promise<void> {
+		fetchHandler = loadingHandler;
+		startupEvents.length = 0;
+		try {
+			const app = await createRuntimeApp({
+				mode: config.mode,
+				siwcHeadlessPort,
+				rootDir: config.rootDir,
+				dataDir: config.dataDir,
+				assetsDir: config.assetsDir,
+				staticDir: config.staticEnabled ? config.staticDir : undefined,
+				logsDir: config.logsDir,
+				extraDataDirs: config.extraDataDirs,
+				embeddedWebFiles: config.embeddedWebFiles,
+				onStartupProgress: collectStartupProgress,
+			});
+
+			// ─── Swap handler — real app is now serving all requests ───────
+			fetchHandler = (req, s) => app.fetch(req, s);
+		} catch (err) {
+			// Keep the boot log's failure line: a refused start is a decision
+			// (owner decision 2026-12-07), an accident is an error — both carry
+			// their reason here before recovery mode answers for them in the
+			// browser.
+			if (err instanceof StartupRefusedError) {
+				console.error(`${tag} Start refused:`, err);
+			} else {
+				console.error(`${tag} Initialization failed:`, err);
+			}
+			// Recovery mode: serve the app bundle plus the recovery state instead
+			// of hanging on the loading placeholder forever or dead-ending on a
+			// static page. The process stays alive; Ctrl+C still exits cleanly.
+			// Nothing may throw out of this catch — startRecoveryMode falls back
+			// to the static error page internally. A NEW recovery app with the
+			// NEW failure and the SAME actions (a second retry is possible).
+			fetchHandler = await startRecoveryMode({
+				error: err,
+				events: startupEvents,
+				mode: config.mode,
+				staticDir: config.staticEnabled ? config.staticDir : undefined,
+				embeddedWebFiles: config.embeddedWebFiles,
+				actions: recoveryActions,
+				appVersion: getCurrentVersion(),
+				bootStartedAt,
+			});
 		}
-		// Recovery mode: serve the app bundle plus the recovery state instead
-		// of hanging on the loading placeholder forever or dead-ending on a
-		// static page. The process stays alive; Ctrl+C still exits cleanly.
-		// Nothing may throw out of this catch — startRecoveryMode falls back
-		// to the static error page internally.
-		fetchHandler = await startRecoveryMode({
-			error: err,
-			events: startupEvents,
-			mode: config.mode,
-			staticDir: config.staticEnabled ? config.staticDir : undefined,
-			embeddedWebFiles: config.embeddedWebFiles,
-			// The restore action's seams (SU-11/B2), built in recovery-mode.ts
-			// — the recovery concern's home, next to the app they serve.
-			actions: runtimeRecoveryActions(config),
-		});
 	}
-}
-
-/** Graceful shutdown: stop the HTTP server and close every SOCKS5 bridge before
- *  exiting. Bridges bind loopback ports that should not linger across a rapid
- *  restart; awaiting their close makes the teardown deterministic. Called on the
- *  signal path; the updater path goes through the async runtime-shutdown hook.
- *  The thrown/aggregate bridge error is credential-free, so logging it is safe. */
-async function gracefulShutdown(server: Bun.Server<undefined>, tag: string): Promise<void> {
-	server.stop(true);
-	await runRuntimeTeardowns();
-	try {
-		await closeAllSocksBridges();
-	} catch (err) {
-		console.error(`${tag} Error closing SOCKS5 bridges during shutdown:`, err);
-	}
-	process.exit(0);
+	await runStartAttempt();
 }
 
 // STARTUP_ERROR_HTML moved to recovery-mode.ts (SU-11/A) — its only consumer
@@ -790,4 +795,5 @@ async function gracefulShutdown(server: Bun.Server<undefined>, tag: string): Pro
 // arch-gate cap, which is why the constant moved out instead of staying.
 // openBrowserOrPrintMessage and the Alegreya font loader moved out the same
 // way (server-launch.ts / loading-placeholder.ts) when the recovery wiring
-// pushed the file over the cap.
+// pushed the file over the cap; the signal-driven graceful shutdown joined
+// them at SU-11/B3 (server-shutdown.ts) when the retry wiring did.

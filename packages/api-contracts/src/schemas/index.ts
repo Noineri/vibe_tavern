@@ -748,7 +748,7 @@ export type {
   BackupValidateRequest,
   BackupRestoreRequest,
 } from "./backup-schema.js";
-export { RECOVERY_ARCHIVE_NAME_MAX_LENGTH, recoveryRestoreRequestSchema } from "./recovery-schema.js";
+export { RECOVERY_ARCHIVE_NAME_MAX_LENGTH, RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema } from "./recovery-schema.js";
 export type { RecoveryRestoreRequest } from "./recovery-schema.js";
 // The image-description setting's record types stay domain-owned
 // (`ImageDescriptionTarget`/`ImageDescriptionSelection`/`ImageDescriptionSetting`

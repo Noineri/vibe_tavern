@@ -4,7 +4,8 @@ import type { PendingRestoreResult } from "../../server/pending-restore.js";
 import type { StartupFailure } from "../../server/startup-failure.js";
 
 /**
- * The recovery slice's wire shapes (SU-11/B2, owner decision 2026-12-07) —
+ * The recovery slice's wire shapes (SU-11/B2, owner decision 2026-12-07;
+ * SU-11/B3 added the retry operation and the copy button's status facts) —
  * declared here where `backup-api.ts` declares its own, forked from the same
  * conventions. There is NO runtime API adapter to register these on: the
  * recovery app has no runtime (the database is never opened in recovery
@@ -14,17 +15,23 @@ import type { StartupFailure } from "../../server/startup-failure.js";
 
 /**
  * GET /api/recovery/status — what a refused or failed start serves to a LOCAL
- * peer: the typed failure (SU-11/A's `StartupFailure`), the action token the
- * restore endpoint demands, and `lastRestore` — the recorded outcome of the
- * swap at the last start (`backups/restore-result.json`), or `null` when no
- * outcome is recorded. `lastRestore` is how the screen says that the restore
- * tried at the last start did not go through, and why. A non-local peer gets
- * a 403 Forbidden whose body carries none of this.
+ * peer: the typed failure (SU-11/A's `StartupFailure`, carrying its stable
+ * `cause` code since SU-11/B3), the action token the action endpoints demand,
+ * and `lastRestore` — the recorded outcome of the swap at the last start
+ * (`backups/restore-result.json`), or `null` when no outcome is recorded.
+ * `appVersion` (the running server's version, through the backup manifest's
+ * `getCurrentVersion`) and `bootStartedAt` (ISO UTC, when THIS process began
+ * its start) are the copied error description's facts — and `bootStartedAt`
+ * is how the screen tells that a recorded restore outcome belongs to THIS
+ * start. A non-local peer gets a 403 Forbidden whose body carries none of
+ * this.
  */
 export interface RecoveryStatusResponse {
 	ok: false;
 	recovery: {
 		failure: StartupFailure;
+		appVersion: string | null;
+		bootStartedAt: string;
 		actionToken: string;
 		lastRestore: PendingRestoreResult | null;
 	};
@@ -54,4 +61,19 @@ export interface RecoveryRestoreResponse {
 	name: string;
 	kind: BackupManifestKind;
 	createdAt: string | null;
+}
+
+/**
+ * POST /api/recovery/retry — the start is being run again in this same
+ * process (SU-11/B3). The answer is an ACCEPTANCE, not the result: a start
+ * takes seconds to minutes, and the loading page is already the progress
+ * display — it polls `/health`, reloads into the app when the start
+ * succeeds, and reloads into recovery mode when the answer carries
+ * `recovery`. The retry is refused with a 409 Conflict whose `details.reason`
+ * is `retry_not_safe` (the failed attempt already opened the store — start
+ * the application again) or `retry_in_progress` (one retry at a time); the
+ * request's body is not read.
+ */
+export interface RecoveryRetryResponse {
+	accepted: true;
 }

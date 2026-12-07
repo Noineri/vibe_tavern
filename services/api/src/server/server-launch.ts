@@ -30,3 +30,26 @@ export function openBrowserOrPrintMessage(options: {
 		console.log(`${tag} ${options.missingFrontendMessage}`);
 	}
 }
+
+/**
+ * The start banner's first lines (SU-11/B3 extraction: the retry wiring
+ * pushed server-runtime.ts over the arch-gate cap — extraction, never
+ * compression, the same precedent as this file). The "Listening on ..." and
+ * TLS/mobile lines stay at the bind site: they are facts of the bind, not of
+ * the start.
+ */
+export function logProdStartBanner(options: {
+	readonly mode: "prod" | "standalone";
+	readonly rootDir?: string;
+	readonly dataDir: string;
+	readonly staticLabel: string;
+	readonly host: string;
+	readonly port: number;
+}): void {
+	const tag = `[${options.mode}]`;
+	console.log(`${tag} Starting Vibe Tavern...`);
+	if (options.rootDir) console.log(`${tag} Root: ${options.rootDir}`);
+	console.log(`${tag} Data: ${options.dataDir}`);
+	console.log(`${tag} Static: ${options.staticLabel}`);
+	console.log(`${tag} Host: ${options.host}:${options.port}`);
+}

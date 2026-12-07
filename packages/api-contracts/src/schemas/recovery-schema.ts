@@ -13,6 +13,15 @@ import { z } from "zod";
 export const RECOVERY_ARCHIVE_NAME_MAX_LENGTH = 255;
 
 /**
+ * The request header a recovery ACTION endpoint (restore, retry) demands the
+ * recovery token in — spelled here ONCE because two sides read it at runtime:
+ * the recovery app's gate (services/api) and the recovery screen's fetch (the
+ * web side, a later unit). The token itself is per-process and handed out
+ * only through the status endpoint, to a local peer.
+ */
+export const RECOVERY_TOKEN_HEADER = "X-VT-Recovery-Token";
+
+/**
  * POST the staging of one archive already in `backups/` for the
  * replace-restore swap: the body names WHICH archive by its file NAME,
  * directly in `<dataDir>/backups/` — non-empty and bounded here; the exact

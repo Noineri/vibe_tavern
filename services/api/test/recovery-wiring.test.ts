@@ -22,7 +22,10 @@ describe("recovery actions wiring — the source IS the wiring (SU-11/B2)", () =
 		const source = stripComments(await readFile(join(SOURCE_ROOT, "server", "server-runtime.ts"), "utf8"));
 		const callSite = source.indexOf("startRecoveryMode(");
 		expect(callSite).toBeGreaterThanOrEqual(0);
-		expect(source.slice(callSite)).toContain("actions: runtimeRecoveryActions(config)");
+		// The retry-bearing actions const (SU-11/B3) is what the call hands over;
+		// the base seams still come from the builder spread.
+		expect(source.slice(callSite)).toContain("actions: recoveryActions");
+		expect(source).toContain("...runtimeRecoveryActions(config)");
 		// The seams themselves live in the builder (recovery-mode.ts — the
 		// extraction kept the recovery wiring next to the app it serves).
 		const builder = stripComments(await readFile(join(SOURCE_ROOT, "server", "recovery-mode.ts"), "utf8"));
@@ -39,5 +42,74 @@ describe("recovery actions wiring — the source IS the wiring (SU-11/B2)", () =
 		const devServerPath = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
 		const source = stripComments(await readFile(devServerPath, "utf8"));
 		expect(source).toMatch(/createRecoveryApp\(\{\s*failure,\s*actions:\s*\{/);
+	});
+});
+
+// SU-11/B3: the start can run again. No test boots the real runtime — the
+// wiring is pinned BY SOURCE (the same idiom as the describe above): the
+// attempt function is the unit's core, and the ORDER inside it is the point —
+// the loading page (the dev server: the not-ready handler) goes back BEFORE
+// anything else, then the collected events empty, then createRuntimeApp runs
+// again, and only a failure re-enters recovery mode, with the same actions so
+// a second retry stays possible.
+
+describe("retry wiring — the start can run again (SU-11/B3)", () => {
+	test("startServerRuntime's attempt swaps the loading handler back, clears the events, re-runs createRuntimeApp, and re-enters recovery mode with the same retry-bearing actions", async () => {
+		const source = stripComments(await readFile(join(SOURCE_ROOT, "server", "server-runtime.ts"), "utf8"));
+		const attemptStart = source.indexOf("async function runStartAttempt");
+		expect(attemptStart).toBeGreaterThanOrEqual(0);
+		const attemptEnd = source.indexOf("await runStartAttempt();", attemptStart);
+		expect(attemptEnd).toBeGreaterThan(attemptStart);
+		const attempt = source.slice(attemptStart, attemptEnd);
+		// The order IS the unit's core: the browser's reload after the 202 must
+		// never land on the recovery app with the old failure.
+		const loadingSwap = attempt.indexOf("fetchHandler = loadingHandler;");
+		const eventsClear = attempt.indexOf("startupEvents.length = 0;");
+		const appCall = attempt.indexOf("await createRuntimeApp(");
+		expect(loadingSwap).toBeGreaterThanOrEqual(0);
+		expect(eventsClear).toBeGreaterThan(loadingSwap);
+		expect(appCall).toBeGreaterThan(eventsClear);
+		// A failure re-enters recovery mode — the same actions (a second retry
+		// is possible), the version and the boot time for the copy button.
+		const handoff = attempt.indexOf("fetchHandler = await startRecoveryMode(");
+		expect(handoff).toBeGreaterThan(appCall);
+		const callSite = attempt.slice(handoff, attempt.indexOf(");", handoff));
+		expect(callSite).toContain("actions: recoveryActions");
+		expect(callSite).toContain("appVersion: getCurrentVersion()");
+		expect(callSite).toContain("bootStartedAt");
+		// The actions exist BEFORE the first attempt runs — the recovery app
+		// the first failure builds already carries the retry that calls this
+		// very function.
+		expect(source).toContain("retry: runStartAttempt");
+	});
+
+	test("the recovery app's error mapping is the named function that never answers 401", async () => {
+		const source = stripComments(await readFile(join(SOURCE_ROOT, "server", "recovery-app.ts"), "utf8"));
+		expect(source).toContain("app.onError(recoveryErrorResponse)");
+	});
+
+	test("the web dev server's retry puts the not-ready handler back, clears the events, re-runs createRuntimeApp, and rebuilds the recovery app with the new failure", async () => {
+		const devServerPath = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
+		const source = stripComments(await readFile(devServerPath, "utf8"));
+		const attemptStart = source.indexOf("async function runStartAttempt");
+		expect(attemptStart).toBeGreaterThanOrEqual(0);
+		const attempt = source.slice(attemptStart);
+		const notReadySwap = attempt.indexOf("apiHandler = () => apiNotReadyResponse();");
+		const eventsClear = attempt.indexOf("startupEvents.length = 0;");
+		const appCall = attempt.indexOf("await createRuntimeApp(");
+		expect(notReadySwap).toBeGreaterThanOrEqual(0);
+		expect(eventsClear).toBeGreaterThan(notReadySwap);
+		expect(appCall).toBeGreaterThan(eventsClear);
+		// On failure the recovery app is built again — the NEW failure, the
+		// same retry-bearing actions, the copy button's facts.
+		const recoveryBuild = attempt.indexOf("createRecoveryApp({");
+		expect(recoveryBuild).toBeGreaterThan(appCall);
+		const buildSite = attempt.slice(recoveryBuild, attempt.indexOf("});", recoveryBuild));
+		expect(buildSite).toContain("actions:");
+		expect(buildSite).toContain("appVersion: getCurrentVersion()");
+		expect(buildSite).toContain("bootStartedAt");
+		// The retry inside the actions calls this very function.
+		expect(source).toContain("retry: () => runStartAttempt()");
+		expect(source).toContain("const bootStartedAt = new Date().toISOString();");
 	});
 });

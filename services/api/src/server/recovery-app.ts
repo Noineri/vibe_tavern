@@ -18,19 +18,32 @@
  * server through something the predicate cannot see (a reverse proxy on the
  * same host) still cannot act, and a foreign page cannot attach a custom
  * header across origins without passing the origin guard. Belt and braces,
- * each cheap. These routes never answer 401: the web client's single fetch
- * seam reads a 401 from our API as a dead mobile token — a remote viewer of
- * recovery mode must see the 403 notice, not lose a valid token. `/health`
- * keeps its minimal `recovery` object for everyone — it is how the loading
- * page learns to reload. WITHOUT `actions` the app is exactly what SU-11/A
- * built: read-only, no gates, no token.
+ * each cheap.
+ *
+ * The retry action (SU-11/B3): the same gate guards ONE more route,
+ * POST /api/recovery/retry — run the start again in this same process. It is
+ * safe exactly while the failed attempt had not opened the store yet (nothing
+ * was created or touched, so the retry changes nothing but the outcome); past
+ * that point the route answers the named 409 and the screen says "start the
+ * application again" instead. One retry at a time. The 202 goes out BEFORE
+ * the retry runs: the start takes seconds to minutes, and the loading page is
+ * already the progress display — the wiring's retry puts it back in place for
+ * the browser's reload, it polls `/health`, and reloads into whatever the
+ * re-run start puts in the handler's place.
+ *
+ * These routes never answer 401: the web client's single fetch seam reads a
+ * 401 from our API as a dead mobile token — a remote viewer of recovery mode
+ * must see the 403 notice, not lose a valid token. `/health` keeps its
+ * minimal `recovery` object for everyone — it is how the loading page learns
+ * to reload. WITHOUT `actions` the app is exactly what SU-11/A built:
+ * read-only, no gates, no token.
  */
 
 import { timingSafeEqual } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { compress } from "hono/compress";
 
-import { recoveryRestoreRequestSchema } from "@vibe-tavern/api-contracts";
+import { RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema } from "@vibe-tavern/api-contracts";
 
 import { apiNotReadyResponse } from "./loading-placeholder.js";
 import { readPendingRestoreResult } from "./pending-restore.js";
@@ -44,11 +57,11 @@ import { isDirectLocalRequest } from "../domain/mobile-access/direct-local.js";
 import { listRestorableArchives, stageRecoveryRestore } from "../domain/backup/restore-service.js";
 import { shutdownAfterUpdate } from "../domain/update/update-orchestrator.js";
 import { RESTORE_EXIT_GRACE_MS } from "../api/routes/backup.js";
-import { domainErrorToJson, httpStatusForDomainError, isDomainError, validation } from "../shared/errors.js";
+import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, validation } from "../shared/errors.js";
 
 /**
  * What a recovery app needs to act (SU-11/B2). Absent: the app is SU-11/A's
- * read-only status app, byte for byte. Present: the three recovery routes are
+ * read-only status app, byte for byte. Present: the recovery routes are
  * served and gated.
  */
 export interface RecoveryActions {
@@ -64,10 +77,22 @@ export interface RecoveryActions {
 	readonly peerAddress?: (request: Request, server: Bun.Server<undefined> | undefined) => string | undefined;
 	/** Default: 32 cryptographically random bytes as hex. Injectable for tests. */
 	readonly createToken?: () => string;
+	/**
+	 * Runs the start again, the wiring's own way (SU-11/B3): the retry route
+	 * accepts, answers, and calls this in the background. The wiring puts the
+	 * loading page (the dev server: the not-ready handler) back in place and
+	 * re-runs the start; on a second failure it builds a NEW recovery app with
+	 * the NEW failure and the SAME actions — so a second retry stays possible.
+	 */
+	readonly retry: () => Promise<void>;
 }
 
 export interface RecoveryAppDeps {
 	readonly failure: StartupFailure;
+	/** The running server's version (the backup manifest's `getCurrentVersion`); null when unknown — the copied error description names it. */
+	readonly appVersion: string | null;
+	/** ISO UTC: when THIS process began its start — how the screen tells that a recorded restore outcome belongs to THIS start. */
+	readonly bootStartedAt: string;
 	readonly staticDir?: string;
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
 	readonly actions?: RecoveryActions;
@@ -76,8 +101,8 @@ export interface RecoveryAppDeps {
 export const RECOVERY_STATUS_PATH = "/api/recovery/status";
 export const RECOVERY_BACKUPS_PATH = "/api/recovery/backups";
 export const RECOVERY_RESTORE_PATH = "/api/recovery/restore";
+export const RECOVERY_RETRY_PATH = "/api/recovery/retry";
 
-const RECOVERY_TOKEN_HEADER = "X-VT-Recovery-Token";
 const RECOVERY_LOCAL_MESSAGE =
 	"The recovery endpoints answer only on the machine running Vibe Tavern.";
 const RECOVERY_TOKEN_MESSAGE = "This recovery action requires the recovery token from the status endpoint.";
@@ -102,6 +127,31 @@ function tokenMatches(provided: string, expected: string): boolean {
 	return timingSafeEqual(providedBytes, expectedBytes);
 }
 
+/**
+ * The recovery app's error mapping — exported because the never-401 contract
+ * is pinned with a route that throws an unauthorized `DomainError` (no
+ * recovery route can be made to throw one today, by design). The real app's
+ * handler carries many domain-specific branches that cannot occur here —
+ * compose the shared functions, never copy it.
+ */
+export function recoveryErrorResponse(err: Error, c: Context): Response {
+	if (isDomainError(err)) {
+		const json = domainErrorToJson(err);
+		const status = httpStatusForDomainError(err);
+		// The recovery contract (SU-11/B2, mechanical since SU-11/B3): these
+		// routes NEVER answer 401 — the web's single fetch seam reads a 401
+		// from our API as a dead mobile token and raises the "session revoked"
+		// screen. No code path throws an unauthorized error here; if one ever
+		// does, the SAME body answers 403 instead.
+		const wired = status === 401 ? 403 : status;
+		return c.json(json, wired as 400 | 403 | 404 | 409 | 422 | 500 | 502, { "Cache-Control": "no-store" });
+	}
+	console.error("[recovery] unhandled error:", err);
+	return c.json({ error: { kind: "Internal", message: err instanceof Error ? err.message : "Unknown server error" } }, 500, {
+		"Cache-Control": "no-store",
+	});
+}
+
 export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 	const app = new Hono();
 
@@ -113,18 +163,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 	app.use("*", createRemoteAddressMiddleware(deps.actions?.peerAddress ?? bunServerPeerAddress));
 	app.use("*", createConfiguredOriginGuardMiddleware());
 
-	app.onError((err, c) => {
-		// The real app's handler carries many domain-specific branches that
-		// cannot occur here — compose the shared functions, never copy it.
-		if (isDomainError(err)) {
-			const json = domainErrorToJson(err);
-			return c.json(json, httpStatusForDomainError(err) as 400 | 401 | 404 | 409 | 422 | 500 | 502, { "Cache-Control": "no-store" });
-		}
-		console.error("[recovery] unhandled error:", err);
-		return c.json({ error: { kind: "Internal", message: err instanceof Error ? err.message : "Unknown server error" } }, 500, {
-			"Cache-Control": "no-store",
-		});
-	});
+	app.onError(recoveryErrorResponse);
 
 	// 503, NOT 200: docker's healthcheck, the smoke scripts and
 	// scripts/test-instance.ts treat a 200 as "the app is usable" — in
@@ -152,18 +191,37 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 	if (deps.actions) {
 		const actions = deps.actions;
 		// Created once per app, handed out HERE — to a local peer — and
-		// nowhere else; the restore endpoint demands it back.
+		// nowhere else; the action endpoints demand it back.
 		const actionToken = (actions.createToken ?? defaultCreateToken)();
 		const isLocalPeer = (c: Context): boolean =>
 			isDirectLocalRequest({ remoteIp: c.get("remoteIp"), url: new URL(c.req.url), headers: c.req.raw.headers });
 		const forbidden = (c: Context, message: string): Response =>
 			c.json({ error: { kind: "Forbidden", message } }, 403, { "Cache-Control": "no-store" });
+		// The ONE action gate (SU-11/B3): the local peer first (a non-local
+		// request never even names an archive or reaches the retry), then the
+		// token — one function, two callers (restore, retry), so a refusal
+		// answers exactly the same on both.
+		const requireLocalActionPeer = (c: Context): Response | null => {
+			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
+			const provided = c.req.header(RECOVERY_TOKEN_HEADER);
+			if (provided === undefined || !tokenMatches(provided, actionToken)) return forbidden(c, RECOVERY_TOKEN_MESSAGE);
+			return null;
+		};
 
 		app.get(RECOVERY_STATUS_PATH, async (c) => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
 			const lastRestore = await readPendingRestoreResult(actions.dataDir);
 			return c.json(
-				{ ok: false, recovery: { failure: deps.failure, actionToken, lastRestore } },
+				{
+					ok: false,
+					recovery: {
+						failure: deps.failure,
+						appVersion: deps.appVersion,
+						bootStartedAt: deps.bootStartedAt,
+						actionToken,
+						lastRestore,
+					},
+				},
 				200,
 				{ "Cache-Control": "no-store" },
 			);
@@ -175,13 +233,12 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		});
 
 		app.post(RECOVERY_RESTORE_PATH, async (c) => {
-			// In this order: the local peer (a non-local request never even
-			// names an archive), then the token, then the body, then the
-			// staging. A refusal before the staging never schedules the exit —
-			// the server keeps serving so the user can pick another archive.
-			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
-			const provided = c.req.header(RECOVERY_TOKEN_HEADER);
-			if (provided === undefined || !tokenMatches(provided, actionToken)) return forbidden(c, RECOVERY_TOKEN_MESSAGE);
+			// In this order: the gate (local peer, token), then the body, then
+			// the staging. A refusal before the staging never schedules the
+			// exit — the server keeps serving so the user can pick another
+			// archive.
+			const refusal = requireLocalActionPeer(c);
+			if (refusal !== null) return refusal;
 			const raw = await c.req.text().catch(() => "");
 			let json: unknown;
 			try {
@@ -208,10 +265,46 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 				{ "Cache-Control": "no-store" },
 			);
 		});
+
+		// One at a time (SU-11/B3): the flag is set synchronously with the
+		// acceptance — no second request can slip between the check and the
+		// flag — and cleared when the retry settles, either way.
+		let retryInFlight = false;
+		app.post(RECOVERY_RETRY_PATH, async (c) => {
+			// 1. The SAME gate the restore route uses — one function, two
+			//    callers; a refusal answers exactly what the restore answers.
+			const refusal = requireLocalActionPeer(c);
+			if (refusal !== null) return refusal;
+			// 2. Safe only while the failed attempt had not opened the store:
+			//    nothing was created or touched, so running the start again in
+			//    this same process changes nothing but the outcome. Past that
+			//    point resources are behind — the screen says "start the
+			//    application again" and has no button.
+			if (deps.failure.storeOpened !== false) {
+				throw conflict("This failure has already opened the store — a same-process retry is not safe; start the application again.", {
+					reason: "retry_not_safe",
+				});
+			}
+			// 3. One at a time.
+			if (retryInFlight) {
+				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
+			}
+			retryInFlight = true;
+			// 4. The answer goes out first; the retry runs in the background.
+			//    The promise is never left to reject unobserved — the failure
+			//    goes to the actions' log, and the flag clears either way.
+			void actions
+				.retry()
+				.catch((error) => actions.log("[recovery] the retried start failed:", error))
+				.finally(() => {
+					retryInFlight = false;
+				});
+			return c.json({ accepted: true }, 202, { "Cache-Control": "no-store" });
+		});
 	} else {
 		app.get(RECOVERY_STATUS_PATH, (c) => {
 			return c.json(
-				{ ok: false, recovery: { failure: deps.failure } },
+				{ ok: false, recovery: { failure: deps.failure, appVersion: deps.appVersion, bootStartedAt: deps.bootStartedAt } },
 				200,
 				{ "Cache-Control": "no-store" },
 			);
