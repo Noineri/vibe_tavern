@@ -52,6 +52,25 @@ export const MODEL_FAVORITE_SCOPE = {
 
 export type ModelFavoriteScope = typeof MODEL_FAVORITE_SCOPE[keyof typeof MODEL_FAVORITE_SCOPE];
 
+export const OPENROUTER_CACHE_TTL = {
+  fiveMinutes: "5m",
+  oneHour: "1h",
+} as const;
+
+export type OpenRouterCacheTtl = typeof OPENROUTER_CACHE_TTL[keyof typeof OPENROUTER_CACHE_TTL];
+
+/** Absent fields leave OpenRouter behavior unchanged; null routeTag selects Auto. */
+export interface OpenRouterModelPreference {
+  routeTag?: string | null;
+  cache?: { enabled: boolean; ttl: OpenRouterCacheTtl };
+  expiryWarningEnabled?: boolean;
+  warmingEnabled?: boolean;
+  warmingLimitUsd?: string;
+  warmingLimitMinutes?: string;
+}
+
+export type OpenRouterModelPreferences = Record<string, OpenRouterModelPreference>;
+
 export interface StoredProviderProfileRecord {
   id: string;
   name: string;

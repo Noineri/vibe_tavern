@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type SamplerFieldId } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
 import { providerAuthorizationSchema } from "./provider-oauth-schema.js";
 import { providerProxyModeSchema } from "./proxy-schema.js";
 import { generationFormatSchema as generationFormatSchemaRef } from "./prompt-preset-schema.js";
@@ -89,6 +89,28 @@ export const testProviderDraftSchema = z.object({
   proxyId: z.string().nullable().optional(),
 });
 
+const positiveDecimalString = z.string().regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/)
+  .refine((value) => /[1-9]/.test(value), "Must be positive");
+const positiveWholeMinutes = z.string().regex(/^[1-9][0-9]*$/);
+
+/** Sparse model edits; warming may only be enabled with both explicit limits. */
+export const openRouterModelPreferenceSchema = z.object({
+  routeTag: z.string().min(1).nullable().optional(),
+  cache: z.object({
+    enabled: z.boolean(),
+    ttl: z.enum([OPENROUTER_CACHE_TTL.fiveMinutes, OPENROUTER_CACHE_TTL.oneHour]),
+  }).strict().optional(),
+  expiryWarningEnabled: z.boolean().optional(),
+  warmingEnabled: z.boolean().optional(),
+  warmingLimitUsd: positiveDecimalString.optional(),
+  warmingLimitMinutes: positiveWholeMinutes.optional(),
+}).strict().refine(
+  (value) => value.warmingEnabled !== true || (value.warmingLimitUsd !== undefined && value.warmingLimitMinutes !== undefined),
+  { message: "Enabling warming requires spend and time limits" },
+) satisfies z.ZodType<OpenRouterModelPreference>;
+
+export const openRouterModelPreferencesSchema = z.record(z.string().min(1), openRouterModelPreferenceSchema);
+
 const providerCoreSchema = z.object({
   name: z.string().min(1),
   providerPreset: z.string(),
@@ -107,6 +129,7 @@ const providerCoreSchema = z.object({
   generationMode: z.enum([GENERATION_MODE.chat, GENERATION_MODE.completion]).optional(),
   /** When true, sampler/context edits route to a per-model overlay (see modelSettingsOverlaySchema). */
   bindPerModel: z.boolean().optional(),
+  openRouterModelPreferences: openRouterModelPreferencesSchema.optional(),
   modelFreeOnly: z.boolean().optional(),
   modelGroupByOwner: z.boolean().optional(),
   maxTokens: z.number().optional(),

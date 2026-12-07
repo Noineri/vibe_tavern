@@ -10,6 +10,7 @@ import {
   testChatProfileSchema,
   tokenizeSchema,
   modelSettingsOverlaySchema,
+  openRouterModelPreferencesSchema,
   samplerPresetPayloadSchema,
 } from "../src/schemas/provider-schema.js";
 import { COAUTHOR_TRANSPORT, PHRASE_REP_PEN, PROXY_MODE, SAMPLER_FIELDS, THINKING_MODE, type SamplerFieldId } from "@vibe-tavern/domain";
@@ -240,6 +241,57 @@ describe("updateProviderProfileSchema", () => {
     expectReject(
       updateProviderProfileSchema.safeParse({ logitBias: [{ tokenId: 1, bias: 101 }] }),
     );
+  });
+});
+
+describe("OpenRouter model preferences", () => {
+  it("preserves old payloads without adding a map or paid defaults", () => {
+    expect(saveProviderDraftSchema.parse(validSaveDraft())).not.toHaveProperty("openRouterModelPreferences");
+    expect(updateProviderProfileSchema.parse({})).not.toHaveProperty("openRouterModelPreferences");
+    const map = { "vendor/model": { expiryWarningEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } };
+    expect(saveProviderDraftSchema.parse({ ...validSaveDraft(), openRouterModelPreferences: map }).openRouterModelPreferences).toEqual(map);
+    expect(openRouterModelPreferencesSchema.parse(map)["vendor/model"]).not.toHaveProperty("warmingEnabled");
+  });
+
+  it("round-trips independent partial model edits and explicit Auto", () => {
+    const map = {
+      "vendor/model": { routeTag: "provider/region", cache: { enabled: true, ttl: "1h" as const }, warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+      "other/model": { routeTag: null, expiryWarningEnabled: true },
+      "third/model": { warmingEnabled: false },
+    };
+    expect(updateProviderProfileSchema.parse({ bindPerModel: false, openRouterModelPreferences: map }).openRouterModelPreferences).toEqual(map);
+    expect(openRouterModelPreferencesSchema.parse({ "vendor/model": { routeTag: "provider" } })).toEqual({ "vendor/model": { routeTag: "provider" } });
+    expect(openRouterModelPreferencesSchema.parse({ "vendor/model": {} })).toEqual({ "vendor/model": {} });
+  });
+
+  it("rejects unknown fields, invalid keys, tags, cache choices and opt-ins", () => {
+    for (const map of [
+      { "": {} }, { model: { extra: true } }, { model: { routeTag: "" } },
+      { model: { routeTag: 1 } }, { model: { cache: { enabled: true } } },
+      { model: { cache: { enabled: true, ttl: "10m" } } },
+      { model: { cache: { enabled: false, ttl: "5m", extra: true } } },
+      { model: { expiryWarningEnabled: 1 } }, { model: { warmingEnabled: "true" } },
+    ]) expectReject(openRouterModelPreferencesSchema.safeParse(map));
+  });
+
+  it("requires valid explicit exact limits when warming is enabled", () => {
+    for (const value of ["0", "0.00", "-1", "+1", "01", ".1", "1.", "1e-2", " 1", 0.1]) {
+      expectReject(openRouterModelPreferencesSchema.safeParse({ model: { warmingLimitUsd: value } }));
+    }
+    for (const value of ["0", "01", "1.0", "-1", "1e2", 30]) {
+      expectReject(openRouterModelPreferencesSchema.safeParse({ model: { warmingLimitMinutes: value } }));
+    }
+    for (const preference of [
+      { warmingEnabled: true },
+      { warmingEnabled: true, warmingLimitUsd: "0.10" },
+      { warmingEnabled: true, warmingLimitMinutes: "30" },
+      { warmingEnabled: true, warmingLimitUsd: "0", warmingLimitMinutes: "30" },
+    ]) expectReject(openRouterModelPreferencesSchema.safeParse({ model: preference }));
+    expect(openRouterModelPreferencesSchema.safeParse({ model: { warmingEnabled: true, warmingLimitUsd: "0.00000000001", warmingLimitMinutes: "1" } }).success).toBe(true);
+  });
+
+  it("does not add preferences to the sampler clipboard", () => {
+    expect(samplerPresetPayloadSchema.parse({ temperature: 0.7, openRouterModelPreferences: { model: { warmingEnabled: false } } })).toEqual({ temperature: 0.7 });
   });
 });
 

@@ -209,6 +209,8 @@ export {
   testChatProfileSchema,
   tokenizeSchema,
   modelSettingsOverlaySchema,
+  openRouterModelPreferenceSchema,
+  openRouterModelPreferencesSchema,
   samplerPresetPayloadSchema,
   coauthorGenerationSettingsSchema,
   upsertCoauthorConnectionSettingsSchema,
