@@ -66,17 +66,33 @@ Both entry points delegate to `server-runtime.ts:startServerRuntime()`, which us
 4. Browser opens, SIGINT/SIGTERM handlers registered
 
 **Phase 2 — Background initialization** (~2–7s, port already bound):
-5. `runStartupFileChecks()` — verify runtime files exist (DB, migrations, tokenizers, prompt, web bundle)
-6. `createRuntimeStore()` → `createStoreContainer()` → `createDb()` (SQLite + migrations)
-7. Seed data (system character, default persona, default preset, UI settings)
-8. Tokenizer warmup + registration with prompt pipeline
-9. Service construction (providers, presets, session runtime, orchestrators, mobile access)
-10. Hono app creation with auth middleware (`createApp()`)
-11. **Handler swap** — the mutable `fetchHandler` closure is reassigned from the loading placeholder to `app.fetch`; all subsequent requests hit the real Hono app
+5. Data directories are created (`dataDir`, `assetsDir`, every `extraDataDirs` entry, `logsDir`)
+6. `runStartupFileChecks()` — verify runtime files exist (data/asset directories, DB or "will be created", migrations, tokenizers, prompt assets, web bundle or embedded files)
+7. `swapPendingRestoreBeforeStore()` — a staged replace-restore swaps the DB and the included data paths BEFORE any connection to the old database exists (BR-6)
+8. The storage reconcile gate `ensureStorageReconcileRestorePoint()` (`storage-reconcile-gate.ts`) — before the reconcile pass could write its first byte, a complete restore-point archive is written and validated into `backups/` (or reused, or not needed on a fresh/already-reconciled install); a **denied** gate refuses the start: a typed `StartupRefusedError` is thrown and nothing is opened or changed (AD-033)
+9. `createRuntimeStore()` → `createStoreContainer()` → `createDb()` (SQLite + migrations); on an approved gate the store open carries `{ storageReconcile: { dataDir } }` so the reconcile pass runs inside `createDb`'s boot passes
+10. Seed data (default persona, default preset, UI settings defaults)
+11. Tokenizer warmup + registration with prompt pipeline
+12. Service construction (providers, presets, session runtime, orchestrators, mobile access)
+13. Hono app creation with auth middleware (`createApp()`)
+14. **Handler swap** — the mutable `fetchHandler` closure is reassigned from the loading placeholder to `app.fetch`; all subsequent requests hit the real Hono app
 
-**On init failure:** handler is swapped to a static 500 error page so the user sees "Vibe Tavern failed to start" in their browser instead of an infinite loading spinner. The process stays alive for Ctrl+C.
+Steps 8–9 report progress through `config.onStartupProgress` (`storage-update` state + restore-point path, then `store-opened`) — the collected events are how a failed start says truthfully how far it got.
 
-**Why bind-first:** the user's browser gets a branded loading page instead of "connection refused" during the init window. The loading page auto-polls `/health` (503 → 200) and reloads into the real SPA when the server is ready.
+**On refused or failed init — recovery mode (AD-033):** the handler swaps to the recovery app (`recovery-app.ts`) — a second Hono app on the same port, serving `/health` as a 503 with a minimal `recovery` object, `GET /api/recovery/status`, and the local-only actions (`GET /api/recovery/backups`, `POST /api/recovery/restore`, `POST /api/recovery/retry`; routes, shapes and the action gate in the [API reference](./api-reference.md#recovery-mode-a-refused-or-failed-start)) — instead of hanging on the loading placeholder forever.
+Each wiring does the hand-off in its own attempt function's catch:
+- **Packaged (`startServerRuntime`):** the catch calls `startRecoveryMode` (`recovery-mode.ts`) — the failure is described from the start's own progress events (`describeStartupFailure` in `startup-failure.ts`: the stage, what became of the storage update, whether the store was opened, the restore point's path, the reason, the classified cause), one grep-able `[<mode>] Recovery mode:` line is logged, and the app is built with the recovery actions (`runtimeRecoveryActions` plus the retry) and serves the same bundle as the real app; if the recovery app itself fails to build, the branded static error page answers (the belt behind the belt).
+- **Web dev server (`apps/web/dev-server.ts`):** its attempt function mirrors `runStartAttempt`, and its catch does the same work inline — `describeStartupFailure`, the `Recovery mode:` log line, then `createRecoveryApp` — hand-building the actions (the same seams except the stop: `stopRuntimeServer` has no hook registered in that process, so the dev server stops its own listener) and passing no static sources, so the recovery app there is API-only (the HMR frontend serves the SPA); if the recovery app itself fails to build, a plain-text 500 answers.
+
+**The re-runnable start:** `runStartAttempt` in `startServerRuntime` is the ONE start attempt, runnable again by the recovery screen's retry (AD-033).
+It is safe to re-run exactly while the store never opened: before that, a start only creates directories, runs idempotent file checks, applies a pending restore if one is staged and runs the gate — each already written to run on every start.
+The order inside is the point: the loading handler goes back FIRST (a browser reload after the retry's 202 must never land on the recovery app with the old failure), the collected events empty, then `createRuntimeApp` runs again; a second failure builds a NEW recovery app with the NEW failure and the SAME actions, so a second retry stays possible.
+
+**The loading page's poll** (`loading-placeholder.ts`) is what carries a reload into the app or back into recovery mode: it polls `/health` every second, reloads on a 200 (the real app is up) and reloads on a non-ok body carrying a `recovery` object (recovery mode, 503 forever); only a retryable "still starting" 503 keeps it polling.
+
+**Extractions:** the signal-driven graceful shutdown (`server-shutdown.ts`, idempotent, registered early so Ctrl+C works even during init and in recovery mode) and the start banner (`server-launch.ts`) live in their own modules — `server-runtime.ts` sits at the arch-gate's 800-line cap (extraction, never compression).
+
+**Why bind-first:** the user's browser gets a branded loading page instead of "connection refused" during the init window. The loading page auto-polls `/health` and reloads into the real SPA when the server is ready — or into recovery mode when the answer carries a `recovery` object (AD-033).
 
 **Why single process:** Local-first single-user app. No horizontal scaling needed. One process = zero deployment complexity, zero network hops between API and DB.
 

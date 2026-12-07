@@ -413,6 +413,8 @@ Crucially, `vision_describe` is **not added to the AI Assistant modal's mode pic
 
 **Trade-off:** During the init window (2–7s), all requests are served by the placeholder handler — no API functionality. This is acceptable because the user's browser is showing a loading page and API clients receive structured 503s with retry guidance.
 
+**Update (recovery mode, AD-033, 2026-12-07):** the graceful-failure behavior above is superseded — a refused or failed start swaps the handler to recovery mode and serves the reason with a way out (AD-033); the static 500 error page remains only as the fallback for when the recovery app itself fails to build (`recovery-mode.ts`).
+
 **Implementation:** See [Backend Architecture — Entry Points](./backend.md#entry-points) for the full two-phase bootstrap sequence.
 
 **Related:** AD-011 (Single-Process Architecture) — this ADR refines the cold-start characteristic by splitting "port available" (milliseconds) from "fully operational" (2–7s).
@@ -839,3 +841,43 @@ Legacy full-list APIs, custom transports without `feed`, and every model-context
 **Trade-off:** Text is no longer hand-editable as files on disk. Accepted: external file editing is explicitly not a goal (the built-in co-author covers in-place editing), and VTF, ST JSON, and PNG cards remain import/export formats, not storage.
 
 **Evidence:** `STORAGE_UNIFICATION_PLAN.md` (plan repo); the boot passes `packages/db/src/storage-reconcile.ts` and `packages/db/src/storage-file-move.ts` with their suites; the store suites at the same read boundaries after the file writes stopped; the restore-point gate `services/api/src/server/storage-reconcile-gate.ts`.
+
+## AD-033: A Start the Storage Update Cannot Safeguard Is Refused, and Recovery Mode Carries the Reason and the Way Out
+
+**Context:** The storage unification (AD-032) reconciles the data dir once, at boot, and writes to it.
+Before the reconcile's first byte the start takes a complete restore-point archive into `backups/` (`services/api/src/server/storage-reconcile-gate.ts`).
+That archive can fail to be written or validated — a full disk, a refused permission, a locked file, an antivirus.
+Before this decision a denial was logged while the start went ahead regardless — the plan repo's rehearsal record of 2026-12-06 shows it: the gate denied every start while the application itself started (`STORAGE_UNIFICATION_PLAN.md` execution log) — and any other boot failure swapped the handler to a static "Vibe Tavern failed to start" page, the reason staying a stack trace in a console the packaged app's user never opens, with no way forward on screen (AD-018's graceful-failure bullet, which this decision supersedes).
+The project has no support line — its owner runs it alone (her words are in the plan repo), and the user at a failed start is alone with a browser tab.
+
+**Options considered:**
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Start without the restore point | Log a warning and run the update anyway | The one write the gate exists to safeguard runs unprotected; a failure is discovered after the data changed |
+| Exit with a message | Print the reason and end the process | The browser tab shows a dead page or nothing; the reason stays in a console the user never opened; there is no way forward on screen |
+| **Refuse the start, serve recovery mode** | The process stays up on the same port: the app bundle plus a status endpoint and local-only actions | More moving parts at the most fragile moment of the process's life: every action must be safe with the database never opened |
+
+**Decision:** A denied gate refuses the start before anything is opened; the process serves recovery mode instead of the real app — the same bundle, the reason on screen in plain words, a retry where a same-process restart is safe, and a restore from an archive already in `backups/`.
+Owner decision (2026-12-07, recorded in `STORAGE_UNIFICATION_PLAN.md` in the plan repo — her words are there verbatim; the screen's design was agreed with her the same day).
+
+**Rationale:**
+- A refused start opens and changes nothing: the gate is awaited between the pending-restore swap and the store open (`services/api/src/server/server-runtime.ts`), and a denied outcome throws `StartupRefusedError` before `createRuntimeStore` runs — so "your data was not touched" is a true sentence on the screen.
+- Recovery mode is a second Hono app on the same port, not a second process: the server swaps its mutable fetch handler to it — `createRecoveryApp` (`services/api/src/server/recovery-app.ts`) builds the app, and `startRecoveryMode` (`services/api/src/server/recovery-mode.ts`) describes the failure, logs the line and swaps the mutable fetch handler to that app — exactly as the bind-first bootstrap swaps to the real app.
+- The reason is classified once, from the reason text, into one of five stable codes (`classifyStartupCause` in `services/api/src/server/startup-failure.ts`, precedence `disk_full` → `file_locked` → `database_damaged` → `access_denied` → `unknown`); the screen translates the code, and the technical text stays under a details disclosure and in a copied error description the user sends to the developer.
+- The retry re-runs the start in the same process and is offered exactly while the failed attempt had not opened the store (`POST /api/recovery/retry` answers the named 409 otherwise): before the store opens, a start only creates directories, runs idempotent file checks, applies a pending restore if one is staged and runs the gate — each already written to run on every start — so running it again changes nothing but the outcome.
+- The wiring puts the loading page back before the re-run starts (`runStartAttempt` swaps it in first), so the browser's reload lands on the loading page, which already knows how to poll `/health` and to reload into whatever the start puts in the handler's place — the real app, or recovery mode again.
+- A restore in recovery mode stages an archive that already lies in `backups/` (`stageRecoveryRestore` in `services/api/src/domain/backup/restore-service.ts`), without a fresh restore-point archive — there is none to make, by definition; the pending-restore marker carries `origin: "recovery"` with a null restore point, and the startup swap's marker gate (`services/api/src/server/pending-restore-marker-gate.ts`) admits that shape only together with the origin.
+- The actions are offered only to the machine the server runs on: ONE predicate (`isDirectLocalRequest` in `services/api/src/domain/mobile-access/direct-local.ts`) shared with its two existing callers (`services/api/src/api/routes/provider-oauth.ts`, `services/api/src/domain/mobile-access/mobile-auth.ts`), plus a per-process token handed out only in the local status answer.
+- These routes never answer 401 — an unauthorized domain error answers 403 instead (`recoveryErrorResponse`): the web client's single fetch seam reads a 401 from this API as a dead mobile token and raises the "session revoked" screen, and a remote viewer of recovery mode must keep a valid token.
+- A viewer on another device sees a notice and nothing else — there is no password to check, because the database is never opened.
+
+**Trade-off:**
+- A refused start blocks the app until the user acts; that is the decision's point.
+- The classifier reads the error text, so a reworded platform message can fall to `unknown`; `services/api/test/startup-failure.test.ts` pins the real message shapes.
+- `server-runtime.ts` sits at the architecture gate's 800-line cap; the signal-driven shutdown (`services/api/src/server/server-shutdown.ts`) and the start banner (`services/api/src/server/server-launch.ts`) live in their own modules for that reason.
+- The web dev server has no loading page: after a retry there, the SPA shows its ordinary loading error until the API is ready, as on any dev start.
+
+**Evidence:** `services/api/test/recovery-app.test.ts` (the recovery app: routes, the action gate, the `/health` shape, the never-401 mapping), `services/api/test/recovery-wiring.test.ts` (the wiring pinned by source: the actions in both wirings, the attempt's order), `services/api/test/startup-failure.test.ts` (the failure description and the classifier), `services/api/test/storage-reconcile-gate.test.ts` (the gate), `services/api/test/restore-stage.test.ts` (the recovery staging and the restorable list), `services/api/test/loading-placeholder.test.ts` (the poll's reload on a recovery body), `packages/api-contracts/test/recovery-schema.test.ts` (the restore request schema, the token header's name); the web suites `apps/web/src/api/recovery-api.test.ts`, `apps/web/src/components/layout/RecoveryScreen.test.tsx`, `apps/web/src/components/layout/RecoveryRestoreDialog.test.tsx`; and the plan repo's `STORAGE_UNIFICATION_PLAN.md` execution log with the live probes (a refused start whose status named the cause; a retry that brought the app up; a restore staged, its swap applied at the next start).
+
+**Revisit trigger:** a second classification of a failure's cause anywhere; plain-words reasons for a refused staging (today the dialog shows the server's message); a fourth consumer of the machine-local predicate; a second place that must re-run a start.

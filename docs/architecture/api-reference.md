@@ -1746,3 +1746,75 @@ Get the default system prompt for an AI Assistant mode (used by the Settings pro
 **Query:** `mode` (default `lore_entry`) — any of the [AI Assistant modes](./backend.md#ai-assistant).
 
 **Response:** `{ prompt: string }`.
+
+---
+
+## Recovery mode (a refused or failed start)
+
+Served by the recovery app (`services/api/src/server/recovery-app.ts`) instead of the real API while a start is refused or failed (AD-033): the same process, the same port, the same static bundle; the database is never opened, so no mobile token is checked and these routes never answer 401.
+The error mapping (`recoveryErrorResponse`) maps `DomainError`s through the shared table — 400 (Validation), 404 (NotFound), 409 (Conflict), 422 (Unprocessable), 499 (Cancelled), 500 (Internal), 502 (Provider) — except that an Unauthorized kind answers **403**, never 401 (the web client's single fetch seam reads a 401 from this API as a dead mobile token and raises the "session revoked" screen); anything that is not a `DomainError` answers 500 `{ error: { kind: "Internal", message } }`.
+Every response carries `Cache-Control: no-store`.
+The wire shapes are declared once in `services/api/src/api/contract/recovery-api.ts`; the restore request schema and the token header's name live in `packages/api-contracts/src/schemas/recovery-schema.ts`.
+
+**The guard (shared by every route below).** Who may call: only a direct local request — ONE predicate, `isDirectLocalRequest` (`services/api/src/domain/mobile-access/direct-local.ts`: a loopback socket, a loopback host name in the URL, no forwarding header) — reached through the same remote-address and origin-guard middlewares the real app mounts.
+The action routes (`restore`, `retry`) additionally demand the per-process recovery token in the `X-VT-Recovery-Token` header (`RECOVERY_TOKEN_HEADER`), compared in constant time; the token is created once per recovery app and handed out only in the local status answer.
+A non-local peer gets `403 { error: { kind: "Forbidden", message } }` carrying none of the reason, the token or the list — messages: "The recovery endpoints answer only on the machine running Vibe Tavern." (non-local) and "This recovery action requires the recovery token from the status endpoint." (missing/wrong token).
+A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore` and no action routes.
+
+### `GET /health` (recovery mode)
+
+Answers **503 for everyone**: a 200 is what "the app is usable" looks like to a poller, and recovery mode is not usable — the repository's own `/health` poller, `scripts/smoke-npm-install.ts`, waits until `/health` answers `response.ok`.
+And **no `Retry-After`**: nothing is still coming, so a poller must not be told to wait — the loading page's poll reloads on this shape instead of spinning forever.
+
+**Response:** `{ ok: false, service: "vibe-tavern-api", error: "Server could not start — recovery mode", recovery: { stage, storageUpdate, storeOpened } }` — the minimal object the loading page keys on (`stage`: `"restore-point"` or `"boot"`; `storageUpdate`: `"not-reached"` / `"refused"` / `"approved"` / `"not-needed"`; `storeOpened`: boolean).
+
+### `GET /api/recovery/status`
+
+What happened, for a local peer (no token needed to read; the token is handed out here).
+
+**Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore } }`:
+
+- `failure` — the typed `StartupFailure` (`services/api/src/server/startup-failure.ts`): `stage`, `storageUpdate`, `storeOpened`, `restorePointPath` (string | null — the storage update's complete restore point when this start made or reused one), `reason` (the technical text), `errorName`, and `cause` — one of `disk_full`, `file_locked`, `database_damaged`, `access_denied`, `unknown`, classified from the reason text with that order of precedence (a reason carrying two causes resolves to the earlier one — a lock or damage outranks a refused permission).
+- `appVersion` — the running server's version, or null when unknown.
+- `bootStartedAt` — ISO UTC, when THIS process began its start; how the screen tells that a recorded restore outcome belongs to THIS start.
+- `actionToken` — the per-process token the action routes demand.
+- `lastRestore` — the recorded outcome of the swap at the last start (`backups/restore-result.json`), or null; `{ status: "applied" | "rolled-back" | "failed", finishedAt, reason, ... }` (`PendingRestoreResult`, `services/api/src/server/pending-restore.ts`).
+
+**Non-2xx:** `403` for a non-local peer (the guard above).
+
+### `GET /api/recovery/backups`
+
+What can be staged from `backups/` right now, for a local peer; the route reads no token.
+
+**Response:** `{ backups: [{ name, size, modifiedAt, kind }] }` — every `.vtbackup` FILE directly in the backups folder, newest first, NOT validated here (the chosen one is validated in full when it is staged); `kind` is `auto-backup` | `pre-restore` | `other`, read from the file name.
+
+**Non-2xx:** `403` for a non-local peer.
+
+### `POST /api/recovery/restore`
+
+Stage one archive already in `backups/` for the replace-restore swap at the NEXT start.
+Guard: local peer + token, then the body, then the staging — a refusal before the staging never schedules the exit, so the server keeps serving and the user can pick another archive.
+
+**Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (non-empty, ≤ 255 characters, strict).
+A body that is not JSON or fails the schema → `400 Validation`.
+
+**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path, after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
+
+**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
+
+**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals, including `running_journal_unreadable` — the current database's migration journal could not be read for the schema comparison); `500`.
+
+### `POST /api/recovery/retry`
+
+Run the start again in this same process (AD-033).
+Guard: the same local-peer + token gate as the restore; the request body is not read.
+The 202 goes out BEFORE the retry runs — a start takes seconds to minutes, and the loading page (put back into the handler first) is already the progress display.
+
+**Response:** `202 { accepted: true }`.
+
+**Non-2xx:** `403` (the guard); `409 Conflict` with `error.details.reason` `retry_not_safe` (the failed attempt already opened the store — a same-process retry is not safe; start the application again) or `retry_in_progress` (one retry at a time).
+
+### Every other `/api/*` path (recovery mode)
+
+Any method: the same structured 503 the loading placeholder answers while the runtime initializes — `{ ok: false, service: "vibe-tavern-api", error: "Server is still starting up" }` with `Retry-After: 2`.
+Registered before the static mount, so API traffic never falls into the SPA fallback.

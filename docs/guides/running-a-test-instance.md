@@ -36,6 +36,13 @@ bun run test-instance stop               # kill by recorded PID, delete the temp
 3. **Builds the frontend** (`bun run --filter @vibe-tavern/web build`) when stale.
 4. **Spawns the prod entry** `services/api/src/server/prod-server.ts` with `--no-env-file`, detached, stdout+stderr into `server.log`, and a scrubbed environment: every inherited `VIBE_TAVERN_*` variable is dropped (a stray `VIBE_TAVERN_DB_PATH` would point the instance back at the live DB), then `ROOT_DIR`, `DATA_DIR`, `PORT`, `HOST=127.0.0.1` (the snapshot carries the owner's provider keys — never expose it on the LAN), `OPEN_BROWSER=0` and `QUOTA_POLLING=0` are set.
 
+## When the start is refused (recovery mode)
+
+The wait loop reads `server.log` for `[prod] Application ready.`; a log line carrying `Recovery mode:` (the marker constant from `services/api/src/server/startup-failure.ts`) fails the wait AT ONCE with that line in the error — a refused start never becomes ready, so there is no point burning the timeout (AD-033).
+The instance is LEFT RUNNING on purpose (the timeout path's behavior) so the recovery state can be inspected: the error names the PID, the log path, and the stop command.
+Stop it with `bun run test-instance stop --port <port>` (the usual guard applies: the recorded PID is killed only after it is verified as the port's listener).
+`--source <dir>` is how a refusal is provoked on purpose: point it at a synthetic install (a planted data dir whose restore point cannot be written or validated, or a damaged database) instead of `<repo>/data`, so the experiment never touches any real data.
+
 ## Why not `bun run dev`
 
 `apps/web/dev-server.ts` hardcodes `<repo>/data` and ignores `VIBE_TAVERN_DATA_DIR`; an agent once wrote into the owner's live DB that way (plan repo: `BUILD_MODE_F5_RESTORE_REPORT`, execution log).
