@@ -1,5 +1,6 @@
-import type { ProviderStore, ProxyStore } from "@vibe-tavern/db";
-import { PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type ProviderPlanBinding, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
+import { openRouterModelPreferencesSchema } from "@vibe-tavern/api-contracts";
+import type { ProviderProfile, ProviderStore, ProxyStore } from "@vibe-tavern/db";
+import { GENERATION_MODE, PROVIDER_TYPE, normalizeProviderType, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type ProviderPlanBinding, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay, type OpenRouterModelPreferences } from "@vibe-tavern/domain";
 import {
   toClientProviderProfile,
   resolveStoredApiKey,
@@ -8,8 +9,9 @@ import {
   type FavoriteProviderModelRecord,
   type ProviderModelSettingsRecord,
 } from "../../runtime/session/session-runtime-dto.js";
-import { notFound } from "../../shared/errors.js";
+import { notFound, validation } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
+import { isOpenRouterEndpoint, normalizeOpenAiCompatibleBaseUrl, tryParseUrl } from "./provider-transport.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
 import { assertApiKeyTransportAvailable, maySelectPlanBinding, resolveProfileRoute, samePlanBinding, type ProviderPlanMetadata } from "./provider-plan-authority.js";
 import { admitOpenAiPlanActivity, OpenAiPlanBackgroundDeniedError, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
@@ -22,14 +24,14 @@ type ProfileActivityCause = OpenAiPlanActivityCause | { selectedPlanBinding: Pro
 
 export interface ProviderProfileService {
   listProviderProfiles(): Promise<ClientProviderProfileRecord[]>;
-  saveProviderProfile(profile: Partial<StoredProviderProfileWithAuthorization>): Promise<ClientProviderProfileRecord>;
+  saveProviderProfile(profile: Partial<StoredProviderProfileWithAuthorization> & { openRouterModelPreferences?: OpenRouterModelPreferences }): Promise<ClientProviderProfileRecord>;
   deleteProviderProfile(id: string): Promise<void>;
   reorderProviderProfiles(updates: Array<{ id: string; sortOrder: number }>): Promise<ClientProviderProfileRecord[]>;
   activateProviderProfile(id: string): Promise<ClientProviderProfileRecord>;
   resolveActiveProviderProfile(): Promise<StoredProviderProfileRecord | null>;
   updateProviderProfile(
     id: string,
-    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
+    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>> & { openRouterModelPreferences?: OpenRouterModelPreferences },
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
   /** Key quota does not apply to plan profiles, even with a dormant API key. */
@@ -128,6 +130,20 @@ function emitProfileChanged(
   });
 }
 
+function mergeOpenRouterPreferences(current: ProviderProfile | null, input: OpenRouterModelPreferences | undefined, route: { endpoint: string; providerPreset: string; generationMode: string; authorization: { authKind: string } }): OpenRouterModelPreferences | undefined {
+  if (input === undefined) return undefined;
+  const parsed = openRouterModelPreferencesSchema.safeParse(input);
+  if (!parsed.success) throw validation("Invalid OpenRouter model preferences.");
+  const url = tryParseUrl(normalizeOpenAiCompatibleBaseUrl(route.endpoint));
+  if (!isOpenRouterEndpoint(route.endpoint) || !url || url.protocol !== "https:" || url.hostname !== "openrouter.ai"
+    || url.port || url.username || url.password || url.search || url.hash || url.pathname !== "/api/v1"
+    || normalizeProviderType(route.providerPreset) !== PROVIDER_TYPE.openaiCompat
+    || route.generationMode !== GENERATION_MODE.chat || route.authorization.authKind !== PROVIDER_AUTH_KIND.apiKey) {
+    throw validation("OpenRouter model preferences require the official OpenRouter chat endpoint and transport.");
+  }
+  return { ...current?.openRouterModelPreferences, ...parsed.data };
+}
+
 export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata): ProviderProfileService {
   // Validation of the effective route and its write must not interleave with a second route edit.
   let routeWriteTail = Promise.resolve();
@@ -160,7 +176,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
     await admitOpenAiPlanActivity(profile.authorization, cause, readConsent);
   }
 
-  async function projectProfile(profile: StoredProviderProfileWithAuthorization): Promise<ClientProviderProfileRecord> {
+  async function projectProfile(profile: ProviderProfile): Promise<ClientProviderProfileRecord> {
     const auth = profile.authorization;
     if (auth?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return toClientProviderProfile(profile);
     const binding = auth.planBinding;
@@ -187,6 +203,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
       const route = await resolveProfileRoute(existing, profile, oauth);
       const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+      const preferences = mergeOpenRouterPreferences(existing, profile.openRouterModelPreferences, route);
       const proxyPolicy = await resolveProviderProxyPolicy(existing, profile, proxies);
 
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(profile, "apiKey");
@@ -214,6 +231,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         } = profile;
         const patch = {
           ...profilePatch,
+          ...(preferences !== undefined ? { openRouterModelPreferences: preferences } : {}),
           ...(plan ? route : {}),
           proxyMode: proxyPolicy.proxyMode,
           proxyId: proxyPolicy.proxyId,
@@ -241,6 +259,8 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       const created = await providers.create({
         name: profile.name ?? "New Provider",
         ...route,
+        openRouterModelPreferences: preferences,
+        bindPerModel: profile.bindPerModel,
         apiKey,
         defaultModel: profile.defaultModel,
         visionModel: profile.visionModel,
@@ -359,6 +379,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       }
       const route = await resolveProfileRoute(existing, patch, oauth);
       const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+      const preferences = mergeOpenRouterPreferences(existing, patch.openRouterModelPreferences, route);
       const proxyPolicy = await resolveProviderProxyPolicy(existing, patch, proxies);
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(patch, "apiKey");
       const apiKey = hasApiKeyInput
@@ -378,6 +399,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
       const updateData = {
         ...patch,
+        ...(preferences !== undefined ? { openRouterModelPreferences: preferences } : {}),
         ...(plan ? route : {}),
         proxyMode: proxyPolicy.proxyMode,
         proxyId: proxyPolicy.proxyId,
