@@ -13,6 +13,7 @@ import { createSiwcHelperLinks, type SiwcHelperLease, type SiwcHelperPairingOffe
 import type { OpenAiPlanCatalog, OpenAiPlanCatalogFailure } from "./openai-plan-models.js";
 import { MODEL_LIST_TIMEOUT_MS } from "../provider-transport.js";
 import { assertSiwcOwnerAdmission } from "../../mobile-access/mobile-auth.js";
+import { hasForwardedHeaders } from "../../mobile-access/direct-local.js";
 
 const LISTEN_HOST = "127.0.0.1";
 const MAX_PEERS = 64;
@@ -73,11 +74,6 @@ export async function readSiwcHelperInstanceId(dataDir: string): Promise<string>
 
 function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
-}
-
-export function hasForwardedHeaders(headers: Headers): boolean {
-  for (const name of headers.keys()) if (name === "forwarded" || name.startsWith("x-forwarded-")) return true;
-  return false;
 }
 
 function plain(status: number): Response {

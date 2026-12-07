@@ -3,7 +3,7 @@ import { zValidator } from "@hono/zod-validator";
 import { getCookie, setCookie } from "hono/cookie";
 import * as schemas from "@vibe-tavern/api-contracts";
 import type { ProviderOAuthRuntimeApi } from "../contract/provider-oauth-api.js";
-import { hasForwardedHeaders } from "../../domain/providers/siwc/helper-headless-runtime.js";
+import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 
 /**
  * The ChatGPT-plan sign-in routes (plan SO-24, wave 2 items 11–12) over the
@@ -41,7 +41,6 @@ import { hasForwardedHeaders } from "../../domain/providers/siwc/helper-headless
 const OAUTH_ROOT = "/api/providers/oauth/openai";
 const OAUTH_SESSION_COOKIE = "vt_oauth_session";
 const OAUTH_SESSION_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const LOOPBACK_SOCKETS: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOCAL_ADMIN_MESSAGE = "Sign-in and ChatGPT account operations must be started on the device running Vibe Tavern.";
 
 /** Reads the browser-session owner without issuing one. */
@@ -77,8 +76,10 @@ const requireLocalAdmin: MiddlewareHandler = async (c, next) => {
 function isPrivateAdmin(c: Context): boolean {
   const url = new URL(c.req.url);
   const origin = c.req.header("Origin");
-  return LOOPBACK_SOCKETS.has(c.get("remoteIp")) && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
-    !hasForwardedHeaders(c.req.raw.headers) && (origin === undefined || origin === url.origin);
+  // The ONE direct-local derivation (direct-local.ts) — this gate's own
+  // same-origin condition rides on top of it.
+  return isDirectLocalRequest({ remoteIp: c.get("remoteIp"), url, headers: c.req.raw.headers }) &&
+    (origin === undefined || origin === url.origin);
 }
 
 /** An SSH-forwarded admin page sees a loopback URL on a loopback socket. Ordinary reverse proxies are not an admin path. */

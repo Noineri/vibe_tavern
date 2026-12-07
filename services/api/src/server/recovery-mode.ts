@@ -13,7 +13,10 @@
  * fallback consumer is.
  */
 
-import { createRecoveryApp } from "./recovery-app.js";
+import { createRecoveryApp, type RecoveryActions } from "./recovery-app.js";
+import { readJournalFromFile } from "./migration-journal-file.js";
+import { stopRuntimeServer } from "./runtime-shutdown.js";
+import { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
 import {
 	RECOVERY_MODE_MARKER,
 	describeStartupFailure,
@@ -45,12 +48,35 @@ export function formatRecoveryModeLine(mode: string, failure: StartupFailure): s
 	].join(" ");
 }
 
+/**
+ * The restore action's seams (SU-11/B2) the runtime hands a refused start:
+ * the data dir, the file-only journal reader bound to the seam-resolved DB
+ * path (the same derivation the store open will use), and the updater's exit
+ * path — stopRuntimeServer is what shutdownAfterUpdate awaits (the listener
+ * hook, the runtime teardowns, the SOCKS bridges). The console logger is the
+ * backup units' wiring idiom (the adapter's and the boot passes' shape).
+ */
+export function runtimeRecoveryActions(config: { readonly dataDir: string }): RecoveryActions {
+	return {
+		dataDir: config.dataDir,
+		readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(config.dataDir).dbPath),
+		stopServer: stopRuntimeServer,
+		exit: (code) => process.exit(code),
+		log: (message, error) => {
+			if (error !== undefined) console.error(message, error);
+			else console.log(message);
+		},
+	};
+}
+
 export async function startRecoveryMode(input: {
 	readonly error: unknown;
 	readonly events: readonly StartupProgressEvent[];
 	readonly mode: string;
 	readonly staticDir?: string;
 	readonly embeddedWebFiles?: ReadonlyMap<string, Blob>;
+	/** The restore action's seams (SU-11/B2) — absent: the read-only SU-11/A app. */
+	readonly actions?: RecoveryActions;
 }): Promise<(req: Request, server: Bun.Server<undefined>) => Response | Promise<Response>> {
 	const failure = describeStartupFailure(input.error, input.events);
 	console.error(formatRecoveryModeLine(input.mode, failure));
@@ -59,6 +85,7 @@ export async function startRecoveryMode(input: {
 			failure,
 			staticDir: input.staticDir,
 			embeddedWebFiles: input.embeddedWebFiles,
+			actions: input.actions,
 		});
 		return (req, server) => app.fetch(req, server);
 	} catch (buildError) {

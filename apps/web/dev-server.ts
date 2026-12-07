@@ -28,6 +28,8 @@ import {
 	formatRecoveryModeLine,
 	apiNotReadyResponse,
 	serveErrorResponse,
+	readJournalFromFile,
+	resolveRuntimeStorePaths,
 	type StartupProgress,
 	type StartupProgressEvent,
 } from "@vibe-tavern/api/server-runtime";
@@ -90,7 +92,26 @@ if (apiEnabled) {
 			const failure = describeStartupFailure(err, startupEvents);
 			console.error(formatRecoveryModeLine("dev", failure));
 			try {
-				const recoveryApp = await createRecoveryApp({ failure });
+				// The restore action's seams (SU-11/B2): the same actions the prod
+				// wiring hands over, with the dev server's own stop seam —
+				// stopRuntimeServer has no hook registered in this process, so the
+				// dev server stops its own listener instead.
+				const recoveryApp = await createRecoveryApp({
+					failure,
+					actions: {
+						dataDir: resolve(ROOT, "data"),
+						readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(resolve(ROOT, "data")).dbPath),
+						stopServer: () => {
+							server.stop(true);
+							return true;
+						},
+						exit: (code) => process.exit(code),
+						log: (message, error) => {
+							if (error !== undefined) console.error(message, error);
+							else console.log(message);
+						},
+					},
+				});
 				apiHandler = (req, server) => recoveryApp.fetch(req, server);
 			} catch (buildError) {
 				console.error("[dev] Recovery app failed to build:", buildError);

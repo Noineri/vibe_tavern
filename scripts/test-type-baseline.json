@@ -165,7 +165,6 @@
   "packages/prompt-pipeline/test/st-injections.test.ts:TS18046:'result.finalPayload.messages' is of type 'unknown'.",
   "packages/prompt-pipeline/test/st-injections.test.ts:TS5097:An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.",
   "packages/prompt-pipeline/test/st-injections.test.ts:TS7006:Parameter 'm' implicitly has an 'any' type.",
-  "services/api/src/server/app-factory.ts:TS2769:No overload matches this call.",
   "services/api/test/agent-ask-user-tool.test.ts:TS18048:'ask.execute' is possibly 'undefined'.",
   "services/api/test/agent-ask-user-tool.test.ts:TS2722:Cannot invoke an object which is possibly 'undefined'.",
   "services/api/test/agent-ask-user-tool.test.ts:TS2741:Property 'context' is missing in type '{ toolCallId: string; messages: never[]; }' but required in type 'ToolExecutionOptions<any>'.",

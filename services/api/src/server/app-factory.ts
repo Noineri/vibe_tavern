@@ -19,6 +19,7 @@ import { createSttWhisperMirrorRoutes } from "../api/routes/stt-whisper-mirror.j
 import { WhisperMirrorService } from "../domain/stt/whisper-mirror.js";
 import { createMobileAuthMiddleware, type MobileAccessTokenSource } from "../domain/mobile-access/mobile-auth.js";
 import { createConfiguredOriginGuardMiddleware } from "./request-origin-guard.js";
+import { createRemoteAddressMiddleware } from "./remote-address.js";
 import { mountStaticFrontend } from "./static-frontend.js";
 import { userMessageSavedFlag } from "../domain/chat/user-message-saved.js";
 
@@ -69,16 +70,9 @@ export async function createApp(deps: AppDeps): Promise<Hono> {
 	app.use("*", compress());
 
 	// ─── Detect real remote IP ────────────────────────────────────────────
-	app.use("*", async (c, next) => {
-		const server = c.env as { requestIP?: (req: Request) => { address: string } | null } | undefined;
-		if (server?.requestIP) {
-			const info = server.requestIP(c.req.raw);
-			c.set("remoteIp", info?.address ?? "unknown");
-		} else {
-			c.set("remoteIp", "unknown");
-		}
-		await next();
-	});
+	// The ONE remote-address middleware (remote-address.ts) — the recovery
+	// app sets the same context variable through the same factory.
+	app.use("*", createRemoteAddressMiddleware());
 
 	// ─── Middleware ──────────────────────────────────────────────────────
 

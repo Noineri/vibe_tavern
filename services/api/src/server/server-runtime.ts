@@ -93,7 +93,7 @@ import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-st
 import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
-import { startRecoveryMode } from "./recovery-mode.js";
+import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
 import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
 import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
@@ -108,6 +108,11 @@ export { serveErrorResponse } from "./serve-error.js";
 // (SU-11/A): the web dev server builds the same recovery state in-process;
 // importers keep their path (the BR-4 precedent above).
 export { createRecoveryApp } from "./recovery-app.js";
+export type { RecoveryActions } from "./recovery-app.js";
+// The file-only migration-journal reader and the store-paths seam, for the
+// dev server's recovery actions (SU-11/B2) — same reader, same derivation.
+export { readJournalFromFile } from "./migration-journal-file.js";
+export { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
 export { describeStartupFailure } from "./startup-failure.js";
 export type { StartupProgress, StartupProgressEvent } from "./startup-failure.js";
 export { formatRecoveryModeLine } from "./recovery-mode.js";
@@ -757,6 +762,9 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 			mode: config.mode,
 			staticDir: config.staticEnabled ? config.staticDir : undefined,
 			embeddedWebFiles: config.embeddedWebFiles,
+			// The restore action's seams (SU-11/B2), built in recovery-mode.ts
+			// — the recovery concern's home, next to the app they serve.
+			actions: runtimeRecoveryActions(config),
 		});
 	}
 }

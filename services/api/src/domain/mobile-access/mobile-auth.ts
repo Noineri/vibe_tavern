@@ -2,6 +2,7 @@ import type { MiddlewareHandler } from "hono";
 import { existsSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { unauthorized } from "../../shared/errors.js";
+import { isDirectLocalRequest, isLoopbackAddress } from "./direct-local.js";
 
 // ── Auth middleware ──────────────────────────────────────────────────────
 
@@ -35,13 +36,9 @@ function resolveToken(source: MobileAccessTokenSource): string | undefined {
  */
 const TRUST_PRIVATE_IPS = process.env.VIBE_TAVERN_TRUST_PRIVATE === "1";
 
-function isLoopbackPeer(remoteIp: unknown): boolean {
-	return remoteIp === "127.0.0.1" || remoteIp === "::1" || remoteIp === "::ffff:127.0.0.1";
-}
-
 function isTrustedClient(remoteIp: unknown): boolean {
 	if (typeof remoteIp !== "string") return false;
-	if (isLoopbackPeer(remoteIp)) return true;
+	if (isLoopbackAddress(remoteIp)) return true;
 
 	if (!TRUST_PRIVATE_IPS) return false;
 
@@ -94,8 +91,9 @@ export function createMobileAuthMiddleware(options: MobileAuthOptions): Middlewa
 		const path = url.pathname;
 		const method = c.req.method.toUpperCase();
 		const headerToken = extractBearerToken(c.req.header("Authorization"));
-		const directLocal = isLoopbackPeer(remoteIp) && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
-			![...c.req.raw.headers.keys()].some((name) => name === "forwarded" || name.startsWith("x-forwarded-"));
+		// The ONE direct-local derivation (direct-local.ts): loopback socket,
+		// loopback host name, no forwarding header.
+		const directLocal = isDirectLocalRequest({ remoteIp, url, headers: c.req.raw.headers });
 		const nextWithOwner = () => siwcOwnerAdmission.run(() => directLocal ||
 			(headerToken !== undefined && headerToken === resolveToken(options.token)), next);
 		if (isTrustedClient(remoteIp)) return path.startsWith("/api/") ? await nextWithOwner() : await next();

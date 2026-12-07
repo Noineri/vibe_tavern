@@ -52,13 +52,13 @@ import type {
 import { createVtBackup } from "../domain/backup/backup-service.js";
 import type {
   ReadRunningMigrationJournal,
-  RunningMigrationJournal,
   ValidateStagedBackupInput,
   ValidatedBackup,
 } from "../domain/backup/backup-validator.js";
 import { validateStagedBackup } from "../domain/backup/backup-validator.js";
 import { backupStagingRoot, startStagedUpload } from "../domain/backup/upload-staging.js";
 import { writeArchiveToFile } from "../domain/backup/auto-backup-service.js";
+import { readJournalFromFile } from "./migration-journal-file.js";
 
 /** The restore-point artifact — a fixed name, so an install holds exactly one. */
 const ARTIFACT_NAME = "pre-unification-restore-point.vtbackup";
@@ -224,30 +224,9 @@ async function isReconcileComplete(dbPath: string): Promise<boolean> {
   }
 }
 
-/**
- * The validator's journal seam, pre-store: the running install's journal read
- * from the DB FILE readonly (no store connection exists yet).
- *
- * fork #1 of BackupAdapter.readRunningMigrationJournal (backup-adapter.ts) —
- * the same two facts (highest created_at + applied count) from the file the
- * store will open, because the gate runs before any connection exists.
- */
-function readJournalFromFile(dbPath: string): ReadRunningMigrationJournal {
-  return async (): Promise<RunningMigrationJournal> => {
-    const db = new Database(dbPath, { readonly: true });
-    try {
-      const last = db.prepare("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").get() as { created_at: unknown } | undefined;
-      const count = db.prepare("SELECT COUNT(*) AS count FROM __drizzle_migrations").get() as { count: number };
-      const value = last === undefined ? undefined : last.created_at;
-      return {
-        lastCreatedAt: typeof value === "number" && Number.isFinite(value) ? value : null,
-        appliedMigrationCount: Number(count.count),
-      };
-    } finally {
-      db.close();
-    }
-  };
-}
+// The validator's journal seam, pre-store, is readJournalFromFile
+// (migration-journal-file.ts) — ONE export for the gate and the recovery
+// wiring; the gate's former private copy is gone.
 
 async function pathExists(path: string): Promise<boolean> {
   return stat(path).then(
