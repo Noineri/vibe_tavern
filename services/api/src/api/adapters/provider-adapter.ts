@@ -1,3 +1,5 @@
+import type { OpenRouterEndpointsLookup, OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
+import { OpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-mirror.js";
 import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
 import type { ClientProviderProfileRecord } from "../../runtime/session/session-runtime-dto.js";
 import { notFound } from "../../shared/errors.js";
@@ -62,7 +64,34 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	constructor(
 		private readonly stores: StoreContainer,
 		private readonly providerProfileService: ProviderProfileService,
+		private readonly endpointsMirror?: OpenRouterEndpointsMirror,
+		private readonly endpointsNow: () => number = Date.now,
 	) {}
+
+	private readonly endpointAttempts = new Map<string, number>();
+
+	lookupOpenRouterEndpoints = async (body: OpenRouterEndpointsLookup): Promise<OpenRouterEndpointsStatusDto> => {
+		if (!this.endpointsMirror) throw new Error("OpenRouter endpoint mirror is unavailable.");
+		const mirror = this.endpointsMirror;
+		const profile = body.context === "saved" ? await this.getRequiredStoredProfile(body.profileId) : null;
+		let transport: typeof fetch | undefined;
+		try {
+			transport = profile ? await resolveProviderFetchForProfile(profile) : await this.resolveDraftFetch(body.context === "draft" ? body.proxyMode : undefined, body.context === "draft" ? body.proxyId : undefined);
+		} catch {
+			return { ...(await mirror.getStatus(body.modelId)), error: "proxy-unavailable" };
+		}
+		const now = this.endpointsNow();
+		const previous = this.endpointAttempts.get(body.modelId);
+		if (previous !== undefined && now - previous < 2_000) return mirror.getStatus(body.modelId);
+		this.endpointAttempts.set(body.modelId, now);
+		const [author, slug] = body.modelId.split("/");
+		const url = `https://openrouter.ai/api/v1/models/${encodeURIComponent(author!)}/${encodeURIComponent(slug!)}/endpoints`;
+		return mirror.refresh(body.modelId, async (signal) => {
+			const response = await (transport ?? fetch)(url, { signal, redirect: "error" });
+			if (!response.ok) throw new Error("Endpoint lookup failed.");
+			return response.json();
+		});
+	};
 
 	listProviderProfiles = () => this.providerProfileService.listProviderProfiles();
 	reorderProviderProfiles = (updates: Array<{ id: string; sortOrder: number }>) => this.providerProfileService.reorderProviderProfiles(updates);

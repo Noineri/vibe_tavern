@@ -39,6 +39,9 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
     .post("/api/providers/:providerId/activate", async (c) => {
       return c.json(await runtime.activateProviderProfile(c.req.param("providerId")));
     })
+    .post("/api/providers/openrouter-endpoints", zValidator("json", schemas.openRouterEndpointsLookupSchema), async (c) => {
+      return c.json(await runtime.lookupOpenRouterEndpoints(c.req.valid("json")));
+    })
     .post("/api/providers/fetch-models", zValidator("json", schemas.fetchModelsSchema), async (c) => {
       const body = c.req.valid("json");
       const baseUrl = body?.baseUrl ?? "";

@@ -288,3 +288,22 @@ export const reorderProviderProfilesSchema = z.object({
     sortOrder: z.number(),
   })),
 });
+
+// Only model identity and a proxy policy cross this boundary; upstream URLs and keys do not.
+export const openRouterEndpointsLookupSchema = z.discriminatedUnion("context", [
+  z.object({ context: z.literal("saved"), profileId: z.string().min(1), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
+  z.object({ context: z.literal("draft"), proxyMode: providerProxyModeSchema.optional(), proxyId: z.string().nullable().optional(), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
+]);
+export const openRouterEndpointSchema = z.object({
+  tag: z.string(), providerName: z.string(), name: z.string().optional(), modelId: z.string().optional(),
+  modelName: z.string().optional(), serviceTier: z.string().nullable().optional(),
+  quantization: z.string().nullable().optional(), supportedParameters: z.array(z.string()).optional(),
+  pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), input_cache_read: z.string().optional(), input_cache_write: z.string().optional(), request: z.string().optional() }),
+});
+export const openRouterEndpointsStatusSchema = z.object({
+  loading: z.boolean(),
+  snapshot: z.object({ lastSuccessAt: z.string(), catalog: z.object({ modelId: z.string(), endpoints: z.array(openRouterEndpointSchema) }) }).nullable(),
+  error: z.enum(["fetch-failed", "invalid-catalog", "cache-write-failed", "proxy-unavailable"]).nullable(),
+});
+export type OpenRouterEndpointsLookup = z.infer<typeof openRouterEndpointsLookupSchema>;
+export type OpenRouterEndpointsStatusDto = z.infer<typeof openRouterEndpointsStatusSchema>;

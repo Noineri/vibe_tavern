@@ -761,3 +761,5 @@ export {
   imageDescriptionSelectionSchema,
   imageDescriptionSettingSchema,
 } from "./image-description-settings-schema.js";
+
+export { openRouterEndpointsLookupSchema, openRouterEndpointSchema, openRouterEndpointsStatusSchema, type OpenRouterEndpointsLookup, type OpenRouterEndpointsStatusDto } from "./provider-schema.js";

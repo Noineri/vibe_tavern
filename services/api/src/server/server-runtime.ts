@@ -25,6 +25,7 @@ import { FeatureRegistry } from "../shared/feature-registry.js";
 import { MobileAccessService } from "../domain/mobile-access/mobile-access-service.js";
 import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
+import { OpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-mirror.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
 import { ModelOracleService } from "../domain/providers/model-oracle-service.js";
@@ -443,6 +444,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync,
 		config.dataDir,
 		providerOAuthApi,
+		new OpenRouterEndpointsMirror(config.dataDir),
 	);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));

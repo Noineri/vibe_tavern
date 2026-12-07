@@ -1,3 +1,4 @@
+import type { OpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-mirror.js";
 import type { RuntimeApi } from "../contract/runtime-api.js";
 import { UserThemeAdapter } from "./user-theme-adapter.js";
 import { UserThemeLibrary } from "../../domain/themes/user-theme-library.js";
@@ -172,6 +173,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		 * (server-runtime) always injects the real adapter, whose `dispose`
 		 * closes the flow manager's loopback listeners at shutdown. */
 		providerOAuthApi?: ProviderOAuthAdapterInstance,
+		endpointsMirror?: OpenRouterEndpointsMirror,
 	) {
 		const bootstrapAdapter = new BootstrapAdapter(sessionRuntime);
 		this.bootstrap = bootstrapAdapter.bootstrap;
@@ -206,7 +208,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
 			resolveCharacterFolder: (id) => stores.characters.resolveFolderName(id),
 		});
 		this.tts = new TtsAdapter(stores, narrationLibrary);
-		this.provider = new ProviderAdapter(stores, providerProfileService);
+		this.provider = new ProviderAdapter(stores, providerProfileService, endpointsMirror);
 		// SO-24: fail-closed when unwired (see the constructor param comment);
 		// the real adapter owns the flow manager and its listener teardown.
 		this.providerOAuth = providerOAuthApi ?? createUnavailableProviderOAuthApi("no provider OAuth runtime was wired");
