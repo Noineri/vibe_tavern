@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
+import { isPositiveOpenRouterDecimal, COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
 import { providerAuthorizationSchema } from "./provider-oauth-schema.js";
 import { providerProxyModeSchema } from "./proxy-schema.js";
 import { generationFormatSchema as generationFormatSchemaRef } from "./prompt-preset-schema.js";
@@ -89,8 +89,7 @@ export const testProviderDraftSchema = z.object({
   proxyId: z.string().nullable().optional(),
 });
 
-const positiveDecimalString = z.string().regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/)
-  .refine((value) => /[1-9]/.test(value), "Must be positive");
+const positiveDecimalString = z.string().refine(isPositiveOpenRouterDecimal, "Must be positive");
 const positiveWholeMinutes = z.string().regex(/^[1-9][0-9]*$/);
 
 /** Sparse model edits; warming may only be enabled with both explicit limits. */

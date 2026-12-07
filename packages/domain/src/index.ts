@@ -40,6 +40,7 @@ export * from "./logger.js";
 export * from "./message-editor-model.js";
 export * from "./model-capabilities.js";
 export * from "./model-mirror.js";
+export * from "./openrouter-money.js";
 export * from "./platform-constants.js";
 export * from "./prompt-attachment.js";
 export * from "./prompt-canvas.js";
