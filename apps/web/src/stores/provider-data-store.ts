@@ -1,7 +1,17 @@
 import { create } from "zustand";
-import type { ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
+import type { OpenRouterEndpointsStatusDto, ProviderOAuthStatus } from "@vibe-tavern/api-contracts";
 import { MODEL_FAVORITE_SCOPE, type ModelFavoriteScope } from "@vibe-tavern/domain";
 import type { CoauthorConnectionSettingsRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderProfileRecord } from "../api/types.js";
+
+export type OpenRouterEndpointsError =
+  | NonNullable<OpenRouterEndpointsStatusDto["error"]>
+  | "request-failed";
+
+export interface OpenRouterEndpointsEntry {
+  pending: boolean;
+  snapshot: OpenRouterEndpointsStatusDto["snapshot"];
+  error: OpenRouterEndpointsError | null;
+}
 
 export interface ProviderDataState {
   profiles: ProviderProfileRecord[];
@@ -19,6 +29,9 @@ export interface ProviderDataState {
    *  Co-Author actually generates with. null = the connection has no saved set
    *  (Co-Author defaults apply); absent key = not loaded yet. */
   coauthorSettingsByProfile: Record<string, CoauthorConnectionSettingsRecord | null>;
+  /** Selected-model OpenRouter endpoint discovery state keyed by request key
+   *  (profile/draft endpoint, modelId, proxyRevision). */
+  openRouterEndpointsByKey: Record<string, OpenRouterEndpointsEntry>;
 }
 
 export interface ProviderDataActions {
@@ -27,6 +40,7 @@ export interface ProviderDataActions {
   setFavorites: (profileId: string, scope: ModelFavoriteScope, favorites: FavoriteProviderModelRecord[]) => void;
   setModelSettings: (profileId: string, records: ProviderModelSettingsRecord[]) => void;
   setCoauthorSettings: (profileId: string, record: CoauthorConnectionSettingsRecord | null) => void;
+  setOpenRouterEndpoints: (requestKey: string, entry: OpenRouterEndpointsEntry) => void;
 }
 
 export const useProviderDataStore = create<ProviderDataState & ProviderDataActions>((set) => ({
@@ -37,6 +51,7 @@ export const useProviderDataStore = create<ProviderDataState & ProviderDataActio
   copilotFavoritesByProfile: {},
   modelSettingsByProfile: {},
   coauthorSettingsByProfile: {},
+  openRouterEndpointsByKey: {},
   setProfiles: (profiles) => set({ profiles }),
   setOAuthStatus: (oauthStatus) => set({ oauthStatus }),
   setFavorites: (profileId, scope, favorites) => set((state) => {
@@ -49,5 +64,8 @@ export const useProviderDataStore = create<ProviderDataState & ProviderDataActio
   })),
   setCoauthorSettings: (profileId, record) => set((state) => ({
     coauthorSettingsByProfile: { ...state.coauthorSettingsByProfile, [profileId]: record },
+  })),
+  setOpenRouterEndpoints: (requestKey, entry) => set((state) => ({
+    openRouterEndpointsByKey: { ...state.openRouterEndpointsByKey, [requestKey]: entry },
   })),
 }));

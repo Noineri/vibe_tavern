@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildFavoriteModelSwitchPatch, computeBindingIdentityPatch, computeOverlayPatch, computeSavePatch, connectionToSavePatch } from "./save-provider-patch.js";
+import { applySavedOpenRouterModelPreferences, clearDirtyOpenRouterModels, patchOpenRouterModelPreference, profileToForm } from "../components/modals/provider-profile-to-form.js";
+import { wireProviderProfile } from "../../test/wire-fixtures.js";
 import type { FormState } from "../components/modals/ProviderModal.js";
 
 /** Minimal FormState factory — override only what matters for the test.
@@ -377,5 +379,80 @@ describe("computeBindingIdentityPatch", () => {
     expect(identity).not.toHaveProperty("samplerSetId");
     // Profile-level chrome that must survive overlay saves still rides along.
     expect(identity.generationFormat).toBe(basePatch.generationFormat);
+  });
+
+  test("forwards dirty openRouterModelPreferences into overlay-mode base identity saves independently of sampler overlays", () => {
+    const hydrated = profileToForm(wireProviderProfile({
+      id: "or_1",
+      name: "OpenRouter",
+      providerPreset: "openrouter",
+      endpoint: "https://openrouter.ai/api/v1",
+      bindPerModel: true,
+      openRouterModelPreferences: {
+        "vendor/model-a": { routeTag: "tag-a" },
+        "vendor/model-b": { expiryWarningEnabled: true },
+      },
+    }));
+    const edited = patchOpenRouterModelPreference(hydrated, "vendor/model-a", { routeTag: "tag-a/flex" });
+    const basePatch = computeSavePatch(edited);
+    const identity = computeBindingIdentityPatch(basePatch);
+    const overlay = computeOverlayPatch(edited);
+
+    expect(basePatch.openRouterModelPreferences).toEqual({
+      "vendor/model-a": { routeTag: "tag-a/flex" },
+    });
+    expect(identity.openRouterModelPreferences).toEqual({
+      "vendor/model-a": { routeTag: "tag-a/flex" },
+    });
+    expect(overlay).not.toHaveProperty("openRouterModelPreferences");
+  });
+});
+
+describe("OpenRouter per-model dirty preference patches", () => {
+  test("omits untouched models and non-OpenRouter endpoints, keeps cache fields on Auto reset, and clears dirty state on save", () => {
+    const profile = wireProviderProfile({
+      id: "or_2",
+      name: "OpenRouter",
+      providerPreset: "openrouter",
+      endpoint: "https://openrouter.ai/api/v1",
+      openRouterModelPreferences: {
+        "vendor/model-a": { routeTag: "provider-a", cache: { enabled: true, ttl: "5m" } },
+        "vendor/model-b": { warmingEnabled: true, warmingLimitUsd: "0.25", warmingLimitMinutes: "45" },
+      },
+    });
+    const hydrated = profileToForm(profile);
+    expect(computeSavePatch(hydrated)).not.toHaveProperty("openRouterModelPreferences");
+
+    const switchedToAuto = patchOpenRouterModelPreference(hydrated, "vendor/model-a", { routeTag: null });
+    const autoPatch = computeSavePatch(switchedToAuto);
+    expect(autoPatch.openRouterModelPreferences).toEqual({
+      "vendor/model-a": { routeTag: null, cache: { enabled: true, ttl: "5m" } },
+    });
+    expect(autoPatch.openRouterModelPreferences).not.toHaveProperty("vendor/model-b");
+
+    // Non-official / completion routes omit stale OpenRouter draft preferences rather than sending invalid patches.
+    expect(computeSavePatch({ ...switchedToAuto, baseUrl: "https://api.example.test/v1" })).not.toHaveProperty("openRouterModelPreferences");
+    expect(computeSavePatch({ ...switchedToAuto, generationMode: "completion" })).not.toHaveProperty("openRouterModelPreferences");
+    expect(computeSavePatch({ ...switchedToAuto, providerPreset: "anthropic" })).not.toHaveProperty("openRouterModelPreferences");
+
+    // Reconciling a saved subset retains still-dirty un-committed models; clearDirtyOpenRouterModels clears saved entries.
+    const twoDirty = patchOpenRouterModelPreference(switchedToAuto, "vendor/model-c", { routeTag: "provider-c" });
+    const reconciled = applySavedOpenRouterModelPreferences(
+      twoDirty,
+      {
+        openRouterModelPreferences: {
+          "vendor/model-a": { routeTag: null, cache: { enabled: true, ttl: "5m" } },
+          "vendor/model-b": { warmingEnabled: false, warmingLimitUsd: "0.25", warmingLimitMinutes: "45" },
+        },
+      },
+      ["vendor/model-a"],
+    );
+    expect(reconciled.dirtyOpenRouterModels).toEqual(["vendor/model-c"]);
+    expect(reconciled.openRouterModelPreferences).toEqual({
+      "vendor/model-a": { routeTag: null, cache: { enabled: true, ttl: "5m" } },
+      "vendor/model-b": { warmingEnabled: false, warmingLimitUsd: "0.25", warmingLimitMinutes: "45" },
+      "vendor/model-c": { routeTag: "provider-c" },
+    });
+    expect(computeSavePatch(clearDirtyOpenRouterModels(reconciled))).not.toHaveProperty("openRouterModelPreferences");
   });
 });
