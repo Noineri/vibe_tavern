@@ -11,6 +11,8 @@ export interface OpenRouterEndpointsStatus {
   snapshot: { lastSuccessAt: string; catalog: OpenRouterEndpointsCatalog } | null;
   error: OpenRouterEndpointsError | null;
 }
+export const OPENROUTER_ENDPOINTS_REFRESH = Symbol("openrouter-endpoints-refresh");
+export type OpenRouterEndpointsRefresh = OpenRouterEndpointsStatus & { readonly [OPENROUTER_ENDPOINTS_REFRESH]: true };
 type Snapshot = NonNullable<OpenRouterEndpointsStatus["snapshot"]>;
 type State = { snapshot: Snapshot | null; error: OpenRouterEndpointsError | null; inFlight: Promise<OpenRouterEndpointsStatus> | null };
 
@@ -54,12 +56,12 @@ export class OpenRouterEndpointsMirror {
     return { loading: state.inFlight !== null, snapshot: state.snapshot, error: state.error };
   }
 
-  async refresh(modelId: string, fetchPayload: (signal: AbortSignal) => Promise<unknown>, signal?: AbortSignal): Promise<OpenRouterEndpointsStatus> {
+  async refresh(modelId: string, fetchPayload: (signal: AbortSignal) => Promise<unknown>, signal?: AbortSignal): Promise<OpenRouterEndpointsRefresh> {
     const state = await this.state(modelId);
-    if (state.inFlight) return state.inFlight;
+    if (state.inFlight) return { ...await state.inFlight, [OPENROUTER_ENDPOINTS_REFRESH]: true };
     const run = this.runRefresh(modelId, state, fetchPayload, signal);
     state.inFlight = run;
-    try { return await run; } finally { state.inFlight = null; }
+    try { return { ...await run, [OPENROUTER_ENDPOINTS_REFRESH]: true }; } finally { state.inFlight = null; }
   }
 
   private async runRefresh(modelId: string, state: State, fetchPayload: (signal: AbortSignal) => Promise<unknown>, ownerSignal?: AbortSignal): Promise<OpenRouterEndpointsStatus> {
