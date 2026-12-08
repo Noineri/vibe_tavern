@@ -1,20 +1,36 @@
 import { randomUUID } from "node:crypto";
 import type { OpenRouterDispatch, OpenRouterRequestStore } from "@vibe-tavern/db";
-import { log, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
+import { log, type ChatBranchId, type ChatId, type EventBus } from "@vibe-tavern/domain";
 import type { OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 
 type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number };
 
 export class OpenRouterMetering {
-  constructor(private readonly requests: OpenRouterRequestStore) {}
+  constructor(
+    private readonly requests: OpenRouterRequestStore,
+    private readonly events?: EventBus,
+  ) {}
+
+  private notifyChatUpdated(attempt: MeteredDispatch): void {
+    if (!attempt.chatId || !this.events) return;
+    this.events.emit("chat.notification", {
+      chatId: attempt.chatId,
+      kind: "openrouter.quota.updated",
+      providerProfileId: attempt.providerProfileId,
+      branchId: attempt.branchId,
+      purpose: attempt.purpose,
+    });
+  }
 
   /** A request belongs to a profile credential and purpose, never to a generated message. */
   dispatch(attempt: MeteredDispatch): OpenRouterReceiptSink {
     const requestId = randomUUID();
-    this.requests.dispatch({ ...attempt, requestId, sentAt: new Date(attempt.sentAt).toISOString() });
+    const inserted = this.requests.dispatch({ ...attempt, requestId, sentAt: new Date(attempt.sentAt).toISOString() });
+    if (inserted) this.notifyChatUpdated(attempt);
     return ({ sentAt: _sentAt, ...receipt }) => {
       try {
-        this.requests.settle(requestId, receipt);
+        const settled = this.requests.settle(requestId, receipt);
+        if (settled) this.notifyChatUpdated(attempt);
       } catch (error) {
         log.tag("openrouter-metering").error("Failed to settle request %s: %s", requestId, error instanceof Error ? error.message : String(error));
       }

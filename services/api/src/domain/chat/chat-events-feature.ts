@@ -1,28 +1,158 @@
+import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import {
+  chatOpenRouterQuotaQuerySchema,
+  type ChatOpenRouterLastReply,
+  type ChatOpenRouterQuotaRecord,
+  type ChatOpenRouterSpendSummary,
+} from "@vibe-tavern/api-contracts";
+import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore } from "@vibe-tavern/db";
+import { normalizeOpenRouterMoney, sumOpenRouterMoney, type ChatNotification } from "@vibe-tavern/domain";
+import { notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
-import type { ChatNotification } from "@vibe-tavern/domain";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 
 // ────────────────────────────────────────────────────────────────────────────
-// Chat Events Feature — reusable per-chat SSE channel (W7 / SPC-7a)
+// Chat Events Feature — reusable per-chat SSE channel + chat-scoped Quota read
 // ────────────────────────────────────────────────────────────────────────────
-// Mounts GET /api/chats/:chatId/events and forwards typed `chat.notification`
-// EventBus events to the browser as Server-Sent Events. Auto-summary is the
-// first producer of these notifications (see chat-summary-service.ts); the
-// transport is intentionally generic so future background events (script-error,
-// insights-done, scene-ready…) ride the same channel by adding a variant to
-// `ChatNotification` — no new endpoint.
-//
-// Lifecycle: each request subscribes to the bus filtered by chatId and stays
-// open until the client disconnects. A per-connection AbortController
-// unsubscribes on disconnect or on a failed write so handlers never leak.
+// Mounts GET /api/chats/:chatId/events (forwards typed `chat.notification`
+// EventBus events filtered by chatId, including `openrouter.quota.updated`
+// invalidations) and, when store dependencies are provided, mounts the
+// authenticated GET /api/chats/:chatId/quota read model over persisted
+// OpenRouter dispatch/settlement facts (never querying upstream providers).
 // ────────────────────────────────────────────────────────────────────────────
 
-export function createChatEventsFeature(): FeatureModule {
+export interface ChatEventsFeatureDeps {
+  readonly chats: Pick<ChatStore, "getById" | "getBranches">;
+  readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
+}
+
+function summarizeSpend(rows: readonly OpenRouterRequest[]): ChatOpenRouterSpendSummary {
+  const knownCosts: string[] = [];
+  let unknownCount = 0;
+  for (const row of rows) {
+    if (row.cost === null) {
+      unknownCount += 1;
+    } else {
+      knownCosts.push(row.cost);
+    }
+  }
+  return {
+    requestCount: rows.length,
+    knownCount: knownCosts.length,
+    unknownCount,
+    knownCostUsd: sumOpenRouterMoney(knownCosts),
+  };
+}
+
+function hasAnswerEvidence(row: OpenRouterRequest): boolean {
+  return row.generationId !== null
+    || row.provider !== null
+    || row.serviceTier !== null
+    || row.endpointTag !== null
+    || row.firstResponseAt !== null
+    || row.inputTokens !== null
+    || row.cacheReadTokens !== null
+    || row.cacheWriteTokens !== null
+    || row.pinMismatch !== null;
+}
+
+function nonEmptyOrNull(value: string | null): string | null {
+  return value !== null && value.length > 0 ? value : null;
+}
+
+function toLastReply(row: OpenRouterRequest): ChatOpenRouterLastReply {
+  return {
+    requestId: row.requestId,
+    providerProfileId: row.providerProfileId,
+    sentAt: new Date(row.sentAt).toISOString(),
+    firstResponseAt: row.firstResponseAt !== null ? new Date(row.firstResponseAt).toISOString() : null,
+    generationId: nonEmptyOrNull(row.generationId),
+    provider: nonEmptyOrNull(row.provider),
+    serviceTier: nonEmptyOrNull(row.serviceTier),
+    endpointTag: nonEmptyOrNull(row.endpointTag),
+    costUsd: row.cost !== null ? normalizeOpenRouterMoney(row.cost) : null,
+    inputTokens: row.inputTokens,
+    cacheReadTokens: row.cacheReadTokens,
+    cacheWriteTokens: row.cacheWriteTokens,
+    pinMismatch: row.pinMismatch === true,
+  };
+}
+
+async function readChatOpenRouterQuota(
+  deps: ChatEventsFeatureDeps,
+  chatId: string,
+  requestedBranchId?: string,
+): Promise<ChatOpenRouterQuotaRecord> {
+  const chat = await deps.chats.getById(chatId);
+  if (!chat) {
+    throw notFound("Chat", `Chat '${chatId}' was not found.`);
+  }
+
+  let branchId = chat.activeBranchId;
+  if (requestedBranchId !== undefined) {
+    const branches = await deps.chats.getBranches(chatId);
+    if (!branches.some((branch) => branch.id === requestedBranchId)) {
+      throw notFound("Branch", `Branch '${requestedBranchId}' was not found for chat '${chatId}'.`);
+    }
+    branchId = requestedBranchId;
+  }
+
+  const rows = deps.openRouterRequests.listByChat(chatId);
+  const chatRows: OpenRouterRequest[] = [];
+  const warmRows: OpenRouterRequest[] = [];
+  let latest: OpenRouterRequest | null = null;
+
+  for (const row of rows) {
+    if (row.purpose === "chat") {
+      chatRows.push(row);
+      if (row.branchId === branchId && hasAnswerEvidence(row)) {
+        if (latest === null || row.sentAt >= latest.sentAt) {
+          latest = row;
+        }
+      }
+    } else if (row.purpose === "warm") {
+      warmRows.push(row);
+    }
+  }
+
+  return {
+    chatId,
+    branchId,
+    totals: summarizeSpend(rows),
+    byPurpose: {
+      chat: summarizeSpend(chatRows),
+      warm: summarizeSpend(warmRows),
+    },
+    lastReply: latest ? toLastReply(latest) : null,
+  };
+}
+
+/** Split out so route tests can mount the chat-scoped Quota endpoint independently of SSE. */
+export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
+  return new Hono().get("/api/chats/:chatId/quota", async (c) => {
+    const rawBranchId = c.req.query("branchId");
+    let branchId: string | undefined;
+    if (rawBranchId !== undefined) {
+      const parsed = chatOpenRouterQuotaQuerySchema.safeParse({ branchId: rawBranchId });
+      if (!parsed.success) {
+        throw validation("Invalid branchId query parameter.");
+      }
+      branchId = parsed.data.branchId;
+    }
+    return c.json(await readChatOpenRouterQuota(deps, c.req.param("chatId"), branchId));
+  });
+}
+
+export function createChatEventsFeature(deps?: ChatEventsFeatureDeps): FeatureModule {
   return {
     id: "chat-events",
 
     activate({ events, router }: FeatureDeps): void {
+      if (deps) {
+        router.route("/", createChatQuotaRoutes(deps));
+      }
+
       router.get("/api/chats/:chatId/events", (c) => {
         const chatId = c.req.param("chatId");
 

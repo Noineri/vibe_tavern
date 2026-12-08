@@ -359,6 +359,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	trackerService.registerRecordWrittenObserver((chatId, branchId) =>
 		storyPlanSync.advanceByClock(chatId, branchId),
 	);
+	const openRouterRequests = new OpenRouterRequestStore(stores.db);
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
 		sessionRuntime.chatApp,
@@ -370,13 +371,13 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		composeForwardStateWait(objectiveService, trackerService),
 		new RegexHookService(stores).createHooks(),
 		undefined,
-		new OpenRouterMetering(new OpenRouterRequestStore(stores.db)),
+		new OpenRouterMetering(openRouterRequests, events),
 	);
 
 	// Feature registry — features subscribe to events and mount routes
 	const features = new FeatureRegistry();
 	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
-	features.register(createChatEventsFeature());
+	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
 
 	const mobileAccessService = await MobileAccessService.create(config.dataDir);
@@ -475,6 +476,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		quota: stores.quota,
 		profiles: providerProfileService,
 		quotaService,
+		openRouterRequests,
 	}));
 
 	const app = await createApp({

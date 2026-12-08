@@ -1,12 +1,15 @@
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { Hono } from "hono";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore } from "@vibe-tavern/db";
+import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
 import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import { createChatRoutes } from "../src/api/routes/chat.js";
 import { AssetService } from "../src/domain/asset/asset-service.js";
+import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { ChatSummaryService } from "../src/domain/chat/chat-summary-service.js";
 import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
@@ -53,14 +56,20 @@ async function setup({ endpoint = OPENROUTER, model = FREE_MODEL, flex = false }
   const mirror = new OpenRouterEndpointsMirror(root);
   setOpenRouterEndpointsMirror(mirror);
   const orchestrator = new LiveChatOrchestrator(runtime.chatRuntime, runtime.chatApp, new ProviderOrchestrator(profiles), events,
-    (id) => runtime.resolveChatModeStrategy(brandId<ChatId>(id)), undefined, undefined, undefined, new OpenRouterMetering(requests));
+    (id) => runtime.resolveChatModeStrategy(brandId<ChatId>(id)), undefined, undefined, undefined, new OpenRouterMetering(requests, events));
+  const notifications: string[] = [];
+  events.on("chat.notification", (n) => {
+    if (n.kind === "openrouter.quota.updated") notifications.push(n.chatId);
+  });
   const adapter = new ChatAdapter(stores, runtime, orchestrator, new ChatSummaryService(stores, runtime, profiles), profiles,
     new AssetService(join(root, "assets")), async () => null);
-  const app = createChatRoutes(adapter);
+  const app = new Hono();
+  app.route("/", createChatRoutes(adapter));
+  app.route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests }));
   const request = (path: string, method = "GET", body?: object, signal?: AbortSignal) => app.request(`/api/chats/${chat.id}${path}`, {
     method, signal, ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
-  return { stores, runtime, chat, profile, requests, mirror, adapter, request, rows: () => requests.listByChat(chat.id) };
+  return { stores, runtime, chat, profile, requests, mirror, adapter, request, notifications, rows: () => requests.listByChat(chat.id) };
 }
 
 function jsonReply(model: string, id: string, cost?: string) {
@@ -168,6 +177,16 @@ test.each(["0.19", null])("detached replay and Stop keep one dispatch (observed 
     expect(calls).toBe(1);
     expect(h.rows()).toHaveLength(1);
     expect(h.rows()[0]).toMatchObject({ generationId: "partial-generation", cost, freeAttempt: true });
+    const chatQuota = await (await h.request("/quota")).json() as ChatOpenRouterQuotaRecord;
+    expect(chatQuota.totals).toEqual({
+      requestCount: 1,
+      knownCount: cost === null ? 0 : 1,
+      unknownCount: cost === null ? 1 : 0,
+      knownCostUsd: cost ?? "0",
+    });
+    expect(chatQuota.lastReply).toMatchObject({ generationId: "partial-generation", costUsd: cost });
+    expect(h.notifications.length).toBeGreaterThanOrEqual(1);
+    expect(h.notifications.every((chatId) => chatId === h.chat.id)).toBe(true);
   } finally {
     client.abort();
     h.adapter.stopChatGeneration(h.chat.id);
@@ -234,4 +253,6 @@ test("a draft, an already cancelled native turn, and another provider record not
   expect((await other.request("/messages", "POST", { content: "Unrelated turn" })).status).toBe(200);
   expect(otherCalls).toEqual(["https://other.invalid/v1/chat/completions"]);
   expect(other.rows()).toEqual([]);
+  expect(h.notifications).toEqual([]);
+  expect(other.notifications).toEqual([]);
 });
