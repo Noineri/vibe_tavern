@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { Command } from "cmdk";
 import { cn } from "../../lib/cn.js";
@@ -12,21 +12,24 @@ import { ScrollArea } from "./scroll-area.js";
 // stands in for the empty choice; handleSelect() maps it back to "".
 const EMPTY_VALUE = "__dropdown_select_empty__";
 
-interface DropdownOption {
+export interface DropdownOption {
   id: string;
   /** Plain string for searchable use; may be any ReactNode when the label
    *  carries an icon (ReactNode labels simply never match a search query —
    *  they stay visible instead of silently disappearing). Passed through
    *  unchanged by SegmentedControl's mobileSelect mode. */
   label: ReactNode;
-  detail?: string;
+  detail?: ReactNode;
+  /** Optional plain-text search target when `label` is a ReactNode or when
+   *  filtering should also match metadata beyond the visible label. */
+  searchText?: string;
   /** Optional trailing action node rendered at the item's right edge inside
    *  the dropdown (e.g. per-version rename/delete icons). Pointer events on it
    *  are stopped so tapping the action does NOT also select the option. */
   trailing?: ReactNode;
 }
 
-interface DropdownSelectProps {
+export interface DropdownSelectProps {
   value: string;
   options: DropdownOption[];
   /** Optional grouped rendering (e.g. "Favorites" above "All models"). When
@@ -37,6 +40,10 @@ interface DropdownSelectProps {
   placeholder?: string;
   searchPlaceholder?: string;
   defaultOption?: string;
+  /** Optional secondary line for `defaultOption` inside the list and inside
+ *  the collapsed trigger when `triggerDetail` is enabled and `placeholder` is
+ *  not overriding it. */
+  defaultOptionDetail?: ReactNode;
   onChange: (value: string) => void;
   className?: string;
   disabled?: boolean;
@@ -67,6 +74,15 @@ interface DropdownSelectProps {
  *  STT dictation footer shipped exactly that defect). The detail always
  *  renders IN FULL inside the opened list, wrapping, never truncated. */
   triggerDetail?: boolean;
+  /** Opt-in stacked, wrapping presentation for the collapsed trigger value and
+ *  detail (e.g. OpenRouter route names and multi-price rows on narrow screens).
+ *  Switches the trigger value branch directly without keeping nowrap/ellipsis
+ *  classes; defaults to false so existing single-line fields stay unchanged. */
+  triggerWrap?: boolean;
+  id?: string;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
 }
 
 // Built on cmdk (Command) + Radix Popover: a real searchable combobox.
@@ -83,16 +99,22 @@ export function DropdownSelect({
   placeholder,
   searchPlaceholder,
   defaultOption,
+  defaultOptionDetail,
   onChange,
   className,
   disabled,
   searchable = true,
   triggerClassName,
   triggerDetail = true,
+  triggerWrap = false,
   triggerTestId,
   triggerLeading,
   side = "bottom",
   contentWidth,
+  id,
+  "aria-label": ariaLabel,
+  "aria-labelledby": ariaLabelledBy,
+  "aria-describedby": ariaDescribedBy,
 }: DropdownSelectProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
@@ -114,11 +136,22 @@ export function DropdownSelect({
   // English default in a RU UI.
   const display =
     selected?.label || value || placeholder || defaultOption || t("dropdown_select_placeholder");
+  const selectedDetail = selected
+    ? selected.detail
+    : !value && !placeholder && defaultOption
+      ? defaultOptionDetail
+      : undefined;
 
   const matches = (o: DropdownOption) =>
     // ReactNode labels have no searchable text — keep them visible rather
-    // than filtering them out of existence on every query.
-    !searchable || (typeof o.label === "string" ? o.label.toLowerCase().includes(search.toLowerCase()) : true);
+    // than filtering them out of existence on every query unless `searchText`
+    // is explicitly provided.
+    !searchable ||
+    (o.searchText !== undefined
+      ? o.searchText.toLowerCase().includes(search.toLowerCase())
+      : typeof o.label === "string"
+        ? o.label.toLowerCase().includes(search.toLowerCase())
+        : true);
 
   // The default row is first in the list and cmdk highlights the first item, so
   // while a search is typed it must match like any other row — otherwise Enter
@@ -157,10 +190,35 @@ export function DropdownSelect({
     }
   }
 
+  function handleTriggerKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
+    if (!disabled && !open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      handleOpenChange(true);
+    }
+  }
+
   // When inside an overlay (Modal, BottomSheet), `portalContainer` is the
   // topmost overlay's anchor so the content stays within that overlay's
   // focus scope AND paints above it; outside any overlay it is `undefined`
   // (portal to body). Resolved ONCE per popup-open session by the hook.
+
+  function renderOptionContent(label: ReactNode, detail?: ReactNode) {
+    return (
+      <div className="flex min-w-0 flex-col gap-[1px]">
+        <span className="min-w-0 break-words">{label}</span>
+        {detail && (
+          <span
+            className={cn(
+              "min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t2",
+              triggerWrap && "tabular-nums",
+            )}
+          >
+            {detail}
+          </span>
+        )}
+      </div>
+    );
+  }
 
   function renderOption(o: DropdownOption) {
     return (
@@ -184,14 +242,7 @@ export function DropdownSelect({
          * user-data labels don't truncate here either because this list IS
          * the place the full value lives. Vertical scroll handles length;
          * horizontal scroll must never appear. */}
-        <div className="flex min-w-0 flex-col gap-[1px]">
-          <span className="min-w-0 break-words">{o.label}</span>
-          {o.detail && (
-            <span className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t2">
-              {o.detail}
-            </span>
-          )}
-        </div>
+        {renderOptionContent(o.label, o.detail)}
         {o.trailing && (
           // Stop pointer events so clicking a trailing action (rename /
           // delete) does NOT fire the cmdk item's onSelect.
@@ -212,30 +263,49 @@ export function DropdownSelect({
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
       <Popover.Trigger asChild>
         <button
+          id={id}
           type="button"
           data-testid={triggerTestId}
           disabled={disabled}
+          aria-label={ariaLabel}
+          aria-labelledby={ariaLabelledBy}
+          aria-describedby={ariaDescribedBy}
+          onKeyDown={handleTriggerKeyDown}
           className={cn(
             "flex items-center justify-between gap-2 font-ui transition-colors duration-150",
             triggerClassName ??
-              "w-full rounded-[6px] border border-border bg-s2 px-[13px] py-[7px] text-[calc(var(--ui-fs)-1px)] text-t1 hover:border-accent" +
-                (open ? " border-accent" : ""),
+              cn(
+                "w-full rounded-[6px] border border-border bg-s2 px-[13px] py-[7px] text-[calc(var(--ui-fs)-1px)] text-t1 hover:border-accent",
+                triggerWrap && "min-w-0 text-left",
+                open && "border-accent",
+              ),
             disabled && "pointer-events-none opacity-40",
             className,
           )}
         >
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className={cn("flex min-w-0 items-center gap-1.5", triggerWrap && "flex-1")}>
             {triggerLeading}
-            <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left">
-              {display}
-              {triggerDetail && selected?.detail ? (
-                <span className="ml-2 text-[calc(var(--ui-fs)-3px)] font-medium text-t2">
-                  {selected.detail}
-                </span>
-              ) : null}
-            </span>
+            {triggerWrap ? (
+              <span className="flex min-w-0 flex-1 flex-col gap-[1px] text-left">
+                <span className="min-w-0 whitespace-normal break-words leading-snug">{display}</span>
+                {triggerDetail && selectedDetail ? (
+                  <span className="min-w-0 whitespace-normal break-words text-[calc(var(--ui-fs)-3px)] font-medium leading-snug text-t2 tabular-nums">
+                    {selectedDetail}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left">
+                {display}
+                {triggerDetail && selectedDetail ? (
+                  <span className="ml-2 text-[calc(var(--ui-fs)-3px)] font-medium text-t2">
+                    {selectedDetail}
+                  </span>
+                ) : null}
+              </span>
+            )}
           </span>
-          <span className="ml-2 shrink-0 text-t3">{Ic.caret("d")}</span>
+          <span aria-hidden="true" className="ml-2 shrink-0 text-t3">{Ic.caret("d")}</span>
         </button>
       </Popover.Trigger>
 
@@ -278,7 +348,7 @@ export function DropdownSelect({
               scrollbarSize="thin"
               className={searchable ? "max-h-[190px]" : "max-h-[240px]"}
             >
-              <Command.List className="p-1">
+              <Command.List label={ariaLabel} className="p-1">
                 {defaultOption && showDefaultRow && (
                   <Command.Item
                     value={EMPTY_VALUE}
@@ -290,7 +360,9 @@ export function DropdownSelect({
                         : "text-t1 hover:bg-s2 data-[selected=true]:bg-s2",
                     )}
                   >
-                    {defaultOption}
+                    {defaultOptionDetail || triggerWrap
+                      ? renderOptionContent(defaultOption, defaultOptionDetail)
+                      : defaultOption}
                   </Command.Item>
                 )}
                 {filteredGroups
