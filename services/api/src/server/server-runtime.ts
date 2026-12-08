@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Hono } from "hono";
 import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { setTokenCountFn, setSeparatorSideFn } from "@vibe-tavern/prompt-pipeline";
-import { ProviderOAuthStore, TokenCountStore } from "@vibe-tavern/db";
+import { OpenRouterRequestStore, ProviderOAuthStore, TokenCountStore } from "@vibe-tavern/db";
 import {
 	countTokens,
 	warmupTokenizers,
@@ -20,6 +20,7 @@ import { StoryPlanSync } from "../domain/director/story-plan-sync.js";
 import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
+import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
 import { FeatureRegistry } from "../shared/feature-registry.js";
 import { MobileAccessService } from "../domain/mobile-access/mobile-access-service.js";
@@ -368,6 +369,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		(chatId: string) => sessionRuntime.resolveChatModeStrategy(brandId<ChatId>(chatId)),
 		composeForwardStateWait(objectiveService, trackerService),
 		new RegexHookService(stores).createHooks(),
+		undefined,
+		new OpenRouterMetering(new OpenRouterRequestStore(stores.db)),
 	);
 
 	// Feature registry — features subscribe to events and mount routes

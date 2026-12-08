@@ -23,6 +23,7 @@ import { withTokenContext } from "./live-chat-token-context.js";
 import { resolveProtocol } from "../providers/protocol-registry.js";
 import { isOpenRouterEndpoint } from "../providers/provider-transport.js";
 import { validation } from "../../shared/errors.js";
+import { withOpenRouterChatMetering, type OpenRouterMetering } from "./openrouter-metering.js";
 import type { LiveChatSendInput } from "./live-chat-send-input.js";
 import { assembleReplyPrompt } from "./live-chat-reply-prompt.js";
 import { regenerationPromptOptions } from "./live-chat-regeneration-prompt.js";
@@ -77,16 +78,12 @@ export class LiveChatOrchestrator {
       nonstreaming: typeof nonstreamingProviderExecute;
       stream: typeof streamProviderExecutor;
     },
+    private readonly openRouterMetering?: OpenRouterMetering,
   ) {}
 
-  /** Executor seam accessors: injected stub (tests) or the real module fn. */
-  private get executeNonstreaming(): typeof nonstreamingProviderExecute {
-    return this.executors?.nonstreaming ?? nonstreamingProviderExecute;
-  }
-
-  /** Executor seam accessor — see {@link executors}. */
-  private get executeStream(): typeof streamProviderExecutor {
-    return this.executors?.stream ?? streamProviderExecutor;
+  private executeNonstreaming(chatId: string): typeof nonstreamingProviderExecute {
+    const execute = this.executors?.nonstreaming ?? nonstreamingProviderExecute;
+    return (input) => execute(withOpenRouterChatMetering(this.openRouterMetering, this.chatRuntime, brandId<ChatId>(chatId), input));
   }
 
   /** RX-8/RX-10 regex seam: runs `text` through the injected hook (persist-mode presets only), or returns it unchanged when none is present. */
@@ -134,7 +131,7 @@ export class LiveChatOrchestrator {
     try {
       // Non-streaming path: generateText() awaits the full reply, returned as JSON.
       // The streaming equivalent (SSE text/reasoning deltas) lives in sendMessageStream() / startStream().
-      const result = await this.executeNonstreaming({
+      const result = await this.executeNonstreaming(input.chatId)({
         profile: provider.profile,
         model: provider.model,
         ...(provider.rpRouting ? { rpRouting: true } : {}),
@@ -213,7 +210,7 @@ export class LiveChatOrchestrator {
     let toolCalls: ExtractedToolCall[] | undefined;
     let toolResults: ExtractedToolResult[] | undefined;
     try {
-      const result = await this.executeNonstreaming({
+      const result = await this.executeNonstreaming(input.chatId)({
         profile: provider.profile,
         model: provider.model,
         ...(provider.rpRouting ? { rpRouting: true } : {}),
@@ -291,7 +288,7 @@ export class LiveChatOrchestrator {
     let toolCalls: ExtractedToolCall[] | undefined;
     let toolResults: ExtractedToolResult[] | undefined;
     try {
-      const result = await this.executeNonstreaming({
+      const result = await this.executeNonstreaming(input.chatId)({
         profile: provider.profile,
         model: provider.model,
         ...(provider.rpRouting ? { rpRouting: true } : {}),
@@ -560,7 +557,7 @@ export class LiveChatOrchestrator {
       return await runContinueFallback({
         chatRuntime: this.chatRuntime,
         attachmentWriter: this.chatApp,
-        executeNonstreaming: this.executeNonstreaming,
+        executeNonstreaming: this.executeNonstreaming(input.chatId),
         applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
         withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, fallbackEntry);
@@ -581,7 +578,7 @@ export class LiveChatOrchestrator {
     const startedAt = Date.now();
     let result: GenerationResult;
     try {
-      result = await this.executeNonstreaming({
+      result = await this.executeNonstreaming(input.chatId)({
         profile: provider.profile,
         model: provider.model,
         ...(provider.rpRouting ? { rpRouting: true } : {}),
@@ -613,7 +610,7 @@ export class LiveChatOrchestrator {
       return await runContinueFallback({
         chatRuntime: this.chatRuntime,
         attachmentWriter: this.chatApp,
-        executeNonstreaming: this.executeNonstreaming,
+        executeNonstreaming: this.executeNonstreaming(input.chatId),
         applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
         withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, "rejection-retry");
@@ -725,7 +722,7 @@ export class LiveChatOrchestrator {
   ): Promise<{ streamResult: ProviderStreamResult; startedAt: number; generationMetadata: { modelId: string; presetName: string | null } }> {
     return await startProviderStream(
       {
-        executeStream: this.executeStream,
+        executeStream: (execution) => (this.executors?.stream ?? streamProviderExecutor)(withOpenRouterChatMetering(this.openRouterMetering, this.chatRuntime, brandId<ChatId>(input.chatId), execution)),
         discardPendingPromptTrace: (chatId) => this.chatRuntime.discardPendingPromptTrace(chatId),
         peekPendingPresetName: (chatId) => this.chatRuntime.peekPendingPresetName?.(chatId) ?? null,
       },

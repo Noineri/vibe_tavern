@@ -113,7 +113,8 @@ export class ChatRuntime {
     return this.generationScope.getStore()?.traces ?? this.idlePromptTraces;
   }
 
-  private generationBranch(chatId: ChatId): ChatBranchId | undefined {
+  /** The branch bound to the server-owned turn, independent of later navigation. */
+  generationBranch(chatId: ChatId): ChatBranchId | undefined {
     const scope = this.generationScope.getStore();
     return scope?.chatId === chatId ? scope.branchId : undefined;
   }

@@ -1,9 +1,29 @@
+import { isRecord } from "@vibe-tavern/domain";
+import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
-import type { OpenRouterObservation, ProviderExecutionInput } from "./provider-execution-types.js";
+import type { OpenRouterObservation, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
 import { observeOpenRouterResponse } from "./openrouter-observation.js";
-import { isOfficialOpenRouterApiBaseUrl } from "../../domain/providers/provider-transport.js";
+import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import { extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
+
+async function isFreeCompletion(request: Record<string, unknown> | null, wire?: OpenRouterPinWire): Promise<boolean> {
+  const model = request?.model;
+  if (typeof model !== "string" || request?.models !== undefined || request?.route !== undefined) return false;
+  // https://openrouter.ai/docs/api-reference/limits — documented variant and Free Models Router.
+  if (model === "openrouter/free" || /^[^/:]+\/[^/:]+:free$/.test(model)) return true;
+  const status = await getOpenRouterEndpointsMirror()?.getStatus(model);
+  if (status?.error || status?.snapshot?.catalog.modelId !== model) return false;
+  const endpoints = status.snapshot.catalog.endpoints.filter((row) => !wire || row.tag === wire.provider.only[0]);
+  // Auto is only proven free if every possible endpoint has explicit zero token prices and no paid component.
+  return endpoints.length > 0 && endpoints.every(({ pricing }) =>
+    pricing.prompt === "0" && pricing.completion === "0" && Object.values(pricing).every((price) => price === "0"));
+}
+
+function completionBody(body: string): Record<string, unknown> | null {
+  try { const parsed: unknown = JSON.parse(body); return isRecord(parsed) ? parsed : null; }
+  catch { return null; }
+}
 
 /** Prepare only the RP model's inference fetch; attachment and feature calls keep their own transport. */
 export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, transport?: ProviderFetch): Promise<{ fetch: ProviderFetch | undefined; flex: boolean; evidence?: FlexDispatchEvidence; observations?: OpenRouterObservation[] }> {
@@ -25,33 +45,45 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
   // Ambient request context avoids threading an OpenRouter concern through generic chat contracts.
   // Bun's idleTimeout:1 closed a parked ordinary request at ~4s granularity; timeout(original, 0) kept its peer alive.
   if (flex) extendFlexRequestLifetime();
+  const baseFetch = transport ?? fetch;
+  const meterDispatch = "openRouterDispatch" in input ? input.openRouterDispatch : undefined;
   const wrapped = Object.assign(async (url: Parameters<ProviderFetch>[0], init?: RequestInit) => {
     if (typeof url !== "string" || url !== "https://openrouter.ai/api/v1/chat/completions" || init?.method !== "POST" || typeof init.body !== "string") {
       if (wire) throw new Error("OpenRouter pin requires the official Chat Completions transport.");
-      return (transport ?? fetch)(url, init);
+      return baseFetch(url, init);
     }
-    if (!wire) {
-      const sentAt = Date.now();
-      return observeOpenRouterResponse(await (transport ?? fetch)(url, init), observations, sentAt);
+    let request = wire || meterDispatch ? completionBody(init.body) : null;
+    if (wire) {
+      if (!request) throw new Error("Invalid Chat Completions request.");
+      request = { ...request };
+      delete request.models;
+      delete request.route;
+      Object.assign(request, wire);
+      init = { ...init, body: JSON.stringify(request) };
     }
-    const body: unknown = JSON.parse(init.body);
-    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Invalid Chat Completions request.");
-    const request = { ...body } as Record<string, unknown>;
-    delete request.models;
-    delete request.route;
-    Object.assign(request, wire);
-    const pinnedInit = { ...init, body: JSON.stringify(request) };
-    let sentAt = Date.now();
-    if (!evidence) return observeOpenRouterResponse(await (transport ?? fetch)(url, pinnedInit), observations, sentAt, receiptExpectation);
-    const observed = Object.assign(async (target: Parameters<ProviderFetch>[0], options?: RequestInit) => {
+    const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;
+    let sentAt = 0;
+    let settleReceipt: OpenRouterReceiptSink | undefined;
+    let signal: AbortSignal | undefined;
+    const dispatch = Object.assign(async (target: Parameters<ProviderFetch>[0], options?: RequestInit) => {
+      signal = options?.signal ?? undefined;
+      if (meterDispatch) {
+        input.signal?.throwIfAborted();
+        signal?.throwIfAborted();
+      }
       sentAt = Date.now();
-      if (evidence.outcome !== "accepted") evidence.outcome = "uncertain";
-      const response = await (transport ?? fetch)(target, options);
-      if (evidence.outcome !== "accepted") evidence.outcome = response.status === 503 ? "capacity" : response.ok ? "accepted"
+      settleReceipt = meterDispatch?.({ sentAt, freeAttempt });
+      if (evidence && evidence.outcome !== "accepted") evidence.outcome = "uncertain";
+      const response = await baseFetch(target, options);
+      if (evidence && evidence.outcome !== "accepted") evidence.outcome = response.status === 503 ? "capacity" : response.ok ? "accepted"
         : response.status === 400 || response.status === 422 ? "refused" : "other-response";
+      // OpenRouter's definitive pre-generation refusals. Timeouts, upstream
+      // errors and missing receipts remain unknown, not zero.
+      if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) settleReceipt?.({ sentAt, cost: "0" });
       return response;
-    }, { preconnect: (transport ?? fetch).preconnect });
-    return observeOpenRouterResponse(await fetchOpenRouterFlex(observed, url, pinnedInit), observations, sentAt, receiptExpectation);
-  }, { preconnect: (transport ?? fetch).preconnect });
+    }, { preconnect: baseFetch.preconnect });
+    const response = evidence ? await fetchOpenRouterFlex(dispatch, url, init) : await dispatch(url, init);
+    return observeOpenRouterResponse(response, observations, sentAt, receiptExpectation, settleReceipt ? { settle: settleReceipt, signal } : undefined);
+  }, { preconnect: baseFetch.preconnect });
   return { fetch: wrapped, flex, observations, ...(evidence ? { evidence } : {}) };
 }

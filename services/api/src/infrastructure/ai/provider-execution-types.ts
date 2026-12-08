@@ -115,6 +115,8 @@ export interface OpenRouterObservation {
   pinMismatch?: boolean;
 }
 
+export type OpenRouterReceiptSink = (observation: OpenRouterObservation) => void;
+
 /** Non-streaming generation result. */
 export interface GenerationResult {
   /** The generated text content. */
@@ -224,6 +226,8 @@ export interface ProviderExecutionInput {
   model: string;
   /** Explicit RP-only use of saved OpenRouter routing preferences. */
   rpRouting?: boolean;
+  /** Called at the official OpenRouter transport boundary, once per attempt. */
+  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean }) => OpenRouterReceiptSink;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's

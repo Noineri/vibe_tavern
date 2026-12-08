@@ -1,5 +1,5 @@
 import { normalizeOpenRouterMoney } from "@vibe-tavern/domain";
-import type { OpenRouterObservation } from "./provider-execution-types.js";
+import type { OpenRouterObservation, OpenRouterReceiptSink } from "./provider-execution-types.js";
 import type { OpenRouterReceiptExpectation } from "../../domain/providers/openrouter-routing.js";
 
 // ChatUsage: https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion
@@ -131,10 +131,24 @@ class Projection {
   }
 }
 
-export function observeOpenRouterResponse(response: Response, observations: OpenRouterObservation[], sentAt: number, expectation?: OpenRouterReceiptExpectation): Response {
+function mergeReceipt(receipt: OpenRouterObservation, evidence: OpenRouterObservation): void {
+  const first = receipt.firstResponseAt;
+  const mismatch = receipt.pinMismatch === true || evidence.pinMismatch === true;
+  Object.assign(receipt, evidence, { sentAt: receipt.sentAt });
+  if (first !== undefined) receipt.firstResponseAt = first;
+  if (mismatch) receipt.pinMismatch = true;
+}
+
+export function observeOpenRouterResponse(
+  response: Response, observations: OpenRouterObservation[], sentAt: number, expectation?: OpenRouterReceiptExpectation,
+  meter?: { settle: OpenRouterReceiptSink; signal?: AbortSignal },
+): Response {
   if (!response.ok || !response.body) return response;
   let receipt: OpenRouterObservation = { sentAt };
   observations.push(receipt);
+  // The diagnostics array merges IDs across responses; settlement must never
+  // borrow receipt fields from another actual dispatch.
+  const dispatchReceipt: OpenRouterObservation | undefined = meter ? { sentAt } : undefined;
   let candidate: OpenRouterObservation = { sentAt };
   const assign = (path: string, value: string, quoted: boolean, at?: number) => {
     if (path === "id" && quoted && value) candidate.generationId = value;
@@ -151,24 +165,28 @@ export function observeOpenRouterResponse(response: Response, observations: Open
   const publish = () => {
     if (candidate.provider && expectation?.providerName && expectation.knownProviderNames?.includes(candidate.provider)
       && candidate.provider !== expectation.providerName) candidate.pinMismatch = true;
+    if (dispatchReceipt && (!candidate.generationId || !dispatchReceipt.generationId || candidate.generationId === dispatchReceipt.generationId)) {
+      mergeReceipt(dispatchReceipt, candidate);
+    }
     if (candidate.generationId) {
       const existing = observations.find((entry) => entry !== receipt && entry.generationId === candidate.generationId);
       if (existing) {
         observations.splice(observations.indexOf(receipt), 1);
-        const first = existing.firstResponseAt;
-        const mismatch = existing.pinMismatch === true || receipt.pinMismatch === true;
-        Object.assign(existing, receipt, { sentAt: existing.sentAt });
-        if (first !== undefined) existing.firstResponseAt = first;
-        if (mismatch) existing.pinMismatch = true;
+        mergeReceipt(existing, receipt);
         receipt = existing;
       }
     }
-    const first = receipt.firstResponseAt;
-    const mismatch = receipt.pinMismatch === true || candidate.pinMismatch === true;
-    Object.assign(receipt, candidate, { sentAt: receipt.sentAt });
-    if (first !== undefined) receipt.firstResponseAt = first;
-    if (mismatch) receipt.pinMismatch = true;
+    mergeReceipt(receipt, candidate);
   };
+  let settled = false;
+  const settle = () => {
+    if (!meter || settled) return;
+    settled = true;
+    meter.signal?.removeEventListener("abort", settle);
+    if (dispatchReceipt && Object.keys(dispatchReceipt).length > 1) meter.settle(dispatchReceipt);
+  };
+  if (meter?.signal?.aborted) settle();
+  else meter?.signal?.addEventListener("abort", settle, { once: true });
   const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
   let projection = new Projection(assign);
   let prefix = "";
@@ -206,12 +224,13 @@ export function observeOpenRouterResponse(response: Response, observations: Open
         if (part.done) {
           safelyInspect(decoder.decode());
           if (!sse && !disabled) { try { if (projection.finish()) publish(); } catch { disabled = true; } }
+          settle();
           controller.close(); return;
         }
         safelyInspect(decoder.decode(part.value, { stream: true })); controller.enqueue(part.value);
-      } catch (error) { controller.error(error); }
+      } catch (error) { settle(); controller.error(error); }
     },
-    async cancel(reason) { await reader.cancel(reason); },
+    async cancel(reason) { settle(); await reader.cancel(reason); },
   });
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
