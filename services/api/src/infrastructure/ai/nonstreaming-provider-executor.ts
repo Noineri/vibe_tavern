@@ -9,7 +9,7 @@
 import { generateText, isStepCount } from "ai";
 import type { ProviderMetadata } from "ai";
 import type { ExtractedToolCall, ExtractedToolResult, GenerationResult } from "./provider-execution-types.js";
-import type { ProviderExecutionInput } from "./provider-execution-types.js";
+import type { OpenRouterObservation, ProviderExecutionInput } from "./provider-execution-types.js";
 import { resolveModel, resolveCompletionFormatHandoff, toSdkMessages, prepareSdkMessages, prepareProviderTools } from "./provider-executor-utils.js";
 import { buildSamplerConfig } from "./sampler-mapper.js";
 import { COAUTHOR_TRANSPORT, normalizeProviderType } from "@vibe-tavern/domain";
@@ -111,6 +111,7 @@ export async function nonstreamingProviderExecute(
   input: ProviderExecutionInput,
 ): Promise<GenerationResult> {
   let evidence: FlexDispatchEvidence | undefined;
+  let observations: OpenRouterObservation[] | undefined;
   try {
     const providerFetch = await resolveProviderFetchForProfile(input.profile);
     // LS-3b/c: thread the preset's generation format (TC mode only) to the
@@ -119,6 +120,7 @@ export async function nonstreamingProviderExecute(
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
     const inference = await prepareOpenRouterRpFetch(input, providerFetch);
     evidence = inference.evidence;
+    observations = inference.observations;
     const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
@@ -223,15 +225,17 @@ export async function nonstreamingProviderExecute(
         : undefined,
       sentConfig,
       providerResponse,
+      openRouterObservations: inference.observations,
       toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
       toolResults: extractedToolResults.length > 0 ? extractedToolResults : undefined,
     };
   } catch (error) {
-    if (input.signal?.aborted) throw cancelled();
+    if (input.signal?.aborted) throw Object.assign(cancelled(), { openRouterObservations: observations });
     // Normalize at the execution boundary: classify once into ProviderExecutionError
     // so the category, providerType, and statusCode travel as structured data
     // (the SSE/HTTP emit sites and the global error handler read them).
     const wrapped = wrapProviderExecutionError(error, input.profile.providerPreset);
+    wrapped.openRouterObservations = observations;
     associateFlexEvidence(wrapped, evidence);
     throw wrapped;
   }

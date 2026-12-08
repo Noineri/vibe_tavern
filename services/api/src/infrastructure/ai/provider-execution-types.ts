@@ -101,10 +101,25 @@ export function getActiveOpenAiPlanInvocation(): OpenAiPlanInvocation | undefine
 // Generation result
 // ---------------------------------------------------------------------------
 
+export interface OpenRouterObservation {
+  sentAt: number;
+  firstResponseAt?: number;
+  generationId?: string;
+  provider?: string;
+  serviceTier?: string;
+  endpointTag?: string;
+  cost?: string;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  pinMismatch?: boolean;
+}
+
 /** Non-streaming generation result. */
 export interface GenerationResult {
   /** The generated text content. */
   text: string;
+  openRouterObservations?: OpenRouterObservation[];
   /** Reasoning/thinking content if the model returns it. */
   reasoning?: string;
   /** Usage metadata if the provider returns it. */
@@ -191,6 +206,7 @@ export interface ProviderStreamFinish {
 
 /** Result returned by the streaming executor. */
 export interface ProviderStreamResult {
+  openRouterObservations?: OpenRouterObservation[];
   stream: AsyncIterable<ProviderStreamChunk>;
   finished: Promise<ProviderStreamFinish>;
   text: Promise<string>;
@@ -287,6 +303,7 @@ export type { VoiceTranscriber } from "./stt-gate.js";
 
 /** Normalized error thrown by the execution boundary. */
 export class ProviderExecutionError extends Error {
+  openRouterObservations?: OpenRouterObservation[];
   readonly category: ProviderErrorCategory;
   readonly providerType: ProviderType;
   readonly statusCode?: number;

@@ -106,6 +106,7 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
       reasoning,
       sentConfig,
       providerResponse: state.providerResponse,
+      openRouterObservations: inference.observations,
     };
     associateFlexEvidence(execution, inference.evidence);
     return execution;

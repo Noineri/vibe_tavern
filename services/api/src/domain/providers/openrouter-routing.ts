@@ -77,9 +77,15 @@ export function resolveOpenRouterRouting(input: OpenRouterRoutingInput): OpenRou
   return { kind: "pin", wire: { model: input.model, provider: { only: [selected.tag], allow_fallbacks: false }, service_tier: tier === null ? "default" : tier } };
 }
 
+export interface OpenRouterReceiptExpectation {
+  tier?: string;
+  providerName?: string;
+  knownProviderNames?: readonly string[];
+}
+
 export type OpenRouterProfilePinResult =
   | { kind: "auto" }
-  | { kind: "pin"; wire: OpenRouterPinWire }
+  | { kind: "pin"; wire: OpenRouterPinWire; receiptExpectation: OpenRouterReceiptExpectation }
   | { kind: "unavailable"; error: string };
 
 export interface ResolveOpenRouterProfilePinInput {
@@ -121,5 +127,15 @@ export async function resolveOpenRouterProfilePin(
   if (result.kind !== "pin") {
     return { kind: "unavailable", error: OPENROUTER_PIN_UNAVAILABLE_ERROR };
   }
-  return { kind: "pin", wire: result.wire };
+  const endpoints = refresh.snapshot!.catalog.endpoints;
+  const selected = endpoints.find((row) => row.tag === tag);
+  return {
+    kind: "pin",
+    wire: result.wire,
+    receiptExpectation: {
+      tier: result.wire.service_tier,
+      providerName: selected?.providerName,
+      knownProviderNames: [...new Set(endpoints.map((row) => row.providerName))],
+    },
+  };
 }
