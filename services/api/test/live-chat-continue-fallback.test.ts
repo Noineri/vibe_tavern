@@ -39,7 +39,7 @@ import { ChatGenerationQueueAdapter } from "../src/api/adapters/chat-generation-
 import type { ChatMessageRuntimeApi } from "../src/api/contract/chat-runtime-contracts.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 import { withRequestLifetime } from "../src/infrastructure/ai/openrouter-flex-retry.js";
-import type { RegexTextHook } from "../src/domain/chat/live-chat-orchestrator.js";
+import type { RegexTextHook } from "../src/domain/chat/live-chat-regex-layer.js";
 import type { ChatApplicationService } from "../src/domain/chat/chat-application-service.js";
 import type { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
 import { CoauthorModeStrategy, RpModeStrategy } from "../src/domain/chat/chat-mode-strategy.js";

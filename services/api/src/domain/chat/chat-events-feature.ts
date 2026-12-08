@@ -20,6 +20,14 @@ import { logSendDebug } from "../../shared/send-debug-log.js";
 // invalidations) and, when store dependencies are provided, mounts the
 // authenticated GET /api/chats/:chatId/quota read model over persisted
 // OpenRouter dispatch/settlement facts (never querying upstream providers).
+//
+// The SSE transport is intentionally generic so future background events
+// ride the same channel by adding a variant to `ChatNotification` — no new
+// endpoint (auto-summary was the first producer; see chat-summary-service.ts).
+//
+// Lifecycle: each request subscribes to the bus filtered by chatId and stays
+// open until the client disconnects. A per-connection AbortController
+// unsubscribes on disconnect or on a failed write so handlers never leak.
 // ────────────────────────────────────────────────────────────────────────────
 
 export interface ChatEventsFeatureDeps {

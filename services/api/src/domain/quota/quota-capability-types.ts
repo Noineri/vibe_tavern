@@ -69,6 +69,7 @@ export interface QuotaRequestResult {
 	readonly json: QuotaResponseJson;
 }
 
+/** What an adapter produces from a complete set of responses. */
 export interface QuotaNormalizedReading {
 	/**
 	 * Present for windowed adapters. MAY be empty — an OpenRouter key with no

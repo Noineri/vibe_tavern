@@ -30,17 +30,8 @@ import { regenerationPromptOptions } from "./live-chat-regeneration-prompt.js";
 import { startProviderStream } from "./live-chat-stream-start.js";
 import { notifyAssistantAppended, notifyUserMessageCreated } from "./live-chat-events.js";
 import { visionExecutionOptions, replyExecutionOptions, historyAttachmentDescriptions } from "./live-chat-media.js";
+import { applyChatRegexLayer, type ChatRegexHooks } from "./live-chat-regex-layer.js";
 import type { LiveChatReplyInput, LiveChatRegenerateInput, LiveChatContinueInput } from "./live-chat-reply-input.js";
-
-/** Context passed to every regex-text hook invocation (REGEX_EXTENSION_PLAN, RX-5). */
-export interface RegexHookContext {
-  chatId: string;
-  /** Which hook is firing. */
-  hook: "USER_INPUT" | "AI_OUTPUT" | "REASONING";
-}
-
-/** Text transformer invoked at one hook point. May be async — the live wiring (RegexHookService) resolves active presets from the DB per fire, so every call site awaits it. */
-export type RegexTextHook = (text: string, ctx: RegexHookContext) => string | Promise<string>;
 
 /**
  * Coordinates the prepare → execute → append cycle for all AI generation paths:
@@ -68,7 +59,7 @@ export class LiveChatOrchestrator {
     /** Join the preceding forward-state job before any new prompt is built. */
     private readonly waitForForwardState?: (chatId: string, signal?: AbortSignal) => Promise<void>,
     /** RX-5/RX-8/RX-10: regex transformation seam (`RegexHookService.createHooks()`). Absent ⇒ every hook is the identity — byte-for-byte current behavior. Only persist-mode presets transform here; display/prompt-only modes are Wave 3 seams. */
-    private readonly regexHooks?: { onUserInput: RegexTextHook; onAiOutput: RegexTextHook; onReasoning: RegexTextHook },
+    private readonly regexHooks?: ChatRegexHooks,
     /** Executor injection seam (mock-free test boundary; `deps.streamTextImpl`
      *  precedent from regex-assist). Absent ⇒ the real infrastructure
      *  executors run — production behavior byte-for-byte. Tests pass stubs of
@@ -81,20 +72,11 @@ export class LiveChatOrchestrator {
     private readonly openRouterMetering?: OpenRouterMetering,
   ) {}
 
+  /** Executor seam: injected stub (tests) or the real module fn, wrapped with
+   *  chat-scoped OpenRouter metering. See {@link executors}. */
   private executeNonstreaming(chatId: string): typeof nonstreamingProviderExecute {
     const execute = this.executors?.nonstreaming ?? nonstreamingProviderExecute;
     return (input) => execute(withOpenRouterChatMetering(this.openRouterMetering, this.chatRuntime, brandId<ChatId>(chatId), input));
-  }
-
-  /** RX-8/RX-10 regex seam: runs `text` through the injected hook (persist-mode presets only), or returns it unchanged when none is present. */
-  private async applyRegexLayer(hook: "USER_INPUT" | "AI_OUTPUT" | "REASONING", chatId: string, text: string): Promise<string> {
-    if (!this.regexHooks) return text;
-    if (hook === "REASONING") {
-      return await this.regexHooks.onReasoning(text, { chatId, hook });
-    }
-    return hook === "USER_INPUT"
-      ? await this.regexHooks.onUserInput(text, { chatId, hook })
-      : await this.regexHooks.onAiOutput(text, { chatId, hook });
   }
 
   // ─── Non-streaming methods ────────────────────────────────────────────
@@ -109,7 +91,7 @@ export class LiveChatOrchestrator {
     const provider = await this.resolveProvider(input);
     logSendDebug("live.send.prepare.start", { chatId: input.chatId, model: provider.model });
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
-    const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
+    const transformedContent = await applyChatRegexLayer(this.regexHooks, "USER_INPUT", input.chatId, input.content);
     const prepared = await withTokenContext(provider, () =>
       this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
@@ -166,9 +148,9 @@ export class LiveChatOrchestrator {
     reply = sendText;
     reasoning = sendReasoning;
     // RX-8 regex seam: AI_OUTPUT transform (persist-mode presets, main content only). The variant is created already-transformed — no post-append rewrite, so no variant race by construction.
-    reply = await this.applyRegexLayer("AI_OUTPUT", input.chatId, reply);
+    reply = await applyChatRegexLayer(this.regexHooks, "AI_OUTPUT", input.chatId, reply);
     // RX-10 regex seam: REASONING transform (persist-mode presets, reasoning only; guarded so undefined/empty never fires the hook).
-    if (reasoning) reasoning = await this.applyRegexLayer("REASONING", input.chatId, reasoning);
+    if (reasoning) reasoning = await applyChatRegexLayer(this.regexHooks, "REASONING", input.chatId, reasoning);
 
     const latencyMs = Date.now() - startedAt;
     logSendDebug("live.send.provider.done", { chatId: input.chatId, latencyMs, replyLength: reply.length });
@@ -240,7 +222,7 @@ export class LiveChatOrchestrator {
     reply = genText;
     reasoning = genReasoning;
     // RX-10 regex seam: REASONING transform (persist-mode presets, reasoning only; guarded so undefined/empty never fires the hook).
-    if (reasoning) reasoning = await this.applyRegexLayer("REASONING", input.chatId, reasoning);
+    if (reasoning) reasoning = await applyChatRegexLayer(this.regexHooks, "REASONING", input.chatId, reasoning);
 
     const latencyMs = Date.now() - startedAt;
     logSendDebug("live.generateReply.done", { chatId: input.chatId, latencyMs, replyLength: reply.length });
@@ -318,7 +300,7 @@ export class LiveChatOrchestrator {
     reply = regenText;
     reasoning = regenReasoning;
     // RX-10 regex seam: REASONING transform (persist-mode presets, reasoning only; guarded so undefined/empty never fires the hook).
-    if (reasoning) reasoning = await this.applyRegexLayer("REASONING", input.chatId, reasoning);
+    if (reasoning) reasoning = await applyChatRegexLayer(this.regexHooks, "REASONING", input.chatId, reasoning);
 
     const latencyMs = Date.now() - startedAt;
     logSendDebug("live.regenerate.provider.done", { chatId: input.chatId, latencyMs, replyLength: reply.length });
@@ -345,7 +327,7 @@ export class LiveChatOrchestrator {
     const provider = await this.resolveProvider(input);
     logSendDebug("live.send-stream.prepare.start", { chatId: input.chatId, model: provider.model });
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
-    const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
+    const transformedContent = await applyChatRegexLayer(this.regexHooks, "USER_INPUT", input.chatId, input.content);
     const prepared = await withTokenContext(provider, () =>
       this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
@@ -558,7 +540,7 @@ export class LiveChatOrchestrator {
         chatRuntime: this.chatRuntime,
         attachmentWriter: this.chatApp,
         executeNonstreaming: this.executeNonstreaming(input.chatId),
-        applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
+        applyRegexLayer: (hook, chatId, text) => applyChatRegexLayer(this.regexHooks, hook, chatId, text),
         withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, fallbackEntry);
     }
@@ -611,7 +593,7 @@ export class LiveChatOrchestrator {
         chatRuntime: this.chatRuntime,
         attachmentWriter: this.chatApp,
         executeNonstreaming: this.executeNonstreaming(input.chatId),
-        applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
+        applyRegexLayer: (hook, chatId, text) => applyChatRegexLayer(this.regexHooks, hook, chatId, text),
         withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, "rejection-retry");
     }
@@ -620,7 +602,7 @@ export class LiveChatOrchestrator {
     // append) — see appendContinueVariant in continue-fallback.ts.
     return await appendContinueVariant({
       chatRuntime: this.chatRuntime,
-      applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
+      applyRegexLayer: (hook, chatId, text) => applyChatRegexLayer(this.regexHooks, hook, chatId, text),
     }, input, prompt, ensurePrefillInResponse(result.text, prefill), result.reasoning, startedAt, result);
   }
 
@@ -722,6 +704,8 @@ export class LiveChatOrchestrator {
   ): Promise<{ streamResult: ProviderStreamResult; startedAt: number; generationMetadata: { modelId: string; presetName: string | null } }> {
     return await startProviderStream(
       {
+        // Executor stream seam: injected stub (tests) or the real module fn,
+        // wrapped with chat-scoped OpenRouter metering. See {@link executors}.
         executeStream: (execution) => (this.executors?.stream ?? streamProviderExecutor)(withOpenRouterChatMetering(this.openRouterMetering, this.chatRuntime, brandId<ChatId>(input.chatId), execution)),
         discardPendingPromptTrace: (chatId) => this.chatRuntime.discardPendingPromptTrace(chatId),
         peekPendingPresetName: (chatId) => this.chatRuntime.peekPendingPresetName?.(chatId) ?? null,
@@ -877,10 +861,10 @@ export class LiveChatOrchestrator {
     const textWithPrefill = stitchContinuationOrPrefill(input, rawText, debugLabel);
     const { mainContent: finalText, reasoning: finalReasoning } = extractThinkingTags(textWithPrefill, rawReasoning);
     // RX-8 regex seam: AI_OUTPUT transform (persist-mode presets, main content only) — covers ALL stream paths funneling through drainStream. Deltas stream raw (ST parity); only the final stored text is transformed.
-    const transformedFinalText = await this.applyRegexLayer("AI_OUTPUT", input.chatId, finalText);
+    const transformedFinalText = await applyChatRegexLayer(this.regexHooks, "AI_OUTPUT", input.chatId, finalText);
     // RX-10 regex seam: REASONING transform (persist-mode presets, reasoning only) — same single choke point for every stream path; guarded so undefined/empty never fires the hook.
     const transformedFinalReasoning = finalReasoning
-      ? await this.applyRegexLayer("REASONING", input.chatId, finalReasoning)
+      ? await applyChatRegexLayer(this.regexHooks, "REASONING", input.chatId, finalReasoning)
       : finalReasoning;
 
     if (reasoningStartMs && reasoningDurationMs === null) {

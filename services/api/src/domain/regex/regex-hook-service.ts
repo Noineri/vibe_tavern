@@ -9,7 +9,7 @@ import {
   filterRegexPresets,
 } from "@vibe-tavern/prompt-pipeline";
 import type { RegexMacroSource } from "@vibe-tavern/prompt-pipeline";
-import type { RegexTextHook } from "../chat/live-chat-orchestrator.js";
+import type { RegexTextHook } from "../chat/live-chat-regex-layer.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 
 // Canonical home is the pure engine (RX-13); re-exported here so existing
