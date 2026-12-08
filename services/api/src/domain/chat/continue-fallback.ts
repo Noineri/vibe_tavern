@@ -33,6 +33,8 @@ import type { ToolSet } from "ai";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import type { ExtractedToolCall, ExtractedToolResult, GenerationResult, ProviderStreamResult } from "../../infrastructure/ai/provider-execution-types.js";
 import { detectPrefillRejection } from "../../infrastructure/ai/prefill-rejection-detector.js";
+import { blocksFlexFallback } from "../../infrastructure/ai/openrouter-flex-retry.js";
+export { blocksFlexFallback } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import { mergeContinuation } from "../../infrastructure/ai/merge-continuation.js";
 import { ensurePrefillInResponse } from "../../infrastructure/ai/ensure-prefill-in-response.js";
 import { extractThinkingTags } from "../../infrastructure/ai/extract-thinking-tags.js";
@@ -458,6 +460,7 @@ export async function* drainContinuePrefillWithRetry<TSnapshot extends FallbackV
       },
     }),
     onCleanRejection,
+    () => blocksFlexFallback(streamResult),
   );
 }
 
@@ -477,12 +480,13 @@ export async function* drainContinuePrefillWithRetry<TSnapshot extends FallbackV
 export async function* relayStreamWithRejectionDetection(
   events: AsyncGenerator<{ event: string; data: string }>,
   onCleanRejection: (message: string) => void,
+  blocksRetry: () => boolean = () => false,
 ): AsyncGenerator<{ event: string; data: string }> {
   let sawContent = false;
   for await (const event of events) {
     if (event.event === "error" && !sawContent) {
       const message = readStreamErrorMessage(event.data);
-      if (message !== undefined && detectPrefillRejection({ message })) {
+      if (message !== undefined && !blocksRetry() && detectPrefillRejection({ message })) {
         onCleanRejection(message);
         return; // swallow the error event — no SSE byte of the rejected attempt reaches the client
       }

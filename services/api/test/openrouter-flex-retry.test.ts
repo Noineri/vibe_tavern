@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from "bun:test";
-import { fetchOpenRouterFlex, type FlexRetryDependencies } from "../src/infrastructure/ai/openrouter-flex-retry.js";
+import { associateFlexEvidence, blocksFlexFallback, extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexRetryDependencies } from "../src/infrastructure/ai/openrouter-flex-retry.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { createRouteAbortBridge, writeAgentSseEvents } from "../src/api/routes/agent-sse-transport.js";
 
@@ -94,6 +94,22 @@ describe("Flex waiting through the SSE writer", () => {
   });
 });
 
+describe("Flex dispatch evidence", () => {
+  it("shares per-dispatch evidence by identity and does nothing without request context", () => {
+    expect(() => extendFlexRequestLifetime()).not.toThrow();
+    const execution = {};
+    const evidence = { outcome: "not-dispatched" as "not-dispatched" | "uncertain" | "capacity" | "accepted" | "refused" | "other-response" };
+    associateFlexEvidence(execution, evidence);
+    expect(blocksFlexFallback({})).toBe(false);
+    for (const outcome of ["uncertain", "capacity", "accepted", "other-response"] as const) {
+      evidence.outcome = outcome;
+      expect(blocksFlexFallback(execution)).toBe(true);
+    }
+    evidence.outcome = "refused";
+    expect(blocksFlexFallback(execution)).toBe(false);
+  });
+});
+
 describe("OpenRouter Flex capacity retry", () => {
   it("honors Retry-After seconds and preserves the body", async () => {
     const fake = clock();
@@ -143,6 +159,64 @@ describe("OpenRouter Flex capacity retry", () => {
     await flush(); fake.advance(10_000); await flush(); expect(calls).toBe(2);
     fake.advance(589_999); await flush(); expect(calls).toBe(2);
     fake.advance(1); expect(await outcome).toBe("rejected");
+  });
+
+  it("keeps the deadline armed for SSE comments and never resends an accepted response", async () => {
+    const fake = clock();
+    let calls = 0;
+    const upstream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode(": ping\n\n")); } });
+    const response = await fetchOpenRouterFlex(testFetch(async () => { calls++; return new Response(upstream, { headers: { "content-type": "text/event-stream" } }); }), "https://example.test", {}, fake.deps);
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(": ping\n\n");
+    const outcome = reader.read().then(() => "resolved", (error: Error) => error.name);
+    fake.advance(600_000); await flush();
+    expect(await outcome).toBe("TimeoutError");
+    expect(calls).toBe(1);
+  });
+
+  it("disarms on a split substantive SSE field and preserves all bytes", async () => {
+    const fake = clock();
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const response = await fetchOpenRouterFlex(testFetch(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { upstream = controller; } }), { headers: { "content-type": "text/event-stream" } })), "https://example.test", {}, fake.deps);
+    const reader = response.body!.getReader();
+    const encoder = new TextEncoder();
+    upstream.enqueue(encoder.encode(": ping\n\nda"));
+    const first = await reader.read();
+    upstream.enqueue(encoder.encode("ta: hello\n\n"));
+    const second = await reader.read();
+    fake.advance(600_000);
+    upstream.enqueue(encoder.encode("data: later\n\n")); upstream.close();
+    const third = await reader.read();
+    expect((await reader.read()).done).toBe(true);
+    expect(new TextDecoder().decode(first.value) + new TextDecoder().decode(second.value) + new TextDecoder().decode(third.value)).toBe(": ping\n\ndata: hello\n\ndata: later\n\n");
+  });
+
+  it("disarms only once a JSON body completes", async () => {
+    const fake = clock();
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    const response = await fetchOpenRouterFlex(testFetch(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { upstream = controller; } }), { headers: { "content-type": "application/json" } })), "https://example.test", {}, fake.deps);
+    const reader = response.body!.getReader();
+    upstream.enqueue(new TextEncoder().encode('{"ok":'));
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('{"ok":');
+    upstream.enqueue(new TextEncoder().encode("true}")); upstream.close();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("true}");
+    expect((await reader.read()).done).toBe(true);
+    fake.advance(600_000);
+    const immediate = await fetchOpenRouterFlex(testFetch(async () => Response.json({ ok: true })), "https://example.test", {}, fake.deps);
+    expect(await immediate.json()).toEqual({ ok: true });
+  });
+
+  it("aborts a stalled accepted JSON body without resending", async () => {
+    const fake = clock();
+    let calls = 0;
+    const upstream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode('{"ok":')); } });
+    const response = await fetchOpenRouterFlex(testFetch(async () => { calls++; return new Response(upstream, { headers: { "content-type": "application/json" } }); }), "https://example.test", {}, fake.deps);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const outcome = reader.read().then(() => "resolved", (error: Error) => error.name);
+    fake.advance(600_000); await flush();
+    expect(await outcome).toBe("TimeoutError");
+    expect(calls).toBe(1);
   });
 
   it("never resends after an accepted stream emits a frame and fails", async () => {

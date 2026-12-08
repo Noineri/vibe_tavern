@@ -10,7 +10,7 @@ import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreamin
 import { streamProviderExecutor } from "../../infrastructure/ai/stream-provider-executor.js";
 import { ProviderExecutionError } from "../../infrastructure/ai/provider-execution-types.js";
 import { detectPrefillRejection } from "../../infrastructure/ai/prefill-rejection-detector.js";
-import { runContinueFallback, runContinueFallbackStream, drainContinuePrefillWithRetry, appendContinueVariant, stitchContinuationOrPrefill, ContinueFallbackMemory, resolveEffectivePrefill, selectContinueEntry, countPromptMessages } from "./continue-fallback.js";
+import { runContinueFallback, runContinueFallbackStream, drainContinuePrefillWithRetry, appendContinueVariant, stitchContinuationOrPrefill, ContinueFallbackMemory, resolveEffectivePrefill, selectContinueEntry, countPromptMessages, blocksFlexFallback } from "./continue-fallback.js";
 import type { StreamStartInput, DrainStreamInput, DrainFinalSnapshot, ContinueFallbackAttemptInput, ContinueFallbackReason } from "./continue-fallback.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { extractThinkingTags } from "../../infrastructure/ai/extract-thinking-tags.js";
@@ -607,7 +607,7 @@ export class LiveChatOrchestrator {
         message,
       });
       this.chatRuntime.discardPendingPromptTrace(brandId<ChatId>(input.chatId));
-      if (!cleanRejection) throw err;
+      if (!cleanRejection || (typeof err === "object" && err !== null && blocksFlexFallback(err))) throw err;
       this.continueFallbackMemory.record(memoryKey);
       logSendDebug("live.continue.rejection-detected", { chatId: input.chatId, messageId: input.messageId, key: memoryKey, message });
       return await runContinueFallback({

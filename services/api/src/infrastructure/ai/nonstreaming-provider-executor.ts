@@ -19,6 +19,7 @@ import { cancelled } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
 import { prepareOpenRouterRpFetch } from "./openrouter-rp-routing.js";
+import { associateFlexEvidence, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
 import { prepareAttachmentMedia } from "./attachment-media.js";
 
 /** Loose `step.content` part shape — we only consume `tool-error` parts. */
@@ -109,6 +110,7 @@ export function extractNonstreamingToolInteractions(
 export async function nonstreamingProviderExecute(
   input: ProviderExecutionInput,
 ): Promise<GenerationResult> {
+  let evidence: FlexDispatchEvidence | undefined;
   try {
     const providerFetch = await resolveProviderFetchForProfile(input.profile);
     // LS-3b/c: thread the preset's generation format (TC mode only) to the
@@ -116,6 +118,7 @@ export async function nonstreamingProviderExecute(
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
     const inference = await prepareOpenRouterRpFetch(input, providerFetch);
+    evidence = inference.evidence;
     const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
@@ -228,6 +231,8 @@ export async function nonstreamingProviderExecute(
     // Normalize at the execution boundary: classify once into ProviderExecutionError
     // so the category, providerType, and statusCode travel as structured data
     // (the SSE/HTTP emit sites and the global error handler read them).
-    throw wrapProviderExecutionError(error, input.profile.providerPreset);
+    const wrapped = wrapProviderExecutionError(error, input.profile.providerPreset);
+    associateFlexEvidence(wrapped, evidence);
+    throw wrapped;
   }
 }

@@ -12,6 +12,22 @@ export function extendFlexRequestLifetime(): void {
   if (context) context.server.timeout(context.request, 0);
 }
 
+export interface FlexDispatchEvidence {
+  outcome: "not-dispatched" | "uncertain" | "capacity" | "accepted" | "refused" | "other-response";
+}
+
+const flexEvidence = new WeakMap<object, FlexDispatchEvidence>();
+
+export function associateFlexEvidence(target: object, evidence: FlexDispatchEvidence | undefined): void {
+  if (evidence) flexEvidence.set(target, evidence);
+}
+
+/** A refusal is safe for the existing feature-specific fallback only if HTTP proved it. */
+export function blocksFlexFallback(target: object): boolean {
+  const outcome = flexEvidence.get(target)?.outcome;
+  return outcome === "uncertain" || outcome === "capacity" || outcome === "accepted" || outcome === "other-response";
+}
+
 const FLEX_BUDGET_MS = 600_000;
 
 export interface FlexRetryDependencies {
@@ -37,6 +53,64 @@ function retryAfterMs(value: string | null, wallNow: number): number | undefined
   return Number.isFinite(date) ? Math.max(0, date - wallNow) : undefined;
 }
 
+/** Inspect only the first SSE field line; payload bytes stay on the original stream. */
+function isSubstantiveSseLine(line: string): boolean {
+  return /^(data|event)(:|$)/.test(line.replace(/\r$/, ""));
+}
+
+function preserveFirstResultDeadline(
+  response: Response, signal: AbortSignal, disarm: () => void,
+): Response {
+  if (!response.body) { disarm(); return response; }
+  const reader = response.body.getReader();
+  const isSse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
+  const decoder = isSse ? new TextDecoder() : undefined;
+  let linePrefix = "";
+  let firstResult = false;
+  let closed = false;
+  let abort: (() => void) | undefined;
+  const cleanup = () => { if (abort) signal.removeEventListener("abort", abort); disarm(); };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      abort = () => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        controller.error(signal.reason);
+        void reader.cancel(signal.reason).catch(() => undefined);
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    },
+    async pull(controller) {
+      if (closed) return;
+      try {
+        const part = await reader.read();
+        if (closed) return;
+        if (part.done) {
+          closed = true;
+          cleanup();
+          controller.close();
+          return;
+        }
+        if (decoder && !firstResult) {
+          for (const char of decoder.decode(part.value, { stream: true })) {
+            if (char === "\n") {
+              if (isSubstantiveSseLine(linePrefix)) { firstResult = true; disarm(); break; }
+              linePrefix = "";
+            } else if (linePrefix.length < 6) linePrefix += char;
+          }
+        }
+        controller.enqueue(part.value);
+      } catch (error) {
+        if (!closed) { closed = true; cleanup(); controller.error(error); }
+      }
+    },
+    async cancel(reason) { closed = true; cleanup(); await reader.cancel(reason); },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 /** A single owner retries only documented pre-generation capacity responses. */
 export async function fetchOpenRouterFlex(
   transport: ProviderFetch, url: string, init: RequestInit, dependencies: FlexRetryDependencies = defaults,
@@ -46,6 +120,8 @@ export async function fetchOpenRouterFlex(
   const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
   const deadlineTimer = dependencies.setTimer(() => controller.abort(new DOMException("Flex deadline exceeded", "TimeoutError")), FLEX_BUDGET_MS);
   let attempt = 0;
+  let bodyOwnsDeadline = false;
+  const disarm = () => dependencies.clearTimer(deadlineTimer);
   try {
     while (true) {
       signal.throwIfAborted();
@@ -54,7 +130,12 @@ export async function fetchOpenRouterFlex(
       const response = await transport(url, { ...init, signal });
       // https://openrouter.ai/docs/api-reference/errors: 503 is the documented
       // pre-generation capacity refusal; 429 is rate limiting, not capacity.
-      if (response.status !== 503) return response;
+      if (response.status !== 503) {
+        if (response.status !== 200) return response;
+        const accepted = preserveFirstResultDeadline(response, signal, disarm);
+        bodyOwnsDeadline = true;
+        return accepted;
+      }
       const retryAfter = retryAfterMs(response.headers.get("retry-after"), dependencies.wallNow());
       const backoff = Math.min(30_000, 1000 * 2 ** Math.min(attempt++, 5));
       const delay = Math.min(Math.max(retryAfter ?? 0, backoff * (0.5 + dependencies.random() * 0.5)), Math.max(0, deadline - dependencies.now()));
@@ -67,6 +148,6 @@ export async function fetchOpenRouterFlex(
       });
     }
   } finally {
-    dependencies.clearTimer(deadlineTimer);
+    if (!bodyOwnsDeadline) disarm();
   }
 }

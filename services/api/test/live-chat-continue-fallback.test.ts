@@ -417,6 +417,57 @@ describe("OpenRouter RP saved route wire", () => {
     }
   });
 
+  it("does not fall back after an accepted Flex stream reports a prefill-shaped error", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-accepted-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      const acceptedError = () => new Response(`data: ${JSON.stringify({ error: { message: REJECTION_MESSAGE } })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      const wire = installFetchQueue([catalog, acceptedError, catalog, sseCompletion(["unexpected retry"])]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      const events = [];
+      for await (const event of makeOrchestrator(makeCalls()).continueMessageStream({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })) events.push(event);
+      expect(events.some((event) => event.event === "error")).toBe(true);
+      expect(wire).toHaveLength(2);
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not fall back after an uncertain Flex non-streaming failure", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-uncertain-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      const wire = installFetchQueue([catalog, () => { throw new Error(REJECTION_MESSAGE); }, catalog, completion("unexpected retry")]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      await expect(makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })).rejects.toThrow(REJECTION_MESSAGE);
+      expect(wire).toHaveLength(2);
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not fall back on a Flex rate limit carrying a prefill-shaped message", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-rate-limit-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      const limited = () => Response.json({ error: { message: REJECTION_MESSAGE } }, { status: 429 });
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      for (const stream of [false, true]) {
+        const wire = installFetchQueue([catalog, limited, catalog, stream ? sseCompletion(["unexpected retry"]) : completion("unexpected retry")]);
+        const orchestrator = makeOrchestrator(makeCalls());
+        const input = { ...continueInput(ORIGINAL), profile, model: "vendor/actual" };
+        if (stream) {
+          const events = [];
+          for await (const event of orchestrator.continueMessageStream(input)) events.push(event);
+          expect(events.some((event) => event.event === "error")).toBe(true);
+        } else await expect(orchestrator.continueMessage(input)).rejects.toThrow(REJECTION_MESSAGE);
+        expect(wire).toHaveLength(2);
+      }
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
   it("keeps the pin across streaming prefill rejection and fallback", async () => {
     const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
     const previous = getOpenRouterEndpointsMirror();
