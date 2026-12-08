@@ -4620,5 +4620,18 @@
 	"openrouter_route_unavailable_generic": "Saved route “{tag}” is currently unavailable. Choose another route or switch to Auto.",
 	"openrouter_route_unavailable_model": "Saved route “{tag}” cannot be pinned on a router or unqualified model ID. Switch to Auto.",
 	"openrouter_route_ineligible_model": "This model ID selects its own route — OpenRouter Auto stays active.",
-	"openrouter_route_save_failed": "Could not save the OpenRouter route selection."
+	"openrouter_route_save_failed": "Could not save the OpenRouter route selection.",
+	"quota_openrouter_key_remaining": "Key limit remaining",
+	"quota_openrouter_key_unlimited": "Unlimited",
+	"quota_openrouter_key_unknown": "Unknown",
+	"quota_openrouter_key_cap": "Limit {amount}",
+	"quota_openrouter_reset_daily": "Resets daily",
+	"quota_openrouter_reset_weekly": "Resets weekly",
+	"quota_openrouter_reset_monthly": "Resets monthly",
+	"quota_openrouter_free_today": "Free requests today",
+	"quota_openrouter_free_source_server": "Reported by OpenRouter",
+	"quota_openrouter_free_server_value": "{used} / {limit}",
+	"quota_openrouter_free_remaining": "{remaining} left",
+	"quota_openrouter_free_source_local": "Sent by VT (local) · {day}",
+	"quota_openrouter_free_local_value": "{sent} sent"
 }

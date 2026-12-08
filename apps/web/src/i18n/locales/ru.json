@@ -4722,5 +4722,18 @@
 	"openrouter_route_unavailable_generic": "Сохранённый маршрут «{tag}» сейчас недоступен. Выберите другой маршрут или переключитесь на Авто.",
 	"openrouter_route_unavailable_model": "Сохранённый маршрут «{tag}» нельзя закрепить за этой моделью-роутером. Переключитесь на Авто.",
 	"openrouter_route_ineligible_model": "Эта модель сама выбирает маршрут — используется автовыбор OpenRouter.",
-	"openrouter_route_save_failed": "Не удалось сохранить выбор маршрута OpenRouter."
+	"openrouter_route_save_failed": "Не удалось сохранить выбор маршрута OpenRouter.",
+	"quota_openrouter_key_remaining": "Остаток лимита ключа",
+	"quota_openrouter_key_unlimited": "Без лимита",
+	"quota_openrouter_key_unknown": "Неизвестен",
+	"quota_openrouter_key_cap": "Лимит {amount}",
+	"quota_openrouter_reset_daily": "Сброс ежедневно",
+	"quota_openrouter_reset_weekly": "Сброс еженедельно",
+	"quota_openrouter_reset_monthly": "Сброс ежемесячно",
+	"quota_openrouter_free_today": "Бесплатные сегодня",
+	"quota_openrouter_free_source_server": "Данные OpenRouter",
+	"quota_openrouter_free_server_value": "{used} / {limit}",
+	"quota_openrouter_free_remaining": "осталось {remaining}",
+	"quota_openrouter_free_source_local": "Попытки из VT (локально) · {day}",
+	"quota_openrouter_free_local_value": "{sent} отпр."
 }
