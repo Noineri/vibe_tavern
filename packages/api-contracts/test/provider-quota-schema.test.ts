@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  OPENROUTER_KEY_LIMIT_STATE,
   PROVIDER_BALANCE_KIND,
   PROVIDER_BALANCE_UNIT,
   PROVIDER_QUOTA_KIND,
@@ -7,12 +8,15 @@ import {
   PROVIDER_QUOTA_WINDOW_KIND,
   type BalanceProviderQuotaSnapshot,
   type NoProviderQuotaSnapshot,
+  type OpenRouterKeyQuota,
   type ProviderQuotaConfig,
   type WindowedProviderQuotaSnapshot,
 } from "@vibe-tavern/domain";
 import {
   canonicalDecimalSchema,
   canonicalUtcInstantSchema,
+  openRouterKeyMoneySchema,
+  openRouterKeyQuotaSchema,
   providerQuotaConfigSchema,
   providerQuotaSnapshotSchema,
 } from "../src/schemas/provider-quota-schema.js";
@@ -53,6 +57,30 @@ const OPENROUTER_SNAPSHOT = {
   balances: [
     { kind: "credits", unit: "credits", amount: "12.34", primary: true },
   ],
+} satisfies WindowedProviderQuotaSnapshot;
+
+const OPENROUTER_KEY_SNAPSHOT = {
+  kind: "windowed",
+  providerProfileId: "prov_3",
+  capabilityId: "openrouter",
+  capabilityVersion: 2,
+  observedAt: "2026-08-07T10:00:00.000Z",
+  windows: [
+    { kind: "spend_limit", label: "sk-or-v1-au7...890", usedPercent: 18.69, resetsAt: null },
+  ],
+  openRouterKey: {
+    spendLimit: {
+      state: OPENROUTER_KEY_LIMIT_STATE.limited,
+      remainingUsd: "406.54343450199997",
+      limitUsd: "500",
+      reset: "weekly",
+    },
+    freeModelDailyRequests: {
+      limit: 50,
+      used: 12,
+      remaining: 38,
+    },
+  },
 } satisfies WindowedProviderQuotaSnapshot;
 
 const MOONSHOT_SNAPSHOT = {
@@ -123,6 +151,38 @@ describe("providerQuotaSnapshotSchema round-trip", () => {
     const parsed = providerQuotaSnapshotSchema.parse(OPENROUTER_SNAPSHOT);
     expect(parsed).toEqual(OPENROUTER_SNAPSHOT);
     expect(OPENROUTER_SNAPSHOT.windows[0].resetsAt).toBeNull();
+  });
+
+  test("OpenRouter v2 snapshot preserves high-precision key remainder, zero, unlimited, exempt, and unknown states", () => {
+    expect(providerQuotaSnapshotSchema.parse(OPENROUTER_KEY_SNAPSHOT)).toEqual(OPENROUTER_KEY_SNAPSHOT);
+
+    const zeroRemaining = {
+      ...OPENROUTER_KEY_SNAPSHOT,
+      windows: [{ kind: "spend_limit", label: "Key limit", usedPercent: 100, resetsAt: null }],
+      openRouterKey: {
+        spendLimit: { state: "limited", remainingUsd: "0", limitUsd: "50", reset: null },
+        freeModelDailyRequests: { limit: 1000, used: 1004, remaining: 0 },
+      },
+    } satisfies WindowedProviderQuotaSnapshot;
+    expect(providerQuotaSnapshotSchema.parse(zeroRemaining)).toEqual(zeroRemaining);
+
+    const unlimited = {
+      ...OPENROUTER_KEY_SNAPSHOT,
+      windows: [],
+      openRouterKey: {
+        spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+      },
+    } satisfies WindowedProviderQuotaSnapshot;
+    expect(providerQuotaSnapshotSchema.parse(unlimited)).toEqual(unlimited);
+
+    const unknownCap = {
+      ...OPENROUTER_KEY_SNAPSHOT,
+      windows: [{ kind: "spend_limit", label: "Key limit", usedPercent: 20, resetsAt: null }],
+      openRouterKey: {
+        spendLimit: { state: "unknown", remainingUsd: null, limitUsd: "10", reset: "daily" },
+      },
+    } satisfies WindowedProviderQuotaSnapshot;
+    expect(providerQuotaSnapshotSchema.parse(unknownCap)).toEqual(unknownCap);
   });
 
   test("Moonshot balance snapshot parses to the domain type", () => {
@@ -216,6 +276,45 @@ describe("providerQuotaSnapshotSchema rejections", () => {
       };
       expect(providerQuotaSnapshotSchema.parse(candidate)).toEqual(candidate);
     }
+  });
+
+  test("rejects openRouterKey on non-OpenRouter capabilityId", () => {
+    expect(firstIssuePath({
+      ...ZAI_SNAPSHOT,
+      openRouterKey: OPENROUTER_KEY_SNAPSHOT.openRouterKey,
+    })).toBe("openRouterKey");
+  });
+
+  test("enforces openRouterKey decimal, unlimited/unknown nullness, and free-counter invariants", () => {
+    for (const valid of ["0", "406.54343450199997", "-12", "0.0000000001"]) {
+      expect(openRouterKeyMoneySchema.parse(valid)).toBe(valid);
+    }
+    for (const invalid of ["1e-7", "-0", "-0.00", "007.5", "1.", "", "12,5"]) {
+      expect(openRouterKeyMoneySchema.safeParse(invalid).success).toBe(false);
+    }
+
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "unlimited", remainingUsd: "0", limitUsd: null, reset: null },
+    }).success).toBe(false);
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: "50", reset: null },
+    }).success).toBe(false);
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "unknown", remainingUsd: "0", limitUsd: null, reset: null },
+    }).success).toBe(false);
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "limited", remainingUsd: "10", limitUsd: "0", reset: null },
+    }).success).toBe(false);
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+      freeModelDailyRequests: { limit: 50, used: -1, remaining: 51 },
+    }).success).toBe(false);
+    expect(openRouterKeyQuotaSchema.safeParse({
+      spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+      freeModelDailyRequests: { limit: 50.5, used: 1, remaining: 49 },
+    }).success).toBe(false);
+    const typed: OpenRouterKeyQuota = openRouterKeyQuotaSchema.parse(OPENROUTER_KEY_SNAPSHOT.openRouterKey);
+    expect(typed).toEqual(OPENROUTER_KEY_SNAPSHOT.openRouterKey);
   });
 });
 

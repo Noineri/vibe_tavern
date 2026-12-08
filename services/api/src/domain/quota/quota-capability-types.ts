@@ -15,6 +15,7 @@
 
 import {
 	PROVIDER_QUOTA_KIND,
+	type OpenRouterKeyQuota,
 	type ProviderBalanceAmount,
 	type ProviderQuotaKind,
 	type ProviderQuotaNoneReason,
@@ -68,7 +69,6 @@ export interface QuotaRequestResult {
 	readonly json: QuotaResponseJson;
 }
 
-/** What an adapter produces from a complete set of responses. */
 export interface QuotaNormalizedReading {
 	/**
 	 * Present for windowed adapters. MAY be empty — an OpenRouter key with no
@@ -76,6 +76,7 @@ export interface QuotaNormalizedReading {
 	 */
 	readonly windows?: readonly ProviderQuotaWindow[];
 	readonly balances?: readonly ProviderBalanceAmount[];
+	readonly openRouterKey?: OpenRouterKeyQuota;
 }
 
 /** The kinds an adapter can have. `none` is data, not an adapter. */

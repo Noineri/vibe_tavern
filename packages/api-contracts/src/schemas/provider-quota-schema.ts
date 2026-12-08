@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  OPENROUTER_KEY_LIMIT_STATE,
   PROVIDER_BALANCE_KIND,
   PROVIDER_BALANCE_UNIT,
   PROVIDER_QUOTA_KIND,
@@ -18,6 +19,7 @@ import {
 export const canonicalUtcInstantSchema = z.string().datetime({ offset: false, precision: 3 });
 
 const CANONICAL_DECIMAL = /^-?(0|[1-9]\d*)(\.\d{1,8})?$/;
+const OPENROUTER_SIGNED_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const NEGATIVE_ZERO = /^-0(\.0+)?$/;
 
 /**
@@ -33,6 +35,57 @@ export const canonicalDecimalSchema = z.string().refine(
   (value) => CANONICAL_DECIMAL.test(value) && !NEGATIVE_ZERO.test(value),
   { message: "Expected a canonical decimal string (no exponent, no padding, no -0, ≤8 fractional digits)" },
 );
+
+/** Signed plain decimal string for OpenRouter `/key` USD fields (supports high vendor precision). */
+export const openRouterKeyMoneySchema = z.string().refine(
+  (value) => OPENROUTER_SIGNED_DECIMAL.test(value) && !NEGATIVE_ZERO.test(value),
+  { message: "Expected a plain OpenRouter decimal string (no exponent, no padding, no -0)" },
+);
+
+const openRouterPositiveUsdSchema = z.string().refine(
+  (value) => OPENROUTER_SIGNED_DECIMAL.test(value) && !value.startsWith("-") && /[1-9]/.test(value),
+  { message: "Expected a positive plain OpenRouter decimal string" },
+);
+
+export const openRouterKeyLimitStateSchema = z.nativeEnum(OPENROUTER_KEY_LIMIT_STATE);
+
+const openRouterKeyLimitedSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.limited),
+  remainingUsd: openRouterKeyMoneySchema,
+  limitUsd: openRouterPositiveUsdSchema.nullable(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+const openRouterKeyUnlimitedSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.unlimited),
+  remainingUsd: z.null(),
+  limitUsd: z.null(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+const openRouterKeyUnknownSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.unknown),
+  remainingUsd: z.null(),
+  limitUsd: openRouterPositiveUsdSchema.nullable(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+export const openRouterKeySpendLimitSchema = z.discriminatedUnion("state", [
+  openRouterKeyLimitedSchema,
+  openRouterKeyUnlimitedSchema,
+  openRouterKeyUnknownSchema,
+]);
+
+export const openRouterFreeModelDailyRequestsSchema = z.object({
+  limit: z.number().int().min(0),
+  used: z.number().int().min(0),
+  remaining: z.number().int().min(0),
+}).strict();
+
+export const openRouterKeyQuotaSchema = z.object({
+  spendLimit: openRouterKeySpendLimitSchema,
+  freeModelDailyRequests: openRouterFreeModelDailyRequestsSchema.optional(),
+}).strict();
 
 export const providerQuotaWindowKindSchema = z.nativeEnum(PROVIDER_QUOTA_WINDOW_KIND);
 export const providerBalanceKindSchema = z.nativeEnum(PROVIDER_BALANCE_KIND);
@@ -63,6 +116,7 @@ const windowedSnapshotSchema = z.object({
   /** MAY be empty: an OpenRouter key with no spend cap has nothing to window. */
   windows: z.array(providerQuotaWindowSchema),
   balances: z.array(providerBalanceAmountSchema).min(1).optional(),
+  openRouterKey: openRouterKeyQuotaSchema.optional(),
 }).strict();
 
 const balanceSnapshotSchema = z.object({
@@ -128,6 +182,13 @@ export const providerQuotaSnapshotSchema = z
     if (snapshot.kind === PROVIDER_QUOTA_KIND.windowed) {
       checkWindows(snapshot.windows, ctx);
       if (snapshot.balances) checkBalances(snapshot.balances, ctx);
+      if (snapshot.openRouterKey && snapshot.capabilityId !== "openrouter") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["openRouterKey"],
+          message: `OpenRouter key facts are only valid for capabilityId "openrouter", got "${snapshot.capabilityId}"`,
+        });
+      }
       return;
     }
     if (snapshot.kind === PROVIDER_QUOTA_KIND.balance) {

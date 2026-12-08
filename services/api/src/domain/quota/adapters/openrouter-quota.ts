@@ -1,9 +1,13 @@
 /**
  * @module quota/adapters/openrouter
  *
- * OpenRouter — two requests:
- *   `GET {baseUrl}/key`     → the key's spend cap and spend so far
- *   `GET {baseUrl}/credits` → the account's remaining credits
+ * OpenRouter — polls `GET {baseUrl}/key` using the profile's inference API key.
+ *
+ * `/credits` requires a management key and fails with HTTP 403 for ordinary
+ * inference keys, so polling never requests or depends on `/credits`; if an
+ * independently authorized `/credits` result is ever passed into `normalize`,
+ * it remains distinctly labelled under account `credits` rather than conflated
+ * with the key's own spend cap (`spendLimit`).
  *
  * Classified WINDOWED rather than balance because the spend cap behaves like a
  * quota window in every way except one: it has no reset boundary, ever. That is
@@ -11,16 +15,21 @@
  * to hysteresis re-arming instead of reset detection.
  *
  * A key with no spend cap yields ZERO windows. That is a legitimate state, not
- * an error — the account simply has nothing to run out of, and the balance is
- * still reported.
+ * an error — `openRouterKey.spendLimit.state === "unlimited"` distinguishes an
+ * uncapped key from `$0` remaining and from an absent (`unknown`) cap.
  */
 
 import { z } from "zod";
 import {
+	OPENROUTER_KEY_LIMIT_STATE,
 	PROVIDER_BALANCE_KIND,
 	PROVIDER_BALANCE_UNIT,
 	PROVIDER_QUOTA_KIND,
 	PROVIDER_QUOTA_WINDOW_KIND,
+	normalizeOpenRouterMoney,
+	type OpenRouterFreeModelDailyRequests,
+	type OpenRouterKeyQuota,
+	type OpenRouterKeySpendLimit,
 	type ProviderQuotaWindow,
 } from "@vibe-tavern/domain";
 import type { QuotaCapabilityAdapter, QuotaRequestResult } from "../quota-capability-types.js";
@@ -49,6 +58,7 @@ const keySchema = z.object({
 		usage_weekly: numeric.nullable().optional(),
 		usage_monthly: numeric.nullable().optional(),
 		is_free_tier: z.boolean().optional(),
+		free_model_daily_requests: z.unknown().optional(),
 	}).passthrough(),
 }).passthrough();
 
@@ -65,6 +75,120 @@ function optionalNumber(value: string | number | null | undefined): number | nul
 	if (value === null || value === undefined) return null;
 	const parsed = toNumber(value);
 	return Number.isFinite(parsed) ? parsed : null;
+}
+
+function normalizeSignedOpenRouterUsd(value: string | number): string {
+	// Also parses finite strings through Number first only when rejecting non-finite;
+	// digits themselves are expanded directly without `.toFixed(8)` rounding.
+	let raw: string;
+	if (typeof value === "number") {
+		if (!Number.isFinite(value)) {
+			throw new QuotaNormalizationError(`Not a finite OpenRouter USD amount: ${value}`);
+		}
+		raw = String(value);
+	} else {
+		raw = value.trim();
+	}
+	const match = /^(-)?(?:(0|[1-9]\d*)(?:\.(\d+))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw);
+	if (!match) {
+		throw new QuotaNormalizationError(`Not an OpenRouter USD amount: ${JSON.stringify(value)}`);
+	}
+	const sign = match[1] ? "-" : "";
+	const whole = match[2] ?? "0";
+	const fraction = match[3] ?? match[4] ?? "";
+	const exponent = Number(match[5] ?? "0");
+	if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 1024) {
+		throw new QuotaNormalizationError(`OpenRouter USD exponent out of range: ${JSON.stringify(value)}`);
+	}
+	const digits = whole + fraction;
+	const point = whole.length + exponent;
+	const plain = point <= 0
+		? `0.${"0".repeat(-point)}${digits}`
+		: point >= digits.length
+			? digits + "0".repeat(point - digits.length)
+			: `${digits.slice(0, point)}.${digits.slice(point)}`;
+	const unsigned = normalizeOpenRouterMoney(plain.replace(/^0+(?=\d)/, ""));
+	return unsigned === "0" ? "0" : `${sign}${unsigned}`;
+}
+
+function normalizeLimitReset(reset: string | null | undefined): string | null {
+	if (typeof reset !== "string") return null;
+	const trimmed = reset.trim();
+	return trimmed.length > 0 ? trimmed.toLowerCase() : null;
+}
+
+function parseSpendLimit(data: OpenRouterKeyData): OpenRouterKeySpendLimit {
+	const reset = normalizeLimitReset(data.limit_reset);
+	const limitNum = optionalNumber(data.limit);
+	const limitUsd = limitNum !== null && limitNum > 0 && data.limit !== null && data.limit !== undefined
+		? normalizeSignedOpenRouterUsd(data.limit)
+		: null;
+
+	if (data.limit_remaining === undefined) {
+		return {
+			state: OPENROUTER_KEY_LIMIT_STATE.unknown,
+			remainingUsd: null,
+			limitUsd,
+			reset,
+		};
+	}
+
+	if (data.limit_remaining === null) {
+		// Only a key whose cap is explicitly null or non-positive is confirmed uncapped;
+		// a positive `limit` paired with `limit_remaining: null` stays unknown rather than unlimited.
+		if (data.limit === null || (limitNum !== null && limitNum <= 0)) {
+			return {
+				state: OPENROUTER_KEY_LIMIT_STATE.unlimited,
+				remainingUsd: null,
+				limitUsd: null,
+				reset,
+			};
+		}
+		return {
+			state: OPENROUTER_KEY_LIMIT_STATE.unknown,
+			remainingUsd: null,
+			limitUsd,
+			reset,
+		};
+	}
+
+	return {
+		state: OPENROUTER_KEY_LIMIT_STATE.limited,
+		remainingUsd: normalizeSignedOpenRouterUsd(data.limit_remaining),
+		limitUsd,
+		reset,
+	};
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseFreeModelDailyRequests(raw: unknown): OpenRouterFreeModelDailyRequests | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const record = raw as Record<string, unknown>;
+	if (
+		!isNonNegativeSafeInteger(record.limit)
+		|| !isNonNegativeSafeInteger(record.used)
+		|| !isNonNegativeSafeInteger(record.remaining)
+	) {
+		return undefined;
+	}
+	// Exempt accounts and BYOK traffic can report `used > limit` while `remaining === 0`;
+	// preserve the exact server counters without enforcing `used <= limit`.
+	return {
+		limit: record.limit,
+		used: record.used,
+		remaining: record.remaining,
+	};
+}
+
+function parseOpenRouterKeyQuota(data: OpenRouterKeyData): OpenRouterKeyQuota {
+	const freeModelDailyRequests = parseFreeModelDailyRequests(data.free_model_daily_requests);
+	return {
+		spendLimit: parseSpendLimit(data),
+		...(freeModelDailyRequests ? { freeModelDailyRequests } : {}),
+	};
 }
 
 /**
@@ -99,7 +223,7 @@ function keyUsedPercent(data: OpenRouterKeyData): number | null {
 
 export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 	id: "openrouter",
-	version: 1,
+	version: 2,
 	kind: PROVIDER_QUOTA_KIND.windowed,
 	presetIds: ["openrouter"],
 	endpointOrigins: ["https://openrouter.ai"],
@@ -112,7 +236,6 @@ export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 		const headers = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
 		return [
 			assertAllowedOrigin({ id: KEY_REQUEST, url: `${base}/key`, method: "GET", headers }, this.allowedRequestOrigins),
-			assertAllowedOrigin({ id: CREDITS_REQUEST, url: `${base}/credits`, method: "GET", headers }, this.allowedRequestOrigins),
 		];
 	},
 
@@ -131,9 +254,10 @@ export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 				resetsAt: null,
 			});
 		}
+		const openRouterKey = parseOpenRouterKeyQuota(key.data);
 
 		const creditsResult = results.find((entry) => entry.spec.id === CREDITS_REQUEST);
-		if (!creditsResult) return { windows };
+		if (!creditsResult) return { windows, openRouterKey };
 
 		const credits = creditsSchema.parse(creditsResult.json);
 		// Clamped at zero like CodexBar's `balance`: a negative "remaining credits"
@@ -141,6 +265,7 @@ export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 		const remaining = Math.max(0, toNumber(credits.data.total_credits) - toNumber(credits.data.total_usage));
 		return {
 			windows,
+			openRouterKey,
 			balances: [{
 				kind: PROVIDER_BALANCE_KIND.credits,
 				unit: PROVIDER_BALANCE_UNIT.credits,
