@@ -22,11 +22,19 @@ import type { ProviderQuotaCapabilityRecord, ProviderQuotaRecord } from "@vibe-t
 import {
 	PROVIDER_QUOTA_EVENT_NAME,
 	PROVIDER_QUOTA_KIND,
+	type OpenRouterFreeModelDailyRequests,
 	type ProviderQuotaConfig,
 	type ProviderQuotaEvent,
+	type StoredProviderProfileRecord,
+	type WindowedProviderQuotaSnapshot,
 } from "@vibe-tavern/domain";
-import { defaultQuotaConfigForKind, type QuotaStore } from "@vibe-tavern/db";
+import {
+	defaultQuotaConfigForKind,
+	type OpenRouterRequestStore,
+	type QuotaStore,
+} from "@vibe-tavern/db";
 import type { FeatureDeps, FeatureModule } from "../../shared/feature-module.js";
+import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
 import { notFound, validation } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
@@ -38,6 +46,8 @@ export interface QuotaFeatureDeps {
 	readonly quota: QuotaStore;
 	readonly profiles: ProviderProfileService;
 	readonly quotaService: QuotaService;
+	readonly openRouterRequests?: Pick<OpenRouterRequestStore, "countFreeAttempts">;
+	readonly now?: () => Date;
 }
 
 export function createQuotaFeature(deps: QuotaFeatureDeps): FeatureModule {
@@ -150,13 +160,39 @@ async function resolveProfileCapability(deps: QuotaFeatureDeps, providerProfileI
 	return { profile, capability: resolveQuotaAdapter(profile.providerPreset, profile.endpoint) };
 }
 
+function keyRevisionOf(profile: StoredProviderProfileRecord): string | undefined {
+	return "keyRevision" in profile && typeof profile.keyRevision === "string" && profile.keyRevision.length > 0
+		? profile.keyRevision
+		: undefined;
+}
+
+function isValidDailyCounter(
+	value: OpenRouterFreeModelDailyRequests | undefined,
+): value is OpenRouterFreeModelDailyRequests {
+	return value !== undefined
+		&& Number.isInteger(value.limit) && value.limit >= 0
+		&& Number.isInteger(value.used) && value.used >= 0
+		&& Number.isInteger(value.remaining) && value.remaining >= 0;
+}
+
+function stripDailyCounter(snapshot: WindowedProviderQuotaSnapshot): WindowedProviderQuotaSnapshot {
+	if (!snapshot.openRouterKey || snapshot.openRouterKey.freeModelDailyRequests === undefined) {
+		return snapshot;
+	}
+	const { freeModelDailyRequests: _stale, ...restKey } = snapshot.openRouterKey;
+	return {
+		...snapshot,
+		openRouterKey: restKey,
+	};
+}
+
 /**
  * Current state for one profile. A profile with no persisted row reports its
  * capability kind's defaults rather than 404 — "not configured yet" is a normal
  * state, and the client needs the shape to render against.
  */
 async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Promise<ProviderQuotaRecord> {
-	const { capability } = await resolveProfileCapability(deps, providerProfileId);
+	const { profile, capability } = await resolveProfileCapability(deps, providerProfileId);
 	const settings = await deps.quota.getSettings(providerProfileId);
 	const stored = await deps.quota.getSnapshot(providerProfileId);
 
@@ -166,11 +202,59 @@ async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Pro
 		? settings.config
 		: defaultQuotaConfigForKind(capability.kind);
 
+	const currentRevision = keyRevisionOf(profile);
+	const storedRevision = stored?.transitionState?.keyRevision;
+	const revisionMismatch = Boolean(
+		storedRevision !== undefined
+		&& currentRevision !== undefined
+		&& storedRevision !== currentRevision,
+	);
+
+	const baseSnapshot = revisionMismatch ? null : (stored?.snapshot ?? null);
+	const lastError = revisionMismatch ? null : (stored?.lastError ?? null);
+	const updatedAt = revisionMismatch ? null : (stored?.updatedAt ?? null);
+
+	if (!isPollableCapability(capability) || capability.id !== "openrouter" || !isOfficialOpenRouterApiBaseUrl(profile.endpoint)) {
+		return {
+			providerProfileId,
+			config,
+			snapshot: baseSnapshot,
+			lastError,
+			updatedAt,
+		};
+	}
+
+	const utcDay = (deps.now?.() ?? new Date()).toISOString().slice(0, 10);
+	const sameRevision = currentRevision === undefined
+		? storedRevision === undefined
+		: storedRevision === currentRevision;
+	const openRouterSnapshot =
+		baseSnapshot?.kind === PROVIDER_QUOTA_KIND.windowed && baseSnapshot.capabilityId === "openrouter"
+			? baseSnapshot
+			: null;
+	const hasCurrentDailyCounter = Boolean(
+		openRouterSnapshot
+		&& sameRevision
+		&& openRouterSnapshot.observedAt.slice(0, 10) === utcDay
+		&& isValidDailyCounter(openRouterSnapshot.openRouterKey?.freeModelDailyRequests),
+	);
+	const snapshot = openRouterSnapshot && !hasCurrentDailyCounter
+		? stripDailyCounter(openRouterSnapshot)
+		: baseSnapshot;
+	const openRouterFreeAttempts =
+		!hasCurrentDailyCounter && deps.openRouterRequests && currentRevision !== undefined
+			? {
+					utcDay,
+					sentCount: deps.openRouterRequests.countFreeAttempts(providerProfileId, currentRevision, utcDay),
+				}
+			: undefined;
+
 	return {
 		providerProfileId,
 		config,
-		snapshot: stored?.snapshot ?? null,
-		lastError: stored?.lastError ?? null,
-		updatedAt: stored?.updatedAt ?? null,
+		snapshot,
+		lastError,
+		updatedAt,
+		...(openRouterFreeAttempts !== undefined ? { openRouterFreeAttempts } : {}),
 	};
 }

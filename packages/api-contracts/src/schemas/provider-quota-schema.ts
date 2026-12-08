@@ -8,6 +8,7 @@ import {
   PROVIDER_QUOTA_WINDOW_KIND,
   QUOTA_POLL_INTERVAL_MINUTES_MAX,
   QUOTA_POLL_INTERVAL_MINUTES_MIN,
+  normalizeOpenRouterMoney,
 } from "@vibe-tavern/domain";
 
 /**
@@ -231,3 +232,95 @@ export const providerQuotaConfigSchema = z.discriminatedUnion("kind", [
 
 /** Body of `PUT /api/providers/:providerId/quota-config`. */
 export const updateProviderQuotaConfigSchema = providerQuotaConfigSchema;
+
+// ─── OpenRouter fallback & chat quota read models ───────────────────────────
+
+/** Canonical UTC calendar date (`YYYY-MM-DD`). */
+export const utcDaySchema = z.string().regex(
+  /^\d{4}-\d{2}-\d{2}$/,
+  "Expected UTC day in YYYY-MM-DD format",
+).refine(
+  (value) => {
+    const parsed = Date.parse(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+  },
+  "Expected a valid calendar date in YYYY-MM-DD format",
+);
+
+/** Non-negative canonical OpenRouter USD amount string (arbitrary precision, no trailing fraction zeroes). */
+export const openRouterNonNegativeUsdSchema = z.string().refine(
+  (value) => {
+    try {
+      return normalizeOpenRouterMoney(value) === value;
+    } catch {
+      return false;
+    }
+  },
+  { message: "Expected a canonical non-negative OpenRouter decimal string (no trailing fraction zeroes, no exponent, no -0)" },
+);
+
+/**
+ * Fallback local count of VT `:free` / `openrouter/free` / free-catalogue
+ * requests sent for the current key revision and UTC day when no current valid
+ * OpenRouter `/key` daily counter is reported.
+ */
+export const openRouterLocalFreeAttemptsSchema = z.object({
+  utcDay: utcDaySchema,
+  sentCount: z.number().int().min(0),
+}).strict();
+
+export type OpenRouterLocalFreeAttempts = z.infer<typeof openRouterLocalFreeAttemptsSchema>;
+
+export const chatOpenRouterSpendSummarySchema = z.object({
+  requestCount: z.number().int().min(0),
+  knownCount: z.number().int().min(0),
+  unknownCount: z.number().int().min(0),
+  knownCostUsd: openRouterNonNegativeUsdSchema,
+}).strict().superRefine((summary, ctx) => {
+  if (summary.knownCount + summary.unknownCount !== summary.requestCount) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["requestCount"],
+      message: "requestCount must equal knownCount + unknownCount",
+    });
+  }
+});
+
+export type ChatOpenRouterSpendSummary = z.infer<typeof chatOpenRouterSpendSummarySchema>;
+
+export const chatOpenRouterLastReplySchema = z.object({
+  requestId: z.string().min(1),
+  providerProfileId: z.string().min(1),
+  sentAt: canonicalUtcInstantSchema,
+  firstResponseAt: canonicalUtcInstantSchema.nullable(),
+  generationId: z.string().min(1).nullable(),
+  provider: z.string().min(1).nullable(),
+  serviceTier: z.string().min(1).nullable(),
+  endpointTag: z.string().min(1).nullable(),
+  costUsd: openRouterNonNegativeUsdSchema.nullable(),
+  inputTokens: z.number().int().min(0).nullable(),
+  cacheReadTokens: z.number().int().min(0).nullable(),
+  cacheWriteTokens: z.number().int().min(0).nullable(),
+  pinMismatch: z.boolean(),
+}).strict();
+
+export type ChatOpenRouterLastReply = z.infer<typeof chatOpenRouterLastReplySchema>;
+
+export const chatOpenRouterQuotaQuerySchema = z.object({
+  branchId: z.string().min(1).optional(),
+}).strict();
+
+export type ChatOpenRouterQuotaQuery = z.infer<typeof chatOpenRouterQuotaQuerySchema>;
+
+export const chatOpenRouterQuotaRecordSchema = z.object({
+  chatId: z.string().min(1),
+  branchId: z.string().min(1),
+  totals: chatOpenRouterSpendSummarySchema,
+  byPurpose: z.object({
+    chat: chatOpenRouterSpendSummarySchema,
+    warm: chatOpenRouterSpendSummarySchema,
+  }).strict(),
+  lastReply: chatOpenRouterLastReplySchema.nullable(),
+}).strict();
+
+export type ChatOpenRouterQuotaRecord = z.infer<typeof chatOpenRouterQuotaRecordSchema>;

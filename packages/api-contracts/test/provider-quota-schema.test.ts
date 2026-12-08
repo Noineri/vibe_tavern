@@ -13,13 +13,19 @@ import {
   type WindowedProviderQuotaSnapshot,
 } from "@vibe-tavern/domain";
 import {
-  canonicalDecimalSchema,
-  canonicalUtcInstantSchema,
   openRouterKeyMoneySchema,
   openRouterKeyQuotaSchema,
+} from "../src/schemas/provider-quota-schema.js";
+import {
+  canonicalDecimalSchema,
+  canonicalUtcInstantSchema,
+  chatOpenRouterQuotaQuerySchema,
+  chatOpenRouterQuotaRecordSchema,
+  openRouterLocalFreeAttemptsSchema,
+  openRouterNonNegativeUsdSchema,
   providerQuotaConfigSchema,
   providerQuotaSnapshotSchema,
-} from "../src/schemas/provider-quota-schema.js";
+} from "../src/index.js";
 
 // Derived from the verified vendor shapes (Z.AI monitor quota, Kimi /usages).
 const ZAI_SNAPSHOT = {
@@ -377,5 +383,62 @@ describe("providerQuotaConfigSchema", () => {
         [key]: "https://evil.example",
       }).success).toBe(false);
     }
+  });
+});
+
+describe("OpenRouter key fallback and chat quota schemas", () => {
+  test("validates UTC day and non-negative canonical USD strings", () => {
+    const attempts = openRouterLocalFreeAttemptsSchema.parse({ utcDay: "2026-12-08", sentCount: 4 });
+    expect(attempts).toEqual({ utcDay: "2026-12-08", sentCount: 4 });
+    expect(openRouterLocalFreeAttemptsSchema.safeParse({ utcDay: "2026-02-30", sentCount: 1 }).success).toBe(false);
+    expect(openRouterLocalFreeAttemptsSchema.safeParse({ utcDay: "2026-12-08", sentCount: -1 }).success).toBe(false);
+    expect(openRouterLocalFreeAttemptsSchema.safeParse({ utcDay: "2026-12-08", sentCount: 1, keyRevision: "rev_secret" }).success).toBe(false);
+
+    for (const valid of ["0", "0.0000000416666666666667", "12.5"]) {
+      expect(openRouterNonNegativeUsdSchema.parse(valid)).toBe(valid);
+    }
+    for (const invalid of ["-1", "-0", "0.50", "1e-7", "007", "1."]) {
+      expect(openRouterNonNegativeUsdSchema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
+  test("validates chatOpenRouterQuotaRecordSchema and enforces count arithmetic and strict keys", () => {
+    const valid = {
+      chatId: "chat_1",
+      branchId: "brnch_1",
+      totals: { requestCount: 3, knownCount: 2, unknownCount: 1, knownCostUsd: "0.0000000416666666666667" },
+      byPurpose: {
+        chat: { requestCount: 2, knownCount: 1, unknownCount: 1, knownCostUsd: "0.0000000416666666666667" },
+        warm: { requestCount: 1, knownCount: 1, unknownCount: 0, knownCostUsd: "0" },
+      },
+      lastReply: {
+        requestId: "req_1",
+        providerProfileId: "prov_1",
+        sentAt: "2026-12-08T10:00:00.000Z",
+        firstResponseAt: "2026-12-08T10:00:01.000Z",
+        generationId: "gen_1",
+        provider: "Anthropic",
+        serviceTier: "default",
+        endpointTag: null,
+        costUsd: null,
+        inputTokens: 100,
+        cacheReadTokens: 40,
+        cacheWriteTokens: 0,
+        pinMismatch: false,
+      },
+    };
+    expect(chatOpenRouterQuotaRecordSchema.parse(valid)).toEqual(valid);
+    expect(chatOpenRouterQuotaQuerySchema.parse({ branchId: "brnch_1" })).toEqual({ branchId: "brnch_1" });
+    expect(chatOpenRouterQuotaQuerySchema.safeParse({ branchId: "" }).success).toBe(false);
+
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({
+      ...valid,
+      totals: { requestCount: 2, knownCount: 2, unknownCount: 1, knownCostUsd: "0" },
+    }).success).toBe(false);
+
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({
+      ...valid,
+      lastReply: { ...valid.lastReply, keyRevision: "rev_1" },
+    }).success).toBe(false);
   });
 });

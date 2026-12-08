@@ -246,6 +246,7 @@ describe("quota resync on provider profile lifecycle", () => {
 	}
 
 	test("OpenRouter regular key polls only /key, preserves transitions, and never leaks keyRevision to HTTP", async () => {
+		jest.setSystemTime(Date.parse("2026-12-08T10:00:00.000Z"));
 		const orProfileId = await setupIsolatedOpenRouterProfile("OpenRouter", "sk-or-v1-first");
 
 		const seenUrls: string[] = [];

@@ -31,7 +31,14 @@ export type ChatNotification =
   | { readonly chatId: string; readonly kind: "summary.generated"; readonly summaryId: string; readonly label: string; readonly source?: "manual" }
   | { readonly chatId: string; readonly kind: "summary.failed"; readonly source?: "manual" }
   | { readonly chatId: string; readonly kind: "summary.cancelled"; readonly source: "manual" }
-  | { readonly chatId: string; readonly kind: "queue.updated" };
+  | { readonly chatId: string; readonly kind: "queue.updated" }
+  | {
+      readonly chatId: string;
+      readonly kind: "openrouter.quota.updated";
+      readonly providerProfileId?: string;
+      readonly branchId?: string | null;
+      readonly purpose?: string;
+    };
 
 /**
  * Augment the core EventMap with the notification event. Relative module path
