@@ -1030,6 +1030,13 @@
       "when": 1796677095018,
       "tag": "0146_cynical_crusher_hogan",
       "breakpoints": true
+    },
+    {
+      "idx": 147,
+      "version": "6",
+      "when": 1796755998721,
+      "tag": "0147_chubby_madrox",
+      "breakpoints": true
     }
   ]
 }

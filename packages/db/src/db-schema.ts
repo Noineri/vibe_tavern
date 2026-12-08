@@ -2527,3 +2527,29 @@ export const tokenCounts = sqliteTable('token_counts', {
 }, (table) => ({
   pk: primaryKey({ columns: [table.textHash, table.tokenizer] }),
 }));
+
+// OpenRouter dispatch facts are independent of messages and diagnostic traces.
+export const openRouterRequests = sqliteTable('openrouter_requests', {
+  requestId: text('request_id').primaryKey(),
+  providerProfileId: text('provider_profile_id').notNull(),
+  keyRevision: text('key_revision').notNull(),
+  chatId: text('chat_id').references(() => chats.id),
+  branchId: text('branch_id').references(() => chatBranches.id, { onDelete: 'set null' }),
+  purpose: text('purpose').notNull(),
+  sentAt: text('sent_at').notNull(),
+  freeAttempt: integer('free_attempt', { mode: 'boolean' }).notNull(),
+  generationId: text('generation_id'),
+  provider: text('provider'),
+  serviceTier: text('service_tier'),
+  endpointTag: text('endpoint_tag'),
+  cost: text('cost'),
+  inputTokens: integer('input_tokens'),
+  cacheReadTokens: integer('cache_read_tokens'),
+  cacheWriteTokens: integer('cache_write_tokens'),
+  firstResponseAt: integer('first_response_at'),
+  pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
+}, (table) => ({
+  generationIdIdx: uniqueIndex('idx_openrouter_requests_generation_id').on(table.generationId),
+  chatIdIdx: index('idx_openrouter_requests_chat_id').on(table.chatId),
+  freeAttemptsIdx: index('idx_openrouter_requests_free_attempts').on(table.providerProfileId, table.keyRevision, table.sentAt),
+}));
