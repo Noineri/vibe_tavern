@@ -1,10 +1,18 @@
-import { GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_TYPE, normalizeProviderType } from "@vibe-tavern/domain";
-import { OPENROUTER_ENDPOINTS_REFRESH, type OpenRouterEndpointsStatus } from "./openrouter-endpoints-mirror.js";
-import { isOpenRouterEndpoint, normalizeOpenAiCompatibleBaseUrl, tryParseUrl } from "./provider-transport.js";
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_TYPE, normalizeProviderType, resolveProviderAuthorization, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { getOpenRouterEndpointsMirror, refreshOpenRouterEndpoints } from "./openrouter-endpoints-lookup.js";
+import { OPENROUTER_ENDPOINTS_REFRESH, type OpenRouterEndpointsMirror, type OpenRouterEndpointsStatus } from "./openrouter-endpoints-mirror.js";
+import type { ProviderFetch } from "./provider-fetch-factory.js";
+import {
+  OPENROUTER_PIN_CATALOG_NOT_READY_ERROR,
+  OPENROUTER_PIN_UNAVAILABLE_ERROR,
+  isOfficialOpenRouterApiBaseUrl,
+  isOpenRouterEndpoint,
+  type OpenRouterPinWire,
+} from "./provider-transport.js";
 
 export type OpenRouterRoutingResult =
   | { kind: "auto" }
-  | { kind: "pin"; wire: { model: string; provider: { only: [string]; allow_fallbacks: false }; service_tier: "default" | "flex" | "priority" | "ultrafast" } }
+  | { kind: "pin"; wire: OpenRouterPinWire }
   | { kind: "unavailable"; reason: "unsupported-connection" | "unverified-catalog" | "unsupported-model" | "unknown-tag" | "unsupported-tier" | "ambiguous-selector"; action: "refresh-reselect-or-auto" };
 
 /**
@@ -25,9 +33,7 @@ const unavailable = (reason: Extract<OpenRouterRoutingResult, { kind: "unavailab
 
 function supportedConnection(connection: OpenRouterRoutingInput["connection"]): boolean {
   if (!connection) return false;
-  const url = tryParseUrl(normalizeOpenAiCompatibleBaseUrl(connection.endpoint));
-  return isOpenRouterEndpoint(connection.endpoint) && !!url && url.protocol === "https:" && url.hostname === "openrouter.ai"
-    && !url.port && !url.username && !url.password && !url.search && !url.hash && url.pathname === "/api/v1"
+  return isOfficialOpenRouterApiBaseUrl(connection.endpoint)
     && normalizeProviderType(connection.providerPreset) === PROVIDER_TYPE.openaiCompat
     && connection.generationMode === GENERATION_MODE.chat && connection.authKind === PROVIDER_AUTH_KIND.apiKey;
 }
@@ -69,4 +75,51 @@ export function resolveOpenRouterRouting(input: OpenRouterRoutingInput): OpenRou
       || row.serviceTier === "priority" && ["priority", "fast", "turbo", "highspeed", "prime"].includes(ending ?? ""));
   })) return unavailable("ambiguous-selector");
   return { kind: "pin", wire: { model: input.model, provider: { only: [selected.tag], allow_fallbacks: false }, service_tier: tier === null ? "default" : tier } };
+}
+
+export type OpenRouterProfilePinResult =
+  | { kind: "auto" }
+  | { kind: "pin"; wire: OpenRouterPinWire }
+  | { kind: "unavailable"; error: string };
+
+export interface ResolveOpenRouterProfilePinInput {
+  profile: Pick<StoredProviderProfileWithAuthorization, "endpoint" | "providerPreset" | "generationMode" | "authorization" | "openRouterModelPreferences">;
+  model: string;
+  transport?: string;
+  mirror?: OpenRouterEndpointsMirror;
+  fetch?: ProviderFetch;
+  signal?: AbortSignal;
+}
+
+/** Resolve and verify an OpenRouter pin for a saved profile and model against a current mirror refresh. */
+export async function resolveOpenRouterProfilePin(
+  input: ResolveOpenRouterProfilePinInput,
+): Promise<OpenRouterProfilePinResult> {
+  if (!isOpenRouterEndpoint(input.profile.endpoint)) return { kind: "auto" };
+  const tag = input.profile.openRouterModelPreferences?.[input.model]?.routeTag;
+  if (tag == null) return { kind: "auto" };
+  const connection = {
+    endpoint: input.profile.endpoint,
+    providerPreset: input.profile.providerPreset,
+    generationMode: input.profile.generationMode,
+    authKind: resolveProviderAuthorization(input.profile.authorization).authKind,
+  };
+  const preflight = resolveOpenRouterRouting({ model: input.model, tag, connection });
+  if (
+    preflight.kind !== "unavailable"
+    || preflight.reason !== "unverified-catalog"
+    || (input.transport ?? COAUTHOR_TRANSPORT.chatCompletions) !== COAUTHOR_TRANSPORT.chatCompletions
+  ) {
+    return { kind: "unavailable", error: OPENROUTER_PIN_UNAVAILABLE_ERROR };
+  }
+  const mirror = input.mirror ?? getOpenRouterEndpointsMirror();
+  if (!mirror) {
+    return { kind: "unavailable", error: OPENROUTER_PIN_CATALOG_NOT_READY_ERROR };
+  }
+  const refresh = await refreshOpenRouterEndpoints(mirror, input.model, input.fetch, input.signal);
+  const result = resolveOpenRouterRouting({ model: input.model, tag, connection, refresh });
+  if (result.kind !== "pin") {
+    return { kind: "unavailable", error: OPENROUTER_PIN_UNAVAILABLE_ERROR };
+  }
+  return { kind: "pin", wire: result.wire };
 }

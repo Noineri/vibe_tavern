@@ -1,6 +1,7 @@
 import type { OpenRouterEndpointsLookup, OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
 import { OpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-mirror.js";
 import { refreshOpenRouterEndpoints } from "../../domain/providers/openrouter-endpoints-lookup.js";
+import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
 import type { ClientProviderProfileRecord } from "../../runtime/session/session-runtime-dto.js";
 import { notFound } from "../../shared/errors.js";
@@ -295,6 +296,16 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	testProviderChatByProfile = async (providerProfileId: string, model: string, transport?: CoauthorTransport) => {
 		const profile = await this.getRequiredStoredProfile(providerProfileId);
 		const fetch = await resolveProviderFetchForProfile(profile);
+		const routing = await resolveOpenRouterProfilePin({
+			profile,
+			model,
+			transport,
+			mirror: this.endpointsMirror,
+			fetch,
+		});
+		if (routing.kind === "unavailable") {
+			return { success: false, error: routing.error };
+		}
 		const authorization = resolveProviderAuthorization(profile.authorization);
 		if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
 			// SO-35: the provider test chat runs through the actual selected
@@ -320,6 +331,7 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 				apiKey: profile.apiKey ?? "",
 				model,
 				providerType: profile.providerPreset,
+				...(routing.kind === "pin" ? { openRouterPin: routing.wire } : {}),
 				...(fetch ? { fetch } : {}),
 			});
 		}

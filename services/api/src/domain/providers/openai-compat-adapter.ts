@@ -18,6 +18,8 @@ import {
 	PROBE_TIMEOUT_MS,
 	MODEL_LIST_TIMEOUT_MS,
 	TEST_CHAT_TIMEOUT_MS,
+	OPENROUTER_PIN_UNAVAILABLE_ERROR,
+	isValidOpenRouterPinWireForRequest,
 	normalizeOpenAiCompatibleBaseUrl,
 	buildHeaders,
 	tryParseUrl,
@@ -76,6 +78,9 @@ export async function testOpenAiCompatChat(input: ProviderConnectionInput): Prom
 	if (!baseUrl)
 		return { success: false, error: "Provider endpoint is required." };
 	if (!input.model) return { success: false, error: "Model is required." };
+	if (input.openRouterPin && !isValidOpenRouterPinWireForRequest(baseUrl, input.model, input.openRouterPin)) {
+		return { success: false, error: OPENROUTER_PIN_UNAVAILABLE_ERROR };
+	}
 
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), TEST_CHAT_TIMEOUT_MS);
@@ -90,6 +95,15 @@ export async function testOpenAiCompatChat(input: ProviderConnectionInput): Prom
 				messages: [{ role: "user", content: "Hi" }],
 				max_tokens: 64,
 				stream: false,
+				...(input.openRouterPin
+					? {
+						provider: {
+							only: [...input.openRouterPin.provider.only] as [string],
+							allow_fallbacks: false as const,
+						},
+						service_tier: input.openRouterPin.service_tier,
+					}
+					: {}),
 			}),
 			signal: controller.signal,
 		});

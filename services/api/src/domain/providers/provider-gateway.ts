@@ -15,10 +15,13 @@
  * Refactor plan: `CODE_REVIEW_REFACTOR_PLAN.md` §5.3.2.
  */
 
-import { normalizeProviderType } from "@vibe-tavern/domain";
+import { normalizeProviderType, PROVIDER_TYPE } from "@vibe-tavern/domain";
 import { resolveProtocol } from "./protocol-registry.js";
 import {
+	OPENROUTER_PIN_UNAVAILABLE_ERROR,
+	isValidOpenRouterPinWireForRequest,
 	normalizeOpenAiCompatibleBaseUrl,
+	type OpenRouterPinWire,
 	type ProviderConnectionInput,
 	type ProviderModelOption,
 	type ProviderModelPricing,
@@ -31,6 +34,7 @@ import type { ProviderFetch } from "./provider-fetch-factory.js";
 // here). The definitions live in provider-transport.ts.
 export {
 	normalizeOpenAiCompatibleBaseUrl,
+	type OpenRouterPinWire,
 	type ProviderConnectionInput,
 	type ProviderModelOption,
 	type ProviderModelPricing,
@@ -62,6 +66,9 @@ export async function testProviderChat(
 	input: ProviderConnectionInput & { providerType?: string },
 ): Promise<TestChatResult> {
 	const type = normalizeProviderType(input.providerType ?? "openai_compat");
+	if (input.openRouterPin && (type !== PROVIDER_TYPE.openaiCompat || !isValidOpenRouterPinWireForRequest(input.baseUrl, input.model, input.openRouterPin))) {
+		return { success: false, error: OPENROUTER_PIN_UNAVAILABLE_ERROR };
+	}
 	return resolveProtocol(type).testChat(input);
 }
 
