@@ -1,5 +1,6 @@
 import type { OpenRouterEndpointsLookup, OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
 import { OpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-mirror.js";
+import { refreshOpenRouterEndpoints } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
 import type { ClientProviderProfileRecord } from "../../runtime/session/session-runtime-dto.js";
 import { notFound } from "../../shared/errors.js";
@@ -84,13 +85,7 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 		const previous = this.endpointAttempts.get(body.modelId);
 		if (previous !== undefined && now - previous < 2_000) return mirror.getStatus(body.modelId);
 		this.endpointAttempts.set(body.modelId, now);
-		const [author, slug] = body.modelId.split("/");
-		const url = `https://openrouter.ai/api/v1/models/${encodeURIComponent(author!)}/${encodeURIComponent(slug!)}/endpoints`;
-		return mirror.refresh(body.modelId, async (signal) => {
-			const response = await (transport ?? fetch)(url, { signal, redirect: "error" });
-			if (!response.ok) throw new Error("Endpoint lookup failed.");
-			return response.json();
-		});
+		return refreshOpenRouterEndpoints(mirror, body.modelId, transport);
 	};
 
 	listProviderProfiles = () => this.providerProfileService.listProviderProfiles();

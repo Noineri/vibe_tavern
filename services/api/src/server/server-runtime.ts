@@ -26,6 +26,7 @@ import { MobileAccessService } from "../domain/mobile-access/mobile-access-servi
 import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
 import { OpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-mirror.js";
+import { setOpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-lookup.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
 import { ModelOracleService } from "../domain/providers/model-oracle-service.js";
@@ -272,6 +273,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Pre-bind direct/inherit callers preserve existing behavior; explicit proxy
 	// intent fails closed until the live store-backed factory is available.
 	setProviderFetchFactory(createProviderFetchFactory(stores.proxies));
+	const endpointsMirror = new OpenRouterEndpointsMirror(config.dataDir);
+	setOpenRouterEndpointsMirror(endpointsMirror);
 	console.log(`${tag} Provider proxy transport bound.`);
 
 	// Services
@@ -444,7 +447,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync,
 		config.dataDir,
 		providerOAuthApi,
-		new OpenRouterEndpointsMirror(config.dataDir),
+		endpointsMirror,
 	);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));

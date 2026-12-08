@@ -57,6 +57,7 @@ export interface StreamStartInput extends LiveChatMediaInput {
   chatId: string;
   profile: StoredProviderProfileRecord;
   model: string;
+  rpRouting?: boolean;
   transport?: CoauthorTransport;
   signal?: AbortSignal;
   prefill?: string;
@@ -268,7 +269,7 @@ export async function runContinueFallback<TSnapshot extends FallbackVariantSnaps
     withTokenContext: <T>(provider: { profile: StoredProviderProfileRecord; model: string }, fn: () => Promise<T>) => Promise<T>;
   },
   input: ContinueFallbackAttemptInput,
-  provider: { profile: StoredProviderProfileRecord; model: string },
+  provider: { profile: StoredProviderProfileRecord; model: string; rpRouting?: boolean },
   reason: ContinueFallbackReason,
 ): Promise<{
   promptMessageCount: number;
@@ -290,6 +291,7 @@ export async function runContinueFallback<TSnapshot extends FallbackVariantSnaps
     result = await deps.executeNonstreaming({
       profile: provider.profile,
       model: provider.model,
+      ...(provider.rpRouting ? { rpRouting: true } : {}),
       transport: input.transport,
       prompt,
       signal: input.signal,
@@ -331,7 +333,7 @@ export async function* runContinueFallbackStream<TSnapshot extends FallbackVaria
     withTokenContext: <T>(provider: { profile: StoredProviderProfileRecord; model: string }, fn: () => Promise<T>) => Promise<T>;
   },
   input: ContinueFallbackAttemptInput,
-  provider: { profile: StoredProviderProfileRecord; model: string },
+  provider: { profile: StoredProviderProfileRecord; model: string; rpRouting?: boolean },
   reason: ContinueFallbackReason,
 ): AsyncGenerator<{ event: string; data: string }> {
   logSendDebug("live.continue-stream.fallback.entry", { chatId: input.chatId, messageId: input.messageId, model: provider.model, reason });

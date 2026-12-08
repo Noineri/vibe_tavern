@@ -17,6 +17,7 @@ import { createMappedStream, mapFinish, safeStreamTextPromise, safeReasoningProm
 import { prepareAttachmentMedia } from "./attachment-media.js";
 import { wrapProviderExecutionError } from "./provider-error-wrapper.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { prepareOpenRouterRpFetch } from "./openrouter-rp-routing.js";
 
 /**
  * Streaming-native provider executor.
@@ -31,7 +32,8 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inferenceFetch = await prepareOpenRouterRpFetch(input, providerFetch);
+    const model = resolveModel(input.profile, input.model, input.transport, inferenceFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {

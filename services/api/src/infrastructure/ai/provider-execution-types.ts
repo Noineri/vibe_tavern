@@ -206,6 +206,8 @@ export interface ProviderStreamResult {
 export interface ProviderExecutionInput {
   profile: StoredProviderProfileRecord;
   model: string;
+  /** Explicit RP-only use of saved OpenRouter routing preferences. */
+  rpRouting?: boolean;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's

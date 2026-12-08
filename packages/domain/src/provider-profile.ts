@@ -96,6 +96,8 @@ export interface StoredProviderProfileRecord {
    *  model's overlay merges over the base at generation time via
    *  {@link resolveEffectiveSettings}. */
   bindPerModel: boolean;
+  /** Saved RP routing preferences keyed by the actual model, independent of sampler overlays. */
+  openRouterModelPreferences?: OpenRouterModelPreferences;
   /** Model-list display prefs (MODEL_LIST_FILTERS) — pure UI, no backend logic. */
   modelFreeOnly: boolean;
   modelGroupByOwner: boolean;

@@ -23,6 +23,7 @@ export async function startProviderStream(
     const streamResult = await dependencies.executeStream({
       profile: input.profile,
       model: input.model,
+      ...(input.rpRouting ? { rpRouting: true } : {}),
       transport: input.transport,
       prompt,
       signal: input.signal,

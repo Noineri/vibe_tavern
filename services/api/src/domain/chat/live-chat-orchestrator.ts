@@ -19,8 +19,9 @@ import { extractProviderErrorMessage } from "../../infrastructure/ai/provider-er
 import { classifyProviderError } from "../../infrastructure/ai/provider-error-classifier.js";
 import { markUserMessageSaved } from "./user-message-saved.js";
 import { effectiveContextBudget, normalizeProviderType } from "@vibe-tavern/domain";
-import { providerTokenContextFromProfile, runWithProviderTokenContext } from "../../infrastructure/ai/token-count-cache.js";
+import { withTokenContext } from "./live-chat-token-context.js";
 import { resolveProtocol } from "../providers/protocol-registry.js";
+import { isOpenRouterEndpoint } from "../providers/provider-transport.js";
 import { validation } from "../../shared/errors.js";
 import type { LiveChatSendInput } from "./live-chat-send-input.js";
 import { assembleReplyPrompt } from "./live-chat-reply-prompt.js";
@@ -112,7 +113,7 @@ export class LiveChatOrchestrator {
     logSendDebug("live.send.prepare.start", { chatId: input.chatId, model: provider.model });
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
     const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
-    const prepared = await this.withTokenContext(provider, () =>
+    const prepared = await withTokenContext(provider, () =>
       this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
     notifyUserMessageCreated(this.events, input.chatId, prepared.userMessage);
@@ -136,6 +137,7 @@ export class LiveChatOrchestrator {
       const result = await this.executeNonstreaming({
         profile: provider.profile,
         model: provider.model,
+        ...(provider.rpRouting ? { rpRouting: true } : {}),
         transport: input.transport,
         prompt: prepared.prompt,
         signal: input.signal,
@@ -202,7 +204,7 @@ export class LiveChatOrchestrator {
       this.chatRuntime,
       provider,
       input.chatId,
-      (fn) => this.withTokenContext(provider, fn),
+      (fn) => withTokenContext(provider, fn),
     );
     const prefill = resolveEffectivePrefill(provider.profile, input.prefill ?? prompt.prefill ?? undefined);
     const startedAt = Date.now();
@@ -214,6 +216,7 @@ export class LiveChatOrchestrator {
       const result = await this.executeNonstreaming({
         profile: provider.profile,
         model: provider.model,
+        ...(provider.rpRouting ? { rpRouting: true } : {}),
         transport: input.transport,
         prompt,
         signal: input.signal,
@@ -271,7 +274,7 @@ export class LiveChatOrchestrator {
     // instruction — derived in live-chat-regeneration-prompt.ts so both
     // regeneration paths cannot drift. The token context still scopes the
     // assembly (LS-1c).
-    const prompt = await this.withTokenContext(provider, () =>
+    const prompt = await withTokenContext(provider, () =>
       this.chatRuntime.assemblePromptPreview(brandId<ChatId>(input.chatId), regenerationPromptOptions(input, provider)),
     );
     logSendDebug("live.regenerate.prompt.ready", {
@@ -291,6 +294,7 @@ export class LiveChatOrchestrator {
       const result = await this.executeNonstreaming({
         profile: provider.profile,
         model: provider.model,
+        ...(provider.rpRouting ? { rpRouting: true } : {}),
         transport: input.transport,
         prompt,
         signal: input.signal,
@@ -345,7 +349,7 @@ export class LiveChatOrchestrator {
     logSendDebug("live.send-stream.prepare.start", { chatId: input.chatId, model: provider.model });
     // RX-8 regex seam: USER_INPUT transform (persist-mode presets only).
     const transformedContent = await this.applyRegexLayer("USER_INPUT", input.chatId, input.content);
-    const prepared = await this.withTokenContext(provider, () =>
+    const prepared = await withTokenContext(provider, () =>
       this.chatRuntime.prepareLiveTurn(brandId<ChatId>(input.chatId), transformedContent, provider.model, provider.profile.maxTokens, input.attachments, input.diceCommit, input.experienceCommit, input.coauthorEditorState, input.storyCardCommit),
     );
     notifyUserMessageCreated(this.events, input.chatId, prepared.userMessage);
@@ -414,7 +418,7 @@ export class LiveChatOrchestrator {
       this.chatRuntime,
       provider,
       input.chatId,
-      (fn) => this.withTokenContext(provider, fn),
+      (fn) => withTokenContext(provider, fn),
     );
     // Resolved again here for drainStream's echo seam; startStream applies the
     // same gate to the executor input (LS-4).
@@ -473,7 +477,7 @@ export class LiveChatOrchestrator {
     // Same shared regeneration prompt derivation as the non-streaming path
     // (DMT-13, live-chat-regeneration-prompt.ts) — token context still scoped
     // (LS-1c).
-    const prompt = await this.withTokenContext(provider, () =>
+    const prompt = await withTokenContext(provider, () =>
       this.chatRuntime.assemblePromptPreview(brandId<ChatId>(input.chatId), regenerationPromptOptions(input, provider)),
     );
     // Resolved again here for drainStream's echo seam; startStream applies the
@@ -558,11 +562,11 @@ export class LiveChatOrchestrator {
         attachmentWriter: this.chatApp,
         executeNonstreaming: this.executeNonstreaming,
         applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
-        withTokenContext: (provider2, fn) => this.withTokenContext(provider2, fn),
+        withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, fallbackEntry);
     }
     logSendDebug("live.continue.start", { chatId: input.chatId, messageId: input.messageId, model: provider.model });
-    const prompt = await this.withTokenContext(provider, () =>
+    const prompt = await withTokenContext(provider, () =>
       this.chatRuntime.assemblePromptPreview(brandId<ChatId>(input.chatId), {
         excludeMessageId: brandId<MessageId>(input.messageId),
         model: provider.model,
@@ -580,6 +584,7 @@ export class LiveChatOrchestrator {
       result = await this.executeNonstreaming({
         profile: provider.profile,
         model: provider.model,
+        ...(provider.rpRouting ? { rpRouting: true } : {}),
         transport: input.transport,
         prompt,
         signal: input.signal,
@@ -610,7 +615,7 @@ export class LiveChatOrchestrator {
         attachmentWriter: this.chatApp,
         executeNonstreaming: this.executeNonstreaming,
         applyRegexLayer: (hook, chatId, text) => this.applyRegexLayer(hook, chatId, text),
-        withTokenContext: (provider2, fn) => this.withTokenContext(provider2, fn),
+        withTokenContext: (provider2, fn) => withTokenContext(provider2, fn),
       }, input, provider, "rejection-retry");
     }
 
@@ -641,7 +646,7 @@ export class LiveChatOrchestrator {
       return;
     }
     logSendDebug("live.continue-stream.start", { chatId: input.chatId, messageId: input.messageId, model: provider.model });
-    const prompt = await this.withTokenContext(provider, () =>
+    const prompt = await withTokenContext(provider, () =>
       this.chatRuntime.assemblePromptPreview(brandId<ChatId>(input.chatId), {
         excludeMessageId: brandId<MessageId>(input.messageId),
         model: provider.model,
@@ -688,13 +693,13 @@ export class LiveChatOrchestrator {
   /** CPF-2b fallback continue, streaming: delegates to
    *  {@link runContinueFallbackStream} (continue-fallback.ts — extracted per
    *  the file-size ratchet) on this orchestrator's seams. */
-  private async *continueFallbackStream(input: ContinueFallbackAttemptInput & { profile: StoredProviderProfileRecord; model: string }, provider: { profile: StoredProviderProfileRecord; model: string }, reason: ContinueFallbackReason): AsyncGenerator<{ event: string; data: string }> {
+  private async *continueFallbackStream(input: ContinueFallbackAttemptInput & { profile: StoredProviderProfileRecord; model: string }, provider: { profile: StoredProviderProfileRecord; model: string; rpRouting?: true }, reason: ContinueFallbackReason): AsyncGenerator<{ event: string; data: string }> {
     yield* runContinueFallbackStream({
       chatRuntime: this.chatRuntime,
       attachmentWriter: this.chatApp,
       startStream: (startInput, prompt) => this.startStream(startInput, prompt),
       drainStream: <TFinal extends DrainFinalSnapshot>(drainInput: DrainStreamInput<TFinal>) => this.drainStream(drainInput),
-      withTokenContext: (scoped, fn) => this.withTokenContext(scoped, fn),
+      withTokenContext: (scoped, fn) => withTokenContext(scoped, fn),
     }, input, provider, reason);
   }
 
@@ -707,28 +712,11 @@ export class LiveChatOrchestrator {
     profile: StoredProviderProfileRecord;
     model: string;
     signal?: AbortSignal;
-  }): Promise<{ profile: StoredProviderProfileRecord; model: string }> {
+  }): Promise<{ profile: StoredProviderProfileRecord; model: string; rpRouting?: true }> {
     await this.waitForForwardState?.(input.chatId, input.signal);
     const strategy = await this.resolveStrategy(input.chatId);
-    return strategy.resolveProvider(input);
-  }
-
-  /**
-   * LS-1c: run a prompt-assembly-scoped operation with the send profile's
-   * token context in scope (LOCAL_SUPPORT_PLAN). While in scope, every
-   * `countTokens` inside reads the provider-exact LRU (`token-count-cache.ts`)
-   * and schedules bounded background warm fetches on misses — the assembly
-   * itself never awaits a tokenize round-trip. Null context (cloud protocols,
-   * unresolved model) → pure local ladder, byte-identical behavior.
-   */
-  private withTokenContext<T>(
-    provider: { profile: StoredProviderProfileRecord; model: string },
-    fn: () => Promise<T>,
-  ): Promise<T> {
-    return runWithProviderTokenContext(
-      providerTokenContextFromProfile(provider.profile, provider.model),
-      fn,
-    );
+    const resolved = await strategy.resolveProvider(input);
+    return { ...resolved, ...(strategy.mode === "rp" && isOpenRouterEndpoint(resolved.profile.endpoint ?? "") ? { rpRouting: true as const } : {}) };
   }
 
   private async startStream(

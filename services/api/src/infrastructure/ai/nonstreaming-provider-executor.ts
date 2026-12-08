@@ -18,6 +18,7 @@ import { serializeProviderResponseTrace } from "./provider-response-trace.js";
 import { cancelled } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { prepareOpenRouterRpFetch } from "./openrouter-rp-routing.js";
 import { prepareAttachmentMedia } from "./attachment-media.js";
 
 /** Loose `step.content` part shape — we only consume `tool-error` parts. */
@@ -114,7 +115,8 @@ export async function nonstreamingProviderExecute(
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inferenceFetch = await prepareOpenRouterRpFetch(input, providerFetch);
+    const model = resolveModel(input.profile, input.model, input.transport, inferenceFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {

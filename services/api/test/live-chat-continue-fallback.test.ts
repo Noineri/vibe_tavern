@@ -38,7 +38,9 @@ import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.
 import type { RegexTextHook } from "../src/domain/chat/live-chat-orchestrator.js";
 import type { ChatApplicationService } from "../src/domain/chat/chat-application-service.js";
 import type { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
-import { RpModeStrategy } from "../src/domain/chat/chat-mode-strategy.js";
+import { CoauthorModeStrategy, RpModeStrategy } from "../src/domain/chat/chat-mode-strategy.js";
+import type { ChatModeStrategy } from "../src/domain/chat/chat-mode-strategy.js";
+import { getProviderFetchFactory, setProviderFetchFactory } from "../src/domain/providers/provider-fetch-factory.js";
 import { ChatRuntime } from "../src/runtime/session/session-runtime-chat.js";
 import type { ChatRuntimeDeps } from "../src/runtime/session/session-runtime-chat.js";
 import { makeChatRow, makeVariantRow } from "./insights-test-builders.js";
@@ -50,6 +52,11 @@ import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreami
 import { streamProviderExecutor } from "../src/infrastructure/ai/stream-provider-executor.js";
 import { ProviderExecutionError } from "../src/infrastructure/ai/provider-execution-types.js";
 import { testFetch } from "./test-fetch-seam.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 
 const CHAT = "chat_1";
 const MESSAGE = "msg_1";
@@ -72,6 +79,7 @@ interface WireCall {
   messages: Array<{ role: string; content: string }>;
   /** The raw request body (native-protocol shapes carry no `messages`). */
   rawBody: string;
+  headers: Headers;
 }
 
 const realFetch = globalThis.fetch;
@@ -88,7 +96,7 @@ function installFetchQueue(responses: Array<() => Response>): WireCall[] {
       const parsed = JSON.parse(rawBody) as { messages?: Array<{ role: string; content: string }> };
       messages = parsed.messages ?? [];
     }
-    calls.push({ url, messages, rawBody });
+    calls.push({ url, messages, rawBody, headers: new Headers(init?.headers) });
     const next = responses[index];
     index += 1;
     if (!next) throw new Error(`unexpected provider fetch #${index} (${url})`);
@@ -220,7 +228,7 @@ const UNSET: ChatApplicationService & ProviderOrchestrator = strictTestDouble<
 function makeOrchestrator(calls: ContinueCalls, executors?: {
   nonstreaming: typeof nonstreamingProviderExecute;
   stream: typeof streamProviderExecutor;
-}, hooks?: { onUserInput: RegexTextHook; onAiOutput: RegexTextHook; onReasoning: RegexTextHook }): LiveChatOrchestrator {
+}, hooks?: { onUserInput: RegexTextHook; onAiOutput: RegexTextHook; onReasoning: RegexTextHook }, mode?: ChatModeStrategy): LiveChatOrchestrator {
   const prefillHistory = [{ role: "user", content: "Tell me a story." }];
   const fallbackHistory = [
     { role: "user", content: "Tell me a story." },
@@ -261,7 +269,7 @@ function makeOrchestrator(calls: ContinueCalls, executors?: {
   );
   // The REAL RP strategy — dependency-free, pass-through provider resolution:
   // better fidelity than a stub for the continue paths under test.
-  const strategy = new RpModeStrategy();
+  const strategy = mode ?? new RpModeStrategy();
   // regexHooks + executors omitted → REAL infrastructure executors run; the
   // only test double is globalThis.fetch (the external boundary). The 5xx
   // corroboration case injects an executor stub through the same DI seam
@@ -301,6 +309,148 @@ function historyContains(call: WireCall, role: string, content: string): boolean
 }
 
 // ─── Cases ──────────────────────────────────────────────────────────────────
+
+describe("OpenRouter RP saved route wire", () => {
+  it("sends the actual continuation model with its saved pin", async () => {
+    const orchestrator = makeOrchestrator(makeCalls());
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const wire = installFetchQueue([() => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } }), completion(CONTINUATION_OVERLAP)]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", defaultModel: "other/default", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      await orchestrator.continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" });
+      expect(wire[0]!.url).toBe("https://openrouter.ai/api/v1/models/vendor/actual/endpoints");
+      expect(JSON.parse(wire[1]!.rawBody)).toMatchObject({ model: "vendor/actual", provider: { only: ["provider/flex"], allow_fallbacks: false }, service_tier: "flex", max_tokens: 512, temperature: 1 });
+      expect(wire[1]!.headers.get("http-referer")).toBeTruthy();
+      expect(wire[1]!.headers.get("x-openrouter-title")).toBeTruthy();
+    } finally {
+      setOpenRouterEndpointsMirror(previous);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the pin across streaming prefill rejection and fallback", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      const wire = installFetchQueue([catalog, multiaiRejection(), catalog, sseCompletion([CONTINUATION_OVERLAP])]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", defaultModel: "other/default", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      const events = [];
+      for await (const event of makeOrchestrator(makeCalls()).continueMessageStream({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })) events.push(event);
+      expect(events.some((event) => event.event === "finish")).toBe(true);
+      expect(wire).toHaveLength(4);
+      for (const index of [1, 3]) expect(JSON.parse(wire[index]!.rawBody)).toMatchObject({ model: "vendor/actual", provider: { only: ["provider/flex"], allow_fallbacks: false }, service_tier: "flex", stream: true });
+      expect(lastMessage(wire[1]!).role).toBe("assistant");
+      expect(lastMessage(wire[3]!).role).toBe("user");
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("uses the strategy's dispatched model for regeneration, not the incoming model", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      class OverrideStrategy extends RpModeStrategy {
+        override async resolveProvider(input: Parameters<RpModeStrategy["resolveProvider"]>[0]) { return { ...input, model: "vendor/actual" }; }
+      }
+      const wire = installFetchQueue([() => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider", provider_name: "Provider", service_tier: null, pricing: {} }] } }), completion("Regenerated")]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", defaultModel: "other/default", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider" } } };
+      await makeOrchestrator(makeCalls(), undefined, undefined, new OverrideStrategy()).regenerateMessage({ ...continueInput(ORIGINAL), profile });
+      expect(JSON.parse(wire[1]!.rawBody)).toMatchObject({ model: "vendor/actual", provider: { only: ["provider"], allow_fallbacks: false }, service_tier: "default" });
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the pin across non-streaming prefill fallback", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider", provider_name: "Provider", service_tier: null, pricing: {} }] } });
+      const wire = installFetchQueue([catalog, multiaiRejection(), catalog, completion("continued")]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider" } } };
+      await makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" });
+      expect(wire).toHaveLength(4);
+      for (const index of [1, 3]) expect(JSON.parse(wire[index]!.rawBody)).toMatchObject({ model: "vendor/actual", provider: { only: ["provider"], allow_fallbacks: false }, service_tier: "default" });
+      expect(lastMessage(wire[3]!).role).toBe("user");
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not broaden on catalogue failure or upstream rejection", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider" } } };
+      const input = { ...continueInput(ORIGINAL), profile, model: "vendor/actual" };
+      const failedLookup = installFetchQueue([() => new Response(null, { status: 503 })]);
+      await expect(makeOrchestrator(makeCalls()).continueMessage(input)).rejects.toThrow("OpenRouter pin unavailable");
+      expect(failedLookup).toHaveLength(1);
+      const rejected = installFetchQueue([() => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider", provider_name: "Provider", service_tier: null, pricing: {} }] } }), () => Response.json({ error: { message: "route unavailable" } }, { status: 400 })]);
+      await expect(makeOrchestrator(makeCalls()).continueMessage(input)).rejects.toThrow("route unavailable");
+      expect(rejected).toHaveLength(2);
+      expect(JSON.parse(rejected[1]!.rawBody)).toMatchObject({ provider: { only: ["provider"], allow_fallbacks: false } });
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("rejects missing tags without an inference request", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const wire = installFetchQueue([() => Response.json({ data: { id: "vendor/actual", endpoints: [] } })]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "missing" } } };
+      await expect(makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })).rejects.toThrow("OpenRouter pin unavailable");
+      expect(wire).toHaveLength(1);
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("leaves Auto, non-OpenRouter and Co-Author requests on their old wire without lookup", async () => {
+    const base = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1" };
+    const pinned = { ...base, openRouterModelPreferences: { "vendor/actual": { routeTag: "provider" } } };
+    const cases = [
+      { profile: base, mode: new RpModeStrategy() },
+      { profile: { ...makeProfile(), openRouterModelPreferences: pinned.openRouterModelPreferences }, mode: new RpModeStrategy() },
+      { profile: pinned, mode: new CoauthorModeStrategy() },
+    ];
+    for (const { profile, mode } of cases) {
+      const wire = installFetchQueue([completion("ok")]);
+      await makeOrchestrator(makeCalls(), undefined, undefined, mode).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" });
+      expect(wire).toHaveLength(1);
+      const body = JSON.parse(wire[0]!.rawBody);
+      expect(body.provider).toBeUndefined();
+      expect(body.service_tier).toBeUndefined();
+      expect(Boolean(wire[0]!.headers.get("http-referer"))).toBe(profile.providerPreset === "openrouter");
+    }
+  });
+
+  it("uses the resolved proxy for both catalogue and inference and never falls back to direct", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));
+    const previous = getOpenRouterEndpointsMirror();
+    const previousFactory = getProviderFetchFactory();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const proxyCalls: string[] = [];
+      const wire = installFetchQueue([]);
+      const proxy = testFetch(async (url, init) => {
+        proxyCalls.push(String(url));
+        if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider", provider_name: "Provider", service_tier: null, pricing: {} }] } });
+        expect(JSON.parse(String(init?.body))).toMatchObject({ provider: { only: ["provider"], allow_fallbacks: false }, service_tier: "default" });
+        return completion("ok")();
+      });
+      setProviderFetchFactory({ resolveFetch: async () => proxy });
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", proxyMode: "proxy" as const, proxyId: "proxy", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider" } } };
+      await makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" });
+      expect(proxyCalls).toHaveLength(2);
+      expect(wire).toHaveLength(0);
+      setProviderFetchFactory({ resolveFetch: async () => { throw new Error("Proxy unavailable"); } });
+      await expect(makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })).rejects.toThrow("Proxy unavailable");
+      expect(wire).toHaveLength(0);
+    } finally { setProviderFetchFactory(previousFactory); setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+});
 
 describe("LiveChatOrchestrator — continue prefill fallback, streaming (CPF-2b)", () => {
   it("retries once on a clean rejection: call 1 rides the assistant prefill, call 2 the user instruction, one stitched variant", async () => {
