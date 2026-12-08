@@ -7,6 +7,7 @@ import { useProviderQuotaDisplay } from "../../hooks/use-provider-quota-display.
 import { Icons } from "../shared/icons.js";
 import { CustomTooltip } from "../shared/Tooltip.js";
 import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
+import { ChatQuotaDetailsForProfile } from "./chat-quota-details.js";
 
 /**
  * Provider-quota flyout for the chat input toolbar — the visible half of the
@@ -21,6 +22,7 @@ import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
  * and kept current by the global SSE channel; this component never polls.
  * The popover body is the shared {@link QuotaSummaryRows} — the same snapshot
  * presentation the provider profile (settings) renders on mobile (MUI step 4).
+ * OpenRouter additionally renders the shared chat-scoped details in this body.
  */
 
 export interface QuotaIndicatorProps {
@@ -75,7 +77,8 @@ export function QuotaIndicator({ providerProfileId }: QuotaIndicatorProps) {
             {t("quota_section")}
           </div>
 
-          <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} />
+          <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} openRouterFreeAttempts={entry.openRouterFreeAttempts} />
+          {providerProfileId && entry.capability?.capabilityId === "openrouter" && <ChatQuotaDetailsForProfile providerProfileId={providerProfileId} />}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

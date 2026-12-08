@@ -17,7 +17,9 @@ export type ChatQuotaCharge =
   | { kind: "known" | "below-precision"; value: string };
 
 /** Rounds exact USD only for display; a sub-precision positive is not zero. */
-export function formatChatQuotaCharge(amount: string | null, precision: number): ChatQuotaCharge {
+export function formatChatQuotaCharge(amount: string | null, precision?: number): ChatQuotaCharge {
+  const defaultPrecision = precision === undefined;
+  precision ??= 4;
   if (amount === null) return { kind: "unknown" };
   const normalized = normalizeOpenRouterMoney(amount);
   const [whole, fraction = ""] = normalized.split(".");
@@ -27,7 +29,8 @@ export function formatChatQuotaCharge(amount: string | null, precision: number):
   const rounded = units + (fraction[precision] !== undefined && fraction[precision]! >= "5" ? 1n : 0n);
   const format = (n: bigint) => precision === 0 ? n.toString() : `${n / factor}.${(n % factor).toString().padStart(precision, "0")}`;
   if (normalized !== "0" && rounded === 0n) return { kind: "below-precision", value: format(1n) };
-  return { kind: "known", value: format(rounded) };
+  const value = format(rounded);
+  return { kind: "known", value: defaultPrecision ? value.replace(/(\.\d{2}.*?)0+$/, "$1") : value };
 }
 
 interface ChatQuotaState {
