@@ -35,6 +35,10 @@ import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test"
 import { brandId, EventBus } from "@vibe-tavern/domain";
 import type { ChatBranchId, ChatId, MessageId, ProviderResponseTrace, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
+import { ChatGenerationQueueAdapter } from "../src/api/adapters/chat-generation-queue-adapter.js";
+import type { ChatMessageRuntimeApi } from "../src/api/contract/chat-runtime-contracts.js";
+import type { StoreContainer } from "@vibe-tavern/db";
+import { withRequestLifetime } from "../src/infrastructure/ai/openrouter-flex-retry.js";
 import type { RegexTextHook } from "../src/domain/chat/live-chat-orchestrator.js";
 import type { ChatApplicationService } from "../src/domain/chat/chat-application-service.js";
 import type { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
@@ -311,6 +315,89 @@ function historyContains(call: WireCall, role: string, content: string): boolean
 // ─── Cases ──────────────────────────────────────────────────────────────────
 
 describe("OpenRouter RP saved route wire", () => {
+  it("extends the original native request after Flex resolution through the real generation queue", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-queue-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    let release!: () => void;
+    const parked = new Promise<void>((resolve) => { release = resolve; });
+    let dispatched!: () => void;
+    const reached = new Promise<void>((resolve) => { dispatched = resolve; });
+    const stores = strictTestDouble<StoreContainer>({
+      chats: { getById: async () => makeChatRow() },
+      characters: { getById: async () => null },
+    }, "Flex native queue");
+    class NativeQueue extends ChatGenerationQueueAdapter {
+      regenerateMessageStream: ChatMessageRuntimeApi["regenerateMessageStream"] = async function* () {};
+      run<T>(produce: (signal: AbortSignal) => Promise<T>) {
+        return this.runNativeGeneration(CHAT, { operation: "continue", messageId: MESSAGE }, undefined, produce);
+      }
+    }
+    const adapter = new NativeQueue(stores);
+    const ordinaryAdapter = new NativeQueue(stores);
+    const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+    const standardProfile = { ...profile, openRouterModelPreferences: { "vendor/actual": { routeTag: "standard" } } };
+    globalThis.fetch = testFetch(async (url) => {
+      if (String(url).includes("/endpoints")) return Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }, { tag: "standard", provider_name: "Standard", service_tier: null, pricing: {} }] } });
+      dispatched();
+      await parked;
+      return completion(CONTINUATION_OVERLAP)();
+    });
+    restoreFetch = () => { globalThis.fetch = realFetch; restoreFetch = null; };
+    const server = Bun.serve({ port: 0, idleTimeout: 1, fetch(request, instance) {
+      return withRequestLifetime(request, instance, async () => {
+        const isFlex = new URL(request.url).pathname === "/flex";
+        await (isFlex ? adapter : ordinaryAdapter).run((signal) => makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile: isFlex ? profile : standardProfile, model: "vendor/actual", signal }));
+        return new Response("finished");
+      });
+    } });
+    try {
+      const flex = realFetch(new URL("/flex", server.url)).then((response) => response.text()).catch(() => "disconnected");
+      await reached;
+      const ordinary = realFetch(new URL("/ordinary", server.url)).then((response) => response.text()).catch(() => "disconnected");
+      expect(await ordinary).toBe("disconnected");
+      release();
+      expect(await flex).toBe("finished");
+    } finally { release(); server.stop(true); setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  }, 12000);
+  it("waits through Flex capacity refusals and resends the identical pin wire", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      const capacity = () => new Response(null, { status: 503, headers: { "retry-after": "0" } });
+      const wire = installFetchQueue([catalog, capacity, capacity, capacity, completion(CONTINUATION_OVERLAP)]);
+      const profile = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      await makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" });
+      expect(wire).toHaveLength(5);
+      for (const call of wire.slice(2)) expect(call.rawBody).toBe(wire[1]!.rawBody);
+      expect(JSON.parse(wire[1]!.rawBody)).toMatchObject({ model: "vendor/actual", provider: { only: ["provider/flex"], allow_fallbacks: false }, service_tier: "flex" });
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  }, 15000);
+  it("leaves SDK default retry behavior intact except for an explicit Flex pin", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-orr24-retries-"));
+    const previous = getOpenRouterEndpointsMirror();
+    setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+    try {
+      const refusal = () => Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "0" } });
+      const base = { ...makeProfile(), providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1" };
+      const flex = { ...base, openRouterModelPreferences: { "vendor/actual": { routeTag: "provider/flex" } } };
+      const catalog = () => Response.json({ data: { id: "vendor/actual", endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+      for (const [profile, responses, expected] of [
+        [flex, [catalog, refusal], 2],
+        [base, [refusal, refusal, refusal], 3],
+        [makeProfile(), [refusal, refusal, refusal], 3],
+      ] as const) {
+        const wire = installFetchQueue([...responses]);
+        await expect(makeOrchestrator(makeCalls()).continueMessage({ ...continueInput(ORIGINAL), profile, model: "vendor/actual" })).rejects.toThrow();
+        expect(wire).toHaveLength(expected);
+        const requests = wire.filter((call) => call.rawBody);
+        for (const call of requests) expect(call.rawBody).toBe(requests[0]!.rawBody);
+      }
+    } finally { setOpenRouterEndpointsMirror(previous); await rm(root, { recursive: true, force: true }); }
+  });
+
   it("sends the actual continuation model with its saved pin", async () => {
     const orchestrator = makeOrchestrator(makeCalls());
     const root = await mkdtemp(join(tmpdir(), "vt-orr22-"));

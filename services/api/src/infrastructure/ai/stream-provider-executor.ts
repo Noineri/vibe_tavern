@@ -32,8 +32,8 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const inferenceFetch = await prepareOpenRouterRpFetch(input, providerFetch);
-    const model = resolveModel(input.profile, input.model, input.transport, inferenceFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inference = await prepareOpenRouterRpFetch(input, providerFetch);
+    const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {
@@ -82,6 +82,7 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
       messages: conversationMessages,
       allowSystemInMessages: true,
       abortSignal: input.signal,
+      ...(inference.flex ? { maxRetries: 0 } : {}),
       ...samplerConfig,
       ...(responsesProviderOptions ? { providerOptions: responsesProviderOptions } : {}),
       ...(providerTools ? { tools: providerTools } : {}),

@@ -115,8 +115,8 @@ export async function nonstreamingProviderExecute(
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const inferenceFetch = await prepareOpenRouterRpFetch(input, providerFetch);
-    const model = resolveModel(input.profile, input.model, input.transport, inferenceFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inference = await prepareOpenRouterRpFetch(input, providerFetch);
+    const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {
@@ -163,6 +163,7 @@ export async function nonstreamingProviderExecute(
       messages: conversationMessages,
       allowSystemInMessages: true,
       abortSignal: input.signal,
+      ...(inference.flex ? { maxRetries: 0 } : {}),
       // v7 excludes response bodies by default; opt back in so the provider-response-trace
       // (serializeProviderResponseStep) keeps capturing bodies as it did on v6.
       include: { responseBody: true },

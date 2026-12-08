@@ -26,6 +26,7 @@ import { MobileAccessService } from "../domain/mobile-access/mobile-access-servi
 import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
 import { OpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-mirror.js";
+import { withRequestLifetime } from "../infrastructure/ai/openrouter-flex-retry.js";
 import { setOpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-lookup.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
@@ -632,7 +633,9 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 
 	const server = Bun.serve({
 		routes: resolveStaticDirRoutes(config),
-		fetch: (req, s) => fetchHandler(req, s),
+		// Ambient original-request context avoids spreading an OR-specific capability through generic chat contracts.
+		// With idleTimeout:1 a parked ordinary request closed at ~4s granularity; timeout(original, 0) kept its peer alive.
+		fetch: (req, s) => withRequestLifetime(req, s, () => fetchHandler(req, s)),
 		error: (err) => serveErrorResponse(tag, err),
 		port: config.port,
 		hostname: config.host,
