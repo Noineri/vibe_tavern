@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { removeDirectoryWithRetry } from "./remove-with-retry.js";
 
 // Every case exercises the real process/filesystem boundary: it installs a
 // disposable workspace, creates two git repositories, and runs the release
@@ -33,7 +34,21 @@ interface GitFixture {
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
-	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+	// Bun's rm ignores maxRetries/retryDelay (dead parameters — one attempt),
+	// so the retry is the hand-rolled bounded helper: these fixtures ARE git
+	// repositories, and an editor's Git watcher may hold a fresh one for
+	// about a second after it appears (the sanctioned temp root sits inside
+	// the owner's editor workspace). The deadline's last error is rethrown
+	// loudly — nothing here leaks silently onto the disk.
+	await Promise.all(
+		temporaryDirectories.splice(0).map((path) =>
+			removeDirectoryWithRetry(path, {
+				remove: (target) => rm(target, { recursive: true, force: true }),
+				sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+				now: () => Date.now(),
+			}),
+		),
+	);
 });
 
 async function run(command: string[], cwd: string): Promise<CommandResult> {

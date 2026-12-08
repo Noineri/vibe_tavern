@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { resolveMigrationsFolder } from "@vibe-tavern/db";
+
+import { readApplicationMigrationJournal } from "../src/server/migration-journal-file.js";
 
 // SU-11/B2 step 6: the recovery actions wiring, pinned BY SOURCE — no test
 // boots the real runtime (the pending-restore-wiring idiom): startServerRuntime
@@ -111,5 +114,38 @@ describe("retry wiring — the start can run again (SU-11/B3)", () => {
 		// The retry inside the actions calls this very function.
 		expect(source).toContain("retry: () => runStartAttempt()");
 		expect(source).toContain("const bootStartedAt = new Date().toISOString();");
+	});
+});
+
+// SU-12/A1 (the owner's decision of 2026-12-08): the schema comparison's
+// fallback is wired beside the file reader — the recovery wiring and the dev
+// server both supply it.
+describe("recovery actions wiring — the journal fallback (SU-12/A1)", () => {
+	test("the recovery wiring supplies the application-journal reader beside the file reader", async () => {
+		const builder = stripComments(await readFile(join(SOURCE_ROOT, "server", "recovery-mode.ts"), "utf8"));
+		expect(builder).toContain("readApplicationMigrationJournal: readApplicationMigrationJournal()");
+		const devServerPath = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
+		const devSource = stripComments(await readFile(devServerPath, "utf8"));
+		expect(devSource).toContain("readApplicationMigrationJournal: readApplicationMigrationJournal()");
+	});
+});
+
+// SU-12/A1: when the running database file cannot give its journal, the
+// recovery staging compares the copy with the application's OWN migrations —
+// this reader is the seam's server side.
+describe("the application migration journal reader (SU-12/A1)", () => {
+	test("answers the real migrations folder's journal: the newest entry's when and the entry count", async () => {
+		// The expected facts come FROM the journal file itself — the pin
+		// checks the derivation, never the data (migrations are added over
+		// time).
+		const folder = await resolveMigrationsFolder();
+		const journalFile = JSON.parse(await readFile(join(folder, "meta", "_journal.json"), "utf8")) as {
+			entries: readonly { when: number }[];
+		};
+		const expectedLast = Math.max(...journalFile.entries.map((entry) => entry.when));
+		expect(await readApplicationMigrationJournal()()).toEqual({
+			lastCreatedAt: expectedLast,
+			appliedMigrationCount: journalFile.entries.length,
+		});
 	});
 });

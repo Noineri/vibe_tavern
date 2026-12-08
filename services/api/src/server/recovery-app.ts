@@ -68,6 +68,10 @@ import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, u
 export interface RecoveryActions {
 	readonly dataDir: string;
 	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	/** The application's own migration journal (SU-12/A1): when the current
+	 *  database cannot give its journal, the staging compares the copy with
+	 *  this instead of refusing — a restore may run over a damaged file. */
+	readonly readApplicationMigrationJournal: ReadRunningMigrationJournal;
 	/** Stops serving and exits — the updater's path, scheduled once a restore is staged. */
 	readonly stopServer: () => boolean | Promise<boolean>;
 	readonly exit: (code: number) => void;
@@ -230,7 +234,9 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 
 		app.get(RECOVERY_BACKUPS_PATH, async (c) => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
-			return c.json({ backups: await listRestorableArchives(actions.dataDir) }, 200, { "Cache-Control": "no-store" });
+			// SU-12/A1: a file vanished mid-list is skipped with one log line —
+			// through the actions' own log, never a silent skip.
+			return c.json({ backups: await listRestorableArchives(actions.dataDir, { log: actions.log }) }, 200, { "Cache-Control": "no-store" });
 		});
 
 		app.post(RECOVERY_RESTORE_PATH, async (c) => {
@@ -255,6 +261,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 					archiveName: parsed.data.name,
 					dataDir: actions.dataDir,
 					readRunningMigrationJournal: actions.readRunningMigrationJournal,
+					readApplicationMigrationJournal: actions.readApplicationMigrationJournal,
 					log: actions.log,
 				});
 			} catch (error) {

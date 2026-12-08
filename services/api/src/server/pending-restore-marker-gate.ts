@@ -101,6 +101,28 @@ export function gateMarker(
 	if (origin !== undefined && origin !== "recovery") {
 		return { refusal: { reason: "corrupt_marker", detail: `origin ${String(origin)}`, removeMarker: false } };
 	}
+	// The swap-completed record (SU-12/A1): absent on every marker written
+	// before the field existed, a boolean once the hook recorded its
+	// completed swap. Any other type is a marker this build does not
+	// understand — corrupt, never removed (the same policy as an unknown
+	// origin).
+	const swapCompleted = record["swapCompleted"];
+	if (swapCompleted !== undefined && typeof swapCompleted !== "boolean") {
+		return { refusal: { reason: "corrupt_marker", detail: `swapCompleted ${String(swapCompleted)}`, removeMarker: false } };
+	}
+	// The rolled-back record (SU-12/A1 R5): the same policy — absent on every
+	// marker written before it, boolean when the hook recorded its clean
+	// rollback, any other type corrupt. A marker claiming BOTH records is a
+	// contradiction no hook can write (a swap is either finished or rolled
+	// back, never both) — corrupt, never removed.
+	const swapRolledBack = record["swapRolledBack"];
+	if (swapRolledBack !== undefined && typeof swapRolledBack !== "boolean") {
+		return { refusal: { reason: "corrupt_marker", detail: `swapRolledBack ${String(swapRolledBack)}`, removeMarker: false } };
+	}
+	if (swapCompleted === true && swapRolledBack === true) {
+		return { refusal: { reason: "corrupt_marker", detail: "both swapCompleted and swapRolledBack", removeMarker: false } };
+	}
+
 	const rawRestorePoint: unknown = record["restorePoint"];
 	// The restore point is a string — OR null together with the recovery
 	// origin: that restore is staged exactly because the current state could
@@ -189,6 +211,11 @@ export function gateMarker(
 		// marker is rewritten as the swap progresses) — a recovery marker
 		// must still be one after its journal was saved.
 		...(origin === "recovery" ? { origin: "recovery" as const } : {}),
+		// The completion record travels the same way (SU-12/A1) — the final
+		// save of a completed swap must still carry it.
+		...(swapCompleted === true ? { swapCompleted: true as const } : {}),
+		// The rollback record travels the same way (SU-12/A1 R5).
+		...(swapRolledBack === true ? { swapRolledBack: true as const } : {}),
 		nonce: typeof record["nonce"] === "string" ? record["nonce"] : "",
 		stagedAt: typeof record["stagedAt"] === "string" ? record["stagedAt"] : "",
 		replacedDir: replacedDirName,

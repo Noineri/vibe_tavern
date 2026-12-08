@@ -15,7 +15,7 @@ import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.j
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { unauthorized } from "../src/shared/errors.js";
-import { RECOVERY_TOKEN_HEADER } from "@vibe-tavern/api-contracts";
+import { RECOVERY_TOKEN_HEADER, recoveryStartupFailureSchema } from "@vibe-tavern/api-contracts";
 
 // SU-11/A: the recovery app — what a refused or failed start serves instead
 // of a dead end. The same bundle plus ONE read-only endpoint that says what
@@ -26,6 +26,10 @@ const failure: StartupFailure = {
 	stage: "restore-point",
 	storageUpdate: "refused",
 	storeOpened: false,
+	// SU-12/A1: the store's true state and the start's own restore outcome —
+	// this refusal read as "nothing opened, no restore of this start".
+	storeReady: false,
+	restoreAtThisStart: null,
 	restorePointPath: null,
 	reason: "the restore point could not be written or validated",
 	errorName: "StartupRefusedError",
@@ -82,6 +86,7 @@ function fakeActions(dataDir: string, overrides: Partial<RecoveryActions> = {}):
 	const actions: RecoveryActions = {
 		dataDir,
 		readRunningMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 42 }),
+		readApplicationMigrationJournal: async () => ({ lastCreatedAt: 900, appliedMigrationCount: 40 }),
 		stopServer: () => true,
 		exit: () => {},
 		log: () => {},
@@ -131,6 +136,22 @@ describe("recovery app (SU-11/A)", () => {
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
 		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt } });
+	});
+
+	// SU-12/A1: the status failure's WIRE shape has one contract schema — the
+	// REAL status answer's failure parses with it, so the server's shape and
+	// the contract cannot drift apart. (A drift guard by construction: green
+	// exactly when the shapes agree.)
+	test("the real status answer's failure parses with recoveryStartupFailureSchema — the refusal shape", async () => {
+		const app = await createRecoveryApp({ ...bootDeps, failure });
+		const res = await app.request(RECOVERY_STATUS_PATH);
+		expect(res.status).toBe(200);
+		const body = await res.json() as { recovery: { failure: unknown } };
+		const parsed = recoveryStartupFailureSchema.safeParse(body.recovery.failure);
+		expect(parsed.success).toBe(true);
+		expect(parsed.success && parsed.data.stage).toBe("restore-point");
+		expect(parsed.success && parsed.data.storeReady).toBe(false);
+		expect(parsed.success && parsed.data.restoreAtThisStart).toBeNull();
 	});
 
 	test("every other API request, any method, answers the not-ready 503", async () => {
@@ -401,6 +422,12 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 				if (failReader) throw new Error("injected journal crash");
 				return { lastCreatedAt: 1_000, appliedMigrationCount: 42 };
 			},
+			// The fallback fails too — the held staging's refusal stays
+			// `running_journal_unreadable`, exactly what this pin exercises
+			// (SU-12/A1 made the fallback live for every staging).
+			readApplicationMigrationJournal: async () => {
+				throw new Error("injected application journal crash");
+			},
 		});
 		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
 		const init = {
@@ -656,6 +683,10 @@ describe("recovery endpoints — the retry action (SU-11/B3)", () => {
 		stage: "boot",
 		storageUpdate: "approved",
 		storeOpened: true,
+		// SU-12/A1: a failure AFTER the open — opened but not ready, no restore
+		// of this start.
+		storeReady: false,
+		restoreAtThisStart: null,
 		restorePointPath: "backups/pre-unification-restore-point.vtbackup",
 		reason: "seed failed",
 		errorName: "Error",
@@ -720,6 +751,22 @@ describe("recovery endpoints — the retry action (SU-11/B3)", () => {
 		expect(body.error.kind).toBe("Conflict");
 		expect(body.error.details.reason).toBe("retry_not_safe");
 		expect(calls).toBe(0);
+	});
+
+	// SU-12/A1: the boot-failure shape parses with the contract schema too —
+	// opened but not ready, no restore of this start.
+	test("the real status answer's failure parses with recoveryStartupFailureSchema — the boot shape", async () => {
+		const dataDir = await emptyDataDir();
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure: OPENED_FAILURE, actions });
+		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
+		expect(res.status).toBe(200);
+		const body = await res.json() as { recovery: { failure: unknown } };
+		const parsed = recoveryStartupFailureSchema.safeParse(body.recovery.failure);
+		expect(parsed.success).toBe(true);
+		expect(parsed.success && parsed.data.stage).toBe("boot");
+		expect(parsed.success && parsed.data.storeOpened).toBe(true);
+		expect(parsed.success && parsed.data.storeReady).toBe(false);
 	});
 
 	test("a non-local retry is a 403 and never calls the retry", async () => {

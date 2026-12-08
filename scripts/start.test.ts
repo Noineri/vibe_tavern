@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeDirectoryWithRetry } from "./remove-with-retry.js";
 import {
 	assembleFingerprint,
 	classifyHolder,
@@ -33,8 +34,22 @@ import {
 const temporaryDirectories: string[] = [];
 
 afterAll(async () => {
-	// Like the suite runner, tolerate a transient Windows handle on a finished probe's scratch directory.
-	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })));
+	// Bun's rm ignores maxRetries/retryDelay (dead parameters — one attempt),
+	// so the retry is the hand-rolled bounded helper: an editor's Git watcher
+	// may hold a FRESH repository (these fingerprints are throwaway git repos)
+	// for about a second after it appears, and the sanctioned temp root sits
+	// inside the owner's editor workspace. When the deadline passes with the
+	// directory still held, the LAST error is rethrown loudly — nothing here
+	// leaks silently onto the disk.
+	await Promise.all(
+		temporaryDirectories.splice(0).map((path) =>
+			removeDirectoryWithRetry(path, {
+				remove: (target) => rm(target, { recursive: true, force: true }),
+				sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+				now: () => Date.now(),
+			}),
+		),
+	);
 });
 
 async function tempDir(prefix: string): Promise<string> {

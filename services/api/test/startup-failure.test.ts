@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 
 import {
 	StartupRefusedError,
@@ -30,26 +32,32 @@ describe("describeStartupFailure", () => {
 			stage: "restore-point",
 			storageUpdate: "refused",
 			storeOpened: false,
+			storeReady: false,
 			restorePointPath: null,
+			restoreAtThisStart: null,
 			reason: "the restore point could not be validated",
 			errorName: "StartupRefusedError",
 			cause: "unknown",
 		});
 	});
 
-	// The refusal happens before the store opens — even a start that somehow
-	// reported progress before refusing must read as "nothing was touched".
-	test("the refused case ignores any progress events", () => {
+	// SU-12/A1: the refusal branch READS the events now — the pending-restore
+	// hook runs before the gate, so a refusal can follow an applied swap and
+	// must say so. The storage-update facts stay refusal-fixed: the gate
+	// refused, no restore point was made. (A `store-opened` event never
+	// reaches a refusal in production — the gate fires before the store — so
+	// the realistic event here is the hook's.)
+	test("the refused case keeps its refusal facts and carries the hook's outcome from the events", () => {
 		const refused = new StartupRefusedError("denied: injected backup failure");
 		const failure = describeStartupFailure(refused, events(
-			{ type: "storage-update", state: "approved", restorePointPath: RESTORE_POINT_PATH },
-			{ type: "store-opened" },
+			{ type: "pending-restore", status: "applied", reason: null },
 		));
 		expect(failure.stage).toBe("restore-point");
 		expect(failure.storageUpdate).toBe("refused");
 		expect(failure.storeOpened).toBe(false);
 		expect(failure.restorePointPath).toBeNull();
 		expect(failure.reason).toBe("denied: injected backup failure");
+		expect(failure.restoreAtThisStart).toEqual({ status: "applied", reason: null });
 	});
 
 	test("a raw error with no events: boot stage, storage update not reached", () => {
@@ -104,6 +112,70 @@ describe("describeStartupFailure", () => {
 		expect(failure.stage).toBe("boot");
 		expect(failure.reason).not.toBe("");
 		expect(failure.errorName).toBe("Error");
+	});
+});
+
+// SU-12/A1: the failure carries the store's TRUE state and the start's own
+// restore outcome — `storeOpened` from the real open (createDb's onOpened,
+// the moment the database file was opened in this process), `storeReady`
+// from the open completing, `restoreAtThisStart` from the pending-restore
+// hook's outcome event (the hook runs before the gate, so the refusal
+// branch reads it too — the screen must never say the data was untouched
+// when a swap of this very start replaced it).
+describe("describeStartupFailure — the store's true state and the start's restore outcome (SU-12/A1)", () => {
+	test("a failure inside the store open reads storeOpened true, storeReady false", () => {
+		const failure = describeStartupFailure(new Error("migration failed"), events(
+			{ type: "storage-update", state: "approved", restorePointPath: RESTORE_POINT_PATH },
+			{ type: "store-opened" },
+		));
+		expect(failure.storeOpened).toBe(true);
+		expect(failure.storeReady).toBe(false);
+		expect(failure.restoreAtThisStart).toBeNull();
+	});
+
+	test("a failure after the open completed reads both true", () => {
+		const failure = describeStartupFailure(new Error("seed failed"), events(
+			{ type: "storage-update", state: "approved", restorePointPath: RESTORE_POINT_PATH },
+			{ type: "store-opened" },
+			{ type: "store-ready" },
+		));
+		expect(failure.storeOpened).toBe(true);
+		expect(failure.storeReady).toBe(true);
+	});
+
+	test("a refusal before any open reads both false", () => {
+		const failure = describeStartupFailure(new StartupRefusedError("denied: the restore point failed"), []);
+		expect(failure.storeOpened).toBe(false);
+		expect(failure.storeReady).toBe(false);
+		expect(failure.restoreAtThisStart).toBeNull();
+	});
+
+	test("the hook's outcome rides on the failure — a refusal too, the hook runs before the gate", () => {
+		const refusal = describeStartupFailure(new StartupRefusedError("the restore point could not be validated"), events(
+			{ type: "pending-restore", status: "applied", reason: null },
+		));
+		expect(refusal.stage).toBe("restore-point");
+		expect(refusal.restoreAtThisStart).toEqual({ status: "applied", reason: null });
+
+		const boot = describeStartupFailure(new Error("seed failed"), events(
+			{ type: "pending-restore", status: "applied", reason: null },
+		));
+		expect(boot.restoreAtThisStart).toEqual({ status: "applied", reason: null });
+	});
+
+	test("the hook's failed outcome carries its reason; no marker means null", () => {
+		const failed = describeStartupFailure(new Error("store open failed"), events(
+			{ type: "pending-restore", status: "failed", reason: "recovery_incomplete" },
+		));
+		expect(failed.restoreAtThisStart).toEqual({ status: "failed", reason: "recovery_incomplete" });
+
+		const rolledBack = describeStartupFailure(new Error("store open failed"), events(
+			{ type: "pending-restore", status: "rolled-back", reason: "swap_failed" },
+		));
+		expect(rolledBack.restoreAtThisStart).toEqual({ status: "rolled-back", reason: "swap_failed" });
+
+		const none = describeStartupFailure(new Error("store open failed"), []);
+		expect(none.restoreAtThisStart).toBeNull();
 	});
 });
 
@@ -175,6 +247,45 @@ describe("classifyStartupCause (SU-11/B3)", () => {
 	});
 });
 
+// SU-12/A1: SQLite reports a full disk as `database or disk is full`
+// (SQLITE_FULL) — on a truly full disk that is the first surface the gate's
+// snapshot hits, and the classifier answering `unknown` turned the screen's
+// advice into "press Retry, the failure may be random". The message is
+// pinned as SQLite's documented literal — a disk is never filled in a test —
+// and the message SHAPES the installed runtime really produces are pinned by
+// classifying the error a real bun:sqlite open throws.
+describe("classifyStartupCause — SQLite's own full-disk message (SU-12/A1)", () => {
+	test("disk_full: SQLite's SQLITE_FULL message and its bare phrase", () => {
+		expect(classifyStartupCause({ reason: "SQLITE_FULL: database or disk is full", errorName: "SqliteError" })).toBe("disk_full");
+		expect(classifyStartupCause({ reason: "failed to write the restore point: database or disk is full", errorName: "Error" })).toBe("disk_full");
+	});
+
+	test("the message shape is the one the installed runtime really throws: a plain text file opened as a database", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "vt-startup-cause-"));
+		try {
+			const notADatabase = join(dir, "not-a-database.db");
+			await writeFile(notADatabase, "plain text, not a database", "utf-8");
+			let thrown: unknown = null;
+			let db: Database | null = null;
+			try {
+				db = new Database(notADatabase, { readonly: true });
+				db.query("SELECT 1").get();
+			} catch (error) {
+				thrown = error;
+			} finally {
+				db?.close();
+			}
+			expect(thrown).toBeInstanceOf(Error);
+			const message = (thrown as Error).message;
+			// The real runtime's shape, never a typed sentence.
+			expect(message).toMatch(/not a database/i);
+			expect(classifyStartupCause({ reason: message, errorName: (thrown as Error).name })).toBe("database_damaged");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("describeStartupFailure fills the cause (SU-11/B3)", () => {
 	test("a boot failure's reason is classified", () => {
 		const failure = describeStartupFailure(new Error("EPERM: operation not permitted, rename 'data' -> 'data.new'"), []);
@@ -214,12 +325,31 @@ describe("server-runtime wiring — recovery mode on failure (the source is the 
 		expect(code).toContain("onStartupProgress: collectStartupProgress");
 	});
 
-	test("createRuntimeApp reports store-opened right after the store open", async () => {
+	test("createRuntimeApp reports store-opened from the REAL open (onOpened) and store-ready after the open returns (SU-12/A1)", async () => {
 		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
 		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
 		const storeCall = code.indexOf("await createRuntimeStore(");
 		expect(storeCall).toBeGreaterThanOrEqual(0);
-		const after = code.slice(storeCall, storeCall + 400);
-		expect(after).toContain('"store-opened"');
+		// `store-opened` rides INTO the store open (createDb fires it the moment
+		// the database file is open — before migrations and the storage update
+		// run inside that open), it is no longer emitted after the return.
+		const callSite = code.slice(storeCall, code.indexOf("));", storeCall));
+		expect(callSite).toContain("onOpened:");
+		expect(callSite).toContain('"store-opened"');
+		// `store-ready` — the open COMPLETED — right after the store call.
+		const after = code.slice(storeCall, storeCall + 600);
+		expect(after).toContain('"store-ready"');
+	});
+
+	test("createRuntimeApp reports the pending-restore hook's outcome as an event (SU-12/A1)", async () => {
+		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
+		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
+		expect(swapCall).toBeGreaterThanOrEqual(0);
+		const after = code.slice(swapCall, swapCall + 700);
+		// A marker's outcome is carried into the failure the screen reads — no
+		// marker reports nothing.
+		expect(after).toContain('"pending-restore"');
+		expect(after).toContain('restoreOutcome.status !== "no-marker"');
 	});
 });

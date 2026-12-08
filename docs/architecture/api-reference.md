@@ -1774,7 +1774,14 @@ What happened, for a local peer (no token needed to read; the token is handed ou
 
 **Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore } }`:
 
-- `failure` — the typed `StartupFailure` (`services/api/src/server/startup-failure.ts`): `stage`, `storageUpdate`, `storeOpened`, `restorePointPath` (string | null — the storage update's complete restore point when this start made or reused one), `reason` (the technical text), `errorName`, and `cause` — one of `disk_full`, `file_locked`, `database_damaged`, `access_denied`, `unknown`, classified from the reason text with that order of precedence (a reason carrying two causes resolves to the earlier one — a lock or damage outranks a refused permission).
+- `failure` — the typed `StartupFailure` (`services/api/src/server/startup-failure.ts`); its wire shape is declared by `recoveryStartupFailureSchema` (`packages/api-contracts/src/schemas/recovery-schema.ts`), and a test parses the real status response's failure with it (`services/api/test/recovery-app.test.ts`) so the server's shape and the contract cannot drift — at runtime nothing validates it today.
+- `failure.stage` and `failure.storageUpdate` — `"restore-point"` or `"boot"`; `"not-reached"` / `"refused"` / `"approved"` / `"not-needed"`.
+- `failure.storeOpened` — true from the moment the database FILE was opened in this process: `createDb` fires its `onOpened` callback right after the handle exists (`packages/db/src/db-connection.ts`), BEFORE migrations and the storage update run inside the same open, so a failure in there reads as opened (SU-12/A1).
+- `failure.storeReady` — true once that open completed; between the two the update's work has written but the boot is not through the open.
+- `failure.restoreAtThisStart` — what the pending-restore hook did at THIS start: `{ status: "applied" | "rolled-back" | "failed", reason: string | null }`, or null when no marker existed; it rides on a refusal too, because the hook runs before the gate — a refusal right after an applied swap never says the data was untouched.
+- `failure.restorePointPath` — string | null, the storage update's complete restore point when this start made or reused one.
+- `failure.reason` and `failure.errorName` — the technical text and the error's class name.
+- `failure.cause` — one of `disk_full`, `file_locked`, `database_damaged`, `access_denied`, `unknown`, classified from the reason text with that order of precedence (a reason carrying two causes resolves to the earlier one — a lock or damage outranks a refused permission; `disk_full` also matches SQLite's own full-disk message, `database or disk is full` — `SQLITE_FULL`).
 - `appVersion` — the running server's version, or null when unknown.
 - `bootStartedAt` — ISO UTC, when THIS process began its start; how the screen tells that a recorded restore outcome belongs to THIS start.
 - `actionToken` — the per-process token the action routes demand.
@@ -1799,10 +1806,12 @@ Guard: local peer + token, then the body, then the staging — a refusal before 
 A body that is not JSON or fails the schema → `400 Validation`.
 
 **Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path, after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
+An unreadable CURRENT database no longer refuses by itself (owner decision 2026-12-08): the schema comparison falls back to the application's own migrations — the newest entry's `when` and the entry count of the migrations folder's journal, read through `readApplicationMigrationJournal` (`services/api/src/server/migration-journal-file.ts`).
+A copy newer than the application still refuses with `schema_newer`; `running_journal_unreadable` remains only when the fallback fails too.
 
 **Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
 
-**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals, including `running_journal_unreadable` — the current database's migration journal could not be read for the schema comparison); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
+**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals — `running_journal_unreadable` now only when the fallback above fails too); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
 
 ### `POST /api/recovery/retry`
 

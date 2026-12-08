@@ -38,9 +38,14 @@ export function resolveRuntimeStorePaths(dataDir?: string): RuntimeStorePaths {
  *  BootDataPassesOptions): present → the gated pass runs at the end of
  *  createDb; absent → it is skipped entirely (tests, scripts). A denied gate
  *  refuses the start before the store opens — no restore point, no start
- *  (owner decision 2026-12-07) — so it never reaches this option. */
+ *  (owner decision 2026-12-07) — so it never reaches this option. `onOpened`
+ *  (SU-12/A1) travels straight into createDb and fires the moment the
+ *  database FILE is open — before migrations and the storage update — so the
+ *  server reports `store-opened` from the real open, not from the open
+ *  returning. */
 export interface CreateRuntimeStoreOptions {
   readonly storageReconcile?: { readonly dataDir: string };
+  readonly onOpened?: () => void;
 }
 
 export async function createRuntimeStore(dataDir?: string, options?: CreateRuntimeStoreOptions): Promise<StoreContainer> {

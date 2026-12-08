@@ -40,12 +40,14 @@ import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/back
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, stageRecoveryRestore, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
-import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import { applyPendingRestore, buildCompletedMarker, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
 const VT_VERSION = "1.5.2-test";
 const FIXED_NOW = new Date("2026-12-04T12:00:00.000Z");
 const FIXED_STAMP = FIXED_NOW.toISOString().replace(/[:.]/g, "-");
+/** A LATER clock for the re-run pins: a rewritten record would carry this stamp; a preserved record keeps the original run's. */
+const LATER_NOW = new Date("2026-12-04T12:30:00.000Z");
 const API_KEYS = { A: "sk-vt-pending-restore-KEY-A", B: "sk-vt-pending-restore-KEY-B" };
 
 function sha(bytes: Uint8Array): string {
@@ -289,6 +291,9 @@ async function stageRecoveryInto(source: InstallFixture, target: InstallFixture,
 		archiveName,
 		dataDir: target.dataDir,
 		readRunningMigrationJournal: target.readRunningMigrationJournal,
+		// The fallback is never consulted here (the primary answers), so the
+		// fixture's own journal facts stand in for it.
+		readApplicationMigrationJournal: target.readRunningMigrationJournal,
 		log: () => {},
 	});
 	return JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
@@ -296,9 +301,14 @@ async function stageRecoveryInto(source: InstallFixture, target: InstallFixture,
 
 function runHook(
 	install: InstallFixture,
-	overrides: { now?: () => Date; rename?: (from: string, to: string) => Promise<void> } = {},
+	overrides: {
+		now?: () => Date;
+		rename?: (from: string, to: string) => Promise<void>;
+		writeMarker?: typeof writeMarker;
+		log?: (message: string, error?: unknown) => void;
+	} = {},
 ): Promise<PendingRestoreOutcome> {
-	return applyPendingRestore({ dataDir: install.dataDir, dbPath: install.dbPath, log: () => {}, ...overrides });
+	return applyPendingRestore({ dataDir: install.dataDir, dbPath: install.dbPath, log: overrides.log ?? (() => {}), ...overrides });
 }
 
 /** Assert-and-narrow an outcome so follow-up assertions read the written
@@ -1118,5 +1128,578 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		// and the install still runs on its own database.
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
+	});
+});
+
+// SU-12/A1: a marker whose swap COMPLETED records that completion — the
+// marker's removal stays best-effort (a full disk can keep it alive), and a
+// marker that outlives its own swap must move NOTHING at the next start: no
+// swap loop, no extras walk (the walk would sweep every file created since
+// the restore into the replaced folder), straight to the result write and
+// the cleanup. The completion is one OPTIONAL field: absent on every marker
+// written before it existed (a crash before the completion save means no app
+// has run between the two hook runs, and resuming it is still right), a
+// boolean when present, and any other type is a corrupt marker — the same
+// as an unknown origin.
+describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () => {
+	const RECOVERY_ARCHIVE = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+
+	it("a marker whose swap completed moves nothing at the next start: a file created after the restore stays at its live path", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+
+		// First run: the swap applies (the marker's removal happens to
+		// succeed here) — the old install lands in the replaced folder.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const first = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		const replacedDirName = first.movedAsideDir;
+		if (replacedDirName === null) throw new Error("applied outcome carries no replaced folder");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+
+		// The simulated survival: the marker outlived its own swap (its
+		// removal failed on, say, a full disk). The marker is exactly what
+		// the hook's FINAL save writes after the extras walk — every item
+		// journaled, the extras aside, and the completion recorded.
+		const completedMarker = {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: replacedDirName,
+			journal: [
+				...INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+				{ path: "characters/b-only.json", kind: "moved-aside" as const },
+			],
+			swapCompleted: true,
+		};
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(completedMarker, null, 2)}\n`, "utf-8");
+
+		// The app has run since the restore: one NEW file exists in the data
+		// directory. A re-run that walks extras would sweep it into the
+		// replaced folder — the defect this unit closes.
+		const createdAfter = join(target.dataDir, "user-files", "created-after-restore.json");
+		await mkdir(join(createdAfter, ".."), { recursive: true });
+		await writeFile(createdAfter, utf8('{"created":"after the restore"}'));
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+
+		// The new file is STILL at its live path — nothing moved — and never
+		// landed in the replaced folder.
+		expect(await isFile(createdAfter)).toBe(true);
+		expect(await exists(join(target.backupsDir, replacedDirName, "user-files", "created-after-restore.json"))).toBe(false);
+		// The re-run goes straight to the cleanup: the marker is gone, the
+		// staged extraction is gone, the result says applied.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect(await exists(join(target.dataDir, ...stagedMarker.extractionDir.split("/")))).toBe(false);
+		const result = await readResult(target);
+		expect(result.status).toBe("applied");
+		expect(second.appliedCount).toBe(INCOMING_ITEMS.length);
+		// The install still runs on the restored data.
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+	});
+
+	it("a marker saved before the extras walk finished (a simulated crash mid-walk) carries no completion field and still resumes to applied", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([
+			["characters/b-only.json", utf8('{"only":"B"}')],
+			["summaries/late.json", utf8('{"late":"B"}')],
+		]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+
+		// First run applies cleanly (both extras moved aside, marker removed);
+		// then the mid-walk crash state is reconstructed by hand: the crash
+		// window the atomic journal cannot close is a PROCESS death between a
+		// saveMarker and the next move — the state below is exactly what such
+		// a death after the FIRST extra's journal save leaves behind (the
+		// first extra aside, the second still live, no completion recorded).
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const first = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		const replacedDirName = first.movedAsideDir;
+		if (replacedDirName === null) throw new Error("applied outcome carries no replaced folder");
+
+		// Put the second extra back at its live path — the walk had not
+		// reached it when the crash happened.
+		const lateLive = join(target.dataDir, "summaries", "late.json");
+		const lateAside = join(target.backupsDir, replacedDirName, "summaries", "late.json");
+		await mkdir(join(lateLive, ".."), { recursive: true });
+		await rename(lateAside, lateLive);
+
+		const midWalkMarker = {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: replacedDirName,
+			journal: [
+				...INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+				{ path: "characters/b-only.json", kind: "moved-aside" as const },
+			],
+		};
+		expect("swapCompleted" in midWalkMarker).toBe(false);
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(midWalkMarker, null, 2)}\n`, "utf-8");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const resumed = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		// The resume completed the walk: the second extra moved aside, the
+		// first stayed aside, the install runs on the restored data, the
+		// marker is gone.
+		expect(await isFile(join(target.backupsDir, resumed.movedAsideDir ?? "", "summaries", "late.json"))).toBe(true);
+		expect(await exists(lateLive)).toBe(false);
+		expect(await isFile(join(target.backupsDir, resumed.movedAsideDir ?? "", "characters", "b-only.json"))).toBe(true);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	// SU-12/A1, the WRITE half: the hook's own final save must carry the
+	// completion — every other pin hand-builds the marker, so a hook that
+	// stopped writing the field would pass them all. The pure builder the
+	// final save uses is pinned here directly.
+	it("the hook's completion save really carries swapCompleted: true (the write half)", () => {
+		const stagedMarker: PendingRestoreMarker = {
+			markerVersion: 1,
+			mode: "replace",
+			uploadId: "upload-x",
+			extractionDir: "backups/staging/upload-x/extracted",
+			rootPrefix: "",
+			restorePoint: null,
+			origin: "recovery",
+			nonce: "nonce-x",
+			stagedAt: "2026-12-04T12:00:00.000Z",
+		};
+		const journal = [
+			...INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+			{ path: "characters/b-only.json", kind: "moved-aside" as const },
+		];
+
+		const completed = buildCompletedMarker(stagedMarker, INCOMING_ITEMS, "replaced-x", journal);
+
+		expect(completed.swapCompleted).toBe(true);
+		expect(completed.staged).toEqual([...INCOMING_ITEMS]);
+		expect(completed.replacedDir).toBe("replaced-x");
+		expect(completed.journal).toEqual(journal);
+		// The origin and the recovery shape survive the save's rebuild.
+		expect(completed.origin).toBe("recovery");
+		expect(completed.restorePoint).toBeNull();
+		// The input marker is not mutated — the completion lands only in the
+		// saved copy.
+		expect("swapCompleted" in stagedMarker).toBe(false);
+	});
+
+	// SU-12/A1, the named call from the unit: a completion save that FAILS
+	// rolls the finished swap back — the write half's failure must not leave
+	// a marker the next start would resume with an extras walk over the
+	// files created since the restore. The seam fails EXACTLY that save (its
+	// marker is the only one carrying swapCompleted; the progress saves
+	// delegate to the real writer).
+	it("a completion save that fails rolls the finished swap back: old bytes in place, extras live, rolled-back / swap_failed, marker gone", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([
+			["characters/b-only.json", utf8('{"only":"B"}')],
+			["summaries/late.json", utf8('{"late":"B"}')],
+		]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraBefore = new Uint8Array(await readFile(join(target.dataDir, "characters", "mira.json")));
+		const deepBefore = new Uint8Array(await readFile(join(target.dataDir, "characters", "deep", "note.json")));
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			writeMarker: async (dataDir, backupsDir, savedMarker) => {
+				if (savedMarker.swapCompleted === true) throw new Error("injected completion-save failure");
+				await writeMarker(dataDir, backupsDir, savedMarker);
+			},
+		}), "rolled-back");
+		expect(outcome.reason).toBe("swap_failed");
+
+		// Every swapped item is back at its OLD bytes (B's install, byte for
+		// byte) and the DB rows are B's again.
+		expect(Buffer.from(new Uint8Array(await readFile(join(target.dataDir, "characters", "mira.json")))).equals(Buffer.from(miraBefore))).toBe(true);
+		expect(Buffer.from(new Uint8Array(await readFile(join(target.dataDir, "characters", "deep", "note.json")))).equals(Buffer.from(deepBefore))).toBe(true);
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
+		// The extras are back at their live paths.
+		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
+		expect(await isFile(join(target.dataDir, "summaries", "late.json"))).toBe(true);
+		// A CLEAN rollback: the marker is gone, no replaced folder lingers.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		// The staged marker the staging wrote is untouched by this scenario.
+		expect(stagedMarker.origin).toBe("recovery");
+	});
+
+	// SU-12/A1 R5 (the owner's decision of 2026-12-08): a marker that
+	// outlives a CLEAN ROLLBACK moves nothing and never records "applied".
+	// The chain runs on the hook's OWN marker, not a hand-built one: the swap
+	// fails mid-way, the hook rolls back cleanly, the write seam captures the
+	// last marker content the hook saved, and THAT is written back to the
+	// marker path — the simulated survival of the best-effort removal.
+	it("a marker that outlives a clean rollback moves nothing and never records applied (R5)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraTargetAbs = join(target.dataDir, "characters", "mira.json");
+		const miraBefore = new Uint8Array(await readFile(miraTargetAbs));
+
+		// Run 1: the swap fails mid-way — mira's ASIDE move (the item's FIRST
+		// move, before anything of mira has moved) throws after two items
+		// completed and journaled → a clean rollback that can restore every
+		// journaled item. (A failure INSIDE an item's un-journaled window —
+		// aside moved, journal not written — is the crash-safety contract's
+		// resume-forward path, not a clean rollback.)
+		const miraAsideAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`, "characters", "mira.json");
+		const savedMarkers: PendingRestoreMarker[] = [];
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const first = expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			rename: async (from, to) => {
+				if (to === miraAsideAbs) throw new Error("injected mid-swap failure");
+				await rename(from, to);
+			},
+			writeMarker: async (dataDir, backupsDir, savedMarker) => {
+				savedMarkers.push(savedMarker);
+				await writeMarker(dataDir, backupsDir, savedMarker);
+			},
+		}), "rolled-back");
+		expect(first.reason).toBe("swap_failed");
+
+		// The WRITE half: the hook's saves END with one that carries the
+		// rollback record — that save is what a failed marker removal would
+		// leave behind.
+		const last = savedMarkers.at(-1);
+		expect(last?.swapRolledBack).toBe(true);
+		expect(last?.swapCompleted).toBeUndefined();
+
+		// The simulated survival.
+		await writeMarker(target.dataDir, target.backupsDir, last as PendingRestoreMarker);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+
+		// The app ran since the rollback: one NEW file in the data directory.
+		const createdAfter = join(target.dataDir, "user-files", "created-after-rollback.json");
+		await mkdir(join(createdAfter, ".."), { recursive: true });
+		await writeFile(createdAfter, utf8('{"created":"after the rollback"}'));
+
+		// Run 2 on the survived marker: nothing moves, the rolled-back result
+		// is written again from the marker's facts.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "rolled-back");
+		expect(second.reason).toBe("swap_failed");
+
+		// The new file is STILL at its live path and never in a replaced folder.
+		expect(await isFile(createdAfter)).toBe(true);
+		expect(await exists(join(target.backupsDir, `replaced-${FIXED_STAMP}`, "user-files", "created-after-rollback.json"))).toBe(false);
+		// The live data is the OLD install: B's rows, B's bytes, extras live.
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
+		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(miraBefore))).toBe(true);
+		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
+		// The marker is gone; the result file says rolled-back.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.reason).toBe("swap_failed");
+		// The scenario ran on the hook's own marker, not a hand-built one.
+		expect(stagedMarker.origin).toBe("recovery");
+	});
+
+	// The rollback record's own save is best-effort BY CONTRACT: it fails →
+	// the hook logs it and goes on with today's tail (the result write and
+	// the best-effort removals) — never a throw, never a second rollback.
+	// The result file existing after the failed save is the ORDER proof: the
+	// record save runs before the result write.
+	it("a rollback-record save that fails is logged and the tail still completes — the save comes before the result write (R5)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraAsideAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`, "characters", "mira.json");
+		const logLines: Array<{ message: string; error: unknown }> = [];
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			rename: async (from, to) => {
+				if (to === miraAsideAbs) throw new Error("injected mid-swap failure");
+				await rename(from, to);
+			},
+			writeMarker: async (dataDir, backupsDir, savedMarker) => {
+				if (savedMarker.swapRolledBack === true) throw new Error("injected rollback-record failure");
+				await writeMarker(dataDir, backupsDir, savedMarker);
+			},
+			log: (message, error) => logLines.push({ message, error }),
+		}), "rolled-back");
+		expect(outcome.reason).toBe("swap_failed");
+
+		// The failed save is LOGGED with its error.
+		const logged = logLines.find((line) => line.message.includes("rollback record"));
+		expect(logged).toBeDefined();
+		expect((logged?.error as Error).message).toBe("injected rollback-record failure");
+		// The tail ran on: the result file is written (rolled-back) and the
+		// marker's best-effort removal still happened.
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a marker claiming BOTH records is a corrupt marker: refused and kept, nothing moves (R5)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const crafted: Record<string, unknown> = {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+			swapCompleted: true,
+			swapRolledBack: true,
+		};
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(crafted, null, 2)}\n`, "utf-8");
+		const filesBefore = await fileHashes(target, [...target.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// Kept — a marker no hook could have written is examined, not acted on.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
+	});
+
+	it("a non-boolean rollback record is a corrupt marker: refused and kept, nothing moves (R5)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const crafted: Record<string, unknown> = { ...stagedMarker, swapRolledBack: "yes" };
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(crafted, null, 2)}\n`, "utf-8");
+		const filesBefore = await fileHashes(target, [...target.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
+	});
+
+	// The preserved sibling: a marker interrupted MID-SWAP and never rolled
+	// back by the hook (a process death between items — no record of any
+	// kind) still resumes to one whole state, exactly as before R5.
+	it("a marker interrupted mid-swap with no record still resumes to one whole state (R5 sibling)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+
+		// The mid-swap state, constructed by hand (the crash window between a
+		// rename and its journal save): item 1 is fully swapped (old bytes
+		// aside, staged copy in place), the journal carries exactly that, and
+		// NEITHER record exists.
+		const replacedDir = join(target.backupsDir, `replaced-${FIXED_STAMP}`);
+		await mkdir(join(replacedDir, "assets"), { recursive: true });
+		const extractionDir = join(target.dataDir, ...stagedMarker.extractionDir.split("/"));
+		await rename(join(target.dataDir, "assets", "avatar.png"), join(replacedDir, "assets", "avatar.png"));
+		await rename(join(extractionDir, "assets", "avatar.png"), join(target.dataDir, "assets", "avatar.png"));
+		const midSwapMarker = {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: [{ path: "assets/avatar.png", kind: "swapped" as const }],
+		};
+		expect("swapCompleted" in midSwapMarker).toBe(false);
+		expect("swapRolledBack" in midSwapMarker).toBe(false);
+		await writeMarker(target.dataDir, target.backupsDir, midSwapMarker);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const resumed = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		// The resume completed the swap: A's install, avatar included.
+		const avatarBytes = new Uint8Array(await readFile(join(target.dataDir, "assets", "avatar.png")));
+		expect(avatarBytes[avatarBytes.length - 1]).toBe("A".charCodeAt(0));
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		// The extras moved aside; the marker is gone.
+		expect(await isFile(join(target.backupsDir, resumed.movedAsideDir ?? "", "characters", "b-only.json"))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	// SU-12/A1 R-B: a re-run tail over a result file that ALREADY says this
+	// outcome for this nonce leaves the record EXACTLY as it is — the
+	// original failure's detail and finishedAt are what the normal app reads
+	// as "the last restore's outcome"; a start that moved nothing must not
+	// move the record — and answers that recorded result. (Red before the
+	// behavior: the tail rewrote the record unconditionally.)
+	it("a rollback re-run over a recorded result of the same nonce keeps its detail and finishedAt byte for byte (R-B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraAsideAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`, "characters", "mira.json");
+
+		// Run 1: a failed swap, a clean rollback — the result file records
+		// the ORIGINAL failure (its injected detail, FIXED_NOW's stamp).
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			rename: async (from, to) => {
+				if (to === miraAsideAbs) throw new Error("injected mid-swap failure");
+				await rename(from, to);
+			},
+		}), "rolled-back");
+		const resultPath = pendingRestoreResultPath(target.dataDir);
+		const bytesAfterRun1 = new Uint8Array(await readFile(resultPath));
+		const recorded = await readResult(target);
+		expect(recorded.detail).toBe("injected mid-swap failure");
+
+		// The marker survives (the recorded rollback written back).
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+			swapRolledBack: true,
+		});
+
+		// Run 2 on a LATER clock: nothing moves and the record does not move.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => LATER_NOW }), "rolled-back");
+		const bytesAfterRun2 = new Uint8Array(await readFile(resultPath));
+		expect(Buffer.from(bytesAfterRun2).equals(Buffer.from(bytesAfterRun1))).toBe(true);
+		// The hook answers the recorded result — original detail, original time.
+		expect(second.detail).toBe("injected mid-swap failure");
+		expect(second.finishedAt).toBe(FIXED_NOW.toISOString());
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a rollback re-run with NO result file writes it fresh (R-B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraAsideAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`, "characters", "mira.json");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			rename: async (from, to) => {
+				if (to === miraAsideAbs) throw new Error("injected mid-swap failure");
+				await rename(from, to);
+			},
+		}), "rolled-back");
+		const resultPath = pendingRestoreResultPath(target.dataDir);
+		await rm(resultPath, { force: true });
+
+		// The marker survives; its first result write "failed" (the file is gone).
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+			swapRolledBack: true,
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => LATER_NOW }), "rolled-back");
+		expect(second.reason).toBe("swap_failed");
+		expect(second.detail).toBeNull();
+		expect(second.finishedAt).toBe(LATER_NOW.toISOString());
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.reason).toBe("swap_failed");
+		expect(result.detail).toBeNull();
+	});
+
+	it("a recorded result of the same nonce but ANOTHER status is rewritten (R-B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const miraAsideAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`, "characters", "mira.json");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			rename: async (from, to) => {
+				if (to === miraAsideAbs) throw new Error("injected mid-swap failure");
+				await rename(from, to);
+			},
+		}), "rolled-back");
+		const resultPath = pendingRestoreResultPath(target.dataDir);
+		// A foreign record: the same nonce, but it claims the swap applied.
+		const recorded = await readResult(target);
+		const foreign: PendingRestoreResult = { ...recorded, status: "applied", detail: null };
+		await writeFile(resultPath, `${JSON.stringify(foreign, null, 2)}\n`, "utf-8");
+
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...stagedMarker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const })),
+			swapRolledBack: true,
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => LATER_NOW }), "rolled-back");
+		// Rewritten fresh: the lie is gone, the record is the re-run's truth.
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.finishedAt).toBe(LATER_NOW.toISOString());
+		expect(second.finishedAt).toBe(LATER_NOW.toISOString());
+	});
+
+	it("an applied re-run over a recorded applied result of the same nonce keeps its finishedAt (R-B)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const savedMarkers: PendingRestoreMarker[] = [];
+
+		// Run 1: the swap applies — the result records it at FIXED_NOW.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		expectStatus(await runHook(target, {
+			now: () => FIXED_NOW,
+			writeMarker: async (dataDir, backupsDir, savedMarker) => {
+				savedMarkers.push(savedMarker);
+				await writeMarker(dataDir, backupsDir, savedMarker);
+			},
+		}), "applied");
+		const resultPath = pendingRestoreResultPath(target.dataDir);
+		const bytesAfterRun1 = new Uint8Array(await readFile(resultPath));
+		const last = savedMarkers.at(-1);
+		expect(last?.swapCompleted).toBe(true);
+
+		// The completed marker survives.
+		await writeMarker(target.dataDir, target.backupsDir, last as PendingRestoreMarker);
+
+		// Run 2 on a LATER clock: the file keeps its finishedAt.
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const second = expectStatus(await runHook(target, { now: () => LATER_NOW }), "applied");
+		expect(second.finishedAt).toBe(FIXED_NOW.toISOString());
+		const bytesAfterRun2 = new Uint8Array(await readFile(resultPath));
+		expect(Buffer.from(bytesAfterRun2).equals(Buffer.from(bytesAfterRun1))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	});
+
+	it("a non-boolean completion field is a corrupt marker: refused and kept, nothing moves", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const crafted: Record<string, unknown> = { ...marker, swapCompleted: "yes" };
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(crafted, null, 2)}\n`, "utf-8");
+		const filesBefore = await fileHashes(target, [...target.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// Kept — a marker this build does not understand may name a
+		// half-finished swap.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Nothing moved.
+		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
 	});
 });

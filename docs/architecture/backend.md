@@ -77,7 +77,11 @@ Both entry points delegate to `server-runtime.ts:startServerRuntime()`, which us
 13. Hono app creation with auth middleware (`createApp()`)
 14. **Handler swap** — the mutable `fetchHandler` closure is reassigned from the loading placeholder to `app.fetch`; all subsequent requests hit the real Hono app
 
-Steps 8–9 report progress through `config.onStartupProgress` (`storage-update` state + restore-point path, then `store-opened`) — the collected events are how a failed start says truthfully how far it got.
+Steps 7–9 report progress through `config.onStartupProgress` — the collected events are how a failed start says truthfully how far it got.
+The `pending-restore` event fires right after step 7, only when a marker existed, and carries the hook's outcome for THIS start (`applied` / `rolled-back` / `failed` with its reason).
+The `storage-update` event carries step 8's state and restore-point path.
+`store-opened` fires from inside `createDb` — through its `onOpened` callback (`packages/db/src/db-connection.ts`), the moment the database FILE is open and registered, BEFORE migrations and the reconcile pass run inside the same open.
+`store-ready` fires when step 9's open completed (SU-12/A1), so a failure in between reads as opened but not ready.
 
 **On refused or failed init — recovery mode (AD-033):** the handler swaps to the recovery app (`recovery-app.ts`) — a second Hono app on the same port, serving `/health` as a 503 with a minimal `recovery` object, `GET /api/recovery/status`, and the local-only actions (`GET /api/recovery/backups`, `POST /api/recovery/restore`, `POST /api/recovery/retry`; routes, shapes and the action gate in the [API reference](./api-reference.md#recovery-mode-a-refused-or-failed-start)) — instead of hanging on the loading placeholder forever.
 Each wiring does the hand-off in its own attempt function's catch:

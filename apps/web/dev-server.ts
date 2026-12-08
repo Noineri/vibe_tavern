@@ -29,6 +29,7 @@ import {
 	getCurrentVersion,
 	apiNotReadyResponse,
 	serveErrorResponse,
+	readApplicationMigrationJournal,
 	readJournalFromFile,
 	resolveRuntimeStorePaths,
 	type StartupProgress,
@@ -116,6 +117,9 @@ if (apiEnabled) {
 					actions: {
 						dataDir,
 						readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(dataDir).dbPath),
+						// The schema comparison's fallback (SU-12/A1): a restore may
+						// be staged over an unreadable current database.
+						readApplicationMigrationJournal: readApplicationMigrationJournal(),
 						stopServer: () => {
 							server.stop(true);
 							return true;

@@ -44,3 +44,36 @@ export const recoveryRestoreRequestSchema = z
 
 /** Parsed restore body: the archive's file name as sent. */
 export type RecoveryRestoreRequest = z.infer<typeof recoveryRestoreRequestSchema>;
+
+/**
+ * GET /api/recovery/status's `failure` object — the typed `StartupFailure`
+ * (`services/api/src/server/startup-failure.ts`) as the wire sees it.
+ * Declared here so the wire shape has ONE validation: the store's TRUE state
+ * (`storeOpened` — the database FILE was opened in this process;
+ * `storeReady` — the whole open completed) and the start's own restore
+ * outcome (`restoreAtThisStart` — what the pending-restore hook did THIS
+ * start, null when no marker existed) are contract, not convention
+ * (SU-12/A1). Strict per the api-contracts norm.
+ */
+export const recoveryStartupFailureSchema = z
+  .object({
+    stage: z.enum(["restore-point", "boot"]),
+    storageUpdate: z.enum(["not-reached", "refused", "approved", "not-needed"]),
+    storeOpened: z.boolean(),
+    storeReady: z.boolean(),
+    restorePointPath: z.string().nullable(),
+    restoreAtThisStart: z
+      .object({
+        status: z.enum(["applied", "rolled-back", "failed"]),
+        reason: z.string().nullable(),
+      })
+      .strict()
+      .nullable(),
+    reason: z.string(),
+    errorName: z.string(),
+    cause: z.enum(["disk_full", "access_denied", "file_locked", "database_damaged", "unknown"]),
+  })
+  .strict();
+
+/** Parsed status failure: the recovery screen's facts about the failed start. */
+export type RecoveryStartupFailure = z.infer<typeof recoveryStartupFailureSchema>;

@@ -2,8 +2,7 @@ import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { migrate } from 'drizzle-orm/bun-sqlite/migrator';
 import { Database } from 'bun:sqlite';
 import { join, resolve } from 'node:path';
-import { mkdir, readdir, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, rm } from 'node:fs/promises';
 import * as schema from './db-schema.js';
 import { runBootDataPasses, type BootDataPassesOptions } from './boot-data-passes.js';
 import {
@@ -26,125 +25,16 @@ export type AppDb = ReturnType<typeof drizzle<typeof schema>>;
 
 // ─── Test-only handle registry + temp-dir sweep ─────────────────────────
 //
-// createDb() registers its raw bun:sqlite handle here, and the test suites
-// (services/api + packages/db — each a single bun:test process spanning many
-// files) release EVERY handle in one process-global afterAll, then sweep the
-// temp dirs. Two reasons it's needed:
-//  1. Without closing, bun:sqlite keeps WAL/SHM handles open and `rm` of the
-//     temp dir fails with EBUSY/EPERM on Windows.
-//  2. Temp dirs are created all over the tests (mkdtemp for file stores, DB
-//     roots, scratch) — only a sweep of os.tmpdir() catches them all; tracking
-//     dbPath alone misses the `createDb(":memory:")` + separate-mkdtemp cases.
-// At peak 12,000+ orphaned dirs had accumulated under %TEMP% before this.
-// closeAllDbs() is wired in via a `bunfig.toml [test] preload` in each suite.
-const openedDatabases = new Set<Database>();
+// Moved VERBATIM to db-test-sweep.ts (SU-12/A1): the test suites'
+// release-every-handle-and-sweep concern is one cohesive part, and the
+// `onOpened` callback plus the failed-open close pushed this file over its
+// 800-line arch-gate cap. createDb keeps only the REGISTRY: handles register
+// on open (both branches), and a failed open closes and deregisters its own.
+// closeAllDbs keeps its public path — the re-export below, so @vibe-tavern/db's
+// barrel and the test preloads are untouched.
+import { openedDatabases } from './db-test-sweep.js';
 
-/** Basenames a test temp root is allowed to have. The sweep only touches
- *  os.tmpdir() children whose name matches one of these prefixes, so a real
- *  data dir (or an unrelated temp file) is never removed. */
-const TEST_TEMP_PREFIX = /^(vt-|coauthor-|vibe-tavern-)/i;
-
-async function rmWithRetry(target: string): Promise<boolean> {
-  // Two quick retries only. The grace delay in closeAllDbs already lets Windows
-  // release WAL/SHM handles after sqlite.close(); a long per-dir backoff here
-  // would multiply across hundreds of dirs and blow the afterAll hook timeout.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await rm(target, { recursive: true, force: true });
-      return true;
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if ((code === 'EBUSY' || code === 'EPERM' || code === 'ENOTEMPTY') && attempt < 2) {
-        await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
-        continue;
-      }
-      return false;
-    }
-  }
-  return false;
-}
-
-/** Remove os.tmpdir() children that match a test prefix AND were created/touched
- * during this run (mtime >= since). The mtime bound + prefix guard make this
- * safe: it never touches dirs from before the run or with non-test names.
- *
- * Returns how many matched dirs were LEFT BEHIND (rm failed or the deadline
- * had already passed), so the caller can stop early instead of grinding more
- * passes after the work is done or hopeless. */
-async function sweepTestTempDirs(since: number, deadline: number): Promise<number> {
-  const tmp = String(tmpdir());
-  let entries: string[];
-  try {
-    entries = await readdir(tmp);
-  } catch {
-    return 0;
-  }
-  let leftover = 0;
-  await Promise.all(
-    entries
-      .filter((name) => TEST_TEMP_PREFIX.test(name))
-      .map(async (name) => {
-        const full = join(tmp, name);
-        try {
-          if (Date.now() >= deadline) {
-            leftover += 1;
-            return;
-          }
-          const st = await stat(full);
-          if (st.isDirectory() && st.mtimeMs >= since) {
-            const removed = await rmWithRetry(full);
-            if (!removed) leftover += 1;
-          }
-        } catch {
-          /* skip unreadable entries */
-        }
-      }),
-  );
-  return leftover;
-}
-
-/** Close every opened SQLite handle and sweep the run's temp dirs. Called once
- * from a global afterAll registered via a `bunfig.toml [test] preload`. Pass
- * `sweepSince` = the timestamp the preload captured at import (before tests) so
- * only dirs created during THIS run are removed. Safe when empty; never throws.
- *
- * The sweep is DEADLINE-BOUNDED (`sweepDeadlineMs`, default 25s): on a loaded
- * windows runner — several suites sweeping %TEMP% concurrently, WAL/SHM handle
- * release lagging, Defender re-scanning every removed file — an unbounded
- * multi-pass sweep ran past its own 60s afterAll hook budget (CI run
- * 34748163545: a phantom `(unnamed)` hook timeout at 73s). A bounded sweep
- * that gives up and warns cannot blow the hook; leftover dirs on ephemeral CI
- * runners die with the VM, and on dev machines the next run sweeps them. */
-export async function closeAllDbs(options?: { sweepSince?: number; sweepDeadlineMs?: number }): Promise<void> {
-  for (const sqlite of openedDatabases) {
-    try {
-      sqlite.close();
-    } catch (err: unknown) {
-      console.warn('[db] test cleanup: close failed:', err);
-    }
-  }
-  openedDatabases.clear();
-  if (options?.sweepSince !== undefined) {
-    // Windows releases bun:sqlite's WAL/SHM file handles ASYNCHRONOUSLY after
-    // sqlite.close() returns — measured ~700-1200ms before the OS lets rm
-    // through. One grace covering the measured window up front beats a short
-    // pre-pass sleep whose first sweep then mostly eats EBUSY retries.
-    const deadline = Date.now() + (options.sweepDeadlineMs ?? 25_000);
-    await new Promise((r) => setTimeout(r, 700));
-    // Retries stay bounded: a couple of short-grace passes catch stragglers
-    // (Bun's rm ignores Node's maxRetries, so the retry has to be manual and
-    // bounded). Clean early-exit keeps healthy runs at a single sweep.
-    for (let pass = 0; pass < 4; pass++) {
-      const leftover = await sweepTestTempDirs(options.sweepSince, deadline);
-      if (leftover === 0) return;
-      if (Date.now() >= deadline) {
-        console.warn(`[db] test cleanup: sweep deadline hit with ${leftover} temp dir(s) left behind`);
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
-}
+export { closeAllDbs } from './db-test-sweep.js';
 
 /**
  * A drizzle transaction client (the `tx` passed to `db.transaction(cb)`'s
@@ -663,8 +553,12 @@ async function ensureAlterColumns(sqlite: Database, migrationsFolder: string): P
 /** The full option set a production store open can carry: the migration
  *  opt-outs plus the boot-data-pass decisions. The storage reconcile rides as
  *  plain data — the caller (the server's restore-point gate) has already
- *  decided; `packages/db` never imports `services/api`. */
-export type CreateDbRunOptions = CreateDbOptions & BootDataPassesOptions;
+ *  decided; `packages/db` never imports `services/api`. `onOpened` (SU-12/A1)
+ *  fires the moment the database file is open and registered — BEFORE the
+ *  pragmas, the migrations and the boot passes — so the caller reports the
+ *  store's state truthfully: a failure inside the open still reads as
+ *  "opened". */
+export type CreateDbRunOptions = CreateDbOptions & BootDataPassesOptions & { readonly onOpened?: () => void };
 
 export async function createDb(dbPath: string, migrationsFolderOverride?: string, options?: CreateDbRunOptions): Promise<AppDb> {
   // TS-1 test fast path (see db-template.ts): with the switch enabled by a
@@ -689,6 +583,7 @@ export async function createDb(dbPath: string, migrationsFolderOverride?: string
     // Register the raw handle so test suites can release it (and sweep the temp
     // dirs) in a single global afterAll — see closeAllDbs. No-op for production.
     openedDatabases.add(sqlite);
+    options?.onOpened?.();
     registerSidechatSearchFunctions(sqlite);
     sqlite.exec('PRAGMA journal_mode = WAL');
     sqlite.exec(`PRAGMA busy_timeout = 5000`);
@@ -696,105 +591,163 @@ export async function createDb(dbPath: string, migrationsFolderOverride?: string
     return drizzle(sqlite, { schema });
   }
   await mkdir(resolve(dbPath, '..'), { recursive: true });
-  const sqlite = new Database(dbPath);
-  // Register the raw handle so test suites can release it (and sweep the temp
-  // dirs) in a single global afterAll — see closeAllDbs. No-op for production.
-  openedDatabases.add(sqlite);
-  registerSidechatSearchFunctions(sqlite);
-  sqlite.exec('PRAGMA journal_mode = WAL');
-  // Transient write contention (a second local process sharing this WAL db —
-  // dev server + prod server + ad-hoc probes) must WAIT, not throw instantly:
-  // bun:sqlite's default busy_timeout is 0, and on 2026-08-21 a live server
-  // died wholesale on an unguarded quota-poll INSERT hitting a momentary
-  // SQLITE_BUSY. 5s turns contention into a retry window that outlasts any
-  // local writer's transaction.
-  sqlite.exec(`PRAGMA busy_timeout = 5000`);
-  sqlite.exec('PRAGMA foreign_keys = ON');
-
-  const db = drizzle(sqlite, { schema });
-  const migrationsFolder = migrationsFolderOverride ?? await resolveMigrationsFolder();
-
-  console.log(`[db] Migrations folder: ${migrationsFolder}`);
-
-  // ─── drizzle-orm #5782 defense ────────────────────────────────────────────
-  // drizzle-kit emits `PRAGMA foreign_keys=OFF;` at the top of every table-
-  // rebuild migration (CREATE __new_x → INSERT…SELECT → DROP x → RENAME) to
-  // disarm ON DELETE CASCADE during the rebuild. drizzle-orm's migrator then
-  // wraps each migration in BEGIN…COMMIT, and SQLite IGNORES PRAGMA foreign_keys
-  // inside a transaction. Result: the protective pragma is neutralized, FK stays
-  // ON, `DROP TABLE parent` becomes an implicit `DELETE FROM parent` which
-  // CASCADES — silently wiping every child table. This is exactly how
-  // lore_entries was emptied when 0037 rebuilt lorebooks (Olesya's loss).
-  // Workaround (upstream-recommended): flip FK OFF on the raw handle BEFORE
-  // migrate() opens its BEGIN, then restore ON for normal app queries.
-  sqlite.exec('PRAGMA foreign_keys = OFF');
-  // The folder migrate() runs from: when work is pending, a temp copy whose
-  // rebuild CHECK constraints carry unqualified column references —
-  // rename-safe on every SQLite ≥ 3.25 (normalizeDunderCheckReferences;
-  // bun's macOS/arm64 build links a pre-3.46 SQLite whose RENAME leaves the
-  // `"__new_x"."col"` CHECK references dangling, CI 2026-11-01). Committed
-  // migration files are never edited; the temp copy exists only for this
-  // migrate() and is removed in the finally below. Boots with nothing pending
-  // — the steady state — read the official folder with zero staging cost.
-  let migrateFolder = migrationsFolder;
-  let stagedFolder: string | null = null;
-  try {
-    await baselineLegacyDb(sqlite, migrationsFolder);
-    await rebaseToBaseline(sqlite, migrationsFolder);
-
-    // Door 1 of the 0059-class defense: backfill legacy NULLs BEFORE migrate()
-    // so a pending table-rebuild applies in-order instead of dying on NOT NULL
-    // (which is what produced the scary "migrate() failed … healing" boot).
-    await preBackfillPendingRebuilds(sqlite, migrationsFolder);
-
-    if (await hasPendingMigrations(sqlite, migrationsFolder)) {
-      stagedFolder = await stageRenameSafeMigrationsFolder(migrationsFolder);
-      migrateFolder = stagedFolder;
-    }
-
-    // Try normal migration first
-    try {
-      migrate(db, { migrationsFolder: migrateFolder });
-    } catch (migrateErr: unknown) {
-      // migrate() can fail when a previous ensureAlterColumns() pre-flight
-      // already added columns but didn't stamp the migration, leaving partial state.
-      // Heal by splitting unstamped migrations into individual statements
-      // and tolerating "already exists" / "duplicate column" errors.
-      // The chain includes the SQLite cause under drizzle's wrapper message
-      // ("Failed to run the query '…'" alone hides the real reason — the
-      // 2026-11-01 macOS smoke failure was undiagnosable from the wrapper text).
-      console.warn(`[db] migrate() failed (${errorMessageChain(migrateErr)}), healing partial state...`);
-      await healPartialMigrations(sqlite, migrationsFolder);
-      migrate(db, { migrationsFolder: migrateFolder });
-    }
-
-    // Post-migration integrity checks
-    await repairMissingTables(sqlite, migrationsFolder);
-    await ensureFinalSchemaColumns(sqlite, migrationsFolder);
-    await ensureAlterColumns(sqlite, migrationsFolder);
-
-    // Door 2 of the 0059-class defense: close the heal-gap — an un-stamped
-    // rebuild whose target table is still in legacy shape (the watermark has
-    // moved past it, so migrate() will never retry it on its own).
-    await repairSkippedRebuilds(sqlite, migrationsFolder);
-
-    // One-time JS data passes (trace chunk dedup, SC-23b variant backfill,
-    // the gated storage reconcile) — see boot-data-passes.ts. Idempotent +
-    // crash-resumable, so a crash mid-pass just re-runs it on the next boot.
-    // Awaited: the reconcile pass reads the data-dir file copies, and the boot
-    // must not open stores onto a half-reconciled database. The option reaches
-    // this point only from a caller that already took the restore point (the
-    // server's gate); the template clone branch above is test-only and never
-    // carries it.
-    await runBootDataPasses(sqlite, options);
-  } finally {
-    if (stagedFolder) await rm(stagedFolder, { recursive: true, force: true });
-    // Restore FK enforcement for normal app queries (the OFF above was scoped
-    // to the migration phase only). See the #5782 note above for why this is
-    // the correct place to flip it back on.
-    sqlite.exec('PRAGMA foreign_keys = ON');
-  }
-
-  return db;
+  // SU-12/A1 R-E: ONE guard around the whole open. Before this, only the
+  // migration block was covered — the statements between `new Database` and
+  // it (the function registration, the pragmas, drizzle(), the migrations
+  // folder resolution, the FK-off) ran unguarded, and the most realistic
+  // failure — a DAMAGED database file, the very reason recovery mode exists
+  // — threw at the first pragma and leaked the open handle. Every failure
+  // after the handle exists now closes and deregisters it, and the ORIGINAL
+  // error propagates untouched. The close logic lives inside
+  // openAndMigrateDb, once — this call is the whole open.
+  return await openAndMigrateDb(dbPath, migrationsFolderOverride, options);
 }
 
+/**
+ * The real open's body — handle creation, the pragmas, the migration run and
+ * the boot passes — moved VERBATIM out of createDb (SU-12/A1 R-E) so that
+ * ONE guard covers everything after the handle exists: on ANY failure (a
+ * damaged database file's first pragma, a refused migrations folder, a
+ * failed migration) this function closes and deregisters the handle itself
+ * and rethrows the original error. It returns the drizzle wrapper.
+ */
+async function openAndMigrateDb(
+  dbPath: string,
+  migrationsFolderOverride: string | undefined,
+  options: CreateDbRunOptions | undefined,
+): Promise<AppDb> {
+  // SU-12/A1 R-E: the ONE guard — EVERY failure after the handle exists
+  // closes and deregisters it (closeAllDbs must not see a closed handle),
+  // and the ORIGINAL error propagates untouched. The close lives HERE,
+  // once — before this, only the migration block was covered, and the
+  // most realistic failure (a DAMAGED database file, the very reason
+  // recovery mode exists) threw at the first pragma and leaked the handle.
+  let sqlite: Database | null = null;
+  try {
+    sqlite = new Database(dbPath);
+    // Register the raw handle so test suites can release it (and sweep the temp
+    // dirs) in a single global afterAll — see closeAllDbs. No-op for production.
+    openedDatabases.add(sqlite);
+    // SU-12/A1: the store is OPEN the moment the handle exists and is
+    // registered — before the pragmas, the migrations and the boot passes, so
+    // a failure inside any of them still reads as "opened" on the recovery
+    // screen (the update's work has written by then).
+    options?.onOpened?.();
+    registerSidechatSearchFunctions(sqlite);
+    sqlite.exec('PRAGMA journal_mode = WAL');
+    // Transient write contention (a second local process sharing this WAL db —
+    // dev server + prod server + ad-hoc probes) must WAIT, not throw instantly:
+    // bun:sqlite's default busy_timeout is 0, and on 2026-08-21 a live server
+    // died wholesale on an unguarded quota-poll INSERT hitting a momentary
+    // SQLITE_BUSY. 5s turns contention into a retry window that outlasts any
+    // local writer's transaction.
+    sqlite.exec(`PRAGMA busy_timeout = 5000`);
+    sqlite.exec('PRAGMA foreign_keys = ON');
+
+    const db = drizzle(sqlite, { schema });
+    const migrationsFolder = migrationsFolderOverride ?? await resolveMigrationsFolder();
+
+    console.log(`[db] Migrations folder: ${migrationsFolder}`);
+
+    // ─── drizzle-orm #5782 defense ────────────────────────────────────────────
+    // drizzle-kit emits `PRAGMA foreign_keys=OFF;` at the top of every table-
+    // rebuild migration (CREATE __new_x → INSERT…SELECT → DROP x → RENAME) to
+    // disarm ON DELETE CASCADE during the rebuild. drizzle-orm's migrator then
+    // wraps each migration in BEGIN…COMMIT, and SQLite IGNORES PRAGMA foreign_keys
+    // inside a transaction. Result: the protective pragma is neutralized, FK stays
+    // ON, `DROP TABLE parent` becomes an implicit `DELETE FROM parent` which
+    // CASCADES — silently wiping every child table. This is exactly how
+    // lore_entries was emptied when 0037 rebuilt lorebooks (Olesya's loss).
+    // Workaround (upstream-recommended): flip FK OFF on the raw handle BEFORE
+    // migrate() opens its BEGIN, then restore ON for normal app queries.
+    sqlite.exec('PRAGMA foreign_keys = OFF');
+    // The folder migrate() runs from: when work is pending, a temp copy whose
+    // rebuild CHECK constraints carry unqualified column references —
+    // rename-safe on every SQLite ≥ 3.25 (normalizeDunderCheckReferences;
+    // bun's macOS/arm64 build links a pre-3.46 SQLite whose RENAME leaves the
+    // `"__new_x"."col"` CHECK references dangling, CI 2026-11-01). Committed
+    // migration files are never edited; the temp copy exists only for this
+    // migrate() and is removed in the finally below. Boots with nothing pending
+    // — the steady state — read the official folder with zero staging cost.
+    let migrateFolder = migrationsFolder;
+    let stagedFolder: string | null = null;
+    let openFailed = false;
+    try {
+      await baselineLegacyDb(sqlite, migrationsFolder);
+      await rebaseToBaseline(sqlite, migrationsFolder);
+
+      // Door 1 of the 0059-class defense: backfill legacy NULLs BEFORE migrate()
+      // so a pending table-rebuild applies in-order instead of dying on NOT NULL
+      // (which is what produced the scary "migrate() failed … healing" boot).
+      await preBackfillPendingRebuilds(sqlite, migrationsFolder);
+
+      if (await hasPendingMigrations(sqlite, migrationsFolder)) {
+        stagedFolder = await stageRenameSafeMigrationsFolder(migrationsFolder);
+        migrateFolder = stagedFolder;
+      }
+
+      // Try normal migration first
+      try {
+        migrate(db, { migrationsFolder: migrateFolder });
+      } catch (migrateErr: unknown) {
+        // migrate() can fail when a previous ensureAlterColumns() pre-flight
+        // already added columns but didn't stamp the migration, leaving partial state.
+        // Heal by splitting unstamped migrations into individual statements
+        // and tolerating "already exists" / "duplicate column" errors.
+        // The chain includes the SQLite cause under drizzle's wrapper message
+        // ("Failed to run the query '…'" alone hides the real reason — the
+        // 2026-11-01 macOS smoke failure was undiagnosable from the wrapper text).
+        console.warn(`[db] migrate() failed (${errorMessageChain(migrateErr)}), healing partial state...`);
+        await healPartialMigrations(sqlite, migrationsFolder);
+        migrate(db, { migrationsFolder: migrateFolder });
+      }
+
+      // Post-migration integrity checks
+      await repairMissingTables(sqlite, migrationsFolder);
+      await ensureFinalSchemaColumns(sqlite, migrationsFolder);
+      await ensureAlterColumns(sqlite, migrationsFolder);
+
+      // Door 2 of the 0059-class defense: close the heal-gap — an un-stamped
+      // rebuild whose target table is still in legacy shape (the watermark has
+      // moved past it, so migrate() will never retry it on its own).
+      await repairSkippedRebuilds(sqlite, migrationsFolder);
+
+      // One-time JS data passes (trace chunk dedup, SC-23b variant backfill,
+      // the gated storage reconcile) — see boot-data-passes.ts. Idempotent +
+      // crash-resumable, so a crash mid-pass just re-runs it on the next boot.
+      // Awaited: the reconcile pass reads the data-dir file copies, and the boot
+      // must not open stores onto a half-reconciled database. The option reaches
+      // this point only from a caller that already took the restore point (the
+      // server's gate); the template clone branch above is test-only and never
+      // carries it.
+      await runBootDataPasses(sqlite, options);
+    } catch (error) {
+      // The close lives ONCE, in THIS function's outer catch — this inner
+      // catch only flags the FK-ON skip in the finally below.
+      openFailed = true;
+      throw error;
+    } finally {
+      if (stagedFolder) await rm(stagedFolder, { recursive: true, force: true });
+      // Restore FK enforcement for normal app queries (the OFF above was scoped
+      // to the migration phase only). See the #5782 note above for why this is
+      // the correct place to flip it back on. Guarded: the pragma must never
+      // MASK the original error — on a failed open the handle is closed and
+      // running a pragma on it would throw over the real cause.
+      if (!openFailed) sqlite.exec('PRAGMA foreign_keys = ON');
+    }
+
+    return db;
+  } catch (error) {
+    if (sqlite !== null) {
+      try {
+        sqlite.close();
+      } catch (closeError) {
+        // The handle may already be closed by the failure itself — the
+        // original error is the one that matters, never this one.
+        console.warn('[db] test registry: closing a failed-open handle failed:', closeError);
+      }
+      openedDatabases.delete(sqlite);
+    }
+    throw error;
+  }
+}

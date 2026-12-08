@@ -77,6 +77,8 @@ const VALID_STATUS: RecoveryStatusResponse = {
 			stage: "restore-point",
 			storageUpdate: "refused",
 			storeOpened: false,
+			storeReady: false,
+			restoreAtThisStart: null,
 			restorePointPath: null,
 			reason: "the restore point could not be written: ENOSPC",
 			errorName: "StartupRefusedError",

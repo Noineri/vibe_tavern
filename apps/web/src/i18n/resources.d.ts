@@ -3006,7 +3006,7 @@ export default interface Resources {
     "recovery_restore_dialog_title": "Restore from a backup",
     "recovery_restore_fail_access_denied": "The app could not access its data folder. Check your antivirus and try again.",
     "recovery_restore_fail_busy": "Another restore is already being prepared. Wait a moment and press \"Back\".",
-    "recovery_restore_fail_current_db": "The current database file could not be read to compare it with the backup. Choose another backup or write to the developer, attaching the error description.",
+    "recovery_restore_fail_current_db": "The current database file could not be read to compare it with the backup. Write to the developer, attaching the error description.",
     "recovery_restore_fail_damaged": "This backup is damaged, or it is not a Vibe Tavern backup. Choose another backup or write to the developer, attaching the error description.",
     "recovery_restore_fail_disk_full": "There is not enough space on the disk. Free up space and try again.",
     "recovery_restore_fail_file_locked": "The backup file is held by another program. Close that program and try again.",

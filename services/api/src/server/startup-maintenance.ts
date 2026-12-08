@@ -127,10 +127,16 @@ export function scheduleStagingSweep(deps: {
  * rolled back, refused, no marker — is a value it records); the try/catch
  * here is the belt under that contract, exactly like the automatic-backup
  * wrapper's: a rejecting hook (or a test-injected one) is caught and logged
- * with the stable prefix, and the boot continues. The hook's injected log
- * carries the outcome lines; the wrapper adds only the crash line. Structural
- * deps on purpose: the real caller passes the domain function, the wiring
- * test passes fakes.
+ * with the stable prefix, and the boot continues.
+ *
+ * The outcome travels (SU-12/A1): the wrapper RESOLVES WITH the hook's
+ * outcome so the start can report it as the `pending-restore` progress
+ * event — the recovery screen's "a restore of this start" fact. A
+ * `no-marker` outcome resolves as itself (the caller reports nothing); the
+ * belt's crash path resolves `undefined` (nothing is known — no event).
+ * The hook's injected log carries the outcome lines; the wrapper adds only
+ * the crash line. Structural deps on purpose: the real caller passes the
+ * domain function, the wiring test passes fakes.
  */
 export async function swapPendingRestoreBeforeStore(deps: {
 	readonly dataDir: string;
@@ -138,9 +144,9 @@ export async function swapPendingRestoreBeforeStore(deps: {
 	readonly dbPath: string;
 	/** The hook function — injectable so the wiring test can record or reject. */
 	readonly applyPendingRestore: (input: ApplyPendingRestoreInput) => Promise<PendingRestoreOutcome>;
-}): Promise<void> {
+}): Promise<PendingRestoreOutcome | undefined> {
 	try {
-		await deps.applyPendingRestore({
+		return await deps.applyPendingRestore({
 			dataDir: deps.dataDir,
 			dbPath: deps.dbPath,
 			log: (message, error) => {
@@ -150,5 +156,6 @@ export async function swapPendingRestoreBeforeStore(deps: {
 		});
 	} catch (error) {
 		console.error("[restore] pending-restore swap crashed:", error);
+		return undefined;
 	}
 }

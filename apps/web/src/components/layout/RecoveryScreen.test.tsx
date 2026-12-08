@@ -119,6 +119,10 @@ function makeFailure(overrides: Partial<FailureInfo> = {}): FailureInfo {
 		stage: "restore-point",
 		storageUpdate: "refused",
 		storeOpened: false,
+		// SU-12/A1: the store's true state and the start's own restore outcome
+		// — the defaults read as "nothing opened, no restore of this start".
+		storeReady: false,
+		restoreAtThisStart: null,
 		restorePointPath: null,
 		reason: TECH_REASON,
 		errorName: "StartupRefusedError",

@@ -70,7 +70,7 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 		const calls: string[] = [];
 		const console_ = captureConsole();
 		try {
-			await swapPendingRestoreBeforeStore({
+			const outcome = await swapPendingRestoreBeforeStore({
 				dataDir: DATA_DIR,
 				dbPath: DB_PATH,
 				applyPendingRestore: fakeHook(
@@ -89,6 +89,20 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 					calls,
 				),
 			});
+			// SU-12/A1: the outcome TRAVELS — the start reports it as the
+			// `pending-restore` progress event for the recovery screen.
+			expect(outcome).toEqual({
+				resultVersion: 1,
+				status: "applied",
+				mode: "replace",
+				nonce: "nonce-wiring",
+				restorePoint: "pre-restore-2026-12-04T12-00-00-000Z.vtbackup",
+				reason: null,
+				detail: null,
+				movedAsideDir: "replaced-2026-12-04T12-00-00-000Z",
+				appliedCount: 4,
+				finishedAt: "2026-12-04T12:05:00.000Z",
+			});
 			// The wrapper resolved AFTER the swap recorded its completion and
 			// BEFORE any store could open — the boot awaits it.
 			const storeFactory = fakeOpenStore(calls);
@@ -105,15 +119,16 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 		}
 	});
 
-	it("logs the no-op outcome and still resolves before the store opens", async () => {
+	it("logs the no-op outcome, resolves before the store opens, and carries the no-marker outcome through", async () => {
 		const calls: string[] = [];
 		const console_ = captureConsole();
 		try {
-			await swapPendingRestoreBeforeStore({
+			const outcome = await swapPendingRestoreBeforeStore({
 				dataDir: DATA_DIR,
 				dbPath: DB_PATH,
 				applyPendingRestore: fakeHook({ status: "no-marker" }, calls),
 			});
+			expect(outcome).toEqual({ status: "no-marker" });
 			expect(calls).toEqual([`swap:${DATA_DIR}:${DB_PATH}`]);
 			expect(console_.lines.join("\n")).not.toContain("crashed");
 		} finally {
@@ -121,7 +136,7 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 		}
 	});
 
-	it("a rejecting hook is caught and logged with the stable prefix — the wrapper never throws", async () => {
+	it("a rejecting hook is caught and logged with the stable prefix — the wrapper resolves undefined (nothing to report)", async () => {
 		const console_ = captureConsole();
 		try {
 			await expect(

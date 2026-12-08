@@ -14,7 +14,7 @@
  */
 
 import { createRecoveryApp, type RecoveryActions } from "./recovery-app.js";
-import { readJournalFromFile } from "./migration-journal-file.js";
+import { readApplicationMigrationJournal, readJournalFromFile } from "./migration-journal-file.js";
 import { stopRuntimeServer } from "./runtime-shutdown.js";
 import { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
 import {
@@ -64,6 +64,10 @@ export function runtimeRecoveryActions(config: { readonly dataDir: string }): Om
 	return {
 		dataDir: config.dataDir,
 		readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(config.dataDir).dbPath),
+		// The schema comparison's fallback (SU-12/A1): a restore may be staged
+		// over an unreadable current database — the copy is compared with the
+		// application's own migrations.
+		readApplicationMigrationJournal: readApplicationMigrationJournal(),
 		stopServer: stopRuntimeServer,
 		exit: (code) => process.exit(code),
 		log: (message, error) => {

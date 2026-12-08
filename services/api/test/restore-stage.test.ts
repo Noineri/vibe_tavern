@@ -54,6 +54,7 @@ import {
 	type StagedReplaceRestore,
 } from "../src/domain/backup/restore-service.js";
 import { DomainError } from "../src/shared/errors.js";
+import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 
 const VT_VERSION = "1.5.2-test";
 const API_KEY = "sk-vt-restore-stage-KEY-do-not-lose";
@@ -325,19 +326,22 @@ async function putBackupArchive(fixture: RestoreStageFixture, archiveName: strin
 }
 
 /** Run the recovery staging under test with the fixture's seams; the
- *  overrides let a test inject its own clock, journal reader or link seam. */
+ *  overrides let a test inject its own clock, journal readers, link seam or
+ *  log for a failure-side pin. */
 async function runRecoveryStage(
 	fixture: RestoreStageFixture,
 	archiveName: string,
-	overrides: Partial<Pick<StageRecoveryRestoreInput, "now" | "readRunningMigrationJournal" | "link">> = {},
+	overrides: Partial<Pick<StageRecoveryRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log">> = {},
 ): Promise<StagedRecoveryRestore> {
 	return stageRecoveryRestore({
 		archiveName,
 		dataDir: fixture.dataDir,
 		readRunningMigrationJournal: overrides.readRunningMigrationJournal ?? fixture.readRunningMigrationJournal,
+		readApplicationMigrationJournal: overrides.readApplicationMigrationJournal ?? fixture.readRunningMigrationJournal,
 		now: overrides.now,
 		link: overrides.link,
-		log: () => {},
+		rm: overrides.rm,
+		log: overrides.log ?? (() => {}),
 	});
 }
 
@@ -479,6 +483,42 @@ describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 		expect(backupsDirents.map((dirent) => dirent.name).sort()).toEqual(["pre-existing.txt", "staging"]);
 		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
 		expect((await readdir(fixture.stagingRoot)).sort()).toEqual([uploadId]);
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	// SU-12/A1: the marker write sits AFTER everything the staging produced,
+	// so its failure — on a full disk, the very situation recovery mode is
+	// for — must remove what the staging created (the extraction this call
+	// validated into place) and this call's own `.tmp-` marker leftover, and
+	// rethrow the ORIGINAL error. On success nothing changes: the extraction
+	// stays, the swap needs it.
+	it("a failed marker write removes the staged extraction and the .tmp- leftover, rethrowing the original error", async () => {
+		const fixture = await makeFixture();
+		const before = await fixture.liveFileHashes();
+		const uploadId = await stageIncomingBackup(fixture);
+		// A directory planted at the `.tmp-` marker path makes the atomic
+		// marker write fail — the full-disk stand-in the packet names.
+		const tmpMarkerPath = join(fixture.backupsDir, ".tmp-pending-restore.json");
+		await mkdir(tmpMarkerPath, { recursive: true });
+
+		let error: unknown = null;
+		try {
+			await runStage(fixture, uploadId);
+		} catch (caught) {
+			error = caught;
+		}
+		// The ORIGINAL system error surfaces — not a mapped refusal.
+		expect(error).not.toBeNull();
+		expect(error).not.toBeInstanceOf(DomainError);
+		expect((error as Error).message).toMatch(/EISDIR|illegal operation on a directory/i);
+
+		// The staging directory's extraction — created by this call's
+		// validation, left in place for the swap on success — is gone.
+		expect(await exists(join(fixture.stagingRoot, uploadId, "extracted"))).toBe(false);
+		// No marker exists, and this call's `.tmp-` leftover is gone.
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+		expect(await exists(tmpMarkerPath)).toBe(false);
+		// Nothing live was touched by the failure path.
 		expect(await fixture.liveFileHashes()).toEqual(before);
 	});
 
@@ -750,21 +790,111 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 		expect(await exists(join(fixture.backupsDir, "broken.vtbackup"))).toBe(true);
 	});
 
+	it("a failed marker write removes the staging directory this call created and rethrows the original error (SU-12/A1)", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		// A directory planted at the `.tmp-` marker path makes the atomic
+		// marker write fail — the full-disk stand-in the packet names.
+		const tmpMarkerPath = join(fixture.backupsDir, ".tmp-pending-restore.json");
+		await mkdir(tmpMarkerPath, { recursive: true });
+
+		let error: unknown = null;
+		try {
+			await runRecoveryStage(fixture, ARCHIVE_NAME);
+		} catch (caught) {
+			error = caught;
+		}
+		// The ORIGINAL system error surfaces — not a mapped refusal.
+		expect(error).not.toBeNull();
+		expect(error).not.toBeInstanceOf(DomainError);
+		expect((error as Error).message).toMatch(/EISDIR|illegal operation on a directory/i);
+
+		// The staging directory THIS call created (the hard link, the
+		// extraction) is gone — nothing in recovery mode sweeps it later.
+		expect(await stagingChildCount(fixture)).toBe(0);
+		// No marker exists, and this call's `.tmp-` leftover is gone.
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+		expect(await exists(tmpMarkerPath)).toBe(false);
+		// The original archive stays untouched in backups/.
+		expect(await exists(join(fixture.backupsDir, ARCHIVE_NAME))).toBe(true);
+	});
+
+	// The cleanup's removals are LOGGED, never swallowed in silence — the
+	// start-up sweep is the net only once the app starts normally; in
+	// recovery mode nothing sweeps these paths. The rm seam forces the FIRST
+	// removal (the staging directory — always the cleanup's first call)
+	// deterministically; the ORIGINAL marker-write error is still the one
+	// thrown.
+	it("a cleanup removal that fails is logged — and the original marker-write error is still the one thrown", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const tmpMarkerPath = join(fixture.backupsDir, ".tmp-pending-restore.json");
+		await mkdir(tmpMarkerPath, { recursive: true });
+		const lines: Array<{ message: string; error: unknown }> = [];
+		let rmCalls = 0;
+		let error: unknown = null;
+		try {
+			await runRecoveryStage(fixture, ARCHIVE_NAME, {
+				log: (message, rmError) => lines.push({ message, error: rmError }),
+				rm: async (path, options) => {
+					rmCalls += 1;
+					if (rmCalls === 1) throw new Error("injected removal failure");
+					return rm(path, options);
+				},
+			});
+		} catch (caught) {
+			error = caught;
+		}
+		// The ORIGINAL system error surfaces — not the cleanup's failure.
+		expect(error).not.toBeNull();
+		expect((error as Error).message).toMatch(/EISDIR|illegal operation on a directory/i);
+		expect((error as Error).message).not.toContain("injected removal failure");
+		// The failed removal is logged with its path and error.
+		const logged = lines.find((line) => line.message.includes("could not remove"));
+		expect(logged).toBeDefined();
+		expect(logged?.message).toContain("staging");
+		// The log contract is (message, error) — the removal's error rides as
+		// the second argument.
+		expect(logged?.error).toBeInstanceOf(Error);
+		expect((logged?.error as Error).message).toContain("injected removal failure");
+		// The SECOND removal ran: the .tmp- leftover is gone.
+		expect(rmCalls).toBe(2);
+		expect(await exists(tmpMarkerPath)).toBe(false);
+		// The staging directory itself lingers — in recovery mode nothing
+		// sweeps it later, which is why the failure is logged.
+		expect(await stagingChildCount(fixture)).toBe(1);
+	});
+
 	it("an unreadable CURRENT database refuses with running_journal_unreadable — never schema_newer", async () => {
 		const fixture = await makeFixture();
 		await putBackupArchive(fixture, ARCHIVE_NAME);
+		// SU-12/A1 (the owner's decision of 2026-12-08): a restore may be
+		// staged over an unreadable current database — the copy is compared
+		// with the application's own migrations. The refusal therefore stays
+		// only when the FALLBACK fails too; these readers pair each current-db
+		// failure mode with a fallback that fails the same way.
+		const appReaders = [
+			async (): Promise<RunningMigrationJournal> => {
+				throw new Error("the application journal is missing");
+			},
+			async (): Promise<RunningMigrationJournal> => {
+				throw new Error("the application journal is not valid JSON");
+			},
+		];
 		const readers = [
 			// The read itself throws.
-			async (): Promise<RunningMigrationJournal> => {
-				throw new Error("the database file is damaged");
-			},
+			{ primary: async (): Promise<RunningMigrationJournal> => { throw new Error("the database file is damaged"); } },
 			// No readable migration journal while the comparison needs one.
-			async (): Promise<RunningMigrationJournal> => ({ lastCreatedAt: null, appliedMigrationCount: 0 }),
+			{ primary: async (): Promise<RunningMigrationJournal> => ({ lastCreatedAt: null, appliedMigrationCount: 0 }) },
 		];
-		for (const readRunningMigrationJournal of readers) {
+		for (const [index, reader] of readers.entries()) {
+			const appReader = appReaders[index % appReaders.length];
 			let refusal: unknown = null;
 			try {
-				await runRecoveryStage(fixture, ARCHIVE_NAME, { readRunningMigrationJournal });
+				await runRecoveryStage(fixture, ARCHIVE_NAME, {
+					readRunningMigrationJournal: reader.primary,
+					readApplicationMigrationJournal: appReader,
+				});
 			} catch (error) {
 				refusal = error;
 			}
@@ -774,6 +904,114 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 			expect(await stagingChildCount(fixture)).toBe(0);
 			expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
 		}
+	});
+
+	// The fallback's own error is the developer's ONLY trace of why the user
+	// was refused (the screen tells her to write to the developer) — it is
+	// logged before the refusal answers, and the refusal stays
+	// `running_journal_unreadable` with the CURRENT database's failure.
+	it("a fallback that fails is logged with its own error — the refusal stays running_journal_unreadable", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const lines: Array<{ message: string; error: unknown }> = [];
+		let refusal: unknown = null;
+		try {
+			await runRecoveryStage(fixture, ARCHIVE_NAME, {
+				readRunningMigrationJournal: async () => {
+					throw new Error("the database file is damaged");
+				},
+				readApplicationMigrationJournal: async () => {
+					throw new Error("the application journal is missing");
+				},
+				log: (message, error) => lines.push({ message, error }),
+			});
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		expect((refusal as DomainError).details?.reason).toBe("running_journal_unreadable");
+		const logged = lines.find((line) => line.message.includes("application's own migration journal"));
+		expect(logged).toBeDefined();
+		expect(logged?.message).toContain("the application journal is missing");
+		expect(logged?.error).toBeInstanceOf(Error);
+		// No marker, no staging leftover.
+		expect(await stagingChildCount(fixture)).toBe(0);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+	});
+
+	// SU-12/A1 (the owner's decision of 2026-12-08): a restore may be staged
+	// over an unreadable current database — the comparison falls back to the
+	// application's own migrations; a copy newer than the application still
+	// refuses; a readable running journal stays the first choice.
+	it("a current database file that is not a database + a valid archive stages: the marker is written over the application's own migrations", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		// The current database FILE that is not a database — a sibling path
+		// the fixture owns (the fixture's own live DB file stays handle-open,
+		// the real recovery scenario has no open handle at all). The primary
+		// reader reads it the way the recovery wiring does, through
+		// readJournalFromFile's real open.
+		const damagedDbPath = join(fixture.dataRoot, "damaged", "vibe-tavern.db");
+		await mkdir(join(damagedDbPath, ".."), { recursive: true });
+		await writeFile(damagedDbPath, "this is not a database file", "utf-8");
+		const damagedFileReader = readJournalFromFile(damagedDbPath);
+		const lines: string[] = [];
+
+		const staged = await runRecoveryStage(fixture, ARCHIVE_NAME, {
+			readRunningMigrationJournal: damagedFileReader,
+			readApplicationMigrationJournal: fixture.readRunningMigrationJournal,
+			log: (message) => lines.push(message),
+		});
+		expect(staged.kind).toBe("full");
+		// The marker is written: the staging completed over the damaged file.
+		const marker = await readMarker(fixture);
+		expect(marker.origin).toBe("recovery");
+		expect(marker.restorePoint).toBeNull();
+		// One log line names that the fallback was used.
+		expect(lines.some((line) => line.includes("application"))).toBe(true);
+		// The original archive stays untouched.
+		expect(await exists(join(fixture.backupsDir, ARCHIVE_NAME))).toBe(true);
+	});
+
+	it("an archive whose last migration is newer than the migrations folder refuses schema_newer", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		// The fallback is in play (the current database cannot give its
+		// journal) and the application's own migrations answer OLDER than the
+		// archive's copy (the fixture's journal carries the current stamp) —
+		// a copy newer than the application still refuses.
+		let refusal: unknown = null;
+		try {
+			await runRecoveryStage(fixture, ARCHIVE_NAME, {
+				readRunningMigrationJournal: async () => {
+					throw new Error("the database file is damaged");
+				},
+				readApplicationMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 2 }),
+			});
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		expect((refusal as DomainError).details?.reason).toBe("schema_newer");
+		// No marker, no staging leftover.
+		expect(await stagingChildCount(fixture)).toBe(0);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+	});
+
+	it("a running journal that IS readable stays the first choice — the fallback is not consulted", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		let appReaderCalls = 0;
+		const appReader = async (): Promise<RunningMigrationJournal> => {
+			appReaderCalls += 1;
+			return { lastCreatedAt: 1_000, appliedMigrationCount: 2 };
+		};
+
+		const staged = await runRecoveryStage(fixture, ARCHIVE_NAME, { readApplicationMigrationJournal: appReader });
+		expect(staged.kind).toBe("full");
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(true);
+		// The readable current journal answered; the fallback never ran.
+		expect(appReaderCalls).toBe(0);
 	});
 
 	it("a second staging while one is in flight refuses with the named conflict", async () => {
@@ -859,6 +1097,58 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 });
 
 describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () => {
+	// SU-12/A1: a file that vanishes between the readdir and its stat (a
+	// concurrent sweep, a delete behind the list) must not reject the WHOLE
+	// list — it is skipped with one log line, and the rest answers.
+	it("a file vanished between readdir and stat is skipped with one log line; the rest of the list answers", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, "auto-2026-12-01T00-00-00-000Z.vtbackup");
+		await putBackupArchive(fixture, "auto-2026-12-02T00-00-00-000Z.vtbackup");
+		const lines: string[] = [];
+		const vanishingName = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		const statEntry = async (path: string) => {
+			if (path.endsWith(vanishingName)) throw new Error(`ENOENT: no such file or directory, stat '${path}'`);
+			return stat(path);
+		};
+
+		const archives = await listRestorableArchives(fixture.dataDir, { statEntry, log: (message) => lines.push(message) });
+
+		// The vanished name is gone from the answer; the other archive is in it.
+		expect(archives.map((archive) => archive.name)).toEqual(["auto-2026-12-02T00-00-00-000Z.vtbackup"]);
+		expect(archives[0]?.kind).toBe("auto-backup");
+		// Exactly one log line names what vanished.
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain(vanishingName);
+	});
+
+	// A stat error that is NOT a vanish — a refused permission, a held file —
+	// is skipped and NAMED with its code and message; the list still answers
+	// the rest. Never called vanished.
+	it("a stat error that is not ENOENT is skipped and named (EPERM) — never called vanished", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, "auto-2026-12-01T00-00-00-000Z.vtbackup");
+		await putBackupArchive(fixture, "auto-2026-12-02T00-00-00-000Z.vtbackup");
+		const lines: string[] = [];
+		const refusedName = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		const statEntry = async (path: string) => {
+			if (path.endsWith(refusedName)) {
+				const refused = new Error(`EPERM: operation not permitted, stat '${path}'`);
+				(refused as NodeJS.ErrnoException).code = "EPERM";
+				throw refused;
+			}
+			return stat(path);
+		};
+
+		const archives = await listRestorableArchives(fixture.dataDir, { statEntry, log: (message) => lines.push(message) });
+
+		// The refused name is skipped; the other archive still answers.
+		expect(archives.map((archive) => archive.name)).toEqual(["auto-2026-12-02T00-00-00-000Z.vtbackup"]);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("EPERM");
+		expect(lines[0]).toContain(refusedName);
+		expect(lines[0]).not.toContain("vanished");
+	});
+
 	it("lists .vtbackup files directly in backups/, newest first, classified by name", async () => {
 		const fixture = await makeFixture();
 		const entries: Array<[string, Date, "auto-backup" | "pre-restore" | "other"]> = [

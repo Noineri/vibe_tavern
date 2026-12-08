@@ -62,8 +62,9 @@
  * moved, renamed or written; a filesystem without hard links gets a copy),
  * validated IN FULL by the same validator, and the marker is written with
  * `origin: "recovery"` and `restorePoint: null` — no restore point, no
- * retention. `listRestorableArchives` is the recovery screen's list of what
- * can be staged this way. What keeps the user's data safe without the
+ * retention (recovery-staging.ts since SU-12/A1). `listRestorableArchives`
+ * is the recovery screen's list of what can be staged this way
+ * (recovery-staging.ts). What keeps the user's data safe without the
  * restore point is the swap's own rule — it never deletes anything (every
  * current item is renamed aside first); see the pending-restore module
  * header for what its rollback loses without the archive.
@@ -81,6 +82,7 @@
  */
 
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { createVtBackup } from "./backup-service.js";
 import {
@@ -96,37 +98,29 @@ import { DomainError, conflict, internal, unprocessable, validation } from "../.
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
-/**
- * How many restore points retention keeps. The plan's own agent proposal
- * (2026-09-30, shown to the owner without objection) — awaiting user
- * verification, like the automatic-backup defaults.
- */
-export const RESTORE_POINT_KEEP_COUNT = 3;
+// Retention and the backup-name patterns moved VERBATIM to
+// restore-point-retention.ts (SU-12/A1: the failed-marker-write cleanup, the
+// journal fallback and the list's vanished-file skip pushed this file over
+// its 800-line cap) — re-exported so every importer keeps its path.
+export { RESTORE_POINT_KEEP_COUNT, isReplacedDirName, isRestorePointName } from "./restore-point-retention.js";
+import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, retainRestorePoints } from "./restore-point-retention.js";
+// The RECOVERY staging and the recovery screen's list moved VERBATIM to
+// recovery-staging.ts (SU-12/A1: the same additions pushed this file over its
+// 800-line cap; the recovery concern is one cohesive part) — re-exported so
+// the recovery route and the tests keep their path. The single-flight
+// staging flag stays HERE, shared by both stagers through the exported
+// runStagingExclusive.
+export {
+	listRestorableArchives,
+	stageRecoveryRestore,
+	type RestorableArchive,
+	type RestorableArchiveKind,
+	type StageRecoveryRestoreInput,
+	type StagedRecoveryRestore,
+} from "./recovery-staging.js";
 
 /** The pending marker's file name, directly in `<dataDir>/backups/`. */
 export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
-
-/**
- * The stamp of `backupTimestamp` (auto-backup-service.ts — ISO UTC with `:`
- * and `.` folded to `-`, so names sort chronologically), spelled ONCE here as
- * the pattern both of this unit's whole-name patterns are built from — never
- * a second spelling of the stamp.
- */
-const BACKUP_TIMESTAMP_STAMP_PATTERN = "(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2})-(\\d{2})-(\\d{2})-(\\d{3})Z";
-
-/**
- * The whole-name pattern of THIS unit's own restore-point files — the only
- * names retention may ever delete.
- */
-const RESTORE_POINT_NAME_PATTERN = new RegExp(`^pre-restore-${BACKUP_TIMESTAMP_STAMP_PATTERN}\\.vtbackup$`);
-
-/**
- * The whole-name pattern of THIS unit's own replaced folders — the names the
- * startup swap itself writes (`replaced-` plus the stamp). Exported as
- * {@link isReplacedDirName} for the marker gate, which must accept nothing
- * else (BR-6b/B).
- */
-const REPLACED_DIR_NAME_PATTERN = new RegExp(`^replaced-${BACKUP_TIMESTAMP_STAMP_PATTERN}$`);
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -181,6 +175,20 @@ export interface PendingRestoreMarker {
 	/** The swap journal — present once the swap has begun: each item recorded
 	 *  as it completes, so the next start resumes or rolls back from here. */
 	readonly journal?: readonly PendingRestoreJournalEntry[];
+	/** Recorded by the hook's FINAL marker save once the swap loop AND the
+	 *  extras walk have completed (SU-12/A1): a marker that outlives its own
+	 *  completed swap (the removal is best-effort) makes the NEXT start move
+	 *  nothing — no swap loop, no extras walk — straight to the result write
+	 *  and the cleanup. Absent on every marker written before this field
+	 *  existed: a marker without it resumes exactly as before. */
+	readonly swapCompleted?: boolean;
+	/** Recorded by the hook right after a CLEAN rollback finished (SU-12/A1
+	 *  R5): a marker that outlives its own rollback (the removal is
+	 *  best-effort) makes the NEXT start move NOTHING — the old install is
+	 *  live — and the rolled-back result is written again from the marker's
+	 *  facts. Absent on every marker written before this field existed.
+	 *  A marker claiming BOTH records is a contradiction no hook writes. */
+	readonly swapRolledBack?: boolean;
 }
 
 /** One completed item of a running swap, as the journal records it. */
@@ -249,7 +257,7 @@ let stagingInFlight = false;
  *  check-and-set runs before the first await (see the flag's doc) and a
  *  second concurrent call is the named Conflict refusal, never two stagings
  *  writing markers past each other. */
-async function runStagingExclusive<T>(staging: () => Promise<T>): Promise<T> {
+export async function runStagingExclusive<T>(staging: () => Promise<T>): Promise<T> {
 	if (stagingInFlight) {
 		throw conflict("A replace-restore staging is already in progress.", { reason: "staging_in_progress" });
 	}
@@ -330,7 +338,17 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		nonce,
 		stagedAt: createdAt.toISOString(),
 	};
-	await writeMarker(dataDir, backupsDir, marker);
+	try {
+		await writeMarker(dataDir, backupsDir, marker);
+	} catch (error) {
+		// SU-12/A1: the marker write sits outside every other cleanup, so its
+		// failure removes what this call created — the validated extraction
+		// (the swap will never consume it) and the `.tmp-` leftover — and
+		// rethrows the ORIGINAL error. On success nothing changes: the
+		// extraction stays, the swap needs it.
+		await removeFailedMarkerLeftovers(validated.extractionDir, backupsDir, input.log);
+		throw error;
+	}
 
 	input.log(
 		`[backup] replace-restore staged: incoming upload ${input.uploadId}, restore point ${restorePointName} (retention removed ${removedByRetention.length})`,
@@ -414,70 +432,39 @@ async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
 
 // ─── Retention ───────────────────────────────────────────────────────────────
 
-/** True when this whole name is one of THIS unit's restore-point files —
- *  exported for the startup hook's marker gate, which reuses the one
- *  pattern instead of restating it. */
-export function isRestorePointName(name: string): boolean {
-	return RESTORE_POINT_NAME_PATTERN.test(name);
-}
-
-/** True when this whole name is one of THIS unit's replaced folders — the
- *  name the startup swap itself writes (`replaced-` plus the stamp of
- *  `backupTimestamp`, the ONE spelling above). Exported for the marker
- *  gate: a marker naming any other folder shape is a crafted marker (BR-6b/B). */
-export function isReplacedDirName(name: string): boolean {
-	return REPLACED_DIR_NAME_PATTERN.test(name);
-}
-
-/** Parse THIS unit's own name pattern; null for anything else. */
-function parseRestorePointTimestamp(name: string): number | null {
-	const match = RESTORE_POINT_NAME_PATTERN.exec(name);
-	if (match === null) return null;
-	const [, year, month, day, hour, minute, second, ms] = match;
-	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
-}
+// ─── The marker ──────────────────────────────────────────────────────────────
 
 /**
- * Delete restore points, oldest first, until keepCount remain.
+ * The failed-marker-write cleanup both stagers share (SU-12/A1): a marker
+ * write that fails — on a full disk, the very situation recovery mode is for
+ * — must not leave the validated extraction behind (nothing would ever sweep
+ * or consume it) nor this call's own `.tmp-` marker leftover beside it. The
+ * caller rethrows the ORIGINAL error.
  *
- * fork #1 of services/api/src/domain/backup/auto-backup-service.ts
- * (retainAutomaticBackups) — the same whole-name-pattern deletion contract,
- * this unit's own pattern and log prefix. Only files DIRECTLY in backups/
- * whose WHOLE name matches the restore-point pattern are ever considered —
- * never a subdirectory, never a `.tmp-` file, never the automatic
- * `auto-*.vtbackup` archives, never the updater's `pre-update-*.db`, never
- * anything outside backups/. A per-file delete failure is logged and the
- * walk continues — retention is best-effort after a complete, verified
- * write.
+ * A removal that FAILS is logged with its path and error, never swallowed in
+ * silence. `remove` is injectable so a test can force the failure
+ * deterministically (the `link` seam's precedent on this same input); the
+ * default is node's `rm`. The start-up staging sweep is the safety net ONLY
+ * once the app starts normally — in recovery mode nothing sweeps these
+ * paths, which is exactly why the cleanup and its log line exist.
  */
-async function retainRestorePoints(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
-	const dirents = await readdir(backupsDir, { withFileTypes: true });
-	const restorePoints: Array<{ name: string; timestamp: number }> = [];
-	for (const dirent of dirents) {
-		if (!dirent.isFile()) continue;
-		const timestamp = parseRestorePointTimestamp(dirent.name);
-		if (timestamp !== null) restorePoints.push({ name: dirent.name, timestamp });
+export async function removeFailedMarkerLeftovers(
+	extractionRoot: string,
+	backupsDir: string,
+	log: AutoBackupLog,
+	remove: typeof rm = rm,
+): Promise<void> {
+	try {
+		await remove(extractionRoot, { recursive: true, force: true });
+	} catch (error) {
+		log(`[backup] the failed marker write's cleanup could not remove ${extractionRoot}`, error);
 	}
-	// Timestamps are unique within the pattern (same stamp = same name), so
-	// ordering by them is total; the fixed-width stamp also makes the lexical
-	// order the chronological one.
-	restorePoints.sort((a, b) => a.timestamp - b.timestamp);
-	const removed: string[] = [];
-	let excess = restorePoints.length - keepCount;
-	for (const restorePoint of restorePoints) {
-		if (excess <= 0) break;
-		excess -= 1;
-		try {
-			await rm(join(backupsDir, restorePoint.name), { force: true });
-			removed.push(restorePoint.name);
-		} catch (error) {
-			log(`[backup] restore-point retention could not remove ${restorePoint.name}`, error);
-		}
+	try {
+		await remove(join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`), { recursive: true, force: true });
+	} catch (error) {
+		log(`[backup] the failed marker write's cleanup could not remove the .tmp- marker leftover in ${backupsDir}`, error);
 	}
-	return removed;
 }
-
-// ─── The marker ──────────────────────────────────────────────────────────────
 
 /**
  * The extraction directory as a data-dir-relative forward-slash path — the
@@ -486,7 +473,7 @@ async function retainRestorePoints(backupsDir: string, keepCount: number, log: A
  * the extraction inside the data dir; the guard below keeps that assumption
  * explicit instead of silently producing a `../` path.
  */
-function dataDirRelativePath(dataDir: string, absolutePath: string): string {
+export function dataDirRelativePath(dataDir: string, absolutePath: string): string {
 	const relativePath = relative(dataDir, absolutePath).split(sep).join("/");
 	if (relativePath.length === 0 || relativePath.startsWith("..")) {
 		throw internal("The staged extraction directory is not inside the data directory.");
@@ -506,254 +493,4 @@ export async function writeMarker(dataDir: string, backupsDir: string, marker: P
 	const tempMarkerPath = join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`);
 	await Bun.write(tempMarkerPath, `${JSON.stringify(marker, null, 2)}\n`);
 	await rename(tempMarkerPath, pendingRestoreMarkerPath(dataDir));
-}
-
-// ─── The recovery staging (SU-11/B) ──────────────────────────────────────────
-
-/** One restorable archive's kind on the recovery screen's list. */
-export type RestorableArchiveKind = "auto-backup" | "pre-restore" | "other";
-
-export interface RestorableArchive {
-	readonly name: string;
-	readonly size: number;
-	/** The file's modification time, ISO UTC. */
-	readonly modifiedAt: string;
-	readonly kind: RestorableArchiveKind;
-}
-
-export interface StageRecoveryRestoreInput {
-	/** The archive's file NAME, directly in `<dataDir>/backups/` — it comes
-	 *  from the wire. */
-	readonly archiveName: string;
-	/** The install's data directory. */
-	readonly dataDir: string;
-	/** The running install's journal reader (the validator's seam, as in
-	 *  BR-5) — before the store exists it reads the database FILE. */
-	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
-	/** Clock, injectable for tests; defaults to the wall clock. */
-	readonly now?: () => Date;
-	/** Injected logger — the caller's wiring owns the console. */
-	readonly log: AutoBackupLog;
-	/** The hard-link seam — the staging puts the archive into the validator's
-	 *  layout with a hard link (same volume: no time, no disk space) and
-	 *  copies when that fails. Injectable for tests; defaults to node's
-	 *  `link`. */
-	readonly link?: (existingPath: string, newPath: string) => Promise<void>;
-}
-
-export interface StagedRecoveryRestore {
-	readonly archiveName: string;
-	/** `full` or `db-only` — the staged archive's kind; a legacy zip without
-	 *  a manifest is `full`. */
-	readonly kind: BackupManifestKind;
-	/** The archive's own `createdAt` from its manifest; null for a legacy
-	 *  zip. */
-	readonly createdAt: string | null;
-	/** The marker's nonce (ties the answer to one staging attempt). */
-	readonly nonce: string;
-}
-
-/**
- * Stage ONE recovery restore from an archive already in `backups/` while the
- * app cannot start: no restore point is written (it cannot be — see the
- * module header), the archive is hard-linked into the validator's layout,
- * validated IN FULL, and the marker is written LAST. The swap itself happens
- * at the next start, out of this module. Each step refuses before the next
- * one writes; a refusal below removes the staging directory this call
- * created and leaves no marker.
- */
-export async function stageRecoveryRestore(input: StageRecoveryRestoreInput): Promise<StagedRecoveryRestore> {
-	// Step 1 refuses before step 2: a bad name never even looks at the
-	// single-flight flag.
-	assertRestorableArchiveName(input.archiveName);
-	return runStagingExclusive(() => stageRecoveryChecked(input));
-}
-
-/**
- * The archive-name gate (step 1): a plain file name directly in
- * `<dataDir>/backups/` — non-empty, no separators, no NUL, never `.`/`..`,
- * never a `.tmp-` temp file (a temp file is never a restore source), always
- * ending in `.vtbackup`. Anything else is the named validation refusal.
- */
-function assertRestorableArchiveName(archiveName: string): void {
-	if (
-		archiveName.length === 0 ||
-		archiveName.includes("/") ||
-		archiveName.includes("\\") ||
-		archiveName.includes("\0") ||
-		archiveName === "." ||
-		archiveName === ".." ||
-		archiveName.startsWith(".tmp-") ||
-		!archiveName.endsWith(".vtbackup")
-	) {
-		throw validation("The archive must be a .vtbackup file directly in the backups folder.", {
-			reason: "invalid_archive_name",
-		});
-	}
-}
-
-async function stageRecoveryChecked(input: StageRecoveryRestoreInput): Promise<StagedRecoveryRestore> {
-	const now = input.now ?? (() => new Date());
-	const createdAt = now();
-	const dataDir = resolve(input.dataDir);
-	const backupsDir = join(dataDir, "backups");
-	const stagingRoot = backupStagingRoot(dataDir);
-
-	// 3. The file — must exist and be a regular file. This refusal happens
-	// before the staging directory is created.
-	const sourcePath = join(backupsDir, input.archiveName);
-	const sourceStat = await stat(sourcePath).catch(() => null);
-	if (sourceStat === null || !sourceStat.isFile()) {
-		throw new DomainError({
-			kind: "NotFound",
-			resource: "Backup archive",
-			message: "No archive with this name exists in the backups folder.",
-			details: { reason: "archive_not_found" },
-		});
-	}
-
-	// 4. Reachable for the validator — the validator accepts an archive only
-	// at `<stagingRoot>/<uploadId>/archive.vtbackup` (its layout guard), so
-	// this call creates that directory (a fresh UUID upload id) and puts the
-	// archive there as a HARD LINK to the original (same volume: no time, no
-	// disk space — disk space is often the very reason the start was
-	// refused). A filesystem without hard links gets a copy. The ORIGINAL
-	// archive is never moved, renamed or written.
-	const uploadId = crypto.randomUUID();
-	const stagingDir = join(stagingRoot, uploadId);
-	await mkdir(stagingDir, { recursive: true });
-	let validated: ValidatedBackup;
-	try {
-		const stagedArchivePath = join(stagingDir, STAGED_ARCHIVE_NAME);
-		try {
-			await (input.link ?? link)(sourcePath, stagedArchivePath);
-		} catch {
-			// No hard links here: the copy costs the disk space the link would
-			// have saved — the original is still never moved or written.
-			await copyFile(sourcePath, stagedArchivePath);
-		}
-
-		// 5. Validated IN FULL, before anything is written: checksums,
-		// integrity check, the schema comparison — the validator's refusals
-		// propagate as their named DomainErrors. The CURRENT database is
-		// exactly the thing that may be damaged in recovery mode, so its two
-		// failure modes are named for what they are (the wrapper below),
-		// never "the backup's schema is newer".
-		validated = await validateStagedBackup({
-			archivePath: stagedArchivePath,
-			stagingRoot,
-			dataDir,
-			readRunningMigrationJournal: recoveryJournalReader(input.readRunningMigrationJournal),
-		});
-	} catch (error) {
-		// 6. Nothing lingers on a refusal: the staging directory this call
-		// created (the link or copy, the extraction) is removed, and no
-		// marker exists. Best-effort — BR-4's start-up sweep is the net.
-		await rm(stagingDir, { recursive: true, force: true }).catch(() => {
-			// The start-up sweep removes whatever survived.
-		});
-		throw error;
-	}
-
-	// 7. The marker, written LAST — the recovery variant: the manifest's
-	// kind (`full` for a legacy zip), `origin: "recovery"`,
-	// `restorePoint: null`. An existing marker is overwritten: the last
-	// staging intent wins, exactly as on the route.
-	const nonce = crypto.randomUUID();
-	const kind = validated.manifest === null ? "full" : validated.manifest.kind;
-	const marker: PendingRestoreMarker = {
-		markerVersion: 1,
-		mode: "replace",
-		kind,
-		origin: "recovery",
-		uploadId,
-		extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
-		rootPrefix: validated.rootPrefix,
-		restorePoint: null,
-		nonce,
-		stagedAt: createdAt.toISOString(),
-	};
-	await writeMarker(dataDir, backupsDir, marker);
-
-	// 8. No retention runs here — no restore point was written, so there is
-	// nothing to retain. One log line:
-	input.log(
-		`[backup] recovery restore staged: ${input.archiveName} (${kind}) — no restore-point archive: the current state could not be archived, the replaced folder will be its only copy`,
-	);
-	return {
-		archiveName: input.archiveName,
-		kind,
-		createdAt: validated.manifest === null ? null : validated.manifest.createdAt,
-		nonce,
-	};
-}
-
-/**
- * The recovery staging's journal reader: the validator consults the running
- * journal only when the archive carries a schema version to compare, so
- * being called at all means the comparison is needed — and then the CURRENT
- * database's two failure modes are named for what they are: the read
- * throws, or it answers `lastCreatedAt: null` (no readable migration
- * journal). A user whose database file is damaged must see THAT, never "the
- * backup's schema is newer".
- */
-function recoveryJournalReader(read: ReadRunningMigrationJournal): ReadRunningMigrationJournal {
-	return async (): Promise<RunningMigrationJournal> => {
-		let journal: RunningMigrationJournal;
-		try {
-			journal = await read();
-		} catch (error) {
-			throw unprocessable("The current database's migration journal could not be read for the schema comparison.", {
-				reason: "running_journal_unreadable",
-				detail: error instanceof Error ? error.message : String(error),
-			});
-		}
-		if (journal.lastCreatedAt === null) {
-			throw unprocessable("The current database's migration journal could not be read for the schema comparison.", {
-				reason: "running_journal_unreadable",
-			});
-		}
-		return journal;
-	};
-}
-
-// ─── The recovery screen's list (SU-11/B) ────────────────────────────────────
-
-/**
- * Every `.vtbackup` FILE directly in `<dataDir>/backups/`, newest first —
- * NOT validated here (that streams the whole archive); the chosen one is
- * validated in full when it is staged ({@link stageRecoveryRestore}). An
- * absent backups folder is an empty list. A directory named `x.vtbackup` is
- * not a backup, a `.tmp-` temp file is never a restore source, and nothing
- * but a `.vtbackup` name is listed.
- */
-export async function listRestorableArchives(dataDir: string): Promise<RestorableArchive[]> {
-	const backupsDir = join(resolve(dataDir), "backups");
-	const rootStat = await stat(backupsDir).catch(() => null);
-	if (rootStat === null || !rootStat.isDirectory()) return [];
-	const dirents = await readdir(backupsDir, { withFileTypes: true });
-	const archives: RestorableArchive[] = [];
-	for (const dirent of dirents) {
-		if (!dirent.isFile()) continue;
-		if (!dirent.name.endsWith(".vtbackup")) continue;
-		if (dirent.name.startsWith(".tmp-")) continue;
-		const entryStat = await stat(join(backupsDir, dirent.name));
-		archives.push({
-			name: dirent.name,
-			size: entryStat.size,
-			modifiedAt: entryStat.mtime.toISOString(),
-			// The kind is read from the name — through the ONE pattern in each
-			// owning module, never a restated regex. Anything else (the storage
-			// update's own restore point included) is `other`: which archive is
-			// THE restore point of this failure is the recovery status's
-			// knowledge (an earlier unit carries the path), not a name rule.
-			kind: isAutoBackupName(dirent.name) ? "auto-backup" : isRestorePointName(dirent.name) ? "pre-restore" : "other",
-		});
-	}
-	// Newest first, then by name — a total, filesystem-independent order.
-	archives.sort((a, b) => {
-		if (a.modifiedAt !== b.modifiedAt) return a.modifiedAt < b.modifiedAt ? 1 : -1;
-		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-	});
-	return archives;
 }

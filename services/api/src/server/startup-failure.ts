@@ -28,9 +28,25 @@ export class StartupRefusedError extends Error {
 
 export type StorageUpdateState = "not-reached" | "refused" | "approved" | "not-needed";
 
+/** What the pending-restore hook recorded for THIS start (SU-12/A1): the
+ *  hook runs before the gate, so a refusal can follow an applied swap — the
+ *  screen must never say the data was untouched then. */
+export type RestoreAtThisStart = { readonly status: "applied" | "rolled-back" | "failed"; readonly reason: string | null };
+
 export type StartupProgressEvent =
 	| { readonly type: "storage-update"; readonly state: StorageUpdateState; readonly restorePointPath: string | null }
-	| { readonly type: "store-opened" };
+	/** Emitted right after the pending-restore hook ran — ONLY when a marker
+	 *  existed; the no-marker no-op reports nothing (SU-12/A1). */
+	| { readonly type: "pending-restore"; readonly status: RestoreAtThisStart["status"]; readonly reason: string | null }
+	/** Emitted at the moment the database FILE is open in this process — from
+	 *  inside `createDb` through its `onOpened` callback, NOT after the whole
+	 *  store open returned (SU-12/A1): migrations and the storage update run
+	 *  inside that open, and a failure there must read as opened. */
+	| { readonly type: "store-opened" }
+	/** Emitted right after `createRuntimeStore` returned — the open completed:
+	 *  migrations, the storage update's passes and every store construction
+	 *  are done (SU-12/A1). */
+	| { readonly type: "store-ready" };
 
 export type StartupProgress = (event: StartupProgressEvent) => void;
 
@@ -47,7 +63,10 @@ export type StartupCause = "disk_full" | "access_denied" | "file_locked" | "data
  * matched case-insensitively against the reason text.
  */
 const STARTUP_CAUSE_CHECKS: readonly { readonly cause: StartupCause; readonly patterns: readonly string[] }[] = [
-	{ cause: "disk_full", patterns: ["ENOSPC", "no space left on device"] },
+	// SQLite's own full-disk surface: SQLITE_FULL's message — on a truly full
+	// disk it is the first error the store open or the gate's snapshot hits
+	// (SU-12/A1); answering `unknown` there told the screen "press Retry".
+	{ cause: "disk_full", patterns: ["ENOSPC", "no space left on device", "SQLITE_FULL", "database or disk is full"] },
 	{
 		cause: "file_locked",
 		patterns: [
@@ -110,8 +129,17 @@ export interface StartupFailure {
 	readonly storageUpdate: StorageUpdateState;
 	/** True once the store was opened — from that point a failed attempt has left created resources behind. */
 	readonly storeOpened: boolean;
+	/** True once the store open COMPLETED (SU-12/A1): migrations and the
+	 *  storage update's passes finished, every store is constructed. Between
+	 *  `storeOpened` and `storeReady` the update's work has written but the
+	 *  boot is not through the open — the screen tells the states apart. */
+	readonly storeReady: boolean;
 	/** The storage update's complete restore point when this start made or reused one. */
 	readonly restorePointPath: string | null;
+	/** What the pending-restore hook did at THIS start (SU-12/A1) — the hook
+	 *  runs before the gate, so a refusal can follow an applied swap; null
+	 *  when no marker existed. */
+	readonly restoreAtThisStart: RestoreAtThisStart | null;
 	/** The technical reason — the error message as the log prints it. */
 	readonly reason: string;
 	/** The error's class name (for a bug report). */
@@ -125,19 +153,33 @@ export interface StartupFailure {
  * progress events. Never throws, for any input (a thrown string, `null`, an
  * Error without a message).
  *
- * A `StartupRefusedError` reads as a refusal: stage "restore-point", nothing
- * opened, no restore point. Any other error reads as a boot failure: the
- * storage-update state and restore point of the LAST `storage-update` event
- * ("not-reached" and null when there is none), and `storeOpened` = whether a
- * `store-opened` event was seen.
+ * In BOTH branches — the refusal too, because the pending-restore hook runs
+ * before the gate (SU-12/A1): `storeOpened` = a `store-opened` event was
+ * seen (the real open — `createDb` emits it through `onOpened` the moment
+ * the database file is open), `storeReady` = a `store-ready` event was seen,
+ * `restoreAtThisStart` = the `pending-restore` event's status and reason, or
+ * null. A `StartupRefusedError` reads as a refusal: stage "restore-point",
+ * the storage update refused, no restore point. Any other error reads as a
+ * boot failure: the storage-update state and restore point of the LAST
+ * `storage-update` event ("not-reached" and null when there is none).
  */
 export function describeStartupFailure(error: unknown, events: readonly StartupProgressEvent[]): StartupFailure {
+	const storeOpened = events.some((event) => event.type === "store-opened");
+	const storeReady = events.some((event) => event.type === "store-ready");
+	const pendingRestore = events.find(
+		(event): event is Extract<StartupProgressEvent, { type: "pending-restore" }> => event.type === "pending-restore",
+	);
+	const restoreAtThisStart: RestoreAtThisStart | null = pendingRestore
+		? { status: pendingRestore.status, reason: pendingRestore.reason }
+		: null;
 	if (error instanceof StartupRefusedError) {
 		return {
 			stage: "restore-point",
 			storageUpdate: "refused",
-			storeOpened: false,
+			storeOpened,
+			storeReady,
 			restorePointPath: null,
+			restoreAtThisStart,
 			reason: error.reason,
 			errorName: error.name,
 			// A refusal's reason is the gate's error message — classified the
@@ -154,8 +196,10 @@ export function describeStartupFailure(error: unknown, events: readonly StartupP
 	return {
 		stage: "boot",
 		storageUpdate: lastStorageUpdate?.state ?? "not-reached",
-		storeOpened: events.some((event) => event.type === "store-opened"),
+		storeOpened,
+		storeReady,
 		restorePointPath: lastStorageUpdate?.restorePointPath ?? null,
+		restoreAtThisStart,
 		reason,
 		errorName,
 		cause: classifyStartupCause({ reason, errorName }),

@@ -43,6 +43,14 @@
  * recovers (its journal degrades to empty and the existence logic re-derives
  * everything).
  *
+ * Records that outlive their own swap (SU-12/A1): the marker removals are
+ * best-effort, so both finished outcomes put their record ON the marker
+ * before the removal is attempted — a completed swap saves
+ * `swapCompleted: true`, a cleanly rolled-back one `swapRolledBack: true` —
+ * and the next start that finds either moves nothing: no swap loop, no
+ * extras walk, no per-item rollback; it rewrites the outcome from the
+ * marker's facts and cleans up. A marker claiming both records is corrupt.
+ *
  * The recovery variant (SU-11/B): a marker with `origin: "recovery"` and
  * `restorePoint: null` was staged by `stageRecoveryRestore` from an archive
  * already in `backups/` while the app could not start — no restore-point
@@ -84,41 +92,35 @@ import {
 } from "../domain/backup/restore-service.js";
 import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restore-marker-gate.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
+// The recorded outcome — moved VERBATIM to restore-result.ts (SU-12/A1: the
+// completion/rollback records pushed this file over its 800-line cap) and
+// imported back; the public names are re-exported below so every importer
+// keeps its path.
+import {
+	pendingRestoreResultPath,
+	readPendingRestoreResult,
+	recordOutcomeForRerun,
+	writeResultBestEffort,
+	RESTORE_RESULT_NAME,
+	RESULT_VERSION,
+	type PendingRestoreOutcome,
+	type PendingRestoreResult,
+} from "./restore-result.js";
+
+export {
+	pendingRestoreResultPath,
+	readPendingRestoreResult,
+	RESTORE_RESULT_NAME,
+	type PendingRestoreOutcome,
+	type PendingRestoreResult,
+} from "./restore-result.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-
-/** The result file the status route reads, directly in `<dataDir>/backups/`. */
-export const RESTORE_RESULT_NAME = "restore-result.json";
-
-const RESULT_VERSION = 1;
 
 /** Sidecars that travel with the DB file, wherever it goes. */
 const DB_SIDECAR_SUFFIXES = ["-wal", "-shm"] as const;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
-
-/**
- * What the hook recorded. `reason` is a stable code (BR-10's i18n key);
- * `detail` carries the human context. `appliedCount` counts the items
- * swapped into place (moved-aside extras are not restorations).
- */
-export interface PendingRestoreResult {
-	readonly resultVersion: 1;
-	readonly status: "applied" | "rolled-back" | "failed";
-	readonly mode: ReplaceRestoreMode | null;
-	readonly nonce: string | null;
-	readonly restorePoint: string | null;
-	readonly reason: string | null;
-	readonly detail: string | null;
-	/** The replaced folder's NAME under `<dataDir>/backups/` — where the old
-	 *  install lives after an applied swap; null when nothing was moved. */
-	readonly movedAsideDir: string | null;
-	readonly appliedCount: number;
-	readonly finishedAt: string;
-}
-
-/** What the hook returns: the no-op, or exactly what it recorded on disk. */
-export type PendingRestoreOutcome = { readonly status: "no-marker" } | PendingRestoreResult;
 
 export interface ApplyPendingRestoreInput {
 	/** The install's data directory. */
@@ -142,52 +144,18 @@ export interface ApplyPendingRestoreInput {
 	 * touching the filesystem. Defaults to node's rename.
 	 */
 	readonly rename?: (from: string, to: string) => Promise<void>;
+	/**
+	 * The marker-writer seam — EVERY save of the swap phase goes through it:
+	 * the per-item progress saves AND the final completion save (SU-12/A1).
+	 * Injectable for tests so a test can fail EXACTLY the completion save
+	 * (its marker is the only one carrying `swapCompleted`) and pin that a
+	 * failed completion save rolls the finished swap back. Defaults to the
+	 * domain `writeMarker`.
+	 */
+	readonly writeMarker?: typeof writeMarker;
 }
 
 // ─── Paths ───────────────────────────────────────────────────────────────────
-
-/** The restore result file's absolute path for this install. */
-export function pendingRestoreResultPath(dataDir: string): string {
-	return join(dataDir, "backups", RESTORE_RESULT_NAME);
-}
-
-/**
- * Read the last swap's recorded outcome, or null when there is none. The
- * file is written atomically by the hook and read back by the status route
- * through the adapter — this is the shape owner's parse, so no consumer
- * re-derives it. Null covers every "nothing to show" case: the file absent
- * (no swap ever ran), unparseable, or not a v1 result (external damage —
- * the next swap rewrites it; the safe reading is "no recorded outcome").
- */
-export async function readPendingRestoreResult(dataDir: string): Promise<PendingRestoreResult | null> {
-	const raw = await Bun.file(pendingRestoreResultPath(dataDir)).text().catch(() => null);
-	if (raw === null) return null;
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch {
-		return null;
-	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-	const record = parsed as Record<string, unknown>;
-	if (record["resultVersion"] !== RESULT_VERSION) return null;
-	if (record["status"] !== "applied" && record["status"] !== "rolled-back" && record["status"] !== "failed") return null;
-	// Field-by-field, never a blind cast: a hand-edited file with junk reads
-	// as nulls — a status display, not a data source.
-	const result: PendingRestoreResult = {
-		resultVersion: RESULT_VERSION,
-		status: record["status"],
-		mode: record["mode"] === "replace" ? "replace" : null,
-		nonce: typeof record["nonce"] === "string" ? record["nonce"] : null,
-		restorePoint: typeof record["restorePoint"] === "string" ? record["restorePoint"] : null,
-		reason: typeof record["reason"] === "string" ? record["reason"] : null,
-		detail: typeof record["detail"] === "string" ? record["detail"] : null,
-		movedAsideDir: typeof record["movedAsideDir"] === "string" ? record["movedAsideDir"] : null,
-		appliedCount: typeof record["appliedCount"] === "number" ? record["appliedCount"] : 0,
-		finishedAt: typeof record["finishedAt"] === "string" ? record["finishedAt"] : "",
-	};
-	return result;
-}
 
 // ─── Small helpers ───────────────────────────────────────────────────────────
 
@@ -235,6 +203,7 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	const dataDir = resolve(input.dataDir);
 	const dbPath = resolve(input.dbPath);
 	const move = input.rename ?? fsRename;
+	const saveMarkerImpl = input.writeMarker ?? writeMarker;
 
 	// ── 1. The marker ── no marker, no-op: nothing is read further, nothing
 	// written — not even a result file (this boot is an ordinary start).
@@ -259,6 +228,25 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	const gated = gateMarker(dataDir, now, parsed);
 	if ("refusal" in gated) {
 		return await recordRefusal(input, dataDir, now, null, gated.refusal);
+	}
+
+	// ── 2b. A completed swap (SU-12/A1): the marker records its own
+	// completion, so this run moves NOTHING — no swap loop, no extras walk
+	// (the walk would sweep every file the app or the user created since the
+	// restore into the replaced folder). Straight to the result write and
+	// the cleanup.
+	if (gated.facts.marker.swapCompleted === true) {
+		return await recordAppliedAndCleanup(input, dataDir, gated.facts, now);
+	}
+
+	// ── 2c. A cleanly rolled-back swap (SU-12/A1 R5): the marker records the
+	// rollback, so this run moves NOTHING — no swap loop, no extras walk, no
+	// per-item rollback (the old install is already live). Straight to the
+	// rolled-back result and the cleanup, BEFORE the restore-point check: a
+	// restore point may have been removed by retention since, and a recorded
+	// rollback must not be refused for it.
+	if (gated.facts.marker.swapRolledBack === true) {
+		return await recordRolledBackAgain(input, dataDir, gated.facts, now);
 	}
 
 	// ── 3. The staged set and the restore point — all before ANY move. A
@@ -302,20 +290,13 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		});
 	}
 	const facts: MarkerFacts = { ...gated.facts, stagedItems };
-	if (!stagedItems.includes(SNAPSHOT_ARCHIVE_NAME)) {
-		return await recordRefusal(input, dataDir, now, facts.marker, {
-			reason: "staged_db_missing",
-			detail: SNAPSHOT_ARCHIVE_NAME,
-			removeMarker: !facts.swapStarted,
-		});
-	}
 
 	// ── 4. The replaced folder and the staged list: named on the marker
 	// before the first move, so a crash mid-swap resumes into the same folder
 	// with the same item set.
 	await mkdir(facts.replacedDirAbs, { recursive: true });
 	const saveMarker = async (): Promise<void> => {
-		await writeMarker(dataDir, join(dataDir, "backups"), {
+		await saveMarkerImpl(dataDir, join(dataDir, "backups"), {
 			...facts.marker,
 			staged: [...stagedItems],
 			replacedDir: facts.replacedDirName,
@@ -356,6 +337,16 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 				await saveMarker();
 			}
 		}
+
+		// ── 6b. The completion record (SU-12/A1): the swap loop AND the extras
+		// walk are done — a final marker save records it BEFORE the result
+		// write, because the marker removal below is best-effort and a marker
+		// that outlives the swap must be known-complete (the next start then
+		// moves nothing). A failed save lands in the catch: a complete swap
+		// whose completion cannot be recorded rolls back to the old install,
+		// never leaves a marker the next start would resume with an extras
+		// walk over the files created since the restore.
+		await saveMarkerImpl(dataDir, join(dataDir, "backups"), buildCompletedMarker(facts.marker, stagedItems, facts.replacedDirName, facts.journal));
 	} catch (error) {
 		return await rollBackAndRecord(input, facts, dataDir, dbPath, stagedDbAbs, move, now, error);
 	}
@@ -364,6 +355,75 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	// extraction goes (the staged archive file is BR-4's — the start-up sweep
 	// removes the upload dir after readiness). Migrations run on the incoming
 	// DB as the normal start continues.
+	return await recordAppliedAndCleanup(input, dataDir, facts, now);
+}
+
+// ─── The completion record ───────────────────────────────────────────────────
+
+/**
+ * The completed swap's exact marker shape (SU-12/A1): the marker the swap
+ * began with, plus the persisted item list, the replaced folder and the
+ * journal — and `swapCompleted: true`, the field that makes the NEXT start
+ * move nothing (no swap loop, no extras walk). ONE pure builder, so the
+ * write half of the completion contract has its own pin and the final save
+ * cannot drift from it; the gate refuses any non-boolean completion, so the
+ * field must be exactly the boolean `true`.
+ */
+export function buildCompletedMarker(
+	marker: PendingRestoreMarker,
+	stagedItems: readonly string[],
+	replacedDirName: string,
+	journal: readonly PendingRestoreJournalEntry[],
+): PendingRestoreMarker {
+	return {
+		...marker,
+		staged: [...stagedItems],
+		replacedDir: replacedDirName,
+		journal,
+		swapCompleted: true,
+	};
+}
+
+/**
+ * The cleanly rolled-back swap's exact marker shape (SU-12/A1 R5): the
+ * marker the swap began with, plus the persisted item list, the replaced
+ * folder and the journal — and `swapRolledBack: true`, the field that makes
+ * the NEXT start move nothing (the old install is live). The sibling of
+ * {@link buildCompletedMarker}; a marker claiming both records is refused by
+ * the gate as corrupt.
+ */
+export function buildRolledBackMarker(
+	marker: PendingRestoreMarker,
+	stagedItems: readonly string[],
+	replacedDirName: string,
+	journal: readonly PendingRestoreJournalEntry[],
+): PendingRestoreMarker {
+	return {
+		...marker,
+		staged: [...stagedItems],
+		replacedDir: replacedDirName,
+		journal,
+		swapRolledBack: true,
+	};
+}
+
+// ─── Recording a re-run's outcome ───────────────────────────────────────────
+
+// ─── The success tail ────────────────────────────────────────────────────────
+
+/**
+ * The success tail shared by a fresh completion and a re-run that finds the
+ * completion recorded (SU-12/A1): write the result (best-effort), then remove
+ * the staged extraction and the marker — both best-effort, in that order. One
+ * derivation: both paths record the same shape (`applied`, the journal's
+ * swapped count) and answer it to the boot.
+ */
+async function recordAppliedAndCleanup(
+	input: ApplyPendingRestoreInput,
+	dataDir: string,
+	facts: MarkerFacts,
+	now: () => Date,
+): Promise<PendingRestoreResult> {
 	const result: PendingRestoreResult = {
 		resultVersion: RESULT_VERSION,
 		status: "applied",
@@ -376,15 +436,66 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		appliedCount: facts.journal.filter((entry) => entry.kind === "swapped").length,
 		finishedAt: now().toISOString(),
 	};
-	await writeResultBestEffort(input, dataDir, result);
+	// A re-run over an already-recorded applied outcome leaves the record
+	// exactly as it is and answers it (SU-12/A1 R-B).
+	const answered = await recordOutcomeForRerun(input.log, dataDir, result, facts.marker.nonce);
 	await rm(facts.extractionAbs, { recursive: true, force: true }).catch(() => {
 		input.log("[restore] the staged extraction could not be removed after a successful swap");
 	});
-	await rm(markerPath, { force: true }).catch(() => {
+	await rm(pendingRestoreMarkerPath(dataDir), { force: true }).catch(() => {
 		input.log("[restore] the pending-restore marker could not be removed after a successful swap");
 	});
-	input.log(`[restore] pending replace restore applied: ${result.appliedCount} item(s) swapped, old install in ${facts.replacedDirName}`);
-	return result;
+	input.log(`[restore] pending replace restore applied: ${answered.appliedCount} item(s) swapped, old install in ${facts.replacedDirName}`);
+	return answered;
+}
+
+/**
+ * A re-run that finds the rollback recorded (SU-12/A1 R5): the data was
+ * already rolled back to the old install — this run moves NOTHING (no swap
+ * loop, no extras walk, no per-item rollback) and answers `rolled-back`.
+ * The recorded result is left exactly as it is when it already says this
+ * outcome for this nonce — its detail and finishedAt are the ORIGINAL
+ * failure's facts (SU-12/A1 R-B); otherwise it is written fresh from the
+ * facts the marker carries (mode, nonce, restore point; reason
+ * `swap_failed`). Then the removals: the extraction and the replaced folder
+ * — both already gone in the ordinary case, so best-effort — and the
+ * marker.
+ */
+async function recordRolledBackAgain(
+	input: ApplyPendingRestoreInput,
+	dataDir: string,
+	facts: MarkerFacts,
+	now: () => Date,
+): Promise<PendingRestoreResult> {
+	const result: PendingRestoreResult = {
+		resultVersion: RESULT_VERSION,
+		status: "rolled-back",
+		mode: facts.marker.mode,
+		nonce: facts.marker.nonce,
+		restorePoint: facts.marker.restorePoint,
+		reason: "swap_failed",
+		detail: null,
+		movedAsideDir: null,
+		appliedCount: 0,
+		finishedAt: now().toISOString(),
+	};
+	// A re-run over an already-recorded rolled-back outcome leaves the record
+	// exactly as it is — its detail and finishedAt are the ORIGINAL failure's
+	// facts — and answers it (SU-12/A1 R-B). Otherwise (no result file — its
+	// first write failed; another nonce; another status) the fresh result is
+	// written.
+	const answered = await recordOutcomeForRerun(input.log, dataDir, result, facts.marker.nonce);
+	await rm(facts.extractionAbs, { recursive: true, force: true }).catch(() => {
+		input.log("[restore] the staged extraction could not be removed after a recorded rollback");
+	});
+	await rm(facts.replacedDirAbs, { recursive: true, force: true }).catch(() => {
+		input.log("[restore] the replaced folder could not be removed after a recorded rollback");
+	});
+	await rm(pendingRestoreMarkerPath(dataDir), { force: true }).catch(() => {
+		input.log("[restore] the pending-restore marker could not be removed after a recorded rollback");
+	});
+	input.log("[restore] pending replace restore was already rolled back — nothing moved, the old install is live");
+	return answered;
 }
 
 // ─── The item swap ───────────────────────────────────────────────────────────
@@ -501,6 +612,21 @@ async function rollBackAndRecord(
 	}
 
 	if (failures.length === 0) {
+		// (the same marker-writer seam applyChecked binds — the record save
+		// rides it so a test can fail exactly this save)
+		const saveMarkerImpl = input.writeMarker ?? writeMarker;
+		// The rollback is DONE — record it on the marker BEFORE the result
+		// write and the best-effort removals (SU-12/A1 R5): the marker
+		// removal below is best-effort, and a marker that outlives the
+		// rollback must be known-rolled-back so the next start moves nothing
+		// and never reports "applied" over the old install. When the record's
+		// own save fails, the hook LOGS it and goes on with today's tail —
+		// never a throw, never a second rollback attempt: the rollback is
+		// done, the only thing lost is the record, and the tail's removals
+		// usually succeed anyway.
+		await saveMarkerImpl(dataDir, join(dataDir, "backups"), buildRolledBackMarker(facts.marker, facts.stagedItems, facts.replacedDirName, facts.journal)).catch((error) => {
+			input.log("[restore] the rollback record could not be saved onto the pending-restore marker", error);
+		});
 		const result: PendingRestoreResult = {
 			resultVersion: RESULT_VERSION,
 			status: "rolled-back",
@@ -513,7 +639,7 @@ async function rollBackAndRecord(
 			appliedCount: 0,
 			finishedAt: now().toISOString(),
 		};
-		await writeResultBestEffort(input, dataDir, result);
+		await writeResultBestEffort(input.log, dataDir, result);
 		// Clean rollback: nothing of the attempt lingers. The staged content
 		// went back into the extraction, so removing it loses nothing (the
 		// staged archive file is BR-4's); the replaced folder is empty.
@@ -559,7 +685,7 @@ async function rollBackAndRecord(
 		appliedCount: remainingJournal.length,
 		finishedAt: now().toISOString(),
 	};
-	await writeResultBestEffort(input, dataDir, result);
+	await writeResultBestEffort(input.log, dataDir, result);
 	input.log(`[restore] pending replace restore FAILED with incomplete recovery: ${result.detail}`);
 	return result;
 }
@@ -624,7 +750,7 @@ async function recordRefusal(
 		appliedCount: 0,
 		finishedAt: now().toISOString(),
 	};
-	await writeResultBestEffort(input, dataDir, result);
+	await writeResultBestEffort(input.log, dataDir, result);
 	if (refusal.removeMarker) {
 		await rm(pendingRestoreMarkerPath(dataDir), { force: true }).catch(() => {
 			input.log("[restore] the refused marker could not be removed");
@@ -632,20 +758,4 @@ async function recordRefusal(
 	}
 	input.log(`[restore] pending restore refused (${refusal.reason}): ${refusal.detail}`);
 	return result;
-}
-
-/**
- * Write the result file atomically (`.tmp-` name, then rename). Best-effort
- * by contract: a failed result write must never throw into the boot sequence
- * and must never roll a completed swap back — the hook's return value still
- * carries the outcome.
- */
-async function writeResultBestEffort(input: ApplyPendingRestoreInput, dataDir: string, result: PendingRestoreResult): Promise<void> {
-	try {
-		const tempPath = join(dataDir, "backups", `.tmp-${RESTORE_RESULT_NAME}`);
-		await Bun.write(tempPath, `${JSON.stringify(result, null, 2)}\n`);
-		await fsRename(tempPath, pendingRestoreResultPath(dataDir));
-	} catch (error) {
-		input.log("[restore] the restore result file could not be written", error);
-	}
 }

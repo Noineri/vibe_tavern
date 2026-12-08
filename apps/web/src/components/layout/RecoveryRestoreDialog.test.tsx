@@ -111,6 +111,10 @@ function makeFailure(overrides: Partial<FailureInfo> = {}): FailureInfo {
 		stage: "boot",
 		storageUpdate: "approved",
 		storeOpened: true,
+		// SU-12/A1: the store's true state and the start's own restore outcome
+		// — the defaults read as "opened, not yet ready, no restore ran".
+		storeReady: false,
+		restoreAtThisStart: null,
 		restorePointPath: RESTORE_POINT_PATH,
 		reason: "the update stopped halfway: EIO",
 		errorName: "Error",

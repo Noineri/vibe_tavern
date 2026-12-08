@@ -72,12 +72,8 @@ import { ExperienceModelEffectService } from "../domain/interactive/experience-m
 import { ExperienceTimerEffectService } from "../domain/interactive/experience-timer-effect-service.js";
 import { ExperienceTimerScheduler } from "../domain/interactive/experience-timer-scheduler.js";
 import { generateStructuredActionChoice } from "../domain/interactive/experience-model-effect-structured.js";
-import { seedBuiltinExperiences } from "../domain/interactive/builtin-experiences/seed-service.js";
-import { migratePresetServicePrompts } from "../domain/service-prompts/preset-to-profile-migration.js";
 import { scheduleAvatarThumbnailBackfill } from "../domain/asset/avatar-thumbnail-backfill.js";
 import { scheduleTokenCountBackfill } from "../infrastructure/ai/token-count-backfill.js";
-import { ensureStockImageGenSamplerSets } from "../domain/imagegen/stock-sampler-set-seed.js";
-import { migrateGlobalImagePromptVariants } from "../domain/imagegen/global-variant-to-profile-migration.js";
 import type { RandomSource } from "@vibe-tavern/domain";
 import { resolveBuiltinSkillsRoot, resolveUserSkillsRoot } from "../domain/coauthor/skills/skill-scanner.js";
 import { configureLogDir } from "../shared/send-debug-log.js";
@@ -113,9 +109,10 @@ export { serveErrorResponse } from "./serve-error.js";
 // importers keep their path (the BR-4 precedent above).
 export { createRecoveryApp } from "./recovery-app.js";
 export type { RecoveryActions } from "./recovery-app.js";
-// The file-only migration-journal reader and the store-paths seam, for the
-// dev server's recovery actions (SU-11/B2) — same reader, same derivation.
-export { readJournalFromFile } from "./migration-journal-file.js";
+// The file-only migration-journal reader, the application-journal fallback
+// reader (SU-12/A1) and the store-paths seam, for the dev server's recovery
+// actions (SU-11/B2) — same readers, same derivation.
+export { readApplicationMigrationJournal, readJournalFromFile } from "./migration-journal-file.js";
 export { resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
 export { describeStartupFailure } from "./startup-failure.js";
 export type { StartupProgress, StartupProgressEvent } from "./startup-failure.js";
@@ -124,6 +121,9 @@ export { formatRecoveryModeLine } from "./recovery-mode.js";
 // status's appVersion through the same function the backup manifest uses.
 export { getCurrentVersion } from "./updater.js";
 import { runStartupFileChecks } from "./startup-checks.js";
+// The awaited one-time data migrations and seeds — extracted at SU-12/A1
+// (see startup-data-migrations.ts).
+import { runOneTimeDataMigrations } from "./startup-data-migrations.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
 export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
@@ -205,11 +205,22 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// before the store opens, or the boot could open the old database mid-swap.
 	// The hook never throws into the boot sequence — every outcome is recorded
 	// and logged inside it; the wrapper's belt catches whatever could remain.
-	await swapPendingRestoreBeforeStore({
+	// SU-12/A1: a marker's outcome is REPORTED — the `pending-restore` progress
+	// event carries it into the failure the recovery screen reads (a refusal
+	// right after an applied swap must never say the data was untouched). No
+	// marker → no event; a belt-caught crash → no outcome to report.
+	const restoreOutcome = await swapPendingRestoreBeforeStore({
 		dataDir: config.dataDir,
 		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
 		applyPendingRestore,
 	});
+	if (restoreOutcome !== undefined && restoreOutcome.status !== "no-marker") {
+		config.onStartupProgress?.({
+			type: "pending-restore",
+			status: restoreOutcome.status,
+			reason: restoreOutcome.reason,
+		});
+	}
 
 	// STORAGE_UNIFICATION_PLAN Wave 2, the "restore point first" constraint
 	// (owner ruling 2026-12-04, approved): before the store opens — before the
@@ -239,12 +250,17 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	});
 
 	// Stores — the gate's decision rides on the construction as plain data
-	// (packages/db never imports services/api).
-	const stores = await createRuntimeStore(
-		config.dataDir,
-		reconcileGate.status === "approved" ? { storageReconcile: { dataDir: config.dataDir } } : undefined,
-	);
-	config.onStartupProgress?.({ type: "store-opened" });
+	// (packages/db never imports services/api). SU-12/A1: `store-opened` is
+	// reported from the REAL open — the `onOpened` callback fires inside
+	// createDb the moment the database FILE is open, before migrations and
+	// the storage update's passes run inside the same open — and `store-ready`
+	// right after the open completed. A failure in between reads as opened
+	// but not ready: truthful about what the failed attempt has written.
+	const stores = await createRuntimeStore(config.dataDir, {
+		...(reconcileGate.status === "approved" ? { storageReconcile: { dataDir: config.dataDir } } : {}),
+		onOpened: () => config.onStartupProgress?.({ type: "store-opened" }),
+	});
+	config.onStartupProgress?.({ type: "store-ready" });
 	// Conversion runs after readiness; physical compaction belongs to the next
 	// boot while the bind-first loading placeholder still owns all API traffic.
 	compactTraceStorageOnce(stores.db);
@@ -257,53 +273,11 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	]);
 	console.log(`${tag} Seed data ensured.`);
 
-	// SP-7: one-time snapshot of preset-stored service-prompt overrides into
-	// standalone profiles (non-destructive; preset rows untouched). Marker-guarded,
-	// so on every later startup this is a single settings read.
-	const spMigration = await migratePresetServicePrompts(stores);
-	if (spMigration.ran) {
-		console.log(`${tag} Service-prompt migration: ${spMigration.created.length} profile(s) created from presets.`);
-		if (spMigration.skippedInvalidJson.length > 0) {
-			console.warn(`${tag} Service-prompt migration: skipped invalid aiAssistantPrompts JSON in: [${spMigration.skippedInvalidJson.join(", ")}].`);
-		}
-	}
-
-	// IF-1a: one-time snapshot of the global image-prompt variant rows into an
-	// "Imported" image prompt profile, made active (non-destructive; the old
-	// table is untouched). Marker-guarded — a single settings read afterwards.
-	const igMigration = await migrateGlobalImagePromptVariants(stores);
-	if (igMigration.ran && igMigration.createdProfileId) {
-		console.log(`${tag} Image-prompt migration: ${igMigration.cellCount} cell(s) carried into profile "Imported" (now active).`);
-	}
-
-	// IF-7b: one-time stock sampler-set seed — four built-in preset rows as
-	// ordinary editable rows. Marker-guarded; deletes after the seed stick.
-	const stockSets = await ensureStockImageGenSamplerSets(stores);
-	if (stockSets.created) {
-		console.log(`${tag} Stock sampler sets: ${stockSets.present} built-in preset row(s) seeded.`);
-	}
-
-	// Built-in experiences (BE-4): ensure app-owned interactive experiences
-	// (Conversation messenger first) exist exactly once. Idempotent — a single
-	// entry failing is collected into `skipped` and logged, never crashing init.
-	const builtinSeed = await seedBuiltinExperiences(stores);
-	if (builtinSeed.skipped.length > 0) {
-		console.warn(
-			`${tag} Built-in experiences: ${builtinSeed.skipped.length} skipped —`,
-			builtinSeed.skipped,
-		);
-	}
-	if (builtinSeed.dismissed.length > 0) {
-		console.log(
-			`${tag} Built-in experiences dismissed by user (seed skipped): [${builtinSeed.dismissed.join(", ")}].`,
-		);
-	}
-	if (builtinSeed.updated.length > 0) {
-		console.log(
-			`${tag} Built-in experience sources re-synced to catalog: [${builtinSeed.updated.join(", ")}].`,
-		);
-	}
-	console.log(`${tag} Built-in experiences ensured: [${builtinSeed.seeded.join(", ")}].`);
+	// One-time data migrations and seeds (SP-7, IF-1a, IF-7b, BE-4) — moved
+	// VERBATIM to startup-data-migrations.ts (SU-12/A1: the store's truthful
+	// open/ready/restore reporting pushed this file over its 800-line cap;
+	// the awaited one-time passes are one cohesive concern there).
+	await runOneTimeDataMigrations(stores, tag);
 
 	// Tokenizers
 	await warmupTokenizers();
