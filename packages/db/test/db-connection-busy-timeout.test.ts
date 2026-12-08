@@ -90,9 +90,23 @@ describe("createDb: busy_timeout", () => {
 
 		// Without a timeout the contended write fails INSTANTLY…
 		const impatient = new Database(path); // default busy_timeout = 0
-		const instantStart = performance.now();
-		expect(() => impatient.prepare("INSERT INTO t VALUES (2)").run()).toThrow();
-		const instantElapsed = performance.now() - instantStart;
+		// …but ONE measured attempt is unbounded upward under load: a single
+		// stalled attempt (scheduler starvation under the parallel suites, an
+		// AV scan of the freshly created file) once inflated it past the
+		// patient handle's whole budget and drove the contrast negative
+		// (-2661ms under the full run, 2026-12). Load inflates a timing
+		// upward ONLY — a stall adds time, it never removes the syscall cost —
+		// so the honest estimate of "no waiting" is the MINIMUM of several
+		// attempts: the one a stall inflates least. Each attempt throws
+		// instantly (busy_timeout = 0), so the loop costs nothing at rest. A
+		// REAL wait on this handle would inflate every attempt, so the
+		// minimum inflates too — the estimator cannot mask a regression.
+		let instantElapsed = Number.POSITIVE_INFINITY;
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const instantStart = performance.now();
+			expect(() => impatient.prepare("INSERT INTO t VALUES (2)").run()).toThrow();
+			instantElapsed = Math.min(instantElapsed, performance.now() - instantStart);
+		}
 
 		// …with a timeout the same write only fails after WAITING for the lock
 		// (the holder runs on this thread, so it cannot be released here — the
@@ -106,10 +120,10 @@ describe("createDb: busy_timeout", () => {
 		const patientElapsed = performance.now() - patientStart;
 
 		// The load-invariant observable is the CONTRAST, not absolute windows:
-		// the instant path does real syscalls, so under a full parallel suite run
-		// it can take hundreds of ms (observed 218ms on Windows, 2026-10-12),
-		// while the busy handler always waits out its full 250ms budget before
-		// giving up. Patient minus impatient stays ≈250ms at any load.
+		// the busy handler always waits out its full 250ms budget before giving
+		// up (load lengthens it, never shortens it), while the impatient side —
+		// now the minimum of five attempts — stays a syscall's length at any
+		// load. Patient minus impatient stays ≈250ms at any load.
 		expect(patientElapsed - instantElapsed).toBeGreaterThanOrEqual(150);
 		expect(patientElapsed).toBeGreaterThanOrEqual(200);
 
