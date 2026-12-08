@@ -4,23 +4,29 @@
  * it — client.js's apiFetch, recovery-api.js, the dialog — runs real):
  *   - the loading line while the list is in flight;
  *   - the list in the server's order, each row with its date (the user's
- *     locale), size and content line — one row per content rule (the
- *     update's own copy by name, a pre-restore copy by kind, an auto-backup,
- *     anything else);
+ *     locale, MINUTE precision — the seconds are gone, SU-11/P item 4), size
+ *     and content line — one row per content rule (the update's own copy by
+ *     name, a pre-restore copy by kind, an auto-backup, anything else);
  *   - the update's own copy chosen by default and nothing chosen without it;
  *   - the Restore button disabled until a row is chosen;
  *   - Cancel and Escape close it (Escape is the control that proves the
  *     dispatch works under happy-dom — the locked counterparts below lean on
- *     it);
+ *     it), and Escape with the confirmation open closes ONLY the
+ *     confirmation (SU-11/P item 5b);
  *   - the DestructiveConfirmModal confirmation carries the chosen row's date
  *     in its title and the approved five-sentence body; Cancel returns to the
  *     list without re-reading it;
  *   - confirming stages exactly once with the chosen name and shows the busy
- *     line with nothing clickable; the dialog cannot be closed while the
+ *     line with nothing clickable (the subtitle is hidden there and after it
+ *     is staged — SU-11/P item 2); the dialog cannot be closed while the
  *     archive is checked or after it is staged;
  *   - 200 → the done notice with no buttons; a refusal → the failed notice
- *     with the server's message (the cause-unknown text when the server
- *     names none) and the back button returning to a RE-READ list;
+ *     with ONE plain sentence chosen from what the server answered and the
+ *     server's technical message in a small muted line under it (the
+ *     cause-unknown glue of SU-11/C2 is gone — SU-11/P part B), and the back
+ *     button returning to a RE-READ list;
+ *   - a reopen paints its FIRST frame from the loading line — the stale body
+ *     never shows (SU-11/P item 5a);
  *   - an empty list and a failed list show their one line;
  *   - the dual-mode shell: the canon Modal panel on desktop, the BottomSheet
  *     with the same body on a phone (the flippable useIsMobile mock — the
@@ -63,6 +69,7 @@ installI18nContextSeam({
 		"recovery_done_body",
 		"recovery_failed_title",
 		"recovery_failed_body",
+		"recovery_restore_fail_damaged",
 		// Reused pre-existing keys the dialog renders.
 		"cancel",
 		"back",
@@ -133,9 +140,14 @@ const AUTO_BACKUP = makeArchive("auto-backup-20261205-090000.vtbackup", "auto-ba
 const OTHER = makeArchive("manual-backup-20261204.vtbackup", "other", "2026-12-04T09:00:00.000Z", DB_SIZE);
 const LATER_ARCHIVE = makeArchive("auto-backup-20261208-090000.vtbackup", "auto-backup", "2026-12-08T09:00:00.000Z", DB_SIZE);
 
-/** The row's date the way the dialog must show it — the same locale call the dialog makes (no timezone-dependent literal). */
+/** The dialog's minute-precision date options (SU-11/P item 4: the seconds
+ * are gone — the seconds ONLY, every field stays numeric as before; the
+ * year is kept because archives can lie months apart). */
+const DATE_OPTIONS = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" } as const;
+
+/** The row's date the way the dialog must show it — the same locale call and options the dialog makes (no timezone-dependent literal). */
 function dateOf(archive: Archive): string {
-	return new Date(archive.modifiedAt).toLocaleString("en");
+	return new Date(archive.modifiedAt).toLocaleString("en", DATE_OPTIONS);
 }
 
 // The bundled EN templates the seam renders (the owner-approved copy).
@@ -156,6 +168,11 @@ const COPY = {
 	doneBody: "The app will close — start it again and it will bring your data back from the backup.",
 	failedTitle: "It did not work",
 	causeUnknown: "a technical error occurred",
+	// SU-11/P part B (owner-approved copy): the failed state's ONE plain
+	// sentence, chosen from what the server answered. The generic fallback and
+	// the damaged sentence are the two this file exercises.
+	failedBody: "A technical error occurred. Choose another backup or write to the developer, attaching the error description.",
+	failDamaged: "This backup is damaged, or it is not a Vibe Tavern backup. Choose another backup or write to the developer, attaching the error description.",
 	confirmTitle: (date: string): string => `Restore the data from the backup of ${date}?`,
 	cancel: "Cancel",
 	back: "← Back",
@@ -298,6 +315,20 @@ describe("RecoveryRestoreDialog the restore list", () => {
 		expect(rows[1]?.getAttribute("aria-checked")).toBe("false");
 	});
 
+	it("a row's date is minute-precision: the seconds are gone (SU-11/P item 4)", async () => {
+		// The fixture carries NON-ZERO seconds, so the with-seconds rendering is
+		// a real alternative string — both assertions are live.
+		const withSeconds = makeArchive("manual-with-seconds.vtbackup", "other", "2026-12-04T09:00:30.000Z", DB_SIZE);
+		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [withSeconds]);
+
+		const row = radioRows(view)[0];
+		const minutePrecision = new Date(withSeconds.modifiedAt).toLocaleString("en", DATE_OPTIONS);
+		const withSecondsRendering = new Date(withSeconds.modifiedAt).toLocaleString("en");
+		expect(minutePrecision).not.toBe(withSecondsRendering);
+		expect(row?.textContent).toContain(minutePrecision);
+		expect(row?.textContent).not.toContain(withSecondsRendering);
+	});
+
 	it("chooses the update's own copy by default", async () => {
 		const view = await openAtList(makeRecovery(), [AUTO_BACKUP, UPDATE_POINT, PRE_RESTORE]);
 
@@ -366,6 +397,28 @@ describe("RecoveryRestoreDialog closing gestures", () => {
 			fireEvent.keyDown(document.body, { key: "Escape" });
 		});
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	// SU-11/P item 5b: the confirmation is the topmost overlay — its Escape
+	// must close only the confirmation, never the dialog under it. If this
+	// fails, the dialog closes too: that is a real defect, not a weak pin.
+	it("Escape with the confirmation open closes the confirmation only — the dialog stays at the list", async () => {
+		const onClose = mock(() => {});
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT], onClose);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		expect(confirmDialog(dateOf(UPDATE_POINT))).toBeTruthy();
+
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+
+		// The confirmation is gone…
+		expect(document.body.textContent).not.toContain(COPY.confirmTitle(dateOf(UPDATE_POINT)));
+		// …and the dialog under it is untouched: the list is still shown and no
+		// close was requested.
+		expect(radioRows(view)).toHaveLength(1);
+		expect(onClose).not.toHaveBeenCalled();
 	});
 });
 
@@ -454,6 +507,11 @@ describe("RecoveryRestoreDialog staging", () => {
 
 		expect(bodyText()).toContain(COPY.staging);
 		expect(document.querySelectorAll("button")).toHaveLength(0);
+		// SU-11/P item 2: there is nothing to choose while the archive is
+		// checked — the visible subtitle is not rendered. (The desktop Modal's
+		// sr-only accessible description carries the same sentence by design —
+		// that one stays.)
+		expect(view.queryByText(COPY.subtitle, { selector: "p:not(.sr-only)" })).toBeNull();
 	});
 
 	it("cannot be closed while the archive is being checked", async () => {
@@ -477,6 +535,9 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(bodyText()).toContain(COPY.doneTitle);
 		expect(bodyText()).toContain(COPY.doneBody);
 		expect(document.querySelectorAll("button")).toHaveLength(0);
+		// SU-11/P item 2: after the staging there is nothing to choose either —
+		// the visible subtitle is not rendered (the sr-only description stays).
+		expect(view.queryByText(COPY.subtitle, { selector: "p:not(.sr-only)" })).toBeNull();
 
 		await act(async () => {
 			fireEvent.keyDown(document.body, { key: "Escape" });
@@ -484,7 +545,11 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(spiedClose).not.toHaveBeenCalled();
 	});
 
-	it("a refusal shows the server's message and its back button returns to a RE-READ list", async () => {
+	// SU-11/P part B: a refusal without a code (this 409 carries none) takes
+	// the generic sentence; the server's technical message moves into the
+	// small muted line UNDER the body — the body itself is one plain sentence,
+	// the old glued interpolation is gone.
+	it("a refusal shows the generic sentence with the server's message in the technical line under it, and its back button returns to a RE-READ list", async () => {
 		const { view, parked, release } = await stageInFlight();
 		let listReads = 0;
 		let currentBackups: Archive[] = [AUTO_BACKUP];
@@ -504,8 +569,19 @@ describe("RecoveryRestoreDialog staging", () => {
 		});
 
 		expect(bodyText()).toContain(COPY.failedTitle);
-		expect(bodyText()).toContain("the archive is damaged: checksum mismatch");
-		expect(bodyText()).toContain("Choose another backup or write to the developer, attaching the error description.");
+		// The body is the ONE generic sentence, nothing glued on.
+		const bodyP = [...document.querySelectorAll("p")].find((p) => p.textContent === COPY.failedBody);
+		expect(bodyP).toBeTruthy();
+		// The technical line sits under it, muted (the subtitle's size and
+		// colour), wrapping anywhere it must so a long unbreakable run (a
+		// Windows path) never runs past the clipped edge.
+		const technical = bodyP?.nextElementSibling;
+		expect(technical?.textContent).toBe("the archive is damaged: checksum mismatch");
+		expect(technical?.className).toContain("text-[calc(var(--ui-fs)-2px)]");
+		expect(technical?.className).toContain("text-t3");
+		expect(technical?.className).toContain("break-words");
+		// The old interpolation of the fragment INTO the body is gone.
+		expect(bodyText()).not.toContain("checksum mismatch Choose another backup");
 
 		currentBackups = [LATER_ARCHIVE, AUTO_BACKUP];
 		await act(async () => {
@@ -520,15 +596,108 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(radioRows(view)[0]?.textContent).toContain(dateOf(LATER_ARCHIVE));
 	});
 
-	it("a refusal without a message takes the cause-unknown text", async () => {
+	it("a corrupt_archive refusal shows the damaged sentence as the body with the technical line (message and detail) under it, and the back footer", async () => {
 		const { view, parked, release } = await stageInFlight();
+
+		await act(async () => {
+			release(
+				jsonResponse(
+					{
+						error: {
+							kind: "Unprocessable",
+							message: "crc mismatch in db/vibe-tavern.db",
+							details: { reason: "corrupt_archive", detail: "zip: local header offset mismatch" },
+						},
+					},
+					422,
+				),
+			);
+			await parked.catch(() => undefined);
+		});
+
+		expect(bodyText()).toContain(COPY.failedTitle);
+		// The damaged sentence is the body — the whole body.
+		const bodyP = [...document.querySelectorAll("p")].find((p) => p.textContent === COPY.failDamaged);
+		expect(bodyP).toBeTruthy();
+		// The technical line under it, muted, wrap-anywhere: the message and,
+		// after an em dash, the server's detail (the real WHY) in ONE line.
+		const technical = bodyP?.nextElementSibling;
+		expect(technical?.textContent).toBe("crc mismatch in db/vibe-tavern.db — zip: local header offset mismatch");
+		expect(technical?.className).toContain("text-t3");
+		expect(technical?.className).toContain("break-words");
+		// The footer stays as it is: the single back button.
+		expect(view.getByRole("button", { name: COPY.back })).toBeTruthy();
+		expect(document.querySelectorAll("button")).toHaveLength(1);
+	});
+
+	it("a refusal without a message shows the generic sentence and no technical line", async () => {
+		const { parked, release } = await stageInFlight();
 
 		await act(async () => {
 			release(jsonResponse({ error: { kind: "Internal" } }, 500));
 			await parked.catch(() => undefined);
 		});
 
-		expect(bodyText()).toContain(COPY.causeUnknown);
+		expect(bodyText()).toContain(COPY.failedTitle);
+		expect(bodyText()).toContain(COPY.failedBody);
+		// The old form glued the cause-unknown fragment in front of the
+		// sentence — that interpolation is gone.
+		expect(bodyText()).not.toContain(`${COPY.causeUnknown} Choose another backup`);
+		// The server sent no message — no technical line follows the body.
+		const bodyP = [...document.querySelectorAll("p")].find((p) => p.textContent === COPY.failedBody);
+		expect(bodyP).toBeTruthy();
+		expect(bodyP?.nextElementSibling).toBeNull();
+	});
+});
+
+// ── Reopen (SU-11/P item 5a) ─────────────────────────────────────────────────
+
+describe("RecoveryRestoreDialog reopen", () => {
+	it("a reopen's first content frame is the loading line — the stale body never shows", async () => {
+		// The observation: a MutationObserver over document.body records every
+		// distinct content frame of the reopen, and the reopen's fetch never
+		// resolves (a parked promise) — so no answer can swap any frame. A
+		// comment on the limits, honestly: happy-dom does not paint, and the
+		// Radix portal mounts its content one commit after the reopen's render,
+		// so the one-frame stale paint the live review caught is not observable
+		// here; the FIRST CONTENT FRAME is the closest DOM-level statement of
+		// "the first render of the reopen". The phase reset itself (the fix)
+		// runs on every close: while the dialog is closed its phase is loading.
+		const frames: string[] = [];
+		const recordFrame = (): void => {
+			const text = document.body.textContent ?? "";
+			if (text !== "" && (frames.length === 0 || frames[frames.length - 1] !== text)) frames.push(text);
+		};
+
+		const view = render(<RecoveryRestoreDialog open={false} onClose={() => {}} recovery={makeRecovery()} />);
+		globalThis.fetch = mockFetch(async () => listResponse([UPDATE_POINT]));
+		await act(async () => {
+			view.rerender(<RecoveryRestoreDialog open onClose={() => {}} recovery={makeRecovery()} />);
+		});
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+
+		// Close (its own act scope: the close's effects must flush before the
+		// reopen renders), then reopen against the parked fetch.
+		await act(async () => {
+			view.rerender(<RecoveryRestoreDialog open={false} onClose={() => {}} recovery={makeRecovery()} />);
+		});
+		const observer = new MutationObserver(recordFrame);
+		observer.observe(document.body, { childList: true, subtree: true });
+		const parked = new Promise<Response>(() => {});
+		globalThis.fetch = mockFetch(async () => parked);
+		await act(async () => {
+			view.rerender(<RecoveryRestoreDialog open onClose={() => {}} recovery={makeRecovery()} />);
+		});
+		observer.disconnect();
+
+		// The reopen produced content, and its FIRST frame is the loading line —
+		// never the stale rows from the previous open.
+		expect(frames.length).toBeGreaterThan(0);
+		expect(frames[0]).toContain(COPY.loading);
+		expect(frames[0]).not.toContain(dateOf(UPDATE_POINT));
+		// The settled state stays the loading line — no answer ever came.
+		expect(bodyText()).toContain(COPY.loading);
+		expect(view.queryAllByRole("radio")).toHaveLength(0);
 	});
 });
 

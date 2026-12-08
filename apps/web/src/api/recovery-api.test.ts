@@ -20,13 +20,22 @@
  *   - POST /api/recovery/restore — the token rides RECOVERY_TOKEN_HEADER and
  *     the name rides the contract's request schema (a name the schema
  *     refuses never reaches fetch); 200 is `staged`; every refusal carries
- *     the server's `error.message` (null when the body has none).
+ *     the server's `error.message` (null when the body has none) PLUS the
+ *     facts the dialog's plain-sentence mapping reads (SU-11/P): the HTTP
+ *     status (null when no answer came), the stable code
+ *     (`error.details.reason`, null when the body carries no non-empty
+ *     string there) and the named cause (`error.details.cause` — the
+ *     staging_failed classifier's answer), each null when absent.
  * Harness: the copilot-skill-api.test.ts mockFetch pattern (fetch restored
  * after each test and after the file).
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, jest, mock } from "bun:test";
 
+// hygiene:allow-abs-path-inputs — the fixtures QUOTE absolute paths as input
+// data: the recovery server's staging_failed detail carries the real WHY,
+// and an ENOSPC message's text is the operating system's own — a Windows
+// path included. Nothing here opens these paths.
 import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
 
 const { useDomEnv } = await import("../../test/dom-env.js");
@@ -335,7 +344,7 @@ describe("stageRecoveryRestore", () => {
 		expect(JSON.parse(String(capturedInit?.body))).toEqual({ name: "a.vtbackup" });
 	});
 
-	it("answers a refused result with the server's error.message on a 403", async () => {
+	it("answers a refused result with the server's error.message and its status on a 403 — no code, no cause", async () => {
 		globalThis.fetch = mockFetch(async () =>
 			jsonResponse({ error: { kind: "Forbidden", message: "local peers only" } }, 403),
 		);
@@ -343,21 +352,108 @@ describe("stageRecoveryRestore", () => {
 		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
 			kind: "refused",
 			message: "local peers only",
+			detail: null,
+			status: 403,
+			code: null,
+			cause: null,
 		});
 	});
 
-	it("answers a refused result with the server's error.message on a 409", async () => {
+	it("answers a refused result with the server's error.message and its status on a 409", async () => {
 		globalThis.fetch = mockFetch(async () =>
-			jsonResponse({ error: { kind: "Conflict", message: "staging is already in progress" } }, 409),
+			jsonResponse(
+				{ error: { kind: "Conflict", message: "staging is already in progress", details: { reason: "staging_in_progress" } } },
+				409,
+			),
 		);
 
 		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
 			kind: "refused",
 			message: "staging is already in progress",
+			detail: null,
+			status: 409,
+			code: "staging_in_progress",
+			cause: null,
 		});
 	});
 
-	it("answers a refused result with the server's error.message on a 500", async () => {
+	it("carries the stable code, the named cause and the technical detail when the refusal body carries them (staging_failed)", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{
+					error: {
+						kind: "Unprocessable",
+						message: "The restore could not be prepared.",
+						details: { reason: "staging_failed", cause: "disk_full", detail: "ENOSPC: no space left on device, write 'C:\\vt\\data'" },
+					},
+				},
+				422,
+			),
+		);
+
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
+			kind: "refused",
+			message: "The restore could not be prepared.",
+			detail: "ENOSPC: no space left on device, write 'C:\\vt\\data'",
+			status: 422,
+			code: "staging_failed",
+			cause: "disk_full",
+		});
+	});
+
+	it("carries a named code without a cause when the body carries only the reason", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ error: { kind: "Unprocessable", message: "damaged", details: { reason: "corrupt_archive" } } },
+				422,
+			),
+		);
+
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
+			kind: "refused",
+			message: "damaged",
+			detail: null,
+			status: 422,
+			code: "corrupt_archive",
+			cause: null,
+		});
+	});
+
+	it("carries no detail when details.detail is not a non-empty string", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ error: { kind: "Unprocessable", message: "damaged", details: { reason: "corrupt_archive", detail: "" } } },
+				422,
+			),
+		);
+
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
+			kind: "refused",
+			message: "damaged",
+			detail: null,
+			status: 422,
+			code: "corrupt_archive",
+			cause: null,
+		});
+	});
+
+	it("carries no code when details.reason is not a non-empty string", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse({ error: { kind: "Internal", message: "boom", details: { reason: "" } } }, 500),
+		);
+
+		const result = await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup");
+		expect(result).toEqual({
+			kind: "refused",
+			message: "boom",
+			detail: null,
+			status: 500,
+			code: null,
+			cause: null,
+		});
+	});
+
+	it("answers a refused result with the server's error.message and its status on a 500", async () => {
 		globalThis.fetch = mockFetch(async () =>
 			jsonResponse({ error: { kind: "Internal", message: "the archive is damaged" } }, 500),
 		);
@@ -365,19 +461,46 @@ describe("stageRecoveryRestore", () => {
 		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
 			kind: "refused",
 			message: "the archive is damaged",
+			detail: null,
+			status: 500,
+			code: null,
+			cause: null,
 		});
 	});
 
-	it("carries a null message when the refusal body has no message", async () => {
+	it("carries a null message with the status when the refusal body is not JSON", async () => {
+		globalThis.fetch = mockFetch(
+			async () =>
+				new Response("<!doctype html><html><body>app</body></html>", {
+					status: 500,
+					headers: { "Content-Type": "text/html" },
+				}),
+		);
+
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
+			kind: "refused",
+			message: null,
+			detail: null,
+			status: 500,
+			code: null,
+			cause: null,
+		});
+	});
+
+	it("carries a null message and a null status when the refusal body has no message", async () => {
 		globalThis.fetch = mockFetch(async () => jsonResponse({ error: { kind: "Internal" } }, 500));
 
 		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
 			kind: "refused",
 			message: null,
+			detail: null,
+			status: 500,
+			code: null,
+			cause: null,
 		});
 	});
 
-	it("carries a null message on a thrown network error", async () => {
+	it("carries a null message and a null status on a thrown network error", async () => {
 		globalThis.fetch = mockFetch(async () => {
 			throw new TypeError("network down");
 		});
@@ -385,6 +508,10 @@ describe("stageRecoveryRestore", () => {
 		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({
 			kind: "refused",
 			message: null,
+			detail: null,
+			status: null,
+			code: null,
+			cause: null,
 		});
 	});
 
@@ -395,7 +522,14 @@ describe("stageRecoveryRestore", () => {
 			return jsonResponse({ restartRequired: true, name: "", kind: "full", createdAt: null }, 200);
 		});
 
-		expect(await recoveryApi.stageRecoveryRestore("token-abc", "")).toEqual({ kind: "refused", message: null });
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "")).toEqual({
+			kind: "refused",
+			message: null,
+			detail: null,
+			status: null,
+			code: null,
+			cause: null,
+		});
 		expect(fetchCalls).toBe(0);
 	});
 });

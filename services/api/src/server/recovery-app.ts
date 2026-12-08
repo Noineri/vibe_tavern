@@ -51,13 +51,14 @@ import { createRemoteAddressMiddleware, bunServerPeerAddress } from "./remote-ad
 import { createConfiguredOriginGuardMiddleware } from "./request-origin-guard.js";
 import { mountStaticFrontend } from "./static-frontend.js";
 import type { StartupFailure } from "./startup-failure.js";
+import { classifyStartupCause } from "./startup-failure.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 import type { ReadRunningMigrationJournal } from "../domain/backup/backup-validator.js";
 import { isDirectLocalRequest } from "../domain/mobile-access/direct-local.js";
 import { listRestorableArchives, stageRecoveryRestore } from "../domain/backup/restore-service.js";
 import { shutdownAfterUpdate } from "../domain/update/update-orchestrator.js";
 import { RESTORE_EXIT_GRACE_MS } from "../api/routes/backup.js";
-import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, validation } from "../shared/errors.js";
+import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, unprocessable, validation } from "../shared/errors.js";
 
 /**
  * What a recovery app needs to act (SU-11/B2). Absent: the app is SU-11/A's
@@ -248,12 +249,34 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			}
 			const parsed = recoveryRestoreRequestSchema.safeParse(json);
 			if (!parsed.success) throw validation("Invalid recovery restore request.", { issues: parsed.error.issues });
-			const staged = await stageRecoveryRestore({
-				archiveName: parsed.data.name,
-				dataDir: actions.dataDir,
-				readRunningMigrationJournal: actions.readRunningMigrationJournal,
-				log: actions.log,
-			});
+			let staged;
+			try {
+				staged = await stageRecoveryRestore({
+					archiveName: parsed.data.name,
+					dataDir: actions.dataDir,
+					readRunningMigrationJournal: actions.readRunningMigrationJournal,
+					log: actions.log,
+				});
+			} catch (error) {
+				// SU-11/P B3: a DomainError passes exactly as today — every named
+				// refusal keeps its status, its code and its body. Anything else is
+				// the staging's environment failure (the disk filled while the
+				// archive was extracted, a folder refused access, a file was held):
+				// it becomes the named 422 whose `details.cause` is the ONE
+				// classifier's answer, so the dialog can say why in plain words.
+				// A named answer no longer logs itself — the failure reaches the
+				// actions' log here, with its error. The exit stays unscheduled: it
+				// is only ever reached on a completed staging.
+				if (isDomainError(error)) throw error;
+				const reason = error instanceof Error ? error.message : String(error);
+				const errorName = error instanceof Error ? (error.constructor?.name ?? error.name) : typeof error;
+				actions.log("[recovery] the restore staging failed:", error);
+				throw unprocessable("The restore could not be prepared.", {
+					reason: "staging_failed",
+					cause: classifyStartupCause({ reason, errorName }),
+					detail: reason,
+				});
+			}
 			// The staging completed — marker in place, no restore point BY
 			// DEFINITION. ONLY NOW does the process end, through the updater's
 			// path: stop serving, exit, never relaunch; the grace lets this
@@ -316,8 +339,8 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 	// static mount so API traffic never falls into the SPA fallback.
 	app.all("/api/*", () => apiNotReadyResponse());
 
-	// The app bundle loads like on any other page (the recovery screen is a
-	// later unit). With neither source given — the dev server — the app is
+	// The app bundle loads like on any other page (the recovery screen landed
+	// in SU-11/C1). With neither source given — the dev server — the app is
 	// API-only and `/` falls through to the catch-all.
 	if (deps.staticDir !== undefined || deps.embeddedWebFiles !== undefined) {
 		await mountStaticFrontend(app, {

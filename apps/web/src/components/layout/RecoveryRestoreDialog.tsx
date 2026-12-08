@@ -23,18 +23,24 @@
  *
  * One state machine: loading → list | empty | listFailed → confirm →
  * staging → done | failed. The failed state's back button RE-READS the list
- * (the server may have archived something new). Every closing gesture (the
- * shells' Escape, backdrop, swipe) is ignored while the archive is being
- * checked and after it is staged — there is nothing to go back to: the app
- * is about to close. The component draws only: it decides nothing about the
- * server — the list and the staging go through the recovery seam's
- * discriminated results, and the status (the update's copy by name and the
- * action token) arrives through props.
+ * (the server may have archived something new); since SU-11/P (owner
+ * answers of 2026-12-07) its body is ONE plain Russian/English sentence
+ * mapped from what the server answered (`recovery-restore-failure-key.ts`),
+ * with the server's technical message in a muted line under it — and the
+ * refusal's facts travel up through `onStageRefused` into the copied error
+ * description. Every closing gesture (the shells' Escape, backdrop, swipe)
+ * is ignored while the archive is being checked and after it is staged —
+ * there is nothing to go back to: the app is about to close. The component
+ * draws only: it decides nothing about the server — the list and the
+ * staging go through the recovery seam's discriminated results, and the
+ * status (the update's copy by name and the action token) arrives through
+ * props.
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
-import { fetchRecoveryBackups, stageRecoveryRestore } from "../../api/recovery-api.js";
+import { fetchRecoveryBackups, stageRecoveryRestore, type RecoveryRestoreRefusalFacts, type RecoveryRestoreStageResult } from "../../api/recovery-api.js";
+import { recoveryRestoreFailureKey } from "../../api/recovery-restore-failure-key.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useT } from "../../i18n/context.js";
 import { getLocale } from "../../i18n/locale-helpers.js";
@@ -54,6 +60,11 @@ export interface RecoveryRestoreDialogProps {
 	readonly onClose: () => void;
 	/** The recovery status: the update's copy (`failure.restorePointPath`) and the action token. */
 	readonly recovery: RecoveryStatusResponse["recovery"];
+	/** SU-11/P B4: the refused staging's facts for the copied error description
+	 *  — called with the refusal when a staging is refused and with null when
+	 *  one succeeds (a later success erases an earlier refusal's line).
+	 *  app.tsx holds the fact; the recovery screen renders it in the report. */
+	readonly onStageRefused?: (refusal: RecoveryRestoreRefusalFacts | null) => void;
 }
 
 /**
@@ -69,7 +80,10 @@ type Phase =
 	| { readonly kind: "confirm" }
 	| { readonly kind: "staging" }
 	| { readonly kind: "done" }
-	| { readonly kind: "failed"; readonly message: string | null };
+	/** The refused staging's full result: the plain-sentence key comes from the
+	 *  mapping (`recoveryRestoreFailureKey`), the server's technical message
+	 *  rides under the sentence as the bug-report line. */
+	| { readonly kind: "failed"; readonly refusal: Extract<RecoveryRestoreStageResult, { kind: "refused" }> };
 
 /** Static literals only — never a dynamic key (i18n extraction). */
 const IDENTITY_KEYS = {
@@ -116,14 +130,20 @@ function rowIdentity(
 	return { identityKey: null, contentKey: "unknown" };
 }
 
-/** The row's date and time in the user's locale — a bad timestamp shows raw,
- * never "Invalid Date" (formatTraceTimestamp's fallback). */
+/** The row's date and time in the user's locale, MINUTE precision — the
+ * seconds are gone (owner's answer of 2026-12-07: the seconds only, nothing
+ * else in the look may change), so every field is numeric exactly as the
+ * default rendering was, with the year kept because archives can lie months
+ * apart. A bad timestamp shows raw, never "Invalid Date"
+ * (formatTraceTimestamp's fallback). */
 function formatArchiveDate(iso: string): string {
 	const date = new Date(iso);
-	return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(getLocale());
+	return Number.isNaN(date.getTime())
+		? iso
+		: date.toLocaleString(getLocale(), { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" });
 }
 
-export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryRestoreDialogProps) {
+export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused }: RecoveryRestoreDialogProps) {
 	const { t } = useT();
 	const mobile = useIsMobile();
 	const [phase, setPhase] = useState<Phase>({ kind: "loading" });
@@ -163,6 +183,15 @@ export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryResto
 		if (open) void loadList();
 	}, [open, loadList]);
 
+	// SU-11/P item 5a: a reopen paints its FIRST frame from the current phase,
+	// so while the dialog is closed the phase goes back to loading — a reopen
+	// never paints one frame of the stale body (the old rows, or the failed
+	// notice with its footer) before the open effect's loadList() swaps
+	// anything in. loadSeq above keeps guarding late answers.
+	useEffect(() => {
+		if (!open) setPhase({ kind: "loading" });
+	}, [open]);
+
 	const chosen = chosenName === null ? undefined : backups.find((archive) => archive.name === chosenName);
 
 	const confirmRestore = (): void => {
@@ -171,9 +200,14 @@ export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryResto
 		setPhase({ kind: "staging" });
 		void stageRecoveryRestore(recovery.actionToken, name).then((result) => {
 			if (result.kind === "staged") {
+				// The app is about to close — a previous refusal's report line is gone.
+				onStageRefused?.(null);
 				setPhase({ kind: "done" });
 			} else {
-				setPhase({ kind: "failed", message: result.message });
+				// The copied error description names what the server answered (B4):
+				// the code, the cause, the message and the technical detail.
+				onStageRefused?.({ code: result.code, cause: result.cause, message: result.message, detail: result.detail });
+				setPhase({ kind: "failed", refusal: result });
 			}
 		});
 	};
@@ -238,14 +272,30 @@ export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryResto
 				</>
 			);
 			break;
-		case "failed":
+		case "failed": {
+			// SU-11/P part B: ONE plain sentence chosen from what the server
+			// answered (the mapping's key — never the raw code, never the
+			// technical English line as the body), and under it the server's
+			// technical line — the message, and when the server put the real WHY
+			// in `details.detail` (the staging_failed wrap's ENOSPC/EACCES text,
+			// the validator's extraction error), that after it. No message and
+			// no detail: no line. It wraps anywhere it must (a long unbreakable
+			// run — a Windows path — has no break opportunity, and the scroll
+			// lane clips X): its end must stay readable.
+			const technical = [phase.refusal.message, phase.refusal.detail]
+				.filter((part) => part !== null)
+				.join(" — ");
 			phaseBody = (
 				<>
 					<p className="font-medium text-t1">{t("recovery_failed_title")}</p>
-					<p>{t("recovery_failed_body", { reason: phase.message ?? t("recovery_cause_unknown") })}</p>
+					<p>{t(recoveryRestoreFailureKey(phase.refusal))}</p>
+					{technical !== "" && (
+						<p className="break-words text-[calc(var(--ui-fs)-2px)] text-t3">{technical}</p>
+					)}
 				</>
 			);
 			break;
+		}
 		default:
 			phaseBody = (
 				<div role="radiogroup" aria-label={t("recovery_restore_dialog_subtitle")}>
@@ -255,6 +305,10 @@ export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryResto
 	}
 
 	// ONE body for both shells: the subtitle (the dialog's purpose) and the phase's content on the shared scroll lane.
+	// SU-11/P item 2 (owner's answer of 2026-12-07): the subtitle says what to CHOOSE —
+	// it has no job while the archive is checked and after it is staged; the
+	// phase's content takes its place as the first line of the body.
+	const showSubtitle = phase.kind !== "staging" && phase.kind !== "done";
 	const overlayBody = (
 		<ScrollArea
 			scrollbarSize="thin"
@@ -263,7 +317,7 @@ export function RecoveryRestoreDialog({ open, onClose, recovery }: RecoveryResto
 			viewportProps={mobile ? { className: "overscroll-contain" } : undefined}
 		>
 			<div className="flex flex-col gap-2 font-ui text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t2">
-				<p className="text-[calc(var(--ui-fs)-2px)] text-t3">{t("recovery_restore_dialog_subtitle")}</p>
+				{showSubtitle && <p className="text-[calc(var(--ui-fs)-2px)] text-t3">{t("recovery_restore_dialog_subtitle")}</p>}
 				{phaseBody}
 			</div>
 		</ScrollArea>

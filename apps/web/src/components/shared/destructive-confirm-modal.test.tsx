@@ -8,6 +8,14 @@
  * The second describe pins the calm tone (accent primary, neutral
  * secondary) the fork confirm uses.
  *
+ * SU-11/P item 1 (owner's answer of 2026-12-07): the panel fits a phone — the
+ * fixed widths carry the viewport clamp (`w-[min(380px,calc(100vw-32px))]`,
+ * the repository's idiom), the panel height is bounded, and the title and
+ * body scroll INSIDE the shared `ScrollArea` while the button row stays
+ * fixed below it. The width expectations changed WITH the constants (the
+ * owner-approved fix); every other pinned boundary — the complete panel
+ * class string per renderer, the button order, the tones — is unchanged.
+ *
  * Portal note: `Modal` renders through Radix `Dialog.Portal`, so the panel
  * lives under `document.body`, not the RTL `container` — all queries go
  * through `baseElement` (the render-bound queries, never global `screen`).
@@ -26,8 +34,11 @@ installI18nContextSeam();
 const { DestructiveConfirmModal, ShellDestructiveConfirmModal } = await import("./destructive-confirm-modal.js");
 const { useCharacterStore } = await import("../../stores/character-store.js");
 
-const PANEL_SINGLE = "w-[380px] rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
-const PANEL_DUAL = "w-[440px] rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
+// SU-11/P item 1: the fixed width carries the viewport clamp (16px margin on
+// each side) and the panel height is bounded to the viewport; the panel is a
+// flex column whose scroll region shrinks and whose button row stays fixed.
+const PANEL_SINGLE = "w-[min(380px,calc(100vw-32px))] max-h-[calc(100dvh-32px)] flex flex-col rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
+const PANEL_DUAL = "w-[min(440px,calc(100vw-32px))] max-h-[calc(100dvh-32px)] flex flex-col rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
 const ROW_EXPLICIT = "flex flex-wrap justify-center gap-2.5";
 const ROW_SHELL_SINGLE = "flex justify-center gap-2.5";
 // The calm-secondary now composes from the shared core (SECONDARY_OUTLINE_CORE
@@ -46,8 +57,11 @@ const PRIMARY_CALM_BTN = "h-8 cursor-pointer rounded-md border-0 bg-accent px-[1
 function panelOf(baseElement: HTMLElement, title: string): HTMLElement {
   const titleEl = Array.from(baseElement.querySelectorAll("div")).find((d) => d.textContent === title);
   if (!titleEl) throw new Error(`confirm title "${title}" missing`);
-  // Title div's parent is the styled panel.
-  const panel = titleEl.parentElement;
+  // SU-11/P: the title lives INSIDE the shared ScrollArea (the body scrolls
+  // with its title); the styled panel is the scroll region's parent.
+  const scroll = titleEl.closest("[data-scroll-area]");
+  if (!scroll) throw new Error("confirm scroll region missing");
+  const panel = scroll.parentElement;
   if (!panel) throw new Error("confirm panel missing");
   return panel as HTMLElement;
 }
@@ -57,7 +71,7 @@ function buttonsOf(panel: HTMLElement): HTMLElement[] {
 }
 
 describe("DestructiveConfirmModal characterization (destructive default)", () => {
-  test("single-action renders the 380px panel with cancel + danger primary", () => {
+  test("single-action renders the viewport-clamped 380px panel with cancel + danger primary", () => {
     const view = render(
       <DestructiveConfirmModal
         title="t-title"
@@ -80,7 +94,7 @@ describe("DestructiveConfirmModal characterization (destructive default)", () =>
     view.unmount();
   });
 
-  test("dual-action renders the 440px panel with [cancel][danger-outline secondary][danger primary] order", () => {
+  test("dual-action renders the viewport-clamped 440px panel with [cancel][danger-outline secondary][danger primary] order", () => {
     const view = render(
       <DestructiveConfirmModal
         title="t-title"
@@ -147,7 +161,7 @@ describe("DestructiveConfirmModal characterization (destructive default)", () =>
 });
 
 describe("DestructiveConfirmModal calm tone (SC-21 fork confirm)", () => {
-  test("explicit triple: accent primary, neutral secondary (Cancel chrome verbatim), 440px panel", () => {
+  test("explicit triple: accent primary, neutral secondary (Cancel chrome verbatim), viewport-clamped 440px panel", () => {
     const view = render(
       <DestructiveConfirmModal
         title="t-title"
@@ -221,5 +235,118 @@ describe("DestructiveConfirmModal calm tone (SC-21 fork confirm)", () => {
       expect(cls).not.toContain("line-clamp");
     }
     view.unmount();
+  });
+});
+
+// SU-11/P item 1 — the phone-safe panel structure, pinned for BOTH renderers.
+// happy-dom cannot measure a layout, so these are structure and class pins:
+// what the DOM carries is the viewport clamp on the panel's width, the
+// viewport bound on its height, the shared ScrollArea owning the title and
+// the body, and the button row sitting OUTSIDE that region.
+describe("DestructiveConfirmModal phone-safe panel (SU-11/P item 1)", () => {
+  test("props renderer: the panel carries the width clamp and the height bound, single and dual", () => {
+    const single = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    const singlePanel = panelOf(single.baseElement as HTMLElement, "t-title");
+    const singleCls = singlePanel.getAttribute("class") ?? "";
+    expect(singleCls).toContain("w-[min(380px,calc(100vw-32px))]");
+    expect(singleCls).toContain("max-h-[calc(100dvh-32px)]");
+    single.unmount();
+
+    const dual = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        secondaryLabel="t-secondary"
+        onSecondary={() => {}}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    const dualPanel = panelOf(dual.baseElement as HTMLElement, "t-title");
+    const dualCls = dualPanel.getAttribute("class") ?? "";
+    expect(dualCls).toContain("w-[min(440px,calc(100vw-32px))]");
+    expect(dualCls).toContain("max-h-[calc(100dvh-32px)]");
+    dual.unmount();
+  });
+
+  test("props renderer: title and body sit inside the scroll region, the button row outside it", () => {
+    const view = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    const panel = panelOf(view.baseElement as HTMLElement, "t-title");
+    const scroll = panel.querySelector("[data-scroll-area]");
+    expect(scroll).toBeTruthy();
+    const titleEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-title");
+    const bodyEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-body");
+    expect(titleEl?.closest("[data-scroll-area]")).toBe(scroll);
+    expect(bodyEl?.closest("[data-scroll-area]")).toBe(scroll);
+    // The row (the first button's parent) is a direct child of the panel,
+    // outside the scroll region.
+    const row = buttonsOf(panel)[0]?.parentElement;
+    expect(row?.parentElement).toBe(panel);
+    expect(row?.closest("[data-scroll-area]")).toBeNull();
+    view.unmount();
+  });
+
+  test("shell renderer: the same clamp, the same region split", () => {
+    useCharacterStore.getState().setConfirmDestroy({
+      title: "t-title",
+      body: "t-body",
+      confirmLabel: "t-confirm",
+      onConfirm: () => {},
+    });
+    const view = render(<ShellDestructiveConfirmModal />);
+    const panel = panelOf(view.baseElement as HTMLElement, "t-title");
+    const cls = panel.getAttribute("class") ?? "";
+    expect(cls).toContain("w-[min(380px,calc(100vw-32px))]");
+    expect(cls).toContain("max-h-[calc(100dvh-32px)]");
+    const scroll = panel.querySelector("[data-scroll-area]");
+    expect(scroll).toBeTruthy();
+    const titleEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-title");
+    const bodyEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-body");
+    expect(titleEl?.closest("[data-scroll-area]")).toBe(scroll);
+    expect(bodyEl?.closest("[data-scroll-area]")).toBe(scroll);
+    const row = buttonsOf(panel)[0]?.parentElement;
+    expect(row?.parentElement).toBe(panel);
+    expect(row?.closest("[data-scroll-area]")).toBeNull();
+    view.unmount();
+    // Leave the store as the test found it — no dangling confirmation.
+    useCharacterStore.getState().setConfirmDestroy(null);
+  });
+
+  test("shell renderer, dual-action: the 440px clamp and the region split too", () => {
+    useCharacterStore.getState().setConfirmDestroy({
+      title: "t-title",
+      body: "t-body",
+      confirmLabel: "t-confirm",
+      secondaryLabel: "t-secondary",
+      onSecondary: () => {},
+      onConfirm: () => {},
+    });
+    const view = render(<ShellDestructiveConfirmModal />);
+    const panel = panelOf(view.baseElement as HTMLElement, "t-title");
+    const cls = panel.getAttribute("class") ?? "";
+    expect(cls).toContain("w-[min(440px,calc(100vw-32px))]");
+    expect(cls).toContain("max-h-[calc(100dvh-32px)]");
+    const row = buttonsOf(panel)[0]?.parentElement;
+    expect(row?.closest("[data-scroll-area]")).toBeNull();
+    view.unmount();
+    // Leave the store as the test found it — no dangling confirmation.
+    useCharacterStore.getState().setConfirmDestroy(null);
   });
 });

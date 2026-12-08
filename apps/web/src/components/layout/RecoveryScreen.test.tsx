@@ -18,6 +18,11 @@
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
 
+// hygiene:allow-abs-path-inputs — the fixtures QUOTE absolute paths as input
+// data: the refused staging's detail carries the real WHY, and an ENOSPC
+// message's text is the operating system's own — a Windows path included.
+// Nothing here opens these paths.
+
 const { useDomEnv } = await import("../../../test/dom-env.js");
 useDomEnv();
 
@@ -68,6 +73,7 @@ installI18nContextSeam({
 		"recovery_report_error",
 		"recovery_report_restore",
 		"recovery_report_restore_status_only",
+		"recovery_report_restore_refused",
 		// Reused pre-existing keys the screen renders.
 		"retry",
 		"copied",
@@ -157,9 +163,17 @@ function mockScenarioRecovery(): RecoveryInfo {
 
 const retryAccepted = (): Promise<boolean> => Promise.resolve(true);
 
+/** A refused staging's facts as app.tsx holds them for the copied report (SU-11/P B4). */
+type StageRefusal = {
+	readonly code: string | null;
+	readonly cause: string | null;
+	readonly message: string | null;
+	readonly detail: string | null;
+};
+
 function renderLocal(
 	recovery: RecoveryInfo,
-	options: { onRetry?: () => Promise<boolean>; onRestore?: () => void } = {},
+	options: { onRetry?: () => Promise<boolean>; onRestore?: () => void; stageRefusal?: StageRefusal | null } = {},
 ) {
 	return render(
 		<RecoveryScreen
@@ -167,6 +181,7 @@ function renderLocal(
 			recovery={recovery}
 			onRetry={options.onRetry ?? retryAccepted}
 			onRestore={options.onRestore}
+			stageRefusal={options.stageRefusal}
 		/>,
 	);
 }
@@ -197,7 +212,9 @@ const COPY = {
 	dataUpdateInterrupted: "The data update began and stopped halfway.",
 	dataOpened: "The app opened your data but stopped during startup.",
 	restoreAppliedAgain: "The data was restored from the backup, but the update stopped again on the same error.",
-	restoreNotApplied: "The restore at this start did not go through:",
+	// SU-11/P B6 (owner-approved copy): the line no longer interpolates the
+	// server's internal code — the report keeps the code instead.
+	restoreNotApplied: "The restore at this start did not go through. Choose another backup or write to the developer.",
 	whatToDo: "What to do:",
 	stepRetryDiskFull: "Free up space on the disk and press Retry.",
 	stepRetryAccessDenied: "Let the app access its data folder (check your antivirus) and press Retry.",
@@ -227,6 +244,9 @@ const COPY = {
 	reportError: (name: string, reason: string): string => `Error (${name}): ${reason}`,
 	reportRestore: (status: string, reason: string): string => `The restore at this start: ${status} — ${reason}`,
 	reportRestoreStatusOnly: (status: string): string => `The restore at this start: ${status}`,
+	// SU-11/P B4 (owner-approved copy): the refused staging's line in the
+	// copied description, after the this-start restore line.
+	reportRestoreRefused: (reason: string): string => `The restore from the backup was refused: ${reason}`,
 } as const;
 
 // ── Titles and what-happened ─────────────────────────────────────────────────
@@ -278,16 +298,21 @@ describe("RecoveryScreen data lines", () => {
 		expect(textOf(view)).not.toContain(COPY.dataUntouched);
 	});
 
-	test("a lastRestore of THIS start with a reason: the restore did not go through, naming it", () => {
+	// SU-11/P B6: the line shows when the outcome belongs to this start and is
+	// not applied — it no longer interpolates the server's internal code (the
+	// copied report keeps the code).
+	test("a lastRestore of THIS start with a reason: the not-applied line, without the code", () => {
 		const view = renderLocal(
 			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
 		);
-		expect(textOf(view)).toContain(`${COPY.restoreNotApplied} swap_failed.`);
+		expect(textOf(view)).toContain(COPY.restoreNotApplied);
+		expect(textOf(view)).not.toContain("swap_failed");
 	});
 
-	test("a lastRestore of THIS start with a null reason: the restore did not go through, cause-unknown text", () => {
+	test("a lastRestore of THIS start with a null reason: the same not-applied line", () => {
 		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: null }) }));
-		expect(textOf(view)).toContain(`${COPY.restoreNotApplied} ${COPY.cause.unknown}.`);
+		expect(textOf(view)).toContain(COPY.restoreNotApplied);
+		expect(textOf(view)).not.toContain(COPY.cause.unknown);
 	});
 
 	test("a rolled-back lastRestore of THIS start: the restore did not go through", () => {
@@ -486,6 +511,98 @@ describe("RecoveryScreen copied error report", () => {
 		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
 		const report = copyText.mock.calls[0][0] as string;
 		expect(report).toContain(COPY.reportRestore("failed", "swap_failed"));
+	});
+
+	// ── SU-11/P B4: the refused staging's line in the copied description ──
+
+	test("a refused staging's facts land in the report: code/cause, message, and the detail carrying the real WHY", async () => {
+		const view = renderLocal(mockScenarioRecovery(), {
+			stageRefusal: {
+				code: "staging_failed",
+				cause: "disk_full",
+				message: "The restore could not be prepared.",
+				detail: "ENOSPC: no space left on device, write 'C:\\vt\\data'",
+			},
+		});
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(
+			COPY.reportRestoreRefused("staging_failed/disk_full (The restore could not be prepared. — ENOSPC: no space left on device, write 'C:\\vt\\data')"),
+		);
+	});
+
+	test("without a cause the reason is the bare code; without a detail the parens hold the message alone", async () => {
+		const view = renderLocal(mockScenarioRecovery(), {
+			stageRefusal: { code: "corrupt_archive", cause: null, message: "crc mismatch in db/vibe-tavern.db", detail: null },
+		});
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		// The refused LINE as a whole: the bare code (no "/cause" join) and the
+		// message alone (no " — detail") — the fixture's own "db/vibe-tavern.db"
+		// slash must not muddy a report-wide scan.
+		const refusedLine = report.split("\n").find((line) => line.includes("corrupt_archive ("));
+		expect(refusedLine).toBe(COPY.reportRestoreRefused("corrupt_archive (crc mismatch in db/vibe-tavern.db)"));
+	});
+
+	test("the refused line fills `unknown` for facts the server did not send", async () => {
+		const view = renderLocal(mockScenarioRecovery(), {
+			stageRefusal: { code: null, cause: null, message: null, detail: null },
+		});
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportRestoreRefused("unknown (unknown)"));
+	});
+
+	test("no refused staging — the report carries no refused line", async () => {
+		const view = renderLocal(mockScenarioRecovery());
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).not.toContain("refused");
+	});
+
+	test("a cleared refusal (a staging succeeded) — the report carries no refused line", async () => {
+		const view = renderLocal(mockScenarioRecovery(), { stageRefusal: null });
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).not.toContain("refused");
+	});
+
+	test("the refused line stands AFTER the this-start restore line", async () => {
+		const view = renderLocal(
+			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+			{
+				stageRefusal: {
+					code: "staging_in_progress",
+					cause: null,
+					message: "staging is already in progress",
+					detail: null,
+				},
+			},
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		const restoreLine = report.indexOf(COPY.reportRestore("failed", "swap_failed"));
+		const refusedLine = report.indexOf(COPY.reportRestoreRefused("staging_in_progress (staging is already in progress)"));
+		expect(restoreLine).toBeGreaterThanOrEqual(0);
+		expect(refusedLine).toBeGreaterThan(restoreLine);
 	});
 
 	test("an outcome of an EARLIER start stands under no restore label in the report", async () => {

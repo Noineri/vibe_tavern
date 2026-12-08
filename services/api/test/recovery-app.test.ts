@@ -439,6 +439,128 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		expect(marker.origin).toBe("recovery");
 	});
 
+	// ─── SU-11/P B3: the staging's environment failures get a name ────
+	//
+	// A staging that throws something that is NOT a DomainError (the disk
+	// filled, a folder refused access, a file was held) becomes the named
+	// 422 `staging_failed` whose `details.cause` is the ONE classifier's
+	// answer, the raw message rides as `detail`, the failure reaches the
+	// actions' log, and the exit is never scheduled. A `DomainError` thrown
+	// by the staging answers as itself (the named-refusal cases above:
+	// `archive_not_found` 404, `staging_in_progress` 409,
+	// `running_journal_unreadable` 422 stay green unchanged).
+	//
+	// Message-controlled injections ride the staging's own `log` seam: the
+	// log is the one test-controlled plain throw that escapes the REAL
+	// staging (its last step, after the marker) — the log seam's first call
+	// throws the injected plain error, the route wrap's own log call is the
+	// second and is recorded. The fs-root case below proves the same wrap
+	// for a real mid-staging failure whose message no one chose.
+
+	function throwingLog(injected: Error): {
+		log: (message: string, error?: unknown) => void;
+		logged: Array<{ message: string; error: unknown }>;
+	} {
+		const logged: Array<{ message: string; error: unknown }> = [];
+		let calls = 0;
+		return {
+			log: (message, error) => {
+				calls += 1;
+				if (calls === 1) throw injected;
+				logged.push({ message, error });
+			},
+			logged,
+		};
+	}
+
+	async function stageThroughLogThrow(injected: Error): Promise<{ res: Response; logged: Array<{ message: string; error: unknown }>; scheduled: Array<() => Promise<void>>; dataDir: string }> {
+		const { dataDir, dbPath } = await dataDirWithArchive();
+		const throwing = throwingLog(injected);
+		const { actions, scheduled } = fakeActions(dataDir, {
+			readRunningMigrationJournal: readJournalFromFile(dbPath),
+			log: throwing.log,
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RESTORE_PATH, {
+			method: "POST",
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+			body: JSON.stringify({ name: ARCHIVE_NAME }),
+		});
+		return { res, logged: throwing.logged, scheduled, dataDir };
+	}
+
+	test("a staging that throws a plain error answers the named 422 staging_failed with the classifier's cause, and never schedules the exit", async () => {
+		// A REAL plain failure of the staging: the staging root path holds a
+		// FILE, so creating the staging directory under it throws a plain fs
+		// error — no named wrapper stands in its way. Its message names no
+		// startup pattern, so the cause is `unknown`.
+		const { dataDir } = await dataDirWithArchive();
+		await Bun.write(join(dataDir, "backups", "staging"), "not a directory");
+		const logged: Array<{ message: string; error: unknown }> = [];
+		const { actions, scheduled } = fakeActions(dataDir, {
+			log: (message, error) => {
+				logged.push({ message, error });
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RESTORE_PATH, {
+			method: "POST",
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+			body: JSON.stringify({ name: ARCHIVE_NAME }),
+		});
+		expect(res.status).toBe(422);
+		const body = await res.json() as { error: { kind: string; message: string; details: { reason: string; cause: string; detail: string } } };
+		expect(body.error.kind).toBe("Unprocessable");
+		expect(body.error.message).toBe("The restore could not be prepared.");
+		expect(body.error.details.reason).toBe("staging_failed");
+		expect(body.error.details.cause).toBe("unknown");
+		expect(body.error.details.detail).toContain("ENOTDIR");
+		// The failure reaches the actions' log with its error (a named answer
+		// no longer logs itself — the wrap logs it).
+		expect(logged).toHaveLength(1);
+		expect((logged[0]?.error as Error).message).toContain("ENOTDIR");
+		expect(scheduled).toEqual([]);
+	});
+
+	test("a plain staging failure whose message names ENOSPC classifies as disk_full", async () => {
+		const { res, logged, scheduled } = await stageThroughLogThrow(new Error("ENOSPC: no space left on device, write"));
+		expect(res.status).toBe(422);
+		const body = await res.json() as { error: { details: { reason: string; cause: string; detail: string } } };
+		expect(body.error.details.reason).toBe("staging_failed");
+		expect(body.error.details.cause).toBe("disk_full");
+		expect(body.error.details.detail).toBe("ENOSPC: no space left on device, write");
+		expect(logged).toHaveLength(1);
+		expect(scheduled).toEqual([]);
+	});
+
+	test("a plain staging failure whose message names EACCES classifies as access_denied", async () => {
+		const { res, logged, scheduled } = await stageThroughLogThrow(new Error("EACCES: permission denied, mkdir 'data.new'"));
+		expect(res.status).toBe(422);
+		const body = await res.json() as { error: { details: { reason: string; cause: string } } };
+		expect(body.error.details.reason).toBe("staging_failed");
+		expect(body.error.details.cause).toBe("access_denied");
+		expect(logged).toHaveLength(1);
+		expect(scheduled).toEqual([]);
+	});
+
+	test("a plain staging failure whose message names EBUSY classifies as file_locked", async () => {
+		const { res, logged, scheduled } = await stageThroughLogThrow(new Error("EBUSY: resource busy: 'archive.vtbackup'"));
+		expect(res.status).toBe(422);
+		const body = await res.json() as { error: { details: { reason: string; cause: string } } };
+		expect(body.error.details.reason).toBe("staging_failed");
+		expect(body.error.details.cause).toBe("file_locked");
+		expect(logged).toHaveLength(1);
+		expect(scheduled).toEqual([]);
+	});
+
+	test("a plain staging failure whose message names no pattern keeps cause unknown", async () => {
+		const { res } = await stageThroughLogThrow(new Error("Something broke badly."));
+		expect(res.status).toBe(422);
+		const body = await res.json() as { error: { details: { reason: string; cause: string } } };
+		expect(body.error.details.reason).toBe("staging_failed");
+		expect(body.error.details.cause).toBe("unknown");
+	});
+
 	test("the scheduled function stops the server and then exits 0 — the updater's path, with fakes", async () => {
 		const { dataDir, dbPath } = await dataDirWithArchive();
 		const order: string[] = [];

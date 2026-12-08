@@ -42,6 +42,7 @@
 
 import { useState } from "react";
 import type { RecoveryStatusResponse } from "@vibe-tavern/api";
+import type { RecoveryRestoreRefusalFacts } from "../../api/recovery-api.js";
 import { useT, type TFunc } from "../../i18n/context.js";
 import { copyText } from "../../lib/clipboard.js";
 import { cn } from "../../lib/cn.js";
@@ -56,8 +57,12 @@ export type RecoveryScreenProps =
 			readonly recovery: RecoveryStatusResponse["recovery"];
 			/** Accepted → the page reloads (the server put its loading page back); refused → the line under the steps. */
 			readonly onRetry: () => Promise<boolean>;
-			/** The restore dialog is the next unit (SU-11/C2); the button renders only when given. */
+			/** Opens the restore dialog (SU-11/C2: app.tsx hosts the dialog and passes this); the button renders only when given. */
 			readonly onRestore?: () => void;
+			/** SU-11/P B4: the refused staging's facts the restore dialog reported
+			 *  through app.tsx — the copied error description names them; null
+			 *  (or absent) once no refused staging stands or one succeeded. */
+			readonly stageRefusal?: RecoveryRestoreRefusalFacts | null;
 	  }
 	| { readonly kind: "remote" };
 
@@ -112,9 +117,9 @@ function dataLine(recovery: RecoveryStatusResponse["recovery"], t: TFunc): strin
 	const { failure, lastRestore } = recovery;
 	if (lastRestore !== null && restoreOfThisStart(recovery)) {
 		if (lastRestore.status === "applied") return t("recovery_restore_applied_again");
-		// A null reason takes the cause-unknown text.
-		const reason = lastRestore.reason ?? t(CAUSE_KEYS.unknown);
-		return t("recovery_restore_not_applied", { reason });
+		// SU-11/P B6: the line no longer interpolates the server's internal
+		// code — the code stays in the copied error description only.
+		return t("recovery_restore_not_applied");
 	}
 	if (!failure.storeOpened) return t("recovery_data_untouched");
 	if (failure.storageUpdate === "approved") return t("recovery_data_update_interrupted");
@@ -142,12 +147,17 @@ function steps(failure: RecoveryStatusResponse["recovery"]["failure"], t: TFunc)
  * The copied error description — plain text, one block, pasted into a
  * message to the developer. The labels are translated; the values (codes,
  * names) stay technical. The first line names the app version (`unknown`
- * when the server reports none) and the screen's title.
+ * when the server reports none) and the screen's title. SU-11/P B4: a
+ * refused staging on this screen adds ONE line after the this-start restore
+ * line, naming the server's code and technical message (each `unknown` when
+ * the server sent none) — the plain sentences of the dialog are never in
+ * it: this is the developer's document.
  */
 function buildErrorReport(
 	recovery: RecoveryStatusResponse["recovery"],
 	title: string,
 	t: TFunc,
+	stageRefusal: RecoveryRestoreRefusalFacts | null | undefined,
 ): string {
 	const { failure, appVersion, lastRestore } = recovery;
 	const lines = [
@@ -169,6 +179,27 @@ function buildErrorReport(
 			lastRestore.reason !== null
 				? t("recovery_report_restore", { status: lastRestore.status, reason: lastRestore.reason })
 				: t("recovery_report_restore_status_only", { status: lastRestore.status }),
+		);
+	}
+	if (stageRefusal != null) {
+		// <code>[/<cause>] (<message>[ — <detail>]) — each absent part "unknown";
+		// the cause joins the code with "/" when the server named one (a
+		// staging_failed/disk_full is worth more to the developer than the code
+		// alone), and the detail carries the real WHY where the message is
+		// generic (staging_failed's ENOSPC/EACCES text, the validator's
+		// extraction error).
+		const codePart =
+			stageRefusal.cause !== null
+				? `${stageRefusal.code ?? "unknown"}/${stageRefusal.cause}`
+				: (stageRefusal.code ?? "unknown");
+		const messagePart =
+			stageRefusal.detail !== null
+				? `${stageRefusal.message ?? "unknown"} — ${stageRefusal.detail}`
+				: (stageRefusal.message ?? "unknown");
+		lines.push(
+			t("recovery_report_restore_refused", {
+				reason: `${codePart} (${messagePart})`,
+			}),
 		);
 	}
 	return lines.join("\n");
@@ -239,7 +270,7 @@ export function RecoveryScreen(props: RecoveryScreenProps) {
 	};
 
 	const handleCopy = (): void => {
-		void copyText(buildErrorReport(recovery, title, t)).then((result) => {
+		void copyText(buildErrorReport(recovery, title, t, props.stageRefusal)).then((result) => {
 			if (result.ok) {
 				setCopied(true);
 				setCopyFailed(false);

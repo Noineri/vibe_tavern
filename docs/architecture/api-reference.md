@@ -1802,7 +1802,7 @@ A body that is not JSON or fails the schema → `400 Validation`.
 
 **Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
 
-**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals, including `running_journal_unreadable` — the current database's migration journal could not be read for the schema comparison); `500`.
+**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals, including `running_journal_unreadable` — the current database's migration journal could not be read for the schema comparison); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
 
 ### `POST /api/recovery/retry`
 

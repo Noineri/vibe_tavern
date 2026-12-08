@@ -332,8 +332,11 @@ describe("ProviderFormatPanel (sampler-clone redesign)", () => {
 		await flush();
 		expect(getByText("providerFormat.templateDeleteTitle")).toBeTruthy();
 		expect(getByText("providerFormat.templateDeleteBody")).toBeTruthy();
-		// Confirm = the last button in the modal.
-		const modal = getByText("providerFormat.templateDeleteTitle").closest("div")!.parentElement!;
+		// Confirm = the last button of the confirmation dialog. SU-11/P moved the
+		// title inside the panel's scroll region, so the title's parent is no
+		// longer the panel — reach the whole dialog by its role; it holds both
+		// the region and the button row.
+		const modal = getByText("providerFormat.templateDeleteTitle").closest("[role='dialog']")!;
 		const buttons = Array.from(modal.querySelectorAll("button"));
 		fireEvent.click(buttons[buttons.length - 1]);
 		await flush();

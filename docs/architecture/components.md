@@ -801,6 +801,10 @@ The `right` slot remains one atomic action row; move controls that cannot fit be
 
 **Always use before delete/discard operations.** Cancel is the primary button; confirm is the destructive button with danger hover.
 
+The panel is phone-safe (SU-11/P, owner 2026-12-07): its fixed width carries the viewport clamp (`w-[min(380px,calc(100vw-32px))]` for the single-action panel, `w-[min(440px,...)]` for the dual-action one — a 16px margin on each side), and its height is bounded to the viewport (`max-h-[calc(100dvh-32px)]`).
+The title and the body scroll together INSIDE the shared thin `ScrollArea` (a confirmation is read from its title), while the button row stays fixed below the region — reachable to the last button on a small phone even at a large UI font.
+When everything fits, the window looks exactly as it always did: same width, same paddings, same spacing, no scrollbar.
+
 ---
 
 ## BottomSheet

@@ -53,7 +53,10 @@ export interface RecoveryBackupsResponse {
  * the swap, and the server schedules its own exit so the answer flushes
  * first. `restartRequired` is the non-dismissable restart notice; `kind` and
  * `createdAt` are the staged archive's own facts (from its manifest; null
- * `createdAt` for a legacy data-dir zip).
+ * `createdAt` for a legacy data-dir zip). A staging that fails OUTSIDE the
+ * named refusals (the disk filled, a refused permission, a held file)
+ * answers the named 422 `staging_failed` whose `details.cause` is one of the
+ * startup causes, classified by `classifyStartupCause` (SU-11/P).
  */
 export interface RecoveryRestoreResponse {
 	restartRequired: true;

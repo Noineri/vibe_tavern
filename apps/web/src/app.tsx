@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useVibeTavernApp } from "./hooks/use-vibe-tavern-app.js";
 import { useT } from "./i18n/context.js";
-import { retryRecovery } from "./api/recovery-api.js";
+import { retryRecovery, type RecoveryRestoreRefusalFacts } from "./api/recovery-api.js";
 import { AppShell } from "./components/layout/AppShell.js";
 import { FloatingGalleryViewers } from "./components/build/editors/FloatingGalleryViewers.js";
 import { RecoveryRestoreDialog } from "./components/layout/RecoveryRestoreDialog.js";
@@ -17,6 +17,12 @@ export function App() {
   const resetSession = useSessionStore((s) => s.reset);
   // The restore dialog's open state (SU-11/C2) — the recovery screen's button opens it.
   const [restoreOpen, setRestoreOpen] = useState(false);
+  // SU-11/P B4: the refused staging's facts the dialog reports, held here so
+  // the copied error description (the screen's document for the developer)
+  // names what the server answered. Null until a refusal; the dialog reports
+  // null again once a staging succeeds (the app is about to close). A page
+  // reload clears it the same way — it lives in this render only.
+  const [restoreRefusal, setRestoreRefusal] = useState<RecoveryRestoreRefusalFacts | null>(null);
 
   // forks: 1 — RecoveryScreen
   if (sessionRevoked) {
@@ -55,11 +61,13 @@ export function App() {
           recovery={recoveryState.status.recovery}
           onRetry={async () => (await retryRecovery(recoveryState.status.recovery.actionToken)) === "accepted"}
           onRestore={() => setRestoreOpen(true)}
+          stageRefusal={restoreRefusal}
         />
         <RecoveryRestoreDialog
           open={restoreOpen}
           onClose={() => setRestoreOpen(false)}
           recovery={recoveryState.status.recovery}
+          onStageRefused={setRestoreRefusal}
         />
       </>
     );

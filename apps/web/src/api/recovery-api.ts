@@ -39,9 +39,41 @@ export type RecoveryBackupsResult =
 	| { readonly kind: "list"; readonly backups: RecoveryBackupsResponse["backups"] }
 	| { readonly kind: "refused" };
 
+/**
+ * The refused staging's facts, widened in SU-11/P (owner decision of
+ * 2026-12-07): besides the server's technical message the refusal now
+ * carries what the dialog's plain-sentence mapping reads — the HTTP status
+ * (null when no answer came: a network error or a locally refused name),
+ * the stable code (`error.details.reason` when the body carries a non-empty
+ * string there), the named cause (`error.details.cause` — the recovery
+ * server's `staging_failed` classifier answer), and the technical detail
+ * (`error.details.detail` — the real WHY where the message is generic: the
+ * staging_failed wrap's ENOSPC/EACCES text, the validator's extraction
+ * error), each null when the server sent none. Still a discriminated
+ * RESULT, never a thrown error.
+ */
 export type RecoveryRestoreStageResult =
 	| { readonly kind: "staged" }
-	| { readonly kind: "refused"; readonly message: string | null };
+	| {
+			readonly kind: "refused";
+			readonly message: string | null;
+			readonly detail: string | null;
+			readonly status: number | null;
+			readonly code: string | null;
+			readonly cause: string | null;
+		};
+
+/** The refused staging's developer-report facts (SU-11/P B4): the server's
+ *  code, named cause and technical message/detail, each null when the server
+ *  sent none. The dialog hands them to app.tsx, which holds them for the
+ *  recovery screen's copied error description; a successful staging reports
+ *  null (the line is gone once the restore is about to close the app). */
+export interface RecoveryRestoreRefusalFacts {
+	readonly code: string | null;
+	readonly cause: string | null;
+	readonly message: string | null;
+	readonly detail: string | null;
+}
 
 /**
  * Runtime guard over the status contract's fields the screen reads: the
@@ -217,13 +249,17 @@ export async function fetchRecoveryBackups(): Promise<RecoveryBackupsResult> {
  * (`recoveryRestoreRequestSchema`) — a name the schema refuses never leaves
  * the dialog (the refusal answers before any fetch). On 200 the staging
  * completed and the server schedules its own exit (`kind: "staged"`);
- * otherwise the server's `error.message` rides back as the failed notice's
- * reason — null when the body carries none, so the dialog takes the
- * cause-unknown text.
+ * otherwise the refusal carries the server's `error.message` (null when the
+ * body has none), the HTTP status (null when no answer came), the stable
+ * code from `error.details.reason` and the named cause from
+ * `error.details.cause` (SU-11/P B2 — each null when the body carries no
+ * non-empty string there). The dialog maps the facts to one plain sentence
+ * (`recovery-restore-failure-key.ts`) and keeps the message for the
+ * developer's bug report.
  */
 export async function stageRecoveryRestore(token: string, name: string): Promise<RecoveryRestoreStageResult> {
 	const parsed = recoveryRestoreRequestSchema.safeParse({ name });
-	if (!parsed.success) return { kind: "refused", message: null };
+	if (!parsed.success) return { kind: "refused", message: null, detail: null, status: null, code: null, cause: null };
 	let response: Response;
 	try {
 		response = await apiFetch("/api/recovery/restore", {
@@ -232,15 +268,28 @@ export async function stageRecoveryRestore(token: string, name: string): Promise
 			body: JSON.stringify(parsed.data),
 		});
 	} catch {
-		return { kind: "refused", message: null };
+		return { kind: "refused", message: null, detail: null, status: null, code: null, cause: null };
 	}
 	if (response.ok) return { kind: "staged" };
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		return { kind: "refused", message: null };
+		// Not JSON at all: the status still says who answered, nothing else.
+		return { kind: "refused", message: null, detail: null, status: response.status, code: null, cause: null };
 	}
-	const message = (body as { error?: { message?: unknown } } | null)?.error?.message;
-	return { kind: "refused", message: typeof message === "string" && message !== "" ? message : null };
+	const error = (body as { error?: { message?: unknown; details?: Record<string, unknown> } | null })?.error;
+	const message = error?.message;
+	const details = error?.details;
+	const reason = details?.["reason"];
+	const cause = details?.["cause"];
+	const extractedDetail = details?.["detail"];
+	return {
+		kind: "refused",
+		message: typeof message === "string" && message !== "" ? message : null,
+		detail: typeof extractedDetail === "string" && extractedDetail !== "" ? extractedDetail : null,
+		status: response.status,
+		code: typeof reason === "string" && reason !== "" ? reason : null,
+		cause: typeof cause === "string" && cause !== "" ? cause : null,
+	};
 }

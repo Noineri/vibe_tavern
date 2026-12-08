@@ -3,6 +3,7 @@ import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
 import { useCharacterStore, type ConfirmDialogTone } from "../../stores/character-store.js";
 import { Modal } from "./Modal.js";
+import { ScrollArea } from "./scroll-area.js";
 
 /** Shared core of the neutral-outline button chrome (the calm secondary) —
  *  ONLY the utilities every arm composes verbatim. Per-arm specifics (size,
@@ -26,10 +27,39 @@ const SECONDARY_DESTRUCTIVE_CLS =
 /** Calm secondary: neutral, Cancel's outline style verbatim. */
 const SECONDARY_CALM_CLS = CANCEL_BTN_CLS;
 
-const PANEL_SINGLE_CLS = "w-[380px] rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
-const PANEL_MULTI_CLS = "w-[440px] rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
+// SU-11/P item 1 (owner's answer of 2026-12-07): the panel fits a phone. The
+// fixed width carries the repository's viewport clamp (a 16px margin on each
+// side — `w-[min(380px,calc(100vw-32px))]`, the RecoveryRestoreDialog /
+// provider-helper-setup idiom) and the height is bounded the same way; the
+// panel is a flex column whose title+body scroll on the shared thin
+// ScrollArea lane (the attachment-text-viewer shape: the ScrollArea root
+// shrinks inside the panel column) while the button row stays fixed below
+// the region — the last button is reachable on a 360x640 phone at a 22px UI
+// font. When everything fits (the normal case) the window looks exactly as
+// before: same width, same paddings, same spacing, no scrollbar.
+const PANEL_SINGLE_CLS = "w-[min(380px,calc(100vw-32px))] max-h-[calc(100dvh-32px)] flex flex-col rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
+const PANEL_MULTI_CLS = "w-[min(440px,calc(100vw-32px))] max-h-[calc(100dvh-32px)] flex flex-col rounded-lg border border-border bg-surface p-7 text-center shadow-xl";
 const ROW_EXPLICIT_CLS = "flex flex-wrap justify-center gap-2.5";
 const ROW_SHELL_SINGLE_CLS = "flex justify-center gap-2.5";
+
+/** The scrolling body both renderers share: the title stays WITH the body
+ *  (a confirmation is read from its title) inside the region, the button row
+ *  is rendered by the caller after it, outside. The region carries no extra
+ *  classes — its root already shrinks in the panel column (`min-h-0 flex
+ *  flex-col overflow-hidden` baked), so the panel's max-h cap bounds it and
+ *  a tall body scrolls instead of pushing the buttons off the screen. */
+function ConfirmBody({ title, body }: { readonly title: ReactNode; readonly body: ReactNode }) {
+  return (
+    <ScrollArea scrollbarSize="thin">
+      <div className="mb-2 text-[calc(var(--ui-fs)+2px)] leading-6 font-medium text-t1">
+        {title}
+      </div>
+      <div className="mb-6 text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t3">
+        {body}
+      </div>
+    </ScrollArea>
+  );
+}
 
 interface DestructiveConfirmModalProps {
   title: string;
@@ -62,12 +92,7 @@ export function DestructiveConfirmModal(input: DestructiveConfirmModalProps) {
       <div
         className={hasSecondary ? PANEL_MULTI_CLS : PANEL_SINGLE_CLS}
       >
-        <div className="mb-2 text-[calc(var(--ui-fs)+2px)] leading-6 font-medium text-t1">
-          {input.title}
-        </div>
-        <div className="mb-6 text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t3">
-          {input.body}
-        </div>
+        <ConfirmBody title={input.title} body={input.body} />
         <div className={ROW_EXPLICIT_CLS}>
           <button type="button"
             className={CANCEL_BTN_CLS}
@@ -113,12 +138,7 @@ export function ShellDestructiveConfirmModal() {
       <div
         className={hasSecondary ? PANEL_MULTI_CLS : PANEL_SINGLE_CLS}
       >
-        <div className="mb-2 text-[calc(var(--ui-fs)+2px)] leading-6 font-medium text-t1">
-          {confirmDestroy.title}
-        </div>
-        <div className="mb-6 text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t3">
-          {confirmDestroy.body}
-        </div>
+        <ConfirmBody title={confirmDestroy.title} body={confirmDestroy.body} />
         <div className={hasSecondary ? ROW_EXPLICIT_CLS : ROW_SHELL_SINGLE_CLS}>
           <button type="button"
             className={CANCEL_BTN_CLS}
