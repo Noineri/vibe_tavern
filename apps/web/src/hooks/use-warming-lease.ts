@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { CHAT_MODE, PROVIDER_AUTH_KIND, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { postWarmingLease } from "../api/chat-warming-lease-api.js";
 import { isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../lib/openrouter-warming-limits.js";
+import { randomUUID } from "../lib/uuid.js";
 import { useChatWarmingPreference } from "./chat-quota-model.js";
 import { liveClock, type CacheExpiryClock } from "./use-cache-expiry.js";
 import { useChatStore } from "../stores/chat-store.js";
@@ -18,8 +19,9 @@ import { useProviderDataStore } from "../stores/provider-data-store.js";
  *
  * Timing against the server contract: the server admits issuedAt within the
  * last 30 s and expiresAt within issuedAt + 30 s, so the client renews every
- * 20 s with a fresh issuedAt — comfortably inside the window, so a single
- * missed tick never lapses the lease.
+ * 20 s with a fresh issuedAt — 10 s of slack for one late tick, not survival
+ * of a fully missed interval. A lapsed renewal simply means no warming
+ * (fail-closed); the next eligible tick re-establishes the lease.
  */
 export const WARMING_LEASE_RENEW_MS = 20_000;
 export const WARMING_LEASE_TTL_MS = 30_000;
@@ -120,16 +122,26 @@ export interface WarmingLeaseOptions {
   readonly clock?: CacheExpiryClock;
   readonly renewMs?: number;
   readonly ttlMs?: number;
+  /** Test-only document-visibility drive (same harness style as the
+   *  cache-expiry watch). Production never passes it — the tick always
+   *  re-reads the live document visibility before each POST, so the
+   *  override cannot bypass it outside tests. */
   readonly visibleOverride?: boolean;
 }
 
 /**
  * Mounts the invisible renewal loop in the RP chat host. Posts immediately
  * on becoming eligible, then every renewMs, each with a fresh issuedAt (the
- * replay guard). Renewal stops — the interval is cleared entirely, never
- * posting with visible:false — on chat/branch/model/profile/route change,
- * warming OFF, document hidden, or unmount. Each hook instance mints its own
- * stable clientId so concurrent tabs coexist; the server coalesces.
+ * replay guard). Chat and Sidechat are panes of the SAME open RP chat, so
+ * internal tab switches never pause, restart, or otherwise change the
+ * lease — renewal runs for the shared host with a stable clientId and an
+ * uninterrupted cadence. Renewal stops — the interval is cleared entirely,
+ * never posting with visible:false — on chat/branch/model/profile/route
+ * change, warming OFF, document hidden, or unmount; hiding posts nothing
+ * extra and the existing lease simply expires. Each hook instance mints its
+ * own stable clientId via the secure-context-proof uuid helper
+ * (plain-HTTP LAN origins lack native randomUUID) so concurrent tabs
+ * coexist; the server coalesces.
  */
 export function useWarmingLease(options?: WarmingLeaseOptions): void {
   const clock = options?.clock ?? liveClock;
@@ -155,12 +167,19 @@ export function useWarmingLease(options?: WarmingLeaseOptions): void {
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [overrideActive]);
   const visible = options?.visibleOverride ?? clock.visible();
-  const [clientId] = useState(() => crypto.randomUUID());
+  // One id per hook instance (per tab) — the secure-context-proof helper:
+  // plain-HTTP LAN origins have no native crypto.randomUUID and the bare
+  // call throws at mount, so the LAN-tested fallback keeps renewal alive.
+  const [clientId] = useState(() => randomUUID());
   useEffect(() => {
     if (!chatId || !branchId || !profileId || !model || !route || !visible) return;
     const renew = (): void => {
+      // Re-read everything the POST depends on: the exact scope (a chat
+      // switch between render and tick must never renew the switched-away
+      // chat) and the live document visibility (a tick queued before a
+      // minimize must not post). Any miss sends nothing.
       const fresh = readWarmingLeaseScope();
-      if (!fresh) return;
+      if (!fresh || !clock.visible()) return;
       const issuedAt = clock.now();
       void postWarmingLease(fresh.chatId, {
         clientId,

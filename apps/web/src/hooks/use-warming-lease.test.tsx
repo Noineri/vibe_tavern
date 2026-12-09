@@ -13,8 +13,11 @@
  *
  * Harness: fake clock + fake visibility (visibleOverride), real stores
  * re-seeded per test, fetch stubbed — the cache-expiry hook test style.
- * Quiescence probes are short sleeps under the 200 ms R5 budget at a
- * 25 ms renewal tick, so a silent stub pins that no timer is scheduled.
+ * Chat/Sidechat tab switches never reach the lease (same open RP chat),
+ * and the LAN case hides native randomUUID to prove the uuid fallback
+ * keeps mount alive. Quiescence probes are short sleeps under the 200 ms
+ * R5 budget at a 25 ms renewal tick, so a silent stub pins that no timer
+ * is scheduled.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { brandId, PROVIDER_AUTH_KIND, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
@@ -31,15 +34,19 @@ const { useChatStore } = await import("../stores/chat-store.js");
 const { useSnapshotStore } = await import("../stores/snapshot-store.js");
 const { useProviderDataStore } = await import("../stores/provider-data-store.js");
 const { clearMobileToken, saveMobileToken } = await import("../lib/mobile-token.js");
+const { useSidechatMobileStore } = await import("../stores/sidechat-mobile-store.js");
 
 const originalFetch = globalThis.fetch;
+const originalRandomUUID = crypto.randomUUID;
 const chatState = useChatStore.getState();
 const snapshotState = useSnapshotStore.getState();
 const providerState = useProviderDataStore.getState();
+const mobileTabState = useSidechatMobileStore.getState();
 
 interface PostedLease {
   url: string;
   method: string;
+  headers: Record<string, string>;
   body: Record<string, unknown>;
 }
 const posted: PostedLease[] = [];
@@ -52,10 +59,12 @@ function restore() {
   fetchStatus = 200;
   fetchThrows = false;
   clearMobileToken();
+  Object.defineProperty(crypto, "randomUUID", { value: originalRandomUUID, configurable: true });
   globalThis.fetch = originalFetch;
   useChatStore.setState(chatState, true);
   useSnapshotStore.setState(snapshotState, true);
   useProviderDataStore.setState(providerState, true);
+  useSidechatMobileStore.setState(mobileTabState, true);
 }
 
 function installFetchStub(): void {
@@ -64,6 +73,7 @@ function installFetchStub(): void {
     posted.push({
       url: String(input),
       method: init?.method ?? "GET",
+      headers: { ...((init?.headers ?? {}) as Record<string, string>) },
       body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
     });
     return Response.json({ ok: true }, { status: fetchStatus });
@@ -118,16 +128,20 @@ function seedStores(input: {
  *  would fire inside 90 ms, so a silent stub pins that no timer runs. */
 const settle = (ms = 90): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function Harness({ visible, renewMs = 25, box }: { visible: boolean; renewMs?: number; box: { now: number; step: number } }) {
+function Harness({ visible, renewMs = 25, box }: {
+  visible: boolean;
+  renewMs?: number;
+  box: { now: number; step: number; shown: boolean };
+}) {
   useWarmingLease({
-    clock: { now: () => (box.now += box.step), visible: () => true },
+    clock: { now: () => (box.now += box.step), visible: () => box.shown },
     renewMs,
     visibleOverride: visible,
   });
   return null;
 }
 
-const box = (step = 0): { now: number; step: number } => ({ now: 1_700_000_000_000, step });
+const box = (step = 0): { now: number; step: number; shown: boolean } => ({ now: 1_700_000_000_000, step, shown: true });
 
 describe("postWarmingLease", () => {
   const lease = {
@@ -145,6 +159,7 @@ describe("postWarmingLease", () => {
     expect(posted).toHaveLength(1);
     expect(posted[0]?.url).toBe(`${window.location.origin}/api/chats/chat-1/warming-lease`);
     expect(posted[0]?.method).toBe("POST");
+    expect(posted[0]?.headers.Authorization).toBeUndefined();
     expect(posted[0]?.body).toEqual(lease);
     expect(Object.keys(posted[0]?.body ?? {}).sort()).toEqual(
       ["branchId", "clientId", "expiresAt", "issuedAt", "model", "profileId", "route", "visible"],
@@ -154,6 +169,7 @@ describe("postWarmingLease", () => {
     saveMobileToken("tok");
     expect(await postWarmingLease("chat/1", lease)).toBe(true);
     expect(posted[0]?.url).toContain("/api/chats/chat%2F1/warming-lease");
+    expect(posted[0]?.headers.Authorization).toBe("Bearer tok");
   });
   test("a server rejection or network failure resolves false without throwing", async () => {
     fetchStatus = 400;
@@ -164,6 +180,26 @@ describe("postWarmingLease", () => {
 });
 
 describe("useWarmingLease", () => {
+  test("mounts without native randomUUID (plain-HTTP LAN) via the uuid fallback", async () => {
+    // Insecure contexts have getRandomValues but no crypto.randomUUID — the
+    // bare call threw TypeError at mount, killing renewal before any I/O.
+    Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+    expect(typeof crypto.randomUUID).toBe("undefined");
+    // Ineligible mount still mounts (no throw, no posts).
+    seedStores({ profile: null });
+    render(<Harness visible box={box()} />);
+    await settle();
+    expect(posted).toHaveLength(0);
+    cleanup();
+    // Eligible mount renews with a stable fallback id.
+    seedStores();
+    render(<Harness visible box={box(1000)} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(2));
+    const clients = new Set(posted.map((entry) => entry.body.clientId as string));
+    expect(clients.size).toBe(1);
+    const [clientId] = [...clients];
+    expect(clientId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
   test("renews immediately with the strict lease body while visible and eligible", async () => {
     seedStores();
     render(<Harness visible box={box()} />);
@@ -216,6 +252,45 @@ describe("useWarmingLease", () => {
     expect(posted).toHaveLength(resumed);
     view.rerender(<Harness visible box={clockBox} />);
     await waitFor(() => expect(posted.length).toBeGreaterThan(resumed));
+  });
+  test("Chat/Sidechat tab switches leave the lease cadence untouched", async () => {
+    seedStores();
+    // Same open RP chat — internal tab switches are not scope, visibility,
+    // or preference changes, so renewal continues with the same clientId.
+    seedStores();
+    render(<Harness visible box={box(1000)} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(2));
+    const clientsBefore = new Set(posted.map((entry) => entry.body.clientId as string));
+    expect(clientsBefore.size).toBe(1);
+    act(() => {
+      useSidechatMobileStore.getState().setTab("sidechat");
+    });
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(4));
+    act(() => {
+      useSidechatMobileStore.getState().setTab("chat");
+    });
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(6));
+    expect(new Set(posted.map((entry) => entry.body.clientId as string))).toEqual(clientsBefore);
+    const issued = posted.map((entry) => entry.body.issuedAt as number);
+    for (let index = 1; index < issued.length; index++) {
+      expect(issued[index]).toBeGreaterThan(issued[index - 1]!);
+    }
+  });
+  test("a queued tick after the document flips but before cleanup cannot post", async () => {
+    seedStores();
+    const clockBox = box();
+    // visibleOverride arms the effect; the tick still re-reads the live
+    // document visibility, so flipping the clock without re-rendering
+    // (cleanup not yet run, interval still queued) must send nothing.
+    const view = render(<Harness visible box={clockBox} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    const count = posted.length;
+    clockBox.shown = false;
+    await settle();
+    expect(posted).toHaveLength(count);
+    view.rerender(<Harness visible={false} box={clockBox} />);
+    await settle();
+    expect(posted).toHaveLength(count);
   });
   test("unmount stops renewal", async () => {
     seedStores();

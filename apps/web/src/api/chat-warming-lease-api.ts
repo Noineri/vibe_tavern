@@ -9,22 +9,14 @@
  * against the 800-line arch-gate ratchet — appending here would breach it.
  */
 
+import type { ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
 import { getGatewayBaseUrl, getMobileToken } from "./client.js";
-
-export interface PostWarmingLeaseInput {
-  readonly clientId: string;
-  readonly branchId: string;
-  readonly profileId: string;
-  readonly model: string;
-  readonly route: string;
-  readonly visible: boolean;
-  readonly issuedAt: number;
-  readonly expiresAt: number;
-}
 
 /**
  * Renew the short warming lease for the currently visible RP chat (ORR-66).
- * The ONLY new request the visible-chat lease hook makes — no quota reads,
+ * The request body IS the shared `ChatOpenRouterWarmingLease` contract
+ * (single spelling — no local field duplication). It is the ONLY new
+ * request the visible-chat lease hook makes — no quota reads,
  * no catalogue reads, no provider calls. The body carries identity facts
  * only (chat/branch/profile/model/route + the window); NO prompt text and
  * NO credential payload ever cross here (ORR-63).
@@ -37,7 +29,7 @@ export interface PostWarmingLeaseInput {
  * server ack and false otherwise, keeping the invisible renewal timer free
  * of error UI.
  */
-export async function postWarmingLease(chatId: string, lease: PostWarmingLeaseInput): Promise<boolean> {
+export async function postWarmingLease(chatId: string, lease: ChatOpenRouterWarmingLease): Promise<boolean> {
   const token = getMobileToken();
   try {
     const response = await fetch(

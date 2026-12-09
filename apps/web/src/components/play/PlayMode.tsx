@@ -151,7 +151,9 @@ function PlayModeMobileSidechat({
 function PlayModeChatPane() {
   // Visible-chat warming lease (ORR-66): the pane is the RP chat host on
   // both viewports, so the renewal loop mounts exactly once per tab while
-  // this surface is alive. Invisible — no UI, no locale keys.
+  // this surface is alive. Invisible — no UI, no locale keys. Renewal runs
+  // for the shared open RP chat across Chat/Sidechat tab switches; only
+  // document-hidden stops it.
   useWarmingLease();
   // Remount at the chat/branch boundary so message-local UI and Virtuoso's
   // old-history measurement cache cannot leak across conversations. The shared

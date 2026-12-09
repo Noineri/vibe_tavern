@@ -482,6 +482,29 @@ describe("PlayMode warming lease host (ORR-66)", () => {
     expect(leaseMounts).toHaveBeenCalled();
     view.unmount();
   });
+  it("Chat/Sidechat switches keep the same chat, lease owner, and transcript — no second renewal loop", () => {
+    // Owner decision: Chat and Sidechat are panes of the SAME open RP chat,
+    // so tab switches must not pause, restart, or duplicate the lease.
+    const view = render(<PlayMode />);
+    const mountsBefore = leaseMounts.mock.calls.length;
+    expect(mountsBefore).toBeGreaterThan(0);
+    act(() => {
+      useSidechatOpenStore.getState().setOpen("chat-a", true);
+      useSidechatMobileStore.getState().setTab("sidechat");
+    });
+    const transcript = view.getByTestId("message-list");
+    expect(view.getByTestId("sidechat-mobile-pane-chat").getAttribute("class")).toContain("hidden");
+    act(() => {
+      useSidechatMobileStore.getState().setTab("chat");
+    });
+    // Same transcript node — the pane never unmounted, so the renewal loop
+    // was never torn down and no duplicate loop was created; the host
+    // still owns the lease on the same chat.
+    expect(view.getByTestId("message-list")).toBe(transcript);
+    expect(view.getByTestId("sidechat-mobile-pane-chat").getAttribute("class")).not.toContain("hidden");
+    expect(useSidechatOpenStore.getState().openByChat["chat-a"]).toBe(true);
+    view.unmount();
+  });
 });
 
 // ── Story curtain ownership & no mobile sidechat duplication (DK-19) ────────

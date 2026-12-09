@@ -315,7 +315,9 @@ export class OpenRouterCacheWarmService {
   private async attempt(episode: Episode): Promise<void> {
     const stop = () => { if (this.episodes.get(episode.chatId) === episode) this.invalidate(episode.chatId); };
     const { foreground, capture: { candidate }, controller: { signal } } = episode;
-    // Live proof is not available in this unit; do not make a catalogue request on that path.
+    // Durable fail-closed invariant: without live billing/prefix proof the
+    // attempt stops here — this path never performs catalogue I/O and never
+    // opens a transport, so an unproven warm read can never dispatch.
     if (this.deps.liveFailClosed) return stop();
     const before = await this.deps.resolveCurrent(episode);
     if (!before || !this.canAttempt(episode) || this.flights.has(episode.chatId)
