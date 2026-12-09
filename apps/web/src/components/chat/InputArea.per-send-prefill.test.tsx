@@ -89,6 +89,9 @@ function makeFakeData(activeProviderProfile: ProviderProfileRecord | null = null
     onFileInputChange: () => {},
     handlePaste: () => {},
     canSend: false,
+    // The label fact (owner ruling 2026-12-09): no target → "send_unavailable"
+    // label on an ENABLED button; the connection probe never gates the label.
+    hasSendTarget: false,
     buckets: { history: 0, system: 0, character: 0, persona: 0, lore: 0, memory: 0, tools: 0 },
     inputTokens: 0,
     showGenerateMore: false,
