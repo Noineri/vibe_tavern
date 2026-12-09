@@ -155,7 +155,7 @@ describe("chat-scoped OpenRouter quota read and metering invalidation — ORR-34
     const branchEmpty = (await stores.chats.forkBranch(chat1.id, rootMsg.id, "Empty Branch")).id;
 
     const features = new FeatureRegistry();
-    features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests }));
+    features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers }));
     const app = await createApp({
       runtime: {} as RuntimeApi,
       mobileAccessToken: "chat-quota-token",

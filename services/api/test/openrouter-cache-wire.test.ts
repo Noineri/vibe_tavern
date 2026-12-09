@@ -50,18 +50,28 @@ test("metering settles overlapping sends out of order and quota projects the wri
   stores.db.insert(chatBranches).values({ id: "branch", chatId: "chat", label: "Branch", createdAt: timestamp }).run();
   const requests = new OpenRouterRequestStore(stores.db);
   const meter = new OpenRouterMetering(requests);
-  const dispatch = { providerProfileId: "profile", keyRevision: "revision", chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" };
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture" });
+  if (!profile.keyRevision) throw new Error("The fixture must have a stored key revision");
+  const dispatch = { providerProfileId: profile.id, keyRevision: profile.keyRevision, chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" };
   const finishWrite = meter.dispatch({ ...dispatch, sentAt: start });
   const finishRead = meter.dispatch({ ...dispatch, sentAt: start + 1_000 });
   const binding = { cachePolicy: "claude" as const, cacheRequestTtl: "5m" as const, cachePrefixIdentity: "prefix", cacheRouteTag: "route" };
   finishRead({ sentAt: start + 1_000, ...binding, cacheReadTokens: 10 });
   expect(estimateOpenRouterCache(requests.listByChat("chat"), "branch", start + 2_000)).toBeNull();
   finishWrite({ sentAt: start, ...binding, cacheWriteTokens: 10 });
-  const app = new Hono().route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests }));
+  const app = new Hono().route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests, providers: stores.providers }));
   const response = await app.request("/api/chats/chat/quota");
   expect(response.status).toBe(200);
   const quota = chatOpenRouterQuotaRecordSchema.parse(await response.json());
-  expect(quota.cacheEstimate).toMatchObject({ state: "warm", warmUntil: new Date(start + 301_000).toISOString(), provenance: { model: "model", routeTag: "route", keyRevision: "revision", branchId: "branch", ttl: "5m" } });
+  expect(quota.cacheEstimate).toMatchObject({ state: "warm", warmUntil: new Date(start + 301_000).toISOString(), provenance: { providerProfileId: profile.id, model: "model", routeTag: "route", branchId: "branch", ttl: "5m" } });
+  expect(quota.cacheEstimate?.provenance).not.toHaveProperty("keyRevision");
+  expect(quota.cacheEstimate?.provenance).not.toHaveProperty("prefixIdentity");
+
+  await stores.providers.update(profile.id, { apiKey: "fixture-rotated" });
+  const afterRotation = chatOpenRouterQuotaRecordSchema.parse(await (await app.request("/api/chats/chat/quota")).json());
+  expect(afterRotation.cacheEstimate).toBeUndefined();
+  expect(afterRotation.totals).toEqual(quota.totals);
+  expect(afterRotation.lastReply).toEqual(quota.lastReply);
 });
 
 const originalFetch = globalThis.fetch;

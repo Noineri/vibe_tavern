@@ -377,7 +377,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Feature registry — features subscribe to events and mount routes
 	const features = new FeatureRegistry();
 	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
-	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests }));
+	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
 
 	const mobileAccessService = await MobileAccessService.create(config.dataDir);

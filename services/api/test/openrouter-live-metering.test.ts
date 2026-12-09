@@ -65,7 +65,7 @@ async function setup({ endpoint = OPENROUTER, model = FREE_MODEL, flex = false }
     new AssetService(join(root, "assets")), async () => null);
   const app = new Hono();
   app.route("/", createChatRoutes(adapter));
-  app.route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests }));
+  app.route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests, providers: stores.providers }));
   const request = (path: string, method = "GET", body?: object, signal?: AbortSignal) => app.request(`/api/chats/${chat.id}${path}`, {
     method, signal, ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
   });

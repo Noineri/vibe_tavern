@@ -6,7 +6,7 @@ import {
   type ChatOpenRouterQuotaRecord,
   type ChatOpenRouterSpendSummary,
 } from "@vibe-tavern/api-contracts";
-import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore } from "@vibe-tavern/db";
+import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
 import { normalizeOpenRouterMoney, sumOpenRouterMoney, type ChatNotification } from "@vibe-tavern/domain";
 import { notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
@@ -33,6 +33,7 @@ import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 
 export interface ChatEventsFeatureDeps {
   readonly chats: Pick<ChatStore, "getById" | "getBranches">;
+  readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
 }
 
@@ -125,7 +126,15 @@ async function readChatOpenRouterQuota(
     }
   }
 
-  const cacheEstimate = estimateOpenRouterCache(chatRows, branchId, Date.now());
+  const estimate = estimateOpenRouterCache(chatRows, branchId, Date.now());
+  let cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"];
+  if (estimate) {
+    // A key rotation invalidates the previous estimate even before the next
+    // dispatch. Both the credential revision and the prompt digest stay internal.
+    const { keyRevision, prefixIdentity: _prefixIdentity, ...provenance } = estimate.provenance;
+    const profile = await deps.providers.getById(provenance.providerProfileId);
+    if (profile?.keyRevision === keyRevision) cacheEstimate = { ...estimate, provenance };
+  }
   return {
     chatId,
     branchId,
