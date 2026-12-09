@@ -5,11 +5,14 @@ import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
 import { COAUTHOR_TRANSPORT, type AgentRunOwner, type OpenRouterKeySpendLimit } from "@vibe-tavern/domain";
 import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
+import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
+import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OPENROUTER_ENDPOINTS_REFRESH, OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
 import type { OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
@@ -123,7 +126,7 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", ec
     const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests });
     return (await app.request(`/api/chats/${CHAT}/quota`)).json();
   };
-  return { root, profile, meter, service, foreground, lease, clock, reachFirst, keepVisible, quota, refreshes, sends, makeService,
+  return { root, stores, profile, meter, service, foreground, lease, clock, reachFirst, keepVisible, quota, refreshes, sends, makeService,
     warmRows: () => requests.listByChat(CHAT).filter((row) => row.purpose === "warm"),
     transport: (fn: typeof handle) => { handle = fn; },
     quotaLimit: (limit: OpenRouterKeySpendLimit) => { keySpendLimit = limit; },
@@ -284,6 +287,45 @@ test.each([false, true])("foreground aborts and joins an in-flight warm only unt
   h.lease("desktop");
   await h.clock.jump(560_000);
   expect(h.sends).toHaveLength(1);
+});
+
+test.each(["edit", "branch", "clear", "delete", "other"])("chat mutation %s only cancels its own warming candidate", async (mutation) => {
+  const h = await setup();
+  await Promise.all([h.stores.personas.ensureDefault(), h.stores.presets.ensureDefault(), h.stores.uiSettings.ensureDefaults()]);
+  const runtime = new SessionRuntime(h.stores, { getActiveProviderProfile: () => h.stores.providers.getActive() });
+  const adapter = new ChatAdapter(h.stores, runtime, null!, null!, null!, null!, async () => null);
+  adapter.bindOpenRouterWarm(h.service);
+  const target = mutation === "other"
+    ? await h.stores.chats.createChat({ characterId: "character", promptPresetId: null, title: "Other" })
+    : await h.stores.chats.getById(CHAT);
+  if (!target) throw new Error("Missing fixture chat");
+  const message = await h.stores.messages.addMessage({ chatId: target.id, branchId: target.activeBranchId, role: "user", authorType: "user", content: "original" });
+  await h.clock.jump(275_000);
+  h.lease();
+  if (mutation === "edit" || mutation === "other") await adapter.editMessage(target.id, message.id, "edited");
+  if (mutation === "branch") await adapter.activateBranch(target.id, target.activeBranchId);
+  if (mutation === "clear") await adapter.clearChat(target.id);
+  if (mutation === "delete") await adapter.deleteChat(target.id);
+  await h.clock.jump(280_000);
+  expect(h.sends).toHaveLength(mutation === "other" ? 1 : 0);
+  expect(h.refreshes).toHaveLength(mutation === "other" ? 1 : 0);
+});
+
+test("revoking a profile model aborts an in-flight warm but retains a late charge", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  h.transport(() => { sent.resolve(); return parked.promise; });
+  await h.clock.jump(275_000);
+  h.lease(); h.lease("desktop");
+  const run = h.clock.jump(280_000);
+  await sent.promise;
+  const profiles = createProviderProfileService(h.stores.providers, h.stores.proxies, undefined, undefined, (id, model) => h.service.revoke(id, model));
+  await profiles.updateProviderProfile(h.profile.id, { openRouterWarmingIntent: { model: MODEL, warmingEnabled: false } });
+  expect(h.sends[0]?.signal?.aborted).toBe(true);
+  parked.resolve(reply("revoked-charge"));
+  await run;
+  expect(h.warmRows()[0]).toMatchObject({ cost: "0.008", cachePrefixIdentity: null });
 });
 
 test("one hidden device does not abort another's lease, but losing the last lease does", async () => {

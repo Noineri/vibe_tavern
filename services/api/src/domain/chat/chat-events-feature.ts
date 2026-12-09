@@ -2,15 +2,18 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import {
   chatOpenRouterQuotaQuerySchema,
+  chatOpenRouterWarmingLeaseSchema,
+  type ChatOpenRouterWarmingLease,
   type ChatOpenRouterLastReply,
   type ChatOpenRouterQuotaRecord,
   type ChatOpenRouterSpendSummary,
 } from "@vibe-tavern/api-contracts";
 import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
-import { normalizeOpenRouterMoney, sumOpenRouterMoney, type ChatNotification } from "@vibe-tavern/domain";
+import { GENERATION_MODE, PROVIDER_AUTH_KIND, normalizeOpenRouterMoney, resolveProviderAuthorization, sumOpenRouterMoney, type ChatNotification, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
+import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -35,6 +38,8 @@ export interface ChatEventsFeatureDeps {
   readonly chats: Pick<ChatStore, "getById" | "getBranches">;
   readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
+  readonly warm?: { leaseVersion(chatId: string): string; updateLease(lease: ChatOpenRouterWarmingLease & { chatId: string }, version: string): boolean };
+  readonly resolveActive?: () => Promise<StoredProviderProfileWithAuthorization | null>;
 }
 
 function summarizeSpend(rows: readonly OpenRouterRequest[]): ChatOpenRouterSpendSummary {
@@ -151,7 +156,24 @@ async function readChatOpenRouterQuota(
 
 /** Split out so route tests can mount the chat-scoped Quota endpoint independently of SSE. */
 export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
-  return new Hono().get("/api/chats/:chatId/quota", async (c) => {
+  return new Hono().post("/api/chats/:chatId/warming-lease", async (c) => {
+    const parsed = chatOpenRouterWarmingLeaseSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success || !deps.warm || !deps.resolveActive) throw validation("Invalid warming lease.");
+    const lease = parsed.data;
+    const now = Date.now();
+    if (lease.issuedAt > now || lease.issuedAt <= now - 30_000 || lease.expiresAt <= now
+      || lease.expiresAt > lease.issuedAt + 30_000) throw validation("Expired warming lease.");
+    const chatId = c.req.param("chatId");
+    const version = deps.warm.leaseVersion(chatId);
+    const [chat, profile] = await Promise.all([deps.chats.getById(chatId), deps.resolveActive()]);
+    const preference = profile?.openRouterModelPreferences?.[lease.model];
+    if (!chat || chat.mode !== "rp" || chat.activeBranchId !== lease.branchId || !profile || profile.id !== lease.profileId
+      || profile.defaultModel !== lease.model || !profile.apiKey || profile.generationMode !== GENERATION_MODE.chat
+      || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey
+      || preference?.routeTag !== lease.route || !preference.warmingEnabled
+      || !deps.warm.updateLease({ ...lease, chatId }, version)) throw validation("Invalid warming lease scope.");
+    return c.json({ ok: true });
+  }).get("/api/chats/:chatId/quota", async (c) => {
     const rawBranchId = c.req.query("branchId");
     let branchId: string | undefined;
     if (rawBranchId !== undefined) {

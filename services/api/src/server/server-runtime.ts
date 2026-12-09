@@ -286,7 +286,9 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// importing the other.
 	const events = new EventBus();
 	const providerOAuthStore = new ProviderOAuthStore(stores.db);
-	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, providerOAuthStore);
+	let openRouterWarm: ReturnType<typeof createOpenRouterCacheWarmService> | undefined;
+	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, providerOAuthStore,
+		(profileId, model) => openRouterWarm?.revoke(profileId, model));
 	// Hydrate only local oracle files, then bind before model consumers exist.
 	// Due opted-in work is detached; readiness never waits for catalog HTTP.
 	const modelOracle = await ModelOracleService.create({
@@ -362,6 +364,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	);
 	const openRouterRequests = new OpenRouterRequestStore(stores.db);
 	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events);
+	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile);
+	addRuntimeTeardown(() => openRouterWarm?.dispose());
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
 		sessionRuntime.chatApp,
@@ -379,7 +383,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Feature registry — features subscribe to events and mount routes
 	const features = new FeatureRegistry();
 	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
-	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers }));
+	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers,
+		warm: openRouterWarm, resolveActive: providerProfileService.resolveActiveProviderProfile }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
 
 	const mobileAccessService = await MobileAccessService.create(config.dataDir);
@@ -457,10 +462,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		endpointsMirror,
 	);
 
-	// Construction only: ORR-63/66 will supply authenticated visible-chat leases.
-	const openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile);
 	runtime.chat.bindOpenRouterWarm(openRouterWarm);
-	addRuntimeTeardown(() => openRouterWarm.dispose());
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });
