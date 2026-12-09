@@ -77,7 +77,11 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
     // effective for Gemini. Prefill (trailing assistant) and continuation (trailing user) stay
     // outside the cached prefix by construction; sliding depth injections and preset edits
     // yield ordinary cache misses (the user's own configuration). A missing preceding message
-    // or unmarkable block fails closed. The prefix identity hashes CONTENT ONLY — messages up
+    // or an unmarkable tail fails closed — and only a TEXT tail block is markable (owner
+    // 2026-12-09): the OpenRouter cache doc places cache_control on text blocks only, so a
+    // media-tailed boundary ships unmarked and byte-identical with no cache binding (a
+    // marker on a media part risks a silent cache miss or an upstream 4xx). The prefix
+    // identity hashes CONTENT ONLY — messages up
     // to the boundary plus tools/reasoning/thinking config; cache_control markers and TTLs are
     // policy, excluded, so a TTL preference change keeps the hash stable.
     if (wire && request && preference?.enabled && policy.kind === "explicit" && policy.ttls.includes(preference.ttl)) {
@@ -95,13 +99,16 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
           applied = true;
         } else if (isRecord(last)) {
           const content = typeof last.content === "string" ? [{ type: "text", text: last.content }] : last.content;
-          if (Array.isArray(content) && content.length > 0 && isRecord(content[content.length - 1])) {
-            const blocks = content.slice();
-            blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: marker };
-            markedMessages = messages.slice();
-            markedMessages[boundary] = { ...last, content: blocks };
-            request = { ...request, messages: markedMessages };
-            applied = true;
+          if (Array.isArray(content) && content.length > 0) {
+            const tail = content[content.length - 1]!;
+            if (isRecord(tail) && tail.type === "text") {
+              const blocks = content.slice();
+              blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: marker };
+              markedMessages = messages.slice();
+              markedMessages[boundary] = { ...last, content: blocks };
+              request = { ...request, messages: markedMessages };
+              applied = true;
+            }
           }
         }
         if (applied) {

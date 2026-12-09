@@ -10,6 +10,7 @@ import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
+import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
 
@@ -135,4 +136,43 @@ test("Gemini marks history immediately before the final user, excluding prefill 
   const noBoundary = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt: firstUser });
   expect(body?.messages).toEqual(firstUser.finalPayload.messages);
   expect(noBoundary.openRouterObservations?.[0]?.cachePrefixIdentity).toBeUndefined();
+});
+
+test("Gemini block-array boundary: text tail is marked, non-text tail fails closed", async () => {
+  // Owner ruling 2026-12-09: the OpenRouter cache doc shows cache_control only on text
+  // blocks, so a boundary whose last content block is NOT text is unmarkable — no marker,
+  // byte-identical request, no cache binding (a marker on a media part risks a silent
+  // cache miss or an upstream 4xx). The block-array boundary itself is the pre-existing
+  // wire shape (user attachments go multimodal, tool-call histories end in a text part),
+  // driven here at the rp-routing seam that owns the marking.
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-gemini-blocks-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "google/test";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: { routeTag: "google-ai-studio", cache: { enabled: true, ttl: "5m" } } } });
+  const mirror = new OpenRouterEndpointsMirror(root);
+  await mirror.refresh(model, async () => ({ data: { id: model, endpoints: [{ tag: "google-ai-studio", provider_name: "Google", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } }] } }));
+  setOpenRouterEndpointsMirror(mirror);
+  let body: Record<string, unknown> | undefined;
+  let bodyBytes = "";
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag: "google-ai-studio", provider_name: "Google", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } }] } });
+    bodyBytes = String(init?.body);
+    body = JSON.parse(bodyBytes);
+    return Response.json({ id: "generation", object: "chat.completion", created: 0, model, choices: [{ index: 0, message: { role: "assistant", content: "Reply" }, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 } });
+  });
+  const { fetch: rpFetch } = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} } }, transport);
+  expect(rpFetch).toBeDefined();
+  const send = (messages: unknown[]) => rpFetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages }) });
+  // (а) pre-existing block array ending in text: the marker lands on the last text block only.
+  const textBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two" }] }, { role: "user", content: "Continue" }];
+  await send(textBlocks);
+  expect(body?.cache_control).toBeUndefined();
+  expect(body?.messages).toEqual([textBlocks[0], textBlocks[1], { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two", cache_control: { type: "ephemeral" } }] }, textBlocks[3]]);
+  // (б) block array ending in a non-text block (media): fail closed — no marker anywhere,
+  // byte-identical messages, no cache binding on the observation.
+  const mediaBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "user", content: [{ type: "text", text: "Look at this" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }, { role: "user", content: "Continue" }];
+  await send(mediaBlocks);
+  expect(body?.messages).toEqual(mediaBlocks);
+  expect(JSON.stringify(body)).not.toContain("cache_control");
+  expect(bodyBytes).toBe(JSON.stringify({ model, messages: mediaBlocks, provider: { only: ["google-ai-studio"], allow_fallbacks: false }, service_tier: "default" }));
 });

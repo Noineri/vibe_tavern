@@ -463,7 +463,6 @@
   "services/api/test/regex-reasoning.test.ts:TS2322:Type 'string | null | undefined' is not assignable to type 'string | undefined'.",
   "services/api/test/regex-reasoning.test.ts:TS2322:Type 'string' is not assignable to type 'ChatBranchId'.",
   "services/api/test/regex-reasoning.test.ts:TS2322:Type 'string' is not assignable to type 'ChatId'.",
-  "services/api/test/regex-reasoning.test.ts:TS2345:Argument of type '{ onUserInput: RegexTextHook; onAiOutput: RegexTextHook; onReasoning: RegexTextHook; } | { onUserInput: (t: string, c: never) => string; onAiOutput: ...; onReasoning: ...; }' is not assignable to parameter of type '{ onUserInput: RegexTextHook; onAiOutput: RegexTextHook; onReasoning: RegexTextHook; } | undefined'.",
   "services/api/test/regex-worldinfo.test.ts:TS2769:No overload matches this call.",
   "services/api/test/request-origin-guard.test.ts:TS18046:'body' is of type 'unknown'.",
   "services/api/test/review-outcome-integration.test.ts:TS18048:'created.snapshot' is possibly 'undefined'.",
