@@ -1,11 +1,16 @@
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
-import { formatChatQuotaCharge, useChatQuotaModel } from "../../hooks/chat-quota-model.js";
+import { useState } from "react";
+import { formatChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
+import { formatWarmingUsdForLocale, isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../../lib/openrouter-warming-limits.js";
+import { saveOpenRouterWarmingIntentAction } from "../../stores/api-actions/provider-actions.js";
 import { cacheCountdown, isCacheEstimateForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate } from "../../hooks/use-cache-expiry.js";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { useChatStore } from "../../stores/chat-store.js";
 import { useProviderDataStore } from "../../stores/provider-data-store.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
+import { Icons } from "../shared/icons.js";
+import { Toggle } from "../shared/Toggle.js";
 
 interface ChatQuotaDetailsProps {
   chat: ChatOpenRouterQuotaRecord | null;
@@ -83,12 +88,89 @@ export function ChatQuotaDetailsForProfile({ providerProfileId }: { providerProf
   const nowMs = useCacheExpiryNow();
   const selection = scope ? { providerProfileId: scope.providerProfileId, model: scope.model, routeTag: scope.route, branchId: scope.branchId } : null;
   return (
-    <ChatQuotaDetails
-      chat={data.chat}
-      cachedInputTokens={data.cachedInputTokens}
-      cacheEstimate={data.chat?.cacheEstimate}
-      cacheSelection={selection}
-      nowMs={nowMs}
-    />
+    <>
+      <ChatQuotaDetails
+        chat={data.chat}
+        cachedInputTokens={data.cachedInputTokens}
+        cacheEstimate={data.chat?.cacheEstimate}
+        cacheSelection={selection}
+        nowMs={nowMs}
+      />
+      {model ? <ChatQuotaWarmingToggle providerProfileId={providerProfileId} model={model} /> : null}
+    </>
+  );
+}
+
+/** Warming quick toggle shared by the desktop Quota popover and the mobile
+ *  model sheet (ORR-65) — one component, both hosts, no forked copies. The
+ *  toggle is controlled by the saved store preference, never optimistic, so
+ *  a failed save leaves the switch exactly where the server has it and
+ *  reports honestly; OFF always works for an enabled model, while ON needs
+ *  valid saved limits and a saved route — otherwise the row says why and
+ *  points at Cache settings instead of toggling into a no-op. */
+export function ChatQuotaWarmingToggle({ providerProfileId, model }: { providerProfileId: string; model: string }) {
+  const { t, locale } = useT();
+  const preference = useChatWarmingPreference(providerProfileId, model);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const warmingEnabled = preference?.warmingEnabled ?? false;
+  const savedUsd = preference?.warmingLimitUsd ?? "";
+  const savedMinutes = preference?.warmingLimitMinutes ?? "";
+  const canonicalUsd = parseLocalizedWarmingUsd(savedUsd);
+  const limitsValid = canonicalUsd !== null && isValidWarmingLimitMinutes(savedMinutes);
+  const routeEligible = (preference?.routeTag?.trim() ?? "") !== "";
+  const canEnable = limitsValid && routeEligible;
+
+  const save = async (next: boolean): Promise<void> => {
+    // The toggle is controlled by saved store state, so a failed save never
+    // moves the switch — the error below is the whole honesty story.
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await saveOpenRouterWarmingIntentAction(providerProfileId, model, next);
+    } catch (error) {
+      setSaveError(error instanceof Error && error.message ? error.message : t("quota_chat_warming_save_failed"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleChange = (next: boolean): void => {
+    if (saving) return;
+    // OFF always works, even when the route/cache is no longer eligible.
+    if (!next || canEnable) void save(next);
+  };
+
+  return (
+    <div className="mt-1.5 border-t border-border pt-1.5">
+      <div className="flex items-center gap-2">
+        <Toggle
+          checked={warmingEnabled}
+          onChange={handleChange}
+          disabled={saving}
+          aria-label={t("quota_chat_warming")}
+        />
+        <div className="min-w-0">
+          <div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("quota_chat_warming")}</div>
+          {limitsValid && (
+            <div className="mt-0.5 tabular-nums text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
+              {t("quota_chat_warming_limits", { usd: formatWarmingUsdForLocale(canonicalUsd ?? savedUsd, locale), minutes: savedMinutes })}
+            </div>
+          )}
+        </div>
+      </div>
+      <p className="mt-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">{t("openrouter_warming_enabled_hint")}</p>
+      {!canEnable && (
+        <p className="mt-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
+          {t(limitsValid ? "quota_chat_warming_needs_route" : "quota_chat_warming_needs_limits")}
+        </p>
+      )}
+      {saveError && (
+        <div className="mt-1 flex items-center gap-1.5 text-[calc(var(--ui-fs)-2px)] text-danger">
+          <span className="[&_svg]:h-[12px] [&_svg]:w-[12px]"><Icons.Alert /></span>
+          {saveError}
+        </div>
+      )}
+    </div>
   );
 }

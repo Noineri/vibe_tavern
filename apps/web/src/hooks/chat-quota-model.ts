@@ -1,8 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { ChatOpenRouterQuotaRecord, ProviderQuotaRecord } from "@vibe-tavern/api-contracts";
-import { PROVIDER_QUOTA_KIND, normalizeOpenRouterMoney } from "@vibe-tavern/domain";
+import { PROVIDER_QUOTA_KIND, normalizeOpenRouterMoney, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { fetchChatQuota, fetchQuota } from "../api/quota-api.js";
 import { selectQuotaEntry, useQuotaStore } from "../stores/quota-store.js";
+import { useProviderDataStore } from "../stores/provider-data-store.js";
 
 export interface ChatQuotaScope {
   chatId: string;
@@ -89,6 +90,15 @@ export function createChatQuotaModel() {
 }
 
 export const chatQuotaModel = createChatQuotaModel();
+
+/** Saved warming preference for the chat's active model — the Quota quick
+ *  toggle's read side (ORR-65). The same store record the settings
+ *  disclosure edits, so both Quota hosts and the saved settings stay in
+ *  sync with no per-host state. */
+export function useChatWarmingPreference(providerProfileId: string, model: string): OpenRouterModelPreference | undefined {
+  return useProviderDataStore((state) =>
+    state.profiles.find((profile) => profile.id === providerProfileId)?.openRouterModelPreferences?.[model]);
+}
 
 /** Shared source for both chat quota hosts; the scope check also covers the render before effects run. */
 export function useChatQuotaModel(scope: ChatQuotaScope | null) {
