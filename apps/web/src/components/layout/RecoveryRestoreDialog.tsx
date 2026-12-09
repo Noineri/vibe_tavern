@@ -38,6 +38,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import * as RadioGroup from "@radix-ui/react-radio-group";
 import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
 import { fetchRecoveryBackups, stageRecoveryRestore, type RecoveryRestoreRefusalFacts, type RecoveryRestoreStageResult } from "../../api/recovery-api.js";
 import { recoveryRestoreFailureKey } from "../../api/recovery-restore-failure-key.js";
@@ -150,7 +151,10 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 	const [backups, setBackups] = useState<readonly Archive[]>([]);
 	const [chosenName, setChosenName] = useState<string | null>(null);
 	// Only the LATEST load may paint: a slow answer from a closed dialog must
-	// never overwrite a reopened one's fresh list.
+	// never overwrite a reopened one's fresh list — and since SU-12/B item 3 a
+	// load still in flight when the dialog closes is invalidated outright (the
+	// close bumps this sequence too), so its answer cannot write the rows and
+	// the phase into the closed dialog either.
 	const loadSeq = useRef(0);
 
 	const restorePointPath = recovery.failure.restorePointPath;
@@ -187,9 +191,17 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 	// so while the dialog is closed the phase goes back to loading — a reopen
 	// never paints one frame of the stale body (the old rows, or the failed
 	// notice with its footer) before the open effect's loadList() swaps
-	// anything in. loadSeq above keeps guarding late answers.
+	// anything in. SU-12/B item 3: the close ALSO invalidates every load in
+	// flight (bumping the same sequence the loads bump) — a list answer
+	// arriving to a closed dialog is discarded outright: written rows and a
+	// list phase would otherwise stand here, and the reopen above would paint
+	// that stale body as its first frame (a real browser paints between the
+	// commits; the DOM test environment pins the commit instead).
 	useEffect(() => {
-		if (!open) setPhase({ kind: "loading" });
+		if (!open) {
+			++loadSeq.current;
+			setPhase({ kind: "loading" });
+		}
 	}, [open]);
 
 	const chosen = chosenName === null ? undefined : backups.find((archive) => archive.name === chosenName);
@@ -205,8 +217,15 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 				setPhase({ kind: "done" });
 			} else {
 				// The copied error description names what the server answered (B4):
-				// the code, the cause, the message and the technical detail.
-				onStageRefused?.({ code: result.code, cause: result.cause, message: result.message, detail: result.detail });
+				// the code, the cause, the message and the technical detail. A
+				// NO-ANSWER refusal (status null — a thrown fetch; SU-12/B item 3)
+				// hands NOTHING up: the staging may in fact be staged on the
+				// server, so the report must not claim a refusal ("unknown
+				// (unknown)") — an earlier refusal's line is left as it is, and
+				// the mapping's no-answer sentence is all the user gets.
+				if (result.status !== null) {
+					onStageRefused?.({ code: result.code, cause: result.cause, message: result.message, detail: result.detail });
+				}
 				setPhase({ kind: "failed", refusal: result });
 			}
 		});
@@ -224,13 +243,15 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 	const rows = backups.map((archive) => {
 		const identity = rowIdentity(archive, restorePointName);
 		const chosenRow = chosenName === archive.name;
+		// SU-12/B item 3: the Item IS the row's button — Radix's RadioGroup (the
+		// repository's radio engine, SegmentedControl's own base) owns the
+		// roles, the ONE tab stop and the arrow keys the WAI-ARIA radio pattern
+		// promises; the hand-rolled roles declared that pattern but never wired
+		// its keyboard model. The classes are the row's, unchanged.
 		return (
-			<button
-				type="button"
+			<RadioGroup.Item
+				value={archive.name}
 				key={archive.name}
-				role="radio"
-				aria-checked={chosenRow}
-				onClick={() => setChosenName(archive.name)}
 				// The full row is the target (a phone's thumb); title and details wrap, never truncate.
 				className="flex min-h-11 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-1px)] text-t2 transition-colors hover:bg-s2 active:bg-s3"
 			>
@@ -246,7 +267,7 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 					</span>
 					<span className="text-[calc(var(--ui-fs)-2px)] text-t3">{t(CONTENT_KEYS[identity.contentKey])}</span>
 				</span>
-			</button>
+			</RadioGroup.Item>
 		);
 	});
 
@@ -297,10 +318,23 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 			break;
 		}
 		default:
+			// SU-12/B item 3: the group is Radix's RadioGroup.Root — the chosen
+			// row is the Root's value ("" when nothing is chosen), the label and
+			// each row's content stay as they were, and the keyboard model is
+			// the engine's (loop included — ArrowUp from the first row wraps to
+			// the last, Radix's default). Measured in the real browser on the
+			// built screen (SU-12/B rework, 2026-12-10): the ARROW KEYS and
+			// SPACE choose a row, ENTER on a row does not — the engine prevents
+			// the default, exactly as in every SegmentedControl; with nothing
+			// chosen, the group's entry focus lands on the first row.
 			phaseBody = (
-				<div role="radiogroup" aria-label={t("recovery_restore_dialog_subtitle")}>
+				<RadioGroup.Root
+					value={chosenName ?? ""}
+					onValueChange={(next) => setChosenName(next)}
+					aria-label={t("recovery_restore_dialog_subtitle")}
+				>
 					{rows}
-				</div>
+				</RadioGroup.Root>
 			);
 	}
 

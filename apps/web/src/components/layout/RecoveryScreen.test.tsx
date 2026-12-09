@@ -70,6 +70,9 @@ installI18nContextSeam({
 		"recovery_update_approved",
 		"recovery_update_not_needed",
 		"recovery_report_store_opened",
+		// SU-12/B item 4: the store's readiness — the line added right after
+		// the opened line.
+		"recovery_report_store_ready",
 		"recovery_report_error",
 		"recovery_report_restore",
 		"recovery_report_restore_status_only",
@@ -215,7 +218,10 @@ const COPY = {
 	dataUntouched: "Your data was not touched.",
 	dataUpdateInterrupted: "The data update began and stopped halfway.",
 	dataOpened: "The app opened your data but stopped during startup.",
-	restoreAppliedAgain: "The data was restored from the backup, but the update stopped again on the same error.",
+	// SU-12/B item 4 (the owner's decision of 2026-12-08, option A): with the
+	// fact now reported truly, a start whose restore applied can stop for
+	// ANOTHER reason — the sentence no longer claims the same error.
+	restoreAppliedAgain: "The data was restored from the backup, but the application stopped again during startup.",
 	// SU-11/P B6 (owner-approved copy): the line no longer interpolates the
 	// server's internal code — the report keeps the code instead.
 	restoreNotApplied: "The restore at this start did not go through. Choose another backup or write to the developer.",
@@ -245,6 +251,9 @@ const COPY = {
 	reportUpdateApproved: "Storage update: the update was started",
 	reportDataOpenedNo: "Data opened: No",
 	reportDataOpenedYes: "Data opened: Yes",
+	// SU-12/B item 4: the store's readiness — the line right after "opened".
+	reportDataReadyNo: "Data ready: No",
+	reportDataReadyYes: "Data ready: Yes",
 	reportError: (name: string, reason: string): string => `Error (${name}): ${reason}`,
 	reportRestore: (status: string, reason: string): string => `The restore at this start: ${status} — ${reason}`,
 	reportRestoreStatusOnly: (status: string): string => `The restore at this start: ${status}`,
@@ -293,37 +302,76 @@ describe("RecoveryScreen cause codes", () => {
 	}
 });
 
-// ── Data lines, in their order of precedence ─────────────────────────────────
+// ── Data lines, in their order of precedence (SU-12/B item 4) ────────────────
+// The screen no longer reads the result FILE's lastRestore for "a restore of
+// this start" — the fact arrives through the status's
+// `failure.restoreAtThisStart` (null when no marker existed). The pre-existing
+// tests keep their boundary — the same sentences for the same situations —
+// with the fact arriving through the new field.
 
 describe("RecoveryScreen data lines", () => {
-	test("a lastRestore of THIS start recorded as applied: the restore came back around", () => {
-		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "applied" }) }));
+	test("a restoreAtThisStart of THIS start recorded as applied: the applied sentence, whatever else the status says", () => {
+		// The rest of the status contradicts: the result file holds an OLDER
+		// applied restore, the store is open-but-not-ready with the update
+		// approved — the restore of THIS start still answers first.
+		const view = renderLocal(
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "applied", finishedAt: OLDER_THAN_BOOT }),
+				failure: makeFailure({ storeOpened: true, storeReady: true, storageUpdate: "approved", restoreAtThisStart: { status: "applied", reason: null } }),
+			}),
+		);
 		expect(textOf(view)).toContain(COPY.restoreAppliedAgain);
 		expect(textOf(view)).not.toContain(COPY.dataUntouched);
+		expect(textOf(view)).not.toContain(COPY.dataUpdateInterrupted);
+		expect(textOf(view)).not.toContain(COPY.dataOpened);
 	});
 
-	// SU-11/P B6: the line shows when the outcome belongs to this start and is
-	// not applied — it no longer interpolates the server's internal code (the
-	// copied report keeps the code).
-	test("a lastRestore of THIS start with a reason: the not-applied line, without the code", () => {
+	// SU-11/P B6 still holds: the line never interpolates the server's
+	// internal code (the copied report keeps the code).
+	test("a restoreAtThisStart rolled-back: the not-applied line, without the code", () => {
 		const view = renderLocal(
-			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+			makeRecovery({
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "rolled-back", reason: "swap_failed" } }),
+			}),
 		);
 		expect(textOf(view)).toContain(COPY.restoreNotApplied);
 		expect(textOf(view)).not.toContain("swap_failed");
 	});
 
-	test("a lastRestore of THIS start with a null reason: the same not-applied line", () => {
-		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: null }) }));
+	test("a restoreAtThisStart failed with a null reason: the same not-applied line", () => {
+		const view = renderLocal(
+			makeRecovery({
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "failed", reason: null } }),
+			}),
+		);
 		expect(textOf(view)).toContain(COPY.restoreNotApplied);
 		expect(textOf(view)).not.toContain(COPY.cause.unknown);
 	});
 
-	test("a rolled-back lastRestore of THIS start: the restore did not go through", () => {
+	test("a lastRestore of THIS start recorded as applied: the same sentence, the fact through the new field", () => {
+		// The pre-existing boundary: an applied restore of this start reads the
+		// applied sentence. The lastRestore fact below still stands in the
+		// status (the server keeps sending it) but the sentence's driver is the
+		// new field.
 		const view = renderLocal(
-			makeRecovery({ lastRestore: makeLastRestore({ status: "rolled-back", reason: "swap_failed" }) }),
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "applied" }),
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "applied", reason: null } }),
+			}),
+		);
+		expect(textOf(view)).toContain(COPY.restoreAppliedAgain);
+		expect(textOf(view)).not.toContain(COPY.dataUntouched);
+	});
+
+	test("a restoreAtThisStart failed with a reason: the not-applied line, without the code", () => {
+		const view = renderLocal(
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }),
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "failed", reason: "swap_failed" } }),
+			}),
 		);
 		expect(textOf(view)).toContain(COPY.restoreNotApplied);
+		expect(textOf(view)).not.toContain("swap_failed");
 	});
 
 	test("a lastRestore older than bootStartedAt is ignored: the store-not-opened line wins", () => {
@@ -346,9 +394,22 @@ describe("RecoveryScreen data lines", () => {
 		expect(textOf(view)).toContain(COPY.dataUpdateInterrupted);
 	});
 
-	test("no lastRestore, store opened, update not approved: the app opened the data", () => {
+	// Row 3's guard: the readiness fact gates the interrupted line — a store
+	// that opened AND finished (storeReady) cannot read as interrupted, even
+	// with the update approved.
+	test("storeReady true beats the approved update: the app opened the data", () => {
 		const view = renderLocal(
-			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "not-needed", storeOpened: true, cause: "unknown" }) }),
+			makeRecovery({ failure: makeFailure({ stage: "boot", storageUpdate: "approved", storeOpened: true, storeReady: true }) }),
+		);
+		expect(textOf(view)).toContain(COPY.dataOpened);
+		expect(textOf(view)).not.toContain(COPY.dataUpdateInterrupted);
+	});
+
+	test("store opened but not ready, update not needed: the app opened the data", () => {
+		const view = renderLocal(
+			makeRecovery({
+				failure: makeFailure({ stage: "boot", storageUpdate: "not-needed", storeOpened: true, storeReady: false, cause: "unknown" }),
+			}),
 		);
 		expect(textOf(view)).toContain(COPY.dataOpened);
 	});
@@ -507,7 +568,10 @@ describe("RecoveryScreen copied error report", () => {
 
 	test("includes this start's restore outcome in the report", async () => {
 		const view = renderLocal(
-			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }),
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "failed", reason: "swap_failed" } }),
+			}),
 		);
 
 		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
@@ -515,6 +579,51 @@ describe("RecoveryScreen copied error report", () => {
 		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
 		const report = copyText.mock.calls[0][0] as string;
 		expect(report).toContain(COPY.reportRestore("failed", "swap_failed"));
+	});
+
+	// SU-12/B item 4: the store's readiness is the line right after the
+	// "opened" line — the developer's document names both states apart.
+	test("the report carries the store's readiness line right after the opened line", async () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ storeOpened: true, storeReady: false }) }),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		const openedLine = report.indexOf(COPY.reportDataOpenedYes);
+		const readyLine = report.indexOf(COPY.reportDataReadyNo);
+		expect(openedLine).toBeGreaterThanOrEqual(0);
+		expect(readyLine).toBeGreaterThan(openedLine);
+	});
+
+	test("a ready store names Yes in the readiness line", async () => {
+		const view = renderLocal(
+			makeRecovery({ failure: makeFailure({ storeOpened: true, storeReady: true }) }),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportDataReadyYes);
+	});
+
+	// SU-12/B item 4: the restore line takes its status and reason from
+	// `failure.restoreAtThisStart` — not from the result file's lastRestore.
+	test("a restoreAtThisStart of rolled-back with a reason names both in the restore line", async () => {
+		const view = renderLocal(
+			makeRecovery({
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "rolled-back", reason: "swap_failed" } }),
+			}),
+		);
+
+		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
+
+		await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+		const report = copyText.mock.calls[0][0] as string;
+		expect(report).toContain(COPY.reportRestore("rolled-back", "swap_failed"));
 	});
 
 	// ── SU-11/P B4: the refused staging's line in the copied description ──
@@ -588,7 +697,10 @@ describe("RecoveryScreen copied error report", () => {
 
 	test("the refused line stands AFTER the this-start restore line", async () => {
 		const view = renderLocal(
-			makeRecovery({ lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }) }),
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "failed", reason: "swap_failed" }),
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "failed", reason: "swap_failed" } }),
+			}),
 			{
 				stageRefusal: {
 					code: "staging_in_progress",
@@ -622,7 +734,12 @@ describe("RecoveryScreen copied error report", () => {
 	});
 
 	test("an applied restore (reason null) renders the status alone — no literal null", async () => {
-		const view = renderLocal(makeRecovery({ lastRestore: makeLastRestore({ status: "applied", reason: null }) }));
+		const view = renderLocal(
+			makeRecovery({
+				lastRestore: makeLastRestore({ status: "applied", reason: null }),
+				failure: makeFailure({ storeOpened: true, restoreAtThisStart: { status: "applied", reason: null } }),
+			}),
+		);
 
 		fireEvent.click(view.getByRole("button", { name: COPY.copyButton }));
 

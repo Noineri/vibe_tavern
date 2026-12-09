@@ -26,6 +26,16 @@
  *     (`error.details.reason`, null when the body carries no non-empty
  *     string there) and the named cause (`error.details.cause` — the
  *     staging_failed classifier's answer), each null when absent.
+ *     SU-12/B item 1: the 409 `exit_scheduled` (the exit after a staged
+ *     restore is pending — the answer was lost mid-restart) is the SAME
+ *     outcome as the 200: `kind: "staged"`. Every other 409 stays a refusal.
+ * SU-12/B item 1 added the guard's own pins: the failure's shape is now
+ * validated by the ONE wire schema (`recoveryStartupFailureSchema`,
+ * @vibe-tavern/api-contracts — strict, so an unknown key refuses), never a
+ * second hand-written list — a status whose `failure` lacks `storeReady` or
+ * `restorePointPath`, carries `restoreAtThisStart` in a wrong shape or an
+ * unknown key inside `failure` falls back to `none` (the generic error),
+ * and a complete status parses.
  * Harness: the copilot-skill-api.test.ts mockFetch pattern (fetch restored
  * after each test and after the file).
  */
@@ -97,6 +107,65 @@ function jsonResponse(body: unknown, status: number): Response {
 		headers: { "Content-Type": "application/json" },
 	});
 }
+
+/** The valid status body with one replacement `failure` — the raw wire JSON
+ *  the guard inspects (rest-destructuring omits a key the way a drifted
+ *  server would). */
+function statusBodyWithFailure(failure: unknown): unknown {
+	return { ok: false, recovery: { ...VALID_STATUS.recovery, failure } };
+}
+
+// ── SU-12/B item 1: the failure's shape is validated by the ONE wire schema ──
+
+describe("isRecoveryStatusResponse — the failure's shape by the ONE wire schema (SU-12/B)", () => {
+	it("refuses a status whose failure lacks storeReady (the store's true state is contract)", async () => {
+		const { storeReady: _omitStoreReady, ...failureWithoutStoreReady } = VALID_STATUS.recovery.failure;
+		globalThis.fetch = mockFetch(async () => jsonResponse(statusBodyWithFailure(failureWithoutStoreReady), 200));
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status whose failure lacks restorePointPath (the dialog splits it on mount)", async () => {
+		const { restorePointPath: _omitPath, ...failureWithoutPath } = VALID_STATUS.recovery.failure;
+		globalThis.fetch = mockFetch(async () => jsonResponse(statusBodyWithFailure(failureWithoutPath), 200));
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status whose restoreAtThisStart is in a wrong shape (status outside the enum)", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				statusBodyWithFailure({ ...VALID_STATUS.recovery.failure, restoreAtThisStart: { status: "skipped", reason: null } }),
+				200,
+			),
+		);
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status carrying an unknown key inside failure (the schema is strict)", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				statusBodyWithFailure({ ...VALID_STATUS.recovery.failure, lastRestoreOfThisStart: { status: "applied" } }),
+				200,
+			),
+		);
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("accepts a status whose failure carries every schema field", async () => {
+		globalThis.fetch = mockFetch(async () => jsonResponse(VALID_STATUS, 200));
+
+		const result = await recoveryApi.fetchRecoveryStatus();
+		expect(result.kind).toBe("recovery");
+		if (result.kind === "recovery") {
+			expect(result.status.recovery.failure.storeReady).toBe(false);
+			expect(result.status.recovery.failure.restoreAtThisStart).toBeNull();
+			expect(result.status.recovery.failure.restorePointPath).toBeNull();
+		}
+	});
+});
 
 describe("fetchRecoveryStatus", () => {
 	it("parses a valid 200 into kind recovery, carrying the status", async () => {
@@ -515,6 +584,20 @@ describe("stageRecoveryRestore", () => {
 			code: null,
 			cause: null,
 		});
+	});
+
+	// SU-12/B item 1: the staging SUCCEEDED on the server, its exit is pending
+	// and only the answer was lost — the page must treat it exactly like the
+	// 200 (the app is about to close), never as a technical refusal.
+	it("reads the 409 exit_scheduled conflict as staged (the exit after a staged restore is pending)", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ error: { kind: "Conflict", message: "a restore is already staged — the application is closing", details: { reason: "exit_scheduled" } } },
+				409,
+			),
+		);
+
+		expect(await recoveryApi.stageRecoveryRestore("token-abc", "a.vtbackup")).toEqual({ kind: "staged" });
 	});
 
 	it("never reaches fetch with a name the contract's schema refuses", async () => {

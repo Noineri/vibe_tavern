@@ -47,14 +47,17 @@ const ROW_SHELL_SINGLE_CLS = "flex justify-center gap-2.5";
  *  is rendered by the caller after it, outside. The region carries no extra
  *  classes — its root already shrinks in the panel column (`min-h-0 flex
  *  flex-col overflow-hidden` baked), so the panel's max-h cap bounds it and
- *  a tall body scrolls instead of pushing the buttons off the screen. */
+ *  a tall body scrolls instead of pushing the buttons off the screen.
+ *  SU-12/B item 5: both texts carry `break-words` — the region clips X, so
+ *  an unbreakable run (a long path in a server's message) used to be cut
+ *  off sideways; now it wraps anywhere it must and stays readable. */
 function ConfirmBody({ title, body }: { readonly title: ReactNode; readonly body: ReactNode }) {
   return (
     <ScrollArea scrollbarSize="thin">
-      <div className="mb-2 text-[calc(var(--ui-fs)+2px)] leading-6 font-medium text-t1">
+      <div className="mb-2 break-words text-[calc(var(--ui-fs)+2px)] leading-6 font-medium text-t1">
         {title}
       </div>
-      <div className="mb-6 text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t3">
+      <div className="mb-6 break-words text-[calc(var(--ui-fs)-1px)] leading-[1.55] text-t3">
         {body}
       </div>
     </ScrollArea>

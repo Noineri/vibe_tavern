@@ -13,7 +13,9 @@
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`recovery-restore-failure-key.test.ts`), one case per table row.
  * The keys are static literals (`as const` maps, like RecoveryScreen's
- * CAUSE_KEYS) — never a built key (i18n extraction).
+ * CAUSE_KEYS) — never a built key (i18n extraction). SU-12/B item 2 added
+ * the two rows the owner approved on 2026-12-08 (no answer at all; the
+ * local 403 `token_mismatch`) before the remote gate's 403 row.
  */
 
 /** The refused result's mapping facts — the seam's refused shape, read
@@ -60,21 +62,41 @@ const STAGING_CAUSE_KEYS = {
 
 const FALLBACK_KEY = "recovery_failed_body";
 const REMOTE_KEY = "recovery_remote_body";
+/** SU-12/B item 2 (owner-approved sentences of 2026-12-08): no answer came,
+ *  so nobody knows whether the copy was prepared — the only safe step is
+ *  starting the application again. Also answers when the request schema
+ *  refuses the name before any fetch: unreachable from the dialog (a listed
+ *  archive's name is a non-empty file name), so it stays under the same row. */
+const NO_ANSWER_KEY = "recovery_restore_fail_no_answer";
+/** SU-12/B item 2: a LOCAL peer with the wrong or missing token — this
+ *  machine, an outdated page holding an earlier process's token (the server
+ *  names `token_mismatch` since SU-12/A2). */
+const STALE_PAGE_KEY = "recovery_restore_fail_stale_page";
 
 export type RecoveryRestoreFailureKey =
 	| (typeof CODE_KEYS)[keyof typeof CODE_KEYS]
 	| (typeof STAGING_CAUSE_KEYS)[keyof typeof STAGING_CAUSE_KEYS]
 	| typeof FALLBACK_KEY
-	| typeof REMOTE_KEY;
+	| typeof REMOTE_KEY
+	| typeof NO_ANSWER_KEY
+	| typeof STALE_PAGE_KEY;
 
 /**
  * Maps a refused staging to the ONE key the dialog's failed state renders.
- * Order of the checks: the 403 gate first (the remote sentence, whatever
- * else the body says — the gate answers no code by design), then the
+ * Order of the checks: no answer at all first (SU-12/B item 2 — a staging
+ * that succeeded on the server whose answer never reached the page must not
+ * read as a technical error with advice that needs a live server), then the
+ * local 403 `token_mismatch` (an outdated page on the right machine — not
+ * the remote viewer), then the 403 gate (the remote sentence, whatever else
+ * the body says — the gate answers no code by design), then the
  * `staging_failed` cause, then the named codes, then the fallback.
  */
 export function recoveryRestoreFailureKey(refusal: RefusedRestoreFacts): RecoveryRestoreFailureKey {
-	if (refusal.status === 403) return REMOTE_KEY;
+	if (refusal.status === null) return NO_ANSWER_KEY;
+	if (refusal.status === 403) {
+		if (refusal.code === "token_mismatch") return STALE_PAGE_KEY;
+		return REMOTE_KEY;
+	}
 	if (refusal.code === "staging_failed") {
 		const byCause = STAGING_CAUSE_KEYS[refusal.cause as keyof typeof STAGING_CAUSE_KEYS];
 		return byCause ?? FALLBACK_KEY;

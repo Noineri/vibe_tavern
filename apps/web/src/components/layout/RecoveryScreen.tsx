@@ -35,9 +35,11 @@
  * the server — the status arrives through props and the retry decision
  * through the onRetry callback (accepted → this screen reloads, the server
  * has already put its loading page back; refused → the line under the
- * steps). The restore dialog belongs to the next unit (SU-11/C2) — the
- * button renders only when onRestore is given, and app.tsx does not pass it
- * yet (no dead button).
+ * steps). The restore dialog (SU-11/C2) is hosted by app.tsx beside this
+ * screen — the button renders only when onRestore is given, and app.tsx
+ * passes it (the dialog draws nothing while closed; SU-12/B item 4 moved
+ * the data line and the copied report onto the status's true facts:
+ * `restoreAtThisStart` / `storeReady`).
  */
 
 import { useState } from "react";
@@ -96,33 +98,30 @@ const RETRY_STEP_KEYS = {
 } as const;
 
 /**
- * Does the recorded restore outcome belong to THIS start? — the ONE instant
- * comparison (`Date.parse`, never strings; NaN-safe): `finishedAt` not
- * before `bootStartedAt`. `dataLine` and the copied error report both call
- * it, so the screen and the report can never disagree about which start an
- * outcome belongs to.
- */
-function restoreOfThisStart(recovery: RecoveryStatusResponse["recovery"]): boolean {
-	const { lastRestore, bootStartedAt } = recovery;
-	if (lastRestore === null) return false;
-	const finishedAt = Date.parse(lastRestore.finishedAt);
-	const bootStarted = Date.parse(bootStartedAt);
-	return !Number.isNaN(finishedAt) && !Number.isNaN(bootStarted) && finishedAt >= bootStarted;
-}
-
-/**
- * Whether the data was touched — in the design's order of precedence.
+ * Whether the data was touched — in the design's order of precedence, by the
+ * facts the status reports (SU-12/B item 4). The first match answers:
+ * 1. a restore ran at THIS start (`failure.restoreAtThisStart`, null when no
+ *    marker existed): `applied` → the applied sentence, anything else → the
+ *    not-applied line. (Until SU-12/B this came from the result FILE's
+ *    lastRestore compared against `bootStartedAt` — the server now reports
+ *    the outcome of THIS start directly; the file's lastRestore is still
+ *    sent and stays in the contract, but nothing on this screen reads it.)
+ * 2. the store never opened → untouched.
+ * 3. the store opened but never finished while the update was approved →
+ *    the update began and did not finish.
+ * 4. otherwise → the data was opened.
  */
 function dataLine(recovery: RecoveryStatusResponse["recovery"], t: TFunc): string {
-	const { failure, lastRestore } = recovery;
-	if (lastRestore !== null && restoreOfThisStart(recovery)) {
-		if (lastRestore.status === "applied") return t("recovery_restore_applied_again");
+	const { failure } = recovery;
+	const atThisStart = failure.restoreAtThisStart;
+	if (atThisStart !== null) {
+		if (atThisStart.status === "applied") return t("recovery_restore_applied_again");
 		// SU-11/P B6: the line no longer interpolates the server's internal
 		// code — the code stays in the copied error description only.
 		return t("recovery_restore_not_applied");
 	}
 	if (!failure.storeOpened) return t("recovery_data_untouched");
-	if (failure.storageUpdate === "approved") return t("recovery_data_update_interrupted");
+	if (!failure.storeReady && failure.storageUpdate === "approved") return t("recovery_data_update_interrupted");
 	return t("recovery_data_opened");
 }
 
@@ -151,7 +150,10 @@ function steps(failure: RecoveryStatusResponse["recovery"]["failure"], t: TFunc)
  * refused staging on this screen adds ONE line after the this-start restore
  * line, naming the server's code and technical message (each `unknown` when
  * the server sent none) — the plain sentences of the dialog are never in
- * it: this is the developer's document.
+ * it: this is the developer's document. SU-12/B item 4: the store's
+ * READINESS stands right after the "opened" line (the open can have started
+ * and not finished), and the restore line reads its status and reason from
+ * `failure.restoreAtThisStart`.
  */
 function buildErrorReport(
 	recovery: RecoveryStatusResponse["recovery"],
@@ -159,7 +161,7 @@ function buildErrorReport(
 	t: TFunc,
 	stageRefusal: RecoveryRestoreRefusalFacts | null | undefined,
 ): string {
-	const { failure, appVersion, lastRestore } = recovery;
+	const { failure, appVersion } = recovery;
 	const lines = [
 		`Vibe Tavern ${appVersion ?? t("experience_effect_status_unknown")} — ${title}`,
 		t("recovery_report_cause", { cause: t(CAUSE_KEYS[failure.cause]), code: failure.cause }),
@@ -168,17 +170,22 @@ function buildErrorReport(
 		t("recovery_report_store_opened", {
 			answer: failure.storeOpened ? t("cc_lore_constant_on") : t("cc_lore_constant_off"),
 		}),
+		t("recovery_report_store_ready", {
+			answer: failure.storeReady ? t("cc_lore_constant_on") : t("cc_lore_constant_off"),
+		}),
 		t("recovery_report_error", { name: failure.errorName, reason: failure.reason }),
 	];
-	// Only an outcome of THIS start may stand under "the restore at this
-	// start" — the same instant comparison the data line makes. An applied
-	// restore records reason: null — the status alone, through the status-only
-	// sentence (the approved sentence without its reason part).
-	if (lastRestore !== null && restoreOfThisStart(recovery)) {
+	// Only an outcome of THIS start stands under "the restore at this start"
+	// — the server reports it directly (`restoreAtThisStart`, null when no
+	// marker existed at this start). An applied restore records reason: null —
+	// the status alone, through the status-only sentence (the approved
+	// sentence without its reason part).
+	if (failure.restoreAtThisStart !== null) {
+		const atThisStart = failure.restoreAtThisStart;
 		lines.push(
-			lastRestore.reason !== null
-				? t("recovery_report_restore", { status: lastRestore.status, reason: lastRestore.reason })
-				: t("recovery_report_restore_status_only", { status: lastRestore.status }),
+			atThisStart.reason !== null
+				? t("recovery_report_restore", { status: atThisStart.status, reason: atThisStart.reason })
+				: t("recovery_report_restore_status_only", { status: atThisStart.status }),
 		);
 	}
 	if (stageRefusal != null) {

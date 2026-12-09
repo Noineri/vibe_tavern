@@ -349,4 +349,25 @@ describe("DestructiveConfirmModal phone-safe panel (SU-11/P item 1)", () => {
     // Leave the store as the test found it — no dangling confirmation.
     useCharacterStore.getState().setConfirmDestroy(null);
   });
+
+  // SU-12/B item 5: the body sits inside a vertical scroll region, so an
+  // unbreakable run — a long path in a server's message — used to be clipped
+  // sideways. Title and body wrap anywhere they must.
+  test("title and body carry break-words (an unbreakable run wraps instead of clipping sideways)", () => {
+    const view = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    const panel = panelOf(view.baseElement as HTMLElement, "t-title");
+    const titleEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-title");
+    const bodyEl = Array.from(panel.querySelectorAll("div")).find((d) => d.textContent === "t-body");
+    expect(titleEl?.className).toContain("break-words");
+    expect(bodyEl?.className).toContain("break-words");
+    view.unmount();
+  });
 });

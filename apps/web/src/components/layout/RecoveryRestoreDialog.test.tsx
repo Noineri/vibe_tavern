@@ -70,6 +70,9 @@ installI18nContextSeam({
 		"recovery_failed_title",
 		"recovery_failed_body",
 		"recovery_restore_fail_damaged",
+		// SU-12/B item 2: the no-answer row the failed phase renders when no
+		// answer came at all.
+		"recovery_restore_fail_no_answer",
 		// Reused pre-existing keys the dialog renders.
 		"cancel",
 		"back",
@@ -93,6 +96,7 @@ const { RecoveryRestoreDialog } = await import("./RecoveryRestoreDialog.js");
 const { formatBytes } = await import("../../lib/format-bytes.js");
 
 import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
+import type { RecoveryRestoreRefusalFacts } from "../../api/recovery-api.js";
 
 type RecoveryInfo = RecoveryStatusResponse["recovery"];
 type FailureInfo = RecoveryInfo["failure"];
@@ -177,6 +181,10 @@ const COPY = {
 	// the damaged sentence are the two this file exercises.
 	failedBody: "A technical error occurred. Choose another backup or write to the developer, attaching the error description.",
 	failDamaged: "This backup is damaged, or it is not a Vibe Tavern backup. Choose another backup or write to the developer, attaching the error description.",
+	// SU-12/B item 2 (owner-approved copy of 2026-12-08): the no-answer row —
+	// no answer came, so whether the backup was prepared is unknown.
+	failNoAnswer:
+		"The application did not answer, so it is unknown whether the backup was prepared. Start the application again: if it was prepared, your data will return from it; if not, the application will say so when it starts.",
 	confirmTitle: (date: string): string => `Restore the data from the backup of ${date}?`,
 	cancel: "Cancel",
 	back: "← Back",
@@ -188,6 +196,15 @@ const CONFIRM_BODY =
 // ── Fetch harness (the recovery-api.test.ts mockFetch pattern) ───────────────
 
 const originalFetch = globalThis.fetch;
+
+// happy-dom has no layout — a swipe test patches `document.elementFromPoint`
+// and the sheet's box (the BottomSheet.test.tsx gesture harness). The patch
+// is restored after every test so no other test inherits the fake hit-test.
+const originalHitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+function restoreHitTest(): void {
+	if (originalHitTest) Object.defineProperty(document, "elementFromPoint", originalHitTest);
+	else Reflect.deleteProperty(document, "elementFromPoint");
+}
 
 type FetchImplementation = (
 	input: Parameters<typeof fetch>[0],
@@ -204,6 +221,7 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 	jest.restoreAllMocks();
 	__isMobile = false;
+	restoreHitTest();
 });
 
 afterAll(() => {
@@ -225,8 +243,12 @@ function listResponse(backups: Archive[], status = 200): Response {
 
 type View = ReturnType<typeof render>;
 
-function renderDialog(recovery: RecoveryInfo, onClose: () => void = () => {}) {
-	return render(<RecoveryRestoreDialog open onClose={onClose} recovery={recovery} />);
+function renderDialog(
+	recovery: RecoveryInfo,
+	onClose: () => void = () => {},
+	onStageRefused?: (refusal: RecoveryRestoreRefusalFacts | null) => void,
+) {
+	return render(<RecoveryRestoreDialog open onClose={onClose} recovery={recovery} onStageRefused={onStageRefused} />);
 }
 
 /** The dialog portals to document.body — every text assertion reads the body, never view.container. */
@@ -379,6 +401,121 @@ describe("RecoveryRestoreDialog the restore list", () => {
 		expect(radioRows(view)[1]?.getAttribute("aria-checked")).toBe("true");
 		expect(radioRows(view)[0]?.getAttribute("aria-checked")).toBe("false");
 		expect(restore.disabled).toBe(false);
+	});
+});
+
+// ── The rows' keyboard model (SU-12/B item 3) ────────────────────────────────
+// The rows promise the WAI-ARIA radio pattern (role="radio" inside
+// role="radiogroup"): arrow keys move focus AND selection, and the group is
+// ONE tab stop. The engine is Radix's RadioGroup (the repository's radio
+// engine — SegmentedControl is built on it); its roving-focus resolves
+// direction from the collection order, not layout queries, so the arrows are
+// dispatchable in happy-dom (roving-focus 1.2.1 — the skip note on
+// SegmentedControl's old keyboard test describes an older version). The row
+// look is pinned verbatim: the Item carries the row's classes unchanged.
+
+const ROW_CLS =
+	"flex min-h-11 w-full cursor-pointer items-center gap-3 px-4 py-2 text-left font-ui text-[calc(var(--ui-fs)-1px)] text-t2 transition-colors hover:bg-s2 active:bg-s3";
+
+describe("RecoveryRestoreDialog the rows' keyboard model (SU-12/B item 3)", () => {
+	it("a click still chooses the row, and the row's composed class string is unchanged", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		for (const row of rows) expect(row.className).toBe(ROW_CLS);
+
+		fireEvent.click(rows[1]!);
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows[0]?.getAttribute("aria-checked")).toBe("false");
+		expect(rows[2]?.getAttribute("aria-checked")).toBe("false");
+	});
+
+	it("the default-chosen row (the update's own copy) is the group's tab stop when the dialog opens", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		// Tabbing into the group lands on the chosen row (the group forwards
+		// its entry focus to the checked item).
+		fireEvent.focus(view.getByRole("radiogroup"));
+		await waitFor(() => expect(document.activeElement).toBe(rows[0]));
+		// One tab stop among the rows: the chosen one.
+		expect(rows[0]?.getAttribute("tabindex")).toBe("0");
+		expect(rows[1]?.getAttribute("tabindex")).toBe("-1");
+		expect(rows[2]?.getAttribute("tabindex")).toBe("-1");
+	});
+
+	// The common real list: a boot-stage failure's status names no restore
+	// point, so nothing is chosen — with nothing checked, the engine's entry
+	// focus lands on the FIRST row, and the arrows work from there.
+	it("a list without the update's own copy chooses nothing, and the group's entry focus lands on the first row", async () => {
+		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [
+			AUTO_BACKUP,
+			PRE_RESTORE,
+		]);
+
+		for (const row of radioRows(view)) expect(row.getAttribute("aria-checked")).toBe("false");
+		expect((view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement).disabled).toBe(true);
+
+		const rows = radioRows(view);
+		// Tabbing into the group lands on the first row (nothing is checked —
+		// the group forwards its entry focus to the first item).
+		fireEvent.focus(view.getByRole("radiogroup"));
+		await waitFor(() => expect(document.activeElement).toBe(rows[0]));
+		expect(rows[0]?.getAttribute("tabindex")).toBe("0");
+		expect(rows[1]?.getAttribute("tabindex")).toBe("-1");
+
+		// The keyboard model works from that first row too: the arrow chooses
+		// the second row and moves the focus there.
+		fireEvent.keyDown(rows[0]!, { key: "ArrowDown" });
+		await waitFor(() => expect(document.activeElement).toBe(rows[1]));
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows[0]?.getAttribute("aria-checked")).toBe("false");
+		expect((view.getByRole("button", { name: COPY.restoreChoose }) as HTMLButtonElement).disabled).toBe(false);
+	});
+
+	it("ArrowDown from the first row chooses the second and moves the focus there", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		fireEvent.keyDown(rows[0]!, { key: "ArrowDown" });
+		await waitFor(() => expect(document.activeElement).toBe(rows[1]));
+		// The arrow moved BOTH focus and selection (the radio pattern).
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows[0]?.getAttribute("aria-checked")).toBe("false");
+	});
+
+	// Radix RadioGroup's roving focus loops by default (loop = true — the
+	// engine's own default, not something this dialog chose): from the first
+	// row, ArrowUp wraps to the LAST row.
+	it("ArrowUp from the first row wraps to the last row (the engine's loop default)", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		fireEvent.keyDown(rows[0]!, { key: "ArrowUp" });
+		await waitFor(() => expect(document.activeElement).toBe(rows[2]));
+		expect(rows[2]?.getAttribute("aria-checked")).toBe("true");
+	});
+
+	it("one tab stop among the rows, and it follows the choice (a Tab keydown changes nothing)", async () => {
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, AUTO_BACKUP, PRE_RESTORE]);
+
+		const rows = radioRows(view);
+		fireEvent.click(rows[1]!);
+		// A browser's click also FOCUSES the clicked row (that is how the
+		// engine's tab stop follows a click); happy-dom's programmatic click
+		// does not, so the focus side of the click is given explicitly.
+		rows[1]?.focus();
+		await waitFor(() => expect(rows[1]?.getAttribute("tabindex")).toBe("0"));
+		expect(rows.filter((row) => row.getAttribute("tabindex") === "0")).toHaveLength(1);
+		expect(rows[0]?.getAttribute("tabindex")).toBe("-1");
+		expect(rows[2]?.getAttribute("tabindex")).toBe("-1");
+		// A Tab keydown on the tab-stop row moves OUT of the group (native tab
+		// navigation — the browser's job): no arrow intent fires, the choice is
+		// untouched, and the group still owns exactly one row tab stop.
+		fireEvent.keyDown(rows[1]!, { key: "Tab" });
+		await act(async () => {});
+		expect(rows[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(rows.filter((row) => row.getAttribute("tabindex") === "0")).toHaveLength(1);
 	});
 });
 
@@ -652,6 +789,186 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(bodyP).toBeTruthy();
 		expect(bodyP?.nextElementSibling).toBeNull();
 	});
+
+	// SU-12/B item 3: no answer at all (a thrown fetch — the server may have
+	// answered after all). The failed phase shows the mapping's no-answer
+	// sentence and hands NOTHING up to the copied report: an "unknown
+	// (unknown)" refusal line would claim a refusal that may not have
+	// happened, and an earlier refusal's line is left as it is.
+	it("a no-answer staging shows the no-answer sentence and calls onStageRefused never", async () => {
+		const onStageRefused = mock((_refusal: RecoveryRestoreRefusalFacts | null) => {});
+		globalThis.fetch = mockFetch(async (input) => {
+			if (String(input).endsWith("/api/recovery/backups")) return listResponse([AUTO_BACKUP]);
+			throw new TypeError("network down — no answer ever came");
+		});
+		const view = renderDialog(makeRecovery(), () => {}, onStageRefused);
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+
+		fireEvent.click(radioRows(view)[0]!);
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		await act(async () => {
+			fireEvent.click(within(confirmDialog(dateOf(AUTO_BACKUP))).getByRole("button", { name: COPY.restoreChoose }));
+		});
+
+		// The sentence of Item 2 is shown.
+		const bodyP = [...document.querySelectorAll("p")].find((p) => p.textContent === COPY.failNoAnswer);
+		expect(bodyP).toBeTruthy();
+		// Nothing is claimed for the copied report — not even an all-unknown
+		// refusal.
+		expect(onStageRefused).not.toHaveBeenCalled();
+	});
+});
+
+// ── The staging lock on the phone shell (SU-12/B item 6) ─────────────────────
+// The desktop locked tests above run only the Modal shell. On the phone the
+// dialog is the shared BottomSheet, whose `dirty` prop cancels every dismissal
+// request — backdrop, swipe, Escape — without closing. These tests drive the
+// REAL sheet (never a stub) through ALL three gestures: an Escape keydown, a
+// backdrop press on the real scrim, and a real touch swipe (the
+// BottomSheet.test.tsx gesture harness — the sheet's box and hit-test mocked
+// where happy-dom has none; the drawer's own document-level listeners stay
+// live). No seam is needed: every gesture reaches the real sheet here.
+
+describe("RecoveryRestoreDialog the staging lock on the phone shell (SU-12/B item 6)", () => {
+	/** The staging harness on the phone shell: the list answers, the staging
+	 *  stays parked in flight, the dialog is open at the busy phase. */
+	async function phoneStageInFlight(): Promise<{
+		view: View;
+		parked: Promise<Response>;
+		release: (response: Response) => void;
+		spiedClose: ReturnType<typeof mock>;
+	}> {
+		let release!: (response: Response) => void;
+		const parked = new Promise<Response>((resolve) => {
+			release = resolve;
+		});
+		const bodies: string[] = [];
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			if (url.endsWith("/api/recovery/backups")) return listResponse([AUTO_BACKUP]);
+			if (url.endsWith("/api/recovery/restore")) {
+				bodies.push(String(init?.body));
+				return parked;
+			}
+			throw new TypeError(`unexpected fetch: ${url}`);
+		});
+		const spiedClose = mock(() => {});
+		__isMobile = true;
+		const view = renderDialog(makeRecovery(), spiedClose);
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+		expect(document.querySelector(".bs-popup")).toBeTruthy();
+
+		fireEvent.click(radioRows(view)[0]!);
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		await act(async () => {
+			fireEvent.click(within(confirmDialog(dateOf(AUTO_BACKUP))).getByRole("button", { name: COPY.restoreChoose }));
+		});
+		expect(bodies).toEqual([JSON.stringify({ name: AUTO_BACKUP.name })]);
+		return { view, parked, release, spiedClose };
+	}
+
+	/** The real sheet with happy-dom's missing layout mocked, and a touch
+	 *  sequence dispatcher aimed at an element inside the sheet content. */
+	function sheetHarness(): { touch: (type: string, y: number, time: number) => Event } {
+		const popup = document.querySelector<HTMLElement>(".bs-popup");
+		if (!popup) throw new Error("the phone sheet is not mounted");
+		const target = popup.querySelector("p[role='status']") ?? popup;
+		Object.defineProperties(popup, { offsetHeight: { value: 200 }, offsetWidth: { value: 320 } });
+		popup.getBoundingClientRect = () => new DOMRect(0, 400, 320, 200);
+		document.elementFromPoint = () => target;
+		const touch = (type: string, y: number, time: number): Event => {
+			const point = { identifier: 0, clientX: 50, clientY: y, target };
+			const event = new Event(type, { bubbles: true, cancelable: true });
+			Object.defineProperties(event, {
+				touches: { value: type === "touchend" ? [] : [point] },
+				changedTouches: { value: [point] },
+				timeStamp: { value: time },
+			});
+			fireEvent(target, event);
+			return event;
+		};
+		return { touch };
+	}
+
+	function assertSheetStillLocked(lockedText: string): void {
+		expect(document.querySelector(".bs-popup")).toBeTruthy();
+		expect(bodyText()).toContain(lockedText);
+	}
+
+	it("stays open through a backdrop press, a real swipe and Escape while the archive is being checked; onClose never fires", async () => {
+		const { view, spiedClose } = await phoneStageInFlight();
+		expect(bodyText()).toContain(COPY.staging);
+
+		// 1. Escape.
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		assertSheetStillLocked(COPY.staging);
+		expect(spiedClose).not.toHaveBeenCalled();
+
+		// 2. A backdrop press (pointerdown + click on the real scrim).
+		const scrim = document.querySelector<HTMLElement>(".inset-0");
+		expect(scrim).toBeTruthy();
+		await act(async () => {
+			fireEvent.pointerDown(scrim!);
+			fireEvent.click(scrim!);
+		});
+		assertSheetStillLocked(COPY.staging);
+		expect(spiedClose).not.toHaveBeenCalled();
+
+		// 3. A real downward swipe past the activation slop.
+		const { touch } = sheetHarness();
+		await act(async () => {
+			touch("touchstart", 450, 100);
+			touch("touchmove", 458, 120);
+			touch("touchmove", 650, 200);
+			touch("touchend", 650, 250);
+			await Promise.resolve();
+		});
+		assertSheetStillLocked(COPY.staging);
+		expect(spiedClose).not.toHaveBeenCalled();
+		// The confirmation above the sheet is gone; the sheet stays the topmost
+		// surface with the busy line and nothing clickable.
+		expect(document.querySelectorAll("button")).toHaveLength(0);
+		view.unmount();
+	});
+
+	it("stays open through a backdrop press, a real swipe and Escape after it is staged; onClose never fires", async () => {
+		const { view, parked, release, spiedClose } = await phoneStageInFlight();
+
+		await act(async () => {
+			release(jsonResponse({ restartRequired: true, name: AUTO_BACKUP.name, kind: "db-only", createdAt: null }, 200));
+			await parked;
+		});
+		expect(bodyText()).toContain(COPY.doneTitle);
+
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		assertSheetStillLocked(COPY.doneTitle);
+		expect(spiedClose).not.toHaveBeenCalled();
+
+		const scrim = document.querySelector<HTMLElement>(".inset-0");
+		expect(scrim).toBeTruthy();
+		await act(async () => {
+			fireEvent.pointerDown(scrim!);
+			fireEvent.click(scrim!);
+		});
+		assertSheetStillLocked(COPY.doneTitle);
+		expect(spiedClose).not.toHaveBeenCalled();
+
+		const { touch } = sheetHarness();
+		await act(async () => {
+			touch("touchstart", 450, 100);
+			touch("touchmove", 458, 120);
+			touch("touchmove", 650, 200);
+			touch("touchend", 650, 250);
+			await Promise.resolve();
+		});
+		assertSheetStillLocked(COPY.doneTitle);
+		expect(spiedClose).not.toHaveBeenCalled();
+		view.unmount();
+	});
 });
 
 // ── Reopen (SU-11/P item 5a) ─────────────────────────────────────────────────
@@ -701,6 +1018,87 @@ describe("RecoveryRestoreDialog reopen", () => {
 		expect(frames[0]).not.toContain(dateOf(UPDATE_POINT));
 		// The settled state stays the loading line — no answer ever came.
 		expect(bodyText()).toContain(COPY.loading);
+		expect(view.queryAllByRole("radio")).toHaveLength(0);
+	});
+
+	// SU-12/B item 3: the answer's arrival while CLOSED must not matter at all
+	// — the close invalidates every load in flight, so the closed dialog never
+	// repaints into a stale body the reopen would show as its first frame.
+	//
+	// The RED proof is the commit, not a frame: happy-dom cannot paint the
+	// stale frame (the Radix portal mounts its content one commit after the
+	// reopen's render — the SU-11/P item 5a note above), but React's Profiler
+	// counts the dialog's OWN commits, and the stale write IS a commit — the
+	// very commit that paints the stale frame in a real browser. The frame
+	// assertion rides along as the environment's closest DOM-level statement
+	// of the visible boundary.
+	it("a list answer landing on a CLOSED dialog is discarded — no commit, and the reopen's first frame is the loading line", async () => {
+		const { Profiler } = await import("react");
+		let releaseList!: () => void;
+		const parked = new Promise<Response>((resolve) => {
+			releaseList = () => resolve(listResponse([UPDATE_POINT, AUTO_BACKUP]));
+		});
+		globalThis.fetch = mockFetch(async () => parked);
+		let commits = 0;
+		const onRender = (): void => {
+			commits += 1;
+		};
+		const view = render(
+			<Profiler id="recovery-restore-dialog" onRender={onRender}>
+				<RecoveryRestoreDialog open onClose={() => {}} recovery={makeRecovery()} />
+			</Profiler>,
+		);
+		await waitFor(() => expect(bodyText()).toContain(COPY.loading));
+
+		// Close before the answer lands; the dialog renders nothing while shut.
+		await act(async () => {
+			view.rerender(
+				<Profiler id="recovery-restore-dialog" onRender={onRender}>
+					<RecoveryRestoreDialog open={false} onClose={() => {}} recovery={makeRecovery()} />
+				</Profiler>,
+			);
+		});
+		const commitsAtClose = commits;
+
+		// The answer lands on the CLOSED dialog. It must be discarded: the
+		// invalidated load returns before writing the rows or the phase —
+		// no commit.
+		await act(async () => {
+			releaseList();
+			await parked;
+		});
+		expect(commits).toBe(commitsAtClose);
+
+		// The reopen never paints a stale body either: against a fetch that
+		// never answers, its first CONTENT frame is the loading line. The
+		// frames are read from EACH record's addedNodes (not from
+		// body.textContent at delivery time): both of the reopen's renders
+		// flush inside one act, so a delivery-time body read only ever sees
+		// the last frame.
+		const frames: string[] = [];
+		const observer = new MutationObserver((records) => {
+			for (const record of records) {
+				for (const node of record.addedNodes) {
+					const text = (node as HTMLElement).textContent ?? "";
+					if (text !== "" && (frames.length === 0 || frames[frames.length - 1] !== text)) frames.push(text);
+				}
+			}
+		});
+		observer.observe(document.body, { childList: true, subtree: true });
+		const neverAnswers = new Promise<Response>(() => {});
+		await act(async () => {
+			globalThis.fetch = mockFetch(async () => neverAnswers);
+			view.rerender(
+				<Profiler id="recovery-restore-dialog" onRender={onRender}>
+					<RecoveryRestoreDialog open onClose={() => {}} recovery={makeRecovery()} />
+				</Profiler>,
+			);
+		});
+		observer.disconnect();
+
+		expect(frames.length).toBeGreaterThan(0);
+		expect(frames[0]).toContain(COPY.loading);
+		expect(frames[0]).not.toContain(dateOf(UPDATE_POINT));
 		expect(view.queryAllByRole("radio")).toHaveLength(0);
 	});
 });

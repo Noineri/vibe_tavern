@@ -117,7 +117,7 @@ function Probe() {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-/** Wire-shaped status body exactly as recovery-app.ts serves it (SU-11/B3 shape). */
+/** Wire-shaped status body exactly as recovery-app.ts serves it (SU-12/A1 shape). */
 const VALID_STATUS = {
 	ok: false,
 	recovery: {
@@ -125,6 +125,8 @@ const VALID_STATUS = {
 			stage: "restore-point",
 			storageUpdate: "refused",
 			storeOpened: false,
+			storeReady: false,
+			restoreAtThisStart: null,
 			restorePointPath: null,
 			reason: "the restore point could not be written: ENOSPC",
 			errorName: "StartupRefusedError",

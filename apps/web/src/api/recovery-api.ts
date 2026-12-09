@@ -24,9 +24,35 @@
  * never trusted.
  */
 
-import { RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema } from "@vibe-tavern/api-contracts";
+import {
+	RECOVERY_TOKEN_HEADER,
+	recoveryRestoreRequestSchema,
+	recoveryStartupFailureSchema,
+	type RecoveryStartupFailure,
+} from "@vibe-tavern/api-contracts";
 import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
 import { apiFetch } from "./client.js";
+
+/**
+ * SU-12/B item 1: the two DECLARATIONS of the failure's wire shape — the
+ * schema's inferred type (`RecoveryStartupFailure`, the runtime guard's
+ * law) and the contract interface (`RecoveryStatusResponse["recovery"]["failure"]`,
+ * what `@vibe-tavern/api` promises) — are tied together at compile time:
+ * each must extend the other. Today only a server test would see a drift
+ * between them (the guard would then refuse every real status and the
+ * screen would fall back to its generic error for EVERY user); with this
+ * line a field added to one declaration and not the other is a type error
+ * at the next `bun run typecheck`, naming this constant. Assigned to `true`:
+ * the conditional type resolves to `true` only when each side extends the
+ * other — assigning `true` to a `false`-resolving check does not compile.
+ */
+type FailureShapeDeclarationsTied =
+	RecoveryStartupFailure extends RecoveryStatusResponse["recovery"]["failure"]
+		? RecoveryStatusResponse["recovery"]["failure"] extends RecoveryStartupFailure
+			? true
+			: false
+		: false;
+const FAILURE_SHAPE_DECLARATIONS_TIED: FailureShapeDeclarationsTied = true;
 
 export type RecoveryStatusResult =
 	| { readonly kind: "recovery"; readonly status: RecoveryStatusResponse }
@@ -76,12 +102,19 @@ export interface RecoveryRestoreRefusalFacts {
 }
 
 /**
- * Runtime guard over the status contract's fields the screen reads: the
- * failure's stage / storageUpdate / storeOpened / cause / reason / errorName,
+ * Runtime guard over the status contract's fields the screen reads:
  * appVersion (string or null), bootStartedAt, the action token, and
  * lastRestore (null, or an object with status, finishedAt and reason).
- * Field-by-field, never a blind cast — a status this build cannot trust must
- * fall back to the generic error, not paint half a screen.
+ * The failure's shape is NOT a hand-kept list — it is validated by the ONE
+ * wire schema (`recoveryStartupFailureSchema`, @vibe-tavern/api-contracts:
+ * strict, so an unknown key refuses; SU-12/B item 1). A second hand-written
+ * list of the same fields is a defect from copy #2 (AGENTS.md §3) and is
+ * exactly how `restorePointPath` came to be missed once — the dialog splits
+ * it the moment the screen mounts, so a value of another type would throw
+ * during the render and unmount the whole screen. The hand-written checks
+ * stay for what the schema does not cover. Field-by-field, never a blind
+ * cast — a status this build cannot trust must fall back to the generic
+ * error, not paint half a screen.
  */
 export function isRecoveryStatusResponse(value: unknown): value is RecoveryStatusResponse {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -90,30 +123,10 @@ export function isRecoveryStatusResponse(value: unknown): value is RecoveryStatu
 	const recovery: unknown = candidate.recovery;
 	if (typeof recovery !== "object" || recovery === null || Array.isArray(recovery)) return false;
 	const info = recovery as Partial<RecoveryStatusResponse["recovery"]>;
-	const failure: unknown = info.failure;
-	if (typeof failure !== "object" || failure === null || Array.isArray(failure)) return false;
-	const fields = failure as Record<string, unknown>;
-	if (fields["stage"] !== "restore-point" && fields["stage"] !== "boot") return false;
-	if (
-		fields["storageUpdate"] !== "not-reached" &&
-		fields["storageUpdate"] !== "refused" &&
-		fields["storageUpdate"] !== "approved" &&
-		fields["storageUpdate"] !== "not-needed"
-	) {
-		return false;
-	}
-	if (typeof fields["storeOpened"] !== "boolean") return false;
-	if (
-		fields["cause"] !== "disk_full" &&
-		fields["cause"] !== "access_denied" &&
-		fields["cause"] !== "file_locked" &&
-		fields["cause"] !== "database_damaged" &&
-		fields["cause"] !== "unknown"
-	) {
-		return false;
-	}
-	if (typeof fields["reason"] !== "string") return false;
-	if (typeof fields["errorName"] !== "string") return false;
+	// The failure object: the schema's verdict is the whole check — stage,
+	// storageUpdate, storeOpened, storeReady, restorePointPath,
+	// restoreAtThisStart, reason, errorName, cause, and no unknown key.
+	if (!recoveryStartupFailureSchema.safeParse(info.failure).success) return false;
 	if (typeof info.appVersion !== "string" && info.appVersion !== null) return false;
 	if (typeof info.bootStartedAt !== "string") return false;
 	if (typeof info.actionToken !== "string") return false;
@@ -248,12 +261,16 @@ export async function fetchRecoveryBackups(): Promise<RecoveryBackupsResult> {
  * RECOVERY_TOKEN_HEADER; the name rides the contract's request schema
  * (`recoveryRestoreRequestSchema`) — a name the schema refuses never leaves
  * the dialog (the refusal answers before any fetch). On 200 the staging
- * completed and the server schedules its own exit (`kind: "staged"`);
- * otherwise the refusal carries the server's `error.message` (null when the
- * body has none), the HTTP status (null when no answer came), the stable
- * code from `error.details.reason` and the named cause from
- * `error.details.cause` (SU-11/P B2 — each null when the body carries no
- * non-empty string there). The dialog maps the facts to one plain sentence
+ * completed and the server schedules its own exit (`kind: "staged"`); so is
+ * the 409 whose `error.details.reason` is `exit_scheduled` (SU-12/B item 1):
+ * the staging succeeded, the exit after it is pending and only the answer
+ * was lost — the outcome is exactly "a restore is staged and the
+ * application is closing". Every other conflict and every other failure is
+ * a refusal carrying the server's `error.message` (null when the body has
+ * none), the HTTP status (null when no answer came), the stable code from
+ * `error.details.reason` and the named cause from `error.details.cause`
+ * (SU-11/P B2 — each null when the body carries no non-empty string there).
+ * The dialog maps the facts to one plain sentence
  * (`recovery-restore-failure-key.ts`) and keeps the message for the
  * developer's bug report.
  */
@@ -284,6 +301,10 @@ export async function stageRecoveryRestore(token: string, name: string): Promise
 	const reason = details?.["reason"];
 	const cause = details?.["cause"];
 	const extractedDetail = details?.["detail"];
+	// The staged-restore exit pending (SU-12/B item 1): a refusal's SHAPE, but
+	// the outcome of a success — answered as `staged` so the dialog shows the
+	// same unclosable "the app is about to close" end state as after a 200.
+	if (response.status === 409 && reason === "exit_scheduled") return { kind: "staged" };
 	return {
 		kind: "refused",
 		message: typeof message === "string" && message !== "" ? message : null,
