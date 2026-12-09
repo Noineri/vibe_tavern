@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { CHAT_MODE, PROVIDER_AUTH_KIND, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { CHAT_MODE, type GenerationMode, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { postWarmingLease } from "../api/chat-warming-lease-api.js";
+import { isOfficialOpenRouterChatRoute } from "../components/modals/provider-profile-to-form.js";
 import { isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../lib/openrouter-warming-limits.js";
 import { randomUUID } from "../lib/uuid.js";
 import { useChatWarmingPreference } from "./chat-quota-model.js";
@@ -14,7 +15,8 @@ import { useProviderDataStore } from "../stores/provider-data-store.js";
  * server lease machinery (ORR-63) has been waiting for. The hook is
  * invisible: no UI, no locale keys. It renews the short lease for the
  * currently open, visible RP chat ONLY while the saved warming preference
- * for the active model is ON; every other state stops renewal. Live warming
+ * for the active model is ON and the profile is an official OpenRouter
+ * chat route; every other state stops renewal. Live warming
  * stays fail-closed server-side — a lapsed lease simply means no warming.
  *
  * Timing against the server contract: the server admits issuedAt within the
@@ -40,26 +42,40 @@ interface WarmingLeaseFacts {
   readonly snapshotChatId: string | null;
   readonly mode: string | null;
   readonly branchId: string | null;
-  readonly usesPlan: boolean;
   readonly profileId: string | null;
   readonly model: string;
+  readonly endpoint: string;
+  readonly providerPreset: string;
+  readonly generationMode: GenerationMode | undefined;
+  readonly authorization: { authKind: string } | null | undefined;
   readonly preference: OpenRouterModelPreference | undefined;
 }
 
 /**
  * The single eligibility derivation (one data source): the lease renews
  * only when every fact holds — the chat-store chat agrees with the snapshot
- * chat, the chat is an RP chat, the snapshot branch, the active non-plan
- * provider profile, and its default model are all known, and the saved
- * warming preference for that model is ON with valid limits and a saved
- * route. The expiry-warning toggle alone never appears here, so it can
- * never produce a lease. Any missing fact yields null: send nothing.
+ * chat, the chat is an RP chat, the snapshot branch, the active provider
+ * profile, and its default model are all known, the profile IS an official
+ * OpenRouter chat route, and the saved warming preference for that model
+ * is ON with valid limits and a saved route. The preference alone is not
+ * the gate: the update path preserves dormant openRouterModelPreferencesJson
+ * across PATCHes that only retarget endpoint/preset/mode, and the client
+ * projection carries those prefs verbatim — so a saved ON can outlive its
+ * binding. The same helper the save path uses decides the effective route.
+ * The expiry-warning toggle alone never appears here, so it can never
+ * produce a lease. Any missing fact yields null: send nothing.
  */
 export function selectWarmingLeaseScope(facts: WarmingLeaseFacts): WarmingLeaseScope | null {
   if (!facts.chatId || !facts.snapshotChatId || facts.chatId !== facts.snapshotChatId) return null;
   if (facts.mode !== CHAT_MODE.rp) return null;
   if (!facts.branchId) return null;
-  if (facts.usesPlan || !facts.profileId || !facts.model) return null;
+  if (!facts.profileId || !facts.model) return null;
+  if (!isOfficialOpenRouterChatRoute({
+    endpoint: facts.endpoint,
+    providerPreset: facts.providerPreset,
+    generationMode: facts.generationMode,
+    authorization: facts.authorization,
+  })) return null;
   const preference = facts.preference;
   if (preference?.warmingEnabled !== true) return null;
   // The route crosses the wire verbatim — the server admits only an exact
@@ -91,9 +107,12 @@ export function readWarmingLeaseScope(): WarmingLeaseScope | null {
     snapshotChatId: snapshot.activeChat?.id ?? null,
     mode: snapshot.activeChat?.mode ?? null,
     branchId: snapshot.activeBranch?.id ?? null,
-    usesPlan: profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan,
     profileId: profile?.id ?? null,
     model: profile?.defaultModel ?? "",
+    endpoint: profile?.endpoint ?? "",
+    providerPreset: profile?.providerPreset ?? "",
+    generationMode: profile?.generationMode,
+    authorization: profile?.authorization,
     preference: profile?.defaultModel ? profile.openRouterModelPreferences?.[profile.defaultModel] : undefined,
   });
 }
@@ -111,9 +130,12 @@ export function useWarmingLeaseScope(): WarmingLeaseScope | null {
     snapshotChatId,
     mode,
     branchId,
-    usesPlan: profile?.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan,
     profileId: profile?.id ?? null,
     model: profile?.defaultModel ?? "",
+    endpoint: profile?.endpoint ?? "",
+    providerPreset: profile?.providerPreset ?? "",
+    generationMode: profile?.generationMode,
+    authorization: profile?.authorization,
     preference,
   });
 }
@@ -127,6 +149,13 @@ export interface WarmingLeaseOptions {
    *  re-reads the live document visibility before each POST, so the
    *  override cannot bypass it outside tests. */
   readonly visibleOverride?: boolean;
+}
+
+/** Scope-identity comparison for the renewal loop: the loop owns exactly
+ *  the chat/branch/profile/model/route its effect captured. */
+function sameWarmingLeaseScope(a: WarmingLeaseScope, b: WarmingLeaseScope): boolean {
+  return a.chatId === b.chatId && a.branchId === b.branchId && a.profileId === b.profileId
+    && a.model === b.model && a.route === b.route;
 }
 
 /**
@@ -173,13 +202,18 @@ export function useWarmingLease(options?: WarmingLeaseOptions): void {
   const [clientId] = useState(() => randomUUID());
   useEffect(() => {
     if (!chatId || !branchId || !profileId || !model || !route || !visible) return;
+    // The identity this effect captured. A queued renew firing after a
+    // scope change but before this cleanup runs must observe the change:
+    // the old loop sends nothing, and the new eligible effect owns its
+    // own immediate first POST.
+    const owned: WarmingLeaseScope = { chatId, branchId, profileId, model, route };
     const renew = (): void => {
       // Re-read everything the POST depends on: the exact scope (a chat
       // switch between render and tick must never renew the switched-away
       // chat) and the live document visibility (a tick queued before a
       // minimize must not post). Any miss sends nothing.
       const fresh = readWarmingLeaseScope();
-      if (!fresh || !clock.visible()) return;
+      if (!fresh || !sameWarmingLeaseScope(fresh, owned) || !clock.visible()) return;
       const issuedAt = clock.now();
       void postWarmingLease(fresh.chatId, {
         clientId,

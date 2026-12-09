@@ -14,10 +14,11 @@
  * Harness: fake clock + fake visibility (visibleOverride), real stores
  * re-seeded per test, fetch stubbed — the cache-expiry hook test style.
  * Chat/Sidechat tab switches never reach the lease (same open RP chat),
- * and the LAN case hides native randomUUID to prove the uuid fallback
- * keeps mount alive. Quiescence probes are short sleeps under the 200 ms
- * R5 budget at a 25 ms renewal tick, so a silent stub pins that no timer
- * is scheduled.
+ * the LAN case hides native randomUUID to prove the uuid fallback
+ * keeps mount alive, and the retarget cases prove the effective-route
+ * gate: dormant saved prefs on a non-OpenRouter binding lease nothing.
+ * Quiescence probes are short sleeps under the 200 ms R5 budget at a
+ * 25 ms renewal tick, so a silent stub pins that no timer is scheduled.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { brandId, PROVIDER_AUTH_KIND, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
@@ -38,6 +39,7 @@ const { useSidechatMobileStore } = await import("../stores/sidechat-mobile-store
 
 const originalFetch = globalThis.fetch;
 const originalRandomUUID = crypto.randomUUID;
+const originalSetInterval = globalThis.setInterval;
 const chatState = useChatStore.getState();
 const snapshotState = useSnapshotStore.getState();
 const providerState = useProviderDataStore.getState();
@@ -60,6 +62,7 @@ function restore() {
   fetchThrows = false;
   clearMobileToken();
   Object.defineProperty(crypto, "randomUUID", { value: originalRandomUUID, configurable: true });
+  globalThis.setInterval = originalSetInterval;
   globalThis.fetch = originalFetch;
   useChatStore.setState(chatState, true);
   useSnapshotStore.setState(snapshotState, true);
@@ -276,6 +279,55 @@ describe("useWarmingLease", () => {
       expect(issued[index]).toBeGreaterThan(issued[index - 1]!);
     }
   });
+  test("retargeting the binding stops an already running lease with prefs intact", async () => {
+    seedStores();
+    render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    act(() => {
+      // PATCH-independent preserve path: only the binding moves, the
+      // saved preference (and its limits/route) stays byte-identical.
+      useProviderDataStore.getState().setProfiles([eligibleProfile({
+        endpoint: "https://api.example.invalid/v1",
+        providerPreset: "openaiCompat",
+      })]);
+    });
+    const count = posted.length;
+    await settle(120);
+    expect(posted).toHaveLength(count);
+    expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model).toEqual({
+      routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30",
+    });
+  });
+  test("a queued renew from a superseded identity sends nothing; the new effect owns the first POST", async () => {
+    seedStores();
+    const seen: Array<{ callback: () => void; ms: number }> = [];
+    globalThis.setInterval = ((callback: () => void, ms?: number) => {
+      seen.push({ callback, ms: ms ?? 0 });
+      return originalSetInterval(callback, ms);
+    }) as typeof setInterval;
+    try {
+      render(<Harness visible box={box()} />);
+      await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+      const owned = seen.filter((entry) => entry.ms === 25);
+      expect(owned.length).toBeGreaterThan(0);
+      const staleRenew = owned[owned.length - 1]!.callback;
+      const count = posted.length;
+      // Scope change WITHOUT flushing effects: React has scheduled the
+      // re-render but passive cleanup has not run, so the old timer is
+      // still queued when its callback fires.
+      useChatStore.setState({ activeChatId: brandId<ChatId>("chat-2") });
+      useSnapshotStore.setState({
+        activeChat: wireChat({ id: brandId<ChatId>("chat-2"), activeBranchId: brandId<ChatBranchId>("b2") }),
+        activeBranch: wireBranch({ id: brandId<ChatBranchId>("b2"), chatId: brandId<ChatId>("chat-2") }),
+      });
+      staleRenew();
+      expect(posted).toHaveLength(count);
+      // The new eligible effect owns its own immediate first POST.
+      await waitFor(() => expect(posted.some((entry) => entry.url.includes("/api/chats/chat-2/"))).toBe(true));
+    } finally {
+      globalThis.setInterval = originalSetInterval;
+    }
+  });
   test("a queued tick after the document flips but before cleanup cannot post", async () => {
     seedStores();
     const clockBox = box();
@@ -384,6 +436,8 @@ describe("useWarmingLease", () => {
       { name: "warming off", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: false } } }) }) },
       { name: "missing limits", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: true } } }) }) },
       { name: "missing route", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } } }) }) },
+      { name: "retargeted endpoint with dormant prefs", seed: () => seedStores({ profile: eligibleProfile({ endpoint: "https://api.example.invalid/v1", providerPreset: "openaiCompat" }) }) },
+      { name: "completion mode with dormant prefs", seed: () => seedStores({ profile: eligibleProfile({ generationMode: "completion" }) }) },
       { name: "warning only", seed: () => seedStores({ profile: warningOnly }) },
     ];
     for (const entry of cases) {
