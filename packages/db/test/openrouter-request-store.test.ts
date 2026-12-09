@@ -1,5 +1,12 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { drizzle } from 'drizzle-orm/bun-sqlite';
+import { migrate } from 'drizzle-orm/bun-sqlite/migrator';
+import { buildJournalCutFolder } from './migration-journal-cut.js';
 import { createDb, type AppDb } from '../src/db-connection.js';
 import { characters, chats, chatBranches } from '../src/db-schema.js';
 import { OpenRouterRequestStore } from '../src/stores/openrouter-request-store.js';
@@ -23,6 +30,19 @@ beforeAll(async () => {
 function dispatch(requestId: string, chatId: string | null, sentAt = today, freeAttempt = true) {
   return store.dispatch({ requestId, providerProfileId: 'profile', keyRevision: 'revision', chatId, branchId: chatId, purpose: 'chat', sentAt, freeAttempt });
 }
+
+test('upgrades outbound-stamped history without promoting it to cache proof', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vt-cache-upgrade-'));
+  const path = join(root, 'history.db');
+  const folder = await buildJournalCutFolder('0148_fluffy_devos');
+  const client = new Database(path);
+  migrate(drizzle(client), { migrationsFolder: folder });
+  client.run("INSERT INTO openrouter_requests (request_id, provider_profile_id, key_revision, purpose, sent_at, free_attempt, cache_policy, cache_request_ttl, cache_prefix_identity, cache_route_tag, cache_model, cache_write_tokens, first_response_at, cost) VALUES ('old', 'profile', 'key', 'chat', '2026-01-01T00:00:00.000Z', 0, 'claude', '5m', 'prefix', 'route', 'model', 2048, 42, '0.02')");
+  client.close();
+  const upgraded = await createDb(path);
+  expect(new OpenRouterRequestStore(upgraded).get('old')).toMatchObject({ cacheEventAt: null, firstResponseAt: 42, cacheWriteTokens: 2048, cost: '0.02' });
+  upgraded.$client.close();
+});
 
 describe('OpenRouterRequestStore', () => {
   test('settles exact charges idempotently without merging distinct attempts', () => {
@@ -60,7 +80,7 @@ describe('OpenRouterRequestStore', () => {
       dispatch(`${chat}-old`, chat, yesterday);
       dispatch(`${chat}-paid`, chat, today, false);
       dispatch(`${chat}-free`, chat);
-      store.settle(`${chat}-free`, { generationId: `${chat}-generation`, cost: '3', provider: 'vendor', cachePolicy: 'claude', cacheRequestTtl: '5m', cachePrefixIdentity: 'sensitive-prefix', cacheRouteTag: 'route', cacheModel: 'model' });
+      store.settle(`${chat}-free`, { generationId: `${chat}-generation`, cost: '3', provider: 'vendor', cachePolicy: 'claude', cacheRequestTtl: '5m', cachePrefixIdentity: 'sensitive-prefix', cacheRouteTag: 'route', cacheModel: 'model', cacheEventAt: now.getTime() });
     }
     dispatch('anonymous', null);
     db.delete(chats).where(eq(chats.id, 'direct')).run();
@@ -79,6 +99,7 @@ describe('OpenRouterRequestStore', () => {
       expect(row?.cachePrefixIdentity).toBeNull();
       expect(row?.cacheRouteTag).toBeNull();
       expect(row?.cacheModel).toBeNull();
+      expect(row?.cacheEventAt).toBeNull();
     }
     expect(store.get('anonymous')).not.toBeNull();
     expect(store.countFreeAttempts('profile', 'revision', today.slice(0, 10))).toBe(6);

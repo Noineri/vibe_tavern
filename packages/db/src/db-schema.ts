@@ -2551,6 +2551,7 @@ export const openRouterRequests = sqliteTable('openrouter_requests', {
   cachePrefixIdentity: text('cache_prefix_identity'),
   cacheRouteTag: text('cache_route_tag'),
   cacheModel: text('cache_model'),
+  cacheEventAt: integer('cache_event_at'),
   firstResponseAt: integer('first_response_at'),
   pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
 }, (table) => ({
