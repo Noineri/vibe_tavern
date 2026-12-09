@@ -21,6 +21,7 @@ import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
 import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
+import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-service.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
 import { FeatureRegistry } from "../shared/feature-registry.js";
 import { MobileAccessService } from "../domain/mobile-access/mobile-access-service.js";
@@ -360,6 +361,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync.advanceByClock(chatId, branchId),
 	);
 	const openRouterRequests = new OpenRouterRequestStore(stores.db);
+	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events);
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
 		sessionRuntime.chatApp,
@@ -371,7 +373,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		composeForwardStateWait(objectiveService, trackerService),
 		new RegexHookService(stores).createHooks(),
 		undefined,
-		new OpenRouterMetering(openRouterRequests, events),
+		openRouterMetering,
 	);
 
 	// Feature registry — features subscribe to events and mount routes
@@ -454,6 +456,11 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		providerOAuthApi,
 		endpointsMirror,
 	);
+
+	// Construction only: ORR-63/66 will supply authenticated visible-chat leases.
+	const openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile);
+	runtime.chat.bindOpenRouterWarm(openRouterWarm);
+	addRuntimeTeardown(() => openRouterWarm.dispose());
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });

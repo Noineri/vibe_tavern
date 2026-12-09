@@ -1,0 +1,334 @@
+import { afterAll, beforeEach, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
+import { COAUTHOR_TRANSPORT, type AgentRunOwner, type OpenRouterKeySpendLimit } from "@vibe-tavern/domain";
+import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
+import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
+import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
+import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
+import { OPENROUTER_ENDPOINTS_REFRESH, OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
+import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import type { OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
+import { testFetch } from "./test-fetch-seam.js";
+
+const originalMirror = getOpenRouterEndpointsMirror();
+beforeEach(() => setOpenRouterEndpointsMirror(originalMirror));
+afterAll(() => setOpenRouterEndpointsMirror(originalMirror));
+
+const MODEL = "anthropic/claude-sonnet-5";
+const ROUTE = "anthropic";
+const CHAT = "chat";
+const BRANCH = "branch";
+const ENDPOINT = "https://openrouter.ai/api/v1";
+const TIER = "default";
+const BASE = Date.parse("2040-01-01T00:00:00Z");
+const PREFIX = '[{"role":"system","content":"first line\\nsecond line"},{"content":"history","role":"assistant"}]';
+const CATALOG = { data: { id: MODEL, endpoints: [{ tag: ROUTE, provider_name: "Anthropic", service_tier: null, supports_implicit_caching: false,
+  pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.0000003", input_cache_write: "0.00000375", request: "0.00001" } }] } };
+const CACHE = { cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "digest", cacheRouteTag: ROUTE } as const;
+
+class Clock {
+  private time = BASE;
+  private readonly jobs = new Map<number, { at: number; run: () => void | Promise<void> }>();
+  private nextJob = 0;
+  now = () => this.time;
+  schedule(at: number, run: () => void | Promise<void>): () => void {
+    const id = this.nextJob++;
+    this.jobs.set(id, { at, run });
+    return () => { this.jobs.delete(id); };
+  }
+  jump(elapsed: number): Promise<void[]> {
+    this.time = BASE + elapsed;
+    const callbacks: Promise<void>[] = [];
+    for (const [id, job] of [...this.jobs]) {
+      if (job.at <= this.time && this.jobs.delete(id)) callbacks.push(Promise.resolve(job.run()));
+    }
+    return Promise.all(callbacks);
+  }
+}
+
+function reply(id: string, { cost = "0.008", read = 30_000, write = 0, provider = "Anthropic", tier = TIER } = {}) {
+  return Response.json({ id, provider, service_tier: tier, choices: [{ finish_reason: "length", message: { role: "assistant", content: "." } }],
+    usage: { prompt_tokens: 30_002, completion_tokens: 1, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write }, cost } });
+}
+
+async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", echo = "Anthropic" } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "vt-openrouter-warm-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const timestamp = new Date(BASE).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: CHAT, characterId: "character", activeBranchId: BRANCH, title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: BRANCH, chatId: CHAT, label: "Branch", createdAt: timestamp }).run();
+  const profile = await stores.providers.create({ name: "Warm", providerPreset: "openrouter", endpoint: ENDPOINT, apiKey: "fixture", defaultModel: MODEL, proxyMode: "direct",
+    openRouterModelPreferences: { [MODEL]: { routeTag: ROUTE, cache: { enabled: true, ttl: "5m" }, warmingEnabled: true, warmingLimitUsd: limitUsd, warmingLimitMinutes: limitMinutes } } });
+  if (!profile.keyRevision) throw new Error("Missing fixture credential revision");
+  const attempt = { chatId: CHAT, branchId: BRANCH, providerProfileId: profile.id, keyRevision: profile.keyRevision, model: MODEL, freeAttempt: false };
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  const clock = new Clock();
+  const registry = new AgentRunRegistry<AgentRunOwner>({ nowMs: clock.now });
+  const candidate: OpenRouterPreparedWarmCandidate = {
+    prefixIdentity: "digest", prefixBytes: PREFIX, boundary: 1, routeTag: ROUTE, serviceTier: TIER, limitUsd, limitMinutes,
+    settings: { model: MODEL, cache_control: { type: "ephemeral" }, temperature: 0.25, provider: { only: [ROUTE], allow_fallbacks: false }, service_tier: TIER },
+  };
+  const sends: Array<{ body: string; signal?: AbortSignal | null }> = [];
+  const refreshes: number[] = [];
+  let keySpendLimit: OpenRouterKeySpendLimit | null = null;
+  let handle = (n: number, _signal?: AbortSignal | null): Response | Promise<Response> => reply(`warm-${n}`);
+  let refreshParked: { started: () => void; done: Promise<void> } | undefined;
+  const makeService = () => {
+    const service = new OpenRouterCacheWarmService({
+      meter, clock, resolveCurrent: async () => ({ profile, keySpendLimit }),
+      refresh: async () => {
+        refreshes.push(clock.now());
+        if (refreshParked) {
+          refreshParked.started();
+          await refreshParked.done;
+        }
+        return { [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
+          snapshot: { lastSuccessAt: new Date(clock.now()).toISOString(), catalog: parseOpenRouterEndpoints(CATALOG) } };
+      },
+      resolveFetch: async () => testFetch((url, init) => {
+        expect(url).toBe(`${ENDPOINT}/chat/completions`);
+        expect(init?.redirect).toBe("error");
+        sends.push({ body: String(init?.body), signal: init?.signal });
+        return handle(sends.length, init?.signal);
+      }),
+      ...(prove ? { prove: () => ({ billingAuthScheme: "openrouter", priceBasis: "openrouter-usd-billing-token", hasReasoning: false,
+        reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }) } : {}),
+    });
+    service.bindForegroundRuns(registry);
+    return service;
+  };
+  const service = makeService();
+  const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${CHAT}`, { kind: "chat", chatId: CHAT, mode: "rp" }, async function* () {
+    const join = service.waitForWarm(CHAT);
+    if (join) await join;
+    await run();
+  }, { kind: "rp", title: "Fixture" }).done;
+  await foreground(() => meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate })({
+    ...CACHE, sentAt: clock.now(), generationId: "foreground", provider: echo, serviceTier: TIER, cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
+  }));
+  const lease = (id = "phone", branch = BRANCH) => service.setVisible(CHAT, branch, id, true);
+  const reachFirst = async () => { await clock.jump(275_000); lease(); return clock.jump(280_000); };
+  const keepVisible = async (last: number, target: number) => {
+    for (let t = last + 25_000; t < target; t += 25_000) { await clock.jump(t); lease(); }
+    await clock.jump(target);
+  };
+  const quota = async () => {
+    const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests });
+    return (await app.request(`/api/chats/${CHAT}/quota`)).json();
+  };
+  return { root, profile, meter, service, foreground, lease, clock, reachFirst, keepVisible, quota, refreshes, sends, makeService,
+    warmRows: () => requests.listByChat(CHAT).filter((row) => row.purpose === "warm"),
+    transport: (fn: typeof handle) => { handle = fn; },
+    quotaLimit: (limit: OpenRouterKeySpendLimit) => { keySpendLimit = limit; },
+    parkRefresh: (done: Promise<void>) => {
+      const started = Promise.withResolvers<void>();
+      refreshParked = { started: started.resolve, done };
+      return started.promise;
+    },
+  };
+}
+
+test("coalesces devices, preserves the prepared prefix on wire, and settles a sliding Quota fact once", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  h.transport(() => { sent.resolve(); return parked.promise; });
+  await h.clock.jump(275_000);
+  h.lease(); h.lease("desktop");
+  expect(h.sends).toHaveLength(0);
+  expect(h.refreshes).toHaveLength(0);
+  const run = h.clock.jump(280_000);
+  await sent.promise;
+  h.lease(); h.lease("desktop");
+  expect(h.warmRows()).toHaveLength(1);
+  expect(h.warmRows()[0]?.cost).toBeNull();
+  expect(h.refreshes).toHaveLength(1);
+  expect(h.sends).toHaveLength(1);
+  expect(h.sends[0]?.body).toContain(`"messages":${PREFIX.slice(0, -1)},{"role":"user","content":"."}]`);
+  expect(JSON.parse(h.sends[0]!.body)).toMatchObject({ model: MODEL, max_tokens: 1, stream: false, temperature: 0.25, cache_control: { type: "ephemeral" },
+    provider: { only: [ROUTE], allow_fallbacks: false, max_price: { prompt: "3", completion: "15", request: "0.00001" } }, service_tier: TIER });
+  parked.resolve(reply("warm-1"));
+  await run;
+  expect(h.warmRows()[0]).toMatchObject({ generationId: "warm-1", cost: "0.008", cachePrefixIdentity: "digest", provider: "Anthropic", endpointTag: null });
+  expect(await h.quota()).toMatchObject({ lastReply: { generationId: "foreground" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.008" } },
+    cacheEstimate: { warmUntil: new Date(BASE + 580_000).toISOString(), provenance: { sentAt: new Date(BASE).toISOString() } } });
+});
+
+test("actual charge replaces the reservation; later reads never reset the original episode spend or time", async () => {
+  const money = await setup();
+  await money.reachFirst();
+  await money.keepVisible(275_000, 560_000);
+  expect(money.warmRows().map((row) => row.cost)).toEqual(["0.008", "0.008"]);
+  await money.keepVisible(550_000, 840_000);
+  expect(money.refreshes).toHaveLength(3);
+  expect(money.sends).toHaveLength(2);
+
+  const duration = await setup({ limitMinutes: "8" });
+  await duration.reachFirst();
+  await duration.keepVisible(275_000, 560_000);
+  expect(duration.sends).toHaveLength(1);
+});
+
+test.each([
+  ["miss", () => reply("bad", { read: 0, write: 30_000 }), "0.008"],
+  ["mismatched echo", () => reply("bad", { provider: "Another provider" }), "0.008"],
+  ["unconfirmed price", () => reply("bad", { cost: "unknown" }), null],
+  ["capacity", () => new Response(null, { status: 503 }), "0"],
+] as const)("%s stops and retains the observed cost without stamping a refresh", async (_kind, response, cost) => {
+  const h = await setup();
+  h.transport(response);
+  await h.reachFirst();
+  const [row] = h.warmRows();
+  expect(row).toMatchObject({ cost, cachePrefixIdentity: null });
+  await h.keepVisible(275_000, 620_000);
+  expect(h.sends).toHaveLength(1);
+  expect(h.refreshes).toHaveLength(1);
+  expect(await h.quota()).toMatchObject({ cacheEstimate: { warmUntil: new Date(BASE + 300_000).toISOString() } });
+});
+
+test("known key exhaustion, missing native proof, and a mismatched foreground echo deny without a paid send", async () => {
+  const capped = await setup();
+  capped.quotaLimit({ state: "limited", remainingUsd: "0", limitUsd: "1", reset: null });
+  await capped.reachFirst();
+  const unproven = await setup({ prove: false });
+  await unproven.reachFirst();
+  const mismatch = await setup({ echo: "Not Anthropic" });
+  await mismatch.reachFirst();
+  for (const h of [capped, unproven, mismatch]) {
+    expect(h.refreshes).toHaveLength(1);
+    expect(h.sends).toHaveLength(0);
+    expect(h.warmRows()).toEqual([]);
+  }
+});
+
+test("no lease, wrong branch, missed expiry, and process restart never backfill a warm", async () => {
+  const h = await setup();
+  await h.clock.jump(275_000);
+  h.lease("wrong", "other-branch");
+  await h.clock.jump(280_000);
+  expect(h.refreshes).toHaveLength(0);
+  await h.clock.jump(298_000);
+  h.lease();
+  await h.clock.jump(299_000);
+  expect(h.refreshes).toHaveLength(0);
+  h.service.dispose();
+  const restarted = h.makeService();
+  restarted.setVisible(CHAT, BRANCH, "desktop", true);
+  await h.clock.jump(301_000);
+  expect(h.sends).toHaveLength(0);
+  expect(h.refreshes).toHaveLength(0);
+});
+
+test("the server-granted lease expires without another client's refresh keeping it alive", async () => {
+  const h = await setup();
+  await h.clock.jump(245_000);
+  h.lease();
+  await h.clock.jump(275_000);
+  h.lease("new-device");
+  await h.clock.jump(280_000);
+  expect(h.refreshes).toEqual([]);
+  expect(h.warmRows()).toEqual([]);
+});
+
+test("foreground takes the run gate during refresh without waiting for or sending a warm", async () => {
+  const h = await setup();
+  await h.clock.jump(275_000);
+  h.lease();
+  const refresh = Promise.withResolvers<void>();
+  const refreshing = h.parkRefresh(refresh.promise);
+  const run = h.clock.jump(280_000);
+  await refreshing;
+  expect(h.refreshes).toHaveLength(1);
+  let didRun = false;
+  await h.foreground(() => { didRun = true; });
+  expect(didRun).toBe(true);
+  refresh.resolve();
+  await run;
+  expect(h.sends).toHaveLength(0);
+  expect(h.warmRows()).toHaveLength(0);
+});
+
+test.each([false, true])("foreground aborts and joins an in-flight warm only until its original time bound (stuck: %s)", async (stuck) => {
+  const h = await setup();
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  h.transport(() => { sent.resolve(); return parked.promise; });
+  await h.clock.jump(275_000);
+  h.lease();
+  const run = h.clock.jump(280_000);
+  await sent.promise;
+  let foregroundRan = false;
+  const foreground = h.foreground(() => { foregroundRan = true; });
+  expect(h.sends[0]?.signal?.aborted).toBe(true);
+  expect(foregroundRan).toBe(false);
+  if (stuck) {
+    await h.clock.jump(285_000);
+    await foreground;
+    expect(foregroundRan).toBe(true);
+    parked.resolve(reply("late-charge"));
+  } else {
+    parked.reject(new Error("transport stopped"));
+  }
+  await run;
+  await foreground;
+  expect(foregroundRan).toBe(true);
+  expect(h.warmRows()).toHaveLength(1);
+  expect(h.warmRows()[0]).toMatchObject({ cachePrefixIdentity: null, cost: stuck ? "0.008" : null });
+  h.lease("desktop");
+  await h.clock.jump(560_000);
+  expect(h.sends).toHaveLength(1);
+});
+
+test("one hidden device does not abort another's lease, but losing the last lease does", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  h.transport(() => { sent.resolve(); return parked.promise; });
+  await h.clock.jump(275_000);
+  h.lease(); h.lease("desktop");
+  const run = h.clock.jump(280_000);
+  await sent.promise;
+  h.service.setVisible(CHAT, BRANCH, "phone", false);
+  expect(h.sends[0]?.signal?.aborted).toBe(false);
+  h.service.setVisible(CHAT, BRANCH, "desktop", false);
+  expect(h.sends[0]?.signal?.aborted).toBe(true);
+  parked.resolve(reply("aborted-charge"));
+  await run;
+  expect(h.warmRows()[0]).toMatchObject({ cost: "0.008", cachePrefixIdentity: null });
+});
+
+test("the real prepared wire captures only compatible text, with the original automatic marker untouched", async () => {
+  const { root, profile } = await setup();
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  const captured: Array<OpenRouterPreparedWarmCandidate | undefined> = [];
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) { expect(new Headers(init?.headers).get("authorization")).toBeNull(); return Response.json(CATALOG); }
+    const body = JSON.parse(String(init?.body));
+    expect(body.cache_control).toEqual({ type: "ephemeral" });
+    expect(body.max_tokens).toBe(400);
+    return reply("foreground");
+  });
+  const prompt = { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} };
+  const { fetch: preparedFetch } = await prepareOpenRouterRpFetch({ profile, model: MODEL, rpRouting: true, transport: COAUTHOR_TRANSPORT.chatCompletions, prompt,
+    openRouterDispatch: ({ warmCandidate }) => { captured.push(warmCandidate); return () => undefined; } }, transport);
+  const messages = [...JSON.parse(PREFIX), { role: "user", content: "volatile" }];
+  const send = async (body: object) => {
+    const response = await preparedFetch!(`${ENDPOINT}/chat/completions`, { method: "POST", body: JSON.stringify({ model: MODEL, max_tokens: 400, messages, ...body }) });
+    await response.text();
+  };
+  await send({});
+  await send({ reasoning: { effort: "low" } });
+  await send({ tools: [{ type: "function" }] });
+  await send({ messages: [{ role: "user", content: [{ type: "image_url" }] }, messages.at(-1)] });
+  expect(captured).toEqual([expect.objectContaining({ prefixBytes: PREFIX, boundary: 1, routeTag: ROUTE,
+    settings: expect.objectContaining({ cache_control: { type: "ephemeral" } }) }), undefined, undefined, undefined]);
+  expect(captured[0]?.settings).not.toHaveProperty("messages");
+  expect(captured[0]?.settings).not.toHaveProperty("max_tokens");
+});

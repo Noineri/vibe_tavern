@@ -79,8 +79,19 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 *  delegate's `generation` service). */
 	readonly runBranchPinnedRegeneration: DirectorSwipeGenerationService["runBranchPinnedRegeneration"];
 
+	private openRouterWarm?: import("../../domain/chat/openrouter-cache-warm-service.js").OpenRouterCacheWarmService;
+
+	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>): void {
+		this.openRouterWarm = warm;
+		warm.bindForegroundRuns(this.agentRuns);
+	}
+
 	protected override runGenerationTurn(chatId: string, branchId: string, turn: ChatGenerationTurn, signal: AbortSignal, native = false) {
-		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), turn(signal), !native);
+		// The run gate has already cancelled the warm. Join its bounded abort before touching the provider:
+		// overlapping requests make receipts and sliding cache writes nondeterministic. Foreground always wins.
+		const join = this.openRouterWarm?.waitForWarm(chatId);
+		const events = join ? (async function* () { await join; yield* turn(signal); })() : turn(signal);
+		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), events, !native);
 	}
 
 	getCoauthorReview: ChatRuntimeApi["getCoauthorReview"] = (id) => new CoauthorReviewService(this.stores).get(id);

@@ -4,7 +4,7 @@ import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-c
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
-import type { OpenRouterObservation, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
+import type { OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
 import { observeOpenRouterResponse } from "./openrouter-observation.js";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import { extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
@@ -25,6 +25,28 @@ async function isFreeCompletion(request: Record<string, unknown> | null, wire?: 
 function completionBody(body: string): Record<string, unknown> | null {
   try { const parsed: unknown = JSON.parse(body); return isRecord(parsed) ? parsed : null; }
   catch { return null; }
+}
+
+const WARM_REQUEST_FIELDS = new Set([
+  "model", "messages", "provider", "service_tier", "cache_control", "stream", "stream_options", "max_tokens", "max_completion_tokens",
+  "temperature", "top_p", "top_k", "min_p", "typical_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "stop", "seed",
+]);
+
+function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<string, unknown>, messages: unknown[], boundary: number,
+  prefixIdentity: string, wire: OpenRouterPinWire): OpenRouterPreparedWarmCandidate | undefined {
+  const preference = input.profile.openRouterModelPreferences?.[input.model];
+  if (!preference?.warmingEnabled || !preference.warmingLimitUsd || !preference.warmingLimitMinutes
+    || boundary < 0 || boundary !== messages.length - 2 || input.prefill || input.continuationFallback || input.tools
+    || input.prompt.scriptInjections.length || input.prompt.retrievedMemories.length || input.prompt.activatedLoreEntries.length
+    || input.prompt.layers.some((layer) => layer.injectionDepth !== undefined)
+    || Object.keys(request).some((key) => !WARM_REQUEST_FIELDS.has(key))) return undefined;
+  if (!messages.every((message) => isRecord(message) && ["system", "user", "assistant"].includes(String(message.role))
+    && typeof message.content === "string" && Object.keys(message).every((key) => key === "role" || key === "content"))) return undefined;
+  // Reuse the exact serialized messages used in the foreground identity. Automatic Claude markers do not disclose the
+  // upstream breakpoint; capturing these bytes does not prove that the minimal-tail request addresses that entry.
+  const { messages: _messages, stream: _stream, stream_options: _streamOptions, max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...settings } = request;
+  return { prefixIdentity, prefixBytes: JSON.stringify(messages.slice(0, boundary + 1)), boundary, settings,
+    routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: preference.warmingLimitUsd, limitMinutes: preference.warmingLimitMinutes };
 }
 
 /** Prepare only the RP model's inference fetch; attachment and feature calls keep their own transport. */
@@ -69,6 +91,7 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       init = { ...init, body: JSON.stringify(request) };
     }
     let cache: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag"> | undefined;
+    let warmCandidate: OpenRouterPreparedWarmCandidate | undefined;
     // Cache markers (owner-settled boundary 2026-12-09): the current turn's input is the last
     // user-role message; everything before it is the stable multi-turn prefix. Claude explicit
     // routes use the doc-recommended automatic mode — one top-level cache_control whose
@@ -119,8 +142,12 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
             reasoning_effort: request.reasoning_effort,
             thinking: request.thinking,
           };
-          cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
+          const prefixIdentity = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+          cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: prefixIdentity };
           init = { ...init, body: JSON.stringify(request) };
+          if (meterDispatch && policy.mode === "request-level" && policy.sliding && preference.ttl === "5m") {
+            warmCandidate = prepareWarmCandidate(input, request, messages, boundary, prefixIdentity, wire);
+          }
         }
       }
     }
@@ -135,7 +162,7 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
         signal?.throwIfAborted();
       }
       sentAt = Date.now();
-      settleReceipt = meterDispatch?.({ sentAt, freeAttempt });
+      settleReceipt = meterDispatch?.({ sentAt, freeAttempt, ...(warmCandidate ? { warmCandidate } : {}) });
       if (evidence && evidence.outcome !== "accepted") evidence.outcome = "uncertain";
       const response = await baseFetch(target, options);
       if (evidence && evidence.outcome !== "accepted") evidence.outcome = response.status === 503 ? "capacity" : response.ok ? "accepted"

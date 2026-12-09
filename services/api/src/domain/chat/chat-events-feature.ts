@@ -126,7 +126,8 @@ async function readChatOpenRouterQuota(
     }
   }
 
-  const estimate = estimateOpenRouterCache(chatRows, branchId, Date.now());
+  // Only a confirmed same-entry warm is stamped with cache facts by the metering writer.
+  const estimate = estimateOpenRouterCache([...chatRows, ...warmRows], branchId, Date.now());
   let cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"];
   if (estimate) {
     // A key rotation invalidates the previous estimate even before the next

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { OpenRouterDispatch, OpenRouterRequestStore } from "@vibe-tavern/db";
 import { log, type ChatBranchId, type ChatId, type EventBus } from "@vibe-tavern/domain";
-import type { OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
+import type { OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 
-type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number; model?: string };
+type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number; model?: string; warmCandidate?: OpenRouterPreparedWarmCandidate };
+type ForegroundCapture = (chatId: string, requestId: string, candidate: OpenRouterPreparedWarmCandidate | undefined) => void;
 
 export class OpenRouterMetering {
   constructor(
@@ -22,13 +23,27 @@ export class OpenRouterMetering {
     });
   }
 
+  private foregroundCapture?: ForegroundCapture;
+
+  observeForegroundDispatch(capture: ForegroundCapture): () => void {
+    this.foregroundCapture = capture;
+    return () => { if (this.foregroundCapture === capture) this.foregroundCapture = undefined; };
+  }
+
+  cacheReceipts(chatId: string) { return this.requests.listByChat(chatId); }
+
   /** A request belongs to a profile credential and purpose, never to a generated message. */
   dispatch(attempt: MeteredDispatch): OpenRouterReceiptSink {
+    return this.begin(attempt).settle;
+  }
+
+  begin(attempt: MeteredDispatch): { requestId: string; settle: OpenRouterReceiptSink } {
     const requestId = randomUUID();
-    const { model, ...dispatch } = attempt;
+    const { model, warmCandidate, ...dispatch } = attempt;
     const inserted = this.requests.dispatch({ ...dispatch, requestId, sentAt: new Date(attempt.sentAt).toISOString() });
+    if (attempt.purpose === "chat" && attempt.chatId) this.foregroundCapture?.(attempt.chatId, requestId, warmCandidate);
     if (inserted) this.notifyChatUpdated(attempt);
-    return ({ sentAt: _sentAt, ...receipt }) => {
+    const settle: OpenRouterReceiptSink = ({ sentAt: _sentAt, ...receipt }) => {
       try {
         // Cache facts (policy, requested TTL, prefix identity, route tag) ride the receipt
         // contract and persist here at settle; the model comes from the metering dispatch
@@ -39,6 +54,7 @@ export class OpenRouterMetering {
         log.tag("openrouter-metering").error("Failed to settle request %s: %s", requestId, error instanceof Error ? error.message : String(error));
       }
     };
+    return { requestId, settle };
   }
 }
 

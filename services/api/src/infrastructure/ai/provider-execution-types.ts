@@ -121,6 +121,18 @@ export interface OpenRouterObservation {
 
 export type OpenRouterReceiptSink = (observation: OpenRouterObservation) => void;
 
+/** An in-memory candidate, not proof of the provider's automatic cache breakpoint. */
+export interface OpenRouterPreparedWarmCandidate {
+  readonly prefixIdentity: string;
+  readonly prefixBytes: string;
+  readonly boundary: number;
+  readonly settings: Readonly<Record<string, unknown>>;
+  readonly routeTag: string;
+  readonly serviceTier: string;
+  readonly limitUsd: string;
+  readonly limitMinutes: string;
+}
+
 /** Non-streaming generation result. */
 export interface GenerationResult {
   /** The generated text content. */
@@ -231,7 +243,7 @@ export interface ProviderExecutionInput {
   /** Explicit RP-only use of saved OpenRouter routing preferences. */
   rpRouting?: boolean;
   /** Called at the official OpenRouter transport boundary, once per attempt. */
-  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean }) => OpenRouterReceiptSink;
+  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterPreparedWarmCandidate }) => OpenRouterReceiptSink;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's
