@@ -25,6 +25,9 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
       runtime.deleteProviderProfile(c.req.param("providerId"));
       return c.json({ ok: true });
     })
+    .patch("/api/providers/:providerId/openrouter-warming", zValidator("json", schemas.openRouterWarmingIntentSchema), async (c) => {
+      return c.json(await runtime.updateProviderProfile(c.req.param("providerId"), { openRouterWarmingIntent: c.req.valid("json") }));
+    })
     .patch("/api/providers/:providerId", zValidator("json", schemas.updateProviderWithAuthorizationSchema), async (c) => {
       return c.json(await runtime.updateProviderProfile(c.req.param("providerId"), c.req.valid("json")));
     })

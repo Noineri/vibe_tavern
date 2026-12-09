@@ -31,7 +31,7 @@ export interface ProviderProfileService {
   resolveActiveProviderProfile(): Promise<StoredProviderProfileRecord | null>;
   updateProviderProfile(
     id: string,
-    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>> & { openRouterModelPreferences?: OpenRouterModelPreferences },
+    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>> & { openRouterModelPreferences?: OpenRouterModelPreferences; openRouterWarmingIntent?: { model: string; warmingEnabled: boolean } },
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
   /** Key quota does not apply to plan profiles, even with a dormant API key. */
@@ -141,10 +141,18 @@ function mergeOpenRouterPreferences(current: ProviderProfile | null, input: Open
     || route.generationMode !== GENERATION_MODE.chat || route.authorization.authKind !== PROVIDER_AUTH_KIND.apiKey) {
     throw validation("OpenRouter model preferences require the official OpenRouter chat endpoint and transport.");
   }
-  return { ...current?.openRouterModelPreferences, ...parsed.data };
+  // A stale model-scoped editor must not undo a quick OFF (Wave 6 item 3).
+  // Only an explicit warming intent can change this field.
+  const entries = Object.fromEntries(Object.entries(parsed.data).map(([model, entry]) => {
+    const { warmingEnabled: _ignored, ...rest } = entry;
+    const saved = current?.openRouterModelPreferences?.[model]?.warmingEnabled;
+    return [model, { ...rest, ...(saved !== undefined ? { warmingEnabled: saved } : {}) }];
+  }));
+  return { ...current?.openRouterModelPreferences, ...entries };
 }
 
-export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata): ProviderProfileService {
+export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata,
+  revokeWarming?: (profileId: string, model: string) => void): ProviderProfileService {
   // Validation of the effective route and its write must not interleave with a second route edit.
   let routeWriteTail = Promise.resolve();
   function serializeRouteWrite<T>(write: () => Promise<T>): Promise<T> {
@@ -242,6 +250,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
           updateDataFields: Object.keys(patch).filter(k => (patch as Record<string, unknown>)[k] !== undefined).sort().join(","),
         });
         await providers.update(existing.id, patch);
+        if (existing.defaultModel) revokeWarming?.(existing.id, existing.defaultModel);
         const updated = (await providers.getById(existing.id))!;
         logSendDebug("provider.save.afterDb", {
           profileId: updated.id,
@@ -320,7 +329,9 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
     deleteProviderProfile: async (id) => {
       try {
+        const existing = await providers.getById(id);
         await providers.delete(id);
+        if (existing?.defaultModel) revokeWarming?.(id, existing.defaultModel);
         emitProfileChanged(events, id, PROVIDER_PROFILE_CHANGE_KIND.delete, null, null);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -340,8 +351,10 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       } else {
         assertApiKeyTransportAvailable(target);
       }
+      const previous = await providers.getActive();
       try {
         await providers.activate(id);
+        if (previous && previous.id !== id && previous.defaultModel) revokeWarming?.(previous.id, previous.defaultModel);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/not found/i.test(message)) {
@@ -379,7 +392,17 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       }
       const route = await resolveProfileRoute(existing, patch, oauth);
       const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
-      const preferences = mergeOpenRouterPreferences(existing, patch.openRouterModelPreferences, route);
+      const { openRouterWarmingIntent, ...profilePatch } = patch;
+      let preferences = mergeOpenRouterPreferences(existing, patch.openRouterModelPreferences, route);
+      if (openRouterWarmingIntent) {
+        const { model, warmingEnabled } = openRouterWarmingIntent;
+        const entry = { ...(preferences ?? existing.openRouterModelPreferences)?.[model], warmingEnabled };
+        const checked = openRouterModelPreferencesSchema.safeParse({ [model]: entry });
+        if (!checked.success || !model) throw validation("Invalid OpenRouter warming intent.");
+        // Validate the effective route only: the generic merge result is discarded because it strips warmingEnabled.
+        mergeOpenRouterPreferences(existing, checked.data, route);
+        preferences = { ...existing.openRouterModelPreferences, ...preferences, [model]: entry };
+      }
       const proxyPolicy = await resolveProviderProxyPolicy(existing, patch, proxies);
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(patch, "apiKey");
       const apiKey = hasApiKeyInput
@@ -398,7 +421,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       });
 
       const updateData = {
-        ...patch,
+        ...profilePatch,
         ...(preferences !== undefined ? { openRouterModelPreferences: preferences } : {}),
         ...(plan ? route : {}),
         proxyMode: proxyPolicy.proxyMode,
@@ -414,6 +437,10 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       });
 
       await providers.update(id, updateData);
+      if (existing.defaultModel) revokeWarming?.(id, existing.defaultModel);
+      if (openRouterWarmingIntent?.warmingEnabled === false && openRouterWarmingIntent.model !== existing.defaultModel) {
+        revokeWarming?.(id, openRouterWarmingIntent.model);
+      }
 
       const updated = (await providers.getById(id))!;
       logSendDebug("provider.update.afterDb", {

@@ -211,13 +211,15 @@ export {
   modelSettingsOverlaySchema,
   openRouterModelPreferenceSchema,
   openRouterModelPreferencesSchema,
+  openRouterWarmingIntentSchema,
+  chatOpenRouterWarmingLeaseSchema,
   samplerPresetPayloadSchema,
   coauthorGenerationSettingsSchema,
   upsertCoauthorConnectionSettingsSchema,
   reorderProviderProfilesSchema,
   reorderCoauthorProviderProfilesSchema,
 } from "./provider-schema.js";
-export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue } from "./provider-schema.js";
+export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue, ChatOpenRouterWarmingLease } from "./provider-schema.js";
 export {
   modelCatalogErrorSchema, modelCatalogStatusSchema,
   modelCatalogRefreshRequestSchema, modelCatalogRefreshResponseSchema, modelOracleNoticeSchema,

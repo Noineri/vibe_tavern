@@ -110,6 +110,14 @@ export const openRouterModelPreferenceSchema = z.object({
 
 export const openRouterModelPreferencesSchema = z.record(z.string().min(1), openRouterModelPreferenceSchema);
 
+export const openRouterWarmingIntentSchema = z.object({ model: z.string().min(1), warmingEnabled: z.boolean() }).strict();
+export const chatOpenRouterWarmingLeaseSchema = z.object({
+  clientId: z.string().min(1).max(128), branchId: z.string().min(1), profileId: z.string().min(1),
+  model: z.string().min(1), route: z.string().min(1), visible: z.boolean(),
+  issuedAt: z.number().int().nonnegative(), expiresAt: z.number().int().nonnegative(),
+}).strict();
+export type ChatOpenRouterWarmingLease = z.infer<typeof chatOpenRouterWarmingLeaseSchema>;
+
 const providerCoreSchema = z.object({
   name: z.string().min(1),
   providerPreset: z.string(),
