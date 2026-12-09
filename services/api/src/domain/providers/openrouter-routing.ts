@@ -138,7 +138,8 @@ export async function resolveOpenRouterProfilePin(
       providerName: selected?.providerName,
       knownProviderNames: [...new Set(endpoints.map((row) => row.providerName))],
       providerTierUnambiguous: !!selected && !endpoints.some((row) => row.tag !== selected.tag && row.providerName === selected.providerName
-        && (row.serviceTier === undefined || (row.serviceTier ?? "default") === result.wire.service_tier)),
+        && (row.serviceTier === undefined || ![null, "flex", "priority", "ultrafast"].includes(row.serviceTier)
+          || (row.serviceTier ?? "default") === result.wire.service_tier)),
     },
   };
 }

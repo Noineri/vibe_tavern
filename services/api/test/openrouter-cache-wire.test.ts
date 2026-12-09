@@ -102,6 +102,7 @@ test("observed response settles only proven cache events through quota", async (
   let provider: string | undefined = "Anthropic";
   let tier: string | undefined = "default";
   let ambiguous = false;
+  let ambiguousTier: string | null = null;
   let streaming = true;
   let content = true;
   let contradictory = false;
@@ -112,7 +113,7 @@ test("observed response settles only proven cache events through quota", async (
       if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [
         { tag: "anthropic", provider_name: "Anthropic", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } },
         { tag: "bedrock", provider_name: "Amazon Bedrock", service_tier: "flex", pricing: {} },
-        ...(ambiguous ? [{ tag: "other", provider_name: "Anthropic", service_tier: null, pricing: {} }] : []),
+        ...(ambiguous ? [{ tag: "other", provider_name: "Anthropic", service_tier: ambiguousTier, pricing: {} }] : []),
       ] } });
       const usage = { prompt_tokens: 3000, prompt_tokens_details: { cache_write_tokens: 2048 }, cost: "0.02" };
       if (!streaming) return Response.json({ id: `g${calls}`, provider, service_tier: tier, choices: [{ message: { content: "hello" } }], usage });
@@ -156,6 +157,8 @@ test("observed response settles only proven cache events through quota", async (
     provider = "Anthropic"; tier = undefined;
     expect((await run()).cacheEventAt).toBeNull();
     tier = "default"; ambiguous = true;
+    expect((await run()).cacheEventAt).toBeNull();
+    ambiguousTier = "fast";
     expect((await run()).cacheEventAt).toBeNull();
   } finally { clock.mockRestore(); setOpenRouterEndpointsMirror(previous); }
 });
