@@ -3,9 +3,9 @@ import type { OpenRouterEndpoint } from "./openrouter-endpoints-parser.js";
 
 export type OpenRouterCachePolicy =
   | { kind: "observational"; cacheReadPrice?: string; implicitLifetime?: "variable-average-3-5m" }
-  | { kind: "explicit"; provider: "claude" | "gemini"; ttls: readonly ("5m" | "1h")[]; sliding: boolean; cacheReadPrice?: string; writePrice5m?: string; writePrice1h?: string };
+  | { kind: "explicit"; provider: "claude" | "gemini"; mode: "request-level" | "block-before-final-user"; ttls: readonly ("5m" | "1h")[]; sliding: boolean; cacheReadPrice?: string; writePrice5m?: string; writePrice1h?: string };
 
-// OpenRouter Prompt Caching documents per-block markers across Anthropic-compatible
+// OpenRouter Prompt Caching documents automatic caching across Anthropic-compatible
 // providers. This list is restricted to exact endpoint tags verified in the mirror.
 const CLAUDE_TAGS = new Set(["anthropic", "claude-on-aws", "amazon-bedrock", "amazon-bedrock/global", "azure/global", "google-vertex/global"]);
 const GEMINI_TAGS = new Set(["google-ai-studio", "google-vertex", "google-vertex/global"]);
@@ -24,11 +24,11 @@ export function deriveOpenRouterCachePolicy(input: { model: string; endpoint?: O
     ...(row.pricing.input_cache_write_1h !== undefined ? { writePrice1h: row.pricing.input_cache_write_1h } : {}),
   };
   if (input.model.startsWith("anthropic/") && CLAUDE_TAGS.has(row.tag)) {
-    return { kind: "explicit", provider: "claude", ttls: row.pricing.input_cache_write_1h !== undefined ? ["5m", "1h"] : ["5m"], sliding: true, ...prices };
+    return { kind: "explicit", provider: "claude", mode: "request-level", ttls: row.pricing.input_cache_write_1h !== undefined ? ["5m", "1h"] : ["5m"], sliding: true, ...prices };
   }
   const baseTag = row.tag.replace(/\/(?:flex|priority|fast|ultrafast|turbo|highspeed|prime)$/, "");
   if (input.model.startsWith("google/") && GEMINI_TAGS.has(baseTag) && row.pricing.input_cache_write !== undefined) {
-    return { kind: "explicit", provider: "gemini", ttls: ["5m"], sliding: false, ...prices };
+    return { kind: "explicit", provider: "gemini", mode: "block-before-final-user", ttls: ["5m"], sliding: false, ...prices };
   }
   return observational;
 }

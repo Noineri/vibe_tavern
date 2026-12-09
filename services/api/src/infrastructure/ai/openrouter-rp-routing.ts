@@ -72,16 +72,29 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
     if (wire && request && preference?.enabled && policy.kind === "explicit" && policy.ttls.includes(preference.ttl)) {
       const messages = request.messages;
       if (Array.isArray(messages) && !JSON.stringify(request).includes('"cache_control"')) {
-        // Only the leading system run is verified stable; history and later injections remain outside the boundary.
-        let boundary = -1;
-        while (boundary + 1 < messages.length && isRecord(messages[boundary + 1]) && messages[boundary + 1].role === "system") boundary++;
+        let finalUser = messages.length - 1;
+        while (finalUser >= 0 && (!isRecord(messages[finalUser]) || messages[finalUser].role !== "user")) finalUser--;
+        const boundary = finalUser - 1;
         const last = messages[boundary];
-        if (isRecord(last) && typeof last.content === "string") {
-          const marker = policy.provider === "claude" && preference.ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
-          const marked = messages.slice();
-          marked[boundary] = { ...last, content: [{ type: "text", text: last.content, cache_control: marker }] };
-          request = { ...request, messages: marked };
-          const identity = { ...request, messages: marked.slice(0, boundary + 1) };
+        const marker = preference.ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+        let markedMessages = messages;
+        let applied = false;
+        if (policy.mode === "request-level") {
+          request = { ...request, cache_control: marker };
+          applied = true;
+        } else if (isRecord(last)) {
+          const content = typeof last.content === "string" ? [{ type: "text", text: last.content }] : last.content;
+          if (Array.isArray(content) && content.length > 0 && isRecord(content[content.length - 1])) {
+            const blocks = content.slice();
+            blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: marker };
+            markedMessages = messages.slice();
+            markedMessages[boundary] = { ...last, content: blocks };
+            request = { ...request, messages: markedMessages };
+            applied = true;
+          }
+        }
+        if (applied) {
+          const identity = { ...request, messages: markedMessages.slice(0, Math.max(0, boundary + 1)) };
           cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
           init = { ...init, body: JSON.stringify(request) };
         }
