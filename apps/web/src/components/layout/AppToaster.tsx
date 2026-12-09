@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { Toaster } from "sonner";
 import { useIsMobile } from "../../hooks/use-mobile.js";
+import { useT } from "../../i18n/context.js";
 
 /**
  * The app's single sonner toaster mount (AppShell renders exactly this).
@@ -20,6 +21,7 @@ import { useIsMobile } from "../../hooks/use-mobile.js";
  */
 export function AppToaster() {
   const isMobile = useIsMobile();
+  const { t } = useT();
   return createPortal(
     <Toaster
       position={isMobile ? "top-center" : "bottom-right"}
@@ -29,6 +31,7 @@ export function AppToaster() {
         // translucent tint tuned to survive the blur (vs --s2, which reads
         // muddy when blurred).
         className: "glass-blur",
+        closeButtonAriaLabel: t("close"),
         style: { background: "var(--glass-bg)", color: "var(--t1)", border: "1px solid var(--border)" },
       }}
     />,

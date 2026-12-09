@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
 import { useChatStore } from "../stores/chat-store.js";
 
@@ -61,9 +61,9 @@ export function cacheCountdown(warmUntil: string | null | undefined, nowMs: numb
  * selection only when every wire-visible provenance component matches —
  * profile (a profile switch is a credential switch), model, route pin, and
  * branch. The credential revision itself is deliberately absent from the
- * client wire (security projection), so a same-profile key rotation is
- * invisible here; the stale window is bounded by its own TTL and the next
- * write + SSE refresh replaces it. Anything else renders the honest unknown.
+ * client wire (security projection). The server rejects a rotated revision
+ * when projecting the quota record, including before the next dispatch.
+ * A mismatched selection renders the honest unknown.
  */
 export function isCacheEstimateForSelection(
   estimate: ChatCacheEstimate | null | undefined,
@@ -92,7 +92,27 @@ export function useCacheExpiryNow(clock: CacheExpiryClock = liveClock, intervalM
   return nowMs;
 }
 
+export interface CacheExpiryAdvisories {
+  claim(id: string, deadline: number, now: number): boolean;
+}
+
+/** Keep claims while they can still be replayed as unexpired windows. */
+export function createCacheExpiryAdvisories(): CacheExpiryAdvisories {
+  const claimed = new Map<string, number>();
+  return {
+    claim(id, deadline, now) {
+      if (claimed.has(id)) return false;
+      for (const [priorId, until] of claimed) {
+        if (until <= now) claimed.delete(priorId);
+      }
+      claimed.set(id, deadline);
+      return true;
+    },
+  };
+}
+
 export interface CacheExpiryWatchInput {
+  advisories: CacheExpiryAdvisories;
   chatId: string | null;
   estimate: ChatCacheEstimate | null | undefined;
   selection: CacheEstimateSelection | null;
@@ -103,8 +123,8 @@ export interface CacheExpiryWatchInput {
 
 /**
  * Watches one chat's cache estimate and owns the advisory toast state. Fires
- * at most once per expiry window (deduped by the window's warm-until value —
- * a refreshed window may advise again) and only while ALL hold: the
+ * at most once per scoped expiry window (a refreshed deadline may advise
+ * again, reacquiring the same deadline cannot) and only while ALL hold: the
  * profile+model warning preference is on, the estimate is known and matched
  * to the current selection, the window is inside the advisory budget and not
  * yet spent, this IS the active chat (an estimate for a chat the user left
@@ -114,38 +134,28 @@ export interface CacheExpiryWatchInput {
  * and the identity match, never on warming or its flags.
  */
 export function useCacheExpiryWatch(input: CacheExpiryWatchInput, clock: CacheExpiryClock = liveClock) {
-  const { chatId, estimate, selection, warningEnabled, nowOverride, visibleOverride } = input;
+  const { advisories, chatId, estimate, selection, warningEnabled, nowOverride, visibleOverride } = input;
   const nowMs = useCacheExpiryNow(clock, 1000, nowOverride);
   const activeChatId = useChatStore((state) => state.activeChatId);
-  const isActiveChat = chatId !== null && activeChatId === chatId;
-  const matched = isCacheEstimateForSelection(estimate ?? null, selection);
+  const matched = isCacheEstimateForSelection(estimate, selection);
   const warmUntil = matched && estimate ? estimate.warmUntil : null;
-  const countdown = matched && estimate ? cacheCountdown(estimate.warmUntil, nowMs) : { kind: "unknown" as const };
+  const countdown = cacheCountdown(warmUntil, nowMs);
   const visible = visibleOverride ?? clock.visible();
-  const [toastWarmUntil, setToastWarmUntil] = useState<string | null>(null);
-  const seenRef = useRef<{ warmUntil: string; notified: boolean; dismissed: boolean } | null>(null);
-  const countdownKind = countdown.kind;
+  const eligibleId = warningEnabled && chatId && chatId === activeChatId && selection && countdown.kind === "seconds"
+    ? JSON.stringify([chatId, selection.branchId, selection.providerProfileId, selection.model, selection.routeTag, warmUntil])
+    : null;
+  const [openId, setOpenId] = useState<string | null>(null);
   useEffect(() => {
-    if (seenRef.current?.warmUntil !== warmUntil) {
-      seenRef.current = warmUntil ? { warmUntil, notified: false, dismissed: false } : null;
+    if (eligibleId && warmUntil && visible && advisories.claim(eligibleId, Date.parse(warmUntil), nowMs)) {
+      setOpenId(eligibleId);
+    } else {
+      setOpenId((previous) => previous === eligibleId ? previous : null);
     }
-    const seen = seenRef.current;
-    if (!seen || seen.dismissed || !isActiveChat) {
-      setToastWarmUntil(null);
-      return;
-    }
-    if (!warningEnabled || countdownKind !== "seconds") {
-      setToastWarmUntil(null);
-      return;
-    }
-    if (!seen.notified && visible) {
-      seen.notified = true;
-      setToastWarmUntil(seen.warmUntil);
-    }
-  }, [warmUntil, warningEnabled, isActiveChat, countdownKind, visible]);
-  const dismissToast = () => {
-    if (seenRef.current) seenRef.current.dismissed = true;
-    setToastWarmUntil(null);
-  };
-  return { countdown, matched, toastWarmUntil, dismissToast, nowMs };
+  }, [eligibleId, warmUntil, visible, nowMs, advisories]);
+  // Capture the scope so dismissing a retiring toast cannot close its successor.
+  const dismissToast = useCallback(() => {
+    setOpenId((previous) => previous === eligibleId ? null : previous);
+  }, [eligibleId]);
+  const toastId = openId === eligibleId ? openId : null;
+  return { countdown, matched, toastId, toastWarmUntil: toastId ? warmUntil : null, dismissToast, nowMs };
 }

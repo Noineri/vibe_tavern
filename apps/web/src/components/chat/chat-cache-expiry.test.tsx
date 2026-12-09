@@ -21,10 +21,11 @@ mock.module("sonner", () => ({
   ...realSonner,
   toast: Object.assign(toastFire, realSonner.toast, { dismiss: toastDismiss }),
 }));
-const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
+const { useState } = await import("react");
+const { render, fireEvent, waitFor, cleanup, act } = await import("@testing-library/react");
 const { ChatQuotaDetails } = await import("./chat-quota-details.js");
 const { ActiveChatCacheExpiryToast } = await import("./cache-expiry-toast.js");
-const { useCacheExpiryWatch } = await import("../../hooks/use-cache-expiry.js");
+const { createCacheExpiryAdvisories, useCacheExpiryWatch } = await import("../../hooks/use-cache-expiry.js");
 const { useChatStore } = await import("../../stores/chat-store.js");
 const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
 const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -56,16 +57,16 @@ type CacheEstimate = NonNullable<ChatOpenRouterQuotaRecord["cacheEstimate"]>;
 function quotaRecord(chatId: string, branchId: string, cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"]) {
   return { chatId, branchId, totals: summary, byPurpose: { chat: summary, warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" } }, lastReply: receipt, cacheEstimate };
 }
-function estimateFor(warmUntil: string, over: Record<string, unknown> = {}): CacheEstimate {
+function estimateFor(warmUntil: string, over: Partial<CacheEstimate["provenance"]> = {}): CacheEstimate {
   return {
     state: "warm",
     warmUntil,
     provenance: {
-      requestId: "r", sentAt: "2026-01-01T00:00:00.000Z", providerProfileId: "p", keyRevision: "rev",
-      branchId: "b1", model: "m", routeTag: "route", prefixIdentity: "prefix", policy: "claude", ttl: "5m",
+      requestId: "r", sentAt: "2026-01-01T00:00:00.000Z", providerProfileId: "p",
+      branchId: "b1", model: "m", routeTag: "route", policy: "claude", ttl: "5m",
       ...over,
     },
-  } as CacheEstimate;
+  };
 }
 const selection = { providerProfileId: "p", model: "m", routeTag: "route", branchId: "b1" };
 const NOW = Date.parse("2026-01-01T00:00:00.000Z");
@@ -75,7 +76,8 @@ function Harness({ estimate, warn, chatId, nowMs, visible }: {
   estimate: CacheEstimate | null; warn: boolean; chatId: string; nowMs: number; visible: boolean;
 }) {
   const clock: CacheExpiryClock = { now: () => nowMs, visible: () => visible };
-  const watch = useCacheExpiryWatch({ chatId, estimate, selection, warningEnabled: warn }, clock);
+  const [advisories] = useState(createCacheExpiryAdvisories);
+  const watch = useCacheExpiryWatch({ advisories, chatId, estimate, selection, warningEnabled: warn }, clock);
   return (
     <div>
       <span data-testid="countdown">{JSON.stringify(watch.countdown)}</span>
@@ -160,7 +162,7 @@ describe("cache expiry advisory toast", () => {
     expect(view.getByTestId("toast")).toBeTruthy();
   });
   /** Mounts the host against a stubbed quota fetch resolving one estimate window. */
-  function mountHost(warn: boolean, warmUntil: string) {
+  function mountHost(warn: boolean, warmUntil: string, advisories = createCacheExpiryAdvisories()) {
     const requested: string[] = [];
     useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
     useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
@@ -173,7 +175,7 @@ describe("cache expiry advisory toast", () => {
       if (String(input).includes("/chats/")) return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", estimateFor(warmUntil))));
       return Promise.resolve(Response.json({ providerProfileId: "p" }));
     });
-    return { view: render(<ActiveChatCacheExpiryToast />), requested };
+    return { view: render(<ActiveChatCacheExpiryToast advisories={advisories} />), requested, advisories };
   }
   interface FiredToastOptions {
     id: unknown; duration: unknown; dismissible: unknown;
@@ -188,7 +190,7 @@ describe("cache expiry advisory toast", () => {
     await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
     expect(toastFire.mock.calls[0]?.[0]).toBe("quota_chat_cache_toast");
     const options = firedOptions(0);
-    expect(options.id).toBe(warm);
+    expect(options.id).toEqual(expect.stringContaining(warm));
     expect(options.duration).toBe(Infinity);
     expect(options.dismissible).toBe(true);
     expect(options.closeButton).toBe(true);
@@ -199,10 +201,18 @@ describe("cache expiry advisory toast", () => {
   });
   test("same-window rerenders do not stack duplicate toasts", async () => {
     const warm = new Date(Date.now() + 45_000).toISOString();
-    const { view } = mountHost(true, warm);
+    const { view, advisories } = mountHost(true, warm);
     await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
-    view.rerender(<ActiveChatCacheExpiryToast />);
-    view.rerender(<ActiveChatCacheExpiryToast />);
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} />);
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} />);
+    expect(toastFire).toHaveBeenCalledTimes(1);
+  });
+  test("returning to the same window does not reissue the advisory", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view, advisories } = mountHost(true, warm);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    view.unmount();
+    await act(async () => { mountHost(true, warm, advisories); });
     expect(toastFire).toHaveBeenCalledTimes(1);
   });
   test("unmount dismisses the open toast", async () => {
@@ -210,30 +220,28 @@ describe("cache expiry advisory toast", () => {
     const { view } = mountHost(true, warm);
     await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
     view.unmount();
-    expect(toastDismiss).toHaveBeenCalledWith(warm);
+    expect(toastDismiss).toHaveBeenCalledWith(firedOptions(0).id);
   });
   test("a refreshed window fires under its own id and dismisses the old toast", async () => {
     const first = new Date(Date.now() + 45_000).toISOString();
-    mountHost(true, first);
+    const { advisories } = mountHost(true, first);
     await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
     cleanup();
-    expect(toastDismiss).toHaveBeenCalledWith(first);
-    // Start the second mount with no cached estimate so the only fire is the
-    // refreshed window (otherwise the model serves the first window until the
-    // refetch lands — pre-existing model semantics, unchanged by this unit).
-    chatQuotaModel.clear();
+    expect(toastDismiss).toHaveBeenCalledWith(firedOptions(0).id);
+    // The model can replay the old estimate while the refetch is in flight.
+    // Only the genuinely refreshed deadline should issue a new toast.
     const second = new Date(Date.now() + 50_000).toISOString();
-    mountHost(true, second);
+    mountHost(true, second, advisories);
     await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(2));
-    expect(firedOptions(1).id).toBe(second);
+    expect(firedOptions(1).id).toEqual(expect.stringContaining(second));
   });
   test("warning off never fires", async () => {
     const warm = new Date(Date.now() + 45_000).toISOString();
-    const { view } = mountHost(false, warm);
+    const { view, advisories } = mountHost(false, warm);
     // The model still resolves the estimate — the gate below is the warning
     // preference, so a resolved estimate with no toast pins that gate.
     await waitFor(() => expect(chatQuotaModel.getState().chat).not.toBeNull());
-    view.rerender(<ActiveChatCacheExpiryToast />);
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} />);
     expect(toastFire).not.toHaveBeenCalled();
   });
 });
