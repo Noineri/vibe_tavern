@@ -6,6 +6,7 @@ import { StoryCardsPendingChip } from "../chat/StoryCardsPendingChip.js";
 import { NarrationPlaylistPanel } from "../chat/NarrationPlaylistPanel.js";
 import { ImageGenFineTuningChip } from "../chat/ImageGenFineTuningChip.js";
 import { ImageGenProgressRow } from "../chat/ImageGenProgressRow.js";
+import { ActiveChatCacheExpiryToast } from "../chat/cache-expiry-toast.js";
 import { MessageAiEditorModal } from "../chat/MessageAiEditorModal.js";
 import { ExperienceLauncher } from "../experience/ExperienceLauncher.js";
 import { StoryPlanStrip } from "../chat/sidechat/StoryPlanStrip.js";
@@ -215,6 +216,10 @@ function PlayModeChatPane() {
        *  MessageList so an in-flight generation survives MessageBlock
        *  unmount on scroll/chat-switch and only one editor can exist.
        *  The modal's open state is driven by useMessageAiEditorStore. */}
+      {/* Cache-expiry advisory (ORR-54): chat-scoped, fires at most once per
+       *  window while the estimate, identity, preference, chat, and tab all
+       *  hold. Mounted here so desktop and mobile share the one owner. */}
+      <ActiveChatCacheExpiryToast />
       <MessageAiEditorModal />
     </>
   );

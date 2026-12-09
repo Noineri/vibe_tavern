@@ -1,0 +1,168 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { brandId, type ChatId } from "@vibe-tavern/domain";
+import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
+import { testFetch } from "@vibe-tavern/test-fetch";
+import type { DetachedWindowAPI } from "happy-dom";
+import type { CacheExpiryClock } from "../../hooks/use-cache-expiry.js";
+import { wireBranch, wireChat, wireProviderProfile } from "../../../test/wire-fixtures.js";
+import { useDomEnv } from "../../../test/dom-env.js";
+import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
+
+useDomEnv();
+installI18nContextSeam({ custom: { t: (key, opts) => opts ? `${key}:${JSON.stringify(opts)}` : key, tDynamic: (key) => key } });
+const { render, fireEvent, cleanup } = await import("@testing-library/react");
+const { ChatQuotaDetails } = await import("./chat-quota-details.js");
+const { ActiveChatCacheExpiryToast } = await import("./cache-expiry-toast.js");
+const { useCacheExpiryWatch } = await import("../../hooks/use-cache-expiry.js");
+const { useChatStore } = await import("../../stores/chat-store.js");
+const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
+const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
+const { chatQuotaModel } = await import("../../hooks/chat-quota-model.js");
+
+const originalFetch = globalThis.fetch;
+const chatState = useChatStore.getState();
+const snapshotState = useSnapshotStore.getState();
+const providerState = useProviderDataStore.getState();
+const browser = window as typeof window & { happyDOM: DetachedWindowAPI };
+const width = window.innerWidth;
+function restore() {
+  cleanup();
+  chatQuotaModel.clear();
+  globalThis.fetch = originalFetch;
+  useChatStore.setState(chatState, true);
+  useSnapshotStore.setState(snapshotState, true);
+  useProviderDataStore.setState(providerState, true);
+  browser.happyDOM.setWindowSize({ width });
+}
+beforeEach(restore);
+afterEach(restore);
+
+const summary = { requestCount: 1, knownCount: 1, unknownCount: 0, knownCostUsd: "0.000001" };
+const receipt = { requestId: "r", providerProfileId: "p", sentAt: "2026-01-01T00:00:00.000Z", firstResponseAt: null, generationId: null, provider: "actual", serviceTier: "flex", endpointTag: null, costUsd: "0", inputTokens: 10, cacheReadTokens: 2, cacheWriteTokens: null, pinMismatch: false };
+type CacheEstimate = NonNullable<ChatOpenRouterQuotaRecord["cacheEstimate"]>;
+function quotaRecord(chatId: string, branchId: string, cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"]) {
+  return { chatId, branchId, totals: summary, byPurpose: { chat: summary, warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" } }, lastReply: receipt, cacheEstimate };
+}
+function estimateFor(warmUntil: string, over: Record<string, unknown> = {}): CacheEstimate {
+  return {
+    state: "warm",
+    warmUntil,
+    provenance: {
+      requestId: "r", sentAt: "2026-01-01T00:00:00.000Z", providerProfileId: "p", keyRevision: "rev",
+      branchId: "b1", model: "m", routeTag: "route", prefixIdentity: "prefix", policy: "claude", ttl: "5m",
+      ...over,
+    },
+  } as CacheEstimate;
+}
+const selection = { providerProfileId: "p", model: "m", routeTag: "route", branchId: "b1" };
+const NOW = Date.parse("2026-01-01T00:00:00.000Z");
+const isoIn = (ms: number) => new Date(NOW + ms).toISOString();
+
+function Harness({ estimate, warn, chatId, nowMs, visible }: {
+  estimate: CacheEstimate | null; warn: boolean; chatId: string; nowMs: number; visible: boolean;
+}) {
+  const clock: CacheExpiryClock = { now: () => nowMs, visible: () => visible };
+  const watch = useCacheExpiryWatch({ chatId, estimate, selection, warningEnabled: warn }, clock);
+  return (
+    <div>
+      <span data-testid="countdown">{JSON.stringify(watch.countdown)}</span>
+      {watch.toastWarmUntil !== null && (
+        <div data-testid="toast">
+          <button type="button" data-testid="dismiss" onClick={watch.dismissToast}>dismiss</button>
+        </div>
+      )}
+    </div>
+  );
+}
+function mountHarness(over: Partial<{ estimate: CacheEstimate | null; warn: boolean; chatId: string; nowMs: number; visible: boolean }>) {
+  useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
+  return render(<Harness estimate={estimateFor(isoIn(45_000))} warn chatId="chat-1" nowMs={NOW} visible {...over} />);
+}
+
+describe("cache expiry timer row", () => {
+  const props = { chat: quotaRecord("chat-1", "b1", null), cachedInputTokens: { input: 10, cached: 2 } };
+  test("renders the honest unknown with no estimate and no warming input", () => {
+    const view = render(<ChatQuotaDetails {...props} cacheEstimate={null} cacheSelection={selection} nowMs={NOW} />);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(view.container.querySelector('[data-state="unknown"]')).toBeTruthy();
+  });
+  test("identity divergence renders unknown, never a countdown", () => {
+    const view = render(<ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(45_000))} cacheSelection={{ ...selection, model: "other" }} nowMs={NOW} />);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(view.queryByText(/quota_chat_cache_seconds/)).toBeNull();
+  });
+  test("expired renders the could-have-expired state", () => {
+    const view = render(<ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(-1_000))} cacheSelection={selection} nowMs={NOW} />);
+    expect(view.getByText("quota_chat_cache_expired")).toBeTruthy();
+  });
+  test("seconds and minutes countdowns round up like the mockup", () => {
+    const seconds = render(<ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(45_000))} cacheSelection={selection} nowMs={NOW} />);
+    expect(seconds.getByText('quota_chat_cache_seconds:{"count":45}')).toBeTruthy();
+    expect(seconds.container.querySelector('[data-state="soon"]')).toBeTruthy();
+    cleanup();
+    const minutes = render(<ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(178_000))} cacheSelection={selection} nowMs={NOW} />);
+    expect(minutes.getByText('quota_chat_cache_minutes:{"count":3}')).toBeTruthy();
+    expect(minutes.container.querySelector('[data-state="running"]')).toBeTruthy();
+  });
+});
+
+describe("cache expiry advisory toast", () => {
+  test("warning off, unknown, and expired estimates never toast", () => {
+    const off = mountHarness({ warn: false });
+    expect(off.queryByTestId("toast")).toBeNull();
+    cleanup();
+    const unknown = mountHarness({ estimate: null });
+    expect(unknown.queryByTestId("toast")).toBeNull();
+    cleanup();
+    const expired = mountHarness({ estimate: estimateFor(isoIn(-1_000)) });
+    expect(expired.queryByTestId("toast")).toBeNull();
+  });
+  test("fires once per window and again for a refreshed window", () => {
+    const view = mountHarness({});
+    expect(view.getByTestId("toast")).toBeTruthy();
+    view.rerender(<Harness estimate={estimateFor(isoIn(45_000))} warn chatId="chat-1" nowMs={NOW} visible />);
+    expect(view.getAllByTestId("toast").length).toBe(1);
+    cleanup();
+    const refreshed = mountHarness({ estimate: estimateFor(isoIn(50_000)) });
+    expect(refreshed.getByTestId("toast")).toBeTruthy();
+  });
+  test("close dismisses for that window only", () => {
+    const view = mountHarness({});
+    fireEvent.click(view.getByTestId("dismiss"));
+    expect(view.queryByTestId("toast")).toBeNull();
+    view.rerender(<Harness estimate={estimateFor(isoIn(45_000))} warn chatId="chat-1" nowMs={NOW} visible />);
+    expect(view.queryByTestId("toast")).toBeNull();
+    cleanup();
+    const refreshed = mountHarness({ estimate: estimateFor(isoIn(50_000)) });
+    expect(refreshed.getByTestId("toast")).toBeTruthy();
+  });
+  test("an estimate for a chat the user left never toasts", () => {
+    const view = mountHarness({ chatId: "chat-2" });
+    expect(view.queryByTestId("toast")).toBeNull();
+  });
+  test("a hidden tab waits instead of queueing", () => {
+    const view = mountHarness({ visible: false });
+    expect(view.queryByTestId("toast")).toBeNull();
+    view.rerender(<Harness estimate={estimateFor(isoIn(45_000))} warn chatId="chat-1" nowMs={NOW} visible />);
+    expect(view.getByTestId("toast")).toBeTruthy();
+  });
+  test("the active-chat host advises through the chat-quota model with no provider I/O", async () => {
+    const requested: string[] = [];
+    useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
+    useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
+    useProviderDataStore.getState().setProfiles([wireProviderProfile({
+      id: "p", isActive: true, providerPreset: "openrouter", defaultModel: "m",
+      openRouterModelPreferences: { m: { routeTag: "route", expiryWarningEnabled: true } },
+    })]);
+    globalThis.fetch = testFetch((input) => {
+      requested.push(String(input));
+      if (String(input).includes("/chats/")) return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", estimateFor(new Date(Date.now() + 45_000).toISOString()))));
+      return Promise.resolve(Response.json({ providerProfileId: "p" }));
+    });
+    const view = render(<ActiveChatCacheExpiryToast />);
+    await view.findByLabelText("quota_chat_cache_toast_label");
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.some((url) => url.includes("openrouter.ai"))).toBe(false);
+    expect(requested.every((url) => url.includes("/quota"))).toBe(true);
+  });
+});
