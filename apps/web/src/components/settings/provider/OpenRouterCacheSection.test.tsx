@@ -206,37 +206,68 @@ describe("OpenRouterCacheSection explicit policies", () => {
     );
     openDisclosure(view, en.openrouter_cache_title);
 
-    expect(view.getByRole("radio", { name: en.openrouter_cache_ttl_5m })).toBeTruthy();
-    expect(view.queryByRole("radio", { name: en.openrouter_cache_ttl_1h })).toBeNull();
+    expect(view.getByText(en.openrouter_cache_ttl_5m)).toBeTruthy();
+    expect(view.queryByRole("radiogroup")).toBeNull();
+    expect(view.queryByText(en.openrouter_cache_ttl_1h)).toBeNull();
     expect(view.getByTestId("openrouter-cache-write-price").textContent).toContain("$1.875");
   });
 
-  test("disabled cache hides the TTL block; unknown write price omits the line", () => {
+  test("disabled cache hides the TTL and price; enabled cache labels an unknown write price", () => {
     const endpoint = claudeEndpoint();
     const policy = endpoint.cachePolicy;
     if (policy?.kind !== "explicit") throw new Error("Claude fixture must carry an explicit policy");
-    const view = render(
+    const routes = makeCacheRoutes({
+      preference: { routeTag: "anthropic" },
+      pinState: {
+        kind: "pinned",
+        routeTag: "anthropic",
+        endpoint: { ...endpoint, cachePolicy: { ...policy, writePrice5m: undefined } },
+        lastSuccessAt: "2026-12-08T12:00:00.000Z",
+      },
+    });
+    const panel = (cacheEnabled: boolean) => (
       <LocaleProvider initialLocale="en">
         <OpenRouterCacheSection
-          routes={makeCacheRoutes({
-            preference: { routeTag: "anthropic" },
-            pinState: {
-              kind: "pinned",
-              routeTag: "anthropic",
-              endpoint: { ...endpoint, cachePolicy: { ...policy, writePrice5m: undefined } },
-              lastSuccessAt: "2026-12-08T12:00:00.000Z",
-            },
-          })}
+          routes={cacheEnabled ? { ...routes, preference: { routeTag: "anthropic", cache: { enabled: true, ttl: "5m" } } } : routes}
           onSaveCache={() => {}}
         />
-      </LocaleProvider>,
+      </LocaleProvider>
     );
+    const view = render(panel(false));
     openDisclosure(view, en.openrouter_cache_title);
 
     expect(view.queryByRole("radio", { name: en.openrouter_cache_ttl_5m })).toBeNull();
     expect(view.queryByTestId("openrouter-cache-write-price")).toBeNull();
     // The independent warning stays reachable even with caching off.
     expect(view.getByRole("switch", { name: en.openrouter_cache_notify })).toBeTruthy();
+    view.rerender(panel(true));
+    expect(view.getByTestId("openrouter-cache-write-price").textContent).toBe(en.openrouter_cache_write_price_unknown);
+  });
+
+  test("an unsupported saved 1h TTL stays inactive until the user enables the available TTL", () => {
+    const endpoint = geminiEndpoint();
+    const patches: unknown[] = [];
+    const view = render(
+      <LocaleProvider initialLocale="en">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({
+            endpoints: [endpoint],
+            routeTag: endpoint.tag,
+            preference: { routeTag: endpoint.tag, cache: { enabled: true, ttl: "1h" }, expiryWarningEnabled: true },
+            pinState: { kind: "pinned", routeTag: endpoint.tag, endpoint, lastSuccessAt: "2026-12-08T12:00:00.000Z" },
+          })}
+          onSaveCache={(patch) => patches.push(patch)}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(view, en.openrouter_cache_title);
+    const toggle = view.getByRole("switch", { name: en.openrouter_cache_enabled });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(view.getByText(en.openrouter_cache_unsupported_ttl)).toBeTruthy();
+    expect(view.getByRole("switch", { name: en.openrouter_cache_notify }).getAttribute("aria-checked")).toBe("true");
+    expect(patches).toEqual([]);
+    fireEvent.click(toggle);
+    expect(patches).toEqual([{ cache: { enabled: true, ttl: "5m" } }]);
   });
 });
 
@@ -469,9 +500,9 @@ describe("ProviderModal cache seam (network boundary)", () => {
       },
     });
 
-    // The saved preference projects back into the form: 5m-only tabs + write price appear.
-    await waitFor(() => expect(view.getByRole("radio", { name: en.openrouter_cache_ttl_5m })).toBeTruthy());
-    expect(view.queryByRole("radio", { name: en.openrouter_cache_ttl_1h })).toBeNull();
+    // The saved preference projects back into the form: fixed 5m TTL + write price appear.
+    await waitFor(() => expect(view.getByText(en.openrouter_cache_ttl_5m)).toBeTruthy());
+    expect(view.queryByRole("radiogroup", { name: en.openrouter_cache_ttl_label })).toBeNull();
     expect(view.getByTestId("openrouter-cache-write-price").textContent).toContain("$1.875");
 
     fireEvent.click(view.getByRole("switch", { name: en.openrouter_cache_notify }));

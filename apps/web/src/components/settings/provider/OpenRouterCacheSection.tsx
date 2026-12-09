@@ -19,8 +19,8 @@ import { Toggle } from "../../shared/Toggle.js";
  * it never re-derives policy from raw route fields. A second frontend
  * derivation would be a review defect.
  *
- * Explicit routes show the enable toggle + TTL tabs (the 1h tab renders only
- * when the current route's facts offer it) + the selected-TTL write price;
+ * Explicit routes show the enable toggle, the supported TTL (tabs only
+ * when there is a choice) and the selected-TTL write price or unknown state;
  * non-explicit routes (implicit/observational/unknown) show the muted unknown
  * paragraph with no TTL control. The expiry warning is independent of both
  * and always renders. Warming lives in a later unit — no stub here.
@@ -73,9 +73,23 @@ export function OpenRouterCacheSection({
 
   const policy = selectedEndpoint(routes)?.cachePolicy;
   const explicit = policy?.kind === "explicit" ? policy : null;
-  const enabled = routes.preference?.cache?.enabled ?? false;
-  const ttl = routes.preference?.cache?.ttl ?? "5m";
-  const priceText = explicit ? writePriceLine(ttl === "1h" ? explicit.writePrice1h : explicit.writePrice5m, t) : null;
+  const ttls = explicit?.ttls ?? [];
+  const saved = routes.preference?.cache;
+  const savedTtl = saved?.ttl;
+  const supported = savedTtl !== undefined && ttls.includes(savedTtl);
+  const ttl = supported ? savedTtl : ttls[0];
+  // A pin change or a new catalogue can invalidate a previously saved TTL.
+  // Match the request's fail-closed behavior; never save a substitute until
+  // the user explicitly enables caching with a supported duration.
+  const enabled = saved?.enabled === true && supported;
+  const unsupportedTtl = saved?.enabled === true && !supported;
+  const ttlOptions = ttls.map((value) => ({
+    value,
+    label: t(value === "1h" ? "openrouter_cache_ttl_1h" : "openrouter_cache_ttl_5m"),
+  }));
+  const writePrice = routes.pinState.kind === "stale" ? undefined
+    : ttl === "1h" ? explicit?.writePrice1h : explicit?.writePrice5m;
+  const priceText = writePriceLine(writePrice, t) ?? t("openrouter_cache_write_price_unknown");
 
   return (
     <div className={cn("mt-4 overflow-hidden rounded-lg border border-border2", className)} data-testid="openrouter-cache-section">
@@ -99,7 +113,7 @@ export function OpenRouterCacheSection({
       </div>
 
       <AnimatedDisclosure open={open} className="border-t border-border2 bg-surface p-4">
-        {explicit ? (
+        {explicit && ttl ? (
           <div className="mb-3 rounded-lg border border-border2 bg-s2 px-4 py-3">
             <div className="flex items-center gap-3">
               <Toggle
@@ -111,7 +125,7 @@ export function OpenRouterCacheSection({
               <div>
                 <div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("openrouter_cache_enabled")}</div>
                 <div className="mt-0.5 text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
-                  {t("openrouter_cache_enabled_hint")}
+                  {t(unsupportedTtl ? "openrouter_cache_unsupported_ttl" : "openrouter_cache_enabled_hint")}
                 </div>
               </div>
             </div>
@@ -119,24 +133,21 @@ export function OpenRouterCacheSection({
             {enabled && (
               <div className="mt-3">
                 <div className={lblCls}>{t("openrouter_cache_ttl_label")}</div>
-                <SegmentedControl
-                  value={ttl}
-                  options={[
-                    { value: "5m", label: t("openrouter_cache_ttl_5m") },
-                    ...(explicit.ttls.includes("1h")
-                      ? [{ value: "1h", label: t("openrouter_cache_ttl_1h") } as const]
-                      : []),
-                  ]}
-                  onChange={(next) => onSaveCache({ cache: { enabled: true, ttl: next } })}
-                  disabled={saving}
-                  ariaLabel={t("openrouter_cache_ttl_label")}
-                  wrap
-                />
-                {priceText && (
-                  <p data-testid="openrouter-cache-write-price" className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] tabular-nums text-t3">
-                    {priceText}
-                  </p>
+                {ttlOptions.length > 1 ? (
+                  <SegmentedControl
+                    value={ttl}
+                    options={ttlOptions}
+                    onChange={(next) => onSaveCache({ cache: { enabled: true, ttl: next } })}
+                    disabled={saving}
+                    ariaLabel={t("openrouter_cache_ttl_label")}
+                    wrap
+                  />
+                ) : (
+                  <p className="font-ui text-[calc(var(--ui-fs)-1px)] text-t1">{ttlOptions[0]?.label}</p>
                 )}
+                <p data-testid="openrouter-cache-write-price" className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] tabular-nums text-t3">
+                  {priceText}
+                </p>
               </div>
             )}
           </div>

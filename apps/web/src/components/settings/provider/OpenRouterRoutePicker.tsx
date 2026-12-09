@@ -407,11 +407,8 @@ export function OpenRouterRoutePicker({
     showUseAuto = true;
   } else if (routes.catalogStatus === "empty") {
     statusText = t("openrouter_route_empty");
-  } else if (routes.pinState.kind === "pinned") {
-    statusText =
-      routes.pinState.endpoint.serviceTier === "flex"
-        ? t("openrouter_route_hint_flex")
-        : t("openrouter_route_hint_pinned");
+  } else if (routes.pinState.kind === "pinned" && routes.pinState.endpoint.serviceTier === "flex") {
+    statusText = t("openrouter_route_hint_flex");
   } else if (routes.pinState.kind === "auto") {
     statusText = t("openrouter_route_hint_auto");
   }

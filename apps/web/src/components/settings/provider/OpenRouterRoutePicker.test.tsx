@@ -281,6 +281,25 @@ describe("OpenRouterRoutePicker component states and interaction", () => {
     expect(view.getByTestId("openrouter-route-section").textContent).toContain(en.openrouter_route_hint_flex);
   });
 
+  test("a healthy Standard pin shows prices without an extra status announcement", () => {
+    const endpoint = makeEndpoint({ tag: "google-ai-studio", providerName: "Google AI Studio" });
+    const routes = makeRoutesState({
+      endpoints: [endpoint],
+      routeTag: endpoint.tag,
+      pinState: { kind: "pinned", routeTag: endpoint.tag, endpoint, lastSuccessAt: "2026-12-08T12:00:00.000Z" },
+    });
+    const view = render(
+      <LocaleProvider initialLocale="en">
+        <OpenRouterRoutePicker routes={routes} onSelectRoute={() => {}} />
+      </LocaleProvider>,
+    );
+    const trigger = getTrigger(view);
+    expect(trigger.textContent).toContain("Google AI Studio · Standard");
+    expect(trigger.textContent).toContain("Input $1");
+    const descriptions = trigger.getAttribute("aria-describedby")?.split(/\s+/).map((id) => document.getElementById(id)?.textContent);
+    expect(descriptions).toEqual([en.openrouter_route_units]);
+  });
+
   test("marks stale quotes as non-live in trigger, open options, and hint, and wires Retry + Use Auto", async () => {
     let refreshCount = 0;
     const selected: Array<string | null> = [];
