@@ -45,7 +45,7 @@
     "packages/prompt-pipeline/src/assemble.ts": 1218,
     "packages/prompt-pipeline/src/macro-registry.ts": 867,
     "services/api/src/api/adapters/image-gen-adapter.ts": 1477,
-    "services/api/src/domain/chat/live-chat-orchestrator.ts": 917,
+    "services/api/src/domain/chat/live-chat-orchestrator.ts": 898,
     "services/api/src/domain/insights/objective-service.ts": 820,
     "services/api/src/domain/insights/tracker-service.ts": 1110,
     "services/api/src/domain/interactive/experience-playground.ts": 1319,
