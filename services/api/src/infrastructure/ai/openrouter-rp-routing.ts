@@ -94,7 +94,13 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
           }
         }
         if (applied) {
-          const identity = { ...request, messages: markedMessages.slice(0, Math.max(0, boundary + 1)) };
+          const identity = {
+            messages: messages.slice(0, Math.max(0, boundary + 1)),
+            tools: request.tools,
+            reasoning: request.reasoning,
+            reasoning_effort: request.reasoning_effort,
+            thinking: request.thinking,
+          };
           cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
           init = { ...init, body: JSON.stringify(request) };
         }

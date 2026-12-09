@@ -2,11 +2,66 @@ import { afterAll, beforeEach, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createStoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
+import { chatOpenRouterQuotaRecordSchema } from "@vibe-tavern/api-contracts";
+import { Hono } from "hono";
+import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { testFetch } from "./test-fetch-seam.js";
+import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
+
+test("cache estimate follows sent order, identity and write-time TTL", () => {
+  const base: OpenRouterCacheFact = { requestId: "write", sentAt: new Date(0).toISOString(), branchId: "branch", providerProfileId: "profile", keyRevision: "key", cacheModel: "model", cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "route", cacheReadTokens: 0, cacheWriteTokens: 2 };
+  const read: OpenRouterCacheFact = { ...base, requestId: "read", sentAt: new Date(240_000).toISOString(), cacheRequestTtl: "1h", cacheReadTokens: 4, cacheWriteTokens: 0 };
+  expect(estimateOpenRouterCache([], "branch", 0)).toBeNull();
+  expect(estimateOpenRouterCache([read], "branch", 240_000)).toBeNull();
+  // Finish order is reversed: the later-sent read settles before the earlier write.
+  expect(estimateOpenRouterCache([read, base], "branch", 300_000)).toMatchObject({
+    state: "warm", warmUntil: new Date(540_000).toISOString(), provenance: { requestId: "write", ttl: "5m" },
+  });
+  expect(estimateOpenRouterCache([base, { ...read, cachePrefixIdentity: "other" }], "branch", 300_000)?.warmUntil).toBe(new Date(300_000).toISOString());
+  expect(estimateOpenRouterCache([base, { ...read, cacheReadTokens: 0 }], "branch", 300_000)?.state).toBe("expired");
+  expect(estimateOpenRouterCache([{ ...base, cacheWriteTokens: null, cacheReadTokens: null }], "branch", 0)).toBeNull();
+  expect(estimateOpenRouterCache([base, { ...read, cacheWriteTokens: 1, cachePrefixIdentity: "longer" }], "branch", 300_000)).toMatchObject({
+    warmUntil: new Date(3_840_000).toISOString(), provenance: { requestId: "read", ttl: "1h", prefixIdentity: "longer" },
+  });
+  expect(estimateOpenRouterCache([base, { ...read, sentAt: new Date(300_000).toISOString() }], "branch", 300_000)?.state).toBe("expired");
+  const fixed = { ...base, cacheRequestTtl: "1h" as const };
+  expect(estimateOpenRouterCache([fixed, read], "branch", 300_000)?.warmUntil).toBe(new Date(3_600_000).toISOString());
+  const gemini = { ...base, cachePolicy: "gemini" as const };
+  expect(estimateOpenRouterCache([gemini, { ...read, cachePolicy: "gemini" as const }], "branch", 300_000)?.warmUntil).toBe(new Date(300_000).toISOString());
+  for (const change of [{ cacheRouteTag: "different" }, { keyRevision: "other" }, { branchId: "other" }, { cacheModel: "other" }]) {
+    const other = { ...read, ...change };
+    expect(estimateOpenRouterCache([base, other], other.branchId ?? "", 240_000)).toBeNull();
+  }
+});
+
+test("metering settles overlapping sends out of order and quota projects the write provenance", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-facts-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const start = Date.now() - 10_000;
+  const timestamp = new Date(start).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: "chat", characterId: "character", activeBranchId: "branch", title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: "branch", chatId: "chat", label: "Branch", createdAt: timestamp }).run();
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  const dispatch = { providerProfileId: "profile", keyRevision: "revision", chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" };
+  const finishWrite = meter.dispatch({ ...dispatch, sentAt: start });
+  const finishRead = meter.dispatch({ ...dispatch, sentAt: start + 1_000 });
+  const binding = { cachePolicy: "claude" as const, cacheRequestTtl: "5m" as const, cachePrefixIdentity: "prefix", cacheRouteTag: "route" };
+  finishRead({ sentAt: start + 1_000, ...binding, cacheReadTokens: 10 });
+  expect(estimateOpenRouterCache(requests.listByChat("chat"), "branch", start + 2_000)).toBeNull();
+  finishWrite({ sentAt: start, ...binding, cacheWriteTokens: 10 });
+  const app = new Hono().route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests }));
+  const response = await app.request("/api/chats/chat/quota");
+  expect(response.status).toBe(200);
+  const quota = chatOpenRouterQuotaRecordSchema.parse(await response.json());
+  expect(quota.cacheEstimate).toMatchObject({ state: "warm", warmUntil: new Date(start + 301_000).toISOString(), provenance: { model: "model", routeTag: "route", keyRevision: "revision", branchId: "branch", ttl: "5m" } });
+});
 
 const originalFetch = globalThis.fetch;
 const originalMirror = getOpenRouterEndpointsMirror();
@@ -38,7 +93,8 @@ test("Claude caches the growing prefix at request level and records its binding"
   const second = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt });
   expect(second.openRouterObservations?.[0]?.cachePrefixIdentity).toBe(firstHash);
   const fiveMinute = { ...profile, openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: true, ttl: "5m" as const } } } };
-  await nonstreamingProviderExecute({ profile: fiveMinute, model, rpRouting: true, prompt });
+  const fiveMinuteResult = await nonstreamingProviderExecute({ profile: fiveMinute, model, rpRouting: true, prompt });
+  expect(fiveMinuteResult.openRouterObservations?.[0]?.cachePrefixIdentity).toBe(firstHash);
   expect(body?.cache_control).toEqual({ type: "ephemeral" });
   const disabled = { ...profile, openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: false, ttl: "1h" as const } } } };
   await nonstreamingProviderExecute({ profile: disabled, model, rpRouting: true, prompt });

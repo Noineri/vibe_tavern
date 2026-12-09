@@ -11,6 +11,7 @@ import { normalizeOpenRouterMoney, sumOpenRouterMoney, type ChatNotification } f
 import { notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
+import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Chat Events Feature — reusable per-chat SSE channel + chat-scoped Quota read
@@ -124,6 +125,7 @@ async function readChatOpenRouterQuota(
     }
   }
 
+  const cacheEstimate = estimateOpenRouterCache(chatRows, branchId, Date.now());
   return {
     chatId,
     branchId,
@@ -133,6 +135,7 @@ async function readChatOpenRouterQuota(
       warm: summarizeSpend(warmRows),
     },
     lastReply: latest ? toLastReply(latest) : null,
+    ...(cacheEstimate ? { cacheEstimate } : {}),
   };
 }
 

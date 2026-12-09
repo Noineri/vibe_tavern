@@ -321,6 +321,16 @@ export const chatOpenRouterQuotaRecordSchema = z.object({
     warm: chatOpenRouterSpendSummarySchema,
   }).strict(),
   lastReply: chatOpenRouterLastReplySchema.nullable(),
+  cacheEstimate: z.object({
+    state: z.enum(["warm", "expired"]),
+    warmUntil: canonicalUtcInstantSchema,
+    provenance: z.object({
+      requestId: z.string().min(1), sentAt: canonicalUtcInstantSchema,
+      providerProfileId: z.string().min(1), keyRevision: z.string().min(1), branchId: z.string().min(1),
+      model: z.string().min(1), routeTag: z.string().min(1), prefixIdentity: z.string().min(1),
+      policy: z.enum(["claude", "gemini"]), ttl: z.enum(["5m", "1h"]),
+    }).strict(),
+  }).strict().nullable().optional(),
 }).strict();
 
 export type ChatOpenRouterQuotaRecord = z.infer<typeof chatOpenRouterQuotaRecordSchema>;
