@@ -15,4 +15,5 @@ test("policy requires documented exact routes and verified endpoint facts", () =
     expect(deriveOpenRouterCachePolicy({ model, endpoint: row, transport: "chat_completions" }).kind).toBe("observational");
   }
   expect(deriveOpenRouterCachePolicy({ model: "anthropic/test", transport: "chat_completions" }).kind).toBe("observational");
+  expect(deriveOpenRouterCachePolicy({ model: "google/test", endpoint: endpoint("google-ai-studio", {}, true), transport: "chat_completions" })).toMatchObject({ kind: "observational", implicitLifetime: "variable-average-3-5m" });
 });

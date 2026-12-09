@@ -2,7 +2,7 @@ import { COAUTHOR_TRANSPORT } from "@vibe-tavern/domain";
 import type { OpenRouterEndpoint } from "./openrouter-endpoints-parser.js";
 
 export type OpenRouterCachePolicy =
-  | { kind: "observational"; cacheReadPrice?: string }
+  | { kind: "observational"; cacheReadPrice?: string; implicitLifetime?: "variable-average-3-5m" }
   | { kind: "explicit"; provider: "claude" | "gemini"; ttls: readonly ("5m" | "1h")[]; sliding: boolean; cacheReadPrice?: string; writePrice5m?: string; writePrice1h?: string };
 
 // OpenRouter Prompt Caching documents per-block markers across Anthropic-compatible
@@ -15,7 +15,8 @@ const GEMINI_TAGS = new Set(["google-ai-studio", "google-vertex", "google-vertex
 export function deriveOpenRouterCachePolicy(input: { model: string; endpoint?: OpenRouterEndpoint; transport: string }): OpenRouterCachePolicy {
   const row = input.endpoint;
   const read = row?.pricing.input_cache_read;
-  const observational: OpenRouterCachePolicy = { kind: "observational", ...(read !== undefined ? { cacheReadPrice: read } : {}) };
+  const observational: OpenRouterCachePolicy = { kind: "observational", ...(read !== undefined ? { cacheReadPrice: read } : {}),
+    ...(input.model.startsWith("google/") && row?.supportsImplicitCaching === true ? { implicitLifetime: "variable-average-3-5m" as const } : {}) };
   if (!row || row.supportsImplicitCaching !== false || input.transport !== COAUTHOR_TRANSPORT.chatCompletions) return observational;
   const prices = {
     ...(read !== undefined ? { cacheReadPrice: read } : {}),

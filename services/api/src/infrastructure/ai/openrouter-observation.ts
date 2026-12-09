@@ -142,13 +142,14 @@ function mergeReceipt(receipt: OpenRouterObservation, evidence: OpenRouterObserv
 export function observeOpenRouterResponse(
   response: Response, observations: OpenRouterObservation[], sentAt: number, expectation?: OpenRouterReceiptExpectation,
   meter?: { settle: OpenRouterReceiptSink; signal?: AbortSignal },
+  cache?: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag">,
 ): Response {
   if (!response.ok || !response.body) return response;
-  let receipt: OpenRouterObservation = { sentAt };
+  let receipt: OpenRouterObservation = { sentAt, ...cache };
   observations.push(receipt);
   // The diagnostics array merges IDs across responses; settlement must never
   // borrow receipt fields from another actual dispatch.
-  const dispatchReceipt: OpenRouterObservation | undefined = meter ? { sentAt } : undefined;
+  const dispatchReceipt: OpenRouterObservation | undefined = meter ? { sentAt, ...cache } : undefined;
   let candidate: OpenRouterObservation = { sentAt };
   const assign = (path: string, value: string, quoted: boolean, at?: number) => {
     if (path === "id" && quoted && value) candidate.generationId = value;

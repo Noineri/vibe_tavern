@@ -29,6 +29,8 @@ export class OpenRouterMetering {
     if (inserted) this.notifyChatUpdated(attempt);
     return ({ sentAt: _sentAt, ...receipt }) => {
       try {
+        // Cache facts travel on the receipt contract but are not yet persisted;
+        // ORR-52 owns durable metering and expiry wiring.
         const settled = this.requests.settle(requestId, receipt);
         if (settled) this.notifyChatUpdated(attempt);
       } catch (error) {

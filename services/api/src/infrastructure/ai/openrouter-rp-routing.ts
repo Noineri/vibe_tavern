@@ -1,4 +1,6 @@
-import { isRecord } from "@vibe-tavern/domain";
+import { createHash } from "node:crypto";
+import { COAUTHOR_TRANSPORT, isRecord } from "@vibe-tavern/domain";
+import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
@@ -39,6 +41,11 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
   if (routing.kind === "auto" && !isOfficialOpenRouterApiBaseUrl(input.profile.endpoint)) return { fetch: transport, flex: false };
   const wire = routing.kind === "pin" ? routing.wire : undefined;
   const receiptExpectation = routing.kind === "pin" ? routing.receiptExpectation : undefined;
+  const preference = input.profile.openRouterModelPreferences?.[input.model]?.cache;
+  const status = wire && preference?.enabled ? await getOpenRouterEndpointsMirror()?.getStatus(input.model) : undefined;
+  const endpoint = status && !status.error && status.snapshot?.catalog.modelId === input.model
+    ? status.snapshot.catalog.endpoints.find((row) => row.tag === wire?.provider.only[0]) : undefined;
+  const policy = deriveOpenRouterCachePolicy({ model: input.model, endpoint, transport: input.policySnapshot?.transport ?? input.transport ?? COAUTHOR_TRANSPORT.chatCompletions });
   const observations: OpenRouterObservation[] = [];
   const flex = wire?.service_tier === "flex";
   const evidence: FlexDispatchEvidence | undefined = flex ? { outcome: "not-dispatched" } : undefined;
@@ -60,6 +67,25 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       delete request.route;
       Object.assign(request, wire);
       init = { ...init, body: JSON.stringify(request) };
+    }
+    let cache: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag"> | undefined;
+    if (wire && request && preference?.enabled && policy.kind === "explicit" && policy.ttls.includes(preference.ttl)) {
+      const messages = request.messages;
+      if (Array.isArray(messages) && !JSON.stringify(request).includes('"cache_control"')) {
+        // Only the leading system run is verified stable; history and later injections remain outside the boundary.
+        let boundary = -1;
+        while (boundary + 1 < messages.length && isRecord(messages[boundary + 1]) && messages[boundary + 1].role === "system") boundary++;
+        const last = messages[boundary];
+        if (isRecord(last) && typeof last.content === "string") {
+          const marker = policy.provider === "claude" && preference.ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+          const marked = messages.slice();
+          marked[boundary] = { ...last, content: [{ type: "text", text: last.content, cache_control: marker }] };
+          request = { ...request, messages: marked };
+          const identity = { ...request, messages: marked.slice(0, boundary + 1) };
+          cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: createHash("sha256").update(JSON.stringify(identity)).digest("hex") };
+          init = { ...init, body: JSON.stringify(request) };
+        }
+      }
     }
     const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;
     let sentAt = 0;
@@ -83,7 +109,7 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       return response;
     }, { preconnect: baseFetch.preconnect });
     const response = evidence ? await fetchOpenRouterFlex(dispatch, url, init) : await dispatch(url, init);
-    return observeOpenRouterResponse(response, observations, sentAt, receiptExpectation, settleReceipt ? { settle: settleReceipt, signal } : undefined);
+    return observeOpenRouterResponse(response, observations, sentAt, receiptExpectation, settleReceipt ? { settle: settleReceipt, signal } : undefined, cache);
   }, { preconnect: baseFetch.preconnect });
   return { fetch: wrapped, flex, observations, ...(evidence ? { evidence } : {}) };
 }

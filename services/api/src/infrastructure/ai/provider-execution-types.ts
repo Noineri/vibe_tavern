@@ -112,6 +112,10 @@ export interface OpenRouterObservation {
   inputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  cachePolicy?: "claude" | "gemini";
+  cacheRequestTtl?: "5m" | "1h";
+  cachePrefixIdentity?: string;
+  cacheRouteTag?: string;
   pinMismatch?: boolean;
 }
 
