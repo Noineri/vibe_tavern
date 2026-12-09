@@ -328,13 +328,40 @@ Restart fails interrupted running jobs with a retry reason and resumes pending j
 |---|---|
 | `GET /api/agent-runs` | Active `{ threadId, owner, kind, title, startedAt }[]`; startedAt is epoch milliseconds |
 | `GET /api/agent-runs/events` | SSE `ready`, then `agent.run` with `{ threadId, owner, kind, title, state }`; state is started/finished/asking/failed/stopped |
-| `GET /api/chats/:chatId/events` | Existing per-chat SSE: ready, summary.started/generated/failed/cancelled, queue.updated |
+| `GET /api/chats/:chatId/events` | Existing per-chat SSE: ready, summary.started/generated/failed/cancelled, queue.updated, openrouter.quota.updated |
 
 Chat generations use threadId `chat:<chatId>` and owner `{ kind: "chat", chatId, mode }`; agent-thread owners retain script or chat-branch identities.
 The app lifecycle channel is not a durable notification inbox or a generation-delta stream.
 `queue.updated` carries an empty payload because the channel already identifies the chat; clients refetch its canonical queue, including after reconnect's ready handshake.
 Manual summary events carry `source: "manual"`; generated also carries summaryId/label, and cancelled is quiet.
 Remote EventSource clients authenticate with the same token query convention as the other SSE routes.
+`openrouter.quota.updated` is a local read-model invalidation on recorded dispatch or settlement, not a charge or a provider poll.
+
+### `GET /api/chats/:chatId/quota`
+
+Read the local OpenRouter request journal for this chat; this route makes no upstream request.
+**Query:** optional `branchId` in `chatOpenRouterQuotaQuerySchema`; defaults to the active branch and must belong to this chat.
+**Response:** `chatOpenRouterQuotaRecordSchema`.
+
+- `totals` adds recorded charges across the chat's branches; `byPurpose.chat` and `byPurpose.warm` separate foreground requests from warming.
+- USD amounts are canonical decimal strings; the sum contains only known charges, and `unknownCount` counts the rest.
+- `lastReply` is the latest foreground dispatch in the selected branch with reply evidence, not the current provider selection or a warm attempt.
+- `provider`, `serviceTier` and `endpointTag` describe reported response metadata; absence stays `null` and a request's outbound pin is not a reported tag.
+- `cacheEstimate`, when present, gives an approximate `warmUntil` and its provenance; it is not an upstream expiry guarantee.
+- A positive cached-token count alone does not establish a deadline; an unknown estimate is omitted and cannot drive an alert.
+- Credential revisions and cached-prefix identities stay server-side; rotating the originating key or deleting its profile retires the estimate without erasing charges.
+
+### `POST /api/chats/:chatId/warming-lease`
+
+Renew the browser's short, authenticated visibility lease for the active RP chat; this does not request warming or an upstream lookup.
+**Body:** strict `chatOpenRouterWarmingLeaseSchema`, with `clientId`, `branchId`, `profileId`, `model`, `route`, `visible`, and epoch-millisecond `issuedAt` and `expiresAt`; it contains no prompt or provider credentials.
+**Response:** `{ ok: true }` on acceptance; malformed, replayed, expired or out-of-scope leases are rejected.
+
+A live lease matches the chat's active branch and the active OpenRouter API-key profile, its default model, exact saved route, and saved warming opt-in.
+Expiry must be in the future and at most 30 seconds from issuance; issuance must be less than 30 seconds old and not in the future.
+The web client renews every 20 seconds while eligible and visible, rechecking the scope before posting.
+Chat and Sidechat are the same open RP chat for this purpose; hiding the document or leaving the view stops renewal and lets this lease expire.
+Separate tabs have separate client IDs; an accepted lease never makes an unproven route eligible to dispatch.
 
 ### `POST /api/chats/:chatId/messages/:messageId/variants/:variantIndex/select`
 
@@ -1030,6 +1057,30 @@ Remove a model from favorites.
 | `GET /api/providers/:providerId/model-settings/:modelId` | — | `ProviderModelSettingsRecord \| null` |
 | `PUT /api/providers/:providerId/model-settings/:modelId` | `modelSettingsOverlaySchema` (partial sampler fields) | `ProviderModelSettingsRecord` (upsert) |
 | `DELETE /api/providers/:providerId/model-settings/:modelId` | — | `{ ok: true }` |
+
+### OpenRouter route preferences and Quota
+
+See the [OpenRouter user guide](../guides/openrouter-tiers.md) for the settings and chat surfaces.
+
+On an official OpenRouter Chat Completions profile, `openRouterModelPreferences` in provider records holds per-model route and cache choices independently of `bindPerModel`.
+A missing or `null` `routeTag` means Auto; a non-null tag is a request preference, never a response observation.
+The server verifies the exact pin for the invoked model against a current endpoint lookup and fails closed on stale, ambiguous, or incompatible evidence; it does not add a fallback route.
+Auto requests are not rewritten to adopt a pin or an explicit cache marker.
+
+| Endpoint | Contract |
+|----------|----------|
+| `POST /api/providers/openrouter-endpoints` | `openRouterEndpointsLookupSchema`: saved profile ID + model ID, or draft proxy policy + model ID. Looks up the fixed OpenRouter endpoint catalogue without a provider key. Returns `openRouterEndpointsStatusSchema` with lookup status, endpoint prices per token, and projected cache policy. Last-good rows may remain on error; they do not authorize a pin. |
+| `PATCH /api/providers/:providerId/openrouter-warming` | Strict `openRouterWarmingIntentSchema`: `{ model, warmingEnabled }`. Returns the saved provider record. Enabling requires valid saved spend and time limits. OFF invalidates that model's live warming scope immediately without discarding incurred charges. |
+| `GET /api/providers/:providerId/quota-capability` | `ProviderQuotaCapabilityRecord` with the profile's quota kind and poll capability. |
+| `GET /api/providers/:providerId/quota` | `ProviderQuotaRecord`, the current local snapshot/config/error projection, without querying the provider. |
+| `PUT /api/providers/:providerId/quota-config` | `updateProviderQuotaConfigSchema`; saves display, poll interval and supported notification settings, returning `ProviderQuotaRecord`. Polling is managed by the server, not triggered by a Quota read. |
+
+Generic provider writes may update the named model entries and limits, but preserve the saved warming switch; only the narrow intent endpoint changes it.
+New profiles start with warming off.
+The `/key` monetary limit and a fresh reported free-model daily counter are separate facts.
+If the daily counter is missing, stale, or cannot be attributed to the current key and UTC day, `openRouterFreeAttempts` may report local attempts only; it is never used to infer OpenRouter's remaining allowance.
+Chat spend, reply receipts, and estimated cache expiry use the separate [chat Quota read](#get-apichatschatidquota).
+The runtime does not dispatch live paid warming without verified route, prefix, and billing evidence; setting the preference or renewing a lease does not establish that evidence.
 
 ### Co-Author per-connection generation settings
 
