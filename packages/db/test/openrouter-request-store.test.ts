@@ -42,6 +42,13 @@ describe('OpenRouterRequestStore', () => {
     expect(store.listByChat('direct')).toHaveLength(3);
   });
 
+  test('persists cache evidence idempotently per dispatch', () => {
+    dispatch('cache', 'fork', today, false);
+    store.settle('cache', { cachePolicy: 'claude', cacheRequestTtl: '1h', cachePrefixIdentity: 'prefix', cacheRouteTag: 'route' });
+    store.settle('cache', { cachePolicy: 'gemini', cacheRequestTtl: '5m', cachePrefixIdentity: 'other', cacheRouteTag: 'other' });
+    expect(store.get('cache')).toMatchObject({ cachePolicy: 'claude', cacheRequestTtl: '1h', cachePrefixIdentity: 'prefix', cacheRouteTag: 'route' });
+  });
+
   test('rolls back writes and retains only anonymous current-day free facts on either deletion path', () => {
     expect(() => db.transaction((tx) => {
       new OpenRouterRequestStore(tx).dispatch({ requestId: 'rollback', providerProfileId: 'profile', keyRevision: 'revision', chatId: null, branchId: null, purpose: 'chat', sentAt: today, freeAttempt: true });
@@ -53,7 +60,7 @@ describe('OpenRouterRequestStore', () => {
       dispatch(`${chat}-old`, chat, yesterday);
       dispatch(`${chat}-paid`, chat, today, false);
       dispatch(`${chat}-free`, chat);
-      store.settle(`${chat}-free`, { generationId: `${chat}-generation`, cost: '3', provider: 'vendor' });
+      store.settle(`${chat}-free`, { generationId: `${chat}-generation`, cost: '3', provider: 'vendor', cachePolicy: 'claude', cacheRequestTtl: '5m', cachePrefixIdentity: 'sensitive-prefix', cacheRouteTag: 'route', cacheModel: 'model' });
     }
     dispatch('anonymous', null);
     db.delete(chats).where(eq(chats.id, 'direct')).run();
@@ -67,6 +74,11 @@ describe('OpenRouterRequestStore', () => {
       expect(row?.cost).toBeNull();
       expect(row?.generationId).toBeNull();
       expect(row?.provider).toBeNull();
+      expect(row?.cachePolicy).toBeNull();
+      expect(row?.cacheRequestTtl).toBeNull();
+      expect(row?.cachePrefixIdentity).toBeNull();
+      expect(row?.cacheRouteTag).toBeNull();
+      expect(row?.cacheModel).toBeNull();
     }
     expect(store.get('anonymous')).not.toBeNull();
     expect(store.countFreeAttempts('profile', 'revision', today.slice(0, 10))).toBe(6);

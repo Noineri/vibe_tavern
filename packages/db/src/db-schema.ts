@@ -2546,6 +2546,11 @@ export const openRouterRequests = sqliteTable('openrouter_requests', {
   inputTokens: integer('input_tokens'),
   cacheReadTokens: integer('cache_read_tokens'),
   cacheWriteTokens: integer('cache_write_tokens'),
+  cachePolicy: text('cache_policy', { enum: ['claude', 'gemini'] }),
+  cacheRequestTtl: text('cache_request_ttl', { enum: ['5m', '1h'] }),
+  cachePrefixIdentity: text('cache_prefix_identity'),
+  cacheRouteTag: text('cache_route_tag'),
+  cacheModel: text('cache_model'),
   firstResponseAt: integer('first_response_at'),
   pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
 }, (table) => ({

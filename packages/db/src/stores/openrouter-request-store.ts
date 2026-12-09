@@ -5,7 +5,7 @@ import { openRouterRequests } from '../db-schema.js';
 
 export type OpenRouterRequest = typeof openRouterRequests.$inferSelect;
 export type OpenRouterDispatch = Pick<OpenRouterRequest, 'requestId' | 'providerProfileId' | 'keyRevision' | 'chatId' | 'branchId' | 'purpose' | 'sentAt' | 'freeAttempt'>;
-export type OpenRouterSettlement = Partial<Pick<OpenRouterRequest, 'generationId' | 'provider' | 'serviceTier' | 'endpointTag' | 'cost' | 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'firstResponseAt' | 'pinMismatch'>>;
+export type OpenRouterSettlement = Partial<Pick<OpenRouterRequest, 'generationId' | 'provider' | 'serviceTier' | 'endpointTag' | 'cost' | 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'firstResponseAt' | 'pinMismatch' | 'cachePolicy' | 'cacheRequestTtl' | 'cachePrefixIdentity' | 'cacheRouteTag' | 'cacheModel'>>;
 
 /** Dispatches are independent of messages and survive trace and branch pruning. */
 export class OpenRouterRequestStore {
@@ -39,6 +39,11 @@ export class OpenRouterRequestStore {
         inputTokens: existing.inputTokens ?? observation.inputTokens,
         cacheReadTokens: existing.cacheReadTokens ?? observation.cacheReadTokens,
         cacheWriteTokens: existing.cacheWriteTokens ?? observation.cacheWriteTokens,
+        cachePolicy: existing.cachePolicy ?? observation.cachePolicy,
+        cacheRequestTtl: existing.cacheRequestTtl ?? observation.cacheRequestTtl,
+        cachePrefixIdentity: existing.cachePrefixIdentity ?? observation.cachePrefixIdentity,
+        cacheRouteTag: existing.cacheRouteTag ?? observation.cacheRouteTag,
+        cacheModel: existing.cacheModel ?? observation.cacheModel,
         firstResponseAt: existing.firstResponseAt ?? observation.firstResponseAt,
         pinMismatch: existing.pinMismatch ?? observation.pinMismatch,
       }).where(eq(openRouterRequests.requestId, requestId)).run();
