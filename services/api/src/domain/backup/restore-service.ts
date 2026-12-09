@@ -84,6 +84,7 @@
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { writeFileAtomic } from "@vibe-tavern/db";
 import { createVtBackup } from "./backup-service.js";
 import {
 	validateStagedBackup,
@@ -482,8 +483,12 @@ export function dataDirRelativePath(dataDir: string, absolutePath: string): stri
 }
 
 /**
- * Write the pending marker under a `.tmp-` name and rename it into place —
- * a crash mid-write can never leave a plausible marker.
+ * Write the pending marker through the ONE atomic write (`writeFileAtomic`:
+ * the `.tmp-` name, then the bounded-retry rename) — a crash mid-write can
+ * never leave a plausible marker, and the retry absorbs the measured
+ * Windows linger (SU-12/A3): the hook saves this marker about seven times
+ * within a few milliseconds, each save REPLACING the marker the previous
+ * save just wrote, whose own handle may still be open.
  *
  * Exported for the startup hook (BR-6/B), which rewrites the marker as the
  * swap progresses (the journal entries) through the same atomic write —
@@ -491,6 +496,5 @@ export function dataDirRelativePath(dataDir: string, absolutePath: string): stri
  */
 export async function writeMarker(dataDir: string, backupsDir: string, marker: PendingRestoreMarker): Promise<void> {
 	const tempMarkerPath = join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`);
-	await Bun.write(tempMarkerPath, `${JSON.stringify(marker, null, 2)}\n`);
-	await rename(tempMarkerPath, pendingRestoreMarkerPath(dataDir));
+	await writeFileAtomic(tempMarkerPath, pendingRestoreMarkerPath(dataDir), `${JSON.stringify(marker, null, 2)}\n`);
 }

@@ -30,6 +30,7 @@
  * class; the pristine byte hashes are captured before any staging runs.
  */
 import { describe, it, expect } from "bun:test";
+import { closeSync, openSync } from "node:fs";
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +47,7 @@ import {
 	pendingRestoreMarkerPath,
 	stageRecoveryRestore,
 	stageReplaceRestore,
+	writeMarker,
 	RESTORE_POINT_KEEP_COUNT,
 	type PendingRestoreMarker,
 	type StageRecoveryRestoreInput,
@@ -58,6 +60,16 @@ import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 
 const VT_VERSION = "1.5.2-test";
 const API_KEY = "sk-vt-restore-stage-KEY-do-not-lose";
+/**
+ * SU-12/A3 (Item 3): the real-filesystem staging cases measure seconds at
+ * idle — the link-or-copy case 1545 ms / 1171 ms across two idle runs, the
+ * not-a-database case 1365 ms / 674 ms — and under a multi-process load a
+ * case of this class crossed bun's 5s per-test default in the restore
+ * suites (pending-restore.test.ts, 5065 ms). These two carry the same
+ * explicit generous timeout as every pending-restore case. No assertion
+ * changes.
+ */
+const SLOW_TEST_TIMEOUT_MS = 30_000;
 /** The injected clock for the failure-side pins — a stamp the tests can
  *  pre-seed a collision for. */
 const FIXED_NOW = new Date("2026-12-04T12:00:00.000Z");
@@ -971,7 +983,7 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 		expect(lines.some((line) => line.includes("application"))).toBe(true);
 		// The original archive stays untouched.
 		expect(await exists(join(fixture.backupsDir, ARCHIVE_NAME))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("an archive whose last migration is newer than the migrations folder refuses schema_newer", async () => {
 		const fixture = await makeFixture();
@@ -1093,7 +1105,7 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 			expect((await stat(linkedArchiveAbs)).nlink).toBe(2);
 			expect((await stat(join(linkingFixture.backupsDir, ARCHIVE_NAME))).nlink).toBe(2);
 		}
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () => {
@@ -1192,5 +1204,55 @@ describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () =
 	it("an absent backups folder is an empty list", async () => {
 		const fixture = await makeFixture();
 		expect(await listRestorableArchives(join(fixture.dataRoot, "install-without-backups"))).toEqual([]);
+	});
+});
+
+/**
+ * SU-12/A3: the marker writer goes through the ONE atomic write
+ * (`writeFileAtomic` — Bun.write to the `.tmp-` path, then the bounded-retry
+ * rename). The defect it absorbs: on Windows `Bun.write` resolves before its
+ * own handle is gone, and the hook saves this marker about seven times within
+ * a few milliseconds — each save REPLACES the marker the previous save just
+ * wrote, which fails with EPERM for under a millisecond usually (0.2% of
+ * replaces under load, the longest 63 ms). An ordinary open read handle on
+ * the marker blocks the replacing rename the same way, which is how the pin
+ * holds the failure window open deterministically (Windows semantics; on
+ * POSIX the hold is inert and the pin pins the bytes alone).
+ */
+describe("writeMarker — the one atomic marker write (SU-12/A3)", () => {
+	it("replaces a marker held open by a read handle shortly after the call — the new marker is on disk", async () => {
+		const root = await mkdtemp(join(tmpdir(), "vt-restore-stage-"));
+		const dataDir = join(root, "data");
+		const backupsDir = join(dataDir, "backups");
+		await mkdir(backupsDir, { recursive: true });
+		const marker: PendingRestoreMarker = {
+			markerVersion: 1,
+			mode: "replace",
+			uploadId: "upload-su12a3",
+			extractionDir: "backups/staging/upload-su12a3/extracted",
+			rootPrefix: "",
+			restorePoint: null,
+			origin: "recovery",
+			nonce: "nonce-su12a3",
+			stagedAt: "2026-12-04T12:00:00.000Z",
+		};
+		const markerPath = pendingRestoreMarkerPath(dataDir);
+		await writeFile(markerPath, "the marker a previous save left", "utf-8");
+
+		const handle = openSync(markerPath, "r");
+		let released = false;
+		const release = (): void => {
+			if (released) return;
+			released = true;
+			closeSync(handle);
+		};
+		try {
+			setTimeout(release, 5); // gone before the retry's second attempt (30 ms)
+			await writeMarker(dataDir, backupsDir, marker);
+			// The NEW bytes are on disk — the save did not silently fail.
+			expect(await readFile(markerPath, "utf-8")).toBe(`${JSON.stringify(marker, null, 2)}\n`);
+		} finally {
+			release();
+		}
 	});
 });

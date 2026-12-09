@@ -96,13 +96,18 @@ function safeResolve(
 
 /**
  * node:fs/promises rename with a bounded retry for the Windows transient
- * sharing-violation class: an antivirus scanner or the search indexer can hold
- * a just-written file/directory open without FILE_SHARE_DELETE, failing the
- * rename with EPERM/EBUSY/EACCES milliseconds before it would succeed — the
- * same class rmWithRetry (db-connection) and vacuumWithRetry
- * (update-db-snapshot) already absorb. Contract failures stay immediate:
- * ENOENT (source missing) and EEXIST/ENOTEMPTY (destination occupied) are not
- * retried, so rename's documented throw behavior is unchanged.
+ * sharing-violation class. Two measured causes (supervisor, 2026-12-09):
+ * an antivirus scanner or the search indexer can hold a just-written
+ * file/directory open without FILE_SHARE_DELETE, failing the rename with
+ * EPERM/EBUSY/EACCES milliseconds before it would succeed — the same class
+ * rmWithRetry (db-connection) and vacuumWithRetry (update-db-snapshot)
+ * already absorb; and Bun.write resolves BEFORE its own handle is gone on
+ * Windows, so a file it just wrote cannot be REPLACED for under a
+ * millisecond usually (0.2% of replaces under load, the longest 63 ms) —
+ * which is why every atomic write goes through {@link writeFileAtomic} and
+ * is never hand-rolled. Contract failures stay immediate: ENOENT (source
+ * missing) and EEXIST/ENOTEMPTY (destination occupied) are not retried, so
+ * rename's documented throw behavior is unchanged.
  */
 export async function renameWithRetry(
 	oldPath: string,
@@ -127,6 +132,27 @@ export async function renameWithRetry(
 	}
 }
 
+/**
+ * The ONE atomic write — bytes to `tempPath` through Bun.write (the
+ * repository's write call), then ONE rename into place through
+ * {@link renameWithRetry}. The retry is the remedy, never a hand-rolled
+ * copy of these two lines: on Windows Bun.write resolves before its own
+ * handle is gone, so the replacing rename of a temp file it just wrote
+ * fails with EPERM for under a millisecond usually (0.2% of replaces under
+ * load, the longest 63 ms); an antivirus scanner or the search indexer
+ * holding a path is the same EPERM/EBUSY/EACCES class. The temp-name
+ * generation stays with the caller (beside the target, its own naming
+ * discipline); this function only writes and puts in place.
+ */
+export async function writeFileAtomic(
+	tempPath: string,
+	targetPath: string,
+	data: string | Uint8Array,
+): Promise<void> {
+	await Bun.write(tempPath, data);
+	await renameWithRetry(tempPath, targetPath);
+}
+
 async function writeLocked(
 	writeLocks: Map<string, Promise<void>>,
 	absolutePath: string,
@@ -140,8 +166,7 @@ async function writeLocked(
 				dir,
 				`.tmp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
 			);
-				await Bun.write(tmpPath, data);
-				await renameWithRetry(tmpPath, absolutePath);
+			await writeFileAtomic(tmpPath, absolutePath, data);
 		})
 		.finally(() => {
 			writeLocks.delete(absolutePath);

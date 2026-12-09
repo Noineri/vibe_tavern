@@ -14,7 +14,7 @@ export {
   type StoreIdGenerator,
   type StoreRuntimeOptions,
 } from './persistence.js';
-export { createFileStore, STORAGE_FOLDERS, IMAGE_EXTENSIONS, type FileStore, type StorageFolder } from './file-store.js';
+export { createFileStore, renameWithRetry, writeFileAtomic, STORAGE_FOLDERS, IMAGE_EXTENSIONS, type FileStore, type StorageFolder } from './file-store.js';
 export { ContentStore } from './content-store.js';
 export {
   auditStorageDivergence,

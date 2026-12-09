@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { closeSync, openSync } from "node:fs";
 
 import {
   CharacterDirectoryRegistry,
@@ -15,6 +16,7 @@ import {
 } from "@vibe-tavern/db";
 import { ensureStorageReconcileRestorePoint } from "../src/server/storage-reconcile-gate.js";
 import { extractArchive } from "../src/server/archive-extract.js";
+import { validateStagedBackup } from "../src/domain/backup/backup-validator.js";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 
 // SU-3/B: the restore-point gate that runs BEFORE the store opens on every
@@ -332,6 +334,51 @@ describe("storage reconcile restore-point gate (SU-3/B)", () => {
     // The staging tree holds no abandoned upload (the gate cleans its own).
     const staging = await readdir(join(backups, "staging")).catch(() => [] as string[]);
     expect(staging).toEqual([]);
+  }, 60_000);
+
+  test("pin 6 — the validation marker write survives a read handle held on the marker (SU-12/A3)", async () => {
+    const fixture = await seedFixture();
+    const backups = join(fixture.root, "backups");
+    await mkdir(backups, { recursive: true });
+    // A junk marker: the reuse check fails (it does not parse), so this
+    // start CREATES the restore point and REPLACES the marker — exactly the
+    // replacing write the retry must carry. (On Windows Bun.write resolves
+    // before its own handle is gone, so a replacing rename over a marker a
+    // previous start left fails with EPERM for under a millisecond usually;
+    // a read handle blocks it the same way.)
+    const markerPath = join(backups, MARKER_NAME);
+    await Bun.write(markerPath, "{ junk from an earlier start }");
+
+    const { deps, lines } = gateInput(fixture, {
+      validateBackup: async (input) => {
+        // The hold opens when the marker write is moments away: after the
+        // validator returns, the gate stats the archive, renames it into
+        // place and writes the marker — well inside the 45 ms the handle
+        // stays open. Released at 45 ms: past the retry's first two
+        // attempts (0 and 30 ms), gone before the third (90 ms).
+        const validated = await validateStagedBackup(input);
+        const handle = openSync(markerPath, "r");
+        let released = false;
+        const release = (): void => {
+          if (released) return;
+          released = true;
+          closeSync(handle);
+        };
+        setTimeout(release, 45);
+        return validated;
+      },
+    });
+    const outcome = await ensureStorageReconcileRestorePoint(deps);
+    expect(outcome.status).toBe("approved");
+    if (outcome.status !== "approved" || outcome.mode !== "created") {
+      throw new Error(`expected created, got ${JSON.stringify(outcome)}; gate log: ${lines.join(" | ")}`);
+    }
+    expect(lines.some((line) => line.includes("denied"))).toBe(false);
+    // The marker on disk is the NEW record — the pair counts as complete.
+    const marker = JSON.parse(await Bun.file(markerPath).text()) as { kind: string; archive: string; size: number };
+    expect(marker.kind).toBe("storage-reconcile-restore-point");
+    expect(marker.archive).toBe(ARTIFACT_NAME);
+    expect(marker.size).toBe((await stat(join(backups, ARTIFACT_NAME))).size);
   }, 60_000);
 
   test("a fresh install has nothing to restore — approved without an archive", async () => {

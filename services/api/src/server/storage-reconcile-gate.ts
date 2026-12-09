@@ -45,6 +45,8 @@ import { rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
+import { writeFileAtomic } from "@vibe-tavern/db";
+
 import type {
   CreateBackupInput,
   CreatedVtBackup,
@@ -235,10 +237,11 @@ async function pathExists(path: string): Promise<boolean> {
   );
 }
 
-/** Marker write: tmp file + rename, so a crash mid-write leaves no readable
- *  marker and the pair stays incomplete (the next start recreates). */
+/** Marker write: tmp file + the ONE atomic write (`writeFileAtomic`'s
+ *  bounded-retry rename — SU-12/A3, the measured Windows linger), so a
+ *  crash mid-write leaves no readable marker and the pair stays incomplete
+ *  (the next start recreates). */
 async function writeAtomic(path: string, text: string): Promise<void> {
   const tmp = `${path}.tmp`;
-  await Bun.write(tmp, text);
-  await rename(tmp, path);
+  await writeFileAtomic(tmp, path, text);
 }

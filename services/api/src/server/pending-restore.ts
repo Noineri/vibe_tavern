@@ -78,8 +78,9 @@
  * the hook NEVER throws into the boot sequence: every path returns a value.
  */
 
-import { mkdir, rename as fsRename, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { renameWithRetry } from "@vibe-tavern/db";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
@@ -137,11 +138,16 @@ export interface ApplyPendingRestoreInput {
 	readonly now?: () => Date;
 	/**
 	 * The rename seam — every ITEM move of the swap goes through it (the
-	 * marker and result writes keep their own plain renames: a failed marker
+	 * marker and result writes keep their own atomic writes: a failed marker
 	 * rewrite must roll the swap back, a failed result write must not). A
 	 * rename failure is what triggers the rollback, so the seam is injectable
 	 * and tests can force a mid-swap failure on a named destination without
-	 * touching the filesystem. Defaults to node's rename.
+	 * touching the filesystem. Defaults to the db package's `renameWithRetry`
+	 * — the same bounded retry the FileStore's moves use for the transient
+	 * Windows sharing-violation class (EPERM/EBUSY/EACCES from a scanner or
+	 * the indexer holding a path, or Bun.write's own handle not yet released
+	 * — SU-12/A3); contract failures (ENOENT source missing, EEXIST/ENOTEMPTY
+	 * destination occupied) stay immediate.
 	 */
 	readonly rename?: (from: string, to: string) => Promise<void>;
 	/**
@@ -202,7 +208,7 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	const now = input.now ?? (() => new Date());
 	const dataDir = resolve(input.dataDir);
 	const dbPath = resolve(input.dbPath);
-	const move = input.rename ?? fsRename;
+	const move = input.rename ?? renameWithRetry;
 	const saveMarkerImpl = input.writeMarker ?? writeMarker;
 
 	// ── 1. The marker ── no marker, no-op: nothing is read further, nothing

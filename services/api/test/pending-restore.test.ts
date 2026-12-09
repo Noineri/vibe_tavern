@@ -28,6 +28,7 @@
  * and files — is the success case itself.
  */
 import { describe, it, expect } from "bun:test";
+import { closeSync, openSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,10 +47,11 @@ import type { RunningMigrationJournal } from "../src/domain/backup/backup-valida
 const VT_VERSION = "1.5.2-test";
 /**
  * SU-12/A2 (Item 10): the slow cases — a real two-install swap runs whole
- * seconds — get an explicit generous timeout. Bun's 5s per-test default
- * bursts under machine load, and a loaded runner must not turn them red. No
- * assertion changes: the constant rides only on the cases that measure
- * seconds.
+ * seconds — get an explicit generous timeout; SU-12/A3 (Item 3) extends it
+ * to EVERY test of this file: under an eight-process load even the fast
+ * cases crossed bun's 5s per-test default (the R5 sibling resume measured
+ * 5065 ms). A loaded runner must not turn any of them red. No assertion
+ * changes: the constant rides on every case.
  */
 const SLOW_TEST_TIMEOUT_MS = 30_000;
 const FIXED_NOW = new Date("2026-12-04T12:00:00.000Z");
@@ -769,7 +771,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.status).toBe("applied");
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a db-only archive swaps the DB alone and leaves every data file as it is", async () => {
 		const source = await makeInstall("A");
@@ -813,7 +815,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()])).toEqual(filesBefore);
 		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
 		expect(await readResult(target).then((r) => r.status)).toBe("applied");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("with no marker the hook is a no-op that writes nothing", async () => {
 		const install = await makeInstall("A");
@@ -825,7 +827,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(pendingRestoreResultPath(install.dataDir))).toBe(false);
 		expect((await readdir(install.backupsDir)).sort()).toEqual(backupsBefore);
 		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a corrupt marker is refused, recorded, and KEPT — it may name a half-finished swap", async () => {
 		const install = await makeInstall("A");
@@ -844,7 +846,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		// of silently orphaning a possibly half-replaced install.
 		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
 		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a marker from a newer Vibe Tavern is refused and kept for that newer VT", async () => {
 		const source = await makeInstall("A");
@@ -947,7 +949,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(join(asideDir, "vt-custom.db-shm"))).toBe(false);
 		expect(await isFile(join(target.dataDir, "vt-custom.db"))).toBe(true);
 		expect(await readResult(target).then((r) => r.status)).toBe("applied");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a crash window on a FRESH item (no local file, no aside copy) resumes to one whole state", async () => {
 		const source = await makeInstall("A", new Map([["summaries/fresh-note.json", utf8('{"fresh":true}')]]));
@@ -985,6 +987,73 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await readFile(join(target.dataDir, "summaries", "fresh-note.json"), "utf-8")).toBe('{"fresh":true}');
 		expect(await exists(join(asideDir, "summaries", "fresh-note.json"))).toBe(false);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	// SU-12/A3 (Item 2): the hook's rename seam defaults to the db package's
+	// renameWithRetry — the swap's moves are the most data-critical renames
+	// in the application, and a held destination fails their first attempt
+	// with EPERM. NO injected rename here: the DEFAULT is under test. The
+	// held file is characters/mira.json in the aside-copy-present resume
+	// state (the crash window where mira's aside-move landed and the journal
+	// write was lost, while the live file is still in place too): swapItem
+	// then SKIPS the aside-move (the aside copy is there) and its into-place
+	// move REPLACES the held live path directly. This state is required —
+	// measured 2026-12-09 (bun 1.4.4, Windows): a read handle does not block
+	// renaming a file as the SOURCE (the ordinary aside-move succeeds, and
+	// the moved-away path is then free, so the ordinary-state hold cannot
+	// fail any move) — the held path must STAY a rename destination. The
+	// hold releases 45 ms after the hook is called: the bare rename failed
+	// at once (rolled-back / swap_failed — this pin's red), the retry's
+	// first two attempts (0 and 30 ms) land inside the hold, the third
+	// (90 ms) lands after the release — the pin never depends on being fast.
+	it("a live item file held open when the hook replaces it waits out the hold and still applies (SU-12/A3)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		// The resume state: mira's old bytes ALREADY aside, the live file
+		// still in place — both copies present.
+		const asideDir = join(target.backupsDir, `replaced-${FIXED_STAMP}`);
+		const miraAsideAbs = join(asideDir, "characters", "mira.json");
+		const miraLiveAbs = join(target.dataDir, "characters", "mira.json");
+		const oldMiraBytes = new Uint8Array(await readFile(miraLiveAbs));
+		const stagedMiraBytes = new Uint8Array(
+			await readFile(join(target.dataDir, ...marker.extractionDir.split("/"), "characters", "mira.json")),
+		);
+		await mkdir(join(miraAsideAbs, ".."), { recursive: true });
+		await writeFile(miraAsideAbs, oldMiraBytes);
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			staged: [...INCOMING_ITEMS],
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: [],
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const handle = openSync(miraLiveAbs, "r");
+		let released = false;
+		const release = (): void => {
+			if (released) return;
+			released = true;
+			closeSync(handle);
+		};
+		let outcome: PendingRestoreOutcome;
+		try {
+			setTimeout(release, 45);
+			outcome = await runHook(target, { now: () => FIXED_NOW });
+		} finally {
+			release();
+		}
+		const applied = expectStatus(outcome, "applied");
+
+		// The item's NEW bytes are in place, its OLD bytes aside, and the
+		// swap finished: the marker is gone.
+		const inPlace = new Uint8Array(await readFile(miraLiveAbs));
+		expect(Buffer.from(inPlace).equals(Buffer.from(stagedMiraBytes))).toBe(true);
+		expect(applied.movedAsideDir).toBe(`replaced-${FIXED_STAMP}`);
+		const asideBytes = new Uint8Array(await readFile(miraAsideAbs));
+		expect(Buffer.from(asideBytes).equals(Buffer.from(oldMiraBytes))).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 	}, SLOW_TEST_TIMEOUT_MS);
 });
@@ -1025,7 +1094,7 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		expect(result.status).toBe("applied");
 		expect(result.restorePoint).toBeNull();
 		expect(result.nonce).toBe(marker.nonce);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a marker this build cannot trust refuses as corrupt_marker and is never removed", async () => {
 		// (a) restorePoint null WITHOUT the recovery origin: no swap contract
@@ -1136,7 +1205,7 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		// and the install still runs on its own database.
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.B);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 // SU-12/A1: a marker whose swap COMPLETED records that completion — the
@@ -1206,7 +1275,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(second.appliedCount).toBe(INCOMING_ITEMS.length);
 		// The install still runs on the restored data.
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a marker saved before the extras walk finished (a simulated crash mid-walk) carries no completion field and still resumes to applied", async () => {
 		const source = await makeInstall("A");
@@ -1293,7 +1362,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		// The input marker is not mutated — the completion lands only in the
 		// saved copy.
 		expect("swapCompleted" in stagedMarker).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// SU-12/A1, the named call from the unit: a completion save that FAILS
 	// rolls the finished swap back — the write half's failure must not leave
@@ -1335,7 +1404,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
 		// The staged marker the staging wrote is untouched by this scenario.
 		expect(stagedMarker.origin).toBe("recovery");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// SU-12/A1 R5 (the owner's decision of 2026-12-08): a marker that
 	// outlives a CLEAN ROLLBACK moves nothing and never records "applied".
@@ -1410,7 +1479,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(result.reason).toBe("swap_failed");
 		// The scenario ran on the hook's own marker, not a hand-built one.
 		expect(stagedMarker.origin).toBe("recovery");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// The rollback record's own save is best-effort BY CONTRACT: it fails →
 	// the hook logs it and goes on with today's tail (the result write and
@@ -1449,7 +1518,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		const result = await readResult(target);
 		expect(result.status).toBe("rolled-back");
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a marker claiming BOTH records is a corrupt marker: refused and kept, nothing moves (R5)", async () => {
 		const source = await makeInstall("A");
@@ -1489,7 +1558,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(outcome.reason).toBe("corrupt_marker");
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// The preserved sibling: a marker interrupted MID-SWAP and never rolled
 	// back by the hook (a process death between items — no record of any
@@ -1528,7 +1597,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		// The extras moved aside; the marker is gone.
 		expect(await isFile(join(target.backupsDir, resumed.movedAsideDir ?? "", "characters", "b-only.json"))).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// SU-12/A1 R-B: a re-run tail over a result file that ALREADY says this
 	// outcome for this nonce leaves the record EXACTLY as it is — the
@@ -1616,7 +1685,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(result.status).toBe("rolled-back");
 		expect(result.reason).toBe("swap_failed");
 		expect(result.detail).toBeNull();
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a recorded result of the same nonce but ANOTHER status is rewritten (R-B)", async () => {
 		const source = await makeInstall("A");
@@ -1709,5 +1778,5 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		// Nothing moved.
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });

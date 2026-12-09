@@ -11,7 +11,7 @@
  */
 
 import { join } from "node:path";
-import { rename } from "node:fs/promises";
+import { writeFileAtomic } from "@vibe-tavern/db";
 import type { ReplaceRestoreMode } from "../domain/backup/restore-service.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 
@@ -113,16 +113,17 @@ export async function recordOutcomeForRerun(
 }
 
 /**
- * Write the result file atomically (`.tmp-` name, then rename). Best-effort
- * by contract: a failed result write must never throw into the boot sequence
- * and must never roll a completed swap back — the hook's return value still
- * carries the outcome.
+ * Write the result file through the ONE atomic write (`writeFileAtomic`:
+ * the `.tmp-` name, then the bounded-retry rename — SU-12/A3, the same
+ * measured linger the marker write absorbs). Best-effort by contract: a
+ * failed result write must never throw into the boot sequence and must
+ * never roll a completed swap back — the hook's return value still carries
+ * the outcome.
  */
 export async function writeResultBestEffort(log: AutoBackupLog, dataDir: string, result: PendingRestoreResult): Promise<void> {
 	try {
 		const tempPath = join(dataDir, "backups", `.tmp-${RESTORE_RESULT_NAME}`);
-		await Bun.write(tempPath, `${JSON.stringify(result, null, 2)}\n`);
-		await rename(tempPath, pendingRestoreResultPath(dataDir));
+		await writeFileAtomic(tempPath, pendingRestoreResultPath(dataDir), `${JSON.stringify(result, null, 2)}\n`);
 	} catch (error) {
 		log("[restore] the restore result file could not be written", error);
 	}
