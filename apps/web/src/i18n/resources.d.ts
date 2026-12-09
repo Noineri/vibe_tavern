@@ -2981,8 +2981,6 @@ export default interface Resources {
     "quota_chat_cache_seconds": "≈ {count} s left",
     "quota_chat_cache_time": "Cache lifetime",
     "quota_chat_cache_toast": "The cache may expire in under a minute. The next reply may cost more.",
-    "quota_chat_cache_toast_close": "Dismiss notification",
-    "quota_chat_cache_toast_label": "Cache notice",
     "quota_chat_cache_unknown": "Unknown",
     "quota_chat_last": "Last reply charge",
     "quota_chat_provider": "Last reply provider",

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { brandId, type ChatId } from "@vibe-tavern/domain";
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
 import { testFetch } from "@vibe-tavern/test-fetch";
@@ -10,7 +10,18 @@ import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 
 useDomEnv();
 installI18nContextSeam({ custom: { t: (key, opts) => opts ? `${key}:${JSON.stringify(opts)}` : key, tDynamic: (key) => key } });
-const { render, fireEvent, cleanup } = await import("@testing-library/react");
+
+// The host fires through the app toaster: observe the sonner seam the way
+// other app tests do (load-time copy first, override only the surface the
+// host touches) — the module mock must register before the host import.
+const toastFire = mock();
+const toastDismiss = mock();
+const realSonner = { ...(await import("sonner")) }; // R15 load-time copy
+mock.module("sonner", () => ({
+  ...realSonner,
+  toast: Object.assign(toastFire, realSonner.toast, { dismiss: toastDismiss }),
+}));
+const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
 const { ChatQuotaDetails } = await import("./chat-quota-details.js");
 const { ActiveChatCacheExpiryToast } = await import("./cache-expiry-toast.js");
 const { useCacheExpiryWatch } = await import("../../hooks/use-cache-expiry.js");
@@ -28,6 +39,8 @@ const width = window.innerWidth;
 function restore() {
   cleanup();
   chatQuotaModel.clear();
+  toastFire.mockClear();
+  toastDismiss.mockClear();
   globalThis.fetch = originalFetch;
   useChatStore.setState(chatState, true);
   useSnapshotStore.setState(snapshotState, true);
@@ -146,23 +159,81 @@ describe("cache expiry advisory toast", () => {
     view.rerender(<Harness estimate={estimateFor(isoIn(45_000))} warn chatId="chat-1" nowMs={NOW} visible />);
     expect(view.getByTestId("toast")).toBeTruthy();
   });
-  test("the active-chat host advises through the chat-quota model with no provider I/O", async () => {
+  /** Mounts the host against a stubbed quota fetch resolving one estimate window. */
+  function mountHost(warn: boolean, warmUntil: string) {
     const requested: string[] = [];
     useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
     useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
     useProviderDataStore.getState().setProfiles([wireProviderProfile({
       id: "p", isActive: true, providerPreset: "openrouter", defaultModel: "m",
-      openRouterModelPreferences: { m: { routeTag: "route", expiryWarningEnabled: true } },
+      openRouterModelPreferences: { m: { routeTag: "route", expiryWarningEnabled: warn } },
     })]);
     globalThis.fetch = testFetch((input) => {
       requested.push(String(input));
-      if (String(input).includes("/chats/")) return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", estimateFor(new Date(Date.now() + 45_000).toISOString()))));
+      if (String(input).includes("/chats/")) return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", estimateFor(warmUntil))));
       return Promise.resolve(Response.json({ providerProfileId: "p" }));
     });
-    const view = render(<ActiveChatCacheExpiryToast />);
-    await view.findByLabelText("quota_chat_cache_toast_label");
+    return { view: render(<ActiveChatCacheExpiryToast />), requested };
+  }
+  interface FiredToastOptions {
+    id: unknown; duration: unknown; dismissible: unknown;
+    closeButton: unknown; onDismiss: unknown;
+  }
+  function firedOptions(callIndex: number): FiredToastOptions {
+    return toastFire.mock.calls[callIndex]?.[1] as FiredToastOptions;
+  }
+  test("the active-chat host fires the advisory through the app toaster with no provider I/O", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { requested } = mountHost(true, warm);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    expect(toastFire.mock.calls[0]?.[0]).toBe("quota_chat_cache_toast");
+    const options = firedOptions(0);
+    expect(options.id).toBe(warm);
+    expect(options.duration).toBe(Infinity);
+    expect(options.dismissible).toBe(true);
+    expect(options.closeButton).toBe(true);
+    expect(typeof options.onDismiss).toBe("function");
     expect(requested.length).toBeGreaterThan(0);
     expect(requested.some((url) => url.includes("openrouter.ai"))).toBe(false);
     expect(requested.every((url) => url.includes("/quota"))).toBe(true);
+  });
+  test("same-window rerenders do not stack duplicate toasts", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view } = mountHost(true, warm);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    view.rerender(<ActiveChatCacheExpiryToast />);
+    view.rerender(<ActiveChatCacheExpiryToast />);
+    expect(toastFire).toHaveBeenCalledTimes(1);
+  });
+  test("unmount dismisses the open toast", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view } = mountHost(true, warm);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    view.unmount();
+    expect(toastDismiss).toHaveBeenCalledWith(warm);
+  });
+  test("a refreshed window fires under its own id and dismisses the old toast", async () => {
+    const first = new Date(Date.now() + 45_000).toISOString();
+    mountHost(true, first);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    cleanup();
+    expect(toastDismiss).toHaveBeenCalledWith(first);
+    // Start the second mount with no cached estimate so the only fire is the
+    // refreshed window (otherwise the model serves the first window until the
+    // refetch lands — pre-existing model semantics, unchanged by this unit).
+    chatQuotaModel.clear();
+    const second = new Date(Date.now() + 50_000).toISOString();
+    mountHost(true, second);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(2));
+    expect(firedOptions(1).id).toBe(second);
+  });
+  test("warning off never fires", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view } = mountHost(false, warm);
+    // The model still resolves the estimate — the gate below is the warning
+    // preference, so a resolved estimate with no toast pins that gate.
+    await waitFor(() => expect(chatQuotaModel.getState().chat).not.toBeNull());
+    view.rerender(<ActiveChatCacheExpiryToast />);
+    expect(toastFire).not.toHaveBeenCalled();
   });
 });

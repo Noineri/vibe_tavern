@@ -4645,8 +4645,6 @@
 	"quota_chat_cache_seconds": "≈ {count} s left",
 	"quota_chat_cache_minutes": "≈ {count} min left",
 	"quota_chat_cache_toast": "The cache may expire in under a minute. The next reply may cost more.",
-	"quota_chat_cache_toast_label": "Cache notice",
-	"quota_chat_cache_toast_close": "Dismiss notification",
 	"quota_openrouter_key_remaining": "Key limit remaining",
 	"quota_openrouter_key_unlimited": "Unlimited",
 	"quota_openrouter_key_unknown": "Unknown",

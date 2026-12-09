@@ -4747,8 +4747,6 @@
 	"quota_chat_cache_seconds": "ещё ≈ {count} с",
 	"quota_chat_cache_minutes": "ещё ≈ {count} мин",
 	"quota_chat_cache_toast": "Кэш может истечь меньше чем через минуту. Следующий ответ может стоить дороже.",
-	"quota_chat_cache_toast_label": "Уведомление о кэше",
-	"quota_chat_cache_toast_close": "Закрыть уведомление",
 	"quota_openrouter_key_remaining": "Остаток лимита ключа",
 	"quota_openrouter_key_unlimited": "Без лимита",
 	"quota_openrouter_key_unknown": "Неизвестен",
