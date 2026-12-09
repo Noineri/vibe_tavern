@@ -69,6 +69,17 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       init = { ...init, body: JSON.stringify(request) };
     }
     let cache: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag"> | undefined;
+    // Cache markers (owner-settled boundary 2026-12-09): the current turn's input is the last
+    // user-role message; everything before it is the stable multi-turn prefix. Claude explicit
+    // routes use the doc-recommended automatic mode — one top-level cache_control whose
+    // breakpoint the provider advances as the conversation grows. Gemini gets a block marker on
+    // the boundary message's last content block — the doc states only the LAST breakpoint is
+    // effective for Gemini. Prefill (trailing assistant) and continuation (trailing user) stay
+    // outside the cached prefix by construction; sliding depth injections and preset edits
+    // yield ordinary cache misses (the user's own configuration). A missing preceding message
+    // or unmarkable block fails closed. The prefix identity hashes CONTENT ONLY — messages up
+    // to the boundary plus tools/reasoning/thinking config; cache_control markers and TTLs are
+    // policy, excluded, so a TTL preference change keeps the hash stable.
     if (wire && request && preference?.enabled && policy.kind === "explicit" && policy.ttls.includes(preference.ttl)) {
       const messages = request.messages;
       if (Array.isArray(messages) && !JSON.stringify(request).includes('"cache_control"')) {

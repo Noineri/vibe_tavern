@@ -30,6 +30,9 @@ export class OpenRouterMetering {
     if (inserted) this.notifyChatUpdated(attempt);
     return ({ sentAt: _sentAt, ...receipt }) => {
       try {
+        // Cache facts (policy, requested TTL, prefix identity, route tag) ride the receipt
+        // contract and persist here at settle; the model comes from the metering dispatch
+        // input (dispatch-time context — the observation contract stays model-free).
         const settled = this.requests.settle(requestId, { ...receipt, ...(receipt.cachePolicy ? { cacheModel: model } : {}) });
         if (settled) this.notifyChatUpdated(attempt);
       } catch (error) {
