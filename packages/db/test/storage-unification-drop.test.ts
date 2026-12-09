@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 
 import { createDb, type AppDb } from "../src/db-connection.js";
+import { RETIRED_FOLDER_COLUMNS as DROP_COLUMNS } from "./retired-folder-columns.js";
 
 /**
  * SU-7/D (STORAGE_UNIFICATION_PLAN wave 4): the six `has_file_on_disk` flags
@@ -23,17 +24,6 @@ import { createDb, type AppDb } from "../src/db-connection.js";
  */
 
 const DRIZZLE_DIR = resolve(import.meta.dir, "..", "drizzle");
-
-/** The seven tables that carried the retired folder-tracking columns. */
-const DROP_COLUMNS: Record<string, string[]> = {
-  characters: ["content_hash", "has_file_on_disk"],
-  personas: ["content_hash", "has_file_on_disk"],
-  lorebooks: ["content_hash", "has_file_on_disk"],
-  lore_entries: ["content_hash", "has_file_on_disk"],
-  scripts: ["content_hash", "has_file_on_disk"],
-  prompt_presets: ["content_hash", "has_file_on_disk"],
-  chat_summaries: ["content_hash"],
-};
 
 /** Spot-checked kept columns — the drop must not disturb the schema around it. */
 const KEPT_COLUMNS: Record<string, string[]> = {

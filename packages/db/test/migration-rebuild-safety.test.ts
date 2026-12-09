@@ -65,7 +65,7 @@ async function buildSyntheticMigrations(): Promise<{ folder: string; rebuildHash
   // RENAME. Rebuild of lorebooks in particular is the historically dangerous
   // one because lore_entries has ON DELETE CASCADE on lorebooks.id. The
   // template mirrors the LIVE lorebooks shape (the retired folder bookkeeping
-  // columns dropped in SU-7's 0147 — LORE_SCRIPT_OWNERS_AS_LINKS removed the
+  // columns dropped in SU-7's 0150 — LORE_SCRIPT_OWNERS_AS_LINKS removed the
   // home-owner columns before that); the rebuild runs last in this folder, so
   // its SELECT must match the live columns.
   const rebuildSql = [
