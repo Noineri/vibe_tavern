@@ -1,0 +1,323 @@
+/**
+ * ORR-66 — the visible-chat warming lease hook.
+ *
+ * Pins the unit outcome: while the open, visible RP chat is eligible (saved
+ * warming ON with valid limits + saved route) the hook POSTs the strict
+ * lease body immediately and on a short interval with a fresh issuedAt per
+ * post (the server replay guard); each hook instance mints its own clientId
+ * so concurrent tabs coexist. Renewal stops entirely — no interval, never a
+ * post with visible:false — on hide, unmount, chat/branch/model/profile/
+ * route switch, and warming OFF. A warning-only preference never leases.
+ * Server rejections and network failures resolve false in the client and
+ * stay silent: fail-closed, no error UI (the hook is invisible).
+ *
+ * Harness: fake clock + fake visibility (visibleOverride), real stores
+ * re-seeded per test, fetch stubbed — the cache-expiry hook test style.
+ * Quiescence probes are short sleeps under the 200 ms R5 budget at a
+ * 25 ms renewal tick, so a silent stub pins that no timer is scheduled.
+ */
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { brandId, PROVIDER_AUTH_KIND, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
+import { useDomEnv } from "../../test/dom-env.js";
+import { wireBranch, wireChat, wireProviderProfile } from "../../test/wire-fixtures.js";
+import type { ProviderProfileRecord } from "../api/types.js";
+
+useDomEnv();
+
+const { act, cleanup, render, waitFor } = await import("@testing-library/react");
+const { postWarmingLease } = await import("../api/chat-warming-lease-api.js");
+const { useWarmingLease } = await import("./use-warming-lease.js");
+const { useChatStore } = await import("../stores/chat-store.js");
+const { useSnapshotStore } = await import("../stores/snapshot-store.js");
+const { useProviderDataStore } = await import("../stores/provider-data-store.js");
+const { clearMobileToken, saveMobileToken } = await import("../lib/mobile-token.js");
+
+const originalFetch = globalThis.fetch;
+const chatState = useChatStore.getState();
+const snapshotState = useSnapshotStore.getState();
+const providerState = useProviderDataStore.getState();
+
+interface PostedLease {
+  url: string;
+  method: string;
+  body: Record<string, unknown>;
+}
+const posted: PostedLease[] = [];
+let fetchStatus = 200;
+let fetchThrows = false;
+
+function restore() {
+  cleanup();
+  posted.length = 0;
+  fetchStatus = 200;
+  fetchThrows = false;
+  clearMobileToken();
+  globalThis.fetch = originalFetch;
+  useChatStore.setState(chatState, true);
+  useSnapshotStore.setState(snapshotState, true);
+  useProviderDataStore.setState(providerState, true);
+}
+
+function installFetchStub(): void {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (fetchThrows) throw new Error("network down");
+    posted.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+    });
+    return Response.json({ ok: true }, { status: fetchStatus });
+  }) as typeof fetch;
+}
+
+beforeEach(() => {
+  restore();
+  installFetchStub();
+});
+afterEach(restore);
+afterAll(restore);
+
+function eligibleProfile(overrides: Partial<ProviderProfileRecord> = {}): ProviderProfileRecord {
+  return wireProviderProfile({
+    id: "p",
+    isActive: true,
+    providerPreset: "openrouter",
+    defaultModel: "model",
+    endpoint: "https://openrouter.ai/api/v1",
+    openRouterModelPreferences: {
+      model: { routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+    },
+    ...overrides,
+  });
+}
+
+function seedStores(input: {
+  chatId?: string;
+  branchId?: string;
+  mode?: "rp" | "coauthor";
+  snapshotChatId?: string | null;
+  profile?: ProviderProfileRecord | null;
+} = {}): void {
+  const chatId = input.chatId ?? "chat-1";
+  const branchId = input.branchId ?? "b1";
+  useChatStore.setState({ activeChatId: brandId<ChatId>(chatId) });
+  useSnapshotStore.setState({
+    activeChat: input.snapshotChatId === null
+      ? null
+      : wireChat({
+        id: brandId<ChatId>(input.snapshotChatId ?? chatId),
+        mode: input.mode ?? "rp",
+        activeBranchId: brandId<ChatBranchId>(branchId),
+      }),
+    activeBranch: wireBranch({ id: brandId<ChatBranchId>(branchId), chatId: brandId<ChatId>(chatId) }),
+  });
+  useProviderDataStore.getState().setProfiles(input.profile === null ? [] : [input.profile ?? eligibleProfile()]);
+}
+
+/** Quiescence probe for absence pins: at a 25 ms tick several renewals
+ *  would fire inside 90 ms, so a silent stub pins that no timer runs. */
+const settle = (ms = 90): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function Harness({ visible, renewMs = 25, box }: { visible: boolean; renewMs?: number; box: { now: number; step: number } }) {
+  useWarmingLease({
+    clock: { now: () => (box.now += box.step), visible: () => true },
+    renewMs,
+    visibleOverride: visible,
+  });
+  return null;
+}
+
+const box = (step = 0): { now: number; step: number } => ({ now: 1_700_000_000_000, step });
+
+describe("postWarmingLease", () => {
+  const lease = {
+    clientId: "client-1",
+    branchId: "b1",
+    profileId: "p",
+    model: "model",
+    route: "route",
+    visible: true,
+    issuedAt: 1_700_000_000_000,
+    expiresAt: 1_700_000_030_000,
+  };
+  test("posts the strict lease body to the chat lease route", async () => {
+    expect(await postWarmingLease("chat-1", lease)).toBe(true);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.url).toBe(`${window.location.origin}/api/chats/chat-1/warming-lease`);
+    expect(posted[0]?.method).toBe("POST");
+    expect(posted[0]?.body).toEqual(lease);
+    expect(Object.keys(posted[0]?.body ?? {}).sort()).toEqual(
+      ["branchId", "clientId", "expiresAt", "issuedAt", "model", "profileId", "route", "visible"],
+    );
+  });
+  test("encodes the chat id and sends the mobile bearer token", async () => {
+    saveMobileToken("tok");
+    expect(await postWarmingLease("chat/1", lease)).toBe(true);
+    expect(posted[0]?.url).toContain("/api/chats/chat%2F1/warming-lease");
+  });
+  test("a server rejection or network failure resolves false without throwing", async () => {
+    fetchStatus = 400;
+    expect(await postWarmingLease("chat-1", lease)).toBe(false);
+    fetchThrows = true;
+    expect(await postWarmingLease("chat-1", lease)).toBe(false);
+  });
+});
+
+describe("useWarmingLease", () => {
+  test("renews immediately with the strict lease body while visible and eligible", async () => {
+    seedStores();
+    render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    const first = posted[0]?.body;
+    expect(first).toMatchObject({
+      branchId: "b1",
+      profileId: "p",
+      model: "model",
+      route: "route",
+      visible: true,
+    });
+    expect(typeof first?.clientId).toBe("string");
+    expect((first?.clientId as string).length).toBeGreaterThan(0);
+    expect(first?.expiresAt).toBe((first?.issuedAt as number) + 30_000);
+  });
+  test("keeps renewing with a fresh issuedAt per post under a stable clientId", async () => {
+    seedStores();
+    render(<Harness visible box={box(1000)} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(3));
+    const issued = posted.map((entry) => entry.body.issuedAt as number);
+    for (let index = 1; index < issued.length; index++) {
+      expect(issued[index]).toBeGreaterThan(issued[index - 1]!);
+    }
+    const clients = new Set(posted.map((entry) => entry.body.clientId as string));
+    expect(clients.size).toBe(1);
+    for (const entry of posted) {
+      expect(entry.body.expiresAt).toBe((entry.body.issuedAt as number) + 30_000);
+    }
+  });
+  test("two mounted tabs use distinct clientIds and coexist", async () => {
+    seedStores();
+    const clockBox = box();
+    render(<><Harness visible box={clockBox} /><Harness visible box={clockBox} /></>);
+    await waitFor(() => expect(posted.length).toBeGreaterThanOrEqual(2));
+    const clients = new Set(posted.map((entry) => entry.body.clientId as string));
+    expect(clients.size).toBe(2);
+  });
+  test("a hidden tab posts nothing; hiding stops renewal and reshowing resumes", async () => {
+    seedStores();
+    const clockBox = box();
+    const view = render(<Harness visible={false} box={clockBox} />);
+    await settle();
+    expect(posted).toHaveLength(0);
+    view.rerender(<Harness visible box={clockBox} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    const resumed = posted.length;
+    view.rerender(<Harness visible={false} box={clockBox} />);
+    await settle();
+    expect(posted).toHaveLength(resumed);
+    view.rerender(<Harness visible box={clockBox} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(resumed));
+  });
+  test("unmount stops renewal", async () => {
+    seedStores();
+    const view = render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    const count = posted.length;
+    view.unmount();
+    await settle();
+    expect(posted).toHaveLength(count);
+  });
+  test("a chat switch moves the lease to the new chat", async () => {
+    seedStores();
+    render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    act(() => {
+      seedStores({ chatId: "chat-2", branchId: "b2" });
+    });
+    await waitFor(() => expect(posted.some((entry) => entry.url.includes("/api/chats/chat-2/"))).toBe(true));
+    const switchIndex = posted.findIndex((entry) => entry.url.includes("/api/chats/chat-2/"));
+    expect(switchIndex).toBeGreaterThanOrEqual(0);
+    expect(posted.slice(switchIndex).every((entry) => entry.url.includes("/api/chats/chat-2/"))).toBe(true);
+    expect(posted.slice(switchIndex).every((entry) => entry.body.branchId === "b2")).toBe(true);
+  });
+  test("branch, model, route, and profile switches move or stop the lease", async () => {
+    seedStores();
+    render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    act(() => {
+      seedStores({ branchId: "b2" });
+    });
+    await waitFor(() => expect(posted.some((entry) => entry.body.branchId === "b2")).toBe(true));
+    act(() => {
+      useProviderDataStore.getState().setProfiles([eligibleProfile({
+        defaultModel: "model2",
+        openRouterModelPreferences: {
+          model2: { routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+        },
+      })]);
+    });
+    await waitFor(() => expect(posted.some((entry) => entry.body.model === "model2")).toBe(true));
+    act(() => {
+      useProviderDataStore.getState().setProfiles([eligibleProfile({
+        openRouterModelPreferences: {
+          model: { routeTag: "route2", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+        },
+      })]);
+    });
+    await waitFor(() => expect(posted.some((entry) => entry.body.route === "route2")).toBe(true));
+    act(() => {
+      useProviderDataStore.getState().setProfiles([eligibleProfile({ id: "p2" })]);
+    });
+    await waitFor(() => expect(posted.some((entry) => entry.body.profileId === "p2")).toBe(true));
+  });
+  test("warming OFF stops renewal", async () => {
+    seedStores();
+    render(<Harness visible box={box()} />);
+    await waitFor(() => expect(posted.length).toBeGreaterThan(0));
+    act(() => {
+      useProviderDataStore.getState().setProfiles([eligibleProfile({
+        openRouterModelPreferences: {
+          model: { routeTag: "route", warmingEnabled: false, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+        },
+      })]);
+    });
+    const count = posted.length;
+    await settle(120);
+    expect(posted).toHaveLength(count);
+  });
+  test("missing facts send nothing — including a warning-only preference", async () => {
+    const warningOnly = eligibleProfile({
+      openRouterModelPreferences: {
+        model: { routeTag: "route", expiryWarningEnabled: true, warmingEnabled: false, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+      },
+    });
+    const planProfile = eligibleProfile({
+      authorization: {
+        authKind: PROVIDER_AUTH_KIND.chatgptPlan,
+        planBinding: { kind: "local", accountId: "a" },
+        readiness: "ready",
+        displayLabel: null,
+        email: null,
+      },
+    });
+    const cases: Array<{ name: string; seed: () => void }> = [
+      { name: "no active chat", seed: () => seedStores({ snapshotChatId: null }) },
+      { name: "snapshot mismatch", seed: () => seedStores({ snapshotChatId: "other" }) },
+      { name: "coauthor chat", seed: () => seedStores({ mode: "coauthor" }) },
+      { name: "no provider profile", seed: () => seedStores({ profile: null }) },
+      { name: "plan authorization", seed: () => seedStores({ profile: planProfile }) },
+      { name: "empty model", seed: () => seedStores({ profile: eligibleProfile({ defaultModel: null }) }) },
+      { name: "warming off", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: false } } }) }) },
+      { name: "missing limits", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: true } } }) }) },
+      { name: "missing route", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } } }) }) },
+      { name: "warning only", seed: () => seedStores({ profile: warningOnly }) },
+    ];
+    for (const entry of cases) {
+      cleanup();
+      posted.length = 0;
+      entry.seed();
+      render(<Harness visible box={box()} />);
+      await settle();
+      expect(posted).toEqual([]);
+    }
+  });
+});

@@ -127,6 +127,17 @@ mock.module("../../hooks/use-auto-narrate.js", () => ({
   ...realAutoNarrate,
   useAutoNarrate: () => {},
 }));
+// The warming lease renewal is ORR-66's unit (pinned in
+// use-warming-lease.test.tsx) — stub the hook, keep the mount call so this
+// suite pins that the RP chat host owns it.
+const leaseMounts = mock();
+const realWarmingLease = { ...(await import("../../hooks/use-warming-lease.js")) };
+mock.module("../../hooks/use-warming-lease.js", () => ({
+  ...realWarmingLease,
+  useWarmingLease: () => {
+    leaseMounts();
+  },
+}));
 const realTooltip = await import("../shared/Tooltip.js");
 mock.module("../shared/Tooltip.js", () => ({
   ...realTooltip,
@@ -244,6 +255,7 @@ const originalFetch = globalThis.fetch;
 beforeEach(() => {
   mobileOverride = true;
   lastAgentShellProps = null;
+  leaseMounts.mockClear();
   globalThis.fetch = originalFetch;
   localStorage.clear();
   // The open flag is shared process state now (SC-18a) — reset it alongside
@@ -453,6 +465,22 @@ describe("PlayMode mobile sidechat — gates (SC-15)", () => {
     // The chat pane itself is untouched.
     expect(getByTestId("message-list")).toBeDefined();
     expect(getByTestId("input-area")).toBeDefined();
+  });
+});
+
+// ── Warming lease host ownership (ORR-66) ───────────────────────────────
+
+describe("PlayMode warming lease host (ORR-66)", () => {
+  it("mounts the visible-chat warming lease hook in the RP chat pane", () => {
+    const view = render(<PlayMode />);
+    expect(leaseMounts).toHaveBeenCalled();
+    view.unmount();
+  });
+  it("mounts the lease hook on desktop too (the pane is the shared host)", () => {
+    mobileOverride = false;
+    const view = render(<PlayMode />);
+    expect(leaseMounts).toHaveBeenCalled();
+    view.unmount();
   });
 });
 

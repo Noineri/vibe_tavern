@@ -12,6 +12,7 @@ import { ExperienceLauncher } from "../experience/ExperienceLauncher.js";
 import { StoryPlanStrip } from "../chat/sidechat/StoryPlanStrip.js";
 import { AgentShell } from "../shared/agent-shell/AgentShell.js";
 import { AgentShellTabButton } from "../shared/agent-shell/AgentShellTabButton.js";
+import { useWarmingLease } from "../../hooks/use-warming-lease.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
 import { useSidechatMobileStore } from "../../stores/sidechat-mobile-store.js";
@@ -148,6 +149,10 @@ function PlayModeMobileSidechat({
  * measured row height reserves clearance without reflowing the transcript.
  */
 function PlayModeChatPane() {
+  // Visible-chat warming lease (ORR-66): the pane is the RP chat host on
+  // both viewports, so the renewal loop mounts exactly once per tab while
+  // this surface is alive. Invisible — no UI, no locale keys.
+  useWarmingLease();
   // Remount at the chat/branch boundary so message-local UI and Virtuoso's
   // old-history measurement cache cannot leak across conversations. The shared
   // scroll hook establishes the new scope's native bottom position.
