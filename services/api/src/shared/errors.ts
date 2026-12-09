@@ -77,7 +77,9 @@ export function isDomainError(value: unknown): value is DomainError {
   return value instanceof DomainError;
 }
 
-const STATUS_BY_KIND: Record<DomainErrorKind, number> = {
+/** The ONE kind→status table — `as const` so the status union is DERIVED from
+ *  it, never hand-kept beside it (SU-12/A2: a hand-kept list omitted 499). */
+const STATUS_BY_KIND = {
   NotFound: 404,
   Validation: 400,
   Conflict: 409,
@@ -86,9 +88,13 @@ const STATUS_BY_KIND: Record<DomainErrorKind, number> = {
   Cancelled: 499,
   Unauthorized: 401,
   Internal: 500,
-};
+} as const;
 
-export function httpStatusForDomainError(error: DomainError): number {
+/** Every status the shared mapping can produce — derived, so a new kind
+ *  carries its status into the type. */
+export type DomainErrorStatus = (typeof STATUS_BY_KIND)[DomainErrorKind];
+
+export function httpStatusForDomainError(error: DomainError): DomainErrorStatus {
   return STATUS_BY_KIND[error.kind];
 }
 

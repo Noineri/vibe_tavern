@@ -89,6 +89,41 @@ describe("shutdownAfterUpdate", () => {
 	});
 });
 
+// ─── SU-12/A2 (Item 9): the exit path's bounded teardown ───────────────────
+//
+// A hanging teardown must not close the port while the process never exits —
+// the screen says the application will close, and it must. The awaited stop
+// is bounded by one named deadline; when it passes, a log line names the
+// step and the exit continues, exactly once.
+
+describe("shutdownAfterUpdate — the bounded stop (SU-12/A2)", () => {
+	it("a stopServer that never resolves cannot hold the exit: exit still runs, once, after the bound, and the log names the step", async () => {
+		const exits: number[] = [];
+		const warnings: string[] = [];
+		const originalWarn = console.warn;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		const startedAt = Date.now();
+		try {
+			await shutdownAfterUpdate(
+				() => new Promise<boolean>(() => {}), // never resolves — the deadline must win
+				(code) => exits.push(code),
+				{ deadlineMs: 80 },
+			);
+		} finally {
+			console.warn = originalWarn;
+		}
+		expect(exits).toEqual([0]);
+		// A lower bound only, set BELOW the 80 ms deadline on purpose:
+		// Date.now() truncates wall-clock ms while timers ride the monotonic
+		// clock, so 1-2 ms of OS timer jitter can read a waited-out deadline
+		// as 79. 60 still proves the exit waited out the deadline rather than
+		// returning immediately; a loaded machine only makes it larger.
+		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(60);
+		expect(warnings.join("\n")).toContain("stopServer");
+		expect(warnings.join("\n")).toContain("deadline");
+	});
+});
+
 describe("update orchestrator process handling", () => {
 	it("never spawns a replacement process", async () => {
 		const source = await readFile(ORCHESTRATOR_SOURCE, "utf8");

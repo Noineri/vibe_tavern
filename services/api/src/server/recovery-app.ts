@@ -14,11 +14,14 @@
  * lives in the database, and in recovery mode the database is never opened.
  * So it answers ONLY a request from the machine the server runs on (the ONE
  * `isDirectLocalRequest` predicate) AND only with the token this process
- * handed to that machine alone via the status — a request that reached the
- * server through something the predicate cannot see (a reverse proxy on the
- * same host) still cannot act, and a foreign page cannot attach a custom
- * header across origins without passing the origin guard. Belt and braces,
- * each cheap.
+ * handed to that machine alone via the status. The token's job (SU-12/A2)
+ * is that a FOREIGN PAGE cannot act: it cannot read the status through the
+ * origin guard and so cannot learn the token, and it cannot attach a custom
+ * header across origins without passing that same guard. It does NOT stop a
+ * request the predicate itself admits — a request relayed by something on
+ * this host that the predicate cannot see (a reverse proxy on the same
+ * machine) receives the token in the status and can act; the predicate is
+ * the boundary for that, not the token.
  *
  * The retry action (SU-11/B3): the same gate guards ONE more route,
  * POST /api/recovery/retry — run the start again in this same process. It is
@@ -148,8 +151,21 @@ export function recoveryErrorResponse(err: Error, c: Context): Response {
 		// from our API as a dead mobile token and raises the "session revoked"
 		// screen. No code path throws an unauthorized error here; if one ever
 		// does, the SAME body answers 403 instead.
+		// `wired`'s type is the mapping function's own return type, INFERRED —
+		// no annotation, no hand-kept list anywhere (SU-12/A2).
 		const wired = status === 401 ? 403 : status;
-		return c.json(json, wired as 400 | 403 | 404 | 409 | 422 | 500 | 502, { "Cache-Control": "no-store" });
+		// The ONE status outside Hono's own union is answered here, through
+		// the same shape c.json builds — Hono's StatusCode carries no 499 (its
+		// UnofficialStatusCode is -1), so a cast would have to lie by omitting
+		// exactly this status (the old hand-kept list did). No cast anywhere:
+		// `wired` IS the mapping function's own return type (SU-12/A2).
+		if (wired === 499) {
+			return new Response(JSON.stringify(json), {
+				status: 499,
+				headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+			});
+		}
+		return c.json(json, wired, { "Cache-Control": "no-store" });
 	}
 	console.error("[recovery] unhandled error:", err);
 	return c.json({ error: { kind: "Internal", message: err instanceof Error ? err.message : "Unknown server error" } }, 500, {
@@ -200,18 +216,35 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		const actionToken = (actions.createToken ?? defaultCreateToken)();
 		const isLocalPeer = (c: Context): boolean =>
 			isDirectLocalRequest({ remoteIp: c.get("remoteIp"), url: new URL(c.req.url), headers: c.req.raw.headers });
-		const forbidden = (c: Context, message: string): Response =>
-			c.json({ error: { kind: "Forbidden", message } }, 403, { "Cache-Control": "no-store" });
+		// The ONE 403 shape (SU-12/A2): an optional `details` extension — the
+		// shared error kinds have no Forbidden, and a second response shape
+		// beside this helper is forbidden. Only the token mismatch carries a
+		// reason; the non-local answer stays bare.
+		const forbidden = (c: Context, message: string, details?: Record<string, unknown>): Response =>
+			c.json({ error: { kind: "Forbidden", message, ...(details === undefined ? {} : { details }) } }, 403, {
+				"Cache-Control": "no-store",
+			});
 		// The ONE action gate (SU-11/B3): the local peer first (a non-local
 		// request never even names an archive or reaches the retry), then the
 		// token — one function, two callers (restore, retry), so a refusal
-		// answers exactly the same on both.
+		// answers exactly the same on both. The token mismatch (SU-12/A2)
+		// carries a code so the screen can tell a local operator with a stale
+		// token apart from a remote viewer.
 		const requireLocalActionPeer = (c: Context): Response | null => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
 			const provided = c.req.header(RECOVERY_TOKEN_HEADER);
-			if (provided === undefined || !tokenMatches(provided, actionToken)) return forbidden(c, RECOVERY_TOKEN_MESSAGE);
+			if (provided === undefined || !tokenMatches(provided, actionToken)) {
+				return forbidden(c, RECOVERY_TOKEN_MESSAGE, { reason: "token_mismatch" });
+			}
 			return null;
 		};
+		// Item 1 (SU-12/A2): set SYNCHRONOUSLY right after a staging completed
+		// and before the shutdown is scheduled. While it is set, the window
+		// between the answer and the exit accepts nothing: a second restore
+		// would stage an archive the exit kills mid-extraction (or whose
+		// marker it overwrites), a retry would run the start while the exit
+		// is pending.
+		let exitScheduled = false;
 
 		app.get(RECOVERY_STATUS_PATH, async (c) => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
@@ -240,12 +273,17 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		});
 
 		app.post(RECOVERY_RESTORE_PATH, async (c) => {
-			// In this order: the gate (local peer, token), then the body, then
-			// the staging. A refusal before the staging never schedules the
-			// exit — the server keeps serving so the user can pick another
-			// archive.
+			// In this order: the gate (local peer, token), then the exit window
+			// (SU-12/A2), then the body, then the staging. A refusal before the
+			// staging never schedules the exit — the server keeps serving so
+			// the user can pick another archive.
 			const refusal = requireLocalActionPeer(c);
 			if (refusal !== null) return refusal;
+			if (exitScheduled) {
+				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
+					reason: "exit_scheduled",
+				});
+			}
 			const raw = await c.req.text().catch(() => "");
 			let json: unknown;
 			try {
@@ -287,7 +325,10 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// The staging completed — marker in place, no restore point BY
 			// DEFINITION. ONLY NOW does the process end, through the updater's
 			// path: stop serving, exit, never relaunch; the grace lets this
-			// very answer reach the client first.
+			// very answer reach the client first. The flag goes up BEFORE the
+			// scheduling, synchronously — no second request can slip between
+			// the check and it.
+			exitScheduled = true;
 			(actions.scheduleShutdown ?? defaultScheduleShutdown)(() => shutdownAfterUpdate(actions.stopServer, actions.exit));
 			return c.json(
 				{ restartRequired: true, name: staged.archiveName, kind: staged.kind, createdAt: staged.createdAt },
@@ -298,14 +339,23 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 
 		// One at a time (SU-11/B3): the flag is set synchronously with the
 		// acceptance — no second request can slip between the check and the
-		// flag — and cleared when the retry settles, either way.
+		// flag — and cleared when the retry settles, either way (SU-12/A2:
+		// even if the action ever threw SYNCHRONOUSLY — the flag must not
+		// depend on today's async implementation).
 		let retryInFlight = false;
 		app.post(RECOVERY_RETRY_PATH, async (c) => {
 			// 1. The SAME gate the restore route uses — one function, two
 			//    callers; a refusal answers exactly what the restore answers.
 			const refusal = requireLocalActionPeer(c);
 			if (refusal !== null) return refusal;
-			// 2. Safe only while the failed attempt had not opened the store:
+			// 2. The exit window (SU-12/A2): the exit's grace outranks every
+			//    later check — the process is leaving.
+			if (exitScheduled) {
+				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
+					reason: "exit_scheduled",
+				});
+			}
+			// 3. Safe only while the failed attempt had not opened the store:
 			//    nothing was created or touched, so running the start again in
 			//    this same process changes nothing but the outcome. Past that
 			//    point resources are behind — the screen says "start the
@@ -315,16 +365,25 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 					reason: "retry_not_safe",
 				});
 			}
-			// 3. One at a time.
+			// 4. One at a time.
 			if (retryInFlight) {
 				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
 			}
 			retryInFlight = true;
-			// 4. The answer goes out first; the retry runs in the background.
+			// 5. The answer goes out first; the retry runs in the background.
 			//    The promise is never left to reject unobserved — the failure
-			//    goes to the actions' log, and the flag clears either way.
-			void actions
-				.retry()
+			//    goes to the actions' log, and the flag clears either way. A
+			//    SYNCHRONOUS throw of the action becomes a rejection here
+			//    (SU-12/A2): the call happens now, as before, but the chain
+			//    always starts from a promise.
+			const settledRetry = (): Promise<void> => {
+				try {
+					return Promise.resolve(actions.retry());
+				} catch (error) {
+					return Promise.reject(error);
+				}
+			};
+			void settledRetry()
 				.catch((error) => actions.log("[recovery] the retried start failed:", error))
 				.finally(() => {
 					retryInFlight = false;

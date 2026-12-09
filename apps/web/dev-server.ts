@@ -21,6 +21,7 @@ import { readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import indexHtml from "./index.html";
+import { failedStartFallbackResponse, logFailedApiStart } from "./dev-server-failure.js";
 import {
 	createRuntimeApp,
 	createRecoveryApp,
@@ -105,8 +106,12 @@ if (apiEnabled) {
 			// instead of a dead 500 — API-only, the same state the packaged app
 			// serves (see recovery-mode.ts). The plain-text 500 below stays only
 			// as the fallback for when building the recovery app itself fails.
+			// SU-12/A2: the ORIGINAL error goes to the console with its stack
+			// BEFORE the recovery line (the packaged server's catch logs the
+			// same shape), and that fallback is generic — no error text on the
+			// wire, `Cache-Control: no-store`.
 			const failure = describeStartupFailure(err, startupEvents);
-			console.error(formatRecoveryModeLine("dev", failure));
+			logFailedApiStart(err, formatRecoveryModeLine("dev", failure));
 			try {
 				// The action seams (SU-11/B2) with the retry (SU-11/B3): the same
 				// actions the prod wiring hands over, with the dev server's own
@@ -137,12 +142,7 @@ if (apiEnabled) {
 				apiHandler = (req, server) => recoveryApp.fetch(req, server);
 			} catch (buildError) {
 				console.error("[dev] Recovery app failed to build:", buildError);
-				const message = err instanceof Error ? err.message : String(err);
-				apiHandler = () =>
-					new Response(`API initialization failed: ${message}`, {
-						status: 500,
-						headers: { "Content-Type": "text/plain; charset=utf-8" },
-					});
+				apiHandler = () => failedStartFallbackResponse();
 			}
 		}
 	}

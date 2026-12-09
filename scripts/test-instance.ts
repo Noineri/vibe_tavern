@@ -52,6 +52,39 @@ const DB_FILE = "vibe-tavern.db";
 const READY_MARKER = "[prod] Application ready.";
 const READY_TIMEOUT_MS = 180_000;
 
+// ─── The readiness loop's decision (SU-12/A2) ────────────────────────────────
+
+export interface LogReadiness {
+	/** `ready`: the ready marker appeared; `refused`: a recovery line — the
+	 *  start never becomes ready; `waiting`: neither yet. */
+	readonly state: "ready" | "refused" | "waiting";
+	/** The recovery log line when state is `refused` — verbatim, for the error. */
+	readonly recoveryLine: string | null;
+}
+
+/**
+ * The wait loop's DECISION over the server log, extracted so it is executable
+ * by tests: the log text in, `ready` / `refused` (with the line) / `waiting`
+ * out. Whichever marker appears FIRST wins — a refused start never becomes
+ * ready, so a recovery line that preceded the ready marker refuses the wait
+ * instead of the ready marker answering for a process that announced its own
+ * failure first. Markers are injectable for the pins; the defaults are the
+ * one READY_MARKER and the recovery vocabulary's home constant.
+ */
+export function readLogReadiness(
+	log: string,
+	readyMarker: string = READY_MARKER,
+	recoveryMarker: string = RECOVERY_MODE_MARKER,
+): LogReadiness {
+	const readyAt = log.indexOf(readyMarker);
+	const recoveryLine = log.split("\n").find((candidate) => candidate.includes(recoveryMarker));
+	if (recoveryLine !== undefined && (readyAt === -1 || log.indexOf(recoveryLine) < readyAt)) {
+		return { state: "refused", recoveryLine };
+	}
+	if (readyAt !== -1) return { state: "ready", recoveryLine: null };
+	return { state: "waiting", recoveryLine: null };
+}
+
 /** The DB triplet goes through VACUUM INTO; caches and install-local OAuth
  * credentials must never be copied to the test instance. */
 export function isSnapshotExcluded(entryName: string): boolean {
@@ -225,7 +258,8 @@ function isAlive(pid: number): boolean {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** rm -rf with bounded retries for Windows' asynchronous handle release
- *  (same contract as scripts/test-file.ts `sweepDir`). */
+ *  (the same bounded hand-rolled shape as scripts/test-temp-cleanup.ts,
+ *  the wrappers' shared removal). */
 async function removeDir(path: string): Promise<void> {
 	for (let pass = 0; ; pass++) {
 		try {
@@ -402,14 +436,15 @@ async function start(opts: CliOptions, tempBase: string): Promise<void> {
 	const deadline = Date.now() + READY_TIMEOUT_MS;
 	for (;;) {
 		const log = await Bun.file(paths.logPath).text().catch(() => "");
-		if (log.includes(READY_MARKER)) break;
+		const readiness = readLogReadiness(log);
+		if (readiness.state === "ready") break;
 		// SU-11/A: a refused or failed start enters recovery mode and never
 		// becomes ready — fail AT ONCE with the server's own recovery line
 		// instead of burning the whole timeout on "never became ready". The
 		// instance is left running on purpose (the timeout path's behavior) so
 		// the recovery state can be inspected.
-		const recoveryLine = log.split("\n").find((candidate) => candidate.includes(RECOVERY_MODE_MARKER));
-		if (recoveryLine !== undefined) {
+		if (readiness.state === "refused") {
+			const recoveryLine = readiness.recoveryLine ?? "";
 			throw new Error(
 				`The start was refused — ${recoveryLine.trim()}\n` +
 					`The instance is left running on purpose so the recovery state can be inspected (PID ${child.pid}).\n` +

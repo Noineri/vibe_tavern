@@ -18,9 +18,11 @@
  * - the root is swept on exit, red or green, with bounded Windows retries
  *   (bun:sqlite releases WAL/SHM handles asynchronously — the same measured
  *   ~700-1200ms window `closeAllDbs` handles in-process);
- * - STALE self-healing: roots older than SPOT_STALE_MS from crashed past
- *   invocations are swept at startup (24h beats any live run; a concurrent
- *   spot run's fresh root is never touched).
+ * - STALE self-healing: roots older than TEST_ROOT_STALE_MS (a day) from
+ *   crashed past invocations are swept at startup - through the ONE shared
+ *   derivation (scripts/test-temp-cleanup.ts), which sweeps the runner's
+ *   `vibe-tavern-test-run-*` leftovers too, and vice versa; a concurrent
+ *   run's fresh root is never touched.
  *
  * Usage notes:
  * - pass paths exactly as `bun test` takes them (repo-relative or absolute);
@@ -31,14 +33,11 @@
  * - exit code is the child's exit code.
  */
 
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const SPOT_PREFIX = "vibe-tavern-spot-";
-/** A crashed invocation's root is garbage after a day; a LIVE concurrent
- *  root is minutes old and never matches. */
-const SPOT_STALE_MS = 24 * 60 * 60 * 1000;
+import { realTempCleanupDeps, removeTestRunRoot, SPOT_ROOT_PREFIX, sweepStaleTestRunRoots } from "./test-temp-cleanup.js";
 
 const HOST_PROXY_ENV_KEYS = [
 	"HTTP_PROXY",
@@ -67,43 +66,6 @@ function childEnv(tempRoot: string): Record<string, string> {
 	return env;
 }
 
-/** rm -rf with bounded retries for Windows' asynchronous handle release. */
-async function sweepDir(path: string): Promise<void> {
-	for (let pass = 0; pass < 5; pass++) {
-		try {
-			await rm(path, { recursive: true, force: true });
-			return;
-		} catch {
-			await new Promise((r) => setTimeout(r, 300 * (pass + 1)));
-		}
-	}
-}
-
-/** Sweep roots from crashed earlier invocations (mtime older than
- *  SPOT_STALE_MS). Best-effort: an unreadable entry is skipped, never fatal. */
-async function sweepStaleRoots(tempBase: string): Promise<void> {
-	let entries: readonly string[];
-	try {
-		entries = await readdir(tempBase);
-	} catch {
-		return;
-	}
-	const now = Date.now();
-	await Promise.all(
-		entries
-			.filter((entry) => entry.startsWith(SPOT_PREFIX))
-			.map(async (entry) => {
-				const path = join(tempBase, entry);
-				try {
-					const info = await stat(path);
-					if (now - info.mtimeMs > SPOT_STALE_MS) await sweepDir(path);
-				} catch {
-					// Missing mid-scan or unreadable — nothing to do.
-				}
-			}),
-	);
-}
-
 async function main(): Promise<number> {
 	const args = process.argv.slice(2);
 	if (args.length === 0) {
@@ -111,8 +73,16 @@ async function main(): Promise<number> {
 		return 2;
 	}
 	const tempBase = resolve(Bun.env.VIBE_TAVERN_TEST_TEMP_BASE ?? tmpdir());
-	await sweepStaleRoots(tempBase);
-	const tempRoot = await mkdtemp(join(tempBase, SPOT_PREFIX));
+	// SU-12/A2 (Item 11): the sweep and the removal are the ONE shared
+	// derivation (scripts/test-temp-cleanup.ts) — this wrapper sweeps stale
+	// `vibe-tavern-spot-*` and `vibe-tavern-test-run-*` roots at start (a
+	// crashed runner's leftovers heal here too) and removes its own root at
+	// the end through the ONE bounded hand-rolled retry, never throwing: a
+	// loud line names a folder that stayed, and the exit code stays the
+	// child's.
+	const cleanup = realTempCleanupDeps(console.error);
+	await sweepStaleTestRunRoots(tempBase, cleanup);
+	const tempRoot = await mkdtemp(join(tempBase, SPOT_ROOT_PREFIX));
 	const child = Bun.spawn(["bun", "test", ...args], {
 		cwd: process.cwd(),
 		stdout: "inherit",
@@ -120,7 +90,7 @@ async function main(): Promise<number> {
 		env: childEnv(tempRoot),
 	});
 	const exitCode = await child.exited;
-	await sweepDir(tempRoot);
+	await removeTestRunRoot(tempRoot, cleanup);
 	return exitCode;
 }
 

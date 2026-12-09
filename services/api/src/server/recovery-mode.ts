@@ -69,7 +69,10 @@ export function runtimeRecoveryActions(config: { readonly dataDir: string }): Om
 		// application's own migrations.
 		readApplicationMigrationJournal: readApplicationMigrationJournal(),
 		stopServer: stopRuntimeServer,
-		exit: (code) => process.exit(code),
+		// The REAL process.exit, by identity (SU-12/A2): a test pins the wiring
+		// hands the real exit and never calls it — a wrapper lambda here would
+		// be indistinguishable from a fake.
+		exit: process.exit,
 		log: (message, error) => {
 			if (error !== undefined) console.error(message, error);
 			else console.log(message);

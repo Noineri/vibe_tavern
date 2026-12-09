@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { RUN_ROOT_PREFIX, SPOT_ROOT_PREFIX, TEST_ROOT_STALE_MS } from "./test-temp-cleanup.js";
 import type { QuarantineEntry } from "./test-quarantine.js";
 import {
 	createTestSuites,
@@ -240,6 +241,114 @@ describe("test suite orchestration", () => {
 		expect(results.map((result) => result.name)).toEqual(["slow", "fast"]);
 		expect(results[0]?.stdout).toContain("slow");
 		expect(results[1]?.stdout).toContain("fast");
+	});
+
+	// ─── SU-12/A2 (Item 11): the runner removes its own temp root reliably ────
+	//
+	// The final removal retries BY HAND (Bun's rm ignores maxRetries) and
+	// when the deadline passes it does NOT throw: the results and the exit
+	// code stay those of the tests, and one loud line names the folder. The
+	// remover, sleep, clock and log are injected through the cleanup option.
+
+	test("the final removal retries against a remover that refuses twice with EBUSY and then succeeds — the results come back and the remover was called three times", async () => {
+		const tempBase = await mkdtemp(join(tmpdir(), "vibe-tavern-cleanup-retry-"));
+		try {
+			const calls: string[] = [];
+			let refusals = 0;
+			let clock = 0;
+			const cleanup = {
+				remove: async (target: string) => {
+					calls.push(target);
+					if (refusals < 2) {
+						refusals += 1;
+						const error = new Error("held by a fresh git repository");
+						(error as NodeJS.ErrnoException).code = "EBUSY";
+						throw error;
+					}
+				},
+				sleep: async (ms: number) => {
+					clock += ms;
+				},
+				now: () => clock,
+				log: () => {},
+				deadlineMs: 250,
+			};
+			const suites = [{ name: "probe", cwd, command: [process.execPath, "-e", 'console.log("ran")'] }] as const satisfies readonly TestSuite[];
+
+			const results = await runTestSuites(suites, undefined, { tempBase, cleanup });
+
+			expect(results.map((result) => result.exitCode)).toEqual([0]);
+			expect(results[0]?.stdout).toContain("ran");
+			expect(calls.length).toBe(3);
+			expect(calls.every((call) => call.startsWith(tempBase))).toBe(true);
+		} finally {
+			await rm(tempBase, { recursive: true, force: true });
+		}
+	});
+
+	test("a remover that always refuses: the results still come back, nothing throws, and a loud line names the folder", async () => {
+		const tempBase = await mkdtemp(join(tmpdir(), "vibe-tavern-cleanup-stuck-"));
+		try {
+			const logLines: string[] = [];
+			let clock = 0;
+			const cleanup = {
+				remove: async () => {
+					const error = new Error("still held");
+					(error as NodeJS.ErrnoException).code = "EBUSY";
+					throw error;
+				},
+				sleep: async (ms: number) => {
+					clock += ms;
+				},
+				now: () => clock,
+				log: (message: string) => logLines.push(message),
+				deadlineMs: 250,
+			};
+			const suites = [{ name: "probe", cwd, command: [process.execPath, "-e", 'console.log("ran")'] }] as const satisfies readonly TestSuite[];
+
+			const results = await runTestSuites(suites, undefined, { tempBase, cleanup });
+
+			expect(results.map((result) => result.exitCode)).toEqual([0]);
+			expect(logLines.join("\n")).toContain("vibe-tavern-test-run-");
+			expect(logLines.join("\n")).toContain("the next run sweeps it");
+		} finally {
+			await rm(tempBase, { recursive: true, force: true });
+		}
+	});
+
+	test("sweeps stale run and spot roots from the temp base before its own run — the runner heals leftovers (SU-12/A2 Item 11)", async () => {
+		const tempBase = await mkdtemp(join(tmpdir(), "vibe-tavern-sweep-seed-"));
+		try {
+			// Seed the base BEFORE the call: the sweep runs at start, before the
+			// runner creates its own root. A stale run root, a stale spot root,
+			// a fresh run root, and an old entry with ANOTHER name — the sweep
+			// takes the first two only.
+			const staleRun = join(tempBase, `${RUN_ROOT_PREFIX}stale-seed`);
+			const staleSpot = join(tempBase, `${SPOT_ROOT_PREFIX}stale-seed`);
+			const freshRun = join(tempBase, `${RUN_ROOT_PREFIX}fresh-seed`);
+			const unrelated = join(tempBase, "unrelated-old");
+			for (const path of [staleRun, staleSpot, freshRun, unrelated]) {
+				await mkdir(path, { recursive: true });
+			}
+			const old = new Date(Date.now() - TEST_ROOT_STALE_MS - 10_000);
+			for (const path of [staleRun, staleSpot, unrelated]) {
+				await utimes(path, old, old);
+			}
+			const suites = [{ name: "probe", cwd, command: [process.execPath, "-e", 'console.log("ran")'] }] as const satisfies readonly TestSuite[];
+
+			const results = await runTestSuites(suites, undefined, { tempBase });
+
+			expect(results.map((result) => result.exitCode)).toEqual([0]);
+			// The sweep ran AT START: both stale roots swept, the fresh one and
+			// the old differently-named entry stayed, and the run's own root is
+			// cleaned up on the way out — nothing else in the base remains.
+			const left = (await readdir(tempBase)).sort();
+			expect(left).toEqual([`${RUN_ROOT_PREFIX}fresh-seed`, "unrelated-old"].sort());
+			expect(left).not.toContain(`${RUN_ROOT_PREFIX}stale-seed`);
+			expect(left).not.toContain(`${SPOT_ROOT_PREFIX}stale-seed`);
+		} finally {
+			await rm(tempBase, { recursive: true, force: true });
+		}
 	});
 
 	test("caps the pool at half the cores, between 2 and 4", () => {

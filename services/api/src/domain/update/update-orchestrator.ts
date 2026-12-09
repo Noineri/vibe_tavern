@@ -27,6 +27,7 @@ import {
 } from "../../server/updater.js";
 import { resolveStandalonePaths } from "../../server/standalone-paths.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
+import { awaitWithDeadline, StepDeadlineExceeded } from "../../shared/step-deadline.js";
 import { snapshotDatabase } from "./update-db-snapshot.js";
 import { installPackageVersion, isVersionPublished } from "./npm-update.js";
 
@@ -83,6 +84,20 @@ const INITIAL_STATUS: UpdateStatus = {
 const EXIT_GRACE_MS = 1_500;
 
 /**
+ * How long the updater's shutdown waits on the server stop before continuing
+ * the exit anyway (SU-12/A2, the supervisor's hardening): a hanging teardown
+ * closes the port while the process never exits — the screen says the
+ * application will close, and it must. Injectable per call through
+ * {@link ShutdownAfterUpdateOptions.deadlineMs}.
+ */
+export const STOP_SERVER_DEADLINE_MS = 10_000;
+
+export interface ShutdownAfterUpdateOptions {
+	/** Overrides {@link STOP_SERVER_DEADLINE_MS} — for the tests. */
+	readonly deadlineMs?: number;
+}
+
+/**
  * Terminal step of a successful update: stop serving, then exit for good.
  *
  * The process deliberately does NOT relaunch itself. An earlier revision
@@ -96,22 +111,34 @@ const EXIT_GRACE_MS = 1_500;
  * leaves nothing behind. The modal tells the user to start Vibe Tavern again
  * and refuses to be dismissed, so the instruction cannot be missed.
  *
+ * The awaited stop is bounded by {@link STOP_SERVER_DEADLINE_MS} (SU-12/A2):
+ * when the bound passes, one log line names the step and the exit continues.
+ * The order of the steps does not change.
+ *
  * Exported for testing: `process.exit` cannot be exercised in-process.
  */
 export async function shutdownAfterUpdate(
 	stopServer: () => boolean | Promise<boolean>,
 	exit: (code: number) => void,
+	options: ShutdownAfterUpdateOptions = {},
 ): Promise<void> {
+	const deadlineMs = options.deadlineMs ?? STOP_SERVER_DEADLINE_MS;
 	try {
-		if (!(await stopServer())) {
+		const stopped = await awaitWithDeadline("stopServer", deadlineMs, stopServer);
+		if (!stopped) {
 			console.warn("[update-orchestrator] no server was registered to stop.");
 		}
 	} catch (err) {
-		// A server that refuses to stop must not keep the old build alive.
-		console.error(
-			"[update-orchestrator] could not stop the server cleanly:",
-			err instanceof Error ? err.message : String(err),
-		);
+		if (err instanceof StepDeadlineExceeded) {
+			// The bound passed — the exit continues; the step stays pending.
+			console.warn(`[update-orchestrator] ${err.message}`);
+		} else {
+			// A server that refuses to stop must not keep the old build alive.
+			console.error(
+				"[update-orchestrator] could not stop the server cleanly:",
+				err instanceof Error ? err.message : String(err),
+			);
+		}
 	}
 	console.log("[update-orchestrator] update complete — start Vibe Tavern again to run the new version.");
 	exit(0);

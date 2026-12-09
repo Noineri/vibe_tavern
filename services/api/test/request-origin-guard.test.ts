@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Hono } from "hono";
 import type { MiddlewareHandler } from "hono";
+import { RECOVERY_TOKEN_HEADER } from "@vibe-tavern/api-contracts";
 import {
 	createOriginGuardMiddleware,
 	parseAllowedOrigins,
@@ -347,6 +348,42 @@ describe("origin guard — explicitly allowed cross-origin", () => {
 			{ headers: { Origin: "http://evil.example" } },
 		);
 		expect(res.status).toBe(403);
+	});
+
+	// SU-12/A2: in a split-origin deployment the browser sends a CORS preflight
+	// for the two recovery POST routes, because the client attaches the
+	// non-safelisted X-VT-Recovery-Token header — the allowed headers must name
+	// it (imported by its ONE constant), or the browser blocks the POST while
+	// the two GET routes work.
+	test("the recovery token header is granted on preflight and carried on actual responses", async () => {
+		const preflight = await appWithGuard(
+			{ allowedOrigins: allowed },
+			{
+				method: "OPTIONS",
+				headers: {
+					Origin: "http://localhost:4173",
+					"Sec-Fetch-Site": "cross-site",
+					"Access-Control-Request-Method": "POST",
+					"Access-Control-Request-Headers": RECOVERY_TOKEN_HEADER,
+				},
+			},
+		);
+		expect(preflight.status).toBe(204);
+		expect(preflight.headers.get("Access-Control-Allow-Headers")).toContain(RECOVERY_TOKEN_HEADER);
+
+		const actual = await appWithGuard(
+			{ allowedOrigins: allowed },
+			{
+				method: "POST",
+				headers: {
+					Origin: "http://localhost:4173",
+					"Sec-Fetch-Site": "cross-site",
+					[RECOVERY_TOKEN_HEADER]: "any-token",
+				},
+			},
+		);
+		expect(actual.status).toBe(200);
+		expect(actual.headers.get("Access-Control-Allow-Headers")).toContain(RECOVERY_TOKEN_HEADER);
 	});
 });
 

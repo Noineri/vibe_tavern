@@ -14,7 +14,7 @@ import { pendingRestoreResultPath } from "../src/server/pending-restore.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
-import { unauthorized } from "../src/shared/errors.js";
+import { cancelled, unauthorized, type DomainErrorStatus } from "../src/shared/errors.js";
 import { RECOVERY_TOKEN_HEADER, recoveryStartupFailureSchema } from "@vibe-tavern/api-contracts";
 
 // SU-11/A: the recovery app — what a refused or failed start serves instead
@@ -71,6 +71,10 @@ function embeddedMap(files: Record<string, string>): ReadonlyMap<string, Blob> {
 const TOKEN = "b2-recovery-test-token";
 const LOCAL_PEER = "127.0.0.1";
 const REMOTE_PEER = "203.0.113.9";
+// SU-12/A2: the archive the exit-window pins stage — hoisted beside TOKEN so
+// the SU-11/B2 restore describe and the SU-12/A2 window describe share ONE
+// fixture instead of carrying a copy each.
+const ARCHIVE_NAME = "auto-2026-12-01T00-00-00-000Z.vtbackup";
 
 const localHeaders = (): Record<string, string> => ({ "x-test-peer": LOCAL_PEER });
 const remoteHeaders = (): Record<string, string> => ({ "x-test-peer": REMOTE_PEER });
@@ -112,6 +116,23 @@ async function emptyDataDir(): Promise<string> {
 	const dataDir = join(root, "data");
 	await mkdir(dataDir, { recursive: true });
 	return dataDir;
+}
+
+/** A template-backed install with ONE real archive of itself in backups/,
+ *  built with the restore suites' own create pipeline and writer. Hoisted to
+ *  module scope at SU-12/A2 so the exit-window pins stage the SAME real
+ *  archive as the SU-11/B2 describe — one fixture, two consumers. */
+async function dataDirWithArchive(): Promise<{ dataDir: string; dbPath: string }> {
+	const root = await mkdtemp(join(tmpdir(), "vt-recovery-b2-"));
+	const dataDir = join(root, "data");
+	const dbPath = join(dataDir, "vibe-tavern.db");
+	const db = await createDb(dbPath);
+	db.$client.close();
+	const backupsDir = join(dataDir, "backups");
+	await mkdir(backupsDir, { recursive: true });
+	const created = await createVtBackup({ dataDir, dbPath, vtVersion: "1.5.2-test", secretsIncluded: true, tracesIncluded: true });
+	await writeArchiveToFile(created.archive, join(backupsDir, ARCHIVE_NAME));
+	return { dataDir, dbPath };
 }
 
 describe("recovery app (SU-11/A)", () => {
@@ -246,23 +267,6 @@ describe("recovery app (SU-11/A)", () => {
 // archive of a template-backed install with the restore suites' own code.
 
 describe("recovery endpoints — the restore action, its guard, and the exit (SU-11/B2)", () => {
-	const ARCHIVE_NAME = "auto-2026-12-01T00-00-00-000Z.vtbackup";
-
-	/** A template-backed install with ONE real archive of itself in backups/,
-	 *  built with the restore suites' own create pipeline and writer. */
-	async function dataDirWithArchive(): Promise<{ dataDir: string; dbPath: string }> {
-		const root = await mkdtemp(join(tmpdir(), "vt-recovery-b2-"));
-		const dataDir = join(root, "data");
-		const dbPath = join(dataDir, "vibe-tavern.db");
-		const db = await createDb(dbPath);
-		db.$client.close();
-		const backupsDir = join(dataDir, "backups");
-		await mkdir(backupsDir, { recursive: true });
-		const created = await createVtBackup({ dataDir, dbPath, vtVersion: "1.5.2-test", secretsIncluded: true, tracesIncluded: true });
-		await writeArchiveToFile(created.archive, join(backupsDir, ARCHIVE_NAME));
-		return { dataDir, dbPath };
-	}
-
 	test("a local status answers the failure, the action token, and lastRestore null without a result file", async () => {
 		const dataDir = await emptyDataDir();
 		const { actions } = fakeActions(dataDir);
@@ -907,5 +911,209 @@ describe("recovery endpoints — the retry action (SU-11/B3)", () => {
 		const body = await res.json() as { error: { kind: string; message: string } };
 		expect(body.error.kind).toBe("Unauthorized");
 		expect(body.error.message).toBe("token semantics do not apply in recovery mode");
+	});
+});
+
+// ─── SU-12/A2: the guard's answers and the exit window ─────────────────────
+//
+// Item 1: between a completed staging and the exit NOTHING is accepted — one
+// flag set synchronously with the scheduling; while it is set, restore and
+// retry both answer the named 409 `exit_scheduled`, always BEHIND the
+// local+token gate (a non-local peer still receives the plain 403, whose body
+// carries no reason and no details). Item 2: a LOCAL peer whose token is
+// missing or wrong is told so by a code (`token_mismatch`); the non-local
+// 403 stays without `details`. Item 5: the retry's in-flight flag survives an
+// action that throws synchronously — the route still answers 202 and admits
+// the next retry.
+
+describe("recovery guard and exit window (SU-12/A2)", () => {
+	const restoreInit = (): RequestInit => ({
+		method: "POST",
+		headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+		body: JSON.stringify({ name: ARCHIVE_NAME }),
+	});
+	const retryInit = (): RequestInit => ({
+		method: "POST",
+		headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN },
+	});
+
+	/** The fake actions with the staging's journal reads counted: the route's
+	 *  staging is the only caller of that seam, so an unchanged count after a
+	 *  refused request proves the staging never ran again. The reader answers
+	 *  the REAL file journal — the staging must complete for the window to
+	 *  exist. */
+	function countingActions(dataDir: string, dbPath: string): {
+		actions: RecoveryActions;
+		scheduled: Array<() => Promise<void>>;
+		journalReads: () => number;
+	} {
+		const base = fakeActions(dataDir, { readRunningMigrationJournal: readJournalFromFile(dbPath) });
+		let reads = 0;
+		const baseRead = base.actions.readRunningMigrationJournal;
+		const actions: RecoveryActions = {
+			...base.actions,
+			readRunningMigrationJournal: async () => {
+				reads += 1;
+				return await baseRead();
+			},
+		};
+		return { actions, scheduled: base.scheduled, journalReads: () => reads };
+	}
+
+	test("Item 1: a second restore after one completed staging answers the named 409 exit_scheduled, and the staging ran exactly once", async () => {
+		const { dataDir, dbPath } = await dataDirWithArchive();
+		const { actions, scheduled, journalReads } = countingActions(dataDir, dbPath);
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const first = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		expect(first.status).toBe(200);
+		expect(scheduled.length).toBe(1);
+		const readsAfterFirst = journalReads();
+		expect(readsAfterFirst).toBeGreaterThan(0);
+		const second = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		expect(second.status).toBe(409);
+		const body = await second.json() as { error: { kind: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Conflict");
+		expect(body.error.details.reason).toBe("exit_scheduled");
+		// The refused request never reached the staging again, and the exit
+		// stayed scheduled exactly once.
+		expect(journalReads()).toBe(readsAfterFirst);
+		expect(scheduled.length).toBe(1);
+	});
+
+	test("Item 1: a retry in the exit window answers the named 409 exit_scheduled, and the retry action never ran", async () => {
+		const { dataDir, dbPath } = await dataDirWithArchive();
+		let retryCalls = 0;
+		const { actions, scheduled } = fakeActions(dataDir, {
+			readRunningMigrationJournal: readJournalFromFile(dbPath),
+			retry: async () => {
+				retryCalls += 1;
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const first = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		expect(first.status).toBe(200);
+		const retry = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(retry.status).toBe(409);
+		const body = await retry.json() as { error: { kind: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Conflict");
+		expect(body.error.details.reason).toBe("exit_scheduled");
+		expect(retryCalls).toBe(0);
+		expect(scheduled.length).toBe(1);
+	});
+
+	test("Item 1: in the exit window a non-local peer still receives the plain 403 whose body carries no details", async () => {
+		const { dataDir, dbPath } = await dataDirWithArchive();
+		const { actions } = fakeActions(dataDir, { readRunningMigrationJournal: readJournalFromFile(dbPath) });
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const first = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		expect(first.status).toBe(200);
+		const foreign = await app.request(RECOVERY_RESTORE_PATH, {
+			...restoreInit(),
+			headers: { ...remoteHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+		});
+		expect(foreign.status).toBe(403);
+		const body = await foreign.json() as { error: { kind: string; message: string; details?: unknown } };
+		expect(body.error.kind).toBe("Forbidden");
+		expect("details" in body.error).toBe(false);
+	});
+
+	test("Item 2: a local peer with a wrong token is told so by the code — 403, details.reason token_mismatch, message unchanged", async () => {
+		const dataDir = await emptyDataDir();
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RESTORE_PATH, {
+			method: "POST",
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: "wrong-token", "Content-Type": "application/json" },
+			body: JSON.stringify({ name: ARCHIVE_NAME }),
+		});
+		expect(res.status).toBe(403);
+		const body = await res.json() as { error: { kind: string; message: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Forbidden");
+		expect(body.error.message).toBe("This recovery action requires the recovery token from the status endpoint.");
+		expect(body.error.details.reason).toBe("token_mismatch");
+	});
+
+	test("Item 2: a local peer with NO token header gets the same token_mismatch 403", async () => {
+		const dataDir = await emptyDataDir();
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RETRY_PATH, {
+			method: "POST",
+			headers: { ...localHeaders() },
+		});
+		expect(res.status).toBe(403);
+		const body = await res.json() as { error: { kind: string; details: { reason: string } } };
+		expect(body.error.kind).toBe("Forbidden");
+		expect(body.error.details.reason).toBe("token_mismatch");
+	});
+
+	test("Item 2: a non-local peer with any token still gets a 403 whose body has no details", async () => {
+		const dataDir = await emptyDataDir();
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RESTORE_PATH, {
+			method: "POST",
+			headers: { ...remoteHeaders(), [RECOVERY_TOKEN_HEADER]: "whatever-token", "Content-Type": "application/json" },
+			body: JSON.stringify({ name: ARCHIVE_NAME }),
+		});
+		expect(res.status).toBe(403);
+		const body = await res.json() as { error: { kind: string; details?: unknown } };
+		expect(body.error.kind).toBe("Forbidden");
+		expect("details" in body.error).toBe(false);
+	});
+
+	test("Item 10: a Cancelled DomainError answers 499 through the recovery mapping, and the mapping's OWN type names it", async () => {
+		// The mapping's return type is DERIVED from the status table, never a
+		// hand-kept list — a hand-kept cast in recoveryErrorResponse omitted
+		// exactly this status (the Cancelled kind's 499).
+		const allStatuses: readonly DomainErrorStatus[] = [400, 401, 404, 409, 422, 499, 500, 502];
+		expect(allStatuses).toHaveLength(8);
+		expect(allStatuses).toContain(499);
+		const probe = new Hono();
+		probe.onError(recoveryErrorResponse);
+		probe.get("/cancelled", () => {
+			throw cancelled("probe: cancelled");
+		});
+		const res = await probe.request("/cancelled");
+		expect(res.status).toBe(499);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		const body = await res.json() as { error: { kind: string } };
+		expect(body.error.kind).toBe("Cancelled");
+	});
+
+	test("Item 5: a retry action that throws synchronously still answers 202, reaches the actions' log, and admits the next retry", async () => {
+		const dataDir = await emptyDataDir();
+		const injected = new Error("the retry action threw synchronously");
+		const logged: Array<{ message: string; error: unknown }> = [];
+		let signalLogged: () => void = () => {};
+		const logSignal = new Promise<void>((resolve) => {
+			signalLogged = resolve;
+		});
+		let calls = 0;
+		const { actions } = fakeActions(dataDir, {
+			retry: () => {
+				calls += 1;
+				if (calls === 1) throw injected; // a synchronous throw, not a rejection
+				return Promise.resolve();
+			},
+			log: (message, error) => {
+				logged.push({ message, error });
+				signalLogged();
+			},
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const first = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(first.status).toBe(202);
+		// Deterministic: the failure reached the actions' log, as a rejected
+		// promise's would.
+		await logSignal;
+		expect(logged.length).toBe(1);
+		expect(logged[0].message).toContain("retried start failed");
+		expect(logged[0].error).toBe(injected);
+		// The in-flight flag did not stick: the NEXT retry is admitted, not
+		// refused as already running.
+		const second = await app.request(RECOVERY_RETRY_PATH, retryInit());
+		expect(second.status).toBe(202);
+		expect(calls).toBe(2);
 	});
 });

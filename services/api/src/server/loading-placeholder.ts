@@ -227,11 +227,15 @@ const LOADING_HTML = `<!DOCTYPE html>
     // Poll /health every 1s; when the server responds HTTP 200, reload into the real SPA.
     // A non-ok answer whose JSON body carries a "recovery" object means the start is over
     // (recovery mode, 503 forever) — reload into it too; only a retryable "still starting"
-    // 503 keeps this page polling.
+    // 503 keeps this page polling. A 500 of any content type (SU-12/A2) reloads as well:
+    // when the recovery app itself failed to build, EVERY path - /health included -
+    // answers the static error page as a 500 HTML page (and the dev server its fallback),
+    // and that page tells the person what to do; polling it forever spins in place.
     (function poll(){
       fetch('/health',{cache:'no-store'})
         .then(function(r){
           if(r.ok){window.location.reload();return;}
+          if(r.status===500){window.location.reload();return;}
           r.json().then(function(body){if(body&&body.recovery)window.location.reload();}).catch(function(){});
         })
         .catch(function(){})

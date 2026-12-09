@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
 	isWebSourceFile,
 	parseCli,
 	parseNetstatListeners,
+	readLogReadiness,
 	snapshotData,
 } from "./test-instance.js";
 
@@ -172,4 +173,43 @@ test("the readiness loop fails on the recovery-mode marker test-instance.ts impo
 	expect(modeSource).toContain("export { RECOVERY_MODE_MARKER };");
 	expect(modeSource).toContain("RECOVERY_MODE_MARKER,");
 	expect(modeSource).toContain('from "./startup-failure.js"');
+});
+
+// ─── SU-12/A2 (Item 7): the readiness loop's DECISION, executed ────────────
+//
+// The loop's log reading is extracted into readLogReadiness so the decision
+// can fail: whichever marker appears FIRST in the log wins — a refused start
+// never becomes ready, so a recovery line that preceded the ready marker
+// refuses the wait. The source pin above keeps the wiring; these keep the
+// decision.
+
+describe("readLogReadiness — the readiness loop's decision (SU-12/A2)", () => {
+	test("a log with the ready marker is ready", () => {
+		expect(readLogReadiness("[prod] Application ready.\n")).toEqual({ state: "ready", recoveryLine: null });
+	});
+
+	test("a log with a recovery line refuses and carries that line", () => {
+		const line = "[prod] Recovery mode: stage=restore-point storageUpdate=refused storeOpened=false reason=no restore point";
+		const verdict = readLogReadiness(`[prod] Vibe Tavern starting...\n${line}\n`);
+		expect(verdict.state).toBe("refused");
+		expect(verdict.recoveryLine).toBe(line);
+	});
+
+	test("a log with neither marker is waiting", () => {
+		expect(readLogReadiness("[prod] Waiting for the database...\n")).toEqual({ state: "waiting", recoveryLine: null });
+	});
+
+	test("a log with BOTH markers, the recovery line first, refuses — a refused start never becomes ready", () => {
+		const line = "[prod] Recovery mode: stage=boot storageUpdate=approved storeOpened=true reason=seed failed";
+		const verdict = readLogReadiness(`${line}\n[prod] Application ready.\n`);
+		expect(verdict.state).toBe("refused");
+		expect(verdict.recoveryLine).toBe(line);
+	});
+
+	test("a log with both markers, the ready marker first, is ready", () => {
+		expect(readLogReadiness("[prod] Application ready.\n[prod] Recovery mode: reason=late crash\n")).toEqual({
+			state: "ready",
+			recoveryLine: null,
+		});
+	});
 });

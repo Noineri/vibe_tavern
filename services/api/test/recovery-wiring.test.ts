@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { resolveMigrationsFolder } from "@vibe-tavern/db";
+import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Database } from "bun:sqlite";
+import { createDb, resolveMigrationsFolder } from "@vibe-tavern/db";
 
+import { createRecoveryApp, RECOVERY_STATUS_PATH, type RecoveryActions } from "../src/server/recovery-app.js";
 import { readApplicationMigrationJournal } from "../src/server/migration-journal-file.js";
+import { runtimeRecoveryActions, startRecoveryMode } from "../src/server/recovery-mode.js";
+import type { StartupFailure } from "../src/server/startup-failure.js";
+import { stopRuntimeServer } from "../src/server/runtime-shutdown.js";
 
 // SU-11/B2 step 6: the recovery actions wiring, pinned BY SOURCE — no test
 // boots the real runtime (the pending-restore-wiring idiom): startServerRuntime
@@ -147,5 +153,176 @@ describe("the application migration journal reader (SU-12/A1)", () => {
 			lastCreatedAt: expectedLast,
 			appliedMigrationCount: journalFile.entries.length,
 		});
+	});
+});
+
+// ─── SU-12/A2 (Item 8): the wiring and the peer address, EXECUTED ──────────
+//
+// The source pins above guard other things and stay; these run the real
+// functions. Dropping the `server` argument from `app.fetch(req, server)` in
+// recovery-mode.ts (or the dev server) must fail one of these pins — in
+// production it would make every local recovery request answer 403.
+
+const WIRING_FAILURE: StartupFailure = {
+	stage: "restore-point",
+	storageUpdate: "refused",
+	storeOpened: false,
+	storeReady: false,
+	restoreAtThisStart: null,
+	restorePointPath: null,
+	reason: "the restore point could not be written or validated",
+	errorName: "StartupRefusedError",
+	cause: "unknown",
+};
+
+/** A stub Bun server for the handler's second argument: the ONLY thing the
+ *  real peer-address reader uses on it is `requestIP` — spelled with Bun's
+ *  OWN signature, so the single structural cast at this test's edge stays
+ *  comparable (a zero-parameter stub is not, and the double-cast erasure is
+ *  banned). The double never leaks untyped into a route. */
+function stubBunServer(requestIpAddress: string | null): Bun.Server<undefined> {
+	return {
+		requestIP: (_request: Request) =>
+			requestIpAddress === null ? null : { address: requestIpAddress, port: 0, family: "IPv4" },
+	} as Bun.Server<undefined>;
+}
+
+// fork of recovery-app.test.ts's fakeActions fixture (test factories are
+// inline per file — testing.md): the same seams, WITHOUT a peerAddress
+// override — the pin's point is that the REAL `bunServerPeerAddress` runs.
+function wiringActions(dataDir: string, overrides: Partial<RecoveryActions> = {}): RecoveryActions {
+	return {
+		dataDir,
+		readRunningMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 42 }),
+		readApplicationMigrationJournal: async () => ({ lastCreatedAt: 900, appliedMigrationCount: 40 }),
+		stopServer: () => true,
+		exit: () => {},
+		log: () => {},
+		retry: async () => {},
+		...overrides,
+	};
+}
+
+/** The console.error capture around startRecoveryMode's own log line — the
+ *  pin's output stays clean and the line's shape is not a pin here. */
+async function withCapturedConsoleError<T>(run: () => Promise<T>): Promise<T> {
+	const original = console.error;
+	console.error = () => {};
+	try {
+		return await run();
+	} finally {
+		console.error = original;
+	}
+}
+
+describe("the recovery wiring, executed (SU-12/A2)", () => {
+	test("startRecoveryMode's handler drives the REAL peer-address path: loopback is local, remote and unknown are 403 fail-closed", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-wiring-"));
+		const actions = wiringActions(dataDir); // NO peerAddress override — the real bunServerPeerAddress runs.
+		const handler = await withCapturedConsoleError(() =>
+			startRecoveryMode({
+				error: new Error("wiring probe"),
+				events: [],
+				mode: "wiring-test",
+				appVersion: null,
+				bootStartedAt: "2026-12-08T00:00:00.000Z",
+				actions,
+			}),
+		);
+
+		// A loopback requestIP: local — the status answers 200 with a token.
+		const local = await handler(new Request(`http://127.0.0.1:8787${RECOVERY_STATUS_PATH}`), stubBunServer("127.0.0.1"));
+		expect(local.status).toBe(200);
+		const localBody = await local.json() as { recovery: { actionToken: string } };
+		expect(typeof localBody.recovery.actionToken).toBe("string");
+
+		// A non-loopback requestIP: the plain 403 with no token.
+		const remote = await handler(new Request(`http://127.0.0.1:8787${RECOVERY_STATUS_PATH}`), stubBunServer("203.0.113.9"));
+		expect(remote.status).toBe(403);
+		const remoteText = JSON.stringify(await remote.json());
+		expect(remoteText).not.toContain(localBody.recovery.actionToken);
+
+		// No requestIP at all: fail-closed, as the predicate documents.
+		const unknown = await handler(new Request(`http://127.0.0.1:8787${RECOVERY_STATUS_PATH}`), stubBunServer(null));
+		expect(unknown.status).toBe(403);
+	});
+
+	test("createRecoveryApp with the REAL middleware: forwarded headers cannot fake locality, an untrusted Host is refused", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-wiring-"));
+		const app = await createRecoveryApp({ failure: WIRING_FAILURE, appVersion: null, bootStartedAt: "2026-12-08T00:00:00.000Z", actions: wiringActions(dataDir) });
+
+		// A remote socket claiming loopback through a forwarding header: still 403.
+		const forwarded = await app.fetch(
+			new Request(`http://127.0.0.1:8787${RECOVERY_STATUS_PATH}`, { headers: { "X-Forwarded-For": "127.0.0.1" } }),
+			stubBunServer("203.0.113.9"),
+		);
+		expect(forwarded.status).toBe(403);
+		const forwardedBody = await forwarded.json() as { error: { kind: string } };
+		expect(forwardedBody.error.kind).toBe("Forbidden");
+
+		const forwardedHeader = await app.fetch(
+			new Request(`http://127.0.0.1:8787${RECOVERY_STATUS_PATH}`, { headers: { Forwarded: "for=127.0.0.1" } }),
+			stubBunServer("203.0.113.9"),
+		);
+		expect(forwardedHeader.status).toBe(403);
+
+		// A Host that is not trusted: the origin guard answers "Host not allowed".
+		const hostDenied = await app.fetch(
+			new Request(`http://evil.example${RECOVERY_STATUS_PATH}`),
+			stubBunServer("127.0.0.1"),
+		);
+		expect(hostDenied.status).toBe(403);
+		const hostBody = await hostDenied.json() as { error: { message: string } };
+		expect(hostBody.error.message).toBe("Host not allowed");
+	});
+
+	test("runtimeRecoveryActions' journal readers answer what they are bound to; stopServer IS stopRuntimeServer; exit IS process.exit", async () => {
+		// Two installs, one template-backed DB each; the second gets ONE extra
+		// migration row — the +1 count and the exact stamp prove the reader
+		// reads THAT database file, not any other.
+		const rootA = await mkdtemp(join(tmpdir(), "vt-wiring-"));
+		const rootB = await mkdtemp(join(tmpdir(), "vt-wiring-"));
+		const dataDirA = join(rootA, "data");
+		const dataDirB = join(rootB, "data");
+		await mkdir(dataDirA, { recursive: true });
+		await mkdir(dataDirB, { recursive: true });
+		const dbA = await createDb(join(dataDirA, "vibe-tavern.db"));
+		dbA.$client.close();
+		const dbB = await createDb(join(dataDirB, "vibe-tavern.db"));
+		dbB.$client.close();
+		const raw = new Database(join(dataDirB, "vibe-tavern.db"));
+		raw.prepare("INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('wiring-probe-hash', 4999999999999)").run();
+		raw.close();
+
+		const actionsA = runtimeRecoveryActions({ dataDir: dataDirA });
+		const actionsB = runtimeRecoveryActions({ dataDir: dataDirB });
+		const journalA = await actionsA.readRunningMigrationJournal();
+		const journalB = await actionsB.readRunningMigrationJournal();
+		expect(journalB.appliedMigrationCount).toBe(journalA.appliedMigrationCount + 1);
+		expect(journalB.lastCreatedAt).toBe(4_999_999_999_999);
+
+		// The application-journal reader answers the real migrations folder.
+		const folder = await resolveMigrationsFolder();
+		const journalFile = JSON.parse(await readFile(join(folder, "meta", "_journal.json"), "utf8")) as {
+			entries: readonly { when: number }[];
+		};
+		const expectedLast = Math.max(...journalFile.entries.map((entry) => entry.when));
+		expect(await actionsA.readApplicationMigrationJournal()).toEqual({
+			lastCreatedAt: expectedLast,
+			appliedMigrationCount: journalFile.entries.length,
+		});
+
+		// Identity pins: the stop seam is the runtime's OWN function; the exit
+		// is the real process.exit — which the test never calls.
+		expect(actionsA.stopServer).toBe(stopRuntimeServer);
+		expect(actionsA.exit).toBe(process.exit);
+		expect(dirname(actionsA.dataDir)).toBe(rootA);
+	});
+
+	test("the dev server's handler forwards the server argument at BOTH call sites (source pin — the dev server cannot be imported without starting it)", async () => {
+		const devServerPath = join(import.meta.dir, "..", "..", "..", "apps", "web", "dev-server.ts");
+		const source = (await readFile(devServerPath, "utf8")).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+		const forwarding = [...source.matchAll(/\(req, server\) => (recoveryApp|app)\.fetch\(req, server\)/g)].map((match) => match[1]);
+		expect(forwarding).toEqual(["app", "recoveryApp"]);
 	});
 });

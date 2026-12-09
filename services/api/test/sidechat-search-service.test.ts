@@ -12,7 +12,7 @@ import {
   sidechatSearchQuerySchema, sidechatSearchResponseSchema,
 } from "@vibe-tavern/api-contracts";
 import type { SidechatSearchQuery } from "@vibe-tavern/api-contracts";
-import { DomainError, httpStatusForDomainError } from "../src/shared/errors.js";
+import { DomainError, httpStatusForDomainError, type DomainErrorStatus } from "../src/shared/errors.js";
 import { loadSidechatSearch, type SidechatSearchDeps } from "../src/domain/sidechat/sidechat-search.js";
 import { decodeCursorToken, encodeCursorToken } from "../src/domain/agent/agent-cursor-token.js";
 
@@ -74,7 +74,7 @@ function message(stores: Stores, id: string, content: string, seq = 0, threadId 
 }
 function q(input: unknown = { q: "alpha" }): SidechatSearchQuery { return sidechatSearchQuerySchema.parse(input); }
 function token(input: unknown): string { return Buffer.from(JSON.stringify(input), "utf8").toString("base64url"); }
-async function refusal(promise: Promise<unknown>, kind: DomainError["kind"], status: number) {
+async function refusal(promise: Promise<unknown>, kind: DomainError["kind"], status: DomainErrorStatus) {
   try { await promise; } catch (error) {
     expect(error).toBeInstanceOf(DomainError);
     if (!(error instanceof DomainError)) throw error;

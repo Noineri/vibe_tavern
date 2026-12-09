@@ -284,6 +284,7 @@ Both fixture forms still require an explicit unique content root.
 Without an explicit `dataDir`, `createStoreContainer` resolves its content root from the CWD (`join(process.cwd(), "data")`), so a fixture running from an ordinary workspace CWD scans and materializes into the shared `data/` tree there: it silently pays for every file ever accumulated under that root and adds its own writes to it (measured 2026-11-17, TEST_SUITE_SPEED_REPORT TS-4–TS-6: one such fixture cost 18.1 s against a 67 000-file tree, and 22 fixture sites across the api suite were growing it on every run).
 Omitting `createRuntimeStore`'s `dataDir` instead uses the runtime root/environment configuration, including `VIBE_TAVERN_DATA_DIR`.
 The `bun run test:file` wrapper redirects TEMP into a private swept root; it does **not** override either content-root default — pass each fixture's unique `dataDir` explicitly.
+Both wrappers' removal of their own root retries by hand and bounded (`scripts/remove-with-retry.ts` — Bun's `rm` ignores `maxRetries`/`retryDelay`), and when the deadline passes it never throws: one line names the folder that stayed, the run's report and exit code stay those of the tests, and every `vibe-tavern-test-run-*` / `vibe-tavern-spot-*` root under the temp base older than a day is swept away by whichever wrapper runs next (`scripts/test-temp-cleanup.ts`, the one derivation both call).
 The adopted pattern is one unique root per fixture, named for the file and left to the preload lifecycle for cleanup:
 
 ```ts

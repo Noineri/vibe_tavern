@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import type { MiddlewareHandler } from "hono";
 
-import { IMAGE_GEN_LISTING_SNAPSHOT_AT_HEADER } from "@vibe-tavern/api-contracts";
+import { IMAGE_GEN_LISTING_SNAPSHOT_AT_HEADER, RECOVERY_TOKEN_HEADER } from "@vibe-tavern/api-contracts";
 
 // ── Types ───────────────────────────────────────────────────────────────
 
@@ -112,7 +112,12 @@ export function isTrustedHost(rawHost: string, allowedHost?: string): boolean {
 // ── Middleware ──────────────────────────────────────────────────────────
 
 const CORS_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const CORS_HEADERS = "Content-Type, Authorization";
+// The recovery token header rides here by its ONE exported constant
+// (SU-12/A2): in a split-origin deployment the browser preflights the two
+// recovery POST routes because the client attaches this non-safelisted
+// header - an answer that does not allow it blocks the POST while the two
+// GET routes work.
+const CORS_HEADERS = `Content-Type, Authorization, ${RECOVERY_TOKEN_HEADER}`;
 /** Custom response headers a split-deployment frontend must be able to read. */
 const CORS_EXPOSE_HEADERS = IMAGE_GEN_LISTING_SNAPSHOT_AT_HEADER;
 

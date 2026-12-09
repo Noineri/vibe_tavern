@@ -1757,8 +1757,11 @@ Every response carries `Cache-Control: no-store`.
 The wire shapes are declared once in `services/api/src/api/contract/recovery-api.ts`; the restore request schema and the token header's name live in `packages/api-contracts/src/schemas/recovery-schema.ts`.
 
 **The guard (shared by every route below).** Who may call: only a direct local request — ONE predicate, `isDirectLocalRequest` (`services/api/src/domain/mobile-access/direct-local.ts`: a loopback socket, a loopback host name in the URL, no forwarding header) — reached through the same remote-address and origin-guard middlewares the real app mounts.
+The origin guard's allowed headers name the token header (`RECOVERY_TOKEN_HEADER` rides in the guard's `Access-Control-Allow-Headers` beside `Content-Type` and `Authorization`), so in a split-origin deployment the browser's preflight for the two action routes is granted and the POST is not blocked while the GET routes work.
 The action routes (`restore`, `retry`) additionally demand the per-process recovery token in the `X-VT-Recovery-Token` header (`RECOVERY_TOKEN_HEADER`), compared in constant time; the token is created once per recovery app and handed out only in the local status answer.
-A non-local peer gets `403 { error: { kind: "Forbidden", message } }` carrying none of the reason, the token or the list — messages: "The recovery endpoints answer only on the machine running Vibe Tavern." (non-local) and "This recovery action requires the recovery token from the status endpoint." (missing/wrong token).
+A non-local peer gets `403 { error: { kind: "Forbidden", message } }` carrying none of the reason, the token or the list — and no `details`.
+A LOCAL peer whose token is missing or wrong gets the same 403 shape with `details: { reason: "token_mismatch" }` and the same message ("This recovery action requires the recovery token from the status endpoint.") — the screen can tell an operator with a stale token (the application was restarted, the tab was not reloaded) apart from a remote viewer.
+The token does not stop a request the predicate itself admits: a relayed request that the predicate cannot see (a reverse proxy on the same host) receives the token through the status and can act — the predicate is the boundary for that, not the token.
 A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore` and no action routes.
 
 ### `GET /health` (recovery mode)
@@ -1800,28 +1803,31 @@ What can be staged from `backups/` right now, for a local peer; the route reads 
 ### `POST /api/recovery/restore`
 
 Stage one archive already in `backups/` for the replace-restore swap at the NEXT start.
-Guard: local peer + token, then the body, then the staging — a refusal before the staging never schedules the exit, so the server keeps serving and the user can pick another archive.
+Guard: local peer + token, then the exit window, then the body, then the staging — a refusal before the staging never schedules the exit, so the server keeps serving and the user can pick another archive.
 
 **Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (non-empty, ≤ 255 characters, strict).
 A body that is not JSON or fails the schema → `400 Validation`.
 
 **Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path, after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
+From the completed staging to the exit NOTHING else is accepted: in that window a second restore or a retry answers `409 Conflict` with `error.details.reason` `exit_scheduled` — a second archive would be killed mid-extraction or overwrite the staged marker, and a retry would run the start while the exit is pending.
+The exit awaits ONE bounded step (SU-12/A2): `shutdownAfterUpdate(actions.stopServer, actions.exit)` — `stopServer` is `stopRuntimeServer`, whose single await runs the listener stop, the runtime teardowns and the SOCKS-bridge cleanup together, all under one ten-second deadline `STOP_SERVER_DEADLINE_MS` (`services/api/src/domain/update/update-orchestrator.ts`); when it passes, one log line names the step and the exit continues, so the screen's "the application will close" stays true.
+The signal-driven shutdown (Ctrl+C, `gracefulShutdown`) bounds each of its two awaited steps the same way through `SHUTDOWN_STEP_DEADLINE_MS`.
 An unreadable CURRENT database no longer refuses by itself (owner decision 2026-12-08): the schema comparison falls back to the application's own migrations — the newest entry's `when` and the entry count of the migrations folder's journal, read through `readApplicationMigrationJournal` (`services/api/src/server/migration-journal-file.ts`).
 A copy newer than the application still refuses with `schema_newer`; `running_journal_unreadable` remains only when the fallback fails too.
 
 **Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
 
-**Non-2xx:** `403` (non-local peer, missing or wrong token); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time); `422` (the validator's named refusals — `running_journal_unreadable` now only when the fallback above fails too); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
+**Non-2xx:** `403` (non-local peer — no `details`; local peer with a missing or wrong token — `details.reason` `token_mismatch`); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time; `exit_scheduled` — a staged restore awaits its exit, nothing is accepted in the window); `422` (the validator's named refusals — `running_journal_unreadable` now only when the fallback above fails too); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
 
 ### `POST /api/recovery/retry`
 
 Run the start again in this same process (AD-033).
-Guard: the same local-peer + token gate as the restore; the request body is not read.
+Guard: the same local-peer + token gate as the restore, then the exit window (`409` `exit_scheduled`, as for the restore); the request body is not read.
 The 202 goes out BEFORE the retry runs — a start takes seconds to minutes, and the loading page (put back into the handler first) is already the progress display.
 
 **Response:** `202 { accepted: true }`.
 
-**Non-2xx:** `403` (the guard); `409 Conflict` with `error.details.reason` `retry_not_safe` (the failed attempt already opened the store — a same-process retry is not safe; start the application again) or `retry_in_progress` (one retry at a time).
+**Non-2xx:** `403` (the guard — the same `token_mismatch` shape as the restore); `409 Conflict` with `error.details.reason` `exit_scheduled` (a staged restore awaits its exit), `retry_not_safe` (the failed attempt already opened the store — a same-process retry is not safe; start the application again) or `retry_in_progress` (one retry at a time; the in-flight flag clears even if the retry action ever threw synchronously, so a broken action cannot lock the route).
 
 ### Every other `/api/*` path (recovery mode)
 

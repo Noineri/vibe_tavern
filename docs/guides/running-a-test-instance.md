@@ -60,3 +60,4 @@ Chat generation and every other user-triggered provider call still use the snaps
 `stop` reads `instance.json`, verifies the recorded PID is the listener on the recorded port (a PID that is alive but not listening may have been recycled after a crash — it is never killed on a guess), kills it, waits for exit, and deletes the instance dir.
 It only ever deletes a `vibe-tavern-test-instance-*` dir directly under the temp base.
 After a crashed start, a new `start` on the same port clears the stale dir itself.
+On Windows the deletion can fail with `EBUSY` when a shell whose working directory is inside the instance folder still holds it — leave that folder (close the shell or `cd` out) and run `stop` again.

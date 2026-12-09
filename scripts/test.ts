@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { realTempCleanupDeps, removeTestRunRoot, RUN_ROOT_PREFIX, sweepStaleTestRunRoots, type TempCleanupDeps } from "./test-temp-cleanup.js";
 import { formatTestReport, type TestSuiteResult } from "./test-report.js";
 import { classifySuiteRun, readQuarantineList, type QuarantineEntry } from "./test-quarantine.js";
 import { getSuiteTestConcurrency, getTestProfileCommand, readTestProfile, TEST_PROFILE_ENV, type TestProfile } from "./test-profile.js";
@@ -281,6 +282,10 @@ export interface TestRunOptions {
 	/** Overrides the committed quarantine list (scripts/test-quarantine.json) —
 	 *  tests inject entries without touching the repo. */
 	readonly quarantine?: readonly QuarantineEntry[];
+	/** The cleanup seams (SU-12/A2, Item 11) — an injected remover, clock and
+	 *  log for the pins. Default: the real rm/sleep/clock with console.error
+	 *  as the loud line. */
+	readonly cleanup?: TempCleanupDeps;
 }
 
 /**
@@ -300,8 +305,13 @@ export async function runTestSuites(
 	options: TestRunOptions = {},
 ): Promise<readonly TestSuiteResult[]> {
 	const tempBase = resolve(options.tempBase ?? Bun.env.VIBE_TAVERN_TEST_TEMP_BASE ?? tmpdir());
+	const cleanup = options.cleanup ?? realTempCleanupDeps(console.error);
+	// Item 11 (SU-12/A2): stale roots from crashed past runs self-heal here,
+	// before this run creates its own — whichever wrapper runs next heals the
+	// other's leftovers (both call the ONE sweep in test-temp-cleanup.ts).
+	await sweepStaleTestRunRoots(tempBase, cleanup);
 	await mkdir(tempBase, { recursive: true });
-	const testTempRoot = await mkdtemp(join(tempBase, "vibe-tavern-test-run-"));
+	const testTempRoot = await mkdtemp(join(tempBase, RUN_ROOT_PREFIX));
 	const quarantine = options.quarantine ?? await readQuarantineList();
 	// Indexed rather than pushed: suites finish out of order, the report must not.
 	const results: Array<TestSuiteResult | undefined> = Array.from({ length: suites.length });
@@ -321,7 +331,12 @@ export async function runTestSuites(
 		);
 		return results.flatMap((result) => (result === undefined ? [] : [result]));
 	} finally {
-		await rm(testTempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+		// Item 11 (SU-12/A2): the final removal retries BY HAND, bounded —
+		// Bun's `rm` ignores maxRetries/retryDelay — and when the deadline
+		// passes it does NOT throw: one loud line names the folder and says
+		// the next run sweeps it, and the run's report and exit code stay
+		// those of the tests.
+		await removeTestRunRoot(testTempRoot, cleanup);
 	}
 }
 

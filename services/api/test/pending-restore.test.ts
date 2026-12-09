@@ -44,6 +44,14 @@ import { applyPendingRestore, buildCompletedMarker, pendingRestoreResultPath, ty
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
 const VT_VERSION = "1.5.2-test";
+/**
+ * SU-12/A2 (Item 10): the slow cases — a real two-install swap runs whole
+ * seconds — get an explicit generous timeout. Bun's 5s per-test default
+ * bursts under machine load, and a loaded runner must not turn them red. No
+ * assertion changes: the constant rides only on the cases that measure
+ * seconds.
+ */
+const SLOW_TEST_TIMEOUT_MS = 30_000;
 const FIXED_NOW = new Date("2026-12-04T12:00:00.000Z");
 const FIXED_STAMP = FIXED_NOW.toISOString().replace(/[:.]/g, "-");
 /** A LATER clock for the re-run pins: a rewritten record would carry this stamp; a preserved record keeps the original run's. */
@@ -433,7 +441,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(result.reason).toBeNull();
 		expect(result.movedAsideDir).toBe(outcome.movedAsideDir);
 		expect(result.appliedCount).toBe(INCOMING_ITEMS.length);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a failure mid-swap on a later item rolls everything back and records the reason", async () => {
 		const source = await makeInstall("A");
@@ -483,7 +491,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(result.reason).toBe("swap_failed");
 		expect(result.detail).toContain("injected rename failure");
 		expect(result.restorePoint).toBe(marker.restorePoint);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("refuses a marker whose staged entry climbs out of the data dir (BR-6b/B)", async () => {
 		const source = await makeInstall("A");
@@ -510,7 +518,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("refuses a marker whose journal path climbs out of the data dir (BR-6b/B)", async () => {
 		const source = await makeInstall("A");
@@ -531,7 +539,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"journal-probe"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("refuses a marker whose replacedDir climbs out of backups/ (BR-6b/B)", async () => {
 		const source = await makeInstall("A");
@@ -557,7 +565,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"replaced-dir-probe"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a failed rename-BACK recovers the item from the restore point and rolls back clean (BR-6b/B)", async () => {
 		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
@@ -615,7 +623,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const result = await readResult(target);
 		expect(result.status).toBe("rolled-back");
 		expect(result.reason).toBe("swap_failed");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a failed rename-BACK whose recovery also fails keeps the marker (recovery_incomplete) — the next call resumes forward (BR-6b/B)", async () => {
 		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
@@ -673,7 +681,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
 		expect(await exists(lateTargetAbs)).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a simulated crash between items — the hook called again brings the install to one whole state", async () => {
 		const source = await makeInstall("A");
@@ -709,7 +717,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect([...(await fileHashes(target, INCOMING_ITEMS)).entries()].sort()).toEqual([...incomingHashes.entries()].sort());
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a crash mid-item (moved aside, not yet in place) resumes without a second move-aside", async () => {
 		const source = await makeInstall("A");
@@ -737,7 +745,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const asideBytes = new Uint8Array(await readFile(join(asideDir, "assets", "avatar.png")));
 		expect(Buffer.from(asideBytes).equals(Buffer.from(target.files.get("assets/avatar.png") as Uint8Array))).toBe(true);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a crash between the in-place rename and the journal write resumes from file existence, not the journal", async () => {
 		const source = await makeInstall("A");
@@ -856,7 +864,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 		const result = await readResult(target);
 		expect(result.reason).toBe("unsupported_marker_version");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a legacy data-dir zip swaps through the marker's root prefix and pins the full kind", async () => {
 		const source = await makeInstall("A");
@@ -910,7 +918,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		if (asideDirName === null) throw new Error("applied outcome carries no replaced folder");
 		const asideDir = join(target.backupsDir, asideDirName);
 		expect(await isFile(join(asideDir, "characters", "mira.json"))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a live DB under a non-default name inside the data dir is never an extra (VIBE_TAVERN_DB_PATH)", async () => {
 		const source = await makeInstall("A");
@@ -978,7 +986,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(join(asideDir, "summaries", "fresh-note.json"))).toBe(false);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
@@ -1058,7 +1066,7 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		expect(await exists(pendingRestoreMarkerPath(targetB.dataDir))).toBe(true);
 		expect(await fileHashes(targetB, [...targetB.files.keys()])).toEqual(filesBeforeB);
 		expect(await exists(join(targetB.dataDir, ...markerB.extractionDir.split("/")))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a recovery swap's rename-back failure has NO fallback: failed / recovery_incomplete, marker kept, no .tmp-restore-item-*, next run resumes", async () => {
 		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
@@ -1112,7 +1120,7 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
 		expect(await exists(lateTargetAbs)).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a recovery marker whose staged database is missing refuses staged_db_missing, as for any marker", async () => {
 		const source = await makeInstall("A");
@@ -1250,7 +1258,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(await isFile(join(target.backupsDir, resumed.movedAsideDir ?? "", "characters", "b-only.json"))).toBe(true);
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// SU-12/A1, the WRITE half: the hook's own final save must carry the
 	// completion — every other pin hand-builds the marker, so a hook that
@@ -1465,7 +1473,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		// Kept — a marker no hook could have written is examined, not acted on.
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a non-boolean rollback record is a corrupt marker: refused and kept, nothing moves (R5)", async () => {
 		const source = await makeInstall("A");
@@ -1569,7 +1577,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(second.detail).toBe("injected mid-swap failure");
 		expect(second.finishedAt).toBe(FIXED_NOW.toISOString());
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a rollback re-run with NO result file writes it fresh (R-B)", async () => {
 		const source = await makeInstall("A");
@@ -1647,7 +1655,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(result.status).toBe("rolled-back");
 		expect(result.finishedAt).toBe(LATER_NOW.toISOString());
 		expect(second.finishedAt).toBe(LATER_NOW.toISOString());
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("an applied re-run over a recorded applied result of the same nonce keeps its finishedAt (R-B)", async () => {
 		const source = await makeInstall("A");
@@ -1681,7 +1689,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		const bytesAfterRun2 = new Uint8Array(await readFile(resultPath));
 		expect(Buffer.from(bytesAfterRun2).equals(Buffer.from(bytesAfterRun1))).toBe(true);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a non-boolean completion field is a corrupt marker: refused and kept, nothing moves", async () => {
 		const source = await makeInstall("A");
