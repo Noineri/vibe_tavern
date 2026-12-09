@@ -21,6 +21,15 @@ mock.module("sonner", () => ({
   ...realSonner,
   toast: Object.assign(toastFire, realSonner.toast, { dismiss: toastDismiss }),
 }));
+// Mutable viewport override (the PlayMode.sidechat.test.tsx convention): the
+// host keeps the phone on the top-center baseline, so the lift must verify
+// against both viewports without touching matchMedia itself.
+let mobileViewport = false;
+const realUseMobile = { ...(await import("../../hooks/use-mobile.js")) }; // R15 load-time copy
+mock.module("../../hooks/use-mobile.js", () => ({
+  ...realUseMobile,
+  useIsMobile: () => mobileViewport,
+}));
 const { useState } = await import("react");
 const { render, fireEvent, waitFor, cleanup, act } = await import("@testing-library/react");
 const { ChatQuotaDetails } = await import("./chat-quota-details.js");
@@ -42,6 +51,7 @@ function restore() {
   chatQuotaModel.clear();
   toastFire.mockClear();
   toastDismiss.mockClear();
+  mobileViewport = false;
   globalThis.fetch = originalFetch;
   useChatStore.setState(chatState, true);
   useSnapshotStore.setState(snapshotState, true);
@@ -162,7 +172,7 @@ describe("cache expiry advisory toast", () => {
     expect(view.getByTestId("toast")).toBeTruthy();
   });
   /** Mounts the host against a stubbed quota fetch resolving one estimate window. */
-  function mountHost(warn: boolean, warmUntil: string, advisories = createCacheExpiryAdvisories()) {
+  function mountHost(warn: boolean, warmUntil: string, advisories = createCacheExpiryAdvisories(), composerHeight = 0) {
     const requested: string[] = [];
     useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
     useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
@@ -175,11 +185,11 @@ describe("cache expiry advisory toast", () => {
       if (String(input).includes("/chats/")) return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", estimateFor(warmUntil))));
       return Promise.resolve(Response.json({ providerProfileId: "p" }));
     });
-    return { view: render(<ActiveChatCacheExpiryToast advisories={advisories} />), requested, advisories };
+    return { view: render(<ActiveChatCacheExpiryToast advisories={advisories} composerHeight={composerHeight} />), requested, advisories };
   }
   interface FiredToastOptions {
     id: unknown; duration: unknown; dismissible: unknown;
-    closeButton: unknown; onDismiss: unknown;
+    closeButton: unknown; onDismiss: unknown; style: unknown;
   }
   function firedOptions(callIndex: number): FiredToastOptions {
     return toastFire.mock.calls[callIndex]?.[1] as FiredToastOptions;
@@ -243,5 +253,36 @@ describe("cache expiry advisory toast", () => {
     await waitFor(() => expect(chatQuotaModel.getState().chat).not.toBeNull());
     view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} />);
     expect(toastFire).not.toHaveBeenCalled();
+  });
+  test("ORR-67: desktop advisory carries the measured composer lift under the same id", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view, advisories } = mountHost(true, warm);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    expect(firedOptions(0).style).toEqual({ marginBottom: 0 });
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} composerHeight={120} />);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(2));
+    expect(firedOptions(1).id).toBe(firedOptions(0).id);
+    expect(firedOptions(1).style).toEqual({ marginBottom: 120 });
+  });
+  test("ORR-67: composer growth re-lifts and shrinkage releases, never reissuing", async () => {
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    const { view, advisories } = mountHost(true, warm, createCacheExpiryAdvisories(), 120);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    expect(firedOptions(0).style).toEqual({ marginBottom: 120 });
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} composerHeight={200} />);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(2));
+    expect(firedOptions(1).id).toBe(firedOptions(0).id);
+    expect(firedOptions(1).style).toEqual({ marginBottom: 200 });
+    view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} composerHeight={0} />);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(3));
+    expect(firedOptions(2).id).toBe(firedOptions(0).id);
+    expect(firedOptions(2).style).toEqual({ marginBottom: 0 });
+  });
+  test("ORR-67: mobile keeps the top-center baseline with no lift", async () => {
+    mobileViewport = true;
+    const warm = new Date(Date.now() + 45_000).toISOString();
+    mountHost(true, warm, createCacheExpiryAdvisories(), 200);
+    await waitFor(() => expect(toastFire).toHaveBeenCalledTimes(1));
+    expect(firedOptions(0).style).toEqual({ marginBottom: 0 });
   });
 });
