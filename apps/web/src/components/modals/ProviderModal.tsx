@@ -23,6 +23,7 @@ import {
 import { ProviderTestHelloButton } from "../settings/provider/ProviderTestHelloButton.js";
 import { ProviderPlanTuning } from "../settings/provider/provider-plan-tuning.js";
 import { OpenRouterRoutePicker, useProviderOpenRouterRoute } from "../settings/provider/OpenRouterRoutePicker.js";
+import { OpenRouterCacheSection } from "../settings/provider/OpenRouterCacheSection.js";
 import { ConfirmCloseModal } from "../shared/confirm-close-modal.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useModalStore } from "../../stores/modal-store.js";
@@ -663,13 +664,22 @@ export function ProviderModal({
                     generationMode: form.generationMode,
                     authorization: form.authorization,
                   }) && (
-                    <OpenRouterRoutePicker
-                      routes={openRouterRouteControl.routes}
-                      saving={openRouterRouteControl.saving}
-                      saveError={openRouterRouteControl.saveError}
-                      onSelectRoute={(tag) => void openRouterRouteControl.selectRoute(tag)}
-                      className="mb-3"
-                    />
+                    <>
+                      <OpenRouterRoutePicker
+                        routes={openRouterRouteControl.routes}
+                        saving={openRouterRouteControl.saving}
+                        saveError={openRouterRouteControl.saveError}
+                        onSelectRoute={(tag) => void openRouterRouteControl.selectRoute(tag)}
+                        className="mb-3"
+                      />
+                      <OpenRouterCacheSection
+                        routes={openRouterRouteControl.routes}
+                        saving={openRouterRouteControl.saving}
+                        saveError={openRouterRouteControl.saveError}
+                        onSaveCache={(patch) => void openRouterRouteControl.saveCachePreference(patch)}
+                        className="mb-3"
+                      />
+                    </>
                   )}
 
                   {form.model && (

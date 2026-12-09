@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
-import { openRouterPricePerMillion } from "@vibe-tavern/domain";
+import { openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import type { ProxyRecord } from "../../../api/types.js";
 import type { TFunc } from "../../../i18n/context.js";
 import { useT } from "../../../i18n/context.js";
@@ -183,6 +183,7 @@ export interface ProviderOpenRouterRouteControl {
   saving: boolean;
   saveError: string | null;
   selectRoute: (routeTag: string | null) => Promise<void>;
+  saveCachePreference: (patch: Partial<OpenRouterModelPreference>) => Promise<void>;
   refreshIfEligible: () => void;
 }
 
@@ -217,7 +218,7 @@ export function useProviderOpenRouterRoute({
     setSaveError(null);
   }, [form?.id, enabled]);
 
-  const selectRoute = useCallback(async (routeTag: string | null) => {
+  const projectPreferencePatch = useCallback(async (patch: Partial<OpenRouterModelPreference>) => {
     const current = latestFormRef.current;
     if (!current?.id || isDraft || !enabled) return;
     const targetModelId = current.model.trim();
@@ -232,13 +233,13 @@ export function useProviderOpenRouterRoute({
 
     setForm((prev) => {
       if (!prev || prev.id !== current.id) return prev;
-      const next = patchOpenRouterModelPreference(prev, targetModelId, { routeTag });
+      const next = patchOpenRouterModelPreference(prev, targetModelId, patch);
       latestFormRef.current = next;
       return next;
     });
 
     try {
-      const saved = await routes.savePreference({ routeTag }, targetModelId);
+      const saved = await routes.savePreference(patch, targetModelId);
       if (ticketRef.current !== ticket) return;
       if (saved) {
         setForm((prev) => {
@@ -275,11 +276,19 @@ export function useProviderOpenRouterRoute({
     }
   }, [enabled, isDraft, latestFormRef, routes.savePreference, setForm, t]);
 
+  const selectRoute = useCallback(async (routeTag: string | null) => {
+    await projectPreferencePatch({ routeTag });
+  }, [projectPreferencePatch]);
+
+  const saveCachePreference = useCallback(async (patch: Partial<OpenRouterModelPreference>) => {
+    await projectPreferencePatch(patch);
+  }, [projectPreferencePatch]);
+
   const refreshIfEligible = useCallback(() => {
     if (routes.eligibility.eligible) void routes.refresh();
   }, [routes.eligibility.eligible, routes.refresh]);
 
-  return { routes, saving, saveError, selectRoute, refreshIfEligible };
+  return { routes, saving, saveError, selectRoute, saveCachePreference, refreshIfEligible };
 }
 
 export interface OpenRouterRoutePickerProps {

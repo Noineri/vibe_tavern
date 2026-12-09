@@ -294,11 +294,34 @@ export const openRouterEndpointsLookupSchema = z.discriminatedUnion("context", [
   z.object({ context: z.literal("saved"), profileId: z.string().min(1), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
   z.object({ context: z.literal("draft"), proxyMode: providerProxyModeSchema.optional(), proxyId: z.string().nullable().optional(), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
 ]);
+export const openRouterCachePolicySchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("observational"),
+    cacheReadPrice: z.string().optional(),
+    implicitLifetime: z.enum(["variable-average-3-5m"]).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("explicit"),
+    provider: z.enum(["claude", "gemini"]),
+    mode: z.enum(["request-level", "block-before-final-user"]),
+    ttls: z.array(z.enum([OPENROUTER_CACHE_TTL.fiveMinutes, OPENROUTER_CACHE_TTL.oneHour])),
+    sliding: z.boolean(),
+    cacheReadPrice: z.string().optional(),
+    writePrice5m: z.string().optional(),
+    writePrice1h: z.string().optional(),
+  }).strict(),
+]);
+export type OpenRouterCachePolicyDto = z.infer<typeof openRouterCachePolicySchema>;
+
 export const openRouterEndpointSchema = z.object({
   tag: z.string(), providerName: z.string(), name: z.string().optional(), modelId: z.string().optional(),
   modelName: z.string().optional(), serviceTier: z.string().nullable().optional(),
   quantization: z.string().nullable().optional(), supportedParameters: z.array(z.string()).optional(),
-  pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), input_cache_read: z.string().optional(), input_cache_write: z.string().optional(), request: z.string().optional() }),
+  supportsImplicitCaching: z.boolean().optional(),
+  pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), input_cache_read: z.string().optional(), input_cache_write: z.string().optional(), input_cache_write_1h: z.string().optional(), request: z.string().optional() }),
+  /** Server-derived cache facts for this route (ORR-51 derivation, projected
+   *  per endpoint so the form renders them without re-deriving policy). */
+  cachePolicy: openRouterCachePolicySchema.optional(),
 });
 export const openRouterEndpointsStatusSchema = z.object({
   loading: z.boolean(),

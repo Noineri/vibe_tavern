@@ -1,5 +1,6 @@
 import type { OpenRouterEndpointsLookup, OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
-import { OpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-mirror.js";
+import { OpenRouterEndpointsMirror, type OpenRouterEndpointsStatus } from "../../domain/providers/openrouter-endpoints-mirror.js";
+import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
 import { refreshOpenRouterEndpoints } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
@@ -62,6 +63,35 @@ function withDisplayOnlyVendorFacts(
 	});
 }
 
+/**
+ * Attach the server-derived cache policy facts to every endpoint (ORR-53).
+ *
+ * The single derivation lives in `openrouter-cache-policy.ts` (ORR-51); the
+ * lookup projects its result per route so the picker form only renders the
+ * facts and never re-derives policy from raw route fields. Pure and
+ * deterministic — a cached snapshot re-projects to the identical DTO.
+ */
+function attachOpenRouterCachePolicies(modelId: string, status: OpenRouterEndpointsStatus): OpenRouterEndpointsStatusDto {
+  if (!status.snapshot) return { loading: status.loading, snapshot: null, error: status.error };
+  return {
+    loading: status.loading,
+    error: status.error,
+    snapshot: {
+      lastSuccessAt: status.snapshot.lastSuccessAt,
+      catalog: {
+        modelId: status.snapshot.catalog.modelId,
+        endpoints: status.snapshot.catalog.endpoints.map((endpoint) => {
+          const policy = deriveOpenRouterCachePolicy({ model: modelId, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
+          return {
+            ...endpoint,
+            cachePolicy: policy.kind === "explicit" ? { ...policy, ttls: [...policy.ttls] } : policy,
+          };
+        }),
+      },
+    },
+  };
+}
+
 export class ProviderAdapter implements ProviderRuntimeApi {
 	constructor(
 		private readonly stores: StoreContainer,
@@ -80,13 +110,13 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 		try {
 			transport = profile ? await resolveProviderFetchForProfile(profile) : await this.resolveDraftFetch(body.context === "draft" ? body.proxyMode : undefined, body.context === "draft" ? body.proxyId : undefined);
 		} catch {
-			return { ...(await mirror.getStatus(body.modelId)), error: "proxy-unavailable" };
+			return { ...attachOpenRouterCachePolicies(body.modelId, await mirror.getStatus(body.modelId)), error: "proxy-unavailable" };
 		}
 		const now = this.endpointsNow();
 		const previous = this.endpointAttempts.get(body.modelId);
-		if (previous !== undefined && now - previous < 2_000) return mirror.getStatus(body.modelId);
+		if (previous !== undefined && now - previous < 2_000) return attachOpenRouterCachePolicies(body.modelId, await mirror.getStatus(body.modelId));
 		this.endpointAttempts.set(body.modelId, now);
-		return refreshOpenRouterEndpoints(mirror, body.modelId, transport);
+		return attachOpenRouterCachePolicies(body.modelId, await refreshOpenRouterEndpoints(mirror, body.modelId, transport));
 	};
 
 	listProviderProfiles = () => this.providerProfileService.listProviderProfiles();
