@@ -1,0 +1,106 @@
+/**
+ * ORR-64 — limit-only saves must not reset a warm episode.
+ *
+ * The ORR-63 revoke hook (`revokeWarming`) fires on every profile update.
+ * This file pins the narrowed trigger: a limit-only or cosmetic save keeps
+ * the episode (no revoke), while a route-tag change, a cache change, or a
+ * warming flip still revokes.
+ */
+import { expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { createStoreContainer } from "@vibe-tavern/db";
+import { ProviderAdapter } from "../src/api/adapters/provider-adapter.js";
+import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import { createApp } from "../src/server/app-factory.js";
+import { makeRuntimeApi } from "./routes-test-builders.js";
+
+const profileSchema = z.object({ id: z.string() });
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), "vt-warming-cap-keep-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const revoked: Array<{ profileId: string; model: string }> = [];
+  const service = createProviderProfileService(
+    stores.providers,
+    stores.proxies,
+    undefined,
+    undefined,
+    (profileId, model) => { revoked.push({ profileId, model }); },
+  );
+  const app = await createApp({ runtime: makeRuntimeApi({ provider: new ProviderAdapter(stores, service) }) });
+  const send = (method: string, path: string, body: object) => app.request(path, {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const created = await send("POST", "/api/providers", {
+    name: "Router",
+    providerPreset: "openrouter",
+    endpoint: "https://openrouter.ai/api/v1",
+    apiKey: "fixture",
+    defaultModel: "model",
+    openRouterModelPreferences: {
+      model: { routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+    },
+  });
+  expect(created.status).toBe(200);
+  const profile = profileSchema.parse(await created.json());
+  const path = `/api/providers/${profile.id}`;
+  return { path, send, revoked };
+}
+
+test("a limit-only save keeps the warm episode alive", async () => {
+  const { path, send, revoked } = await setup();
+  const response = await send("PATCH", path, {
+    openRouterModelPreferences: {
+      model: { routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.25", warmingLimitMinutes: "45" },
+    },
+  });
+  expect(response.status).toBe(200);
+  expect(revoked).toEqual([]);
+});
+
+test("a cosmetic save keeps the warm episode alive", async () => {
+  const { path, send, revoked } = await setup();
+  const response = await send("PATCH", path, { name: "Renamed router" });
+  expect(response.status).toBe(200);
+  expect(revoked).toEqual([]);
+});
+
+test("a route-tag change revokes the episode", async () => {
+  const { path, send, revoked } = await setup();
+  const response = await send("PATCH", path, {
+    openRouterModelPreferences: {
+      model: { routeTag: "other", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" },
+    },
+  });
+  expect(response.status).toBe(200);
+  expect(revoked).toEqual([{ profileId: path.split("/").at(-1)!, model: "model" }]);
+});
+
+test("a cache-settings change revokes the episode", async () => {
+  const { path, send, revoked } = await setup();
+  const response = await send("PATCH", path, {
+    openRouterModelPreferences: {
+      model: {
+        routeTag: "route",
+        cache: { enabled: true, ttl: "5m" },
+        warmingEnabled: true,
+        warmingLimitUsd: "0.10",
+        warmingLimitMinutes: "30",
+      },
+    },
+  });
+  expect(response.status).toBe(200);
+  expect(revoked).toHaveLength(1);
+  expect(revoked[0]?.model).toBe("model");
+});
+
+test("an explicit warming OFF intent still revokes", async () => {
+  const { path, send, revoked } = await setup();
+  const response = await send("PATCH", `${path}/openrouter-warming`, { model: "model", warmingEnabled: false });
+  expect(response.status).toBe(200);
+  expect(revoked).toHaveLength(1);
+  expect(revoked[0]?.model).toBe("model");
+});
