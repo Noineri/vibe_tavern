@@ -1,4 +1,4 @@
-import { activateProviderProfile, addFavoriteProviderModel, deleteProviderProfile, fetchModelsByEndpoint, fetchProviderProfile, fetchProviderProfileModels, getCoauthorConnectionSettings, getProviderModelSettings, listFavoriteProviderModels, listProviderModelSettings, listProviderProfiles, lookupOpenRouterEndpoints, removeFavoriteProviderModel, saveProviderProfile, testProfileChat, testProviderChat, testProviderDraft, testProviderProfile, updateProviderProfile, upsertCoauthorConnectionSettings, upsertProviderModelSettings, reorderProviderProfiles, reorderCoauthorProviderProfiles } from "../../api/provider-api.js";
+import { activateProviderProfile, addFavoriteProviderModel, deleteProviderProfile, fetchModelsByEndpoint, fetchProviderProfile, fetchProviderProfileModels, getCoauthorConnectionSettings, getProviderModelSettings, listFavoriteProviderModels, listProviderModelSettings, listProviderProfiles, lookupOpenRouterEndpoints, removeFavoriteProviderModel, saveProviderProfile, setOpenRouterWarmingIntent, testProfileChat, testProviderChat, testProviderDraft, testProviderProfile, updateProviderProfile, upsertCoauthorConnectionSettings, upsertProviderModelSettings, reorderProviderProfiles, reorderCoauthorProviderProfiles } from "../../api/provider-api.js";
 import type { CoauthorConnectionSettingsRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderProfileRecord, TestChatResponse } from "../../api/types.js";
 import type { CoauthorTransport, ModelFavoriteScope, ModelSettingsOverlay, OpenRouterModelPreferences, ProviderProbeResponse, ProviderProxyMode } from "@vibe-tavern/domain";
 import type { OpenRouterEndpointsLookup, UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
@@ -161,6 +161,22 @@ export async function saveOpenRouterModelPreferencesAction(
     return existing;
   }
   const updated = await updateProviderProfile(profileId, { openRouterModelPreferences });
+  profilesMutationEpoch++;
+  mergeUpdatedProfileInStore(updated);
+  return updated;
+}
+
+/**
+ * Flip one model's warming switch through the explicit warming-intent
+ * endpoint — the ONLY writer of `warmingEnabled` (ORR-63). Projects the
+ * confirmed profile record immediately, like the generic preference saver.
+ */
+export async function saveOpenRouterWarmingIntentAction(
+  profileId: string,
+  model: string,
+  warmingEnabled: boolean,
+): Promise<ProviderProfileRecord> {
+  const updated = await setOpenRouterWarmingIntent(profileId, model, warmingEnabled);
   profilesMutationEpoch++;
   mergeUpdatedProfileInStore(updated);
   return updated;

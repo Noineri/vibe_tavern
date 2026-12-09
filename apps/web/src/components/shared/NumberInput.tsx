@@ -18,6 +18,10 @@ const PlusIcon = () => (
 export interface NumberInputProps {
   value: number;
   onChange: (val: number) => void;
+  /** Passed to the real `<input>` for `<label htmlFor>` association. */
+  id?: string;
+  /** Accessible name when no visible `<label htmlFor>` names the input. */
+  ariaLabel?: string;
   /** Fires after the blur commit; the event tells callers where focus is going (`relatedTarget`). */
   onBlur?: (event: React.FocusEvent<HTMLInputElement>) => void;
   min?: number;
@@ -38,6 +42,8 @@ export interface NumberInputProps {
 export function NumberInput({
   value,
   onChange,
+  id,
+  ariaLabel,
   onBlur,
   min = -Infinity,
   max = Infinity,
@@ -145,6 +151,8 @@ export function NumberInput({
       )}
       <input
         ref={inputRef}
+        id={id}
+        aria-label={ariaLabel}
         type="text"
         inputMode="decimal"
         className={cn(

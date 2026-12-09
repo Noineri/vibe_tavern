@@ -20,6 +20,7 @@ import { cn } from "../../../lib/cn.js";
 import { lblCls } from "../../../lib/field-tokens.js";
 import { DropdownSelect, type DropdownOption } from "../../shared/DropdownSelect.js";
 import { Icons } from "../../shared/icons.js";
+import { saveOpenRouterWarmingIntentAction } from "../../../stores/api-actions/provider-actions.js";
 
 const TIER_SUFFIXES_BY_TIER = {
   flex: new Set(["flex"]),
@@ -184,6 +185,13 @@ export interface ProviderOpenRouterRouteControl {
   saveError: string | null;
   selectRoute: (routeTag: string | null) => Promise<void>;
   saveCachePreference: (patch: Partial<OpenRouterModelPreference>) => Promise<void>;
+  /**
+   * Flip the model's warming switch through the explicit warming-intent
+   * endpoint (ORR-63) — never the generic preference patch. Shares the
+   * control's saving/error chrome but runs on its own ticket so a parallel
+   * limit save cannot swallow its reconcile.
+   */
+  saveWarmingIntent: (warmingEnabled: boolean) => Promise<void>;
   refreshIfEligible: () => void;
 }
 
@@ -201,6 +209,7 @@ export function useProviderOpenRouterRoute({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const ticketRef = useRef<symbol | null>(null);
+  const warmingTicketRef = useRef<symbol | null>(null);
   const latestOnSavedRef = useRef(onSaved);
   latestOnSavedRef.current = onSaved;
 
@@ -288,7 +297,52 @@ export function useProviderOpenRouterRoute({
     if (routes.eligibility.eligible) void routes.refresh();
   }, [routes.eligibility.eligible, routes.refresh]);
 
-  return { routes, saving, saveError, selectRoute, saveCachePreference, refreshIfEligible };
+  const saveWarmingIntent = useCallback(async (warmingEnabled: boolean) => {
+    const current = latestFormRef.current;
+    if (!current?.id || isDraft || !enabled) return;
+    const targetModelId = current.model.trim();
+    if (!targetModelId) return;
+
+    const ticket = Symbol();
+    warmingTicketRef.current = ticket;
+    const wasEnabled = readOpenRouterModelPreference(current, targetModelId)?.warmingEnabled ?? false;
+    setSaveError(null);
+    setSaving(true);
+
+    setForm((prev) => {
+      if (!prev || prev.id !== current.id) return prev;
+      const next = patchOpenRouterModelPreference(prev, targetModelId, { warmingEnabled });
+      latestFormRef.current = next;
+      return next;
+    });
+
+    try {
+      const saved = await saveOpenRouterWarmingIntentAction(current.id, targetModelId, warmingEnabled);
+      if (warmingTicketRef.current !== ticket) return;
+      if (saved) {
+        setForm((prev) => {
+          if (!prev || prev.id !== saved.id) return prev;
+          const next = applySavedOpenRouterModelPreferences(prev, saved, [targetModelId]);
+          latestFormRef.current = next;
+          return next;
+        });
+        latestOnSavedRef.current();
+      }
+    } catch (error) {
+      if (warmingTicketRef.current !== ticket) return;
+      setForm((prev) => {
+        if (!prev || prev.id !== current.id) return prev;
+        const next = patchOpenRouterModelPreference(prev, targetModelId, { warmingEnabled: wasEnabled });
+        latestFormRef.current = next;
+        return next;
+      });
+      setSaveError(error instanceof Error ? error.message : t("openrouter_route_save_failed"));
+    } finally {
+      if (warmingTicketRef.current === ticket) setSaving(false);
+    }
+  }, [enabled, isDraft, latestFormRef, setForm, t]);
+
+  return { routes, saving, saveError, selectRoute, saveCachePreference, saveWarmingIntent, refreshIfEligible };
 }
 
 export interface OpenRouterRoutePickerProps {

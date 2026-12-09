@@ -355,6 +355,24 @@ export async function lookupOpenRouterEndpoints(
   return openRouterEndpointsStatusSchema.parse(await unwrapRpc(response));
 }
 
+/**
+ * Flip one model's warming switch through the explicit warming-intent
+ * endpoint (ORR-63) — the ONLY writer of `warmingEnabled`. Never rides the
+ * generic preference patch, so a stale model-scoped editor cannot re-enable
+ * warming after a quick OFF.
+ */
+export async function setOpenRouterWarmingIntent(
+  providerProfileId: string,
+  model: string,
+  warmingEnabled: boolean,
+): Promise<ProviderProfileRecord> {
+  const response = await client.api.providers[":providerId"]["openrouter-warming"].$patch({
+    param: { providerId: providerProfileId },
+    json: { model, warmingEnabled },
+  });
+  return unwrapRpc(response);
+}
+
 export async function testProfileChat(providerProfileId: string, model: string, transport?: CoauthorTransport): Promise<TestChatResponse> {
   const response = await client.api.providers[":providerId"]["test-chat"].$post({ param: { providerId: providerProfileId }, json: { model, transport } });
   return unwrapRpc(response);
