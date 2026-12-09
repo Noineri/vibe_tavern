@@ -147,7 +147,7 @@ describe("OpenRouterCacheSection explicit policies", () => {
       <LocaleProvider initialLocale="en">
         <OpenRouterCacheSection
           routes={makeCacheRoutes()}
-          onSaveCache={(patch) => patches.push(patch)}
+          onSaveCache={(patch) => { patches.push(patch); }}
         />
       </LocaleProvider>,
     );
@@ -256,7 +256,7 @@ describe("OpenRouterCacheSection explicit policies", () => {
             preference: { routeTag: endpoint.tag, cache: { enabled: true, ttl: "1h" }, expiryWarningEnabled: true },
             pinState: { kind: "pinned", routeTag: endpoint.tag, endpoint, lastSuccessAt: "2026-12-08T12:00:00.000Z" },
           })}
-          onSaveCache={(patch) => patches.push(patch)}
+          onSaveCache={(patch) => { patches.push(patch); }}
         />
       </LocaleProvider>,
     );
@@ -311,6 +311,137 @@ describe("OpenRouterCacheSection non-explicit routes", () => {
     );
     openDisclosure(view, en.openrouter_cache_title);
     expect(view.getByTestId("openrouter-cache-section").textContent).toContain("boom");
+  });
+});
+
+describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
+  function renderWarming(
+    routesOver: Partial<CacheRoutes> = {},
+    handlers: {
+      onSaveCache?: (patch: Record<string, unknown>) => void;
+      onSaveWarming?: (enabled: boolean) => void;
+    } = {},
+  ) {
+    const view = render(
+      <LocaleProvider initialLocale="en">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({ preference: { routeTag: "anthropic" }, ...routesOver })}
+          onSaveCache={(patch) => handlers.onSaveCache?.(patch as Record<string, unknown>)}
+          onSaveWarming={handlers.onSaveWarming}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(view, en.openrouter_cache_title);
+    return view;
+  }
+
+  test("presents the warming toggle OFF with $0.10 and 30-minute defaults when nothing is saved", () => {
+    const view = renderWarming();
+    const toggle = view.getByRole("switch", { name: en.openrouter_warming_enabled });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0.10");
+    expect((view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement).value).toBe("30");
+    const section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint);
+    expect(section.textContent).toContain(en.openrouter_warming_window_hint);
+  });
+
+  test("keeps the toggle disabled until both limits are valid positive values", () => {
+    const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
+    const view = renderWarming({}, {
+      onSaveCache: (patch) => { seen.cache.push(patch); },
+      onSaveWarming: (enabled) => { seen.warming.push(enabled); },
+    });
+    const toggle = () => view.getByRole("switch", { name: en.openrouter_warming_enabled });
+    const usd = () => view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement;
+    expect(toggle().getAttribute("aria-disabled")).not.toBe("true");
+
+    fireEvent.change(usd(), { target: { value: "abc" } });
+    expect(view.getByText(en.openrouter_warming_invalid_usd)).toBeTruthy();
+    expect(toggle().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle());
+    expect(seen.warming).toEqual([]);
+
+    // A comma decimal parses but only commits on blur, canonicalized to a dot.
+    fireEvent.change(usd(), { target: { value: "0,25" } });
+    expect(view.queryByText(en.openrouter_warming_invalid_usd)).toBeNull();
+    fireEvent.blur(usd());
+    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.25" }]);
+  });
+
+  test("sends the toggle through the warming intent, never the generic patch", async () => {
+    const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
+    const view = renderWarming(
+      { preference: { routeTag: "anthropic", warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } },
+      {
+        onSaveCache: (patch) => { seen.cache.push(patch); },
+        onSaveWarming: (enabled) => { seen.warming.push(enabled); },
+      },
+    );
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    await waitFor(() => expect(seen.warming).toEqual([true]));
+    expect(seen.cache).toEqual([]);
+  });
+
+  test("commits dirty limits before enabling", async () => {
+    const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
+    const view = renderWarming({}, {
+      onSaveCache: (patch) => { seen.cache.push(patch); },
+      onSaveWarming: (enabled) => { seen.warming.push(enabled); },
+    });
+    const usd = view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement;
+    fireEvent.change(usd, { target: { value: "0,50" } });
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    await waitFor(() => expect(seen.warming).toEqual([true]));
+    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.50", warmingLimitMinutes: "30" }]);
+  });
+
+  test("turning OFF always saves through the intent, even with invalid limits", () => {
+    const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
+    const view = renderWarming(
+      { preference: { routeTag: "anthropic", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } },
+      {
+        onSaveCache: (patch) => { seen.cache.push(patch); },
+        onSaveWarming: (enabled) => { seen.warming.push(enabled); },
+      },
+    );
+    const toggle = view.getByRole("switch", { name: en.openrouter_warming_enabled });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const usd = view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement;
+    fireEvent.change(usd, { target: { value: "nope" } });
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    expect(seen.warming).toEqual([false]);
+    expect(seen.cache).toEqual([]);
+  });
+
+  test("commits edited whole minutes through the generic patch", () => {
+    const seen: unknown[] = [];
+    const view = renderWarming(
+      { preference: { routeTag: "anthropic", warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } },
+      { onSaveCache: (patch) => { seen.push(patch); } },
+    );
+    const minutes = view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement;
+    fireEvent.change(minutes, { target: { value: "45" } });
+    fireEvent.blur(minutes);
+    expect(seen).toEqual([{ warmingLimitMinutes: "45" }]);
+  });
+
+  test("renders RU copy with a comma decimal by default", async () => {
+    await i18next.changeLanguage("ru");
+    const view = render(
+      <LocaleProvider initialLocale="ru">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({ preference: { routeTag: "anthropic" } })}
+          onSaveCache={() => {}}
+          onSaveWarming={() => {}}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(view, ru.openrouter_cache_title);
+    expect(view.getByRole("switch", { name: ru.openrouter_warming_enabled })).toBeTruthy();
+    expect(view.getByTestId("openrouter-cache-section").textContent).toContain(ru.openrouter_warming_enabled_hint);
+    expect(view.getByTestId("openrouter-cache-section").textContent).toContain(ru.openrouter_warming_window_hint);
+    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0,10");
   });
 });
 
@@ -516,5 +647,138 @@ describe("ProviderModal cache seam (network boundary)", () => {
         },
       },
     });
+  });
+
+  test("warming toggle uses the intent endpoint while limits ride the generic patch", async () => {
+    const initial = makeOpenRouterProfile();
+    const profileRef = { current: initial };
+    useProviderDataStore.getState().setProfiles([initial]);
+    const patchCalls: unknown[] = [];
+    const intentCalls: unknown[] = [];
+
+    globalThis.fetch = testFetch(async (input, init) => {
+      const request = input instanceof Request ? input : undefined;
+      const url = new URL(request?.url ?? String(input), "http://localhost");
+      const method = init?.method ?? request?.method ?? "GET";
+
+      if (url.pathname === "/api/providers" && method === "GET") {
+        return Response.json([profileRef.current]);
+      }
+      if (url.pathname.startsWith("/api/tts") || url.pathname.startsWith("/api/stt") || url.pathname.startsWith("/api/image-gen")) {
+        return Response.json([]);
+      }
+      if (url.pathname.includes("/quota")) {
+        return Response.json({
+          providerProfileId: initial.id,
+          kind: "none",
+          capabilityId: null,
+          capabilityVersion: null,
+          pollIntervalMs: null,
+          reason: "not_exposed",
+        });
+      }
+      if (url.pathname === "/api/providers/openrouter-endpoints" && method === "POST") {
+        return Response.json({
+          loading: false,
+          error: null,
+          snapshot: {
+            lastSuccessAt: "2026-12-08T12:00:00.000Z",
+            catalog: {
+              modelId: "google/gemini-2.5-pro",
+              endpoints: [geminiEndpoint()],
+            },
+          },
+        } satisfies OpenRouterEndpointsStatusDto);
+      }
+      if (url.pathname === `/api/providers/${initial.id}/openrouter-warming` && method === "PATCH") {
+        const body = JSON.parse(request ? await request.clone().text() : String(init?.body ?? "{}")) as Record<string, unknown>;
+        intentCalls.push(body);
+        const model = body.model as string;
+        const current = profileRef.current.openRouterModelPreferences?.[model] ?? {};
+        const nextProfile: ProviderProfileRecord = {
+          ...profileRef.current,
+          openRouterModelPreferences: {
+            ...(profileRef.current.openRouterModelPreferences ?? {}),
+            [model]: { ...current, warmingEnabled: body.warmingEnabled },
+          } as ProviderProfileRecord["openRouterModelPreferences"],
+        };
+        profileRef.current = nextProfile;
+        return Response.json(nextProfile);
+      }
+      if (url.pathname === `/api/providers/${initial.id}` && method === "PATCH") {
+        const body = JSON.parse(request ? await request.clone().text() : String(init?.body ?? "{}")) as Record<string, unknown>;
+        patchCalls.push(body);
+        const incomingPrefs = body.openRouterModelPreferences as Record<string, Record<string, unknown>> | undefined;
+        const nextProfile: ProviderProfileRecord = {
+          ...profileRef.current,
+          openRouterModelPreferences: { ...(profileRef.current.openRouterModelPreferences ?? {}), ...incomingPrefs } as ProviderProfileRecord["openRouterModelPreferences"],
+        };
+        profileRef.current = nextProfile;
+        return Response.json(nextProfile);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url.pathname}`);
+    });
+
+    const props: ComponentProps<typeof ProviderModal> = {
+      providerProfiles: [profileRef.current],
+      activeProviderProfileId: initial.id,
+      onCreateProfile: async () => null,
+      onDuplicateProfile: async () => null,
+      onDeleteProfile: async () => {},
+      onActivateProfile: async () => {},
+      onSaveProfile: async (form) => {
+        await Promise.resolve();
+        const next: ProviderProfileRecord = { ...profileRef.current, defaultModel: form.model || null };
+        profileRef.current = next;
+        useProviderDataStore.getState().setProfiles([next]);
+        return next;
+      },
+      onTestDraft: async () => ({ success: true }) as ProviderProbeResponse,
+      onTestProfile: async () => ({ success: true }) as ProviderProbeResponse,
+      onTestChat: async () => ({ success: true }),
+      onFetchModels: async () => [],
+      onFetchModelsForProfile: async () => [],
+      favoriteModelsByProfile: {},
+      onToggleFavoriteModel: async () => {},
+      onRefreshProfiles: async () => {},
+      proxies: [],
+      defaultProxyId: null,
+      onSetDefaultProxy: async () => {},
+    };
+
+    useModalStore.setState({ isProviderModalOpen: true });
+    const view = render(<StoreBackedModal props={props} locale="en" />);
+
+    await waitFor(() => expect(view.getByTestId("openrouter-route-trigger").textContent).toContain("Google AI Studio · Standard"));
+    fireEvent.click(view.getByText(en.openrouter_cache_title));
+    await waitFor(() => view.getByTestId("openrouter-cache-section"));
+
+    // Presented defaults: OFF with $0.10 and 30 minutes.
+    expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked")).toBe("false");
+    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0.10");
+    expect((view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement).value).toBe("30");
+
+    // A comma decimal canonicalizes to the stored dot form through the generic seam.
+    const usd = view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement;
+    fireEvent.change(usd, { target: { value: "0,25" } });
+    fireEvent.blur(usd);
+    await waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(patchCalls[0]).toEqual({
+      openRouterModelPreferences: {
+        "google/gemini-2.5-pro": {
+          routeTag: "google-ai-studio",
+          warmingLimitUsd: "0.25",
+        },
+      },
+    });
+
+    // The toggle itself never rides the generic patch — it uses the intent endpoint.
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    await waitFor(() => expect(intentCalls).toHaveLength(1));
+    expect(intentCalls[0]).toEqual({ model: "google/gemini-2.5-pro", warmingEnabled: true });
+    expect(patchCalls).toHaveLength(1);
+    await waitFor(() => expect(
+      view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked"),
+    ).toBe("true"));
   });
 });

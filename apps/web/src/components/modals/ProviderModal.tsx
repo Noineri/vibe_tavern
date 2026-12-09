@@ -676,7 +676,8 @@ export function ProviderModal({
                         routes={openRouterRouteControl.routes}
                         saving={openRouterRouteControl.saving}
                         saveError={openRouterRouteControl.saveError}
-                        onSaveCache={(patch) => void openRouterRouteControl.saveCachePreference(patch)}
+                        onSaveCache={(patch) => openRouterRouteControl.saveCachePreference(patch)}
+                        onSaveWarming={(enabled) => void openRouterRouteControl.saveWarmingIntent(enabled)}
                         className="mb-3"
                       />
                     </>
