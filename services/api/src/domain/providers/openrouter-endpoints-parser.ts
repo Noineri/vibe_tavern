@@ -1,6 +1,6 @@
 import { isRecord, normalizeOpenRouterMoney } from "@vibe-tavern/domain";
 
-const PRICE_KEYS = ["prompt", "completion", "input_cache_read", "input_cache_write", "request"] as const;
+const PRICE_KEYS = ["prompt", "completion", "input_cache_read", "input_cache_write", "input_cache_write_1h", "request"] as const;
 export type OpenRouterEndpointPriceKey = typeof PRICE_KEYS[number];
 export interface OpenRouterEndpoint {
   tag: string;
@@ -11,6 +11,7 @@ export interface OpenRouterEndpoint {
   serviceTier?: string | null;
   quantization?: string | null;
   supportedParameters?: string[];
+  supportsImplicitCaching?: boolean;
   pricing: Partial<Record<OpenRouterEndpointPriceKey, string>>;
 }
 export interface OpenRouterEndpointsCatalog { modelId: string; endpoints: OpenRouterEndpoint[] }
@@ -33,9 +34,11 @@ export function parseOpenRouterEndpoints(input: unknown): OpenRouterEndpointsCat
     for (const key of ["service_tier", "quantization"] as const) {
       if (raw[key] !== undefined && raw[key] !== null && typeof raw[key] !== "string") throw new Error("Invalid OpenRouter endpoint field");
     }
+    if (raw.supports_implicit_caching !== undefined && typeof raw.supports_implicit_caching !== "boolean") throw new Error("Invalid OpenRouter endpoint cache support");
     if (raw.supported_parameters !== undefined && (!Array.isArray(raw.supported_parameters) || !raw.supported_parameters.every((v: unknown) => typeof v === "string"))) throw new Error("Invalid OpenRouter endpoint parameters");
     return {
       tag: raw.tag, providerName: raw.provider_name, pricing,
+      ...(typeof raw.supports_implicit_caching === "boolean" ? { supportsImplicitCaching: raw.supports_implicit_caching } : {}),
       ...(typeof raw.name === "string" ? { name: raw.name } : {}),
       ...(typeof raw.model_id === "string" ? { modelId: raw.model_id } : {}),
       ...(typeof raw.model_name === "string" ? { modelName: raw.model_name } : {}),

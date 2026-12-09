@@ -1,0 +1,33 @@
+import { COAUTHOR_TRANSPORT } from "@vibe-tavern/domain";
+import type { OpenRouterEndpoint } from "./openrouter-endpoints-parser.js";
+
+export type OpenRouterCachePolicy =
+  | { kind: "observational"; cacheReadPrice?: string }
+  | { kind: "explicit"; provider: "claude" | "gemini"; ttls: readonly ("5m" | "1h")[]; sliding: boolean; cacheReadPrice?: string; writePrice5m?: string; writePrice1h?: string };
+
+// OpenRouter Prompt Caching documents per-block markers across Anthropic-compatible
+// providers. This list is restricted to exact endpoint tags verified in the mirror.
+const CLAUDE_TAGS = new Set(["anthropic", "claude-on-aws", "amazon-bedrock", "amazon-bedrock/global", "azure/global", "google-vertex/global"]);
+const GEMINI_TAGS = new Set(["google-ai-studio", "google-vertex", "google-vertex/global"]);
+
+/** Pure consumer of already-authorized endpoint facts; no catalogue I/O on generation.
+ * model-catalog-mirror.ts reserves public-model-catalog refresh for explicit authorization. */
+export function deriveOpenRouterCachePolicy(input: { model: string; endpoint?: OpenRouterEndpoint; transport: string }): OpenRouterCachePolicy {
+  const row = input.endpoint;
+  const read = row?.pricing.input_cache_read;
+  const observational: OpenRouterCachePolicy = { kind: "observational", ...(read !== undefined ? { cacheReadPrice: read } : {}) };
+  if (!row || row.supportsImplicitCaching !== false || input.transport !== COAUTHOR_TRANSPORT.chatCompletions) return observational;
+  const prices = {
+    ...(read !== undefined ? { cacheReadPrice: read } : {}),
+    ...(row.pricing.input_cache_write !== undefined ? { writePrice5m: row.pricing.input_cache_write } : {}),
+    ...(row.pricing.input_cache_write_1h !== undefined ? { writePrice1h: row.pricing.input_cache_write_1h } : {}),
+  };
+  if (input.model.startsWith("anthropic/") && CLAUDE_TAGS.has(row.tag)) {
+    return { kind: "explicit", provider: "claude", ttls: row.pricing.input_cache_write_1h !== undefined ? ["5m", "1h"] : ["5m"], sliding: true, ...prices };
+  }
+  const baseTag = row.tag.replace(/\/(?:flex|priority|fast|ultrafast|turbo|highspeed|prime)$/, "");
+  if (input.model.startsWith("google/") && GEMINI_TAGS.has(baseTag) && row.pricing.input_cache_write !== undefined) {
+    return { kind: "explicit", provider: "gemini", ttls: ["5m"], sliding: false, ...prices };
+  }
+  return observational;
+}
