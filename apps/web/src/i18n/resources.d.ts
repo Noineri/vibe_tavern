@@ -2386,7 +2386,7 @@ export default interface Resources {
     "openrouter_tier_standard": "Standard",
     "openrouter_tier_ultrafast": "Ultrafast",
     "openrouter_warming_enabled": "Warm the cache",
-    "openrouter_warming_enabled_hint": "Sends one tiny paid request after your reply to keep the prefix cached for the next turn. Billed at normal rates.",
+    "openrouter_warming_enabled_hint": "You can save this setting, but this build does not send warming requests. When available, warming uses a paid request before cache expiry.",
     "openrouter_warming_invalid_usd": "Enter a positive amount, e.g. 0.10.",
     "openrouter_warming_limit_minutes": "Max wait (minutes)",
     "openrouter_warming_limit_usd": "Spend limit (USD)",

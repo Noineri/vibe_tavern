@@ -19,7 +19,7 @@ import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import type { ProviderProfileRecord } from "../../api/types.js";
 
 useDomEnv();
-installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_limits"] });
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_limits", "openrouter_warming_enabled_hint"] });
 
 async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
   const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -183,6 +183,14 @@ describe("ChatQuotaWarmingToggle", () => {
     fireEvent.click(warmingSwitch(desktop));
     expect(setWarmingIntentApi.mock.calls).toEqual([]);
     expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("ORR-67: the quota row shares the settled no-live-dispatch hint", async () => {
+    seedStores(eligibleProfile());
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    expect(desktop.getByText(/does not send warming requests/)).toBeTruthy();
   });
 
   test("a failed save reports honestly with the switch unmoved", async () => {

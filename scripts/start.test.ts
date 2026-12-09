@@ -34,7 +34,15 @@ const temporaryDirectories: string[] = [];
 
 afterAll(async () => {
 	// Like the suite runner, tolerate a transient Windows handle on a finished probe's scratch directory.
-	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })));
+	// Cleanup is best-effort: a lingering AV/git handle must never fail the launcher-decision pins,
+	// so a path that survives the retry window is left for the suite-root sweep, with a warning.
+	for (const path of temporaryDirectories.splice(0)) {
+		try {
+			await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+		} catch (error) {
+			console.warn(`start.test: leaving scratch dir for the suite sweep: ${path}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
 });
 
 async function tempDir(prefix: string): Promise<string> {

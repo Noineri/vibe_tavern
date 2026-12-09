@@ -443,6 +443,27 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     expect(view.getByTestId("openrouter-cache-section").textContent).toContain(ru.openrouter_warming_window_hint);
     expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0,10");
   });
+
+  test("ORR-67: the shared hint states this build saves the preference but sends no warming requests", async () => {
+    const view = renderWarming();
+    openDisclosure(view, en.openrouter_cache_title);
+    const section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain("You can save this setting, but this build does not send warming requests.");
+    expect(section.textContent).toContain("warming uses a paid request before cache expiry");
+    await i18next.changeLanguage("ru");
+    view.unmount();
+    const ruView = render(
+      <LocaleProvider initialLocale="ru">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes()}
+          onSaveCache={() => {}}
+          onSaveWarming={() => {}}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(ruView, ru.openrouter_cache_title);
+    expect(ruView.getByTestId("openrouter-cache-section").textContent).toContain(ru.openrouter_warming_enabled_hint);
+  });
 });
 
 describe("OpenRouterCacheSection RU/EN parity", () => {
