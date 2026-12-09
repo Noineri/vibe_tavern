@@ -116,6 +116,7 @@ export interface OpenRouterObservation {
   cacheRequestTtl?: "5m" | "1h";
   cachePrefixIdentity?: string;
   cacheRouteTag?: string;
+  cacheEventAt?: number;
   pinMismatch?: boolean;
 }
 

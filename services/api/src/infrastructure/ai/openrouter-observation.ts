@@ -151,6 +151,10 @@ export function observeOpenRouterResponse(
   // borrow receipt fields from another actual dispatch.
   const dispatchReceipt: OpenRouterObservation | undefined = meter ? { sentAt, ...cache } : undefined;
   let candidate: OpenRouterObservation = { sentAt };
+  const providers = new Set<string>();
+  const tiers = new Set<string>();
+  const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
+  let firstStreamContentAt: number | undefined;
   const assign = (path: string, value: string, quoted: boolean, at?: number) => {
     if (path === "id" && quoted && value) candidate.generationId = value;
     else if (path === "provider" && quoted && value) candidate.provider = value;
@@ -164,6 +168,9 @@ export function observeOpenRouterResponse(
     } else if (path === "content" && quoted && value && candidate.firstResponseAt === undefined) candidate.firstResponseAt = at ?? Date.now();
   };
   const publish = () => {
+    if (candidate.provider) providers.add(candidate.provider);
+    if (candidate.serviceTier) tiers.add(candidate.serviceTier === "fast" ? "priority" : candidate.serviceTier);
+    if (sse && firstStreamContentAt === undefined && candidate.firstResponseAt !== undefined) firstStreamContentAt = candidate.firstResponseAt;
     if (candidate.provider && expectation?.providerName && expectation.knownProviderNames?.includes(candidate.provider)
       && candidate.provider !== expectation.providerName) candidate.pinMismatch = true;
     if (dispatchReceipt && (!candidate.generationId || !dispatchReceipt.generationId || candidate.generationId === dispatchReceipt.generationId)) {
@@ -184,11 +191,18 @@ export function observeOpenRouterResponse(
     if (!meter || settled) return;
     settled = true;
     meter.signal?.removeEventListener("abort", settle);
-    if (dispatchReceipt && Object.keys(dispatchReceipt).length > 1) meter.settle(dispatchReceipt);
+    if (dispatchReceipt && Object.keys(dispatchReceipt).length > 1) {
+      const routeProven = expectation?.providerTierUnambiguous === true && providers.size === 1 && tiers.size === 1
+        && providers.has(expectation.providerName ?? "") && tiers.has(expectation.tier ?? "") && dispatchReceipt.pinMismatch !== true;
+      if (cache && routeProven && ((dispatchReceipt.cacheWriteTokens ?? 0) > 0 || (dispatchReceipt.cacheReadTokens ?? 0) > 0)) {
+        dispatchReceipt.cacheEventAt = (dispatchReceipt.cacheWriteTokens ?? 0) > 0 && firstStreamContentAt !== undefined && firstStreamContentAt >= sentAt
+          ? firstStreamContentAt : sentAt;
+      }
+      meter.settle(dispatchReceipt);
+    }
   };
   if (meter?.signal?.aborted) settle();
   else meter?.signal?.addEventListener("abort", settle, { once: true });
-  const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
   let projection = new Projection(assign);
   let prefix = "";
   let data = false;

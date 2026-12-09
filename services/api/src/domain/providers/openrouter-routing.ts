@@ -81,6 +81,7 @@ export interface OpenRouterReceiptExpectation {
   tier?: string;
   providerName?: string;
   knownProviderNames?: readonly string[];
+  providerTierUnambiguous?: boolean;
 }
 
 export type OpenRouterProfilePinResult =
@@ -136,6 +137,8 @@ export async function resolveOpenRouterProfilePin(
       tier: result.wire.service_tier,
       providerName: selected?.providerName,
       knownProviderNames: [...new Set(endpoints.map((row) => row.providerName))],
+      providerTierUnambiguous: !!selected && !endpoints.some((row) => row.tag !== selected.tag && row.providerName === selected.providerName
+        && (row.serviceTier === undefined || (row.serviceTier ?? "default") === result.wire.service_tier)),
     },
   };
 }

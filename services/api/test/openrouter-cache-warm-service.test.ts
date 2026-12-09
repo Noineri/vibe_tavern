@@ -114,7 +114,7 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", ec
     await run();
   }, { kind: "rp", title: "Fixture" }).done;
   await foreground(() => meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate })({
-    ...CACHE, sentAt: clock.now(), generationId: "foreground", provider: echo, serviceTier: TIER, cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
+    ...CACHE, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: "foreground", provider: echo, serviceTier: TIER, cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
   }));
   const lease = (id = "phone", branch = BRANCH) => service.setVisible(CHAT, branch, id, true);
   const reachFirst = async () => { await clock.jump(275_000); lease(); return clock.jump(280_000); };

@@ -19,7 +19,7 @@ function input(pricing: Partial<Record<keyof typeof prices, string>> = prices): 
   const facts = {
     requestId: "foreground", sentAt: "2026-12-09T12:00:00.000Z", branchId: "branch", providerProfileId: "profile", keyRevision: "rev",
     cacheModel: model, cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "digest", cacheRouteTag: tag,
-    cacheReadTokens: 0, cacheWriteTokens: 30_000,
+    cacheReadTokens: 0, cacheWriteTokens: 30_000, cacheEventAt: Date.parse("2026-12-09T12:00:00.000Z"),
   } as const;
   return {
     now,

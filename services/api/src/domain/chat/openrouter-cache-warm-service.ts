@@ -418,7 +418,7 @@ export class OpenRouterCacheWarmService {
           await response.body?.cancel();
         }
       } finally {
-        settle(hit ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: candidate.prefixIdentity, cacheRouteTag: candidate.routeTag } : receipt);
+        settle(hit ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: candidate.prefixIdentity, cacheRouteTag: candidate.routeTag, cacheEventAt: now } : receipt);
       }
       if (hit && this.canAttempt(episode)) {
         const rows = this.deps.meter.cacheReceipts(chatId);
