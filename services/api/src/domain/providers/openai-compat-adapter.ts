@@ -19,6 +19,7 @@ import {
 	MODEL_LIST_TIMEOUT_MS,
 	TEST_CHAT_TIMEOUT_MS,
 	OPENROUTER_PIN_UNAVAILABLE_ERROR,
+	isOfficialOpenRouterApiBaseUrl,
 	isValidOpenRouterPinWireForRequest,
 	normalizeOpenAiCompatibleBaseUrl,
 	buildHeaders,
@@ -32,7 +33,7 @@ import {
 	type OpenAiChatCompletionResponse,
 } from "./provider-transport.js";
 import { interpretProbeResponse } from "./probe-helpers.js";
-import { PROVIDER_TYPE, SAMPLER_SETS } from "@vibe-tavern/domain";
+import { isOpenRouterMoney, openRouterPricePerMillion, PROVIDER_TYPE, SAMPLER_SETS } from "@vibe-tavern/domain";
 import type { ProtocolAdapter, ProbeInput, ListModelsInput } from "./protocol-types.js";
 import { readProviderErrorBody } from "../../infrastructure/ai/provider-error-body.js";
 
@@ -146,6 +147,12 @@ export async function testOpenAiCompatChat(input: ProviderConnectionInput): Prom
 	}
 }
 
+function openRouterCatalogRate(raw: unknown): number | undefined {
+	if (!isOpenRouterMoney(raw)) return undefined;
+	const rate = Number(openRouterPricePerMillion(raw));
+	return Number.isFinite(rate) ? rate : undefined;
+}
+
 export async function listOpenAiCompatModels(input: ListModelsInput): Promise<ProviderModelOption[]> {
 	const baseUrl = normalizeOpenAiCompatibleBaseUrl(input.baseUrl);
 
@@ -154,6 +161,8 @@ export async function listOpenAiCompatModels(input: ListModelsInput): Promise<Pr
 	}
 
 	const vendor = resolveVendor(baseUrl);
+
+	const openRouterCatalog = isOfficialOpenRouterApiBaseUrl(baseUrl);
 
 	// Vendor-specific endpoint URL (defaults to the standard /models path).
 	const url = vendor.buildModelsUrl?.(baseUrl) ?? buildDefaultModelsUrl(baseUrl);
@@ -215,18 +224,17 @@ export async function listOpenAiCompatModels(input: ListModelsInput): Promise<Pr
 
 			if (record.description) opt.description = record.description;
 
-			// Pricing — vendors (OpenRouter, Chutes) stringify the numbers in their JSON
-			// (e.g. "0" for free models). Coerce to Number so ProviderModelPricing's
-			// `number` contract holds downstream (strict === comparisons, sorting, etc.).
+			// Vendors (OpenRouter, Chutes) can stringify prices (including "0" for
+			// free models). Keep the numeric wire contract for comparisons and sorting.
+			// OpenRouter's official /models reports dollars per token; the model picker
+			// and estimates consume dollars per million. Scale the decimal before
+			// converting to Number; route/billing evidence retains its own raw units.
 			if (record.pricing) {
 				const inputRaw = record.pricing.input ?? record.pricing.prompt;
 				const outputRaw = record.pricing.output ?? record.pricing.completion;
-				if (inputRaw != null || outputRaw != null) {
-					opt.pricing = {
-						input: inputRaw != null ? Number(inputRaw) : undefined,
-						output: outputRaw != null ? Number(outputRaw) : undefined,
-					};
-				}
+				const input = openRouterCatalog ? openRouterCatalogRate(inputRaw) : inputRaw != null ? Number(inputRaw) : undefined;
+				const output = openRouterCatalog ? openRouterCatalogRate(outputRaw) : outputRaw != null ? Number(outputRaw) : undefined;
+				if (input !== undefined || output !== undefined) opt.pricing = { input, output };
 			}
 
 			// Capabilities — vendor-specific extraction

@@ -56,10 +56,10 @@ export interface OpenAiModelRecord {
 	endpoints?: string[];
 	premium_model?: boolean;
 	pricing?: {
-		input?: number;
-		output?: number;
-		prompt?: number;
-		completion?: number;
+		input?: number | string;
+		output?: number | string;
+		prompt?: number | string;
+		completion?: number | string;
 	};
 	// ElectronHub capability flags + DeepInfra capability tags
 	metadata?: {
