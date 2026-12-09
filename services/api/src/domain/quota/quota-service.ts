@@ -438,6 +438,18 @@ function pollIntervalOf(config: ProviderQuotaConfig): number {
 	return Math.max(QUOTA_MIN_POLL_INTERVAL_MS, quotaPollIntervalMs(config));
 }
 
+/** Keep a reading current through the latest normal poll and its request budget. */
+export function isQuotaObservationFresh(
+	observedAt: string,
+	now: Date,
+	config: ProviderQuotaConfig,
+	requestTimeoutMs: number,
+): boolean {
+	const ageMs = now.getTime() - Date.parse(observedAt);
+	const maxAgeMs = Math.round(pollIntervalOf(config) * (1 + JITTER_RATIO)) + requestTimeoutMs;
+	return ageMs >= 0 && ageMs <= maxAgeMs;
+}
+
 /**
  * Config for a kind that changed under us. The display toggle and the poll
  * period are the user's stated intent ("show me this provider's numbers, this

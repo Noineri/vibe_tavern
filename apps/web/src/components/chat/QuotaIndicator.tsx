@@ -4,6 +4,7 @@ import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { quotaTextClass } from "../../lib/quota-display.js";
 import { useProviderQuotaDisplay } from "../../hooks/use-provider-quota-display.js";
+import { useQuotaStore } from "../../stores/quota-store.js";
 import { Icons } from "../shared/icons.js";
 import { CustomTooltip } from "../shared/Tooltip.js";
 import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
@@ -43,11 +44,17 @@ export function QuotaIndicator({ providerProfileId }: QuotaIndicatorProps) {
 
   if (!visible) return null;
 
+  const isOpenRouter = entry.capability?.capabilityId === "openrouter";
   return (
     <Popover.Root
       open={open}
       onOpenChange={(next) => {
-        if (next) setOpenedAt(Date.now());
+        if (next) {
+          setOpenedAt(Date.now());
+          // The toolbar outlives the flyout, unlike the mobile sheet body.
+          // Re-read the local projection; this does not poll OpenRouter.
+          if (isOpenRouter && providerProfileId) void useQuotaStore.getState().fetchQuota(providerProfileId);
+        }
         setOpen(next);
       }}
     >
@@ -78,7 +85,7 @@ export function QuotaIndicator({ providerProfileId }: QuotaIndicatorProps) {
           </div>
 
           <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} openRouterFreeAttempts={entry.openRouterFreeAttempts} />
-          {providerProfileId && entry.capability?.capabilityId === "openrouter" && <ChatQuotaDetailsForProfile providerProfileId={providerProfileId} />}
+          {providerProfileId && isOpenRouter && <ChatQuotaDetailsForProfile providerProfileId={providerProfileId} />}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

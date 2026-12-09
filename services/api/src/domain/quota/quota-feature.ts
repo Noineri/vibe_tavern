@@ -40,7 +40,7 @@ import { notFound, validation } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { isPollableCapability } from "./quota-capability-types.js";
 import { resolveQuotaAdapter } from "./quota-registry.js";
-import type { QuotaService } from "./quota-service.js";
+import { isQuotaObservationFresh, type QuotaService } from "./quota-service.js";
 
 export interface QuotaFeatureDeps {
 	readonly quota: QuotaStore;
@@ -224,7 +224,8 @@ async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Pro
 		};
 	}
 
-	const utcDay = (deps.now?.() ?? new Date()).toISOString().slice(0, 10);
+	const now = deps.now?.() ?? new Date();
+	const utcDay = now.toISOString().slice(0, 10);
 	const sameRevision = currentRevision === undefined
 		? storedRevision === undefined
 		: storedRevision === currentRevision;
@@ -232,10 +233,14 @@ async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Pro
 		baseSnapshot?.kind === PROVIDER_QUOTA_KIND.windowed && baseSnapshot.capabilityId === "openrouter"
 			? baseSnapshot
 			: null;
+	// A same-day snapshot can survive well past its poll (outage, suspended
+	// process, isolated test instance). It is no longer a current free quota;
+	// expose only local attempts, never subtract them from an old OR remainder.
 	const hasCurrentDailyCounter = Boolean(
 		openRouterSnapshot
 		&& sameRevision
 		&& openRouterSnapshot.observedAt.slice(0, 10) === utcDay
+		&& isQuotaObservationFresh(openRouterSnapshot.observedAt, now, config, capability.requestTimeoutMs)
 		&& isValidDailyCounter(openRouterSnapshot.openRouterKey?.freeModelDailyRequests),
 	);
 	const snapshot = openRouterSnapshot && !hasCurrentDailyCounter

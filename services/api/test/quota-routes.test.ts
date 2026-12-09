@@ -410,7 +410,10 @@ describe("OpenRouter key fallback on provider quota routes", () => {
 			openRouterFreeAttempts: { utcDay: TODAY, sentCount: 2 },
 		});
 
-		// 2. Current valid OR counter for same keyRevision and UTC day takes strict precedence.
+		// 2. A fresh OR counter for this revision and UTC day takes precedence,
+		// including while a jittered two-minute poll can still be in flight.
+		await h.quota.upsertSettings(h.profile.id, WINDOWED_CONFIG);
+		h.setNow(`${TODAY}T10:02:15.000Z`);
 		await h.quota.upsertSnapshot(h.profile.id, {
 			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T10:00:00.000Z`, { limit: 50, used: 12, remaining: 38 }),
 			transitionState: {
@@ -428,7 +431,16 @@ describe("OpenRouter key fallback on provider quota routes", () => {
 		expect(withOrCounter.snapshot?.openRouterKey?.freeModelDailyRequests).toEqual({ limit: 50, used: 12, remaining: 38 });
 		expect(withOrCounter.openRouterFreeAttempts).toBeUndefined();
 
+		// A same-day snapshot can outlive its polling window, e.g. on an
+		// isolated instance with polling disabled. It cannot mask local sends.
+		h.setNow(`${TODAY}T10:02:23.000Z`);
+		const staleWithinDay = await read();
+		expect(staleWithinDay.snapshot?.openRouterKey?.spendLimit).toMatchObject({ state: "limited", remainingUsd: "8" });
+		expect(staleWithinDay.snapshot?.openRouterKey?.freeModelDailyRequests).toBeUndefined();
+		expect(staleWithinDay.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 2 });
+
 		// 3. Today's poll omits freeModelDailyRequests -> keep spendLimit, fall back to today's local attempts.
+		h.setNow(`${TODAY}T10:30:25.000Z`);
 		await h.quota.upsertSnapshot(h.profile.id, {
 			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T10:30:00.000Z`),
 			transitionState: {
@@ -468,6 +480,7 @@ describe("OpenRouter key fallback on provider quota routes", () => {
 		expect(staleDay.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 2 });
 
 		// 5. Rotating the key isolates both the previous snapshot and previous revision's local attempts.
+		h.setNow(`${TODAY}T11:30:01.000Z`);
 		await h.quota.upsertSnapshot(h.profile.id, {
 			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T11:00:00.000Z`, { limit: 50, used: 5, remaining: 45 }),
 			transitionState: {
