@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { CHAT_MODE, type GenerationMode, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { CHAT_MODE, OPENROUTER_WARMING_DEFAULT_ATTEMPTS, type GenerationMode, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { postWarmingLease } from "../api/chat-warming-lease-api.js";
 import { isOfficialOpenRouterChatRoute } from "../components/modals/provider-profile-to-form.js";
-import { isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../lib/openrouter-warming-limits.js";
+import { isValidWarmingLimitAttempts, isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../lib/openrouter-warming-limits.js";
 import { randomUUID } from "../lib/uuid.js";
 import { useChatWarmingPreference } from "./chat-quota-model.js";
 import { liveClock, type CacheExpiryClock } from "./use-cache-expiry.js";
@@ -16,7 +16,7 @@ import { useProviderDataStore } from "../stores/provider-data-store.js";
  * invisible: no UI, no locale keys. It renews the short lease for the
  * currently open, visible RP chat ONLY while the saved warming preference
  * for the active model is ON and the profile is an official OpenRouter
- * chat route; every other state stops renewal. Live warming
+ * chat route; every other state stops renewal. Unproven warming
  * stays fail-closed server-side — a lapsed lease simply means no warming.
  *
  * Timing against the server contract: the server admits issuedAt within the
@@ -85,6 +85,7 @@ export function selectWarmingLeaseScope(facts: WarmingLeaseFacts): WarmingLeaseS
   if (!route || route.trim() === "") return null;
   if (parseLocalizedWarmingUsd(preference.warmingLimitUsd ?? "") === null) return null;
   if (!isValidWarmingLimitMinutes(preference.warmingLimitMinutes ?? "")) return null;
+  if (!isValidWarmingLimitAttempts(preference.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS)) return null;
   return {
     chatId: facts.chatId,
     branchId: facts.branchId,

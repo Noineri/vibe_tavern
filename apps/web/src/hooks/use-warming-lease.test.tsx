@@ -436,6 +436,7 @@ describe("useWarmingLease", () => {
       { name: "warming off", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: false } } }) }) },
       { name: "missing limits", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: true } } }) }) },
       { name: "missing route", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } } }) }) },
+      { name: "invalid attempt limit", seed: () => seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: { routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30", warmingLimitAttempts: 100 } } }) }) },
       { name: "retargeted endpoint with dormant prefs", seed: () => seedStores({ profile: eligibleProfile({ endpoint: "https://api.example.invalid/v1", providerPreset: "openaiCompat" }) }) },
       { name: "completion mode with dormant prefs", seed: () => seedStores({ profile: eligibleProfile({ generationMode: "completion" }) }) },
       { name: "warning only", seed: () => seedStores({ profile: warningOnly }) },
