@@ -1,4 +1,5 @@
 import type { OpenRouterRequest } from "@vibe-tavern/db";
+import { isImplicitOnlyGemini } from "../providers/openrouter-cache-policy.js";
 
 export type OpenRouterCacheFact = Pick<OpenRouterRequest, "requestId" | "sentAt" | "branchId" | "providerProfileId" | "keyRevision" | "cacheModel" | "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag" | "cacheReadTokens" | "cacheWriteTokens" | "cacheEventAt">;
 
@@ -12,6 +13,8 @@ export function estimateOpenRouterCache(facts: readonly OpenRouterCacheFact[], b
     if (!row.cachePolicy || !row.cacheRequestTtl || !row.cachePrefixIdentity || !row.cacheRouteTag || !row.cacheModel) continue;
     const nextIdentity = JSON.stringify([row.providerProfileId, row.keyRevision, row.branchId, row.cacheModel, row.cacheRouteTag]);
     if (identity !== nextIdentity) { identity = nextIdentity; window = null; }
+    // Historical Gemini 4 receipts can carry a marker stamp from the old policy, not a proven TTL.
+    if (row.cachePolicy === "gemini" && isImplicitOnlyGemini(row.cacheModel)) continue;
     const at = row.cacheEventAt ?? NaN;
     if (!Number.isFinite(at)) continue;
     if ((row.cacheWriteTokens ?? 0) > 0) {

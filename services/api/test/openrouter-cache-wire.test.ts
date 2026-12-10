@@ -43,6 +43,7 @@ test("cache estimate follows sent order, identity and write-time TTL", () => {
   expect(estimateOpenRouterCache([fixed, read], "branch", 300_000)?.warmUntil).toBe(new Date(3_600_000).toISOString());
   const gemini = { ...base, cachePolicy: "gemini" as const };
   expect(estimateOpenRouterCache([gemini, { ...read, cachePolicy: "gemini" as const }], "branch", 300_000)?.warmUntil).toBe(new Date(300_000).toISOString());
+  expect(estimateOpenRouterCache([{ ...gemini, cacheModel: "google/gemini-4-carbon", cacheRouteTag: "google-ai-studio/flex" }], "branch", 0)).toBeNull();
   for (const change of [{ cacheRouteTag: "different" }, { keyRevision: "other" }, { branchId: "other" }, { cacheModel: "other" }]) {
     const other = { ...read, ...change };
     expect(estimateOpenRouterCache([base, other], other.branchId ?? "", 240_000)).toBeNull();
@@ -352,4 +353,25 @@ test("Gemini block-array boundary: text tail is marked, non-text tail fails clos
   expect(body?.messages).toEqual(mediaBlocks);
   expect(JSON.stringify(body)).not.toContain("cache_control");
   expect(bodyBytes).toBe(JSON.stringify({ model, messages: mediaBlocks, provider: { only: ["google-ai-studio"], allow_fallbacks: false }, service_tier: "default" }));
+});
+
+test("Carbon Flex ignores a saved explicit marker while preserving reported usage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-carbon-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "google/gemini-4-carbon";
+  const tag = "google-ai-studio/flex";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: true, ttl: "5m" } } } });
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  const messages = [{ role: "system", content: "Stable" }, { role: "user", content: "Next" }];
+  let wire: unknown;
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: "Google AI Studio", service_tier: "flex", supports_implicit_caching: false, pricing: { prompt: "0.000002", input_cache_read: "0.0000001", input_cache_write: "0.000001" } }] } });
+    wire = JSON.parse(String(init?.body));
+    return Response.json({ id: "generation", provider: "Google AI Studio", service_tier: "flex", usage: { prompt_tokens: 5000, prompt_tokens_details: { cached_tokens: 4500 }, cost: "0.001" } });
+  });
+  const prepared = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} } }, transport);
+  await (await prepared.fetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages }) })).text();
+  expect(wire).toEqual({ model, messages, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" });
+  expect(prepared.observations?.[0]).toMatchObject({ cacheReadTokens: 4500, cost: "0.001" });
+  expect(prepared.observations?.[0]?.cachePolicy).toBeUndefined();
 });
