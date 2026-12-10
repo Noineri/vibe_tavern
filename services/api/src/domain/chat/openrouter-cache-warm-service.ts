@@ -5,7 +5,8 @@ import {
   resolveProviderAuthorization, sumOpenRouterMoney, type AgentRunOwner, type StoredProviderProfileWithAuthorization,
 } from "@vibe-tavern/domain";
 import { observeOpenRouterResponse } from "../../infrastructure/ai/openrouter-observation.js";
-import type { OpenRouterObservation, OpenRouterPreparedWarmCandidate } from "../../infrastructure/ai/provider-execution-types.js";
+import { serializeOpenRouterWarmRequest } from "../../infrastructure/ai/openrouter-warm-request.js";
+import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterPreparedWarmCandidate } from "../../infrastructure/ai/provider-execution-types.js";
 import type { AgentRunRegistry } from "../agent/agent-run-registry.js";
 import { deriveOpenRouterCachePolicy } from "../providers/openrouter-cache-policy.js";
 import { refreshOpenRouterEndpoints } from "../providers/openrouter-endpoints-lookup.js";
@@ -65,8 +66,8 @@ interface WarmDeps {
   liveFailClosed?: boolean;
 }
 
-interface Capture {
-  candidate: OpenRouterPreparedWarmCandidate;
+interface Capture<Candidate = OpenRouterPreparedWarmCandidate> {
+  candidate: Candidate;
   requestId: string;
   observation?: OpenRouterObservation;
   authority?: string | null;
@@ -114,19 +115,13 @@ function boundedCompletion(value: unknown): boolean {
     && (output === 0 || output === 1) && (details == null || (isRecord(details) && (details.reasoning_tokens == null || details.reasoning_tokens === 0)));
 }
 
-function bodyFor(candidate: OpenRouterPreparedWarmCandidate, wire: Admission["wire"]): string {
-  const envelope = JSON.stringify({ ...candidate.settings, ...wire, max_tokens: 1, stream: false });
-  // Replay the foreground messages exactly, without persisting or rebuilding their serialized text.
-  return `${envelope.slice(0, -1)},"messages":${candidate.messagesBytes}}`;
-}
-
 /** ORR-63 owns authenticated lease/revocation calls; ORR-64/65 own the stop surfaces and ORR-66 supplies visible presence.
  * Nothing is resumed from storage on boot. Foreground always wins the shared run gate.
  */
 export class OpenRouterCacheWarmService {
   private readonly clock: WarmClock;
   private readonly episodes = new Map<string, Episode>();
-  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; authority?: string | null; capture?: Capture }>();
+  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
   private leaseGeneration = 0;
@@ -164,7 +159,10 @@ export class OpenRouterCacheWarmService {
       } else {
         const turn = this.foreground.get(chatId);
         this.foreground.delete(chatId);
-        if (state === "finished" && turn?.capture) this.completed(chatId, turn.capture);
+        // Replay captures are not scheduled until the bounded replay lane is wired.
+        if (state === "finished" && turn?.capture && !("replayIdentity" in turn.capture.candidate)) {
+          this.completed(chatId, { ...turn.capture, candidate: turn.capture.candidate });
+        }
         else this.lineages.delete(chatId);
       }
     });
@@ -461,7 +459,7 @@ export class OpenRouterCacheWarmService {
         if (!(await fresh())) { receipt.cost = "0"; return; }
         episode.attempts++;
         const response = await fetcher(COMPLETIONS, { method: "POST", redirect: "error", headers: buildHeaders(expected.apiKey ?? "", true, COMPLETIONS),
-          body: bodyFor(candidate, decision.wire), signal });
+           body: serializeOpenRouterWarmRequest(candidate, decision.wire), signal });
         if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
           const observed = observeOpenRouterResponse(response, [], now, undefined, { settle: (value) => { receipt = value; } });
           hit = boundedCompletion(await observed.json()) && this.canAttempt(episode) && this.clock.now() < deadline

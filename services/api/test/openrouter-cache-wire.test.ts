@@ -11,6 +11,9 @@ import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../s
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import { serializeOpenRouterWarmRequest } from "../src/infrastructure/ai/openrouter-warm-request.js";
+import type { OpenRouterPinWire } from "../src/domain/providers/provider-transport.js";
+import type { OpenRouterForegroundCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
 import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
@@ -374,4 +377,55 @@ test("Carbon Flex ignores a saved explicit marker while preserving reported usag
   expect(wire).toEqual({ model, messages, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" });
   expect(prepared.observations?.[0]).toMatchObject({ cacheReadTokens: 4500, cost: "0.001" });
   expect(prepared.observations?.[0]?.cachePolicy).toBeUndefined();
+});
+
+test("prepares the same Carbon Flex text and thinking for a bounded replay without changing foreground wire", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-replay-wire-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "google/gemini-4-carbon";
+  const tag = "google-ai-studio/flex";
+  const options = { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } };
+  const profile = await stores.providers.create({ name: "Replay", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, openRouterModelPreferences: { [model]: options } });
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  const messages = [{ role: "system", content: "Resolved lore\nsecond line" }, { content: "A depth injection", role: "assistant" }, { role: "user", content: "Next" }];
+  const body = { model, messages, reasoning: { effort: "low" }, max_tokens: 400, max_completion_tokens: 400, stream: true, stream_options: { include_usage: true } };
+  const pin: OpenRouterPinWire = { model, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" };
+  const sent: string[] = [];
+  const captured: (OpenRouterForegroundCandidate | undefined)[] = [];
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: "Google AI Studio", service_tier: "flex", supports_implicit_caching: false, pricing: { prompt: "0.000002", input_cache_read: "0.0000001" } }] } });
+    sent.push(String(init?.body));
+    return Response.json({ id: "generation", provider: "Google AI Studio", service_tier: "flex", usage: { prompt_tokens: 5000, cost: "0.001" } });
+  });
+  const prompt = { layers: [], tokenAccounting: {}, activatedLoreEntries: ["lore"], scriptInjections: [], retrievedMemories: [], finalPayload: {} };
+  const { fetch: prepared } = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt, openRouterDispatch: ({ warmCandidate }) => {
+    captured.push(warmCandidate);
+    return () => undefined;
+  } }, transport);
+  const send = async (value: object) => (await prepared!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify(value) })).text();
+  await send(body);
+  expect(captured[0]).toMatchObject({ replayIdentity: expect.any(String), messagesBytes: JSON.stringify(messages), settings: { reasoning: body.reasoning }, providerProfileId: profile.id, keyRevision: profile.keyRevision, model, routeTag: tag, serviceTier: "flex" });
+  const candidate = captured[0];
+  if (!candidate || !("replayIdentity" in candidate)) throw new Error("Missing replay capture");
+  const replay = serializeOpenRouterWarmRequest(candidate, pin);
+  expect(JSON.parse(replay)).toEqual({ ...pin, reasoning: body.reasoning, max_tokens: 1, stream: false, messages });
+  expect(replay.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);
+  expect(sent).toEqual([JSON.stringify({ ...body, ...pin })]);
+  await send({ ...body, tools: [{ type: "function" }] });
+  await send({ ...body, plugins: [{ id: "web" }] });
+  await send({ ...body, messages: [{ role: "user", content: [{ type: "image_url" }] }] });
+  expect(captured.slice(1)).toEqual([undefined, undefined, undefined]);
+  expect(sent).toHaveLength(4);
+  const auto = { ...profile, openRouterModelPreferences: { [model]: { ...options, routeTag: null } } };
+  const dispatch = () => { captured.push(undefined); return () => undefined; };
+  const captureAuto = ({ warmCandidate }: { warmCandidate?: OpenRouterForegroundCandidate }) => {
+    expect(warmCandidate).toBeUndefined();
+    return dispatch();
+  };
+  for (const [route, rpRouting] of [[auto, true], [profile, false]] as const) {
+    const result = await prepareOpenRouterRpFetch({ profile: route, model, rpRouting, prompt, openRouterDispatch: captureAuto }, transport);
+    await (await result.fetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify(body) })).text();
+    expect(sent.at(-1)).toBe(JSON.stringify(body));
+  }
+  expect(captured).toHaveLength(5);
 });

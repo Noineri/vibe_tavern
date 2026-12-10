@@ -17,7 +17,7 @@ import { createProviderProfileService } from "../src/domain/providers/provider-p
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
 import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
-import type { OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
+import type { OpenRouterForegroundCandidate, OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
 import { testFetch } from "./test-fetch-seam.js";
 
 const originalMirror = getOpenRouterEndpointsMirror();
@@ -555,7 +555,7 @@ test("one hidden device does not abort another's lease, but losing the last leas
 test("the real prepared wire captures only compatible text, with the original automatic marker untouched", async () => {
   const { root, profile } = await setup();
   setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
-  const captured: Array<OpenRouterPreparedWarmCandidate | undefined> = [];
+  const captured: Array<OpenRouterForegroundCandidate | undefined> = [];
   const transport = testFetch((url, init) => {
     if (String(url).endsWith("/endpoints")) { expect(new Headers(init?.headers).get("authorization")).toBeNull(); return Response.json(CATALOG); }
     const body = JSON.parse(String(init?.body));
@@ -579,4 +579,22 @@ test("the real prepared wire captures only compatible text, with the original au
     settings: expect.objectContaining({ cache_control: { type: "ephemeral" } }) }), undefined, undefined, undefined]);
   expect(captured[0]?.settings).not.toHaveProperty("messages");
   expect(captured[0]?.settings).not.toHaveProperty("max_tokens");
+});
+
+test("a matching metered replay capture stays inert even with a visible lease", async () => {
+  const h = await setup();
+  h.lease();
+  const keyRevision = h.profile.keyRevision;
+  if (!keyRevision) throw new Error("Missing fixture credential revision");
+  await h.foreground(() => h.meter.dispatch({ chatId: CHAT, branchId: BRANCH, providerProfileId: h.profile.id, keyRevision,
+    model: MODEL, sentAt: h.clock.now(), purpose: "chat", freeAttempt: false,
+    warmCandidate: { replayIdentity: "replay", providerProfileId: h.profile.id, keyRevision, model: MODEL, routeTag: ROUTE, serviceTier: TIER,
+      messagesBytes: PREFIX, settings: { model: MODEL } },
+  })({ sentAt: h.clock.now(), provider: "Anthropic", serviceTier: TIER, generationId: "replayable-foreground", cost: "0.01", inputTokens: 3000 }));
+  expect(h.meter.cacheReceipts(CHAT).find((row) => row.generationId === "replayable-foreground")).toMatchObject({ branchId: BRANCH, cacheEventAt: null, cost: "0.01" });
+  await h.keepVisible(0, 300_000);
+  expect(h.refreshes).toEqual([]);
+  expect(h.sends).toEqual([]);
+  expect(h.warmRows()).toEqual([]);
+  h.service.dispose();
 });

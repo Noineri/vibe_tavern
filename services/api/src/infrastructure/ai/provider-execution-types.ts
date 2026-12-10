@@ -16,6 +16,7 @@ import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
 import type { ProviderMetadata, ToolSet } from "ai";
 import type { VoiceTranscriber } from "./stt-gate.js";
 import type { ModelPolicySnapshot } from "../../domain/providers/model-oracle-runtime.js";
+import type { OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 
 // ---------------------------------------------------------------------------
 // Provider profile reference (subset needed for generation)
@@ -137,6 +138,20 @@ export interface OpenRouterPreparedWarmCandidate {
   readonly limitAttempts: number;
 }
 
+/** Observational replay has its own identity and never invents cache-entry metadata. */
+export interface OpenRouterPreparedReplay {
+  readonly replayIdentity: string;
+  readonly providerProfileId: string;
+  readonly keyRevision: string;
+  readonly model: string;
+  readonly routeTag: string;
+  readonly serviceTier: OpenRouterPinWire["service_tier"];
+  readonly messagesBytes: string;
+  readonly settings: Readonly<Record<string, unknown>>;
+}
+
+export type OpenRouterForegroundCandidate = OpenRouterPreparedWarmCandidate | OpenRouterPreparedReplay;
+
 /** Non-streaming generation result. */
 export interface GenerationResult {
   /** The generated text content. */
@@ -247,7 +262,7 @@ export interface ProviderExecutionInput {
   /** Explicit RP-only use of saved OpenRouter routing preferences. */
   rpRouting?: boolean;
   /** Called at the official OpenRouter transport boundary, once per attempt. */
-  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterPreparedWarmCandidate }) => OpenRouterReceiptSink;
+  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterForegroundCandidate }) => OpenRouterReceiptSink;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's

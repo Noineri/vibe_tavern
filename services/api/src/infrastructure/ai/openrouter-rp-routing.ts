@@ -4,8 +4,9 @@ import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-c
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
-import type { OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
+import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
 import { observeOpenRouterResponse } from "./openrouter-observation.js";
+import { prepareOpenRouterReplay, reusableWarmText, warmRequestSettings } from "./openrouter-warm-request.js";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import { extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
 
@@ -27,11 +28,6 @@ function completionBody(body: string): Record<string, unknown> | null {
   catch { return null; }
 }
 
-const WARM_REQUEST_FIELDS = new Set([
-  "model", "messages", "provider", "service_tier", "cache_control", "stream", "stream_options", "max_tokens", "max_completion_tokens",
-  "temperature", "top_p", "top_k", "min_p", "typical_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "stop", "seed",
-]);
-
 function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<string, unknown>, messages: unknown[], boundary: number,
   prefixIdentity: string, wire: OpenRouterPinWire): OpenRouterPreparedWarmCandidate | undefined {
   const preference = input.profile.openRouterModelPreferences?.[input.model];
@@ -39,12 +35,10 @@ function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<str
     || boundary < 0 || boundary !== messages.length - 2 || input.prefill || input.continuationFallback || input.tools
     || input.prompt.scriptInjections.length || input.prompt.retrievedMemories.length || input.prompt.activatedLoreEntries.length
     || input.prompt.layers.some((layer) => layer.injectionDepth !== undefined)
-    || Object.keys(request).some((key) => !WARM_REQUEST_FIELDS.has(key))) return undefined;
-  if (!messages.every((message) => isRecord(message) && ["system", "user", "assistant"].includes(String(message.role))
-    && typeof message.content === "string" && Object.keys(message).every((key) => key === "role" || key === "content"))) return undefined;
+    || !reusableWarmText(request, false)) return undefined;
   // Reuse the exact serialized messages used in the foreground identity. Automatic Claude markers do not disclose the
   // upstream breakpoint; capturing these bytes alone does not prove which part of the request was cached.
-  const { messages: _messages, stream: _stream, stream_options: _streamOptions, max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...settings } = request;
+  const settings = warmRequestSettings(request);
   return { prefixIdentity, prefixBytes: JSON.stringify(messages.slice(0, boundary + 1)), messagesBytes: JSON.stringify(messages), boundary, settings,
     routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: preference.warmingLimitUsd, limitMinutes: preference.warmingLimitMinutes,
     limitAttempts: preference.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS };
@@ -64,8 +58,11 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
   if (routing.kind === "auto" && !isOfficialOpenRouterApiBaseUrl(input.profile.endpoint)) return { fetch: transport, flex: false };
   const wire = routing.kind === "pin" ? routing.wire : undefined;
   const receiptExpectation = routing.kind === "pin" ? routing.receiptExpectation : undefined;
-  const preference = input.profile.openRouterModelPreferences?.[input.model]?.cache;
-  const status = wire && preference?.enabled ? await getOpenRouterEndpointsMirror()?.getStatus(input.model) : undefined;
+  const meterDispatch = "openRouterDispatch" in input ? input.openRouterDispatch : undefined;
+  const modelPreference = input.profile.openRouterModelPreferences?.[input.model];
+  const preference = modelPreference?.cache;
+  const status = wire && (preference?.enabled || (meterDispatch && modelPreference?.warmingEnabled))
+    ? await getOpenRouterEndpointsMirror()?.getStatus(input.model) : undefined;
   const endpoint = status && !status.error && status.snapshot?.catalog.modelId === input.model
     ? status.snapshot.catalog.endpoints.find((row) => row.tag === wire?.provider.only[0]) : undefined;
   const policy = deriveOpenRouterCachePolicy({ model: input.model, endpoint, transport: input.policySnapshot?.transport ?? input.transport ?? COAUTHOR_TRANSPORT.chatCompletions });
@@ -76,7 +73,6 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
   // Bun's idleTimeout:1 closed a parked ordinary request at ~4s granularity; timeout(original, 0) kept its peer alive.
   if (flex) extendFlexRequestLifetime();
   const baseFetch = transport ?? fetch;
-  const meterDispatch = "openRouterDispatch" in input ? input.openRouterDispatch : undefined;
   const wrapped = Object.assign(async (url: Parameters<ProviderFetch>[0], init?: RequestInit) => {
     if (typeof url !== "string" || url !== "https://openrouter.ai/api/v1/chat/completions" || init?.method !== "POST" || typeof init.body !== "string") {
       if (wire) throw new Error("OpenRouter pin requires the official Chat Completions transport.");
@@ -92,7 +88,7 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       init = { ...init, body: JSON.stringify(request) };
     }
     let cache: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag"> | undefined;
-    let warmCandidate: OpenRouterPreparedWarmCandidate | undefined;
+    let warmCandidate: OpenRouterForegroundCandidate | undefined;
     // Cache markers (owner-settled boundary 2026-12-09): the current turn's input is the last
     // user-role message; everything before it is the stable multi-turn prefix. Claude explicit
     // routes use the doc-recommended automatic mode — one top-level cache_control whose
@@ -151,6 +147,10 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
           }
         }
       }
+    }
+    if (meterDispatch && wire && request && !warmCandidate && policy.replayReadBenefit
+      && !(policy.kind === "explicit" && policy.sliding && cache?.cacheRequestTtl === "5m")) {
+      warmCandidate = prepareOpenRouterReplay(input, request, wire);
     }
     const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;
     let sentAt = 0;

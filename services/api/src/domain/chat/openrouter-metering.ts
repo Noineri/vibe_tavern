@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { OpenRouterDispatch, OpenRouterRequestStore } from "@vibe-tavern/db";
 import { log, type ChatBranchId, type ChatId, type EventBus } from "@vibe-tavern/domain";
-import type { OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
+import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 
-type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number; model?: string; warmCandidate?: OpenRouterPreparedWarmCandidate };
-type ForegroundCapture = (chatId: string, requestId: string, candidate: OpenRouterPreparedWarmCandidate | undefined) => void;
+type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number; model?: string; warmCandidate?: OpenRouterForegroundCandidate };
+type ForegroundCapture = (chatId: string, requestId: string, candidate: OpenRouterForegroundCandidate | undefined) => void;
 
 export class OpenRouterMetering {
   constructor(
