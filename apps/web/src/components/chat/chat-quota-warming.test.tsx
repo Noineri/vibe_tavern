@@ -19,7 +19,7 @@ import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import type { ProviderProfileRecord } from "../../api/types.js";
 
 useDomEnv();
-installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_limits", "openrouter_warming_enabled_hint"] });
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint"] });
 
 async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
   const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -148,7 +148,7 @@ describe("ChatQuotaWarmingToggle", () => {
     fireEvent.click(desktop.getByRole("button"));
     const desktopSwitch = await desktop.findByRole("switch", { name: "quota_chat_warming" });
     expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(desktop.getByText("$0.10 · 30 min")).toBeTruthy();
+    expect(desktop.getByText("30 min · $0.10 · Requests: up to 3")).toBeTruthy();
     fireEvent.click(desktopSwitch);
     await waitFor(() => {
       expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model?.warmingEnabled).toBe(false);
@@ -199,12 +199,59 @@ describe("ChatQuotaWarmingToggle", () => {
     expect(desktop.getByText("quota_chat_warming_needs_limits")).toBeTruthy();
   });
 
+  test.each([[
+    { usd: null, attempts: null }, "30 min",
+  ], [
+    { usd: "0.2", attempts: null }, "30 min · $0.20",
+  ], [
+    { usd: null, attempts: 2 }, "30 min · Requests: up to 2",
+  ]] as const)("quick ON accepts canonical caps %j and shows only configured limits", async (warmingCaps, label) => {
+    const profile = eligibleProfile();
+    profile.openRouterModelPreferences!.model = { routeTag: "anthropic", warmingEnabled: false, warmingLimitMinutes: "30", warmingCaps };
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const toggle = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(setWarmingIntentApi.mock.calls).toEqual([["p", "model", true]]);
+    expect(desktop.getByText(label)).toBeTruthy();
+  });
+
+  test("mobile quick OFF revokes canonical warming even when the route is now unavailable", async () => {
+    const profile = eligibleProfile();
+    profile.openRouterModelPreferences!.model = { routeTag: null, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } };
+    seedStores(profile);
+    const mobile = renderMobile(profile);
+    const toggle = await mobile.findByRole("switch", { name: "quota_chat_warming" });
+    expect(mobile.getByText("quota_chat_warming_needs_route")).toBeTruthy();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+    expect(setWarmingIntentApi.mock.calls).toEqual([["p", "model", false]]);
+  });
+
+  test.each([
+    [{ routeTag: null }, "quota_chat_warming_needs_route"],
+    [{ warmingLimitMinutes: "0" }, "quota_chat_warming_needs_limits"],
+  ] as const)("canonical caps cannot replace the saved route or time %j", async (patch, hint) => {
+    const profile = eligibleProfile();
+    profile.openRouterModelPreferences!.model = {
+      routeTag: "anthropic", warmingEnabled: false, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null }, ...patch,
+    };
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    fireEvent.click(await desktop.findByRole("switch", { name: "quota_chat_warming" }));
+    expect(setWarmingIntentApi.mock.calls).toEqual([]);
+    expect(desktop.getByText(hint)).toBeTruthy();
+  });
+
   test("ORR-68: the quota row shares the paid-warming hint", async () => {
     seedStores(eligibleProfile());
     const desktop = renderDesktop();
     fireEvent.click(desktop.getByRole("button"));
     await desktop.findByRole("switch", { name: "quota_chat_warming" });
-    expect(desktop.getByText("Warming uses a paid request before cache expiry.")).toBeTruthy();
+    expect(desktop.getByText("Warming can send a paid request. A cache hit isn’t guaranteed.")).toBeTruthy();
   });
 
   test("a failed save reports honestly with the switch unmoved", async () => {

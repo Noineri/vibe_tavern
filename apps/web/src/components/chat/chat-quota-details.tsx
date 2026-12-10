@@ -1,8 +1,8 @@
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
-import { OPENROUTER_WARMING_DEFAULT_ATTEMPTS } from "@vibe-tavern/domain";
+import { resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
 import { useState } from "react";
 import { formatChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
-import { formatWarmingUsdForLocale, isValidWarmingLimitAttempts, isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../../lib/openrouter-warming-limits.js";
+import { formatWarmingUsdForLocale } from "../../lib/openrouter-warming-limits.js";
 import { saveOpenRouterWarmingIntentAction } from "../../stores/api-actions/provider-actions.js";
 import { cacheCountdown, isCacheEstimateForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate } from "../../hooks/use-cache-expiry.js";
 import { useT } from "../../i18n/context.js";
@@ -118,13 +118,19 @@ export function ChatQuotaWarmingToggle({ providerProfileId, model }: { providerP
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const warmingEnabled = preference?.warmingEnabled ?? false;
-  const savedUsd = preference?.warmingLimitUsd ?? "";
-  const savedMinutes = preference?.warmingLimitMinutes ?? "";
-  const canonicalUsd = parseLocalizedWarmingUsd(savedUsd);
-  const limitsValid = canonicalUsd !== null && isValidWarmingLimitMinutes(savedMinutes)
-    && isValidWarmingLimitAttempts(preference?.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS);
+  const limits = resolveOpenRouterWarmingLimits(preference);
   const routeEligible = (preference?.routeTag?.trim() ?? "") !== "";
-  const canEnable = limitsValid && routeEligible;
+  const canEnable = !!limits && routeEligible;
+  const limitLabels: string[] = [];
+  if (limits) {
+    limitLabels.push(t("quota_chat_warming_duration", { minutes: limits.minutes }));
+    if (limits.caps.usd !== null) {
+      const [whole, fraction = ""] = limits.caps.usd.split(".");
+      const usd = formatWarmingUsdForLocale(`${whole}.${fraction.padEnd(2, "0")}`, locale);
+      limitLabels.push(t("quota_chat_warming_spend", { usd }));
+    }
+    if (limits.caps.attempts !== null) limitLabels.push(t("quota_chat_warming_request_cap", { attempts: limits.caps.attempts }));
+  }
 
   const save = async (next: boolean): Promise<void> => {
     // The toggle is controlled by saved store state, so a failed save never
@@ -157,9 +163,9 @@ export function ChatQuotaWarmingToggle({ providerProfileId, model }: { providerP
         />
         <div className="min-w-0">
           <div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("quota_chat_warming")}</div>
-          {limitsValid && (
-            <div className="mt-0.5 tabular-nums text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
-              {t("quota_chat_warming_limits", { usd: formatWarmingUsdForLocale(canonicalUsd ?? savedUsd, locale), minutes: savedMinutes })}
+          {limitLabels.length > 0 && (
+            <div className="mt-0.5 break-words tabular-nums text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
+              {limitLabels.join(" · ")}
             </div>
           )}
         </div>
@@ -167,7 +173,7 @@ export function ChatQuotaWarmingToggle({ providerProfileId, model }: { providerP
       <p className="mt-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">{t("openrouter_warming_enabled_hint")}</p>
       {!canEnable && (
         <p className="mt-1 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
-          {t(limitsValid ? "quota_chat_warming_needs_route" : "quota_chat_warming_needs_limits")}
+          {t(limits ? "quota_chat_warming_needs_route" : "quota_chat_warming_needs_limits")}
         </p>
       )}
       {saveError && (

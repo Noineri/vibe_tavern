@@ -219,6 +219,24 @@ describe("useWarmingLease", () => {
     expect((first?.clientId as string).length).toBeGreaterThan(0);
     expect(first?.expiresAt).toBe((first?.issuedAt as number) + 30_000);
   });
+  test.each([{ usd: null, attempts: null }, { usd: "0.2", attempts: null }, { usd: null, attempts: 5 }])(
+    "renews for saved time and canonical caps %j without legacy placeholders", async (warmingCaps) => {
+      seedStores({ profile: eligibleProfile({ openRouterModelPreferences: {
+        model: { routeTag: "route", warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps },
+      } }) });
+      render(<Harness visible box={box()} renewMs={20_000} />);
+      await waitFor(() => expect(posted[0]?.body).toMatchObject({ model: "model", route: "route" }));
+    },
+  );
+  test.each([{ routeTag: null }, { warmingLimitMinutes: "0" }, { warmingCaps: { usd: "", attempts: null } }])(
+    "does not arm a visible lease with invalid canonical settings %j", (patch) => {
+      seedStores({ profile: eligibleProfile({ openRouterModelPreferences: { model: {
+        routeTag: "route", warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null }, ...patch,
+      } } }) });
+      render(<Harness visible box={box()} renewMs={20_000} />);
+      expect(posted).toHaveLength(0);
+    },
+  );
   test("keeps renewing with a fresh issuedAt per post under a stable clientId", async () => {
     seedStores();
     render(<Harness visible box={box(1000)} />);

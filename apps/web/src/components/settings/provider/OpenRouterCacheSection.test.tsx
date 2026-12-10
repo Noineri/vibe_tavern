@@ -466,7 +466,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     const view = renderWarming();
     openDisclosure(view, en.openrouter_cache_title);
     const section = view.getByTestId("openrouter-cache-section");
-    expect(section.textContent).toContain("Warming uses a paid request before cache expiry.");
+    expect(section.textContent).toContain("Warming can send a paid request. A cache hit isn’t guaranteed.");
     await i18next.changeLanguage("ru");
     view.unmount();
     const ruView = render(
@@ -479,7 +479,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
       </LocaleProvider>,
     );
     openDisclosure(ruView, ru.openrouter_cache_title);
-    expect(ruView.getByTestId("openrouter-cache-section").textContent).toContain("Прогрев отправляет платный запрос перед истечением кэша.");
+    expect(ruView.getByTestId("openrouter-cache-section").textContent).toContain("Прогрев может отправить платный запрос. Попадание в кэш не гарантировано.");
   });
 });
 
