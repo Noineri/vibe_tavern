@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { OpenRouterDispatch, OpenRouterRequestStore } from "@vibe-tavern/db";
 import { log, type ChatBranchId, type ChatId, type EventBus } from "@vibe-tavern/domain";
-import type { OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
+import type { OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 
 type MeteredDispatch = Omit<OpenRouterDispatch, "requestId" | "sentAt"> & { sentAt: number; model?: string; warmCandidate?: OpenRouterPreparedWarmCandidate };
 type ForegroundCapture = (chatId: string, requestId: string, candidate: OpenRouterPreparedWarmCandidate | undefined) => void;
@@ -24,10 +24,16 @@ export class OpenRouterMetering {
   }
 
   private foregroundCapture?: ForegroundCapture;
+  private readonly foregroundSettlements = new Set<(chatId: string, requestId: string, receipt: OpenRouterObservation) => void>();
 
   observeForegroundDispatch(capture: ForegroundCapture): () => void {
     this.foregroundCapture = capture;
     return () => { if (this.foregroundCapture === capture) this.foregroundCapture = undefined; };
+  }
+
+  observeForegroundSettlement(observer: (chatId: string, requestId: string, receipt: OpenRouterObservation) => void): () => void {
+    this.foregroundSettlements.add(observer);
+    return () => { this.foregroundSettlements.delete(observer); };
   }
 
   cacheReceipts(chatId: string) { return this.requests.listByChat(chatId); }
@@ -49,7 +55,15 @@ export class OpenRouterMetering {
         // contract and persist here at settle; the model comes from the metering dispatch
         // input (dispatch-time context — the observation contract stays model-free).
         const settled = this.requests.settle(requestId, { ...receipt, ...(receipt.cachePolicy ? { cacheModel: model } : {}) });
-        if (settled) this.notifyChatUpdated(attempt);
+        if (settled) {
+          if (attempt.purpose === "chat" && attempt.chatId) {
+            for (const observer of this.foregroundSettlements) {
+              try { observer(attempt.chatId, requestId, { sentAt: _sentAt, ...receipt }); }
+              catch (error) { log.tag("openrouter-metering").error("Foreground settlement observer failed: %s", error instanceof Error ? error.message : String(error)); }
+            }
+          }
+          this.notifyChatUpdated(attempt);
+        }
       } catch (error) {
         log.tag("openrouter-metering").error("Failed to settle request %s: %s", requestId, error instanceof Error ? error.message : String(error));
       }

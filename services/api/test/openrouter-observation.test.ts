@@ -19,6 +19,20 @@ beforeEach(() => { globalThis.fetch = originalFetch; });
 afterAll(() => { globalThis.fetch = originalFetch; });
 
 describe("OpenRouter response observation", () => {
+  it("captures BYOK status only when the response provides consistent boolean evidence", async () => {
+    for (const [raw, expected] of [
+      ['{"usage":{"is_byok":false}}', false],
+      ['{"usage":{"is_byok":true}}', true],
+      ['{"usage":{"is_byok":"false"}}', undefined],
+      ['{"usage":{}}', undefined],
+      ['{"usage":{"is_byok":false},"openrouter_metadata":{"is_byok":true}}', undefined],
+    ] as const) {
+      const receipts: OpenRouterObservation[] = [];
+      await observeOpenRouterResponse(new Response(raw), receipts, 1).text();
+      expect(receipts[0]?.isByok).toBe(expected);
+    }
+  });
+
   it("rejects duplicate receipt members within a payload without erasing prior frames", async () => {
     for (const raw of [
       '{"id":"dual-usage","usage":{"cost":0.07},"usage":null}',

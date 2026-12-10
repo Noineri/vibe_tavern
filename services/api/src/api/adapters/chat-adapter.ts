@@ -86,16 +86,18 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return mutation();
 	}
 
-	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>): void {
+	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>, agentRuns?: AgentRunRegistry<AgentRunOwner>): void {
 		this.openRouterWarm = warm;
 		warm.bindForegroundRuns(this.agentRuns);
+		if (agentRuns) warm.bindAgentRuns(agentRuns);
 	}
 
 	protected override runGenerationTurn(chatId: string, branchId: string, turn: ChatGenerationTurn, signal: AbortSignal, native = false) {
 		// The run gate has already cancelled the warm. Join its bounded abort before touching the provider:
 		// overlapping requests make receipts and sliding cache writes nondeterministic. Foreground always wins.
 		const join = this.openRouterWarm?.waitForWarm(chatId);
-		const events = join ? (async function* () { await join; yield* turn(signal); })() : turn(signal);
+		const authority = this.openRouterWarm?.prepareForegroundAuthority(chatId, branchId);
+		const events = join || authority ? (async function* () { if (join) await join; if (authority) await authority; yield* turn(signal); })() : turn(signal);
 		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), events, !native);
 	}
 

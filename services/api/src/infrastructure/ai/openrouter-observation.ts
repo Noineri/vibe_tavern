@@ -23,6 +23,7 @@ type Container = { kind: "object" | "array"; path: Segment[]; state: "key" | "ke
 const paths: Array<[Segment[], string]> = [
   [["id"], "id"], [["provider"], "provider"], [["service_tier"], "service_tier"],
   [["usage", "cost"], "usage.cost"], [["usage", "prompt_tokens"], "usage.prompt_tokens"],
+  [["usage", "is_byok"], "usage.is_byok"], [["openrouter_metadata", "is_byok"], "metadata.is_byok"],
   [["usage", "prompt_tokens_details", "cached_tokens"], "usage.prompt_tokens_details.cached_tokens"],
   [["usage", "prompt_tokens_details", "cache_write_tokens"], "usage.prompt_tokens_details.cache_write_tokens"],
   ...["delta", "message"].flatMap((part): Array<[Segment[], string]> => [
@@ -173,6 +174,8 @@ export function observeOpenRouterResponse(
   let candidate: OpenRouterObservation = { sentAt };
   const providers = new Set<string>();
   const tiers = new Set<string>();
+  const byok = new Set<boolean>();
+  let candidateByok = new Set<boolean>();
   const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
   let firstStreamContentAt: number | undefined;
   let candidateContentAt: number | undefined;
@@ -183,6 +186,7 @@ export function observeOpenRouterResponse(
     if (path === "id" && quoted && value) candidate.generationId = value;
     else if (path === "provider" && quoted && value) candidate.provider = value;
     else if (path === "service_tier" && quoted && value) { candidate.serviceTier = value; if (expectation?.tier) candidate.pinMismatch = (value === "fast" ? "priority" : value) !== expectation.tier; }
+    else if ((path === "usage.is_byok" || path === "metadata.is_byok") && !quoted && (value === "true" || value === "false")) candidateByok.add(value === "true");
     else if (path === "usage.cost" && (quoted || value !== "null")) { const cost = money(value); if (cost !== undefined) candidate.cost = cost; }
     else if (["usage.prompt_tokens", "usage.prompt_tokens_details.cached_tokens", "usage.prompt_tokens_details.cache_write_tokens"].includes(path) && !quoted && /^(0|[1-9]\d*)$/.test(value)) {
       const count = Number(value); if (!Number.isSafeInteger(count)) return;
@@ -197,6 +201,7 @@ export function observeOpenRouterResponse(
     const sameGeneration = !dispatchReceipt || !candidate.generationId || !dispatchReceipt.generationId || candidate.generationId === dispatchReceipt.generationId;
     if (!sameGeneration) mixedGenerations = true;
     if (sameGeneration) {
+      for (const value of candidateByok) byok.add(value);
       if (candidate.provider) providers.add(candidate.provider);
       if (candidate.serviceTier) tiers.add(candidate.serviceTier === "fast" ? "priority" : candidate.serviceTier);
       if (sse && firstStreamContentAt === undefined) {
@@ -218,6 +223,14 @@ export function observeOpenRouterResponse(
       }
     }
     mergeReceipt(receipt, candidate);
+    if (byok.size === 1) {
+      const value = byok.has(true);
+      receipt.isByok = value;
+      if (dispatchReceipt) dispatchReceipt.isByok = value;
+    } else if (byok.size > 1) {
+      delete receipt.isByok;
+      if (dispatchReceipt) delete dispatchReceipt.isByok;
+    }
   };
   let settled = false;
   const settle = () => {
@@ -246,7 +259,7 @@ export function observeOpenRouterResponse(
     if (data) projection.feed("\n");
     else if (prefix === "") {
       if (projection.finish()) publish();
-      candidate = { sentAt }; candidateContentAt = undefined; candidateContentOverflow = false; projection = new Projection(assign);
+      candidate = { sentAt }; candidateByok = new Set(); candidateContentAt = undefined; candidateContentOverflow = false; projection = new Projection(assign);
     }
     prefix = ""; data = false;
   };

@@ -112,6 +112,7 @@ export interface OpenRouterObservation {
   inputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  isByok?: boolean;
   cachePolicy?: "claude" | "gemini";
   cacheRequestTtl?: "5m" | "1h";
   cachePrefixIdentity?: string;
@@ -126,12 +127,14 @@ export type OpenRouterReceiptSink = (observation: OpenRouterObservation) => void
 export interface OpenRouterPreparedWarmCandidate {
   readonly prefixIdentity: string;
   readonly prefixBytes: string;
+  readonly messagesBytes: string;
   readonly boundary: number;
   readonly settings: Readonly<Record<string, unknown>>;
   readonly routeTag: string;
   readonly serviceTier: string;
   readonly limitUsd: string;
   readonly limitMinutes: string;
+  readonly limitAttempts: number;
 }
 
 /** Non-streaming generation result. */

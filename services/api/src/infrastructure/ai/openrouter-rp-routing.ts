@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { COAUTHOR_TRANSPORT, isRecord } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, OPENROUTER_WARMING_DEFAULT_ATTEMPTS, isRecord } from "@vibe-tavern/domain";
 import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
@@ -43,10 +43,11 @@ function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<str
   if (!messages.every((message) => isRecord(message) && ["system", "user", "assistant"].includes(String(message.role))
     && typeof message.content === "string" && Object.keys(message).every((key) => key === "role" || key === "content"))) return undefined;
   // Reuse the exact serialized messages used in the foreground identity. Automatic Claude markers do not disclose the
-  // upstream breakpoint; capturing these bytes does not prove that the minimal-tail request addresses that entry.
+  // upstream breakpoint; capturing these bytes alone does not prove which part of the request was cached.
   const { messages: _messages, stream: _stream, stream_options: _streamOptions, max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...settings } = request;
-  return { prefixIdentity, prefixBytes: JSON.stringify(messages.slice(0, boundary + 1)), boundary, settings,
-    routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: preference.warmingLimitUsd, limitMinutes: preference.warmingLimitMinutes };
+  return { prefixIdentity, prefixBytes: JSON.stringify(messages.slice(0, boundary + 1)), messagesBytes: JSON.stringify(messages), boundary, settings,
+    routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: preference.warmingLimitUsd, limitMinutes: preference.warmingLimitMinutes,
+    limitAttempts: preference.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS };
 }
 
 /** Prepare only the RP model's inference fetch; attachment and feature calls keep their own transport. */

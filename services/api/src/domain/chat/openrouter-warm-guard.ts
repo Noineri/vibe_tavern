@@ -112,7 +112,7 @@ function hasTime(now: number, warmUntil: number, minutes: string, allowance: Ope
 
 /**
  * Pure paid-admission decision; ORR-62 owns the authorized refresh, fact production, reservation, dispatch and settlement.
- * Current live inputs lack the verified receipt echo, billing auth scheme and billing-token basis; deny until supplied.
+ * Missing verified receipt echo, billing auth scheme or billing-token basis always denies admission.
  * A quote is not a receipt, and max_price is a second routing check, not a bound on cache tariffs, native usage or final charges.
  */
 export function decideOpenRouterWarm(input: OpenRouterWarmGuardInput): OpenRouterWarmDecision {

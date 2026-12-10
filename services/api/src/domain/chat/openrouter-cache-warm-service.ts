@@ -1,7 +1,7 @@
 import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
 import type { ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
 import {
-  COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isRecord,
+  COAUTHOR_TRANSPORT, OPENROUTER_WARMING_DEFAULT_ATTEMPTS, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isPositiveOpenRouterDecimal, isRecord, log,
   resolveProviderAuthorization, sumOpenRouterMoney, type AgentRunOwner, type StoredProviderProfileWithAuthorization,
 } from "@vibe-tavern/domain";
 import { observeOpenRouterResponse } from "../../infrastructure/ai/openrouter-observation.js";
@@ -15,12 +15,13 @@ import { buildHeaders, isOfficialOpenRouterApiBaseUrl } from "../providers/provi
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
 import { decideOpenRouterWarm, type OpenRouterWarmDecision, type OpenRouterWarmGuardInput } from "./openrouter-warm-guard.js";
+import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
+import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
 
 const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
 const LEASE_MS = 30_000;
 const LEAD_MS = 20_000;
 const REQUEST_MS = 5_000;
-const TAIL = JSON.stringify({ role: "user", content: "." });
 
 interface WarmClock {
   now(): number;
@@ -59,6 +60,7 @@ interface WarmDeps {
   } | null>;
   refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
   resolveFetch(profile: StoredProviderProfileWithAuthorization): Promise<ProviderFetch | undefined>;
+  authority?(chatId: string): Promise<string | null>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
 }
@@ -66,6 +68,9 @@ interface WarmDeps {
 interface Capture {
   candidate: OpenRouterPreparedWarmCandidate;
   requestId: string;
+  observation?: OpenRouterObservation;
+  authority?: string | null;
+  lineage?: OpenRouterWarmLineage;
 }
 interface Episode {
   chatId: string;
@@ -76,6 +81,7 @@ interface Episode {
   latestReceipt: OpenRouterRequest;
   estimate: Estimate;
   settled: string;
+  attempts: number;
   attempted: boolean;
   leaseBound: boolean;
   controller: AbortController;
@@ -110,8 +116,8 @@ function boundedCompletion(value: unknown): boolean {
 
 function bodyFor(candidate: OpenRouterPreparedWarmCandidate, wire: Admission["wire"]): string {
   const envelope = JSON.stringify({ ...candidate.settings, ...wire, max_tokens: 1, stream: false });
-  // The added tail exists only on the provider wire. Do not parse/rebuild the reusable messages.
-  return `${envelope.slice(0, -1)},"messages":${candidate.prefixBytes.slice(0, -1)},${TAIL}]}`;
+  // Replay the foreground messages exactly, without persisting or rebuilding their serialized text.
+  return `${envelope.slice(0, -1)},"messages":${candidate.messagesBytes}}`;
 }
 
 /** ORR-63 owns authenticated lease/revocation calls; ORR-64/65 own the stop surfaces and ORR-66 supplies visible presence.
@@ -120,7 +126,7 @@ function bodyFor(candidate: OpenRouterPreparedWarmCandidate, wire: Admission["wi
 export class OpenRouterCacheWarmService {
   private readonly clock: WarmClock;
   private readonly episodes = new Map<string, Episode>();
-  private readonly foreground = new Map<string, { count: number; capture?: Capture }>();
+  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; authority?: string | null; capture?: Capture }>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
   private leaseGeneration = 0;
@@ -128,7 +134,11 @@ export class OpenRouterCacheWarmService {
   private readonly flights = new Map<string, Flight>();
   private readonly attemptedRevisions = new Map<string, number>();
   private readonly detachCapture: () => void;
+  private readonly detachSettlement: () => void;
+  private readonly lineages = new Map<string, { binding: string; provider: string; tier: string; lineage: OpenRouterWarmLineage }>();
   private detachRuns?: () => void;
+  private detachAgentRuns?: () => void;
+  private agentRunRegistry?: AgentRunRegistry<AgentRunOwner>;
   private disposed = false;
 
   constructor(private readonly deps: WarmDeps) {
@@ -137,14 +147,18 @@ export class OpenRouterCacheWarmService {
       const turn = this.foreground.get(chatId);
       if (!turn) return;
       turn.count++;
-      turn.capture = turn.count === 1 && candidate ? { requestId, candidate } : undefined;
+      turn.capture = !turn.invalidated && turn.count === 1 && candidate ? { requestId, candidate, authority: turn.authority } : undefined;
+    });
+    this.detachSettlement = deps.meter.observeForegroundSettlement((chatId, requestId, observation) => {
+      const capture = this.foreground.get(chatId)?.capture;
+      if (capture?.requestId === requestId) capture.observation = observation;
     });
   }
 
   bindForegroundRuns(registry: AgentRunRegistry<AgentRunOwner>): void {
     this.detachRuns?.();
     this.detachRuns = registry.onLifecycle(({ owner, state }) => {
-      if (this.disposed || owner.kind !== "chat") return;
+      if (this.disposed || owner.kind !== "chat" || !("mode" in owner)) return;
       const { chatId } = owner;
       if (state === "started") {
         this.foreground.set(chatId, { count: 0 });
@@ -153,7 +167,30 @@ export class OpenRouterCacheWarmService {
         const turn = this.foreground.get(chatId);
         this.foreground.delete(chatId);
         if (state === "finished" && turn?.capture) this.completed(chatId, turn.capture);
+        else this.lineages.delete(chatId);
       }
+    });
+  }
+
+  /** Only a visible lease requests authority reads; chats without warming incur no authority I/O. */
+  prepareForegroundAuthority(chatId: string, branchId: string): Promise<void> | undefined {
+    const turn = this.foreground.get(chatId);
+    const authority = this.deps.authority;
+    if (!turn || !authority || ![...(this.leases.get(chatId)?.values() ?? [])].some((lease) => lease.branchId === branchId && lease.expiresAt > this.clock.now())) return undefined;
+    return authority(chatId).then((value) => { if (this.foreground.get(chatId) === turn) turn.authority = value; }, (error: unknown) => {
+      log.tag("openrouter-warm").error("Failed to capture prompt authority: %s", error instanceof Error ? error.message : String(error));
+      if (this.foreground.get(chatId) === turn) turn.authority = null;
+    });
+  }
+
+  bindAgentRuns(registry: AgentRunRegistry<AgentRunOwner>): void {
+    this.detachAgentRuns?.();
+    this.agentRunRegistry = registry;
+    this.detachAgentRuns = registry.onLifecycle(({ owner, state }) => {
+      if (this.disposed || owner.kind !== "chat" || !("agentKind" in owner)) return;
+      const episode = this.episodes.get(owner.chatId);
+      if (state === "started" && this.flights.has(owner.chatId)) this.invalidate(owner.chatId);
+      else if (episode) this.schedule(episode);
     });
   }
 
@@ -203,6 +240,9 @@ export class OpenRouterCacheWarmService {
   }
 
   invalidateChat(chatId: string): void {
+    const turn = this.foreground.get(chatId);
+    if (turn) { turn.invalidated = true; turn.capture = undefined; }
+    this.lineages.delete(chatId);
     this.chatLeaseGenerations.set(chatId, (this.chatLeaseGenerations.get(chatId) ?? 0) + 1);
     this.leases.delete(chatId);
     this.invalidate(chatId);
@@ -219,7 +259,11 @@ export class OpenRouterCacheWarmService {
   dispose(): void {
     this.disposed = true;
     this.detachRuns?.();
+    this.detachAgentRuns?.();
+    this.agentRunRegistry = undefined;
     this.detachCapture();
+    this.detachSettlement();
+    this.lineages.clear();
     for (const chatId of this.episodes.keys()) this.invalidate(chatId);
     this.leases.clear();
     this.leaseUpdates.clear();
@@ -232,13 +276,21 @@ export class OpenRouterCacheWarmService {
     const rows = this.deps.meter.cacheReceipts(chatId);
     const row = rows.find((receipt) => receipt.requestId === capture.requestId);
     const now = this.clock.now();
+    if (row?.branchId && row.cacheEventAt !== null && row.provider && row.serviceTier && row.pinMismatch !== true
+      && row.cacheModel && row.cacheRouteTag === capture.candidate.routeTag && row.cachePrefixIdentity === capture.candidate.prefixIdentity) {
+      const binding = JSON.stringify([row.branchId, row.providerProfileId, row.keyRevision, row.cacheModel, row.cacheRouteTag]);
+      const previous = this.lineages.get(chatId);
+      capture.lineage = nextOpenRouterWarmLineage(previous?.binding === binding && previous.provider === row.provider && previous.tier === row.serviceTier
+        ? previous.lineage : undefined, capture.candidate.messagesBytes, row.cacheReadTokens);
+      this.lineages.set(chatId, { binding, provider: row.provider, tier: row.serviceTier, lineage: capture.lineage });
+    } else this.lineages.delete(chatId);
     if (!row?.branchId || row.cost === null || !row.generationId || row.cachePrefixIdentity !== capture.candidate.prefixIdentity
       || !((row.cacheReadTokens ?? 0) > 0 || (row.cacheWriteTokens ?? 0) > 0)) return;
     const estimate = this.estimate(rows, row.branchId, now);
     if (!estimate || estimate.state !== "warm" || estimate.provenance.prefixIdentity !== capture.candidate.prefixIdentity) return;
     this.pruneExpiredState();
     const episode: Episode = { chatId, branchId: row.branchId, capture, foreground: row, latestReceipt: row, estimate,
-      foregroundCompletedAt: now, settled: "0", attempted: false, leaseBound: false, controller: new AbortController() };
+      foregroundCompletedAt: now, settled: "0", attempts: 0, attempted: false, leaseBound: false, controller: new AbortController() };
     this.episodes.set(chatId, episode);
     this.schedule(episode);
   }
@@ -266,8 +318,12 @@ export class OpenRouterCacheWarmService {
     return deadline;
   }
 
+  private hasAgentRun(chatId: string): boolean {
+    return this.agentRunRegistry?.active().some(({ owner }) => owner.kind === "chat" && "agentKind" in owner && owner.chatId === chatId) ?? false;
+  }
+
   private canAttempt(episode: Episode): boolean {
-    return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId)
+    return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId) && !this.hasAgentRun(episode.chatId)
       && this.clock.now() < this.leaseDeadline(episode);
   }
 
@@ -279,7 +335,7 @@ export class OpenRouterCacheWarmService {
     const visible = lease > now;
     if (now >= expiry || (episode.leaseBound && !visible)) return this.invalidate(episode.chatId);
     episode.leaseBound ||= visible;
-    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted ? expiry : Math.max(now, expiry - LEAD_MS));
+    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted || this.hasAgentRun(episode.chatId) ? expiry : Math.max(now, expiry - LEAD_MS));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= expiry - LEAD_MS) {
@@ -316,9 +372,17 @@ export class OpenRouterCacheWarmService {
     const stop = () => { if (this.episodes.get(episode.chatId) === episode) this.invalidate(episode.chatId); };
     const { foreground, capture: { candidate }, controller: { signal } } = episode;
     // Durable fail-closed invariant: without live billing/prefix proof the
-    // attempt stops here — this path never performs catalogue I/O and never
-    // opens a transport, so an unproven warm read can never dispatch.
+    // attempt stops before catalogue I/O or transport; the guard then checks
+    // route, price, budget and timing, so an unproven warm read never dispatches.
     if (this.deps.liveFailClosed) return stop();
+    if (this.deps.authority && (!episode.capture.authority || await this.deps.authority(episode.chatId) !== episode.capture.authority)) return stop();
+    const injectedProof = this.deps.prove?.(candidate, foreground);
+    const liveBound = episode.capture.lineage && openRouterSharedPrefixLowerBound(episode.capture.lineage,
+      episode.latestReceipt.cacheReadTokens, episode.latestReceipt.cacheWriteTokens);
+    const earlyFacts = this.facts(episode, this.clock.now());
+    if (!injectedProof && (episode.capture.observation?.isByok !== false || !liveBound || !foreground.inputTokens
+      || !(foreground.cacheWriteTokens && foreground.cacheWriteTokens > 0) || !earlyFacts?.echo
+      || earlyFacts.echo.serviceTier !== candidate.serviceTier || foreground.cacheEventAt === null)) return stop();
     const before = await this.deps.resolveCurrent(episode);
     if (!before || !this.canAttempt(episode) || this.flights.has(episode.chatId)
       || this.clock.now() + REQUEST_MS >= Date.parse(episode.estimate.warmUntil)) return stop();
@@ -333,11 +397,22 @@ export class OpenRouterCacheWarmService {
     if (!current || !this.canAttempt(episode) || !this.matchesCurrent(current.profile, foreground, candidate, model)
       || current.profile.proxyMode !== profile.proxyMode || current.profile.proxyId !== profile.proxyId) return stop();
     const preference = current.profile.openRouterModelPreferences?.[model];
-    if (!preference?.warmingLimitUsd || !preference.warmingLimitMinutes || !isOpenRouterMoney(preference.warmingLimitUsd)) return stop();
+    if (!preference?.warmingLimitUsd || !preference.warmingLimitMinutes || !isOpenRouterMoney(preference.warmingLimitUsd)
+      || episode.attempts >= Math.min(candidate.limitAttempts, preference.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS)) return stop();
     const now = this.clock.now();
     const facts = this.facts(episode, now);
     if (!facts) return stop();
-    const proof = this.deps.prove?.(candidate, foreground);
+    const endpoint = refresh.snapshot?.catalog.endpoints.find((row) => row.tag === candidate.routeTag);
+    const pricing = endpoint?.pricing;
+    const proof: WarmProof | undefined = injectedProof ?? (pricing && liveBound ? {
+      billingAuthScheme: "openrouter",
+      priceBasis: [pricing.prompt, pricing.completion, pricing.input_cache_read, pricing.input_cache_write].every(isPositiveOpenRouterDecimal)
+        ? "openrouter-usd-billing-token" : null,
+      reusablePrefixTokensLowerBound: liveBound,
+      inputTokensUpperBound: foreground.inputTokens,
+      hasReasoning: false,
+      maxPriceSupported: false,
+    } : undefined);
     const { inputTokens, cacheReadTokens, cacheWriteTokens } = episode.latestReceipt;
     const { providerProfileId, keyRevision } = foreground;
     const maxUsd = compareOpenRouterMoney(preference.warmingLimitUsd, candidate.limitUsd) <= 0 ? preference.warmingLimitUsd : candidate.limitUsd;
@@ -382,7 +457,8 @@ export class OpenRouterCacheWarmService {
     const { chatId, branchId, capture: { candidate }, foreground: { providerProfileId, keyRevision, cacheModel } } = episode;
     const fresh = async () => {
       const current = await this.deps.resolveCurrent(episode);
-      return !!current && !!cacheModel && this.canAttempt(episode) && this.matchesCurrent(current.profile, episode.foreground, candidate, cacheModel)
+      const authorityMatches = !this.deps.authority || (!!episode.capture.authority && await this.deps.authority(chatId) === episode.capture.authority);
+      return authorityMatches && !!current && !!cacheModel && this.canAttempt(episode) && this.matchesCurrent(current.profile, episode.foreground, candidate, cacheModel)
         && current.profile.proxyMode === expected.proxyMode && current.profile.proxyId === expected.proxyId
         && JSON.stringify(current.profile.openRouterModelPreferences?.[cacheModel]) === JSON.stringify(expected.openRouterModelPreferences?.[cacheModel]);
     };
@@ -402,6 +478,7 @@ export class OpenRouterCacheWarmService {
       const signal = episode.controller.signal;
       try {
         if (!(await fresh())) { receipt.cost = "0"; return; }
+        episode.attempts++;
         const response = await fetcher(COMPLETIONS, { method: "POST", redirect: "error", headers: buildHeaders(expected.apiKey ?? "", true, COMPLETIONS),
           body: bodyFor(candidate, decision.wire), signal });
         if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
@@ -428,9 +505,11 @@ export class OpenRouterCacheWarmService {
           && revised.warmUntil > episode.estimate.warmUntil && compareOpenRouterMoney(recorded.cost, decision.reservationUsd) <= 0) {
           episode.settled = sumOpenRouterMoney([episode.settled, recorded.cost]);
           episode.latestReceipt = recorded;
+          episode.capture.observation = receipt;
           episode.estimate = revised;
           episode.attempted = false;
-          this.schedule(episode);
+          if (episode.attempts >= Math.min(candidate.limitAttempts, expected.openRouterModelPreferences?.[cacheModel ?? ""]?.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS)) this.invalidate(chatId);
+          else this.schedule(episode);
           return;
         }
       }
@@ -443,13 +522,13 @@ export class OpenRouterCacheWarmService {
   }
 }
 
-/** Live receipts can prove a provider/tier echo, but not BYOK status, a native tariff/token basis, the provider breakpoint,
- * or a conservative native input bound. No live proof producer is installed: all those guard facts stay null.
- */
+/** Production admission uses observed receipt facts; absent or contradictory proof never opens a paid transport. */
 export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
-  stores: Pick<StoreContainer, "chats" | "quota">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>) {
+  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
+  options: { clock?: WarmClock; resolveFetch?: WarmDeps["resolveFetch"] } = {}) {
   return new OpenRouterCacheWarmService({
-    meter, liveFailClosed: true, resolveFetch: resolveProviderFetchForProfile,
+    meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
+    resolveFetch: options.resolveFetch ?? resolveProviderFetchForProfile,
     refresh: (model, transport, signal) => refreshOpenRouterEndpoints(endpoints, model, transport, signal),
     async resolveCurrent({ chatId, branchId }) {
       const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
