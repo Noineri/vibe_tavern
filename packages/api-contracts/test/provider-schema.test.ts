@@ -290,6 +290,15 @@ describe("OpenRouter model preferences", () => {
     expect(openRouterModelPreferencesSchema.safeParse({ model: { warmingEnabled: true, warmingLimitUsd: "0.00000000001", warmingLimitMinutes: "1" } }).success).toBe(true);
   });
 
+  it("accepts only absent, null, or integer warming attempt limits from 1 to 99", () => {
+    for (const value of [undefined, null, 1, 3, 99]) {
+      expect(openRouterModelPreferencesSchema.safeParse({ model: { warmingLimitAttempts: value } }).success).toBe(true);
+    }
+    for (const value of [0, 100, -1, 1.5, "3"]) {
+      expectReject(openRouterModelPreferencesSchema.safeParse({ model: { warmingLimitAttempts: value } }));
+    }
+  });
+
   it("does not add preferences to the sampler clipboard", () => {
     expect(samplerPresetPayloadSchema.parse({ temperature: 0.7, openRouterModelPreferences: { model: { warmingEnabled: false } } })).toEqual({ temperature: 0.7 });
   });

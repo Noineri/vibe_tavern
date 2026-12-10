@@ -55,12 +55,18 @@ function sanitizePreferenceEntry(raw: unknown): OpenRouterModelPreference | null
     entry.warmingLimitMinutes = raw.warmingLimitMinutes;
   }
 
+  if (raw.warmingLimitAttempts === null || typeof raw.warmingLimitAttempts === 'number') {
+    entry.warmingLimitAttempts = raw.warmingLimitAttempts;
+  }
+  const validAttempts = raw.warmingLimitAttempts == null || (typeof raw.warmingLimitAttempts === 'number'
+    && Number.isInteger(raw.warmingLimitAttempts) && raw.warmingLimitAttempts >= 1 && raw.warmingLimitAttempts <= 99);
+
   if (raw.warmingEnabled === false) {
     entry.warmingEnabled = false;
   } else if (
     raw.warmingEnabled === true &&
     entry.warmingLimitUsd !== undefined &&
-    entry.warmingLimitMinutes !== undefined
+    entry.warmingLimitMinutes !== undefined && validAttempts
   ) {
     // Corrupted or incomplete rows must never leave autonomous paid warming enabled.
     entry.warmingEnabled = true;

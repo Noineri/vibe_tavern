@@ -59,6 +59,9 @@ export const OPENROUTER_CACHE_TTL = {
 
 export type OpenRouterCacheTtl = typeof OPENROUTER_CACHE_TTL[keyof typeof OPENROUTER_CACHE_TTL];
 
+// Older saved preferences omit the count; their effective limit is the default.
+export const OPENROUTER_WARMING_DEFAULT_ATTEMPTS = 3;
+
 /** Absent fields leave OpenRouter behavior unchanged; null routeTag selects Auto. */
 export interface OpenRouterModelPreference {
   routeTag?: string | null;
@@ -67,6 +70,7 @@ export interface OpenRouterModelPreference {
   warmingEnabled?: boolean;
   warmingLimitUsd?: string;
   warmingLimitMinutes?: string;
+  warmingLimitAttempts?: number | null;
 }
 
 export type OpenRouterModelPreferences = Record<string, OpenRouterModelPreference>;

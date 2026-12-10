@@ -113,6 +113,7 @@ describe("ProviderStore OpenRouter preferences and key revision (ORR-12)", () =>
         warmingEnabled: true,
         warmingLimitUsd: "0.10",
         warmingLimitMinutes: "30",
+        warmingLimitAttempts: 4,
       },
       "google/gemini-2.5-pro": {
         routeTag: null,

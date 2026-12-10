@@ -103,6 +103,7 @@ export const openRouterModelPreferenceSchema = z.object({
   warmingEnabled: z.boolean().optional(),
   warmingLimitUsd: positiveDecimalString.optional(),
   warmingLimitMinutes: positiveWholeMinutes.optional(),
+  warmingLimitAttempts: z.number().int().min(1).max(99).nullable().optional(),
 }).strict().refine(
   (value) => value.warmingEnabled !== true || (value.warmingLimitUsd !== undefined && value.warmingLimitMinutes !== undefined),
   { message: "Enabling warming requires spend and time limits" },
