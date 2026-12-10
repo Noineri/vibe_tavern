@@ -113,6 +113,7 @@ function hasTime(now: number, warmUntil: number, minutes: string, allowance: Ope
 /**
  * Pure paid-admission decision; ORR-62 owns the authorized refresh, fact production, reservation, dispatch and settlement.
  * Missing verified receipt echo, billing auth scheme or billing-token basis always denies admission.
+ * Billing basis no longer gates admission (owner ruling 2026-12-10); catalogue rates remain the arithmetic basis, an approximation under BYOK.
  * A quote is not a receipt, and max_price is a second routing check, not a bound on cache tariffs, native usage or final charges.
  */
 export function decideOpenRouterWarm(input: OpenRouterWarmGuardInput): OpenRouterWarmDecision {
@@ -121,7 +122,7 @@ export function decideOpenRouterWarm(input: OpenRouterWarmGuardInput): OpenRoute
   if (!parsed.success) return deny("invalid-preference");
   const { routeTag, cache, warmingEnabled, warmingLimitUsd, warmingLimitMinutes } = parsed.data;
   if (warmingEnabled !== true || !routeTag || cache?.enabled !== true || !warmingLimitUsd || !warmingLimitMinutes) return deny("invalid-preference");
-  if (binding.connection.authKind !== PROVIDER_AUTH_KIND.apiKey || binding.billingAuthScheme !== "openrouter") return deny("unsupported-auth");
+  if (binding.connection.authKind !== PROVIDER_AUTH_KIND.apiKey || binding.billingAuthScheme === null) return deny("unsupported-auth");
   if (warmBody.transport !== COAUTHOR_TRANSPORT.chatCompletions || warmBody.cacheTtl !== OPENROUTER_CACHE_TTL.fiveMinutes
     || warmBody.maxTokens !== 1 || warmBody.outputTokensUpperBound !== 1
     || warmBody.hasReasoning !== false || warmBody.hasTools !== false || warmBody.hasMedia !== false) return deny("unsupported-body");

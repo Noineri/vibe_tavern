@@ -59,13 +59,12 @@ The warning and its countdown do not send a request to OpenRouter.
 
 **Warm the cache** is off by default.
 The **Spend limit (USD)** and **Max wait (minutes)** fields start at suggestions of `$0.10` and `30` minutes; they are not charges.
-Warming is intended to extend a confirmed sliding entry near expiry, using a paid request that does not create a chat message.
-If there is no next turn, that request would not save anything.
-The limits are for the period after the last foreground reply: each warming request would count toward the same spend limit and would not restart the wait.
-
-**This build does not send paid warming requests.**
-You can save the preference and limits, and an eligible open chat can tell Vibe Tavern it is still visible, but neither proves that a route can safely be warmed.
-Missing route, prefix, or billing evidence blocks dispatch rather than guessing.
+Warming can extend a confirmed sliding entry near expiry with a paid request that does not create a chat message.
+If there is no next turn, that request does not save anything.
+The saved spend and time limits apply to the period after the last foreground reply: each warming request counts toward the same spend limit and does not restart the wait.
+The attempt-count limit also applies to that episode; its default is 3, including when a saved count is absent.
+An eligible visible chat dispatches warming near expiry under these limits when the required route and prefix evidence is available.
+For BYOK, catalogue rates are an approximation used for the warming cost arithmetic.
 
 The switch in desktop Quota and the mobile Model sheet edits the same saved per-model preference as Provider Settings.
 Use either to turn it off without opening the provider editor; a successful OFF revokes warming for that model across tabs.

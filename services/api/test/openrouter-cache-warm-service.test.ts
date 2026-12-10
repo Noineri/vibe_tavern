@@ -115,7 +115,6 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
         reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }) } : {}),
     });
     service.bindForegroundRuns(registry);
-    service.bindAgentRuns(agentRegistry);
     return service;
   };
   const service = makeService();
@@ -271,7 +270,7 @@ test("live receipt lineage admits a proven warm without injected proof", async (
   expect(h.sends).toHaveLength(1);
 });
 
-test.each([true, null] as const)("BYOK or absent billing evidence denies before catalogue access: %s", async (isByok) => {
+test.each([true, null] as const)("BYOK or absent billing evidence admits with the remaining proof: %s", async (isByok) => {
   const h = await setup({ production: true, prove: false, limitUsd: "1" });
   h.lease();
   await h.clock.jump(1_000);
@@ -279,8 +278,8 @@ test.each([true, null] as const)("BYOK or absent billing evidence denies before 
   await h.keepVisible(1_000, 276_000);
   h.lease();
   await h.clock.jump(281_000);
-  expect(h.refreshes).toHaveLength(0);
-  expect(h.sends).toHaveLength(0);
+  expect(h.refreshes).toHaveLength(1);
+  expect(h.sends).toHaveLength(1);
 });
 
 test("route echo mismatch denies before catalogue access", async () => {
@@ -309,19 +308,38 @@ test("foreground settlement forwards per-dispatch BYOK evidence without persisti
   detach();
 });
 
-test("same-chat sidechat blocks warming until its run finishes", async () => {
+test("same-chat sidechat does not pause the warming timer or dispatch", async () => {
   const h = await setup();
   const release = Promise.withResolvers<void>();
   const run = h.agentRegistry.start("sidechat:chat", { kind: "chat", chatId: CHAT, branchId: BRANCH, agentKind: "sidechat-ooc" }, async function* () {
     await release.promise;
   }, { kind: "sidechat-ooc", title: "Sidechat" });
   await h.reachFirst();
-  expect(h.sends).toHaveLength(0);
-  expect(h.refreshes).toHaveLength(0);
+  expect(h.sends).toHaveLength(1);
+  expect(h.refreshes).toHaveLength(1);
   release.resolve();
   await run.done;
-  await h.clock.jump(280_000);
-  expect(h.sends).toHaveLength(1);
+});
+
+test("same-chat sidechat start does not abort an in-flight warm", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  h.transport(() => { sent.resolve(); return parked.promise; });
+  await h.clock.jump(275_000);
+  h.lease();
+  const warming = h.clock.jump(280_000);
+  await sent.promise;
+  const release = Promise.withResolvers<void>();
+  const run = h.agentRegistry.start("sidechat:chat", { kind: "chat", chatId: CHAT, branchId: BRANCH, agentKind: "sidechat-ooc" }, async function* () {
+    await release.promise;
+  }, { kind: "sidechat-ooc", title: "Sidechat" });
+  expect(h.sends[0]?.signal?.aborted).toBe(false);
+  parked.resolve(reply("warm-1"));
+  await warming;
+  expect(h.warmRows()[0]).toMatchObject({ generationId: "warm-1", cachePrefixIdentity: "digest" });
+  release.resolve();
+  await run.done;
 });
 
 test("another chat's agent run does not block this chat's warming", async () => {

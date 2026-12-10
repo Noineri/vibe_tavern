@@ -464,7 +464,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		endpointsMirror,
 	);
 
-	runtime.chat.bindOpenRouterWarm(openRouterWarm, runtime.experienceCopilot.agentRuns);
+	runtime.chat.bindOpenRouterWarm(openRouterWarm);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });

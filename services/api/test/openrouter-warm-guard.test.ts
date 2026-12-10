@@ -173,9 +173,10 @@ test("today's estimate, counts, fresh catalogue and API key without the paid-pat
   expect(decideOpenRouterWarm({ ...ctx, binding: { ...ctx.binding, billingAuthScheme: null },
     prefix: { ...ctx.prefix, reportedRoute: null }, route: { ...ctx.route, priceBasis: null } }).admissible).toBe(false);
   expect(decideOpenRouterWarm({ ...ctx, route: { ...ctx.route, priceBasis: null } })).toEqual(denied("unknown-price"));
-  for (const billingAuthScheme of [null, "byok"] as const) {
+  for (const billingAuthScheme of [null] as const) {
     expect(decideOpenRouterWarm({ ...ctx, binding: { ...ctx.binding, billingAuthScheme } })).toEqual(denied("unsupported-auth"));
   }
+  expect(decideOpenRouterWarm({ ...ctx, binding: { ...ctx.binding, billingAuthScheme: "byok" } }).admissible).toBe(true);
   const connection = ctx.binding.connection;
   expect(decideOpenRouterWarm({ ...ctx, binding: { ...ctx.binding, connection: { ...connection, authKind: PROVIDER_AUTH_KIND.chatgptPlan } } }))
     .toEqual(denied("unsupported-auth"));

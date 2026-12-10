@@ -137,8 +137,6 @@ export class OpenRouterCacheWarmService {
   private readonly detachSettlement: () => void;
   private readonly lineages = new Map<string, { binding: string; provider: string; tier: string; lineage: OpenRouterWarmLineage }>();
   private detachRuns?: () => void;
-  private detachAgentRuns?: () => void;
-  private agentRunRegistry?: AgentRunRegistry<AgentRunOwner>;
   private disposed = false;
 
   constructor(private readonly deps: WarmDeps) {
@@ -180,17 +178,6 @@ export class OpenRouterCacheWarmService {
     return authority(chatId).then((value) => { if (this.foreground.get(chatId) === turn) turn.authority = value; }, (error: unknown) => {
       log.tag("openrouter-warm").error("Failed to capture prompt authority: %s", error instanceof Error ? error.message : String(error));
       if (this.foreground.get(chatId) === turn) turn.authority = null;
-    });
-  }
-
-  bindAgentRuns(registry: AgentRunRegistry<AgentRunOwner>): void {
-    this.detachAgentRuns?.();
-    this.agentRunRegistry = registry;
-    this.detachAgentRuns = registry.onLifecycle(({ owner, state }) => {
-      if (this.disposed || owner.kind !== "chat" || !("agentKind" in owner)) return;
-      const episode = this.episodes.get(owner.chatId);
-      if (state === "started" && this.flights.has(owner.chatId)) this.invalidate(owner.chatId);
-      else if (episode) this.schedule(episode);
     });
   }
 
@@ -259,8 +246,6 @@ export class OpenRouterCacheWarmService {
   dispose(): void {
     this.disposed = true;
     this.detachRuns?.();
-    this.detachAgentRuns?.();
-    this.agentRunRegistry = undefined;
     this.detachCapture();
     this.detachSettlement();
     this.lineages.clear();
@@ -318,12 +303,8 @@ export class OpenRouterCacheWarmService {
     return deadline;
   }
 
-  private hasAgentRun(chatId: string): boolean {
-    return this.agentRunRegistry?.active().some(({ owner }) => owner.kind === "chat" && "agentKind" in owner && owner.chatId === chatId) ?? false;
-  }
-
   private canAttempt(episode: Episode): boolean {
-    return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId) && !this.hasAgentRun(episode.chatId)
+    return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId)
       && this.clock.now() < this.leaseDeadline(episode);
   }
 
@@ -335,7 +316,7 @@ export class OpenRouterCacheWarmService {
     const visible = lease > now;
     if (now >= expiry || (episode.leaseBound && !visible)) return this.invalidate(episode.chatId);
     episode.leaseBound ||= visible;
-    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted || this.hasAgentRun(episode.chatId) ? expiry : Math.max(now, expiry - LEAD_MS));
+    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted ? expiry : Math.max(now, expiry - LEAD_MS));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= expiry - LEAD_MS) {
@@ -371,7 +352,7 @@ export class OpenRouterCacheWarmService {
   private async attempt(episode: Episode): Promise<void> {
     const stop = () => { if (this.episodes.get(episode.chatId) === episode) this.invalidate(episode.chatId); };
     const { foreground, capture: { candidate }, controller: { signal } } = episode;
-    // Durable fail-closed invariant: without live billing/prefix proof the
+    // Durable fail-closed invariant: without live prefix proof the
     // attempt stops before catalogue I/O or transport; the guard then checks
     // route, price, budget and timing, so an unproven warm read never dispatches.
     if (this.deps.liveFailClosed) return stop();
@@ -380,7 +361,7 @@ export class OpenRouterCacheWarmService {
     const liveBound = episode.capture.lineage && openRouterSharedPrefixLowerBound(episode.capture.lineage,
       episode.latestReceipt.cacheReadTokens, episode.latestReceipt.cacheWriteTokens);
     const earlyFacts = this.facts(episode, this.clock.now());
-    if (!injectedProof && (episode.capture.observation?.isByok !== false || !liveBound || !foreground.inputTokens
+    if (!injectedProof && (!liveBound || !foreground.inputTokens
       || !(foreground.cacheWriteTokens && foreground.cacheWriteTokens > 0) || !earlyFacts?.echo
       || earlyFacts.echo.serviceTier !== candidate.serviceTier || foreground.cacheEventAt === null)) return stop();
     const before = await this.deps.resolveCurrent(episode);

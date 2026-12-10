@@ -1070,7 +1070,7 @@ Auto requests are not rewritten to adopt a pin or an explicit cache marker.
 | Endpoint | Contract |
 |----------|----------|
 | `POST /api/providers/openrouter-endpoints` | `openRouterEndpointsLookupSchema`: saved profile ID + model ID, or draft proxy policy + model ID. Looks up the fixed OpenRouter endpoint catalogue without a provider key. Returns `openRouterEndpointsStatusSchema` with lookup status, endpoint prices per token, and projected cache policy. Last-good rows may remain on error; they do not authorize a pin. |
-| `PATCH /api/providers/:providerId/openrouter-warming` | Strict `openRouterWarmingIntentSchema`: `{ model, warmingEnabled }`. Returns the saved provider record. Enabling requires valid saved spend and time limits. OFF invalidates that model's live warming scope immediately without discarding incurred charges. |
+| `PATCH /api/providers/:providerId/openrouter-warming` | Strict `openRouterWarmingIntentSchema`: `{ model, warmingEnabled }`. Returns the saved provider record. Enabling requires valid saved spend, time, and attempt-count limits (an absent count reads as the default of 3). OFF invalidates that model's live warming scope immediately without discarding incurred charges. |
 | `GET /api/providers/:providerId/quota-capability` | `ProviderQuotaCapabilityRecord` with the profile's quota kind and poll capability. |
 | `GET /api/providers/:providerId/quota` | `ProviderQuotaRecord`, the current local snapshot/config/error projection, without querying the provider. |
 | `PUT /api/providers/:providerId/quota-config` | `updateProviderQuotaConfigSchema`; saves display, poll interval and supported notification settings, returning `ProviderQuotaRecord`. Polling is managed by the server, not triggered by a Quota read. |
@@ -1080,7 +1080,7 @@ New profiles start with warming off.
 The `/key` monetary limit and a fresh reported free-model daily counter are separate facts.
 If the daily counter is missing, stale, or cannot be attributed to the current key and UTC day, `openRouterFreeAttempts` may report local attempts only; it is never used to infer OpenRouter's remaining allowance.
 Chat spend, reply receipts, and estimated cache expiry use the separate [chat Quota read](#get-apichatschatidquota).
-The runtime does not dispatch live paid warming without verified route, prefix, and billing evidence; setting the preference or renewing a lease does not establish that evidence.
+The runtime does not dispatch live paid warming without verified route, prefix, and pricing evidence; setting the preference or renewing a lease does not establish that evidence.
 
 ### Co-Author per-connection generation settings
 

@@ -86,10 +86,9 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return mutation();
 	}
 
-	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>, agentRuns?: AgentRunRegistry<AgentRunOwner>): void {
+	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>): void {
 		this.openRouterWarm = warm;
 		warm.bindForegroundRuns(this.agentRuns);
-		if (agentRuns) warm.bindAgentRuns(agentRuns);
 	}
 
 	protected override runGenerationTurn(chatId: string, branchId: string, turn: ChatGenerationTurn, signal: AbortSignal, native = false) {
