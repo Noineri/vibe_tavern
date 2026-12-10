@@ -11,6 +11,7 @@ import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../s
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
 
@@ -161,6 +162,83 @@ test("observed response settles only proven cache events through quota", async (
     ambiguousTier = "fast";
     expect((await run()).cacheEventAt).toBeNull();
   } finally { clock.mockRestore(); setOpenRouterEndpointsMirror(previous); }
+});
+
+async function observeTimedCacheFrames(frames: Array<{ at: number; data?: object; raw?: string }>) {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-frames-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  const timestamp = new Date(start).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: "chat", characterId: "character", activeBranchId: "branch", title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: "branch", chatId: "chat", label: "Branch", createdAt: timestamp }).run();
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  const settle = meter.dispatch({ sentAt: start, providerProfileId: "profile", keyRevision: "key", chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" });
+  let now = start;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const observations: import("../src/infrastructure/ai/provider-execution-types.js").OpenRouterObservation[] = [];
+  try {
+    let index = 0;
+    const encoder = new TextEncoder();
+    const source = new ReadableStream<Uint8Array>({ pull(controller) {
+      const frame = frames[index++];
+      if (!frame) return controller.close();
+      now = start + frame.at;
+      controller.enqueue(encoder.encode(frame.raw ?? `data: ${JSON.stringify(frame.data)}\n\n`));
+    } }, { highWaterMark: 0 });
+    const response = observeOpenRouterResponse(new Response(source, { headers: { "content-type": "text/event-stream" } }), observations, start,
+      { providerName: "Anthropic", tier: "default", knownProviderNames: ["Anthropic"], providerTierUnambiguous: true }, { settle },
+      { cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "anthropic" });
+    const raw = await response.text();
+    const row = requests.listByChat("chat")[0]!;
+    return { start, row, raw, observations, estimate: estimateOpenRouterCache([row], "branch", start) };
+  } finally { clock.mockRestore(); }
+}
+
+const cacheUsage = { prompt_tokens: 3000, prompt_tokens_details: { cache_write_tokens: 2048 }, cost: "0.02" };
+
+test("whitespace stream frames do not establish the write anchor", async () => {
+  const result = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " \n " } }] } },
+    { at: 35_000, data: { id: "g1", choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(result.row).toMatchObject({ generationId: "g1", firstResponseAt: result.start + 10_000, cacheEventAt: result.start + 35_000, cost: "0.02", cacheWriteTokens: 2048 });
+  expect(result.estimate?.warmUntil).toBe(new Date(result.start + 335_000).toISOString());
+});
+
+test("foreign generation route evidence cannot authorize the settled generation", async () => {
+  const result = await observeTimedCacheFrames([
+    { at: 35_000, data: { id: "g1", choices: [{ delta: { content: "Hello" } }] } },
+    { at: 60_000, data: { id: "g2", provider: "Anthropic", service_tier: "default" } },
+    { at: 70_000, data: { id: "g1", usage: cacheUsage } },
+  ]);
+  expect(result.row).toMatchObject({ generationId: "g1", provider: null, serviceTier: null, endpointTag: null, cost: "0.02", cacheWriteTokens: 2048, cacheEventAt: null });
+  expect(result.estimate).toBeNull();
+  expect(result.raw).toContain('"id":"g2"');
+});
+
+test("unidentifiable long content falls back and id-less continuation retains matching evidence", async () => {
+  const continuation = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " ".repeat(5000) } }] } },
+    { at: 35_000, data: { choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(continuation.row).toMatchObject({ generationId: "g1", cacheEventAt: continuation.start, cost: "0.02", cacheWriteTokens: 2048 });
+  expect(continuation.estimate?.warmUntil).toBe(new Date(continuation.start + 300_000).toISOString());
+  const ordinary = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " " } }] } },
+    { at: 35_000, data: { choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(ordinary.row.cacheEventAt).toBe(ordinary.start + 35_000);
+  const split = await observeTimedCacheFrames([
+    { at: 10_000, raw: 'data: {"id":"g1","choices":[{"delta":{"content":" \\u0020' },
+    { at: 35_000, raw: 'Hello"}}]}\n\n' },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(split.row).toMatchObject({ firstResponseAt: split.start + 10_000, cacheEventAt: split.start + 35_000 });
 });
 
 const originalFetch = globalThis.fetch;

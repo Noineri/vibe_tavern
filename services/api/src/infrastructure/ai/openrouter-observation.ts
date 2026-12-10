@@ -42,8 +42,10 @@ class Projection {
   private overflow = false;
   private escape = false;
   private unicode = 0;
+  private unicodeDigits = "";
   private failed = false;
   private firstContentAt: number | undefined;
+  private substantiveContentAt: number | undefined;
   constructor(private readonly onValue: (path: string, value: string, quoted: boolean, at?: number) => void) {}
   private path(): Segment[] {
     const parent = this.stack.at(-1);
@@ -72,9 +74,16 @@ class Projection {
       if (!quoted && !/^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)$/.test(this.value)) { this.failed = true; return; }
       if (this.field && !this.overflow) {
         if (quoted) {
-          try { this.onValue(this.field, JSON.parse(`"${this.value}"`) as string, true, this.firstContentAt); } catch { this.failed = true; }
+          try {
+            const decoded = JSON.parse(`"${this.value}"`) as string;
+            this.onValue(this.field, decoded, true, this.firstContentAt);
+            if (this.field === "content" && decoded.trim()) this.onValue("substantive-content", decoded, true, this.substantiveContentAt);
+          } catch { this.failed = true; }
         } else this.onValue(this.field, this.value, false);
-      } else if (this.field === "content" && this.firstContentAt !== undefined) this.onValue("content", "content", true, this.firstContentAt);
+      } else if (this.field === "content" && this.firstContentAt !== undefined) {
+        this.onValue("content", "content", true, this.firstContentAt);
+        this.onValue("content-overflow", "", true);
+      }
       this.completeValue();
     }
     this.value = "";
@@ -83,6 +92,17 @@ class Projection {
     for (let i = 0; i < text.length && !this.failed; i++) {
       const c = text[i]!;
       if (this.mode === "string") {
+        if (this.field === "content" && this.substantiveContentAt === undefined) {
+          let decoded = "";
+          if (this.unicode) {
+            this.unicodeDigits += c;
+            if (this.unicode === 1 && /^[0-9a-f]{4}$/i.test(this.unicodeDigits)) decoded = String.fromCharCode(parseInt(this.unicodeDigits, 16));
+          } else if (this.escape) {
+            if (c === "u") this.unicodeDigits = "";
+            else decoded = ({ b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" } as Record<string, string>)[c] ?? c;
+          } else if (c !== "\\" && c !== '"') decoded = c;
+          if (decoded.trim()) this.substantiveContentAt = Date.now();
+        }
         if (this.unicode) { if (!/[0-9a-f]/i.test(c)) { this.failed = true; break; } this.unicode--; }
         else if (this.escape) { if (c === "u") this.unicode = 4; else if (!'"\\/bfnrt'.includes(c)) { this.failed = true; break; } this.escape = false; }
         else if (c === "\\") this.escape = true;
@@ -120,7 +140,7 @@ class Projection {
         continue;
       }
       this.field = paths.find(([parts]) => parts.length === path.length && parts.every((part, index) => part === path[index]))?.[1] ?? "";
-      this.key = false; this.value = ""; this.overflow = false; this.escape = false; this.unicode = 0; this.firstContentAt = undefined;
+      this.key = false; this.value = ""; this.overflow = false; this.escape = false; this.unicode = 0; this.firstContentAt = undefined; this.substantiveContentAt = undefined;
       if (c === '"') this.mode = "string";
       else { this.mode = "scalar"; this.value = c; }
     }
@@ -155,6 +175,10 @@ export function observeOpenRouterResponse(
   const tiers = new Set<string>();
   const sse = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") ?? false;
   let firstStreamContentAt: number | undefined;
+  let candidateContentAt: number | undefined;
+  let candidateContentOverflow = false;
+  let timingUntrustworthy = false;
+  let mixedGenerations = false;
   const assign = (path: string, value: string, quoted: boolean, at?: number) => {
     if (path === "id" && quoted && value) candidate.generationId = value;
     else if (path === "provider" && quoted && value) candidate.provider = value;
@@ -166,14 +190,23 @@ export function observeOpenRouterResponse(
       else if (path.endsWith("cached_tokens")) candidate.cacheReadTokens = count;
       else candidate.cacheWriteTokens = count;
     } else if (path === "content" && quoted && value && candidate.firstResponseAt === undefined) candidate.firstResponseAt = at ?? Date.now();
+    else if (path === "substantive-content" && candidateContentAt === undefined) candidateContentAt = at;
+    else if (path === "content-overflow") candidateContentOverflow = true;
   };
   const publish = () => {
-    if (candidate.provider) providers.add(candidate.provider);
-    if (candidate.serviceTier) tiers.add(candidate.serviceTier === "fast" ? "priority" : candidate.serviceTier);
-    if (sse && firstStreamContentAt === undefined && candidate.firstResponseAt !== undefined) firstStreamContentAt = candidate.firstResponseAt;
+    const sameGeneration = !dispatchReceipt || !candidate.generationId || !dispatchReceipt.generationId || candidate.generationId === dispatchReceipt.generationId;
+    if (!sameGeneration) mixedGenerations = true;
+    if (sameGeneration) {
+      if (candidate.provider) providers.add(candidate.provider);
+      if (candidate.serviceTier) tiers.add(candidate.serviceTier === "fast" ? "priority" : candidate.serviceTier);
+      if (sse && firstStreamContentAt === undefined) {
+        if (candidateContentOverflow) timingUntrustworthy = true;
+        if (candidateContentAt !== undefined) firstStreamContentAt = candidateContentAt;
+      }
+    }
     if (candidate.provider && expectation?.providerName && expectation.knownProviderNames?.includes(candidate.provider)
       && candidate.provider !== expectation.providerName) candidate.pinMismatch = true;
-    if (dispatchReceipt && (!candidate.generationId || !dispatchReceipt.generationId || candidate.generationId === dispatchReceipt.generationId)) {
+    if (dispatchReceipt && sameGeneration) {
       mergeReceipt(dispatchReceipt, candidate);
     }
     if (candidate.generationId) {
@@ -192,10 +225,10 @@ export function observeOpenRouterResponse(
     settled = true;
     meter.signal?.removeEventListener("abort", settle);
     if (dispatchReceipt && Object.keys(dispatchReceipt).length > 1) {
-      const routeProven = expectation?.providerTierUnambiguous === true && providers.size === 1 && tiers.size === 1
+      const routeProven = !mixedGenerations && expectation?.providerTierUnambiguous === true && providers.size === 1 && tiers.size === 1
         && providers.has(expectation.providerName ?? "") && tiers.has(expectation.tier ?? "") && dispatchReceipt.pinMismatch !== true;
       if (cache && routeProven && ((dispatchReceipt.cacheWriteTokens ?? 0) > 0 || (dispatchReceipt.cacheReadTokens ?? 0) > 0)) {
-        dispatchReceipt.cacheEventAt = (dispatchReceipt.cacheWriteTokens ?? 0) > 0 && firstStreamContentAt !== undefined && firstStreamContentAt >= sentAt
+        dispatchReceipt.cacheEventAt = (dispatchReceipt.cacheWriteTokens ?? 0) > 0 && !timingUntrustworthy && firstStreamContentAt !== undefined && firstStreamContentAt >= sentAt
           ? firstStreamContentAt : sentAt;
       }
       meter.settle(dispatchReceipt);
@@ -213,7 +246,7 @@ export function observeOpenRouterResponse(
     if (data) projection.feed("\n");
     else if (prefix === "") {
       if (projection.finish()) publish();
-      candidate = { sentAt }; projection = new Projection(assign);
+      candidate = { sentAt }; candidateContentAt = undefined; candidateContentOverflow = false; projection = new Projection(assign);
     }
     prefix = ""; data = false;
   };
