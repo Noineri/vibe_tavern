@@ -166,7 +166,7 @@ function isStorageReconcileApplied(sqlite: Database): boolean {
   }
 }
 
-/** True when the three SU-2 columns this pass writes into all exist (a table or column missing → the DB predates migration 0149). */
+/** True when the three SU-2 columns this pass writes into all exist (a table or column missing → the DB predates the storage reconcile migration). */
 function hasReconciledColumns(sqlite: Database): boolean {
   try {
     sqlite.prepare('SELECT st_original_json FROM characters LIMIT 1').get();

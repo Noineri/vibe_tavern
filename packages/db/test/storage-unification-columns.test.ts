@@ -118,7 +118,7 @@ describe("SU-2: the storage reconcile columns exist after the real migration", (
     // Build the trimmed pre-change folder: every journal entry BEFORE this
     // unit's own migration, located by content (st_original_json names no
     // earlier migration and no later one — positional trimming would cut a
-    // newer migration instead the moment one lands, as 0150's drop did).
+    // newer migration instead the moment one lands, as SU-7's drop migration did).
     const journal = JSON.parse(
       await readFile(join(DRIZZLE_DIR, "meta", "_journal.json"), "utf8"),
     ) as JournalFile;

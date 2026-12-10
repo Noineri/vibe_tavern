@@ -9,46 +9,48 @@ import { buildJournalCutFolder, REAL_DRIZZLE_DIR } from "./migration-journal-cut
 import { RETIRED_FOLDER_COLUMNS } from "./retired-folder-columns.js";
 
 /**
- * SU-14/A_migration_numbers — the migration-order defect behind the 2026-12-10
- * renumbering.
+ * SU-14/B — the migration numbers leave this test.
  *
- * Two branches generated migrations with the same numbers: this branch carries
- * the three-column add and the retired-columns drop as 0146/0147, while the
- * owner's branch `feat/data-backup-restore` — where she plays and runs her
- * server — owns 0146–0148. The owner ruled on 2026-12-10 that THIS branch's
- * two migrations move after hers (renumbered to 0149/0150; content unchanged).
+ * Two branches grew in parallel and both generated migrations, and the
+ * numbers collided TWICE: first 0146 and 0147 landed on both branches, and
+ * after this branch's pair was renumbered behind the owner's, her branch
+ * gained a migration of its own carrying the same number as this branch's
+ * add — with a LATER `when` stamp. The owner ruled on 2026-12-10 that this
+ * branch's two migrations (the three-column add and the retired-columns
+ * drop) follow hers. Their numbers are therefore whatever the generator
+ * gives them after her migrations at a merge — they were already renumbered
+ * once, and the merge renumbers them again — which is why this test names
+ * them by NAME (the tail of their tags) and reads the journal it is given.
+ * A number or a stamp recorded here would need editing inside every
+ * half-merged tree, and a test that reads one journal cannot see the other
+ * branch's collision anyway; on a MERGED journal it can.
  *
- * The defect the ruling fixes: drizzle's migrator reads the database's single
- * high-water mark (the greatest `created_at` in `__drizzle_migrations`) and
- * applies a journal entry only when its `when` is strictly later. This
- * branch's two entries carried OLDER stamps than the owner's last migration,
- * so on a database that stands at her branch the migrator skips both: the
- * additive repair pass re-adds the three columns by itself, and the thirteen
- * retired columns stay forever.
+ * The migrator's rule that makes the order load-bearing: drizzle applies a
+ * journal entry only when its `when` is later than the database's
+ * high-water mark — the greatest `created_at` in `__drizzle_migrations`. An
+ * entry of another branch newer than these two would silently skip both.
  *
- * The test stands on a database built at `0145_certain_bushwacker` (the
- * schema before this branch's two migrations) whose watermark is the owner
- * branch's last stamp — exactly the shape her database has — and pins that a
- * reopen through the real migrations folder applies and stamps BOTH
- * migrations.
+ * The three parts pin: (A) the journal carries exactly one add and one drop
+ * by tag tail, as its last two entries, each stamped after EVERY other
+ * entry — that is the check that catches a collision on a merged journal;
+ * (B) the folder agrees with the journal (every entry has its .sql and its
+ * snapshot, and no orphan files); (C) the capability — a database built at
+ * the journal entry right before the add, through the real journal cut,
+ * then reopened through the REAL migrations folder, gains the three
+ * columns, loses the thirteen retired ones, and stamps both migrations
+ * exactly once at their journal whens.
  *
  * Real path per the testing skill: the override folder is the journal cut;
- * the reopen passes the REAL migrations folder on the same file, so migrate()
- * decides exactly the way a user's upgrade does. The template (:memory:
- * clone) is never consulted for either open.
+ * the reopen passes the REAL migrations folder on the same file, so
+ * migrate() decides exactly the way a user's upgrade does. The template
+ * (:memory: clone) is never consulted for either open.
  */
 
-/**
- * The `when` of `0148_fluffy_devos` on `feat/data-backup-restore` — the
- * owner branch's last migration, recorded on the day of the owner's ruling
- * (2026-12-10). A database that stands at that branch carries this as its
- * watermark; both of this branch's migrations must stamp strictly above it
- * to ever run there.
- */
-const OWNER_BRANCH_LAST_STAMP = 1_796_776_653_486;
+/** The add migration's tag tail: the three-column add (SU-2). */
+const ADD_TAG_TAIL = "_youthful_white_tiger";
 
-/** The journal cut tag: the schema before this branch's two migrations. */
-const CUT_TAG = "0145_certain_bushwacker";
+/** The drop migration's tag tail: the retired-columns drop (SU-7). */
+const DROP_TAG_TAIL = "_confused_deathstrike";
 
 /** The three columns the add migration brings in (SU-2's reconcile targets). */
 const ADDED_COLUMNS: Array<{ table: string; column: string }> = [
@@ -83,10 +85,13 @@ function columnNames(sqlite: Database, table: string): string[] {
   return (sqlite.query(`PRAGMA table_info('${table}')`).all() as ColumnInfo[]).map((c) => c.name);
 }
 
-describe("SU-14/A: both of this branch's migrations apply above the owner branch's watermark", () => {
+describe("SU-14/B: both of this branch's migrations apply above every other journal entry", () => {
   let root = "";
   /** The REAL journal, read as a file — parts A and B pin its shape. */
   let journal: JournalFile;
+  /** The add and the drop, found by tag tail (never by number). */
+  let add: JournalEntry;
+  let drop: JournalEntry;
   /** The database reopened through the REAL migrations folder (part C). */
   let reopened: AppDb;
 
@@ -96,19 +101,46 @@ describe("SU-14/A: both of this branch's migrations apply above the owner branch
     // Part A/B input: the committed journal, as a file, from the real folder.
     journal = JSON.parse(await readFile(join(REAL_DRIZZLE_DIR, "meta", "_journal.json"), "utf8")) as JournalFile;
 
-    // Part C: a database at the schema BEFORE this branch's two migrations,
-    // then the one row that says "the owner branch's three migrations were
-    // applied here" — only the watermark matters, not their tables. Checkpoint
-    // and close, then reopen the same file through the REAL folder so
-    // migrate() sees the watermark her database has.
-    const cutFolder = await buildJournalCutFolder(CUT_TAG);
-    const dbPath = join(root, "owner-watermark.db");
+    // The pair, by NAME — the tail of the tags, never the number.
+    const addIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
+    const dropIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
+    if (addIdx < 0 || dropIdx < 0) {
+      throw new Error(
+        `journal has no ${ADD_TAG_TAIL} / ${DROP_TAG_TAIL} pair — this test locates the two migrations by these tag tails`,
+      );
+    }
+    add = journal.entries[addIdx];
+    drop = journal.entries[dropIdx];
+
+    // Part C: a database at the journal entry right BEFORE the add — its tag
+    // is read from the journal at run time, so the cut follows a merge without
+    // an edit here (it is the owner's last migration once the branches are
+    // merged). No synthetic watermark
+    // row: the database's own last stamp is that entry's, and the migrator
+    // must still apply both migrations above it. Checkpoint and close, then
+    // reopen the same file through the REAL folder so migrate() decides the
+    // way a user's upgrade does.
+    if (addIdx < 1) {
+      throw new Error("the add entry has no predecessor — nothing to cut the journal at");
+    }
+    const cutFolder = await buildJournalCutFolder(journal.entries[addIdx - 1].tag);
+    const dbPath = join(root, "staged.db");
     const staged = await createDb(dbPath, cutFolder);
     const stagedSqlite = staged.$client;
-    stagedSqlite.run("INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)", [
-      "owner-branch-0148",
-      OWNER_BRANCH_LAST_STAMP,
-    ]);
+
+    // Fixture guard, while the staged database is still open: it must still
+    // NEED these migrations — the thirteen retired columns present, the
+    // three added ones absent — or everything below would prove nothing.
+    for (const [table, dropped] of Object.entries(RETIRED_FOLDER_COLUMNS)) {
+      const columns = columnNames(stagedSqlite, table);
+      for (const column of dropped) {
+        expect(columns, `${table}.${column} exists before the drop`).toContain(column);
+      }
+    }
+    for (const { table, column } of ADDED_COLUMNS) {
+      expect(columnNames(stagedSqlite, table), `${table}.${column} absent before the add`).not.toContain(column);
+    }
+
     stagedSqlite.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     stagedSqlite.close();
 
@@ -123,21 +155,24 @@ describe("SU-14/A: both of this branch's migrations apply above the owner branch
 
   // ─── Part A — the journal, as a file ────────────────────────────────────
 
-  test("the journal's last two entries are the renumbered pair, stamped after the owner branch's last", () => {
+  test("exactly one add and one drop, as the last two entries, stamped after every other entry", () => {
     const entries = journal.entries;
-    const add = entries[entries.length - 2];
-    const drop = entries[entries.length - 1];
-    expect(add.idx).toBe(149);
-    expect(add.tag).toBe("0149_youthful_white_tiger");
-    expect(drop.idx).toBe(150);
-    expect(drop.tag).toBe("0150_confused_deathstrike");
-    expect(add.when).toBeGreaterThan(OWNER_BRANCH_LAST_STAMP);
-    expect(drop.when).toBeGreaterThan(OWNER_BRANCH_LAST_STAMP);
-    expect(drop.when).toBeGreaterThan(add.when);
+    const adds = entries.filter((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
+    const drops = entries.filter((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
+    expect(adds.length, "exactly one *_youthful_white_tiger entry (the add)").toBe(1);
+    expect(drops.length, "exactly one *_confused_deathstrike entry (the drop)").toBe(1);
+    expect(entries[entries.length - 2], "the add is the journal's second-to-last entry").toBe(add);
+    expect(entries[entries.length - 1], "the drop is the journal's last entry").toBe(drop);
+    const newestOther = Math.max(
+      ...entries.filter((entry) => entry !== add && entry !== drop).map((entry) => entry.when),
+    );
+    expect(add.when, "the add is newer than every other journal entry").toBeGreaterThan(newestOther);
+    expect(drop.when, "the drop is newer than every other journal entry").toBeGreaterThan(newestOther);
+    expect(drop.when, "the drop stamps after the add").toBeGreaterThan(add.when);
   });
 
   // ─── Part B — the folder agrees with the journal ─────────────────────────
-  // Green before AND after the renumber: the guard against a half-done rename
+  // Green before and after any renumbering: the guard against a half-done rename
   // (an old file left behind, a journal pointing at a missing file).
 
   test("every journal entry has its .sql and its snapshot; every file belongs to an entry", async () => {
@@ -185,9 +220,7 @@ describe("SU-14/A: both of this branch's migrations apply above the owner branch
 
   test("both migrations are stamped exactly once, at their journal whens", () => {
     const sqlite = reopened.$client;
-    const lastTwo = journal.entries.slice(-2);
-    expect(lastTwo.length).toBe(2);
-    for (const entry of lastTwo) {
+    for (const entry of [add, drop]) {
       const rows = sqlite.query("SELECT id FROM __drizzle_migrations WHERE created_at = ?").all(entry.when);
       expect(rows.length, `exactly one stamp at ${entry.tag}'s journal when`).toBe(1);
     }

@@ -252,7 +252,7 @@ Editor tabs (`listByScope`) read links for character/persona scopes too, so a sc
 ### Storage: the database row only
 
 A script lives only in its `scripts` row — the `code` column is the single copy of the source, never written to disk.
-The storage unification ended the former mirror write (every script used to be re-written as a canonical JSON file under `data/scripts/`): the store no longer writes text files, the `has_file_on_disk` / `content_hash` tracking columns are dropped (migration 0150), and the retired mirror files were moved untouched to `data/backups/pre-unification-<date>/` by the one-shot file-move pass.
+The storage unification ended the former mirror write (every script used to be re-written as a canonical JSON file under `data/scripts/`): the store no longer writes text files, the `has_file_on_disk` / `content_hash` tracking columns are dropped (SU-7's drop migration), and the retired mirror files were moved untouched to `data/backups/pre-unification-<date>/` by the one-shot file-move pass.
 Files stay on the import/export path only: the `{ code, script }` JSON shape is an import format, not storage.
 
 ### Per-chat state round-trip

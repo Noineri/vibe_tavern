@@ -1,5 +1,5 @@
 // Test support: the seven tables that carried the retired folder-tracking
-// columns, with the thirteen columns SU-7's drop migration (0150) removed —
+// columns, with the thirteen columns SU-7's drop migration removed —
 // one data source for every test that seeds or proves that drop.
 //
 // Readers: storage-unification-drop.test.ts (pre-drop seeding, kept-column
