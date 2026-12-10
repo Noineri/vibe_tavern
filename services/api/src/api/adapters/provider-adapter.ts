@@ -81,9 +81,11 @@ function attachOpenRouterCachePolicies(modelId: string, status: OpenRouterEndpoi
       catalog: {
         modelId: status.snapshot.catalog.modelId,
         endpoints: status.snapshot.catalog.endpoints.map((endpoint) => {
-          const policy = deriveOpenRouterCachePolicy({ model: modelId, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
+          const { replayReadBenefit: _replayReadBenefit, ...policy } = deriveOpenRouterCachePolicy({ model: modelId, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
+          const { pricingOverrides: _reservationOverrides, pricing: { internal_reasoning: _reservationReasoning, ...pricing }, ...publicEndpoint } = endpoint;
           return {
-            ...endpoint,
+            ...publicEndpoint,
+            pricing,
             cachePolicy: policy.kind === "explicit" ? { ...policy, ttls: [...policy.ttls] } : policy,
           };
         }),

@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import { estimateOpenRouterCache } from "../src/domain/chat/openrouter-cache-state.js";
 import { decideOpenRouterWarm, type OpenRouterWarmDecision, type OpenRouterWarmGuardInput } from "../src/domain/chat/openrouter-warm-guard.js";
+import { decideOpenRouterReplay, type OpenRouterReplayAdmissionInput } from "../src/domain/chat/openrouter-replay-admission.js";
 import { deriveOpenRouterCachePolicy } from "../src/domain/providers/openrouter-cache-policy.js";
-import { OPENROUTER_ENDPOINTS_REFRESH } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { OPENROUTER_ENDPOINTS_REFRESH, type OpenRouterEndpointsRefresh } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 
 const now = Date.parse("2026-12-09T12:04:30.000Z");
@@ -220,4 +221,79 @@ test("uses the original foreground completion and requires time for a read befor
   for (const preference of [{ ...binding.preference, warmingEnabled: false }, { ...binding.preference, warmingLimitMinutes: "1.5" }, { ...binding.preference, warmingLimitUsd: undefined }]) {
     expect(decideOpenRouterWarm({ ...ctx, binding: { ...binding, preference } })).toEqual(denied("invalid-preference"));
   }
+});
+
+test("sliding admission uses optional canonical caps, not older saved placeholders", () => {
+  const ctx = input();
+  const preference = { ...ctx.binding.preference, warmingLimitUsd: undefined, warmingCaps: { usd: null, attempts: null } };
+  expect(decideOpenRouterWarm({ ...ctx, binding: { ...ctx.binding, preference } }).admissible).toBe(true);
+  expect(decideOpenRouterWarm({ ...ctx, allowance: { ...ctx.allowance, attemptsUsed: 2 }, binding: { ...ctx.binding,
+    preference: { ...preference, warmingCaps: { usd: null, attempts: 2 } } } })).toEqual(denied("attempt-limit"));
+});
+
+const carbonRates = { prompt: "0.000002", completion: "0.00001", internal_reasoning: "0.00001", input_cache_read: "0.0000001", input_cache_write: "0.0000001875" };
+
+function replayInput(pricing: object = carbonRates, model = "google/gemini-4-carbon", tag = "google-ai-studio/flex", serviceTier: "default" | "flex" = "flex"): OpenRouterReplayAdmissionInput {
+  const providerName = serviceTier === "flex" ? "Google AI Studio" : "OpenAI";
+  const catalog = parseOpenRouterEndpoints({ data: { id: model, endpoints: [{ tag, provider_name: providerName, service_tier: serviceTier === "default" ? null : serviceTier,
+    supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"], pricing }] } });
+  const { chatId, branchId, providerProfileId, keyRevision, connection } = input().binding;
+  const requestId = "matched-foreground";
+  const refresh: OpenRouterEndpointsRefresh = { [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
+    snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } };
+  return {
+    now, binding: { chatId, branchId, providerProfileId, keyRevision, model, connection: { ...connection, authKind: PROVIDER_AUTH_KIND.apiKey },
+      preference: { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } } },
+    capture: { replayIdentity: "replay", providerProfileId, keyRevision, model, routeTag: tag, serviceTier, messagesBytes: '[{"role":"user","content":"text"}]',
+      settings: { model, reasoning: { effort: "low" } } },
+    captureRequestId: requestId,
+    foreground: { requestId, chatId, branchId, providerProfileId, keyRevision, generationId: "upstream", purpose: "chat", cost: "0.01", inputTokens: 5000,
+      provider: providerName, serviceTier, endpointTag: null, pinMismatch: null },
+    route: { pricesFreshSince: now - 1, refresh },
+    allowance: { foregroundCompletedAt: now - 270_000, requestTimeUpperBoundMs: 120_000, attemptsUsed: 0,
+      settledWarmChargesUsd: "0", outstandingReservationsUsd: "0", keySpendLimit: null },
+  };
+}
+
+test("first Carbon Flex replay needs no TTL, prior cache hit, write, or request fee", () => {
+  const ctx = replayInput();
+  expect(decideOpenRouterReplay(ctx)).toEqual({ admissible: true, reservationUsd: "0.0110975", inputTokensUpperBound: 5000, outputTokensUpperBound: 16,
+    wire: { model: ctx.binding.model, service_tier: "flex", provider: { only: ["google-ai-studio/flex"], allow_fallbacks: false } } });
+  const byok = { ...ctx.foreground, isByok: true, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  expect(decideOpenRouterReplay({ ...ctx, foreground: byok }).admissible).toBe(true);
+  expect(decideOpenRouterReplay(replayInput({ ...carbonRates, input_cache_write: undefined }))).toMatchObject({ admissible: true, reservationUsd: "0.01016" });
+  expect(decideOpenRouterReplay(replayInput({ ...carbonRates, input_cache_read: "0" })).admissible).toBe(true);
+  expect(decideOpenRouterReplay(replayInput({ ...carbonRates, request: "0.00003", internal_reasoning: "0.00002" }))).toMatchObject({ reservationUsd: "0.0112875" });
+  expect(decideOpenRouterReplay({ ...ctx, capture: { ...ctx.capture, settings: { model: ctx.binding.model, reasoning: { max_tokens: 32 } } } }))
+    .toMatchObject({ outputTokensUpperBound: 48, reservationUsd: "0.0114175" });
+});
+
+test("replay includes applicable conditional rates on a non-Google route", () => {
+  const base = replayInput({ prompt: "0.000005", completion: "0.00003", input_cache_read: "0.0000005", input_cache_write: "0.00000625",
+    overrides: [{ min_prompt_tokens: 272000, prompt: "0.00001", completion: "0.000045", input_cache_write: "0.0000125" }] }, "openai/gpt-5.6", "openai", "default");
+  expect(decideOpenRouterReplay(base)).toMatchObject({ admissible: true, reservationUsd: "0.05673" });
+  expect(decideOpenRouterReplay({ ...base, foreground: { ...base.foreground, inputTokens: 280_000 } })).toMatchObject({ admissible: true, reservationUsd: "6.30072" });
+});
+
+test("replay enforces time and the key limit even with blank local caps", () => {
+  const ctx = replayInput();
+  const setCaps = (usd: string | null, attempts: number | null) => ({ ...ctx.binding, preference: { ...ctx.binding.preference, warmingCaps: { usd, attempts } } });
+  expect(decideOpenRouterReplay({ ...ctx, binding: setCaps("0.0110974999999999", null) })).toEqual({ admissible: false, reason: "spend-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, binding: setCaps("0.0110975", null) }).admissible).toBe(true);
+  expect(decideOpenRouterReplay({ ...ctx, binding: setCaps(null, 1), allowance: { ...ctx.allowance, attemptsUsed: 1 } })).toEqual({ admissible: false, reason: "attempt-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, attemptsUsed: 99 } }).admissible).toBe(true);
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, requestTimeUpperBoundMs: 1_800_000 } })).toEqual({ admissible: false, reason: "time-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, keySpendLimit: { state: "limited", remainingUsd: "0", limitUsd: "1", reset: null } } })).toEqual({ admissible: false, reason: "key-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, settledWarmChargesUsd: null } })).toEqual({ admissible: false, reason: "unknown-spend" });
+});
+
+test("replay refuses stale prices, incomplete or mismatched bindings and receipts", () => {
+  const ctx = replayInput();
+  expect(decideOpenRouterReplay({ ...ctx, route: { ...ctx.route, pricesFreshSince: now + 1 } })).toEqual({ admissible: false, reason: "unverified-route" });
+  expect(decideOpenRouterReplay({ ...ctx, captureRequestId: "former" })).toEqual({ admissible: false, reason: "unmatched-replay" });
+  for (const patch of [{ branchId: "old" }, { serviceTier: "default" }, { provider: null }, { endpointTag: "google-ai-studio" }, { keyRevision: "rotated" }, { generationId: null }]) {
+    expect(decideOpenRouterReplay({ ...ctx, foreground: { ...ctx.foreground, ...patch } })).toEqual({ admissible: false, reason: "unmatched-replay" });
+  }
+  expect(decideOpenRouterReplay({ ...ctx, foreground: { ...ctx.foreground, inputTokens: null } })).toEqual({ admissible: false, reason: "unbounded-input" });
+  expect(decideOpenRouterReplay(replayInput({ ...carbonRates, completion: undefined }))).toEqual({ admissible: false, reason: "unknown-price" });
 });

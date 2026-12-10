@@ -39,3 +39,16 @@ test("decimal operations are exact and malformed prices fail closed", () => {
     expect(() => parseOpenRouterEndpoints({ data: { id: "a/b", endpoints: [{ ...endpoint("a", null), pricing: { prompt: value } }] } })).toThrow();
   }
 });
+
+test("keeps reservation rates and conditional pricing without inventing a flat fee", () => {
+  const raw = { ...endpoint("google-ai-studio/flex", "flex"), pricing: {
+    prompt: "0.000002", completion: "0.00001", internal_reasoning: "0.00001000", discount: 0,
+    input_cache_read: "0.0000001", input_cache_write: "0.0000001875",
+    overrides: [{ min_prompt_tokens: 10000, completion: "0.0000120", image: "0.0001" }],
+  } };
+  const parse = (row: unknown) => parseOpenRouterEndpoints({ data: { id: "google/gemini-4-carbon", endpoints: [row] } }).endpoints[0];
+  expect(parse(raw)?.pricing.internal_reasoning).toBe("0.00001");
+  expect(parse(raw)?.pricing).not.toHaveProperty("request");
+  expect(parse(raw)?.pricingOverrides).toEqual([{ minPromptTokens: 10000, pricing: { completion: "0.000012" } }]);
+  expect(() => parse({ ...raw, pricing: { ...raw.pricing, internal_reasoning: "unknown" } })).toThrow();
+});
