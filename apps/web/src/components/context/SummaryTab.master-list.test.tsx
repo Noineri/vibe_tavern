@@ -109,7 +109,6 @@ const harnessProps = {
   autoSummaryConfig: undefined,
   onSummarize: async () => "",
   onSaveSummary: async () => "",
-  onFetchModelsForProfile: async () => [],
 };
 
 function Harness({ detail = false }: { detail?: boolean }) {

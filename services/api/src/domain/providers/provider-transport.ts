@@ -30,6 +30,17 @@ export const TOKENIZE_TIMEOUT_MS = 10_000;
 // Transport types
 // ---------------------------------------------------------------------------
 
+export const OPENROUTER_PIN_UNAVAILABLE_ERROR = "OpenRouter pin unavailable; refresh, reselect, or use Auto.";
+export const OPENROUTER_PIN_CATALOG_NOT_READY_ERROR = "OpenRouter pin unavailable; endpoint catalogue is not ready.";
+export const OPENROUTER_SERVICE_TIERS_WIRE = ["default", "flex", "priority", "ultrafast"] as const;
+export type OpenRouterServiceTierWire = typeof OPENROUTER_SERVICE_TIERS_WIRE[number];
+
+export interface OpenRouterPinWire {
+	model: string;
+	provider: { only: [string]; allow_fallbacks: false };
+	service_tier: OpenRouterServiceTierWire;
+}
+
 export interface ProviderConnectionInput {
 	apiKey: string;
 	baseUrl: string;
@@ -37,6 +48,8 @@ export interface ProviderConnectionInput {
 	/** Optional proxy-aware fetch resolved from the profile's proxy policy.
 	 *  Omitted/undefined → the adapter uses the global fetch (direct). */
 	fetch?: ProviderFetch;
+	/** Optional resolved OpenRouter route pin injected by trusted saved-profile callers. */
+	openRouterPin?: OpenRouterPinWire;
 	maxTokens?: number | null;
 	temperature?: number | null;
 	topP?: number | null;
@@ -146,6 +159,37 @@ export function isOpenRouterEndpoint(endpoint: string): boolean {
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
 	const host = parsed.hostname.toLowerCase();
 	return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+}
+
+/** True when `endpoint` resolves to the official HTTPS OpenRouter `/api/v1` API root. */
+export function isOfficialOpenRouterApiBaseUrl(endpoint: string): boolean {
+	const url = tryParseUrl(normalizeOpenAiCompatibleBaseUrl(endpoint));
+	return isOpenRouterEndpoint(endpoint)
+		&& !!url
+		&& url.protocol === "https:"
+		&& url.hostname === "openrouter.ai"
+		&& !url.port
+		&& !url.username
+		&& !url.password
+		&& !url.search
+		&& !url.hash
+		&& url.pathname === "/api/v1";
+}
+
+/** Validates an OpenRouter pin wire object against the target base URL and model. */
+export function isValidOpenRouterPinWireForRequest(
+	baseUrl: string,
+	model: string,
+	pin: OpenRouterPinWire,
+): boolean {
+	return isOfficialOpenRouterApiBaseUrl(baseUrl)
+		&& pin.model === model
+		&& Array.isArray(pin.provider?.only)
+		&& pin.provider.only.length === 1
+		&& typeof pin.provider.only[0] === "string"
+		&& pin.provider.only[0].length > 0
+		&& pin.provider.allow_fallbacks === false
+		&& OPENROUTER_SERVICE_TIERS_WIRE.includes(pin.service_tier);
 }
 
 /** Return a fresh copy of OpenRouter attribution headers when `endpoint` targets

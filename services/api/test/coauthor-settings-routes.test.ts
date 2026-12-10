@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createProviderRoutes } from "../src/api/routes/provider.js";
 import type { ProviderRuntimeApi } from "../src/api/contract/runtime-api.js";
 import type { CoauthorConnectionSettingsRecord } from "@vibe-tavern/api-contracts";
+import { CHATGPT_PLAN_ENDPOINT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND } from "@vibe-tavern/domain";
 import { ProviderAdapter } from "../src/api/adapters/provider-adapter.js";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { CoauthorConnectionSettingsStore, ProviderStore, ProxyStore, createDb } from "@vibe-tavern/db";
@@ -159,11 +160,12 @@ describe("provider coauthor-settings via the real adapter", () => {
     const providers = new ProviderStore(db);
     const proxies = new ProxyStore(db);
     const adapter = new ProviderAdapter(
-      strictTestDouble<StoreContainer>({ coauthorSettings: new CoauthorConnectionSettingsStore(db) }, "ProviderAdapter stores (coauthor settings)"),
+      strictTestDouble<StoreContainer>({ providers, coauthorSettings: new CoauthorConnectionSettingsStore(db) }, "ProviderAdapter stores (coauthor settings)"),
       createProviderProfileService(providers, proxies),
     );
 
     for (const attempt of [
+      () => adapter.reorderCoauthorProviderProfiles([{ id: "prov_ghost", sortOrder: 0 }]),
       () => adapter.getCoauthorConnectionSettings("prov_ghost"),
       () => adapter.upsertCoauthorConnectionSettings("prov_ghost", {
         modelName: null,
@@ -180,18 +182,18 @@ describe("provider coauthor-settings via the real adapter", () => {
     }
   });
 
-  test("full stack round-trip: create profile → GET null → PUT → GET stored set", async () => {
+  test.each([
+    { name: "ZAI", providerPreset: "zai", endpoint: "https://api.z.ai/api/paas/v4", apiKey: "sk-test", defaultModel: "glm-4.7" },
+    { name: "Detached plan", providerPreset: "openai", endpoint: CHATGPT_PLAN_ENDPOINT, apiKey: null, defaultModel: "gpt-5.2",
+      coauthorTransport: COAUTHOR_TRANSPORT.responses, streamResponse: true,
+      authorization: { authKind: PROVIDER_AUTH_KIND.chatgptPlan, planBinding: { kind: PROVIDER_PLAN_BINDING_KIND.local, accountId: "absent_account" } } },
+  ])("round-trips Co-Author settings without opening the provider transport ($name)", async (fixture) => {
     const db = await createDb(":memory:");
     const providers = new ProviderStore(db);
     const proxies = new ProxyStore(db);
-    const profile = await providers.create({
-      name: "ZAI",
-      providerPreset: "zai",
-      endpoint: "https://api.z.ai/api/paas/v4",
-      apiKey: "sk-test",
-    });
+    const profile = await providers.create(fixture);
     const adapter = new ProviderAdapter(
-      strictTestDouble<StoreContainer>({ coauthorSettings: new CoauthorConnectionSettingsStore(db) }, "ProviderAdapter stores (coauthor settings)"),
+      strictTestDouble<StoreContainer>({ providers, coauthorSettings: new CoauthorConnectionSettingsStore(db) }, "ProviderAdapter stores (coauthor settings)"),
       createProviderProfileService(providers, proxies),
     );
     const app = createProviderRoutes(adapter);
@@ -202,23 +204,29 @@ describe("provider coauthor-settings via the real adapter", () => {
     expect(before.status).toBe(200);
     expect(await before.json()).toBeNull();
 
+    const settings = { maxTokens: 15_000, contextBudget: 1_048_576, pinContextBudget: true, temperature: 0.9, streamResponse: false };
     const put = await app.request(url, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        modelName: "glm-4.7",
-        settings: { maxTokens: 15_000, contextBudget: 1_048_576, pinContextBudget: true, temperature: 0.9 },
-      }),
+      body: JSON.stringify({ modelName: fixture.defaultModel, settings }),
     });
     expect(put.status).toBe(200);
     const saved = await put.json();
     expect(saved.providerProfileId).toBe(profile.id);
-    expect(saved.modelName).toBe("glm-4.7");
+    expect(saved.modelName).toBe(fixture.defaultModel);
 
+    const reorder = await app.request("/api/providers/coauthor-order", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates: [{ id: profile.id, sortOrder: 7 }] }),
+    });
+    expect(reorder.status).toBe(200);
     const after = await app.request(url);
     expect(after.status).toBe(200);
     const stored = await after.json();
-    expect(stored.modelName).toBe("glm-4.7");
-    expect(stored.settings).toEqual({ maxTokens: 15_000, contextBudget: 1_048_576, pinContextBudget: true, temperature: 0.9 });
+    expect(stored.modelName).toBe(fixture.defaultModel);
+    expect(stored.settings).toEqual(settings);
+    expect(stored.sortOrder).toBe(7);
+    expect((await providers.getById(profile.id))?.streamResponse).toBe(profile.streamResponse);
   });
 });

@@ -209,13 +209,17 @@ export {
   testChatProfileSchema,
   tokenizeSchema,
   modelSettingsOverlaySchema,
+  openRouterModelPreferenceSchema,
+  openRouterModelPreferencesSchema,
+  openRouterWarmingIntentSchema,
+  chatOpenRouterWarmingLeaseSchema,
   samplerPresetPayloadSchema,
   coauthorGenerationSettingsSchema,
   upsertCoauthorConnectionSettingsSchema,
   reorderProviderProfilesSchema,
   reorderCoauthorProviderProfilesSchema,
 } from "./provider-schema.js";
-export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue } from "./provider-schema.js";
+export type { CoauthorGenerationSettingsValue, UpsertCoauthorConnectionSettingsValue, ChatOpenRouterWarmingLease } from "./provider-schema.js";
 export {
   modelCatalogErrorSchema, modelCatalogStatusSchema,
   modelCatalogRefreshRequestSchema, modelCatalogRefreshResponseSchema, modelOracleNoticeSchema,
@@ -302,6 +306,8 @@ export {
   createChatSummarySchema,
   updateChatSummarySchema,
   generateChatSummarySchema,
+  estimateChatSummaryBudgetSchema,
+  chatSummaryBudgetSchema,
   manualSummaryRunStateSchema,
   manualSummaryStopResponseSchema,
   reorderChatSummariesSchema,
@@ -309,7 +315,7 @@ export {
   summarizeChatSchema,
   saveChatSummarySchema,
 } from "./summarize-schema.js";
-export type { ManualSummaryRunState, ManualSummaryStopResponse } from "./summarize-schema.js";
+export type { ChatSummaryBudget, EstimateChatSummaryBudgetInput, ManualSummaryRunState, ManualSummaryStopResponse } from "./summarize-schema.js";
 
 export {
   insightsConfigSchema,
@@ -727,6 +733,20 @@ export {
   noneProviderQuotaConfigSchema,
   providerQuotaConfigSchema,
   updateProviderQuotaConfigSchema,
+  utcDaySchema,
+  openRouterNonNegativeUsdSchema,
+  openRouterLocalFreeAttemptsSchema,
+  chatOpenRouterSpendSummarySchema,
+  chatOpenRouterLastReplySchema,
+  chatOpenRouterQuotaQuerySchema,
+  chatOpenRouterQuotaRecordSchema,
+} from "./provider-quota-schema.js";
+export type {
+  OpenRouterLocalFreeAttempts,
+  ChatOpenRouterSpendSummary,
+  ChatOpenRouterLastReply,
+  ChatOpenRouterQuotaQuery,
+  ChatOpenRouterQuotaRecord,
 } from "./provider-quota-schema.js";
 export { MAX_USER_THEME_BYTES, USER_THEME_SLUG_PATTERN, userThemeSlugSchema, uploadUserThemeSchema, userThemeSummarySchema, userThemeSchema } from "./user-theme-schema.js";
 export type { UploadUserTheme, UserThemeSummary, UserTheme } from "./user-theme-schema.js";
@@ -759,3 +779,5 @@ export {
   imageDescriptionSelectionSchema,
   imageDescriptionSettingSchema,
 } from "./image-description-settings-schema.js";
+
+export { openRouterEndpointsLookupSchema, openRouterEndpointSchema, openRouterEndpointsStatusSchema, type OpenRouterEndpointsLookup, type OpenRouterEndpointsStatusDto } from "./provider-schema.js";

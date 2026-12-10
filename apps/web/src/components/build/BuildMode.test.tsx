@@ -17,6 +17,7 @@
 import { afterAll, describe, expect, it, mock } from "bun:test";
 import type { ChatId } from "@vibe-tavern/domain";
 import { brandId } from "@vibe-tavern/domain";
+import { registerBuildPanel } from "../../lib/build-panel-registry.js";
 import { wireChat, wireCharacter } from "../../../test/wire-fixtures.js";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
@@ -100,5 +101,34 @@ describe("BuildMode desktop panel surface (CNR-8j)", () => {
 		// The panel body scrolls inside the lane (the max-w wrapper preserved).
 		expect(lane.textContent).toContain("trace_no_active");
 		expect(lane.querySelector(".mx-auto.max-w-4xl")).not.toBeNull();
+	});
+
+	it("clips the full-bleed host without adding a scroll owner", () => {
+		const panelId = "test-full-bleed";
+		const unregister = registerBuildPanel({
+			id: panelId,
+			icon: null,
+			labelKey: "sidebar_build_experience",
+			fullBleed: true,
+			render: () => <section aria-label="Full-bleed panel" />,
+		});
+		const previousTab = useCharacterStore.getState().buildTab;
+		let unmount = noop;
+		try {
+			useCharacterStore.setState({ buildTab: panelId });
+			const view = render(<BuildMode />);
+			unmount = view.unmount;
+			const host = view.getByRole("region", { name: "Full-bleed panel" }).parentElement;
+			if (!host) throw new Error("full-bleed panel host missing");
+			expect(host.classList.contains("overflow-y-auto")).toBe(false);
+			expect(host.classList.contains("overflow-hidden")).toBe(true);
+			expect(host.classList.contains("min-h-0")).toBe(true);
+			expect(host.classList.contains("flex")).toBe(true);
+			expect(view.container.querySelector("[data-scroll-viewport]")).toBeNull();
+		} finally {
+			unmount();
+			unregister();
+			useCharacterStore.setState({ buildTab: previousTab });
+		}
 	});
 });

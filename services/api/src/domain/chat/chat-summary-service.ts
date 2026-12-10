@@ -1,4 +1,4 @@
-import { brandId, PROVIDER_AUTH_KIND, type Attachment, type ChatId, type EventBus, type ProviderPlanBinding, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { brandId, PROVIDER_AUTH_KIND, type Attachment, type ChatBranchId, type ChatId, type EventBus, type ProviderPlanBinding, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ConfigPatchResponse, SummaryResponse } from "../../api/contract/session-types.js";
@@ -6,7 +6,7 @@ import type { ProviderProfileService } from "../providers/provider-profile-servi
 import { OpenAiPlanBackgroundDeniedError } from "../providers/siwc/openai-plan-invocation.js";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import { cancelled, notFound, validation } from "../../shared/errors.js";
-import type { ManualSummaryRunState, ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
+import type { ChatSummaryBudget, EstimateChatSummaryBudgetInput, ManualSummaryRunState, ManualSummaryStopResponse } from "@vibe-tavern/api-contracts";
 import { AgentRunRegistry } from "../agent/agent-run-registry.js";
 import { BackgroundTaskLocks } from "../../shared/background-task-locks.js";
 import type { AssemblePromptResponse } from "@vibe-tavern/domain";
@@ -176,6 +176,28 @@ export class ChatSummaryService {
     return { summary, snapshot };
   }
 
+  async estimateChatSummaryBudget(input: EstimateChatSummaryBudgetInput & { chatId: string; signal?: AbortSignal }): Promise<ChatSummaryBudget> {
+    input.signal?.throwIfAborted();
+    const providerProfileId = input.providerProfileId.trim();
+    if (!providerProfileId) throw validation("Provider profile is required for summarization.");
+    // Only read the stored profile to resolve a missing model. Do not admit
+    // activity, check credentials, discover models or open the run registry.
+    const profile = await this.providerProfiles.getProviderProfile(providerProfileId);
+    if (!profile) throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
+    const { from, to } = resolveSummaryRange(input);
+    return this.sessionRuntime.chatLifecycle.estimateRangedSummaryBudget({
+      chatId: brandId<ChatId>(input.chatId),
+      branchId: brandId<ChatBranchId>(input.branchId),
+      model: resolveRangedSummaryModel(input.model, profile.defaultModel),
+      summarizedFrom: from,
+      summarizedTo: to,
+      contextBudget: input.contextBudget,
+      includePriorSummaries: input.includePriorSummaries,
+      maxPriorSummaries: input.maxPriorSummaries,
+      signal: input.signal,
+    });
+  }
+
   async generateChatSummary(input: GenerateChatSummaryInput): Promise<GenerateChatSummaryResult> {
     // Auto-summary owns its existing lifecycle in triggerAutoSummary; do not
     // duplicate its events or change their payloads when sharing the generator.
@@ -213,10 +235,7 @@ export class ChatSummaryService {
     if (!profile) {
       throw notFound("ProviderProfile", `Provider profile '${providerProfileId}' was not found.`);
     }
-    const model = input.model?.trim() || profile.defaultModel?.trim();
-    if (!model) {
-      throw validation("Select a model for summarization.");
-    }
+    const model = resolveRangedSummaryModel(input.model, profile.defaultModel);
     const effectiveProfile = await resolveEffectiveSummaryProfile(profile, model, this.providerProfiles);
 
     const chatId = brandId<ChatId>(input.chatId);
@@ -404,7 +423,13 @@ export class ChatSummaryService {
   }
 }
 
-/** The same normalized range/label describes the active job and its saved row. */
+function resolveRangedSummaryModel(requested?: string, defaultModel?: string | null): string {
+  const model = requested?.trim() || defaultModel?.trim();
+  if (!model) throw validation("Select a model for summarization.");
+  return model;
+}
+
+/** The same normalized range/label describes the estimate, active job and saved row. */
 function resolveSummaryRange(input: Pick<GenerateChatSummaryInput, "summarizedFrom" | "summarizedTo" | "label">) {
   const from = normalizeRangePoint(input.summarizedFrom, 1);
   const to = normalizeRangePoint(input.summarizedTo, from);

@@ -1,5 +1,6 @@
-import type { ProviderStore, ProxyStore } from "@vibe-tavern/db";
-import { PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type ProviderPlanBinding, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay } from "@vibe-tavern/domain";
+import { openRouterModelPreferencesSchema } from "@vibe-tavern/api-contracts";
+import type { ProviderProfile, ProviderStore, ProxyStore } from "@vibe-tavern/db";
+import { GENERATION_MODE, PROVIDER_TYPE, normalizeProviderType, PROVIDER_AUTH_KIND, PROVIDER_PLAN_BINDING_KIND, PROVIDER_PROFILE_CHANGE_KIND, PROXY_MODE, type EventBus, type ProviderPlanBinding, type StoredProviderProfileRecord, type StoredProviderProfileWithAuthorization, type ModelFavoriteScope, type ModelSettingsOverlay, type OpenRouterModelPreference, type OpenRouterModelPreferences } from "@vibe-tavern/domain";
 import {
   toClientProviderProfile,
   resolveStoredApiKey,
@@ -8,8 +9,9 @@ import {
   type FavoriteProviderModelRecord,
   type ProviderModelSettingsRecord,
 } from "../../runtime/session/session-runtime-dto.js";
-import { notFound } from "../../shared/errors.js";
+import { notFound, validation } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
+import { isOpenRouterEndpoint, normalizeOpenAiCompatibleBaseUrl, tryParseUrl } from "./provider-transport.js";
 import { validateProviderProxyPolicy } from "./proxy-service.js";
 import { assertApiKeyTransportAvailable, maySelectPlanBinding, resolveProfileRoute, samePlanBinding, type ProviderPlanMetadata } from "./provider-plan-authority.js";
 import { admitOpenAiPlanActivity, OpenAiPlanBackgroundDeniedError, readOpenAiPlanBackgroundConsent, type OpenAiPlanActivityCause } from "./siwc/openai-plan-invocation.js";
@@ -22,14 +24,14 @@ type ProfileActivityCause = OpenAiPlanActivityCause | { selectedPlanBinding: Pro
 
 export interface ProviderProfileService {
   listProviderProfiles(): Promise<ClientProviderProfileRecord[]>;
-  saveProviderProfile(profile: Partial<StoredProviderProfileWithAuthorization>): Promise<ClientProviderProfileRecord>;
+  saveProviderProfile(profile: Partial<StoredProviderProfileWithAuthorization> & { openRouterModelPreferences?: OpenRouterModelPreferences }): Promise<ClientProviderProfileRecord>;
   deleteProviderProfile(id: string): Promise<void>;
   reorderProviderProfiles(updates: Array<{ id: string; sortOrder: number }>): Promise<ClientProviderProfileRecord[]>;
   activateProviderProfile(id: string): Promise<ClientProviderProfileRecord>;
   resolveActiveProviderProfile(): Promise<StoredProviderProfileRecord | null>;
   updateProviderProfile(
     id: string,
-    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>>,
+    patch: Partial<Omit<StoredProviderProfileWithAuthorization, 'id' | 'isActive' | 'createdAt' | 'updatedAt'>> & { openRouterModelPreferences?: OpenRouterModelPreferences; openRouterWarmingIntent?: { model: string; warmingEnabled: boolean } },
   ): Promise<ClientProviderProfileRecord>;
   getProviderProfile(id: string): Promise<StoredProviderProfileRecord | null>;
   /** Key quota does not apply to plan profiles, even with a dormant API key. */
@@ -128,7 +130,105 @@ function emitProfileChanged(
   });
 }
 
-export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata): ProviderProfileService {
+function openRouterBindingChangedModels(
+  before: OpenRouterModelPreferences | undefined,
+  after: OpenRouterModelPreferences | undefined,
+): string[] {
+  const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
+  const changed: string[] = [];
+  const norm = (entry: OpenRouterModelPreference | undefined) => JSON.stringify({
+    routeTag: entry?.routeTag ?? null,
+    cache: entry?.cache ?? null,
+    warmingEnabled: entry?.warmingEnabled ?? false,
+  });
+  for (const key of keys) {
+    if (norm(before?.[key]) !== norm(after?.[key])) changed.push(key);
+  }
+  return changed;
+}
+
+/**
+ * ORR-64: profile-level binding facts whose change must abort a live warm
+ * episode. A limit-only (`warmingLimitUsd`/`warmingLimitMinutes`) or cosmetic
+ * save keeps the episode and its running spending window — receipts are never
+ * discarded. Binding facts are the route identity (endpoint, preset,
+ * generation mode), the credential/model binding (key, default model, auth),
+ * and — per model — the route tag, cache settings, and warming flip (the
+ * flip itself always arrives via the explicit intent path and revokes there).
+ */
+function profileBindingChanged(
+  existing: StoredProviderProfileWithAuthorization,
+  patch: {
+    endpoint?: string;
+    providerPreset?: string;
+    generationMode?: string;
+    defaultModel?: string | null;
+    apiKey?: string | null;
+    authorization?: unknown;
+  },
+  hasApiKeyInput: boolean,
+): boolean {
+  if (patch.endpoint !== undefined && patch.endpoint !== existing.endpoint) return true;
+  if (patch.providerPreset !== undefined && patch.providerPreset !== existing.providerPreset) return true;
+  if (patch.generationMode !== undefined && patch.generationMode !== existing.generationMode) return true;
+  if (patch.defaultModel !== undefined && patch.defaultModel !== existing.defaultModel) return true;
+  if (hasApiKeyInput && resolveStoredApiKey(patch.apiKey, existing.apiKey ?? null) !== (existing.apiKey ?? null)) return true;
+  if (patch.authorization !== undefined
+    && JSON.stringify(patch.authorization ?? null) !== JSON.stringify(existing.authorization ?? null)) return true;
+  return false;
+}
+
+/** Models whose live warm episode must be revoked for this update: the
+ * default model when a profile-level binding fact changed, plus every model
+ * whose own route tag, cache settings, or warming flag changed. */
+function collectWarmingRevocations(
+  existing: StoredProviderProfileWithAuthorization,
+  patch: {
+    endpoint?: string;
+    providerPreset?: string;
+    generationMode?: string;
+    defaultModel?: string | null;
+    apiKey?: string | null;
+    authorization?: unknown;
+  },
+  hasApiKeyInput: boolean,
+  preferences: OpenRouterModelPreferences | undefined,
+): string[] {
+  const revoked = new Set<string>();
+  if (profileBindingChanged(existing, patch, hasApiKeyInput) && existing.defaultModel) {
+    revoked.add(existing.defaultModel);
+  }
+  if (preferences !== undefined) {
+    for (const model of openRouterBindingChangedModels(existing.openRouterModelPreferences, preferences)) {
+      revoked.add(model);
+    }
+  }
+  return [...revoked];
+}
+
+function mergeOpenRouterPreferences(current: ProviderProfile | null, input: OpenRouterModelPreferences | undefined, route: { endpoint: string; providerPreset: string; generationMode: string; authorization: { authKind: string } }): OpenRouterModelPreferences | undefined {
+  if (input === undefined) return undefined;
+  const parsed = openRouterModelPreferencesSchema.safeParse(input);
+  if (!parsed.success) throw validation("Invalid OpenRouter model preferences.");
+  const url = tryParseUrl(normalizeOpenAiCompatibleBaseUrl(route.endpoint));
+  if (!isOpenRouterEndpoint(route.endpoint) || !url || url.protocol !== "https:" || url.hostname !== "openrouter.ai"
+    || url.port || url.username || url.password || url.search || url.hash || url.pathname !== "/api/v1"
+    || normalizeProviderType(route.providerPreset) !== PROVIDER_TYPE.openaiCompat
+    || route.generationMode !== GENERATION_MODE.chat || route.authorization.authKind !== PROVIDER_AUTH_KIND.apiKey) {
+    throw validation("OpenRouter model preferences require the official OpenRouter chat endpoint and transport.");
+  }
+  // A stale model-scoped editor must not undo a quick OFF (Wave 6 item 3).
+  // Only an explicit warming intent can change this field.
+  const entries = Object.fromEntries(Object.entries(parsed.data).map(([model, entry]) => {
+    const { warmingEnabled: _ignored, ...rest } = entry;
+    const saved = current?.openRouterModelPreferences?.[model]?.warmingEnabled;
+    return [model, { ...rest, ...(saved !== undefined ? { warmingEnabled: saved } : {}) }];
+  }));
+  return { ...current?.openRouterModelPreferences, ...entries };
+}
+
+export function createProviderProfileService(providers: ProviderStore, proxies: ProxyStore, events?: EventBus, oauth?: ProviderPlanMetadata,
+  revokeWarming?: (profileId: string, model: string) => void): ProviderProfileService {
   // Validation of the effective route and its write must not interleave with a second route edit.
   let routeWriteTail = Promise.resolve();
   function serializeRouteWrite<T>(write: () => Promise<T>): Promise<T> {
@@ -160,7 +260,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
     await admitOpenAiPlanActivity(profile.authorization, cause, readConsent);
   }
 
-  async function projectProfile(profile: StoredProviderProfileWithAuthorization): Promise<ClientProviderProfileRecord> {
+  async function projectProfile(profile: ProviderProfile): Promise<ClientProviderProfileRecord> {
     const auth = profile.authorization;
     if (auth?.authKind !== PROVIDER_AUTH_KIND.chatgptPlan) return toClientProviderProfile(profile);
     const binding = auth.planBinding;
@@ -187,6 +287,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
       const route = await resolveProfileRoute(existing, profile, oauth);
       const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+      const preferences = mergeOpenRouterPreferences(existing, profile.openRouterModelPreferences, route);
       const proxyPolicy = await resolveProviderProxyPolicy(existing, profile, proxies);
 
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(profile, "apiKey");
@@ -214,6 +315,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         } = profile;
         const patch = {
           ...profilePatch,
+          ...(preferences !== undefined ? { openRouterModelPreferences: preferences } : {}),
           ...(plan ? route : {}),
           proxyMode: proxyPolicy.proxyMode,
           proxyId: proxyPolicy.proxyId,
@@ -224,6 +326,9 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
           updateDataFields: Object.keys(patch).filter(k => (patch as Record<string, unknown>)[k] !== undefined).sort().join(","),
         });
         await providers.update(existing.id, patch);
+        for (const model of collectWarmingRevocations(existing, patch, hasApiKeyInput, preferences)) {
+          revokeWarming?.(existing.id, model);
+        }
         const updated = (await providers.getById(existing.id))!;
         logSendDebug("provider.save.afterDb", {
           profileId: updated.id,
@@ -241,6 +346,8 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       const created = await providers.create({
         name: profile.name ?? "New Provider",
         ...route,
+        openRouterModelPreferences: preferences,
+        bindPerModel: profile.bindPerModel,
         apiKey,
         defaultModel: profile.defaultModel,
         visionModel: profile.visionModel,
@@ -300,7 +407,9 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
 
     deleteProviderProfile: async (id) => {
       try {
+        const existing = await providers.getById(id);
         await providers.delete(id);
+        if (existing?.defaultModel) revokeWarming?.(id, existing.defaultModel);
         emitProfileChanged(events, id, PROVIDER_PROFILE_CHANGE_KIND.delete, null, null);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -320,8 +429,10 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       } else {
         assertApiKeyTransportAvailable(target);
       }
+      const previous = await providers.getActive();
       try {
         await providers.activate(id);
+        if (previous && previous.id !== id && previous.defaultModel) revokeWarming?.(previous.id, previous.defaultModel);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/not found/i.test(message)) {
@@ -359,6 +470,17 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       }
       const route = await resolveProfileRoute(existing, patch, oauth);
       const plan = route.authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
+      const { openRouterWarmingIntent, ...profilePatch } = patch;
+      let preferences = mergeOpenRouterPreferences(existing, patch.openRouterModelPreferences, route);
+      if (openRouterWarmingIntent) {
+        const { model, warmingEnabled } = openRouterWarmingIntent;
+        const entry = { ...(preferences ?? existing.openRouterModelPreferences)?.[model], warmingEnabled };
+        const checked = openRouterModelPreferencesSchema.safeParse({ [model]: entry });
+        if (!checked.success || !model) throw validation("Invalid OpenRouter warming intent.");
+        // Validate the effective route only: the generic merge result is discarded because it strips warmingEnabled.
+        mergeOpenRouterPreferences(existing, checked.data, route);
+        preferences = { ...existing.openRouterModelPreferences, ...preferences, [model]: entry };
+      }
       const proxyPolicy = await resolveProviderProxyPolicy(existing, patch, proxies);
       const hasApiKeyInput = Object.prototype.hasOwnProperty.call(patch, "apiKey");
       const apiKey = hasApiKeyInput
@@ -377,7 +499,8 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       });
 
       const updateData = {
-        ...patch,
+        ...profilePatch,
+        ...(preferences !== undefined ? { openRouterModelPreferences: preferences } : {}),
         ...(plan ? route : {}),
         proxyMode: proxyPolicy.proxyMode,
         proxyId: proxyPolicy.proxyId,
@@ -392,6 +515,16 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
       });
 
       await providers.update(id, updateData);
+      if (openRouterWarmingIntent) {
+        if (existing.defaultModel) revokeWarming?.(id, existing.defaultModel);
+        if (openRouterWarmingIntent.warmingEnabled === false && openRouterWarmingIntent.model !== existing.defaultModel) {
+          revokeWarming?.(id, openRouterWarmingIntent.model);
+        }
+      } else {
+        for (const model of collectWarmingRevocations(existing, patch, hasApiKeyInput, preferences)) {
+          revokeWarming?.(id, model);
+        }
+      }
 
       const updated = (await providers.getById(id))!;
       logSendDebug("provider.update.afterDb", {

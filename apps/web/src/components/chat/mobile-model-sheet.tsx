@@ -8,7 +8,8 @@
 // the ring's sheet render the same component); the quota show/hide gate and
 // its fetch are the shared useProviderQuotaDisplay (the desktop QuotaIndicator
 // uses it too); the quota rows are the shared QuotaSummaryRows. This file only
-// arranges them into cards.
+// arranges them into cards. OpenRouter adds the same chat details as desktop
+// inside the existing quota card.
 
 import { useState } from "react";
 import { PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
@@ -19,6 +20,7 @@ import { cn } from "../../lib/cn.js";
 import { BottomSheet } from "../shared/BottomSheet.js";
 import { Icons } from "../shared/icons.js";
 import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
+import { ChatQuotaDetailsForProfile } from "./chat-quota-details.js";
 import { ScrollArea } from "../shared/scroll-area.js";
 import {
   CONTEXT_STATE_CLASSES,
@@ -76,7 +78,8 @@ function MobileModelSheetBody({ onClose, context, providerProfile, favoriteModel
   const { entry, visible } = useProviderQuotaDisplay(usesPlan ? null : providerProfile?.id ?? null);
   // Countdowns are sampled once when the sheet opens — no ticking interval.
   const [openedAt] = useState(() => Date.now());
-  const showQuota = visible && entry.snapshot !== null;
+  const isOpenRouter = entry.capability?.capabilityId === "openrouter";
+  const showQuota = visible && (entry.snapshot !== null || isOpenRouter);
 
   return (
     <>
@@ -96,7 +99,8 @@ function MobileModelSheetBody({ onClose, context, providerProfile, favoriteModel
               <span className="shrink-0 text-t1">{t("quota_section")}</span>
               <span className="min-w-0 truncate text-[calc(var(--ui-fs)-2px)] text-t3">{providerProfile?.name}</span>
             </div>
-            <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} />
+            <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} openRouterFreeAttempts={entry.openRouterFreeAttempts} />
+            {isOpenRouter && providerProfile && <ChatQuotaDetailsForProfile providerProfileId={providerProfile.id} />}
           </div>
         )}
         <div className="px-5 pb-1 pt-0.5 text-[calc(var(--ui-fs)-2px)] text-t4">{t("starred_models")}</div>

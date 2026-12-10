@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { assemblePrompt, makeLayer } from "../src/assemble.ts";
+import { assemblePrompt, assembleSummaryPrompt, estimateSummaryInputTokens, makeLayer } from "../src/assemble.ts";
 import { getAiAssistantAssembler } from "../src/ai-assistant/ai-assistant-assemblers.ts";
 import { getSummaryStrategy } from "../src/summary/summary-strategies.ts";
-import { setSeparatorSideFn, setTokenCountFn } from "../src/compaction.ts";
+import { setModelHint, setSeparatorSideFn, setTokenCountFn } from "../src/compaction.ts";
 import { formatRecentMessages } from "../src/history-token-count.ts";
 import type { PromptAssemblyContext } from "../src/types.ts";
 import { brandId, type DiceRollSnapshot, type DiceRollId, type ExperienceReportSnapshot, type MessageId } from "@vibe-tavern/domain";
@@ -1439,6 +1439,42 @@ describe("assemblePrompt", () => {
       const layer = result.layers.find((l) => l.id === "prior_summaries_context")!;
       expect(layer.text).toContain("Prior summary:\nNo label body.");
     });
+  });
+
+  it("measures the full summary compaction input before trim and the summary allowlist", () => {
+    setTokenCountFn((text, model) => text.length * (model === "summary-model" ? 2 : 1));
+    try {
+      const context: PromptAssemblyContext = {
+        ...baseContext(),
+        preset: { id: "summary-preset", text: "RP instructions", summary: "Summarize the case." },
+        priorSummaries: [{ id: "prior", label: "Earlier", content: "They met at the inn." }],
+        chat: { recentMessages: Array.from({ length: 6 }, (_, index) => ({
+          id: `m${index}`,
+          role: index % 2 ? "assistant" : "user",
+          content: `{{char}} walks through the rain. `.repeat(16),
+        })) },
+        config: { model: "summary-model", summary: true, contextBudget: 3_000 },
+      };
+      const highCap = { ...context, config: { ...context.config, contextBudget: 20_000 } };
+      setModelHint("summary-model");
+      const uncompacted = assemblePrompt(highCap);
+      expect(uncompacted.layers.some((layer) => layer.id === "prompt_preset_system")).toBe(true);
+      expect(uncompacted.layers.find((layer) => layer.id === "recent_history")?.text).toContain("USER: Aria walks");
+      const trimmed = assembleSummaryPrompt(context);
+      expect(trimmed.compactionSummary).toContain("of 6 recent messages");
+
+      setModelHint("different-request-model");
+      const estimated = estimateSummaryInputTokens(context);
+      expect(estimated).toBe(uncompacted.totalTokenEstimate);
+      expect(estimated).toBeGreaterThan(3_000);
+      expect(estimated).toBeGreaterThan(trimmed.totalTokenEstimate);
+      expect(estimateSummaryInputTokens(highCap)).toBe(estimated);
+      expect(estimateSummaryInputTokens({ ...context, priorSummaries: [] })).toBeLessThan(estimated);
+      expect(estimateSummaryInputTokens({ ...context, chat: { recentMessages: context.chat.recentMessages.slice(-2) } })).toBeLessThan(3_000);
+    } finally {
+      setModelHint(undefined);
+      setTokenCountFn(() => 0);
+    }
   });
 
   describe("story_cards layer (Wave 5 DK-21a)", () => {

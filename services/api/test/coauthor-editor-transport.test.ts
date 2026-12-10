@@ -112,6 +112,7 @@ async function makeEnvironment() {
     return {
       mode: strategy.mode,
       resolveProvider: (input) => strategy.resolveProvider(input),
+      estimateSummaryInputTokens: (input) => strategy.estimateSummaryInputTokens(input),
       async assemble(input) {
         expect(strategy.mode).toBe("coauthor");
         seen.push(input.coauthorEditorState);
@@ -148,7 +149,7 @@ async function makeEnvironment() {
   const providerProfiles = strictTestDouble<ProviderProfileService>({
     resolveActiveProviderProfile: async () => null,
     getProviderModelSettings: async () => null,
-    getProviderProfile: async (id) => stores.providers.getById(id),
+    getProviderProfileForActivity: async (id) => stores.providers.getById(id),
   }, "ProviderProfileService (coauthor editor transport)");
   const chat = new ChatAdapter(
     stores,

@@ -111,8 +111,6 @@ export function useChatController(): ChatControllerActions {
   const streamResponseRef = useRef(streamResponse);
   streamResponseRef.current = streamResponse;
 
-  // --- Snapshot cache helpers ---
-
   // --- Common streaming helper ---
 
   /**
@@ -335,11 +333,11 @@ export function useChatController(): ChatControllerActions {
       /** Suppress the default "generation cancelled" toast — the queue path
        *  (runRegenerateJob) owns its own job-row affordances and stays silent. */
       suppressCancelToast?: boolean;
-      /** Caller-specific non-abort error recovery (toast / draft restore /
-       *  snapshot refresh). Abort is handled uniformly by the helper. */
-      onError?: (error: unknown) => void | Promise<void>;
+      /** Caller-specific non-abort recovery; the plan target is pinned at launch. */
+      onError?: (error: unknown, planTarget: ReturnType<typeof captureGenerationPlanRecoveryTarget>) => void | Promise<void>;
     } = {},
   ): Promise<StreamOutcome> {
+    const planTarget = captureGenerationPlanRecoveryTarget(chatId);
     const controller = useChatStore.getState().startGeneration(
       chatId,
       opts.pendingUserContent ?? null,
@@ -362,7 +360,7 @@ export function useChatController(): ChatControllerActions {
         if (!opts.suppressCancelToast) toast.info(getT()("generation_cancelled"));
         return "cancelled";
       }
-      await opts.onError?.(error);
+      await opts.onError?.(error, planTarget);
       return "failed";
     } finally {
       useChatStore.getState().finishGeneration(chatId);
@@ -455,7 +453,7 @@ export function useChatController(): ChatControllerActions {
           pendingUserContent: draft,
           pendingAttachments: currentAttachments,
           pendingExperienceReport: exp.pendingReport,
-          onError: async (error) => {
+          onError: async (error, planTarget) => {
             const settleDraft = () => settleFailedSendDraft(error, activeChatId, refreshChatSnapshotCache, draft, currentAttachments);
             if (tryHandleSendConflicts(error, activeChatId, draft, currentAttachments)) return;
             const gateFailure = gateErrorCode(error);
@@ -464,7 +462,7 @@ export function useChatController(): ChatControllerActions {
               await settleDraft();
             } else {
               await settleDraft();
-              showProviderErrorToast(error, getT());
+              showProviderErrorToast(error, getT(), undefined, planTarget);
             }
           },
         },
@@ -496,9 +494,9 @@ export function useChatController(): ChatControllerActions {
         activeChatId,
         (signal) => generateReplyAction(activeChatId, signal),
         {
-          onError: async (error) => {
+          onError: async (error, planTarget) => {
             await refreshChatSnapshotCache(activeChatId);
-            showProviderErrorToast(error, getT(), "resend_failed");
+            showProviderErrorToast(error, getT(), "resend_failed", planTarget);
           },
         },
       );
@@ -621,10 +619,11 @@ export function useChatController(): ChatControllerActions {
           (signal) => regenerateMessageAction(activeChatId, messageId, signal),
           {
             streamingMessageId: messageId,
-            onError: async (error) => {
+            onError: async (error, planTarget) => {
               await refreshChatSnapshotCache(activeChatId);
               failureText = getProviderErrorText(error, getT(), "regen_failed");
-              toast.error(failureText);
+              if (planTarget) showProviderErrorToast(error, getT(), "regen_failed", planTarget);
+              else toast.error(failureText);
             },
           },
         );
@@ -666,9 +665,10 @@ export function useChatController(): ChatControllerActions {
           (signal) => continueMessageAction(activeChatId, messageId, signal),
           {
             streamingMessageId: messageId,
-            onError: async (error) => {
+            onError: async (error, planTarget) => {
               await refreshChatSnapshotCache(activeChatId);
-              toast.error(error instanceof Error ? error.message : getT()("continue_failed"));
+              if (planTarget) showProviderErrorToast(error, getT(), "continue_failed", planTarget);
+              else toast.error(error instanceof Error ? error.message : getT()("continue_failed"));
             },
           },
         );

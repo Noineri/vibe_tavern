@@ -195,8 +195,12 @@ export interface MasterDetailModalProps<T extends string = string> {
   masterContent: ReactNode | ((ctx: { openDetail: () => void }) => ReactNode);
   /** Open a deep-linked item directly in the mobile detail pane. */
   openInDetail?: boolean;
+  /** A main-screen tab can hide the mobile detail without forgetting its drill-down. */
+  showMobileMaster?: boolean;
   /** Content for the right column (editor). */
   detailContent: ReactNode | ((ctx: { closeDetail: () => void }) => ReactNode);
+  /** Actions docked below the detail scroll viewport, above the global footer. */
+  detailFooter?: ReactNode;
 
   /** The global footer. On desktop: spans full width. On mobile: visible only when isDetailOpen = true. */
   footer?: ReactNode;
@@ -237,7 +241,9 @@ export function MasterDetailModal<T extends string = string>({
   dirty,
   masterContent,
   openInDetail = false,
+  showMobileMaster = false,
   detailContent,
+  detailFooter,
   footer,
   onBack,
   beforeBack,
@@ -259,6 +265,7 @@ export function MasterDetailModal<T extends string = string>({
   }, [isOpen, openInDetail]);
 
   if (!isOpen) return null;
+  const showDetail = isDetailOpen && !showMobileMaster;
 
   const handleBack = () => {
     const continueBack = () => {
@@ -360,12 +367,20 @@ export function MasterDetailModal<T extends string = string>({
     </div>
   );
 
+  // Padding belongs to the scrolled content. The optional dock is a sibling
+  // of this viewport, so it cannot move with the detail pane's scroll.
+  const detail = (!isMobile || showDetail) && (
+    <ScrollArea scrollbarSize="thin" className="flex-1" contentClassName={isMobile ? mobileDetailClassName : detailClassName}>
+      {typeof detailContent === "function" ? detailContent({ closeDetail: () => setIsDetailOpen(false) }) : detailContent}
+    </ScrollArea>
+  );
+
   return (
     <Modal open={isOpen} onClose={onClose}>
       <MasterDetailContext.Provider
         value={{
           isMobile,
-          isDetailOpen,
+          isDetailOpen: showDetail,
           openDetail: () => setIsDetailOpen(true),
           closeDetail: () => setIsDetailOpen(false),
         }}
@@ -391,36 +406,25 @@ export function MasterDetailModal<T extends string = string>({
           onClick={(e) => e.stopPropagation()}
         >
           {/* HEADER SECTION */}
-          {isMobile ? (isDetailOpen ? mobileDrillHeader : desktopHeader) : desktopHeader}
+          {isMobile && showDetail ? mobileDrillHeader : desktopHeader}
 
           {/* BODY SECTION */}
           <div className="flex min-h-0 flex-1">
-            {(!isMobile || !isDetailOpen) && (
+            {(!isMobile || !showDetail) && (
               <div className={cn("flex flex-col min-h-0", isMobile ? "w-full" : masterClassName)}>
                 {typeof masterContent === "function" ? masterContent({ openDetail: () => setIsDetailOpen(true) }) : masterContent}
               </div>
             )}
-            {(!isMobile || isDetailOpen) && (
-              // CNR-8f: the detail pane scrolls on the shared thin ScrollArea
-              // lane (3px rest / 5px hover) instead of the native fallback; the
-              // pane keeps a scroller SEPARATE from the master list (independent
-              // scroll identities). The pane padding classes move onto the
-              // content element so padding scrolls with the content, exactly as
-              // it did on the native overflow-y-auto pane (the 8c–8e rule).
-              // Callers pass padding (+ scrollbar-hide, now inert under the
-              // primitive's own chrome hiding) only — no layout-critical extras.
-              <ScrollArea
-                scrollbarSize="thin"
-                className="flex-1"
-                contentClassName={isMobile ? mobileDetailClassName : detailClassName}
-              >
-                {typeof detailContent === "function" ? detailContent({ closeDetail: () => setIsDetailOpen(false) }) : detailContent}
-              </ScrollArea>
-            )}
+            {detail && (detailFooter ? (
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                {detail}
+                {detailFooter}
+              </div>
+            ) : detail)}
           </div>
 
           {/* FOOTER SECTION */}
-          {(!isMobile || isDetailOpen) && footer}
+          {(!isMobile || showDetail) && footer}
         </div>
       </MasterDetailContext.Provider>
     </Modal>

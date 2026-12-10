@@ -1,5 +1,7 @@
 import type { ProviderProfileRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderModelOption, TestChatResponse, CoauthorConnectionSettingsRecord } from "./types.js";
 import {
+  openRouterEndpointsStatusSchema,
+  type OpenRouterEndpointsLookup, type OpenRouterEndpointsStatusDto,
   providerOAuthFlowStatusSchema, providerOAuthLoginResponseSchema,
   providerOAuthSignOutResponseSchema, providerOAuthStatusSchema, providerOAuthWelcomeResponseSchema,
   siwcHeadlessPairingSchema, siwcHelperRevokedSchema, siwcLocalHelperApprovalSchema, siwcLocalHelperCancelledSchema,
@@ -7,7 +9,7 @@ import {
   type ProviderOAuthLoginResponse, type SiwcLocalHelperApproval,
   type SiwcLocalHelperConnect, type UpsertCoauthorConnectionSettingsValue,
 } from "@vibe-tavern/api-contracts";
-import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
+import type { CoauthorTransport, GenerationMode, ModelFavoriteScope, OpenRouterModelPreferences, PhraseRepPen, ProviderProbeResponse, ModelSettingsOverlay, ProviderProxyMode, ThinkingMode, ProviderAuthorization, ProviderPlanBinding } from "@vibe-tavern/domain";
 import { client, getGatewayBaseUrl } from "./client.js";
 import { unwrapRpc } from "./unwrap.js";
 
@@ -114,6 +116,7 @@ export async function saveProviderProfile(input: {
   /** Generation mode (LS-2a): chat (default) vs raw text completion. */
   generationMode?: GenerationMode;
   endpoint: string;
+  openRouterModelPreferences?: OpenRouterModelPreferences;
   apiKey?: string | null;
   defaultModel?: string | null;
   visionModel?: string | null;
@@ -178,6 +181,7 @@ export async function updateProviderProfile(
     /** Generation mode (LS-2a): chat (default) vs raw text completion. */
     generationMode?: GenerationMode;
     endpoint?: string;
+    openRouterModelPreferences?: OpenRouterModelPreferences;
     apiKey?: string | null;
     defaultModel?: string | null;
     visionModel?: string | null;
@@ -337,6 +341,35 @@ export async function fetchModelsByEndpoint(baseUrl: string, apiKey?: string, pr
 
 export async function testProviderChat(baseUrl: string, apiKey: string, model: string, providerType?: string, proxyMode?: ProviderProxyMode, proxyId?: string | null): Promise<TestChatResponse> {
   const response = await client.api.providers["test-chat"].$post({ json: { baseUrl, apiKey, model, providerType, proxyMode, proxyId } });
+  return unwrapRpc(response);
+}
+
+export async function lookupOpenRouterEndpoints(
+  input: OpenRouterEndpointsLookup,
+  signal?: AbortSignal,
+): Promise<OpenRouterEndpointsStatusDto> {
+  const response = await client.api.providers["openrouter-endpoints"].$post(
+    { json: input },
+    signal ? { init: { signal } } : undefined,
+  );
+  return openRouterEndpointsStatusSchema.parse(await unwrapRpc(response));
+}
+
+/**
+ * Flip one model's warming switch through the explicit warming-intent
+ * endpoint (ORR-63) — the ONLY writer of `warmingEnabled`. Never rides the
+ * generic preference patch, so a stale model-scoped editor cannot re-enable
+ * warming after a quick OFF.
+ */
+export async function setOpenRouterWarmingIntent(
+  providerProfileId: string,
+  model: string,
+  warmingEnabled: boolean,
+): Promise<ProviderProfileRecord> {
+  const response = await client.api.providers[":providerId"]["openrouter-warming"].$patch({
+    param: { providerId: providerProfileId },
+    json: { model, warmingEnabled },
+  });
   return unwrapRpc(response);
 }
 

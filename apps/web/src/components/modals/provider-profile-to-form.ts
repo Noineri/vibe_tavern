@@ -3,11 +3,12 @@
  * Extracted from `ProviderModal.tsx` (arch-gate baseline: extract, never trim);
  * a new profile's context budget starts at {@link NEW_PROFILE_CONTEXT_BUDGET}.
  */
-import { GENERATION_MODE, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS as D } from "@vibe-tavern/domain";
-import type { GenerationMode, ProviderAuthorization, ProviderGenerationFormat, ProviderProxyMode } from "@vibe-tavern/domain";
+import { GENERATION_MODE, normalizeProviderType, PROVIDER_AUTH_KIND, PROVIDER_PROFILE_GENERATION_DEFAULTS as D, PROVIDER_TYPE } from "@vibe-tavern/domain";
+import type { GenerationMode, OpenRouterModelPreference, OpenRouterModelPreferences, ProviderAuthorization, ProviderGenerationFormat, ProviderProxyMode } from "@vibe-tavern/domain";
 import type { ProviderProfileRecord } from "../../api/types.js";
 import { NEW_PROFILE_CONTEXT_BUDGET } from "../../lib/new-profile-defaults.js";
 import { NOVELAI_SAMPLER_FORM_DEFAULTS, type ProviderSamplerValues } from "../../lib/provider-sampler-values.js";
+import { normalizeOpenAiCompatibleBaseUrl } from "../../openai-compatible.js";
 import { PROVIDER_PRESETS } from "../../provider-presets.js";
 
 export interface FormState extends ProviderSamplerValues {
@@ -84,6 +85,154 @@ export interface FormState extends ProviderSamplerValues {
    *  Chat/Text switch). Null = unset — the active preset's format keeps
    *  applying as the fallback source (supervisor decision (c)). */
   generationFormat: ProviderGenerationFormat | null;
+  /** Per-model OpenRouter preferences (route pin, cache, warning, warming), independent of sampler overlays. */
+  openRouterModelPreferences?: OpenRouterModelPreferences;
+  /** Model IDs whose OpenRouter preferences were edited in this form session. */
+  dirtyOpenRouterModels?: readonly string[];
+}
+
+function tryParseUrl(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+export function isOfficialOpenRouterApiBaseUrl(endpoint: string): boolean {
+  const url = tryParseUrl(normalizeOpenAiCompatibleBaseUrl(endpoint));
+  return !!url
+    && url.protocol === "https:"
+    && url.hostname === "openrouter.ai"
+    && !url.port
+    && !url.username
+    && !url.password
+    && !url.search
+    && !url.hash
+    && url.pathname === "/api/v1";
+}
+
+export function isOfficialOpenRouterChatRoute(route: {
+  endpoint: string;
+  providerPreset: string;
+  generationMode?: GenerationMode;
+  authorization?: { authKind: string } | null;
+}): boolean {
+  const authKind = route.authorization?.authKind ?? PROVIDER_AUTH_KIND.apiKey;
+  return isOfficialOpenRouterApiBaseUrl(route.endpoint)
+    && normalizeProviderType(route.providerPreset) === PROVIDER_TYPE.openaiCompat
+    && (route.generationMode ?? GENERATION_MODE.chat) === GENERATION_MODE.chat
+    && authKind === PROVIDER_AUTH_KIND.apiKey;
+}
+
+function cloneOpenRouterModelPreference(entry: OpenRouterModelPreference): OpenRouterModelPreference {
+  return {
+    ...entry,
+    ...(entry.cache ? { cache: { ...entry.cache } } : {}),
+  };
+}
+
+export function cloneOpenRouterModelPreferences(
+  preferences?: OpenRouterModelPreferences,
+): OpenRouterModelPreferences {
+  if (!preferences) return {};
+  const cloned: OpenRouterModelPreferences = {};
+  for (const [modelId, entry] of Object.entries(preferences)) {
+    if (!modelId) continue;
+    cloned[modelId] = cloneOpenRouterModelPreference(entry);
+  }
+  return cloned;
+}
+
+export function readOpenRouterModelPreference(
+  source: { openRouterModelPreferences?: OpenRouterModelPreferences } | null | undefined,
+  modelId: string | null | undefined,
+): OpenRouterModelPreference | undefined {
+  const key = modelId?.trim() ?? "";
+  if (!key) return undefined;
+  return source?.openRouterModelPreferences?.[key];
+}
+
+export type OpenRouterPreferenceFormCarrier = Pick<
+  FormState,
+  "openRouterModelPreferences" | "dirtyOpenRouterModels"
+>;
+
+export function patchOpenRouterModelPreference<T extends OpenRouterPreferenceFormCarrier>(
+  form: T,
+  modelId: string,
+  patch: Partial<OpenRouterModelPreference>,
+): T {
+  const key = modelId.trim();
+  if (!key) return form;
+  const current = form.openRouterModelPreferences?.[key];
+  const nextEntry = cloneOpenRouterModelPreference({
+    ...current,
+    ...patch,
+    ...(patch.cache !== undefined ? { cache: { ...patch.cache } } : {}),
+  });
+  const dirty = form.dirtyOpenRouterModels ?? [];
+  return {
+    ...form,
+    openRouterModelPreferences: {
+      ...cloneOpenRouterModelPreferences(form.openRouterModelPreferences),
+      [key]: nextEntry,
+    },
+    dirtyOpenRouterModels: dirty.includes(key) ? dirty : [...dirty, key],
+  };
+}
+
+export function extractDirtyOpenRouterModelPreferences(
+  form: Pick<FormState, "openRouterModelPreferences" | "dirtyOpenRouterModels">,
+): OpenRouterModelPreferences | undefined {
+  const dirty = form.dirtyOpenRouterModels;
+  if (!dirty || dirty.length === 0) return undefined;
+  const patch: OpenRouterModelPreferences = {};
+  for (const rawModelId of dirty) {
+    const key = rawModelId.trim();
+    if (!key) continue;
+    const entry = form.openRouterModelPreferences?.[key];
+    patch[key] = entry ? cloneOpenRouterModelPreference(entry) : {};
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
+}
+
+export function clearDirtyOpenRouterModels(
+  form: FormState,
+  savedModels?: readonly string[],
+): FormState {
+  const current = form.dirtyOpenRouterModels;
+  if (!current || current.length === 0) return form;
+  if (!savedModels) {
+    return { ...form, dirtyOpenRouterModels: [] };
+  }
+  const cleared = new Set(savedModels.map((id) => id.trim()));
+  return {
+    ...form,
+    dirtyOpenRouterModels: current.filter((id) => !cleared.has(id.trim())),
+  };
+}
+
+export function applySavedOpenRouterModelPreferences(
+  form: FormState,
+  savedProfile: Pick<ProviderProfileRecord, "openRouterModelPreferences">,
+  savedModels?: readonly string[],
+): FormState {
+  const nextPreferences = cloneOpenRouterModelPreferences(savedProfile.openRouterModelPreferences);
+  const nextDirty = savedModels
+    ? (form.dirtyOpenRouterModels ?? []).filter((id) => !savedModels.includes(id))
+    : [];
+  for (const modelId of nextDirty) {
+    const draftEntry = form.openRouterModelPreferences?.[modelId];
+    if (draftEntry !== undefined) {
+      nextPreferences[modelId] = cloneOpenRouterModelPreference(draftEntry);
+    }
+  }
+  return {
+    ...form,
+    openRouterModelPreferences: nextPreferences,
+    dirtyOpenRouterModels: nextDirty,
+  };
 }
 
 export function profileToForm(p: ProviderProfileRecord): FormState {
@@ -139,5 +288,7 @@ export function profileToForm(p: ProviderProfileRecord): FormState {
     proxyId: p.proxyId ?? null,
     samplerSetId: p.samplerSetId ?? D.samplerSetId,
     generationFormat: p.generationFormat ?? null,
+    openRouterModelPreferences: cloneOpenRouterModelPreferences(p.openRouterModelPreferences),
+    dirtyOpenRouterModels: [],
   };
 }

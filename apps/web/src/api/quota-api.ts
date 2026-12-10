@@ -11,6 +11,7 @@
  */
 
 import type {
+  ChatOpenRouterQuotaRecord,
   ProviderQuotaCapabilityRecord,
   ProviderQuotaRecord,
 } from "@vibe-tavern/api-contracts";
@@ -37,6 +38,13 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   return await response.json() as T;
+}
+
+export function fetchChatQuota(chatId: string, branchId: string): Promise<ChatOpenRouterQuotaRecord> {
+  return requestJson<ChatOpenRouterQuotaRecord>(
+    `/api/chats/${encodeURIComponent(chatId)}/quota?branchId=${encodeURIComponent(branchId)}`,
+    { headers: authHeaders() },
+  );
 }
 
 export function fetchQuotaCapability(providerProfileId: string): Promise<ProviderQuotaCapabilityRecord> {

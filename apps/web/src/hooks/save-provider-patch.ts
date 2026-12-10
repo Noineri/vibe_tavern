@@ -13,11 +13,12 @@
  */
 
 import type { ConnectionState } from "../components/layout/app-shell-types.js";
+import { extractDirtyOpenRouterModelPreferences, isOfficialOpenRouterChatRoute } from "../components/modals/provider-profile-to-form.js";
 import type { FormState } from "../components/modals/ProviderModal.js";
 import type { ProviderSamplerValues } from "../lib/provider-sampler-values.js";
 import { resolveModelContextBudget, RP_UNKNOWN_CONTEXT_BUDGET } from "../lib/context-autofill.js";
 import { normalizeOpenAiCompatibleBaseUrl } from "../openai-compatible.js";
-import { CHATGPT_PLAN_ENDPOINT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, PROVIDER_TYPE, GENERATION_MODE, type CoauthorTransport, type GenerationMode, type ModelSettingsOverlay, type PhraseRepPen, type ProviderProxyMode, type ProviderGenerationFormat, type ThinkingMode, tag } from "@vibe-tavern/domain";
+import { CHATGPT_PLAN_ENDPOINT, COAUTHOR_TRANSPORT, PROVIDER_AUTH_KIND, PROVIDER_TYPE, GENERATION_MODE, type CoauthorTransport, type GenerationMode, type ModelSettingsOverlay, type OpenRouterModelPreferences, type PhraseRepPen, type ProviderProxyMode, type ProviderGenerationFormat, type ThinkingMode, tag } from "@vibe-tavern/domain";
 
 const saveLog = tag("save");
 
@@ -95,6 +96,8 @@ export interface ProviderSavePatch {
    *  omission rule as samplerSetId — a legacy connection save must not wipe
    *  it. null clears back to the preset fallback. */
   generationFormat?: ProviderGenerationFormat | null;
+  /** Dirty per-model OpenRouter preferences only; omitted when none edited or profile is non-OR. */
+  openRouterModelPreferences?: OpenRouterModelPreferences;
 }
 
 // ─── Pure computation ─────────────────────────────────────────────────────────
@@ -107,20 +110,31 @@ export interface ProviderSavePatch {
 export function computeSavePatch(form: FormState): ProviderSavePatch & Pick<FormState, "authorization"> {
   const plan = form.authorization?.authKind === PROVIDER_AUTH_KIND.chatgptPlan;
   const apiKeyInput = plan ? "" : form.apiKey.trim();
+  const endpoint = plan ? CHATGPT_PLAN_ENDPOINT : form.baseUrl.trim();
+  const generationMode = plan ? GENERATION_MODE.chat : form.generationMode;
+  const dirtyOpenRouterPreferences = extractDirtyOpenRouterModelPreferences(form);
+  const openRouterModelPreferences = dirtyOpenRouterPreferences && isOfficialOpenRouterChatRoute({
+    endpoint,
+    providerPreset: form.providerPreset,
+    generationMode,
+    authorization: form.authorization,
+  })
+    ? dirtyOpenRouterPreferences
+    : undefined;
 
   const patch = {
     name: form.name.trim(),
     providerPreset: form.providerPreset,
     ...(form.authorization && { authorization: form.authorization }),
     ...(plan && { coauthorTransport: COAUTHOR_TRANSPORT.responses }),
-    endpoint: plan ? CHATGPT_PLAN_ENDPOINT : form.baseUrl.trim(),
+    endpoint,
     apiKey: apiKeyInput || undefined,
     defaultModel: form.model.trim() || null,
     visionModel: form.visionModel.trim() || null,
     contextBudget: form.contextBudget || null,
     pinContextBudget: form.pinContextBudget,
     tokenPadding: form.tokenPadding,
-    generationMode: plan ? GENERATION_MODE.chat : form.generationMode,
+    generationMode,
     bindPerModel: form.bindPerModel,
     modelFreeOnly: form.modelFreeOnly,
     modelGroupByOwner: form.modelGroupByOwner,
@@ -170,6 +184,7 @@ export function computeSavePatch(form: FormState): ProviderSavePatch & Pick<Form
     proxyId: form.proxyMode === "proxy" ? form.proxyId ?? null : null,
     samplerSetId: form.samplerSetId,
     generationFormat: form.generationFormat,
+    ...(openRouterModelPreferences ? { openRouterModelPreferences } : {}),
   } satisfies ProviderSavePatch & Pick<FormState, "authorization">;
 
   saveLog.debug("computeSavePatch:", {
@@ -216,6 +231,7 @@ export function computeBindingIdentityPatch(patch: ProviderSavePatch): Partial<P
     proxyMode: patch.proxyMode,
     proxyId: patch.proxyId,
     generationFormat: patch.generationFormat,
+    ...(patch.openRouterModelPreferences ? { openRouterModelPreferences: patch.openRouterModelPreferences } : {}),
   };
 }
 

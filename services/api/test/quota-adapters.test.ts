@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { PROVIDER_QUOTA_KIND } from "@vibe-tavern/domain";
+import { providerQuotaSnapshotSchema } from "@vibe-tavern/api-contracts";
 import { deepseekQuotaAdapter } from "../src/domain/quota/adapters/deepseek-quota.js";
 import { kimiQuotaAdapter } from "../src/domain/quota/adapters/kimi-quota.js";
 import { moonshotQuotaAdapter } from "../src/domain/quota/adapters/moonshot-quota.js";
@@ -312,53 +313,194 @@ describe("deepseek adapter", () => {
 });
 
 describe("openrouter adapter", () => {
-	test("issues the key and credits requests", () => {
+	const KEY_SPEC = () => openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk")[0]!;
+
+	test("polls only /key so regular inference keys never require /credits", () => {
 		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk-test");
 		expect(specs.map((spec) => spec.url)).toEqual([
 			"https://openrouter.ai/api/v1/key",
-			"https://openrouter.ai/api/v1/credits",
 		]);
+		expect(openrouterQuotaAdapter.version).toBe(2);
 	});
 
-	test("reports a spend-limit window with no reset and a float-clean credit balance", async () => {
+	test("normalizes the /key fixture into spend-limit window and key remainder without inventing balances or free counts", async () => {
 		const reading = await normalizeWith(openrouterQuotaAdapter, "https://openrouter.ai/api/v1", {
 			key: "openrouter-key",
-			credits: "openrouter-credits",
 		});
 		expect(reading.windows).toEqual([
 			{ kind: "spend_limit", label: "vibe-tavern", usedPercent: 30, resetsAt: null },
 		]);
+		expect(reading.openRouterKey).toEqual({
+			spendLimit: { state: "limited", remainingUsd: "35", limitUsd: "50", reset: null },
+		});
+		expect(reading.balances).toBeUndefined();
+	});
+
+	test("keeps an independently provided /credits balance distinctly labelled alongside /key facts", async () => {
+		const keySpec = KEY_SPEC();
+		const reading = openrouterQuotaAdapter.normalize([
+			{ spec: keySpec, json: await fixture("openrouter-key") },
+			{
+				spec: { id: "credits", url: "https://openrouter.ai/api/v1/credits", method: "GET", headers: keySpec.headers },
+				json: await fixture("openrouter-credits"),
+			},
+		]);
+		expect(reading.openRouterKey).toEqual({
+			spendLimit: { state: "limited", remainingUsd: "35", limitUsd: "50", reset: null },
+		});
 		// 25.1 - 24.8 is 0.29999999999999716 in IEEE-754; the adapter must not ship that.
 		expect(reading.balances).toEqual([
 			{ kind: "credits", unit: "credits", amount: "0.3", primary: true },
 		]);
 	});
 
-	test("a key with no spend cap yields zero windows and still reports the balance", async () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
-		const reading = openrouterQuotaAdapter.normalize([
-			{ spec: specs[0]!, json: { data: { limit: null, usage: 3 } } },
-			{ spec: specs[1]!, json: await fixture("openrouter-credits") },
-		]);
-		expect(reading.windows).toEqual([]);
-		expect(reading.balances).toHaveLength(1);
+	test("captures high-precision limit_remaining and free_model_daily_requests cleanly", () => {
+		const reading = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: {
+				data: {
+					label: "sk-or-v1-au7...890",
+					limit: 500,
+					limit_remaining: 406.54343450199997,
+					limit_reset: "WEEKLY",
+					free_model_daily_requests: { limit: 50, used: 12, remaining: 38 },
+				},
+			},
+		}]);
+		expect(reading.openRouterKey).toEqual({
+			spendLimit: {
+				state: "limited",
+				remainingUsd: "406.54343450199997",
+				limitUsd: "500",
+				reset: "weekly",
+			},
+			freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
+		});
+	});
+
+	test("distinguishes zero remainder, overspent, confirmed unlimited, and absent (unknown) cap states", () => {
+		const zeroRemaining = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { limit: 50, limit_remaining: 0 } },
+		}]);
+		expect(zeroRemaining.openRouterKey?.spendLimit).toEqual({
+			state: "limited", remainingUsd: "0", limitUsd: "50", reset: null,
+		});
+		expect(zeroRemaining.windows?.[0]?.usedPercent).toBe(100);
+
+		const unlimited = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { limit: null, limit_remaining: null, usage: 3 } },
+		}]);
+		expect(unlimited.windows).toEqual([]);
+		expect(unlimited.openRouterKey?.spendLimit).toEqual({
+			state: "unlimited", remainingUsd: null, limitUsd: null, reset: null,
+		});
+		expect(unlimited.balances).toBeUndefined();
+
+		const absentRemaining = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { limit: 10, usage: 900, limit_reset: "daily", usage_daily: 2, usage_weekly: 8 } },
+		}]);
+		expect(absentRemaining.openRouterKey?.spendLimit).toEqual({
+			state: "unknown", remainingUsd: null, limitUsd: "10", reset: "daily",
+		});
+
+		const inconsistentNull = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { limit: 50, limit_remaining: null } },
+		}]);
+		expect(inconsistentNull.openRouterKey?.spendLimit).toEqual({
+			state: "unknown", remainingUsd: null, limitUsd: "50", reset: null,
+		});
+
+		const absentBoth = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { is_free_tier: true } },
+		}]);
+		expect(absentBoth.windows).toEqual([]);
+		expect(absentBoth.openRouterKey?.spendLimit).toEqual({
+			state: "unknown", remainingUsd: null, limitUsd: null, reset: null,
+		});
+
+		for (const reading of [zeroRemaining, unlimited, absentRemaining, inconsistentNull, absentBoth]) {
+			const snapshot = {
+				kind: PROVIDER_QUOTA_KIND.windowed,
+				providerProfileId: "prov_or",
+				capabilityId: "openrouter",
+				capabilityVersion: openrouterQuotaAdapter.version,
+				observedAt: "2026-12-08T00:00:00.000Z",
+				windows: [...(reading.windows ?? [])],
+				...(reading.openRouterKey ? { openRouterKey: reading.openRouterKey } : {}),
+			};
+			expect(providerQuotaSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+		}
+	});
+
+	test("accepts exempt free_model_daily_requests samples (used > limit) and drops malformed counters without inventing 0", () => {
+		const exempt = openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: {
+				data: {
+					limit: null,
+					limit_remaining: null,
+					free_model_daily_requests: { limit: 1000, used: 1004, remaining: 0 },
+				},
+			},
+		}]);
+		expect(exempt.openRouterKey).toEqual({
+			spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+			freeModelDailyRequests: { limit: 1000, used: 1004, remaining: 0 },
+		});
+
+		const badCounters: readonly QuotaResponseJson[] = [
+			null,
+			"invalid",
+			{ used: 5 },
+			{ limit: 50, used: "bad", remaining: 50 },
+			{ limit: 50, used: -1, remaining: 51 },
+			{ limit: 50.5, used: 1, remaining: 49 },
+		];
+		for (const badCounter of badCounters) {
+			const reading = openrouterQuotaAdapter.normalize([{
+				spec: KEY_SPEC(),
+				json: {
+					data: {
+						limit: 50,
+						limit_remaining: 40,
+						free_model_daily_requests: badCounter,
+					},
+				},
+			}]);
+			expect(reading.openRouterKey).toEqual({
+				spendLimit: { state: "limited", remainingUsd: "40", limitUsd: "50", reset: null },
+			});
+			expect(reading.openRouterKey?.freeModelDailyRequests).toBeUndefined();
+		}
+
+		expect(() => openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { data: { limit: 50, limit_remaining: "not-a-number" } },
+		}])).toThrow();
+		expect(() => openrouterQuotaAdapter.normalize([{
+			spec: KEY_SPEC(),
+			json: { status: "missing-data" },
+		}])).toThrow();
 	});
 
 	test("limit_remaining is authoritative over the cumulative usage figure", () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
 		// `usage` is lifetime spend; only `limit_remaining` describes the cap window.
 		const reading = openrouterQuotaAdapter.normalize([{
-			spec: specs[0]!,
+			spec: KEY_SPEC(),
 			json: { data: { limit: 50, usage: 900, limit_remaining: 40 } },
 		}]);
 		expect(reading.windows?.[0]?.usedPercent).toBe(20);
 	});
 
 	test("without limit_remaining the usage bucket matching limit_reset is used", () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
 		// Charging a DAILY cap with lifetime usage would read as permanently exhausted.
 		const reading = openrouterQuotaAdapter.normalize([{
-			spec: specs[0]!,
+			spec: KEY_SPEC(),
 			json: {
 				data: { limit: 10, usage: 900, limit_reset: "daily", usage_daily: 2, usage_weekly: 8 },
 			},
@@ -367,27 +509,35 @@ describe("openrouter adapter", () => {
 	});
 
 	test("an overspent key clamps to a full bar instead of exceeding it", () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
 		const reading = openrouterQuotaAdapter.normalize([{
-			spec: specs[0]!,
+			spec: KEY_SPEC(),
 			json: { data: { limit: 50, limit_remaining: -12 } },
 		}]);
 		expect(reading.windows?.[0]?.usedPercent).toBe(100);
+		expect(reading.openRouterKey?.spendLimit).toEqual({
+			state: "limited", remainingUsd: "-12", limitUsd: "50", reset: null,
+		});
 	});
 
 	test("a zero limit is 'no cap configured', not a fully consumed one", () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
-		const reading = openrouterQuotaAdapter.normalize([{ spec: specs[0]!, json: { data: { limit: 0, usage: 5 } } }]);
+		const reading = openrouterQuotaAdapter.normalize([{ spec: KEY_SPEC(), json: { data: { limit: 0, usage: 5 } } }]);
 		expect(reading.windows).toEqual([]);
+		expect(reading.openRouterKey?.spendLimit).toEqual({
+			state: "unknown", remainingUsd: null, limitUsd: null, reset: null,
+		});
 	});
 
-	test("an overspent account reports zero credits, never a negative balance", () => {
-		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk");
+	test("an overspent independently authorized account reports zero credits, never a negative balance", () => {
+		const keySpec = KEY_SPEC();
 		const reading = openrouterQuotaAdapter.normalize([
-			{ spec: specs[0]!, json: { data: { limit: null } } },
-			{ spec: specs[1]!, json: { data: { total_credits: 10, total_usage: 14.5 } } },
+			{ spec: keySpec, json: { data: { limit: null, limit_remaining: null } } },
+			{
+				spec: { id: "credits", url: "https://openrouter.ai/api/v1/credits", method: "GET", headers: keySpec.headers },
+				json: { data: { total_credits: 10, total_usage: 14.5 } },
+			},
 		]);
 		expect(reading.balances).toEqual([{ kind: "credits", unit: "credits", amount: "0", primary: true }]);
+		expect(reading.openRouterKey?.spendLimit.state).toBe("unlimited");
 	});
 });
 

@@ -105,7 +105,9 @@ beforeEach(() => {
   useSnapshotStore.getState().clear();
   useSnapshotStore.getState().ingestSnapshot(snapshots[A]!);
   useChatStore.setState({ activeChatId: A, selectedCharacterId: `character-${A}`, generations: {}, draft: "Hello A", draftAttachments: [], messageActionId: null });
-  useProviderDataStore.setState({ profiles: [{ id: "profile", isActive: true, defaultModel: "model" } as ProviderProfileRecord] });
+  useProviderDataStore.setState({ profiles: [wireProviderProfile({ id: "profile", isActive: true, defaultModel: "model" })],
+    modelSettingsByProfile: {}, coauthorSettingsByProfile: {},
+  });
   useProviderStore.setState({ connection: { ...originalConnection, streamResponse: true } });
   useGenerationQueueStore.setState({ jobsByChat: {}, recordsByChat: {}, batchesByChat: {} });
   useBootstrapStore.setState({ data: null });
@@ -255,11 +257,34 @@ function planProfile(id: string, isActive: boolean): ProviderProfileRecord {
   } });
 }
 
-test("Co-Author's pre-stream plan authorization refusal keeps its draft and recovers the dispatched source", async () => {
+test.each([false, true])("RP waits for the complete plan reply with streaming off (per-model binding=%s)", async (bindPerModel) => {
+  const rp = { ...planProfile("rp", true), bindPerModel, streamResponse: bindPerModel };
+  useProviderDataStore.getState().setProfiles([rp]);
+  if (bindPerModel) useProviderDataStore.getState().setModelSettings(rp.id, [{
+    id: "rp-overlay", providerProfileId: rp.id, modelId: rp.defaultModel!, settings: { streamResponse: false }, createdAt: "", updatedAt: "",
+  }]);
+  const { result } = renderHook(() => useChatController());
+  let pending!: Promise<void>;
+  await act(async () => { pending = result.current.handleSend(); await requested.promise; });
+  expectVisible(A, "Old reply A");
+  expect(useChatStore.getState().generations[A]?.isSending).toBe(true);
+  await act(async () => {
+    generation.resolve(Response.json(snapshot(A, "Complete plan reply")));
+    await pending;
+  });
+  expect(requests).toEqual([`POST /api/chats/${A}/messages`]);
+  expectVisible(A, "Complete plan reply");
+});
+
+test.each([true, false])("Co-Author's plan authorization refusal keeps its draft and recovers the dispatched source (streaming=%s)", async (streaming) => {
   const rp = planProfile("rp", true);
   const author = planProfile("author", false);
   useProviderDataStore.getState().setProfiles([rp, author]);
-  useProviderStore.setState({ connection: { ...originalConnection, streamResponse: false } });
+  useProviderStore.setState({ connection: { ...originalConnection, streamResponse: !streaming } });
+  if (!streaming) useProviderDataStore.getState().setCoauthorSettings(author.id, {
+    providerProfileId: author.id, modelName: author.defaultModel, sortOrder: null, settings: { streamResponse: false },
+    createdAt: author.createdAt, updatedAt: author.updatedAt,
+  });
   const currentChat = snapshots[A]!;
   useSnapshotStore.getState().ingestSnapshot({ ...currentChat, activeChat: { ...currentChat.activeChat!, mode: "coauthor" } });
   const setup = { initialChatId: A, snapshot: null, isFirstRun: false, allCharacters: [], promptPresets: [],
@@ -281,7 +306,7 @@ test("Co-Author's pre-stream plan authorization refusal keeps its draft and reco
     expect(useModalStore.getState().isProviderModalOpen).toBe(false);
     clickToastAction(show.mock.calls[0]?.[1], "provider_plan_sign_in_again");
     expect(useModalStore.getState().providerPlanRecoveryTarget).toEqual({ profileId: author.id, binding: { kind: "local", accountId: "author-account" } });
-    expect(requests).toEqual([`POST /api/chats/${A}/messages/stream`]);
+    expect(requests).toEqual([`POST /api/chats/${A}/messages${streaming ? "/stream" : ""}`]);
   } finally {
     useModalStore.setState(originalModals);
     show.mockRestore();

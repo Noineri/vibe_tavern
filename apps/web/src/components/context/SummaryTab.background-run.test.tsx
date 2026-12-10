@@ -64,12 +64,12 @@ function summary(id = "old", chatId = "chat"): ChatSummaryRecord {
 const props = {
   onClose: () => {}, providers: [{ id: "provider", name: "Provider", defaultModel: "model", isActive: true }],
   contextWindow: { used: 0, limit: 100 }, currentSummary: "", messageCount: 12,
-  onSummarize: async () => "", onSaveSummary: async () => "", onFetchModelsForProfile: async () => [],
+  onSummarize: async () => "", onSaveSummary: async () => "",
 };
 function Harness({ isOpen = true, chatId = "chat" }: { isOpen?: boolean; chatId?: string }) {
   useChatEvents(chatId);
   const tab = useSummaryTab({ ...props, isOpen, activeChatId: chatId as ChatId });
-  return isOpen ? <><h1>{tab.detailTitle}</h1>{tab.detailEditor}</> : null;
+  return isOpen ? <><h1>{tab.detailTitle}</h1>{tab.detailEditor}{tab.generateAction}</> : null;
 }
 let rows: Record<string, ChatSummaryRecord[]>;
 let running: ManualSummaryRunState;

@@ -14,12 +14,19 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
       const body = c.req.valid("json");
       return c.json(await runtime.reorderProviderProfiles(body.updates));
     })
+    .patch("/api/providers/coauthor-order", zValidator("json", schemas.reorderCoauthorProviderProfilesSchema), async (c) => {
+      await runtime.reorderCoauthorProviderProfiles(c.req.valid("json").updates);
+      return c.json({ ok: true });
+    })
     .get("/api/providers/:providerId", async (c) => {
       return c.json(await runtime.fetchProviderProfile(c.req.param("providerId")));
     })
     .delete("/api/providers/:providerId", async (c) => {
       runtime.deleteProviderProfile(c.req.param("providerId"));
       return c.json({ ok: true });
+    })
+    .patch("/api/providers/:providerId/openrouter-warming", zValidator("json", schemas.openRouterWarmingIntentSchema), async (c) => {
+      return c.json(await runtime.updateProviderProfile(c.req.param("providerId"), { openRouterWarmingIntent: c.req.valid("json") }));
     })
     .patch("/api/providers/:providerId", zValidator("json", schemas.updateProviderWithAuthorizationSchema), async (c) => {
       return c.json(await runtime.updateProviderProfile(c.req.param("providerId"), c.req.valid("json")));
@@ -34,6 +41,9 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
     })
     .post("/api/providers/:providerId/activate", async (c) => {
       return c.json(await runtime.activateProviderProfile(c.req.param("providerId")));
+    })
+    .post("/api/providers/openrouter-endpoints", zValidator("json", schemas.openRouterEndpointsLookupSchema), async (c) => {
+      return c.json(await runtime.lookupOpenRouterEndpoints(c.req.valid("json")));
     })
     .post("/api/providers/fetch-models", zValidator("json", schemas.fetchModelsSchema), async (c) => {
       const body = c.req.valid("json");
@@ -95,10 +105,6 @@ export function createProviderRoutes(runtime: ProviderRuntimeApi) {
       return c.json({ ok: true });
     })
     // ── Co-Author per-connection generation set (CG-1) ──
-    .patch("/api/providers/coauthor-order", zValidator("json", schemas.reorderCoauthorProviderProfilesSchema), async (c) => {
-      await runtime.reorderCoauthorProviderProfiles(c.req.valid("json").updates);
-      return c.json({ ok: true });
-    })
     .get("/api/providers/:providerId/coauthor-settings", async (c) => {
       return c.json(await runtime.getCoauthorConnectionSettings(c.req.param("providerId")));
     })

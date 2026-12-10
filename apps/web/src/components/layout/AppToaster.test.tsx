@@ -25,8 +25,10 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import React from "react";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { flush } from "../../../test/flush.js";
+import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 
 useDomEnv();
+installI18nContextSeam({ custom: { t: (key) => key === "close" ? "Dismiss localized" : key, tDynamic: (key) => key } });
 
 const { act, render } = await import("@testing-library/react");
 const { toast } = await import("sonner");
@@ -95,10 +97,11 @@ describe("AppToaster mounts above every modal overlay", () => {
 
     // The in-modal failure path: an error toast fires while the modal is open.
     await act(async () => {
-      toastId = toast.error("boom");
+      toastId = toast.error("boom", { closeButton: true });
     });
     const ol = await settleToasterViewport();
     expect(ol).not.toBeNull();
+    expect(ol?.querySelector("[data-close-button]")?.getAttribute("aria-label")).toBe("Dismiss localized");
 
     // The Radix dialog portal is a <body> child (Radix Dialog.Portal default).
     const dialog = document.querySelector('[role="dialog"]');

@@ -4,7 +4,12 @@ import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 
 useDomEnv();
-installI18nContextSeam({ custom: { t: (key) => key, tDynamic: () => "Localized session" } });
+installI18nContextSeam({
+  custom: {
+    t: (key, opts) => (opts ? `${key}:${JSON.stringify(opts)}` : key),
+    tDynamic: () => "Localized session",
+  },
+});
 
 const { render, fireEvent } = await import("@testing-library/react");
 const { TooltipProvider } = await import("./Tooltip.js");
@@ -51,5 +56,106 @@ describe("QuotaSummaryRows", () => {
       if (clientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth);
       else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
     }
+  });
+
+  it("renders OpenRouter limited/unlimited/unknown key states cleanly and distinguishes zero or overspend from unlimited", () => {
+    const limitedView = render(
+      <QuotaSummaryRows
+        snapshot={{
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: "provider-or",
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt: "2026-12-08T12:00:00.000Z",
+          windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "Key", usedPercent: 36, resetsAt: null }],
+          openRouterKey: {
+            spendLimit: { state: "limited", remainingUsd: "6.4", limitUsd: "10", reset: "daily" },
+            freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
+          },
+        }}
+        lastError={null}
+        now={0}
+      />,
+    );
+    expect(limitedView.getByText("quota_openrouter_key_remaining")).toBeTruthy();
+    expect(limitedView.getByText("$6.4")).toBeTruthy();
+    expect(limitedView.getByText('quota_openrouter_key_cap:{"amount":"$10"} · quota_openrouter_reset_daily')).toBeTruthy();
+    expect(limitedView.getByText("quota_openrouter_free_source_server")).toBeTruthy();
+    expect(limitedView.getByText('quota_openrouter_free_server_value:{"used":12,"limit":50}')).toBeTruthy();
+    expect(limitedView.getByText('quota_openrouter_free_remaining:{"remaining":38}')).toBeTruthy();
+    expect(limitedView.getByText("quota_openrouter_key_remaining").className).not.toContain("truncate");
+    limitedView.unmount();
+
+    const overspentView = render(
+      <QuotaSummaryRows
+        snapshot={{
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: "provider-or",
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt: "2026-12-08T12:00:00.000Z",
+          windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "Key", usedPercent: 100, resetsAt: null }],
+          openRouterKey: {
+            spendLimit: { state: "limited", remainingUsd: "-0.25", limitUsd: "5", reset: null },
+          },
+        }}
+        lastError={null}
+        now={0}
+      />,
+    );
+    expect(overspentView.getByText("-$0.25").className).toContain("text-danger-text");
+    expect(overspentView.queryByText("quota_openrouter_key_unlimited")).toBeNull();
+    overspentView.unmount();
+
+    const unlimitedView = render(
+      <QuotaSummaryRows
+        snapshot={{
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: "provider-or",
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt: "2026-12-08T12:00:00.000Z",
+          windows: [],
+          openRouterKey: {
+            spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+          },
+        }}
+        lastError={null}
+        now={0}
+        openRouterFreeAttempts={{ utcDay: "2026-12-09", sentCount: 7 }}
+      />,
+    );
+    expect(unlimitedView.getByText("quota_openrouter_key_unlimited")).toBeTruthy();
+    expect(unlimitedView.queryByText("$0")).toBeNull();
+    expect(unlimitedView.getByText('quota_openrouter_free_local_value:{"sent":7}')).toBeTruthy();
+    expect(unlimitedView.getByText('quota_openrouter_free_source_local:{"day":"2026-12-09"}')).toBeTruthy();
+    expect(unlimitedView.queryByText("quota_no_data")).toBeNull();
+    unlimitedView.unmount();
+
+    const unknownView = render(
+      <QuotaSummaryRows
+        snapshot={{
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: "provider-or",
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt: "2026-12-08T12:00:00.000Z",
+          windows: [],
+          openRouterKey: {
+            spendLimit: { state: "unknown", remainingUsd: null, limitUsd: "25", reset: "monthly" },
+            freeModelDailyRequests: { limit: 50, used: 65, remaining: 0 },
+          },
+        }}
+        lastError={null}
+        now={0}
+        openRouterFreeAttempts={{ utcDay: "2026-12-09", sentCount: 99 }}
+      />,
+    );
+    expect(unknownView.getByText("quota_openrouter_key_unknown")).toBeTruthy();
+    expect(unknownView.getByText('quota_openrouter_key_cap:{"amount":"$25"} · quota_openrouter_reset_monthly')).toBeTruthy();
+    // Authoritative server counter overrides fallback local count; never merges or displays fallback.
+    expect(unknownView.getByText('quota_openrouter_free_server_value:{"used":65,"limit":50}')).toBeTruthy();
+    expect(unknownView.queryByText('quota_openrouter_free_local_value:{"sent":99}')).toBeNull();
+    unknownView.unmount();
   });
 });

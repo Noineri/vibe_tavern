@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  OPENROUTER_KEY_LIMIT_STATE,
   PROVIDER_BALANCE_KIND,
   PROVIDER_BALANCE_UNIT,
   PROVIDER_QUOTA_KIND,
@@ -7,6 +8,7 @@ import {
   PROVIDER_QUOTA_WINDOW_KIND,
   QUOTA_POLL_INTERVAL_MINUTES_MAX,
   QUOTA_POLL_INTERVAL_MINUTES_MIN,
+  normalizeOpenRouterMoney,
 } from "@vibe-tavern/domain";
 
 /**
@@ -18,6 +20,7 @@ import {
 export const canonicalUtcInstantSchema = z.string().datetime({ offset: false, precision: 3 });
 
 const CANONICAL_DECIMAL = /^-?(0|[1-9]\d*)(\.\d{1,8})?$/;
+const OPENROUTER_SIGNED_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const NEGATIVE_ZERO = /^-0(\.0+)?$/;
 
 /**
@@ -33,6 +36,57 @@ export const canonicalDecimalSchema = z.string().refine(
   (value) => CANONICAL_DECIMAL.test(value) && !NEGATIVE_ZERO.test(value),
   { message: "Expected a canonical decimal string (no exponent, no padding, no -0, ≤8 fractional digits)" },
 );
+
+/** Signed plain decimal string for OpenRouter `/key` USD fields (supports high vendor precision). */
+export const openRouterKeyMoneySchema = z.string().refine(
+  (value) => OPENROUTER_SIGNED_DECIMAL.test(value) && !NEGATIVE_ZERO.test(value),
+  { message: "Expected a plain OpenRouter decimal string (no exponent, no padding, no -0)" },
+);
+
+const openRouterPositiveUsdSchema = z.string().refine(
+  (value) => OPENROUTER_SIGNED_DECIMAL.test(value) && !value.startsWith("-") && /[1-9]/.test(value),
+  { message: "Expected a positive plain OpenRouter decimal string" },
+);
+
+export const openRouterKeyLimitStateSchema = z.nativeEnum(OPENROUTER_KEY_LIMIT_STATE);
+
+const openRouterKeyLimitedSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.limited),
+  remainingUsd: openRouterKeyMoneySchema,
+  limitUsd: openRouterPositiveUsdSchema.nullable(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+const openRouterKeyUnlimitedSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.unlimited),
+  remainingUsd: z.null(),
+  limitUsd: z.null(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+const openRouterKeyUnknownSchema = z.object({
+  state: z.literal(OPENROUTER_KEY_LIMIT_STATE.unknown),
+  remainingUsd: z.null(),
+  limitUsd: openRouterPositiveUsdSchema.nullable(),
+  reset: z.string().min(1).nullable(),
+}).strict();
+
+export const openRouterKeySpendLimitSchema = z.discriminatedUnion("state", [
+  openRouterKeyLimitedSchema,
+  openRouterKeyUnlimitedSchema,
+  openRouterKeyUnknownSchema,
+]);
+
+export const openRouterFreeModelDailyRequestsSchema = z.object({
+  limit: z.number().int().min(0),
+  used: z.number().int().min(0),
+  remaining: z.number().int().min(0),
+}).strict();
+
+export const openRouterKeyQuotaSchema = z.object({
+  spendLimit: openRouterKeySpendLimitSchema,
+  freeModelDailyRequests: openRouterFreeModelDailyRequestsSchema.optional(),
+}).strict();
 
 export const providerQuotaWindowKindSchema = z.nativeEnum(PROVIDER_QUOTA_WINDOW_KIND);
 export const providerBalanceKindSchema = z.nativeEnum(PROVIDER_BALANCE_KIND);
@@ -63,6 +117,7 @@ const windowedSnapshotSchema = z.object({
   /** MAY be empty: an OpenRouter key with no spend cap has nothing to window. */
   windows: z.array(providerQuotaWindowSchema),
   balances: z.array(providerBalanceAmountSchema).min(1).optional(),
+  openRouterKey: openRouterKeyQuotaSchema.optional(),
 }).strict();
 
 const balanceSnapshotSchema = z.object({
@@ -128,6 +183,13 @@ export const providerQuotaSnapshotSchema = z
     if (snapshot.kind === PROVIDER_QUOTA_KIND.windowed) {
       checkWindows(snapshot.windows, ctx);
       if (snapshot.balances) checkBalances(snapshot.balances, ctx);
+      if (snapshot.openRouterKey && snapshot.capabilityId !== "openrouter") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["openRouterKey"],
+          message: `OpenRouter key facts are only valid for capabilityId "openrouter", got "${snapshot.capabilityId}"`,
+        });
+      }
       return;
     }
     if (snapshot.kind === PROVIDER_QUOTA_KIND.balance) {
@@ -170,3 +232,105 @@ export const providerQuotaConfigSchema = z.discriminatedUnion("kind", [
 
 /** Body of `PUT /api/providers/:providerId/quota-config`. */
 export const updateProviderQuotaConfigSchema = providerQuotaConfigSchema;
+
+// ─── OpenRouter fallback & chat quota read models ───────────────────────────
+
+/** Canonical UTC calendar date (`YYYY-MM-DD`). */
+export const utcDaySchema = z.string().regex(
+  /^\d{4}-\d{2}-\d{2}$/,
+  "Expected UTC day in YYYY-MM-DD format",
+).refine(
+  (value) => {
+    const parsed = Date.parse(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+  },
+  "Expected a valid calendar date in YYYY-MM-DD format",
+);
+
+/** Non-negative canonical OpenRouter USD amount string (arbitrary precision, no trailing fraction zeroes). */
+export const openRouterNonNegativeUsdSchema = z.string().refine(
+  (value) => {
+    try {
+      return normalizeOpenRouterMoney(value) === value;
+    } catch {
+      return false;
+    }
+  },
+  { message: "Expected a canonical non-negative OpenRouter decimal string (no trailing fraction zeroes, no exponent, no -0)" },
+);
+
+/**
+ * Fallback local count of VT `:free` / `openrouter/free` / free-catalogue
+ * requests sent for the current key revision and UTC day when no current valid
+ * OpenRouter `/key` daily counter is reported.
+ */
+export const openRouterLocalFreeAttemptsSchema = z.object({
+  utcDay: utcDaySchema,
+  sentCount: z.number().int().min(0),
+}).strict();
+
+export type OpenRouterLocalFreeAttempts = z.infer<typeof openRouterLocalFreeAttemptsSchema>;
+
+export const chatOpenRouterSpendSummarySchema = z.object({
+  requestCount: z.number().int().min(0),
+  knownCount: z.number().int().min(0),
+  unknownCount: z.number().int().min(0),
+  knownCostUsd: openRouterNonNegativeUsdSchema,
+}).strict().superRefine((summary, ctx) => {
+  if (summary.knownCount + summary.unknownCount !== summary.requestCount) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["requestCount"],
+      message: "requestCount must equal knownCount + unknownCount",
+    });
+  }
+});
+
+export type ChatOpenRouterSpendSummary = z.infer<typeof chatOpenRouterSpendSummarySchema>;
+
+export const chatOpenRouterLastReplySchema = z.object({
+  requestId: z.string().min(1),
+  providerProfileId: z.string().min(1),
+  sentAt: canonicalUtcInstantSchema,
+  firstResponseAt: canonicalUtcInstantSchema.nullable(),
+  generationId: z.string().min(1).nullable(),
+  provider: z.string().min(1).nullable(),
+  serviceTier: z.string().min(1).nullable(),
+  endpointTag: z.string().min(1).nullable(),
+  costUsd: openRouterNonNegativeUsdSchema.nullable(),
+  inputTokens: z.number().int().min(0).nullable(),
+  cacheReadTokens: z.number().int().min(0).nullable(),
+  cacheWriteTokens: z.number().int().min(0).nullable(),
+  pinMismatch: z.boolean(),
+}).strict();
+
+export type ChatOpenRouterLastReply = z.infer<typeof chatOpenRouterLastReplySchema>;
+
+export const chatOpenRouterQuotaQuerySchema = z.object({
+  branchId: z.string().min(1).optional(),
+}).strict();
+
+export type ChatOpenRouterQuotaQuery = z.infer<typeof chatOpenRouterQuotaQuerySchema>;
+
+export const chatOpenRouterQuotaRecordSchema = z.object({
+  chatId: z.string().min(1),
+  branchId: z.string().min(1),
+  totals: chatOpenRouterSpendSummarySchema,
+  byPurpose: z.object({
+    chat: chatOpenRouterSpendSummarySchema,
+    warm: chatOpenRouterSpendSummarySchema,
+  }).strict(),
+  lastReply: chatOpenRouterLastReplySchema.nullable(),
+  cacheEstimate: z.object({
+    state: z.enum(["warm", "expired"]),
+    warmUntil: canonicalUtcInstantSchema,
+    provenance: z.object({
+      requestId: z.string().min(1), sentAt: canonicalUtcInstantSchema,
+      providerProfileId: z.string().min(1), branchId: z.string().min(1),
+      model: z.string().min(1), routeTag: z.string().min(1),
+      policy: z.enum(["claude", "gemini"]), ttl: z.enum(["5m", "1h"]),
+    }).strict(),
+  }).strict().nullable().optional(),
+}).strict();
+
+export type ChatOpenRouterQuotaRecord = z.infer<typeof chatOpenRouterQuotaRecordSchema>;

@@ -59,8 +59,12 @@ function DesktopInputArea({ data }: { data: ReturnType<typeof useInputArea> }) {
   // Render helpers
   function renderSendLabel(): string {
     if (isSending) return t("sending");
-    if (data.canUseLiveApi && draft.trim()) return t("send_message");
-    if (!data.canUseLiveApi) return t("send_unavailable");
+    // Mirrors the send TARGET, never the probe status (owner ruling
+    // 2026-12-09): a failed connection probe keeps the label normal — the
+    // TopBar provider dot carries the failure — and "unavailable" shows only
+    // when handleSend's no-provider backstop will refuse the click.
+    if (!data.hasSendTarget) return t("send_unavailable");
+    if (draft.trim()) return t("send_message");
     return t("type_a_message");
   }
   const sendLabel = renderSendLabel();

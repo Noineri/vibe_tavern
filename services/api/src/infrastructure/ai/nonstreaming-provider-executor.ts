@@ -9,7 +9,7 @@
 import { generateText, isStepCount } from "ai";
 import type { ProviderMetadata } from "ai";
 import type { ExtractedToolCall, ExtractedToolResult, GenerationResult } from "./provider-execution-types.js";
-import type { ProviderExecutionInput } from "./provider-execution-types.js";
+import type { OpenRouterObservation, ProviderExecutionInput } from "./provider-execution-types.js";
 import { resolveModel, resolveCompletionFormatHandoff, toSdkMessages, prepareSdkMessages, prepareProviderTools } from "./provider-executor-utils.js";
 import { buildSamplerConfig } from "./sampler-mapper.js";
 import { COAUTHOR_TRANSPORT, normalizeProviderType } from "@vibe-tavern/domain";
@@ -18,6 +18,8 @@ import { serializeProviderResponseTrace } from "./provider-response-trace.js";
 import { cancelled } from "../../shared/errors.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { prepareOpenRouterRpFetch } from "./openrouter-rp-routing.js";
+import { associateFlexEvidence, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
 import { prepareAttachmentMedia } from "./attachment-media.js";
 
 /** Loose `step.content` part shape — we only consume `tool-error` parts. */
@@ -108,13 +110,18 @@ export function extractNonstreamingToolInteractions(
 export async function nonstreamingProviderExecute(
   input: ProviderExecutionInput,
 ): Promise<GenerationResult> {
+  let evidence: FlexDispatchEvidence | undefined;
+  let observations: OpenRouterObservation[] | undefined;
   try {
     const providerFetch = await resolveProviderFetchForProfile(input.profile);
     // LS-3b/c: thread the preset's generation format (TC mode only) to the
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inference = await prepareOpenRouterRpFetch(input, providerFetch);
+    evidence = inference.evidence;
+    observations = inference.observations;
+    const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {
@@ -161,6 +168,7 @@ export async function nonstreamingProviderExecute(
       messages: conversationMessages,
       allowSystemInMessages: true,
       abortSignal: input.signal,
+      ...(inference.flex ? { maxRetries: 0 } : {}),
       // v7 excludes response bodies by default; opt back in so the provider-response-trace
       // (serializeProviderResponseStep) keeps capturing bodies as it did on v6.
       include: { responseBody: true },
@@ -217,14 +225,18 @@ export async function nonstreamingProviderExecute(
         : undefined,
       sentConfig,
       providerResponse,
+      openRouterObservations: inference.observations,
       toolCalls: extractedToolCalls.length > 0 ? extractedToolCalls : undefined,
       toolResults: extractedToolResults.length > 0 ? extractedToolResults : undefined,
     };
   } catch (error) {
-    if (input.signal?.aborted) throw cancelled();
+    if (input.signal?.aborted) throw Object.assign(cancelled(), { openRouterObservations: observations });
     // Normalize at the execution boundary: classify once into ProviderExecutionError
     // so the category, providerType, and statusCode travel as structured data
     // (the SSE/HTTP emit sites and the global error handler read them).
-    throw wrapProviderExecutionError(error, input.profile.providerPreset);
+    const wrapped = wrapProviderExecutionError(error, input.profile.providerPreset);
+    wrapped.openRouterObservations = observations;
+    associateFlexEvidence(wrapped, evidence);
+    throw wrapped;
   }
 }

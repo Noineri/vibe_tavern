@@ -33,6 +33,8 @@ import type { ToolSet } from "ai";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import type { ExtractedToolCall, ExtractedToolResult, GenerationResult, ProviderStreamResult } from "../../infrastructure/ai/provider-execution-types.js";
 import { detectPrefillRejection } from "../../infrastructure/ai/prefill-rejection-detector.js";
+import { blocksFlexFallback } from "../../infrastructure/ai/openrouter-flex-retry.js";
+export { blocksFlexFallback } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import { mergeContinuation } from "../../infrastructure/ai/merge-continuation.js";
 import { ensurePrefillInResponse } from "../../infrastructure/ai/ensure-prefill-in-response.js";
 import { extractThinkingTags } from "../../infrastructure/ai/extract-thinking-tags.js";
@@ -57,6 +59,7 @@ export interface StreamStartInput extends LiveChatMediaInput {
   chatId: string;
   profile: StoredProviderProfileRecord;
   model: string;
+  rpRouting?: boolean;
   transport?: CoauthorTransport;
   signal?: AbortSignal;
   prefill?: string;
@@ -268,7 +271,7 @@ export async function runContinueFallback<TSnapshot extends FallbackVariantSnaps
     withTokenContext: <T>(provider: { profile: StoredProviderProfileRecord; model: string }, fn: () => Promise<T>) => Promise<T>;
   },
   input: ContinueFallbackAttemptInput,
-  provider: { profile: StoredProviderProfileRecord; model: string },
+  provider: { profile: StoredProviderProfileRecord; model: string; rpRouting?: boolean },
   reason: ContinueFallbackReason,
 ): Promise<{
   promptMessageCount: number;
@@ -290,6 +293,7 @@ export async function runContinueFallback<TSnapshot extends FallbackVariantSnaps
     result = await deps.executeNonstreaming({
       profile: provider.profile,
       model: provider.model,
+      ...(provider.rpRouting ? { rpRouting: true } : {}),
       transport: input.transport,
       prompt,
       signal: input.signal,
@@ -331,7 +335,7 @@ export async function* runContinueFallbackStream<TSnapshot extends FallbackVaria
     withTokenContext: <T>(provider: { profile: StoredProviderProfileRecord; model: string }, fn: () => Promise<T>) => Promise<T>;
   },
   input: ContinueFallbackAttemptInput,
-  provider: { profile: StoredProviderProfileRecord; model: string },
+  provider: { profile: StoredProviderProfileRecord; model: string; rpRouting?: boolean },
   reason: ContinueFallbackReason,
 ): AsyncGenerator<{ event: string; data: string }> {
   logSendDebug("live.continue-stream.fallback.entry", { chatId: input.chatId, messageId: input.messageId, model: provider.model, reason });
@@ -456,6 +460,7 @@ export async function* drainContinuePrefillWithRetry<TSnapshot extends FallbackV
       },
     }),
     onCleanRejection,
+    () => blocksFlexFallback(streamResult),
   );
 }
 
@@ -475,12 +480,13 @@ export async function* drainContinuePrefillWithRetry<TSnapshot extends FallbackV
 export async function* relayStreamWithRejectionDetection(
   events: AsyncGenerator<{ event: string; data: string }>,
   onCleanRejection: (message: string) => void,
+  blocksRetry: () => boolean = () => false,
 ): AsyncGenerator<{ event: string; data: string }> {
   let sawContent = false;
   for await (const event of events) {
     if (event.event === "error" && !sawContent) {
       const message = readStreamErrorMessage(event.data);
-      if (message !== undefined && detectPrefillRejection({ message })) {
+      if (message !== undefined && !blocksRetry() && detectPrefillRejection({ message })) {
         onCleanRejection(message);
         return; // swallow the error event — no SSE byte of the rejected attempt reaches the client
       }

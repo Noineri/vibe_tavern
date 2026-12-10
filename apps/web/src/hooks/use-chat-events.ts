@@ -10,6 +10,7 @@ import { useGenerationQueueStore } from "../stores/generation-queue-store.js";
 import { refreshGenerationQueue } from "../lib/chat-generation-queue-client.js";
 import { getGatewayBaseUrl } from "../api/client.js";
 import { appendTokenQuery } from "../lib/mobile-token.js";
+import { chatQuotaModel } from "./chat-quota-model.js";
 
 // ────────────────────────────────────────────────────────────────────────────
 // useChatEvents — per-chat SSE subscription (W7 / SPC-7b)
@@ -134,8 +135,13 @@ export function useChatEvents(activeChatId: string | null): void {
       const onQueue = () => {
         if (isCurrent()) void refreshGenerationQueue(chatId).catch((error: unknown) => console.warn("[chat-queue] refresh failed", error));
       };
+      const onQuota = () => {
+        if (isCurrent()) void chatQuotaModel.invalidate(chatId);
+      };
       eventSource.addEventListener("queue.updated", onQueue);
+      eventSource.addEventListener("openrouter.quota.updated", onQuota);
       eventSource.addEventListener("ready", onQueue);
+      eventSource.addEventListener("ready", onQuota);
     }
   }, [activeChatId, byChat, holdsByChat, jobsByChat]);
 

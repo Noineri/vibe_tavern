@@ -85,6 +85,31 @@ afterEach(() => {
 });
 
 describe("GalleryLightbox description stack scroll chrome (CNR-8k)", () => {
+  it("mounts through a body portal so the overlay escapes isolated ancestors", () => {
+    // The gallery grid renders inside the shared ScrollArea viewport, which
+    // carries `isolate` (a stacking context confining every descendant
+    // z-index — load-bearing for its overlay lanes). The top bar is
+    // `sticky z-50` in the ROOT context, so an inline fixed z-[100] overlay
+    // inside the viewport paints UNDER the top bar: the opened lightbox
+    // fails to dim it (owner defect 2026-12-06). The chat AttachmentGrid
+    // lightbox — the component this one was ported from — portals to
+    // document.body for exactly this reason; the port missed it.
+    const view = render(
+      <div style={{ isolation: "isolate" }}>
+        <GalleryLightbox
+          characterId="char-1"
+          assets={ASSETS}
+          index={0}
+          onIndexChange={() => {}}
+          onClose={() => {}}
+        />
+      </div>,
+    );
+    const overlay = view.baseElement.querySelector<HTMLElement>('div[class*="z-[100]"]')!;
+    expect(overlay).toBeTruthy();
+    expect(overlay.parentElement).toBe(document.body);
+  });
+
   it("rides the thin vertical lane with the cap and stack layout preserved", () => {
     const view = render(
       <GalleryLightbox
@@ -95,7 +120,8 @@ describe("GalleryLightbox description stack scroll chrome (CNR-8k)", () => {
         onClose={() => {}}
       />,
     );
-    const lane = view.container.querySelector<HTMLElement>('[data-scroll-area="thin"]')!;
+    // Portaled to document.body — query the baseElement, not view.container.
+    const lane = view.baseElement.querySelector<HTMLElement>('[data-scroll-area="thin"]')!;
     expect(lane).toBeTruthy();
     // Caps as today (max-h-full) + width (max-w-2xl) on the ROOT; the
     // centered stack layout and the old p-2 padding ride the content element

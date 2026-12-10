@@ -1,6 +1,6 @@
 import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
 import { generateText, streamText } from "ai";
-import { googleInteractionsProtocol } from "../src/domain/providers/google-interactions-adapter.js";
+import { googleInteractionsProtocol, isGoogleInteractionsAgentSlug } from "../src/domain/providers/google-interactions-adapter.js";
 import { resolveProtocol, PROTOCOL_CAPABILITIES } from "../src/domain/providers/protocol-registry.js";
 import { normalizeProviderType, resolveSamplerSet, PROVIDER_TYPE } from "@vibe-tavern/domain";
 import { testFetch } from "./test-fetch-seam.js";
@@ -14,6 +14,7 @@ let mockFetch: ReturnType<typeof mock>;
  *  it, so the suite declares the fields it characterizes here. */
 interface InteractionsRequestBody {
 	model: string;
+	agent?: string;
 	input: unknown;
 	previous_interaction_id?: string;
 	generation_config?: Record<string, unknown>;
@@ -183,6 +184,44 @@ describe("google_interactions adapter — generateText", () => {
       max_output_tokens: 512,
     });
   });
+
+  it("sends an agent preset through the `agent` field, not `model` (Google 400s the model field for agents)", async () => {
+    setupMockFetch(() => new Response(JSON.stringify(INTERACTION_RESPONSE), {
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    }));
+
+    const model = googleInteractionsProtocol.resolveModel(profile(), "antigravity-preview-latest");
+    const result = await generateText({ model, prompt: "Привет!" });
+
+    expect(result.text).toBe("Привет из Interactions API!");
+    expect(lastRequest!.url).toBe("https://generativelanguage.googleapis.com/v1beta/interactions");
+    expect(lastRequest!.body.agent).toBe("antigravity-preview-latest");
+    expect(lastRequest!.body.model).toBeUndefined();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// Agent-slug predicate (the model/agent field split)
+// ═══════════════════════════════════════════════════════════════════════
+
+describe("isGoogleInteractionsAgentSlug", () => {
+  it("matches the agent families — the SDK union plus live-only slugs", () => {
+    expect(isGoogleInteractionsAgentSlug("antigravity-preview-05-2026")).toBe(true);
+    expect(isGoogleInteractionsAgentSlug("antigravity-preview-09-2026")).toBe(true);
+    expect(isGoogleInteractionsAgentSlug("antigravity-preview-latest")).toBe(true);
+    expect(isGoogleInteractionsAgentSlug("deep-research-preview-04-2026")).toBe(true);
+    expect(isGoogleInteractionsAgentSlug("deep-research-max-preview-04-2026")).toBe(true);
+  });
+
+  it("does not match model ids, near-miss noise, or empty input", () => {
+    expect(isGoogleInteractionsAgentSlug("gemini-4-hydrogen")).toBe(false);
+    expect(isGoogleInteractionsAgentSlug("gemini-2.5-flash")).toBe(false);
+    expect(isGoogleInteractionsAgentSlug("antigravityism")).toBe(false);
+    expect(isGoogleInteractionsAgentSlug("deep-researcher-2")).toBe(false);
+    expect(isGoogleInteractionsAgentSlug("")).toBe(false);
+    expect(isGoogleInteractionsAgentSlug(" antigravity-preview-latest ")).toBe(true);
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -224,6 +263,25 @@ describe("google_interactions adapter — testChat", () => {
 
     expect(result.success).toBe(false);
     if (!result.success) expect(result.error).toContain("This model only supports Interactions API.");
+  });
+
+  it("test-chat sends an agent preset through the `agent` field", async () => {
+    setupMockFetch(() => new Response(JSON.stringify(INTERACTION_RESPONSE), {
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+    }));
+
+    const result = await googleInteractionsProtocol.testChat({
+      baseUrl: "https://generativelanguage.googleapis.com",
+      apiKey: "test-key-123",
+      model: "antigravity-preview-09-2026",
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) expect(result.reply).toBe("Привет из Interactions API!");
+    expect(lastRequest!.body.agent).toBe("antigravity-preview-09-2026");
+    expect(lastRequest!.body.model).toBeUndefined();
+    expect(lastRequest!.body.input).toBe("Hi");
   });
 });
 

@@ -66,9 +66,10 @@ let useQuotaStore: typeof import("../../../stores/quota-store.js").useQuotaStore
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
 let waitFor: typeof import("@testing-library/react").waitFor;
+let act: typeof import("@testing-library/react").act;
 
 beforeAll(async () => {
-  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
+  ({ render, fireEvent, waitFor, act } = await import("@testing-library/react"));
   ({ ProviderQuotaPanel } = await import("./ProviderQuotaPanel.js"));
   ({ useQuotaStore } = await import("../../../stores/quota-store.js"));
 });
@@ -296,5 +297,110 @@ describe("ProviderQuotaPanel", () => {
       expect(getByText('quota_remaining_value:{"percent":50}')).toBeTruthy();
     });
     expect(getByText("$12.40")).toBeTruthy();
+  });
+
+  test("renders OpenRouter key remainder and authoritative server free counter while keeping quota controls intact", async () => {
+    capability = {
+      providerProfileId: PROFILE,
+      kind: PROVIDER_QUOTA_KIND.windowed,
+      capabilityId: "openrouter",
+      capabilityVersion: 2,
+      pollIntervalMs: 300_000,
+      reason: null,
+    };
+    record = {
+      providerProfileId: PROFILE,
+      config: WINDOWED_CONFIG,
+      snapshot: {
+        kind: PROVIDER_QUOTA_KIND.windowed,
+        providerProfileId: PROFILE,
+        capabilityId: "openrouter",
+        capabilityVersion: 2,
+        observedAt: "2026-12-09T10:00:00.000Z",
+        windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "Primary key", usedPercent: 36, resetsAt: null }],
+        openRouterKey: {
+          spendLimit: { state: "limited", remainingUsd: "6.4", limitUsd: "10", reset: "weekly" },
+          freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
+        },
+      },
+      lastError: null,
+      updatedAt: "2026-12-09T10:00:00.000Z",
+    };
+
+    const { findByText, getByLabelText, getByText } = render(<ProviderQuotaPanel providerProfileId={PROFILE} />);
+    fireEvent.click(await findByText("quota_section"));
+
+    await waitFor(() => expect(getByText("$6.4")).toBeTruthy());
+    expect(getByText('quota_openrouter_key_cap:{"amount":"$10"} · quota_openrouter_reset_weekly')).toBeTruthy();
+    expect(getByText('quota_openrouter_free_server_value:{"used":12,"limit":50}')).toBeTruthy();
+    expect(getByText('quota_openrouter_free_remaining:{"remaining":38}')).toBeTruthy();
+    expect(getByText("quota_openrouter_free_source_server")).toBeTruthy();
+
+    // Other quota settings remain untouched and functional.
+    expect(getByLabelText("quota_low_notify")).toBeTruthy();
+    expect(getByLabelText("quota_reset_notify")).toBeTruthy();
+    expect(getByText("quota_poll_interval")).toBeTruthy();
+    fireEvent.click(getByText('quota_minutes_short:{"minutes":3}'));
+    await waitFor(() => expect(updateCalls).toHaveLength(1));
+    expect(updateCalls[0]).toMatchObject({ pollIntervalMinutes: 3 });
+  });
+
+  test("projects OpenRouter local free-attempt fallback through quota-store and clears it once server counter arrives", async () => {
+    capability = {
+      providerProfileId: PROFILE,
+      kind: PROVIDER_QUOTA_KIND.windowed,
+      capabilityId: "openrouter",
+      capabilityVersion: 2,
+      pollIntervalMs: 300_000,
+      reason: null,
+    };
+    record = {
+      providerProfileId: PROFILE,
+      config: WINDOWED_CONFIG,
+      snapshot: null,
+      lastError: "http",
+      updatedAt: null,
+      openRouterFreeAttempts: { utcDay: "2026-12-09", sentCount: 4 },
+    };
+
+    const { findByText, getByText, queryByText } = render(<ProviderQuotaPanel providerProfileId={PROFILE} />);
+    fireEvent.click(await findByText("quota_section"));
+
+    await waitFor(() => expect(getByText('quota_openrouter_free_local_value:{"sent":4}')).toBeTruthy());
+    expect(getByText('quota_openrouter_free_source_local:{"day":"2026-12-09"}')).toBeTruthy();
+    expect(getByText("quota_error_poll")).toBeTruthy();
+    expect(queryByText("quota_no_data")).toBeNull();
+    expect(useQuotaStore.getState().entries[PROFILE]?.openRouterFreeAttempts).toEqual({
+      utcDay: "2026-12-09",
+      sentCount: 4,
+    });
+
+    // Later server poll reports current valid /key counter and unlimited cap -> fallback is cleared and replaced.
+    record = {
+      providerProfileId: PROFILE,
+      config: WINDOWED_CONFIG,
+      snapshot: {
+        kind: PROVIDER_QUOTA_KIND.windowed,
+        providerProfileId: PROFILE,
+        capabilityId: "openrouter",
+        capabilityVersion: 2,
+        observedAt: "2026-12-09T10:05:00.000Z",
+        windows: [],
+        openRouterKey: {
+          spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+          freeModelDailyRequests: { limit: 50, used: 9, remaining: 41 },
+        },
+      },
+      lastError: null,
+      updatedAt: "2026-12-09T10:05:00.000Z",
+    };
+
+    await act(async () => {
+      await useQuotaStore.getState().fetchQuota(PROFILE);
+    });
+    await waitFor(() => expect(getByText("quota_openrouter_key_unlimited")).toBeTruthy());
+    expect(getByText('quota_openrouter_free_server_value:{"used":9,"limit":50}')).toBeTruthy();
+    expect(queryByText('quota_openrouter_free_local_value:{"sent":4}')).toBeNull();
+    expect(useQuotaStore.getState().entries[PROFILE]?.openRouterFreeAttempts).toBeUndefined();
   });
 });

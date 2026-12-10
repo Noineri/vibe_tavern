@@ -346,6 +346,7 @@ export interface RegexRuntimeApi {
 // ─── Provider ────────────────────────────────────────────────────────
 
 export interface ProviderRuntimeApi extends CoauthorConnectionSettingsRuntimeApi {
+	lookupOpenRouterEndpoints: (body: import("@vibe-tavern/api-contracts").OpenRouterEndpointsLookup) => Promise<import("@vibe-tavern/api-contracts").OpenRouterEndpointsStatusDto>;
 	listProviderProfiles: () => Promise<ClientProviderProfileRecord[]>;
 	reorderProviderProfiles: (updates: Array<{ id: string; sortOrder: number }>) => Promise<ClientProviderProfileRecord[]>;
 	fetchProviderProfile: (providerProfileId: string) => Promise<ClientProviderProfileRecord>;

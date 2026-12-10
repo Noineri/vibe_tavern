@@ -15,6 +15,8 @@ export type ManualSummaryRunState = z.infer<typeof manualSummaryRunStateSchema>;
 export const manualSummaryStopResponseSchema = z.object({ stopped: z.boolean() });
 export type ManualSummaryStopResponse = z.infer<typeof manualSummaryStopResponseSchema>;
 
+const priorSummaryCountSchema = z.number().int().min(0).max(100);
+
 export const autoSummaryConfigSchema = z.object({
   enabled: z.boolean().default(false),
   everyN: z.number().int().min(1).max(500).default(20),
@@ -27,7 +29,7 @@ export const autoSummaryConfigSchema = z.object({
   // How many of the most-recent preceding summaries to include (0 = none,
   // equivalent to includePriorSummaries=false). User-facing count — not a
   // token fraction — so continuity depth is direct and predictable.
-  maxPriorSummaries: z.number().int().min(0).max(100).default(10),
+  maxPriorSummaries: priorSummaryCountSchema.default(10),
   providerProfileId: z.string().trim().optional(),
   model: z.string().trim().optional(),
 });
@@ -53,18 +55,21 @@ export const updateChatSummarySchema = z.object({
   sortOrder: z.number().int().optional(),
 });
 
-export const generateChatSummarySchema = z.object({
+const summaryInputBudgetSchema = z.number().int().min(1);
+const rangedSummarySourceSchema = z.object({
   providerProfileId: z.string().min(1),
   model: z.string().trim().optional(),
   summarizedFrom: z.number().int().min(1),
   summarizedTo: z.number().int().min(1),
+  includePriorSummaries: z.boolean().default(true),
+  maxPriorSummaries: priorSummaryCountSchema.optional(),
+});
+
+export const generateChatSummarySchema = rangedSummarySourceSchema.extend({
   targetSummaryId: z.string().trim().optional(),
   label: z.string().trim().optional(),
   includeInContext: z.boolean().optional().default(true),
   excludeSummarized: z.boolean().optional().default(true),
-  // SUMMARY_PRIOR_CONTEXT_PLAN (SPC-3): per-call override of the auto-summary
-  // toggle for manual ranged summaries. Default ON (mirrors autoSummaryConfig).
-  includePriorSummaries: z.boolean().optional().default(true),
   // SUM-2: per-call sampler overrides for ranged-summary generation. Absent =
   // inherit from the provider profile, so summaries match RP temperature by
   // default but can be cooled down (thinking models at high temperature drift
@@ -73,8 +78,22 @@ export const generateChatSummarySchema = z.object({
   // assembler admits (replaces effectiveProfile.contextBudget when set).
   temperature: z.number().min(0).max(2).optional(),
   maxOutputTokens: z.number().int().min(1).optional(),
-  contextBudget: z.number().int().min(1).optional(),
+  contextBudget: summaryInputBudgetSchema.optional(),
 });
+
+/** Read-only preflight measures the same source, before history compaction. */
+export const estimateChatSummaryBudgetSchema = rangedSummarySourceSchema.extend({
+  branchId: z.string().min(1),
+  contextBudget: summaryInputBudgetSchema,
+});
+export type EstimateChatSummaryBudgetInput = z.input<typeof estimateChatSummaryBudgetSchema>;
+
+export const chatSummaryBudgetSchema = z.object({
+  branchId: z.string().min(1),
+  inputTokens: z.number().int().nonnegative(),
+  contextBudget: summaryInputBudgetSchema,
+});
+export type ChatSummaryBudget = z.infer<typeof chatSummaryBudgetSchema>;
 
 export const updateMemorySettingsSchema = z.object({
   messageHistoryLimit: z.number().int().min(0).optional(),

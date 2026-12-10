@@ -15,6 +15,7 @@
 
 import { create } from "zustand";
 import type {
+  OpenRouterLocalFreeAttempts,
   ProviderQuotaCapabilityRecord,
   ProviderQuotaRecord,
 } from "@vibe-tavern/api-contracts";
@@ -44,6 +45,8 @@ export interface QuotaProfileEntry {
   /** Failure of OUR request to the backend — unrelated to `lastError`. */
   loadError: string | null;
   updatedAt: string | null;
+  /** Server-projected local VT free-attempt fallback count for the current key revision and UTC day. */
+  openRouterFreeAttempts?: OpenRouterLocalFreeAttempts;
 }
 
 interface QuotaState {
@@ -87,6 +90,7 @@ function applyRecord(entry: QuotaProfileEntry, record: ProviderQuotaRecord): Quo
     lastError: record.lastError,
     loadError: null,
     updatedAt: record.updatedAt,
+    openRouterFreeAttempts: record.openRouterFreeAttempts,
   };
 }
 

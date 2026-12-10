@@ -87,6 +87,8 @@ export async function runWindowsVaultOperation(
   const executable = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const processHandle = Bun.spawn({
     cmd: [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", OWNER_ONLY_IO],
+    // Detached or packaged servers may have no console for this child to inherit.
+    windowsHide: true,
     env: {
       SystemRoot: systemRoot,
       WINDIR: systemRoot,

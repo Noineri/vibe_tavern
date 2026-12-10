@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { PROVIDER_TYPE } from "@vibe-tavern/domain";
 import { useT } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
@@ -7,7 +8,7 @@ import { CustomTooltip } from "../../shared/Tooltip.js";
 import { InlineNumField } from "./ProviderSamplerNumberField.js";
 import { ReasoningEffortControl } from "./reasoning-effort-control.js";
 
-type TuningValues = Pick<ProviderSamplerValues, "providerPreset" | "contextBudget" | "pinContextBudget" | "reasoningEffort" | "showReasoning">;
+type TuningValues = Pick<ProviderSamplerValues, "providerPreset" | "contextBudget" | "pinContextBudget" | "reasoningEffort" | "showReasoning" | "streamResponse">;
 
 interface ContextBudgetFieldProps {
   values: Pick<TuningValues, "providerPreset" | "contextBudget" | "pinContextBudget">;
@@ -55,9 +56,10 @@ export function ProviderContextBudgetField({ values, onChange }: ContextBudgetFi
   );
 }
 
-/** Local prompt sizing and supported reasoning controls, without the dormant sampler form. */
+/** Supported plan tuning and app-side delivery, without the dormant sampler form. */
 export function ProviderPlanTuning({ values, onChange }: { values: TuningValues; onChange: ProviderSamplerOnChange }) {
   const { t } = useT();
+  const streamId = useId();
   return (
     <section className="mb-4 mt-5 grid min-w-0 gap-4">
       <p className="border-b border-border2 pb-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
@@ -65,6 +67,13 @@ export function ProviderPlanTuning({ values, onChange }: { values: TuningValues;
       </p>
       <ProviderContextBudgetField values={values} onChange={onChange} />
       <ReasoningEffortControl value={values.reasoningEffort} onChange={(effort) => onChange("reasoningEffort", effort)} />
+      <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-s2 px-4 py-3">
+        <Toggle id={streamId} checked={values.streamResponse} onChange={(value) => onChange("streamResponse", value)} />
+        <div className="min-w-0">
+          <label htmlFor={streamId} className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("stream_response")}</label>
+          <p className="mt-0.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">{t("provider_plan_stream_response_hint")}</p>
+        </div>
+      </div>
       <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-s2 px-4 py-3">
         <Toggle checked={values.showReasoning} onChange={(value) => onChange("showReasoning", value)} aria-label={t("show_reasoning")} />
         <span className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("show_reasoning")}</span>

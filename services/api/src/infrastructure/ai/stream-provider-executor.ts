@@ -17,6 +17,8 @@ import { createMappedStream, mapFinish, safeStreamTextPromise, safeReasoningProm
 import { prepareAttachmentMedia } from "./attachment-media.js";
 import { wrapProviderExecutionError } from "./provider-error-wrapper.js";
 import { resolveProviderFetchForProfile } from "../../domain/providers/provider-fetch-factory.js";
+import { prepareOpenRouterRpFetch } from "./openrouter-rp-routing.js";
+import { associateFlexEvidence } from "./openrouter-flex-retry.js";
 
 /**
  * Streaming-native provider executor.
@@ -31,7 +33,8 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
     // completion seam — manual sequences render through it; auto resolves per
     // protocol capability (backend template on llama-server, default else).
     const format = resolveCompletionFormatHandoff(input.profile, input.prompt.completionFormat);
-    const model = resolveModel(input.profile, input.model, input.transport, providerFetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
+    const inference = await prepareOpenRouterRpFetch(input, providerFetch);
+    const model = resolveModel(input.profile, input.model, input.transport, inference.fetch, format, { policySnapshot: input.policySnapshot, plan: input.plan });
     const { messages, visionGate, hasAttachments, visionDescriptions } = await prepareAttachmentMedia(toSdkMessages(input.prompt), input, providerFetch);
 
     const { conversationMessages } = await prepareSdkMessages(messages, {
@@ -80,6 +83,7 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
       messages: conversationMessages,
       allowSystemInMessages: true,
       abortSignal: input.signal,
+      ...(inference.flex ? { maxRetries: 0 } : {}),
       ...samplerConfig,
       ...(responsesProviderOptions ? { providerOptions: responsesProviderOptions } : {}),
       ...(providerTools ? { tools: providerTools } : {}),
@@ -95,14 +99,17 @@ export const streamProviderExecutor: ProviderExecutor = async (input) => {
     const text = safeStreamTextPromise(result.text, input.signal);
     const reasoning = safeReasoningPromise(result.reasoningText, input.signal);
 
-    return {
+    const execution = {
       stream,
       finished,
       text,
       reasoning,
       sentConfig,
       providerResponse: state.providerResponse,
+      openRouterObservations: inference.observations,
     };
+    associateFlexEvidence(execution, inference.evidence);
+    return execution;
   } catch (error) {
     if (input.signal?.aborted) throw cancelled();
     // Setup error (streamText() failed before iteration began): normalize at the

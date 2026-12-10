@@ -15,6 +15,7 @@
 
 import {
 	PROVIDER_QUOTA_KIND,
+	type OpenRouterKeyQuota,
 	type ProviderBalanceAmount,
 	type ProviderQuotaKind,
 	type ProviderQuotaNoneReason,
@@ -76,6 +77,7 @@ export interface QuotaNormalizedReading {
 	 */
 	readonly windows?: readonly ProviderQuotaWindow[];
 	readonly balances?: readonly ProviderBalanceAmount[];
+	readonly openRouterKey?: OpenRouterKeyQuota;
 }
 
 /** The kinds an adapter can have. `none` is data, not an adapter. */

@@ -20,6 +20,7 @@ import { isTextMime } from "@vibe-tavern/domain";
 import { createChatAttachmentActions, type AttachmentSummaryExecutor } from "./chat-attachment-actions.js";
 import { resolveChatDescribeTarget, resolveChatImageRoute } from "./chat-image-route.js";
 import { ChatGenerationQueueAdapter } from "./chat-generation-queue-adapter.js";
+import { createChatSummaryActions } from "./chat-summary-actions.js";
 import { resolveDiceCommit, resolveExperienceCommit, resolveStoryCardCommit } from "./chat-send-commit.js";
 import type { AgentRunRegistry } from "../../domain/agent/agent-run-registry.js";
 import type { AgentRunOwner } from "@vibe-tavern/domain";
@@ -34,7 +35,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		private readonly stores: StoreContainer,
 		private readonly sessionRuntime: SessionRuntime,
 		private readonly liveChatOrchestrator: LiveChatOrchestrator,
-		private readonly chatSummaryService: ChatSummaryService,
+		chatSummaryService: ChatSummaryService,
 		private readonly providerProfileService: ProviderProfileService,
 		private readonly assetService: AssetService,
 		/** STT_PLAN ST-6: the SttAdapter's profile-bound transcription path —
@@ -46,6 +47,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		agentRuns?: AgentRunRegistry<AgentRunOwner>,
 	) {
 		super(stores, agentRuns);
+		this.summaryActions = createChatSummaryActions(stores, sessionRuntime, chatSummaryService);
 		// DMT-24: the Director swipe delegate's generation service (the narrow
 		// `DirectorSwipeGenerationService` domain seam) — the internal
 		// branch-pinned RP regeneration (chat-director-swipe-run.ts, extracted
@@ -77,8 +79,25 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 *  delegate's `generation` service). */
 	readonly runBranchPinnedRegeneration: DirectorSwipeGenerationService["runBranchPinnedRegeneration"];
 
+	private openRouterWarm?: import("../../domain/chat/openrouter-cache-warm-service.js").OpenRouterCacheWarmService;
+
+	private invalidateWarm<T>(chatId: string, mutation: () => T): T {
+		this.openRouterWarm?.invalidateChat(chatId);
+		return mutation();
+	}
+
+	bindOpenRouterWarm(warm: NonNullable<ChatAdapter["openRouterWarm"]>): void {
+		this.openRouterWarm = warm;
+		warm.bindForegroundRuns(this.agentRuns);
+	}
+
 	protected override runGenerationTurn(chatId: string, branchId: string, turn: ChatGenerationTurn, signal: AbortSignal, native = false) {
-		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), turn(signal), !native);
+		// The run gate has already cancelled the warm. Join its bounded abort before touching the provider:
+		// overlapping requests make receipts and sliding cache writes nondeterministic. Foreground always wins.
+		const join = this.openRouterWarm?.waitForWarm(chatId);
+		const authority = this.openRouterWarm?.prepareForegroundAuthority(chatId, branchId);
+		const events = join || authority ? (async function* () { if (join) await join; if (authority) await authority; yield* turn(signal); })() : turn(signal);
+		return this.sessionRuntime.chatRuntime.withGenerationScope(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId), events, !native);
 	}
 
 	getCoauthorReview: ChatRuntimeApi["getCoauthorReview"] = (id) => new CoauthorReviewService(this.stores).get(id);
@@ -107,16 +126,16 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		this.sessionRuntime.chatRuntime.cloneChat(chatId);
 
 	deleteChat = (chatId: string) =>
-		this.sessionRuntime.chatRuntime.deleteChat(chatId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.deleteChat(chatId));
 
 	clearChat = (chatId: string): Promise<ChatCreateResponse> =>
-		this.sessionRuntime.chatLifecycle.clearChat(brandId<ChatId>(chatId));
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatLifecycle.clearChat(brandId<ChatId>(chatId)));
 
 	renameChat = (chatId: string, title: string): Promise<ChatListResponse> =>
 		this.sessionRuntime.chatRuntime.renameChat(chatId, title);
 
 	setGreetingIndex = async (chatId: string, greetingIndex: number): Promise<VariantResponse> => {
-		return this.sessionRuntime.setGreetingIndex(brandId<ChatId>(chatId), greetingIndex);
+		return this.invalidateWarm(chatId, () => this.sessionRuntime.setGreetingIndex(brandId<ChatId>(chatId), greetingIndex));
 	};
 
 	setCoauthorContextLinks = async (chatId: string, links: CoauthorContextLink[]): Promise<VariantResponse> => {
@@ -124,10 +143,10 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	};
 
 	setChatPersona = (chatId: string, personaId: string) =>
-		this.sessionRuntime.persona.setChatPersona(brandId<ChatId>(chatId), personaId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.persona.setChatPersona(brandId<ChatId>(chatId), personaId));
 
 	setChatPromptPreset = (chatId: string, promptPresetId: string) =>
-		this.sessionRuntime.chatLifecycle.setChatPromptPreset(brandId<ChatId>(chatId), promptPresetId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatLifecycle.setChatPromptPreset(brandId<ChatId>(chatId), promptPresetId));
 
 	setCoauthorModule = (chatId: string, moduleId: string | null) =>
 		this.sessionRuntime.chatLifecycle.setCoauthorModule(brandId<ChatId>(chatId), moduleId);
@@ -162,16 +181,16 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	// ─── Branches ───────────────────────────────────────────────────────
 
 	branchChat = (chatId: string, messageId: string) =>
-		this.sessionRuntime.chatRuntime.forkBranch(brandId<ChatId>(chatId), messageId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.forkBranch(brandId<ChatId>(chatId), messageId));
 
 	forkBranch = (chatId: string, fromMessageId?: string) =>
-		this.sessionRuntime.chatRuntime.forkBranch(brandId<ChatId>(chatId), fromMessageId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.forkBranch(brandId<ChatId>(chatId), fromMessageId));
 
 	activateBranch = (chatId: string, branchId: string) =>
-		this.sessionRuntime.chatRuntime.activateBranch(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId));
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.activateBranch(brandId<ChatId>(chatId), brandId<ChatBranchId>(branchId)));
 
 	deleteBranch = (chatId: string, branchId: string) =>
-		this.sessionRuntime.chatRuntime.deleteBranch(chatId, branchId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.deleteBranch(chatId, branchId));
 
 	renameBranch = (chatId: string, branchId: string, label: string) =>
 		this.sessionRuntime.chatRuntime.renameBranch(brandId<ChatId>(chatId), branchId, label);
@@ -400,7 +419,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	// ─── Messages (CRUD) ────────────────────────────────────────────────
 
 	selectVariant = (chatId: string, messageId: string, variantIndex: number) =>
-		this.sessionRuntime.chatRuntime.selectMessageVariant(brandId<ChatId>(chatId), brandId<MessageId>(messageId), variantIndex);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.selectMessageVariant(brandId<ChatId>(chatId), brandId<MessageId>(messageId), variantIndex));
 
 	setVariantTtsAnnotation = (chatId: string, messageId: string, variantIndex: number, text: string | null) =>
 		this.sessionRuntime.chatRuntime.setVariantTtsAnnotation(brandId<ChatId>(chatId), brandId<MessageId>(messageId), variantIndex, text);
@@ -415,19 +434,20 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 			readonly promptPresetId?: string;
 			readonly finishReason?: string;
 		},
-	) => this.sessionRuntime.chatRuntime.addEditorVariant(
+	) => this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.addEditorVariant(
 		brandId<ChatId>(chatId),
 		brandId<MessageId>(messageId),
 		body,
-	);
+	));
 
 	deleteVariant = (chatId: string, messageId: string, variantIndex: number) =>
-		this.sessionRuntime.chatRuntime.deleteMessageVariant(brandId<ChatId>(chatId), brandId<MessageId>(messageId), variantIndex);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.deleteMessageVariant(brandId<ChatId>(chatId), brandId<MessageId>(messageId), variantIndex));
 
 	editMessage = (chatId: string, messageId: string, content: string, expectedVariantId?: MessageVariantId) =>
-		this.sessionRuntime.chatRuntime.editMessage(brandId<ChatId>(chatId), messageId, content, expectedVariantId);
+		this.invalidateWarm(chatId, () => this.sessionRuntime.chatRuntime.editMessage(brandId<ChatId>(chatId), messageId, content, expectedVariantId));
 
 	updateAttachmentDescription = async (chatId: string, messageId: string, attachmentId: string, description: string) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		await this.sessionRuntime.chatApp.updateSingleAttachmentDescription(messageId, attachmentId, description);
 		return { ok: true };
 	};
@@ -445,6 +465,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 * shared attachment-actions service.
 	 */
 	updateAttachmentIncludeInPrompt = async (chatId: string, messageId: string, attachmentId: string, includeInPrompt: boolean) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		// MR-4: the merged-set lookup (message row + variant rows — the DTO
 		// merge's write-path twin) replaces the message-row-only read; a
 		// swiped-to regenerate slot validates like the original one.
@@ -464,9 +485,9 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	};
 
 	summarizeAttachment: ChatRuntimeApi["summarizeAttachment"] = (...args) =>
-		this.attachmentActions.summarizeAttachment(...args);
+		this.invalidateWarm(args[0], () => this.attachmentActions.summarizeAttachment(...args));
 	clearAttachmentSummary: ChatRuntimeApi["clearAttachmentSummary"] = (...args) =>
-		this.attachmentActions.clearAttachmentSummary(...args);
+		this.invalidateWarm(args[0], () => this.attachmentActions.clearAttachmentSummary(...args));
 
 	/** MR-9: rewrite the generation prompt on a generated-image slot (the
 	 *  accordion editor's save, owner 2026-09-18). Slots only; the new text
@@ -474,6 +495,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 *  provenance.prompt` and the assembly's description backfill depends on
 	 *  it. MR-4: variant-row slots resolve exactly like message-row ones. */
 	updateAttachmentPrompt = async (chatId: string, messageId: string, attachmentId: string, prompt: string) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		const att = await this.sessionRuntime.chatApp.findAttachment(messageId, attachmentId);
 		if (!att) throw notFound("Attachment not found.");
 		if (att.imageGen === undefined) {
@@ -495,6 +517,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 * (skip-if-described) stays non-destructive.
 	 */
 	regenerateAttachmentDescription = async (chatId: string, messageId: string, attachmentId: string): Promise<{ description: string }> => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		// MR-4: the same merged-set lookup — variant-row attachments describe
 		// exactly like message-row ones.
 		const att = await this.sessionRuntime.chatApp.findAttachment(messageId, attachmentId);
@@ -533,12 +556,14 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 	 *  upload both create a fresh copy — so deleting the file is safe and avoids
 	 *  orphaning it on disk). Idempotent: no-op if the attachment id is gone. */
 	deleteAttachment = async (chatId: string, messageId: string, attachmentId: string) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		const removed = await this.sessionRuntime.chatApp.removeAttachment(messageId, attachmentId);
 		if (removed) this.assetService.cleanup(removed.assetId);
 		return { ok: true };
 	};
 
 	deleteMessage = async (chatId: string, messageId: string) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		// Clean up attachment asset files so they aren't orphaned on disk. Each
 		// attachment owns a unique assetId (see deleteAttachment), so the files
 		// are safe to remove. Read before deleting — the row is gone afterwards.
@@ -567,69 +592,22 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return { target: { chatId, branchId }, preview };
 	};
 
-	// ─── Summaries & Memory ─────────────────────────────────────────────
-
-	listChatSummaries = async (chatId: string) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		return this.stores.chatSummaries.listByChatBranch(chat.id, chat.activeBranchId);
-	};
-
-	// SUM-3b: reorder over the ACTIVE branch (the same scope the list reads).
-	reorderChatSummaries = async (chatId: string, body: { orderedIds: string[] }) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		await this.stores.chatSummaries.reorder(chat.id, chat.activeBranchId, body.orderedIds);
-		return this.stores.chatSummaries.listByChatBranch(chat.id, chat.activeBranchId);
-	};
-
-	createChatSummary = async (chatId: string, body: { label?: string; content?: string; summarizedFrom: number; summarizedTo: number; includeInContext?: boolean; excludeSummarized?: boolean; source?: "manual" | "auto"; sortOrder?: number }) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		const summary = await this.stores.chatSummaries.create({
-			chatId: chat.id,
-			branchId: chat.activeBranchId,
-			...body,
-		});
-		return { summary, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(chatId)) };
-	};
-
-	updateChatSummaryRecord = async (_chatId: string, summaryId: string, body: { label?: string; content?: string; summarizedFrom?: number; summarizedTo?: number; includeInContext?: boolean; excludeSummarized?: boolean; sortOrder?: number }) => {
-		const summary = await this.stores.chatSummaries.update(summaryId, body);
-		return { summary, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(summary.chatId)) };
-	};
-
-	deleteChatSummaryRecord = async (chatId: string, summaryId: string) => {
-		await this.stores.chatSummaries.delete(summaryId);
-		return { ok: true, snapshot: await this.sessionRuntime.buildSummaryResponse(brandId<ChatId>(chatId)) };
-	};
-
-	generateChatSummary: ChatRuntimeApi["generateChatSummary"] = (chatId, body) =>
-		this.chatSummaryService.startManualSummary({ chatId, ...body });
-
-	getManualSummaryRun: ChatRuntimeApi["getManualSummaryRun"] = (chatId) =>
-		this.chatSummaryService.getManualSummaryRun(chatId);
-
-	stopManualSummary: ChatRuntimeApi["stopManualSummary"] = (chatId) =>
-		this.chatSummaryService.stopManualSummary(chatId);
-
-	updateMemorySettings: ChatRuntimeApi["updateMemorySettings"] = async (chatId, body) => {
-		const chat = await this.stores.chats.getById(chatId);
-		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
-		const autoSummaryConfig = body.autoSummaryConfig
-			? { ...chat.autoSummaryConfig, ...body.autoSummaryConfig }
-			: undefined;
-		await this.stores.chats.updateMemorySettings(chatId, {
-			messageHistoryLimit: body.messageHistoryLimit,
-			autoSummaryConfig,
-		});
-		// messageHistoryLimit + autoSummaryConfig live on the chat row → return
-		// activeChat so the memory modal refreshes, plus contextPreview since
-		// messageHistoryLimit changes the assembled prompt.
-		return this.sessionRuntime.buildConfigPatchResponse(brandId<ChatId>(chatId), { activeChat: true });
-	};
+	private readonly summaryActions: ReturnType<typeof createChatSummaryActions>;
+	listChatSummaries: ChatRuntimeApi["listChatSummaries"] = (...args) => this.summaryActions.listChatSummaries(...args);
+	reorderChatSummaries: ChatRuntimeApi["reorderChatSummaries"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.reorderChatSummaries(...args));
+	createChatSummary: ChatRuntimeApi["createChatSummary"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.createChatSummary(...args));
+	updateChatSummaryRecord: ChatRuntimeApi["updateChatSummaryRecord"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.updateChatSummaryRecord(...args));
+	deleteChatSummaryRecord: ChatRuntimeApi["deleteChatSummaryRecord"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.deleteChatSummaryRecord(...args));
+	estimateChatSummaryBudget: ChatRuntimeApi["estimateChatSummaryBudget"] = (...args) => this.summaryActions.estimateChatSummaryBudget(...args);
+	generateChatSummary: ChatRuntimeApi["generateChatSummary"] = (...args) => this.summaryActions.generateChatSummary(...args);
+	getManualSummaryRun: ChatRuntimeApi["getManualSummaryRun"] = (...args) => this.summaryActions.getManualSummaryRun(...args);
+	stopManualSummary: ChatRuntimeApi["stopManualSummary"] = (...args) => this.summaryActions.stopManualSummary(...args);
+	summarizeChat: ChatRuntimeApi["summarizeChat"] = (...args) => this.summaryActions.summarizeChat(...args);
+	saveChatSummary: ChatRuntimeApi["saveChatSummary"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.saveChatSummary(...args));
+	updateMemorySettings: ChatRuntimeApi["updateMemorySettings"] = (...args) => this.invalidateWarm(args[0], () => this.summaryActions.updateMemorySettings(...args));
 
 	updateInsightsConfig: ChatRuntimeApi["updateInsightsConfig"] = async (chatId, body) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		const existing = await this.stores.chats.getById(chatId);
 		if (!existing) throw notFound("Chat", `Chat '${chatId}' was not found.`);
 		const patch = body.insightsConfig;
@@ -689,23 +667,8 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 		return this.sessionRuntime.buildConfigPatchResponse(brandId<ChatId>(chatId), { activeChat: true });
 	};
 
-	summarizeChat = (
-		chatId: string,
-		body: { providerProfileId: string; model?: string; maxMessages: number },
-		signal?: AbortSignal,
-	) =>
-		this.chatSummaryService.summarizeChat({
-			chatId,
-			providerProfileId: body.providerProfileId,
-			model: body.model,
-			maxMessages: body.maxMessages,
-			signal,
-		});
-
-	saveChatSummary = (chatId: string, body: { summary: string }) =>
-		this.chatSummaryService.saveChatSummary({ chatId, summary: body.summary });
-
 	updateDynamicPrompt = async (chatId: string, body: { content: string }) => {
+		this.openRouterWarm?.invalidateChat(chatId);
 		const chat = await this.stores.chats.getById(chatId);
 		if (!chat) throw notFound("Chat", `Chat '${chatId}' was not found.`);
 		await this.stores.chats.updateDynamicPrompt(chatId, body.content);
@@ -754,7 +717,7 @@ export class ChatAdapter extends ChatGenerationQueueAdapter implements ChatRunti
 				const providerId = settings.coauthorProviderId;
 				if (!providerId) throw coauthorModelRequired();
 
-				const bound = await this.providerProfileService.getProviderProfile(providerId);
+				const bound = await this.providerProfileService.getProviderProfileForActivity(providerId, "activity");
 				if (!bound) throw coauthorModelRequired();
 
 				const coauthorSettings = await this.stores.coauthorSettings.getByProviderId(providerId);

@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { Hono } from "hono";
 import { brandId, EventBus, type ChatId } from "@vibe-tavern/domain";
 import { setTokenCountFn, setSeparatorSideFn } from "@vibe-tavern/prompt-pipeline";
-import { ProviderOAuthStore, TokenCountStore } from "@vibe-tavern/db";
+import { OpenRouterRequestStore, ProviderOAuthStore, TokenCountStore } from "@vibe-tavern/db";
 import {
 	countTokens,
 	warmupTokenizers,
@@ -19,11 +19,16 @@ import { StoryPlanSync } from "../domain/director/story-plan-sync.js";
 import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
+import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
+import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-service.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
 import { FeatureRegistry } from "../shared/feature-registry.js";
 import { MobileAccessService } from "../domain/mobile-access/mobile-access-service.js";
 import { resolveTlsConfig } from "../domain/mobile-access/mobile-auth.js";
 import { PromptPresetService } from "../domain/prompt/prompt-preset-service.js";
+import { OpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-mirror.js";
+import { withRequestLifetime } from "../infrastructure/ai/openrouter-flex-retry.js";
+import { setOpenRouterEndpointsMirror } from "../domain/providers/openrouter-endpoints-lookup.js";
 import { ProviderOrchestrator } from "../domain/providers/provider-orchestrator.js";
 import { createProviderProfileService } from "../domain/providers/provider-profile-service.js";
 import { ModelOracleService } from "../domain/providers/model-oracle-service.js";
@@ -303,6 +308,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Pre-bind direct/inherit callers preserve existing behavior; explicit proxy
 	// intent fails closed until the live store-backed factory is available.
 	setProviderFetchFactory(createProviderFetchFactory(stores.proxies));
+	const endpointsMirror = new OpenRouterEndpointsMirror(config.dataDir);
+	setOpenRouterEndpointsMirror(endpointsMirror);
 	console.log(`${tag} Provider proxy transport bound.`);
 
 	// Services
@@ -311,7 +318,9 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// importing the other.
 	const events = new EventBus();
 	const providerOAuthStore = new ProviderOAuthStore(stores.db);
-	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, providerOAuthStore);
+	let openRouterWarm: ReturnType<typeof createOpenRouterCacheWarmService> | undefined;
+	const providerProfileService = createProviderProfileService(stores.providers, stores.proxies, events, providerOAuthStore,
+		(profileId, model) => openRouterWarm?.revoke(profileId, model));
 	// Hydrate only local oracle files, then bind before model consumers exist.
 	// Due opted-in work is detached; readiness never waits for catalog HTTP.
 	const modelOracle = await ModelOracleService.create({
@@ -385,6 +394,12 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	trackerService.registerRecordWrittenObserver((chatId, branchId) =>
 		storyPlanSync.advanceByClock(chatId, branchId),
 	);
+	const openRouterRequests = new OpenRouterRequestStore(stores.db);
+	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events);
+	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
+	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).
+	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile);
+	addRuntimeTeardown(() => openRouterWarm?.dispose());
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
 		sessionRuntime.chatApp,
@@ -395,12 +410,15 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		(chatId: string) => sessionRuntime.resolveChatModeStrategy(brandId<ChatId>(chatId)),
 		composeForwardStateWait(objectiveService, trackerService),
 		new RegexHookService(stores).createHooks(),
+		undefined,
+		openRouterMetering,
 	);
 
 	// Feature registry — features subscribe to events and mount routes
 	const features = new FeatureRegistry();
 	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
-	features.register(createChatEventsFeature());
+	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers,
+		warm: openRouterWarm, resolveActive: providerProfileService.resolveActiveProviderProfile }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
 
 	const mobileAccessService = await MobileAccessService.create(config.dataDir);
@@ -475,7 +493,10 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync,
 		config.dataDir,
 		providerOAuthApi,
+		endpointsMirror,
 	);
+
+	runtime.chat.bindOpenRouterWarm(openRouterWarm);
 
 	features.register(createAiAssistantFeature(runtime.aiAssistant));
 	const agentRunEventsFeature = createAgentRunEventsFeature({ registry: runtime.experienceCopilot.agentRuns });
@@ -498,6 +519,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		quota: stores.quota,
 		profiles: providerProfileService,
 		quotaService,
+		openRouterRequests,
 	}));
 
 	const app = await createApp({
@@ -653,7 +675,9 @@ export async function startServerRuntime(config: ServerRuntimeConfig): Promise<v
 
 	const server = Bun.serve({
 		routes: resolveStaticDirRoutes(config),
-		fetch: (req, s) => fetchHandler(req, s),
+		// Ambient original-request context avoids spreading an OR-specific capability through generic chat contracts.
+		// With idleTimeout:1 a parked ordinary request closed at ~4s granularity; timeout(original, 0) kept its peer alive.
+		fetch: (req, s) => withRequestLifetime(req, s, () => fetchHandler(req, s)),
 		error: (err) => serveErrorResponse(tag, err),
 		port: config.port,
 		hostname: config.host,

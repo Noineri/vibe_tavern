@@ -11,13 +11,15 @@ import { MasterDetailMobileDrillDown } from "../shared/MasterDetailModal.js";
 import { MobileExpandTextarea } from "../shared/MobileExpandTextarea.js";
 import { Toggle } from "../shared/Toggle.js";
 import { NumberInput } from "../shared/NumberInput.js";
-import { AiGenParamsRow, type SecondaryGenOverrides } from "../shared/ai-assistant/AiGenParamsRow.js";
 import { AiAssistantConnectionFields } from "../shared/ai-assistant/AiAssistantConnectionFields.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
+import { useProviderModels } from "../../hooks/use-provider-models.js";
 import { cn } from "../../lib/cn.js";
 import { useT } from "../../i18n/context.js";
-import { DualRangeSlider } from "./DualRangeSlider.js";
+import { SummaryRangeEditor, SummaryRangePresetSettings, useSummaryRangePresets } from "./summary-range-editor.js";
 import { SummaryHistoryLimitControl } from "./summary-history-limit-control.js";
+import { SummaryAutoSettings } from "./summary-auto-settings.js";
+import { SummaryBudgetWarning, SummarySamplerSettings, useSummarySampler, type ManualSummarySource } from "./summary-generation-budget.js";
 import { resolveHistoryLimitState, upsertSummary } from "./summary-tab-helpers.js";
 import { useSummaryRun } from "./use-summary-run.js";
 import { computeTokenEstimate, TokenEstimate, type CountedMessage } from "./TokenEstimate.js";
@@ -46,18 +48,6 @@ import {
 /** Shown while no chat is active; a chat's config always arrives complete. */
 const DEFAULT_AUTO_CONFIG: AutoSummaryConfig = normalizeAutoSummaryConfig({});
 
-// SUM-2: sane defaults for the summary sampler, distinct from the RP profile.
-// Summaries are an analytical task — cool the sampler (0.3, mirroring
-// AiAssistantModal) so a thinking model at RP temperature (e.g. 1.1) does not
-// drift on the long structured summary prompt. maxOutputTokens 8192 keeps a
-// full session summary intact. Both are overridable per-call from the UI.
-const SUMMARY_DEFAULT_TEMPERATURE = 0.3;
-const SUMMARY_DEFAULT_MAX_TOKENS = 8192;
-// Context-length budget for the assembled summary prompt (input side). Distinct
-// from maxOutputTokens (output side). 128k is a safe default that fits a full
-// ranged chunk plus prior summaries without inheriting the RP profile's window.
-const SUMMARY_DEFAULT_CONTEXT_BUDGET = 128000;
-
 export interface ContextMemoryModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -70,7 +60,6 @@ export interface ContextMemoryModalProps {
   autoSummaryConfig?: AutoSummaryConfig;
   onSummarize: (input: { providerProfileId: string; model?: string; maxMessages: number }) => Promise<string>;
   onSaveSummary: (summary: string) => Promise<string>;
-  onFetchModelsForProfile: (providerProfileId: string) => Promise<Array<{ id: string; label: string; contextLength?: number }>>;
 }
 
 /**
@@ -102,10 +91,11 @@ export function useSummaryTab({
   autoSummaryConfig,
   onSummarize: _onSummarize,
   onSaveSummary: _onSaveSummary,
-  onFetchModelsForProfile,
-}: ContextMemoryModalProps): {
+}: ContextMemoryModalProps, budgetNavigation?: { openSettings: () => void; focusOnEntry: boolean }): {
   masterContent: ReactNode;
   detailEditor: ReactNode;
+  settingsContent: ReactNode;
+  generateAction: ReactNode;
   footer: ReactNode;
   detailTitle: string;
   dirty: boolean;
@@ -113,16 +103,16 @@ export function useSummaryTab({
   const { t } = useT();
   const isMobile = useIsMobile();
   const activeProvider = providers.find((p) => p.isActive) ?? providers[0] ?? null;
-  const messagesById = useSnapshotStore((s) => s.messagesById);
-  const messageOrder = useSnapshotStore((s) => s.messageOrder);
+  const messagesById = useSnapshotStore((s) => isOpen ? s.messagesById : null);
+  const messageOrder = useSnapshotStore((s) => isOpen ? s.messageOrder : null);
   const activeBranchId = useSnapshotStore((s) => s.activeBranch?.id ?? null);
-  const messages = useMemo(() => messageOrder.map((id) => messagesById[id]).filter(Boolean), [messageOrder, messagesById]);
 
   /* ─── state ─── */
   const [summaries, setSummaries] = useState<ChatSummaryRecord[]>([]);
   const [activeSummaryId, setActiveSummaryId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [draftLabel, setDraftLabel] = useState("");
+  const presets = useSummaryRangePresets();
   const [rangeFrom, setRangeFrom] = useState(1);
   const [rangeTo, setRangeTo] = useState(Math.max(1, messageCount));
   const [includeInContext, setIncludeInContext] = useState(true);
@@ -131,12 +121,7 @@ export function useSummaryTab({
   // (default true/10, mirroring the auto config; passed into generateChatSummary).
   const [rangedIncludePrior, setRangedIncludePrior] = useState(true);
   const [rangedMaxPrior, setRangedMaxPrior] = useState(10);
-  // SUM-2: per-summary sampler overrides for ranged generation. Null = send the
-  // SUMMARY_DEFAULT_* constants below; user input overrides them. Mirrors the
-  // ephemeral aiTemperature/aiMaxTokens pattern in AiAssistantModal.
-  const [summaryTemperature, setSummaryTemperature] = useState<number | null>(null);
-  const [summaryMaxTokens, setSummaryMaxTokens] = useState<number | null>(null);
-  const [summaryContextBudget, setSummaryContextBudget] = useState<number | null>(null);
+  const sampler = useSummarySampler();
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   // SUM-4: provider/model selection + the persisted pin live in the pin
@@ -155,8 +140,17 @@ export function useSummaryTab({
     initialProviderId: activeProvider?.id ?? "",
     initialModel: activeProvider?.defaultModel ?? "",
   });
-  const [providerModels, setProviderModels] = useState<Array<{ id: string; label: string; detail?: string }>>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const { models, loading: isLoadingModels, error: modelLoadError } = useProviderModels(
+    isOpen ? selectedProviderId : null,
+    { discoverOnMiss: !useChatModel },
+  );
+  const providerModels = useMemo(() => models.map(({ id, label, contextLength }) => ({
+    id,
+    label,
+    detail: contextLength ? `${contextLength}t` : undefined,
+  })), [models]);
+  const defaultSelectedModel = providers.find(({ id }) => id === selectedProviderId)?.defaultModel;
+  const fallbackSelectedModel = defaultSelectedModel || models[0]?.id || "";
   // History-limit latch: null = AUTO (persisted 0 = unlimited server-side,
   // consumed as `limit || Infinity`), a positive number = manual cap. Touching
   // the slider/number releases the latch; the Auto toggle re-engages it.
@@ -182,16 +176,25 @@ export function useSummaryTab({
   const effectiveProviderId = useChatModel ? activeProvider?.id ?? selectedProviderId : selectedProviderId;
   const effectiveModel = (useChatModel ? (pinnedModel ?? activeProvider?.defaultModel ?? selectedModel) : (pinnedModel ?? selectedModel))?.trim() ?? "";
 
+  // One source for preflight and generation; output options never enter the budget request.
+  const summarySource = useMemo<ManualSummarySource>(() => ({
+    providerProfileId: effectiveProviderId, model: effectiveModel,
+    summarizedFrom: rangeFrom, summarizedTo: rangeTo,
+    includePriorSummaries: rangedIncludePrior,
+    maxPriorSummaries: rangedIncludePrior ? rangedMaxPrior : 0,
+    contextBudget: sampler.contextBudget,
+  }), [effectiveProviderId, effectiveModel, rangeFrom, rangeTo, rangedIncludePrior, rangedMaxPrior, sampler.contextBudget]);
+
   /* ─── derived data ─── */
-  // Tokenizing the chat is the expensive part of the estimate — a 1000-message
-  // branch costs ~150ms per pass. Both memory sliders recompute the estimate on
-  // every step, so counting has to be keyed on the message set (which cannot
-  // change while a thumb is held) rather than on the slider values. Dragging
-  // then only re-sums integers.
-  const countedMessages = useMemo<CountedMessage[]>(
-    () => messages.map((m) => ({ position: m.position, tokens: countTokens(m.content) })),
-    [messages],
-  );
+  // The modal stays mounted. Subscribe to history only while open and reuse
+  // the shared token cache; slider ticks should only re-sum existing counts.
+  const countedMessages = useMemo<CountedMessage[]>(() => {
+    if (!messagesById || !messageOrder) return [];
+    return messageOrder.flatMap((id) => {
+      const message = messagesById[id];
+      return message ? [{ position: message.position, tokens: countTokens(message.content) }] : [];
+    });
+  }, [messagesById, messageOrder]);
 
   const selectedRangeMessages = useMemo(() => {
     return countedMessages.filter((m) => {
@@ -201,17 +204,16 @@ export function useSummaryTab({
   }, [countedMessages, rangeFrom, rangeTo]);
 
   const excludedRanges = useMemo(() => {
+    if (!isOpen) return [];
     return summaries
       .filter((s) => s.includeInContext && s.excludeSummarized && s.summarizedTo >= s.summarizedFrom)
       .map((s) => ({ from: s.summarizedFrom, to: s.summarizedTo }));
-  }, [summaries]);
+  }, [isOpen, summaries]);
 
-  // Keyed on the draft alone, so a slider step does not re-encode the summary.
-  const summaryTokens = useMemo(() => countTokens(draftText), [draftText]);
-
+  const summaryTokens = useMemo(() => isOpen ? countTokens(draftText) : 0, [isOpen, draftText]);
   const tokenEstimate = useMemo(
-    () => computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages),
-    [summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
+    () => isOpen ? computeTokenEstimate(summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages) : null,
+    [isOpen, summaryTokens, excludedRanges, displayLimit, countedMessages, selectedRangeMessages],
   );
 
   const contextPct = contextWindow.limit > 0 ? Math.min(100, Math.round((contextWindow.used / contextWindow.limit) * 100)) : 0;
@@ -295,26 +297,14 @@ export function useSummaryTab({
     }
   }, [activeProvider, selectedProviderId]);
 
+  useEffect(() => {
+    if (!isOpen || !selectedProviderId || !fallbackSelectedModel) return;
+    setSelectedModel((current) => current || fallbackSelectedModel);
+  }, [isOpen, selectedProviderId, fallbackSelectedModel, setSelectedModel]);
 
   useEffect(() => {
-    if (!isOpen || !selectedProviderId) { setProviderModels([]); return; }
-    let cancelled = false;
-    setIsLoadingModels(true);
-    void onFetchModelsForProfile(selectedProviderId)
-      .then((models) => {
-        if (cancelled) return;
-        setProviderModels(models.map((model) => ({
-          id: model.id,
-          label: model.label || model.id,
-          detail: model.contextLength ? `${model.contextLength}t` : undefined,
-        })));
-        const defaultModel = providers.find((provider) => provider.id === selectedProviderId)?.defaultModel ?? "";
-        setSelectedModel((current) => current || defaultModel || models[0]?.id || "");
-      })
-      .catch((error) => { if (!cancelled) toast.error(error instanceof Error ? error.message : t("models_load_failed")); })
-      .finally(() => { if (!cancelled) setIsLoadingModels(false); });
-    return () => { cancelled = true; };
-  }, [isOpen, onFetchModelsForProfile, providers, selectedProviderId, t]);
+    if (isOpen && !useChatModel && modelLoadError) toast.error(modelLoadError);
+  }, [isOpen, modelLoadError, useChatModel]);
 
   /* ─── helpers ─── */
   function selectSummary(s: ChatSummaryRecord, openDirty = false) {
@@ -398,27 +388,14 @@ export function useSummaryTab({
       toast.error(t("select_provider_error"));
       return;
     }
-    // SUM-5 shared override shape — the trio never inherits the RP profile
-    // (SUM-2 ruling); the defaults are the summary-sane values.
-    const genOverrides: { [K in keyof SecondaryGenOverrides]-?: number } = {
-      temperature: summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE,
-      maxOutputTokens: summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS,
-      contextBudget: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET,
-    };
     await generate({
-      providerProfileId: effectiveProviderId,
-      model: effectiveModel,
-      summarizedFrom: rangeFrom,
-      summarizedTo: rangeTo,
+      ...summarySource,
       targetSummaryId: activeSummaryId ?? undefined,
       label: draftLabel.trim() || `T${rangeFrom}\u2013T${rangeTo}`,
       includeInContext,
       excludeSummarized,
-      includePriorSummaries: rangedIncludePrior,
-      maxPriorSummaries: rangedIncludePrior ? rangedMaxPrior : 0,
-      temperature: genOverrides.temperature,
-      maxOutputTokens: genOverrides.maxOutputTokens,
-      contextBudget: genOverrides.contextBudget,
+      temperature: sampler.temperature,
+      maxOutputTokens: sampler.maxOutputTokens,
     });
   }
 
@@ -564,16 +541,13 @@ export function useSummaryTab({
   /* ─── detail editor (shared between desktop main & mobile drill) ─── */
   const detailEditor = (
     <>
-      {/* ── Range ── */}
-      <section>
-        <div className={lblCls}>{t("summary_range_label")}</div>
-        <DualRangeSlider
-          min={1} max={maxMessage} from={rangeFrom} to={rangeTo}
-          disabled={generating} onChange={handleRangeChange}
-          label={t("summary_range_field_label")}
-          formatValue={(from, to) => t("summary_range_value", { from, to, count: to - from + 1 })}
-        />
-      </section>
+      <SummaryRangeEditor from={rangeFrom} to={rangeTo} max={maxMessage} sizes={presets.sizes}
+        disabled={generating} onChange={handleRangeChange}>
+        {budgetNavigation && isOpen && activeChatId && !loading && !generating && (
+          <SummaryBudgetWarning chatId={activeChatId} messageCount={messageCount} source={summarySource}
+            archive={summaries} onOpenSettings={budgetNavigation.openSettings} />
+        )}
+      </SummaryRangeEditor>
 
       {/* ── Exclude toggle ── */}
       <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
@@ -601,17 +575,6 @@ export function useSummaryTab({
           />
         </div>
       )}
-
-      {/* ── Sampler overrides (SUM-2) ── cool the sampler below RP temperature. */}
-      <div className="mt-2">
-        <AiGenParamsRow
-          temperature={summaryTemperature ?? SUMMARY_DEFAULT_TEMPERATURE}
-          onTemperatureChange={setSummaryTemperature}
-          maxTokens={summaryMaxTokens ?? SUMMARY_DEFAULT_MAX_TOKENS}
-          onMaxTokensChange={setSummaryMaxTokens}
-          contextBudget={{ value: summaryContextBudget ?? SUMMARY_DEFAULT_CONTEXT_BUDGET, onChange: setSummaryContextBudget }}
-        />
-      </div>
 
       {/* ── Summary text ── */}
       <section className="mt-4">
@@ -648,21 +611,32 @@ export function useSummaryTab({
             placeholder={t("summary_placeholder_short")}
           />
         </MobileExpandTextarea>
-        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{tokenEstimate.summaryTokens}t</div>
+        <div className="mt-1 text-right font-ui text-[calc(var(--ui-fs)-3px)] text-t4">{summaryTokens}t</div>
       </section>
 
       {/* ── Token estimate ── */}
-      <TokenEstimate estimate={tokenEstimate} />
+      {tokenEstimate && <TokenEstimate estimate={tokenEstimate} />}
 
+      {/* ── Messages in prompt (mobile: moved here from footer) ── */}
+      {isMobile && (
+        <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
+          {historyLimitControl}
+        </section>
+      )}
+    </>
+  );
+
+  const settingsContent = (
+    <>
       {/* ── Provider & Model ── */}
-      <section className="mt-4">
+      <section>
         <div className={lblCls}>{t("summary_provider_label")}</div>
         <AiAssistantConnectionFields
           providerProfiles={providers}
           providerId={selectedProviderId}
           modelName={pinnedModel ?? selectedModel}
           providerModels={providerModels}
-          loadingModels={isLoadingModels}
+          loadingModels={isLoadingModels && !selectedModel && providerModels.length === 0}
           onProviderChange={(id) => {
             setSelectedProviderId(id);
             setSelectedModel("");
@@ -717,92 +691,32 @@ export function useSummaryTab({
             modelPlaceholder: t("model_placeholder"),
           }}
         />
-        {generating ? (
-          <button type="button"
-            className="mt-3 h-10 w-full rounded-md bg-danger px-4 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-danger transition-all hover:brightness-110"
-            onClick={() => void stop()}
-          >
-            {t("summary_stop_btn")}
-          </button>
-        ) : (
-          <button type="button"
-            className="mt-3 h-10 w-full rounded-md bg-accent px-4 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-accent hover:brightness-110 disabled:opacity-50"
-            disabled={checking || !activeChatId || !effectiveProviderId || !effectiveModel}
-            onClick={() => void handleGenerate()}
-          >
-            {t("summary_generate_range", { from: rangeFrom, to: rangeTo })}
-          </button>
-        )}
       </section>
-
-      {/* ── Auto-summary ── */}
-      <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
-        <label className="flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.enabled}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, enabled: v } })}
-          />
-          {t("summary_auto_toggle")}
-        </label>
-        <div className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
-          <span>{t("summary_auto_every")}</span>
-          <NumberInput
-            className="w-[80px] shrink-0"
-            inputClassName="!text-center"
-            hideControls
-            min={1}
-            max={500}
-            value={autoConfig.everyN}
-            onChange={(v) => {
-              const next = { ...autoConfig, everyN: v };
-              setAutoConfig(next);
-              void commitMemorySettings({ autoConfig: next });
-            }}
-          />
-          <span>{t("summary_auto_messages")}</span>
-        </div>
-        <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.excludeSummarized}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, excludeSummarized: v } })}
-          />
-          {t("summary_auto_exclude_toggle")}
-        </label>
-        {/* ── Prior-summaries context (auto) ── SUMMARY_PRIOR_CONTEXT_PLAN W5 */}
-        <label className="mt-3 flex items-center gap-2 font-ui text-[calc(var(--ui-fs)-1px)] text-t2">
-          <Toggle
-            checked={autoConfig.includePriorSummaries}
-            onChange={(v) => void commitMemorySettings({ autoConfig: { ...autoConfig, includePriorSummaries: v } })}
-          />
-          {t("summary_prior_toggle")}
-        </label>
-        {autoConfig.includePriorSummaries && (
-          <div className="mt-1.5 flex items-center gap-2 pl-6 font-ui text-[calc(var(--ui-fs)-2px)] text-t3">
-            <span>{t("summary_prior_max")}</span>
-            <NumberInput
-              className="w-[80px] shrink-0"
-              inputClassName="!text-center"
-              hideControls
-              min={0}
-              max={100}
-              value={autoConfig.maxPriorSummaries}
-              onChange={(v) => {
-                const next = { ...autoConfig, maxPriorSummaries: v };
-                setAutoConfig(next);
-                void commitMemorySettings({ autoConfig: next });
-              }}
-            />
-          </div>
-        )}
-      </section>
-
-      {/* ── Messages in prompt (mobile: moved here from footer) ── */}
-      {isMobile && (
-        <section className="mt-4 rounded-lg border border-border bg-input-bg p-4">
-          {historyLimitControl}
-        </section>
-      )}
+      <SummarySamplerSettings sampler={sampler} focusContextBudgetOnMount={budgetNavigation?.focusOnEntry} />
+      <SummaryRangePresetSettings {...presets} />
+      <SummaryAutoSettings config={autoConfig} onChange={(next) => void commitMemorySettings({ autoConfig: next })} />
     </>
+  );
+
+  const generateAction = (
+    <div className="shrink-0 border-t border-border px-4 py-2.5 md:px-5">
+      {generating ? (
+        <button type="button"
+          className="min-h-10 w-full rounded-md bg-danger px-4 py-2 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-danger transition-all hover:brightness-110"
+          onClick={() => void stop()}
+        >
+          {t("summary_stop_btn")}
+        </button>
+      ) : (
+        <button type="button"
+          className="min-h-10 w-full rounded-md bg-accent px-4 py-2 font-ui text-[var(--ui-fs)] leading-5 font-semibold text-on-accent hover:brightness-110 disabled:opacity-50"
+          disabled={checking || !activeChatId || !effectiveProviderId || !effectiveModel}
+          onClick={() => void handleGenerate()}
+        >
+          {t("summary_generate_range", { from: rangeFrom, to: rangeTo })}
+        </button>
+      )}
+    </div>
   );
 
   /* ─── footer ─── */
@@ -827,6 +741,8 @@ export function useSummaryTab({
   return {
     masterContent,
     detailEditor,
+    settingsContent,
+    generateAction,
     footer,
     detailTitle: activeSummary?.label || draftLabel || t("new_summary_entry"),
     dirty,

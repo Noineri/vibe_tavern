@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type SamplerFieldId } from "@vibe-tavern/domain";
+import { isPositiveOpenRouterDecimal, COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
 import { providerAuthorizationSchema } from "./provider-oauth-schema.js";
 import { providerProxyModeSchema } from "./proxy-schema.js";
 import { generationFormatSchema as generationFormatSchemaRef } from "./prompt-preset-schema.js";
@@ -89,6 +89,36 @@ export const testProviderDraftSchema = z.object({
   proxyId: z.string().nullable().optional(),
 });
 
+const positiveDecimalString = z.string().refine(isPositiveOpenRouterDecimal, "Must be positive");
+const positiveWholeMinutes = z.string().regex(/^[1-9][0-9]*$/);
+
+/** Sparse model edits; warming may only be enabled with both explicit limits. */
+export const openRouterModelPreferenceSchema = z.object({
+  routeTag: z.string().min(1).nullable().optional(),
+  cache: z.object({
+    enabled: z.boolean(),
+    ttl: z.enum([OPENROUTER_CACHE_TTL.fiveMinutes, OPENROUTER_CACHE_TTL.oneHour]),
+  }).strict().optional(),
+  expiryWarningEnabled: z.boolean().optional(),
+  warmingEnabled: z.boolean().optional(),
+  warmingLimitUsd: positiveDecimalString.optional(),
+  warmingLimitMinutes: positiveWholeMinutes.optional(),
+  warmingLimitAttempts: z.number().int().min(1).max(99).nullable().optional(),
+}).strict().refine(
+  (value) => value.warmingEnabled !== true || (value.warmingLimitUsd !== undefined && value.warmingLimitMinutes !== undefined),
+  { message: "Enabling warming requires spend and time limits" },
+) satisfies z.ZodType<OpenRouterModelPreference>;
+
+export const openRouterModelPreferencesSchema = z.record(z.string().min(1), openRouterModelPreferenceSchema);
+
+export const openRouterWarmingIntentSchema = z.object({ model: z.string().min(1), warmingEnabled: z.boolean() }).strict();
+export const chatOpenRouterWarmingLeaseSchema = z.object({
+  clientId: z.string().min(1).max(128), branchId: z.string().min(1), profileId: z.string().min(1),
+  model: z.string().min(1), route: z.string().min(1), visible: z.boolean(),
+  issuedAt: z.number().int().nonnegative(), expiresAt: z.number().int().nonnegative(),
+}).strict();
+export type ChatOpenRouterWarmingLease = z.infer<typeof chatOpenRouterWarmingLeaseSchema>;
+
 const providerCoreSchema = z.object({
   name: z.string().min(1),
   providerPreset: z.string(),
@@ -107,6 +137,7 @@ const providerCoreSchema = z.object({
   generationMode: z.enum([GENERATION_MODE.chat, GENERATION_MODE.completion]).optional(),
   /** When true, sampler/context edits route to a per-model overlay (see modelSettingsOverlaySchema). */
   bindPerModel: z.boolean().optional(),
+  openRouterModelPreferences: openRouterModelPreferencesSchema.optional(),
   modelFreeOnly: z.boolean().optional(),
   modelGroupByOwner: z.boolean().optional(),
   maxTokens: z.number().optional(),
@@ -266,3 +297,45 @@ export const reorderProviderProfilesSchema = z.object({
     sortOrder: z.number(),
   })),
 });
+
+// Only model identity and a proxy policy cross this boundary; upstream URLs and keys do not.
+export const openRouterEndpointsLookupSchema = z.discriminatedUnion("context", [
+  z.object({ context: z.literal("saved"), profileId: z.string().min(1), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
+  z.object({ context: z.literal("draft"), proxyMode: providerProxyModeSchema.optional(), proxyId: z.string().nullable().optional(), modelId: z.string().regex(/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.:-]*$/) }).strict(),
+]);
+export const openRouterCachePolicySchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("observational"),
+    cacheReadPrice: z.string().optional(),
+    implicitLifetime: z.enum(["variable-average-3-5m"]).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("explicit"),
+    provider: z.enum(["claude", "gemini"]),
+    mode: z.enum(["request-level", "block-before-final-user"]),
+    ttls: z.array(z.enum([OPENROUTER_CACHE_TTL.fiveMinutes, OPENROUTER_CACHE_TTL.oneHour])),
+    sliding: z.boolean(),
+    cacheReadPrice: z.string().optional(),
+    writePrice5m: z.string().optional(),
+    writePrice1h: z.string().optional(),
+  }).strict(),
+]);
+export type OpenRouterCachePolicyDto = z.infer<typeof openRouterCachePolicySchema>;
+
+export const openRouterEndpointSchema = z.object({
+  tag: z.string(), providerName: z.string(), name: z.string().optional(), modelId: z.string().optional(),
+  modelName: z.string().optional(), serviceTier: z.string().nullable().optional(),
+  quantization: z.string().nullable().optional(), supportedParameters: z.array(z.string()).optional(),
+  supportsImplicitCaching: z.boolean().optional(),
+  pricing: z.object({ prompt: z.string().optional(), completion: z.string().optional(), input_cache_read: z.string().optional(), input_cache_write: z.string().optional(), input_cache_write_1h: z.string().optional(), request: z.string().optional() }),
+  /** Server-derived cache facts for this route (ORR-51 derivation, projected
+   *  per endpoint so the form renders them without re-deriving policy). */
+  cachePolicy: openRouterCachePolicySchema.optional(),
+});
+export const openRouterEndpointsStatusSchema = z.object({
+  loading: z.boolean(),
+  snapshot: z.object({ lastSuccessAt: z.string(), catalog: z.object({ modelId: z.string(), endpoints: z.array(openRouterEndpointSchema) }) }).nullable(),
+  error: z.enum(["fetch-failed", "invalid-catalog", "cache-write-failed", "proxy-unavailable"]).nullable(),
+});
+export type OpenRouterEndpointsLookup = z.infer<typeof openRouterEndpointsLookupSchema>;
+export type OpenRouterEndpointsStatusDto = z.infer<typeof openRouterEndpointsStatusSchema>;

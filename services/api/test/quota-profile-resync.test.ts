@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { Hono } from "hono";
 import { createDb, ProviderOAuthStore, ProxyStore, QuotaStore, ProviderStore, type AppDb } from "@vibe-tavern/db";
 import {
 	EventBus,
 	PROVIDER_AUTH_KIND,
 	PROVIDER_PLAN_BINDING_KIND,
+	PROVIDER_QUOTA_EVENT_NAME,
 	PROVIDER_QUOTA_KIND,
 	PROVIDER_QUOTA_WINDOW_KIND,
+	QUOTA_LOW_REMAINING_CROSSING,
+	type ProviderQuotaLowRemainingEvent,
 	type WindowedProviderQuotaSnapshot,
 } from "@vibe-tavern/domain";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import { createQuotaRoutes } from "../src/domain/quota/quota-feature.js";
 import { QuotaService } from "../src/domain/quota/quota-service.js";
 import { testFetch } from "./test-fetch-seam.js";
 
@@ -225,5 +230,275 @@ describe("quota resync on provider profile lifecycle", () => {
 		expect(service.pendingTimerCount).toBe(0);
 		// The subscription is gone, so nothing touched the stored snapshot.
 		expect(await quota.getSnapshot(profileId)).not.toBeNull();
+	});
+
+	async function setupIsolatedOpenRouterProfile(name: string, apiKey: string): Promise<string> {
+		service.stop();
+		await quota.deleteSettings(profileId);
+		const orProfile = await profileService.saveProviderProfile({
+			name,
+			providerPreset: "openrouter",
+			endpoint: "https://openrouter.ai/api/v1",
+			apiKey,
+		});
+		await quota.upsertSettings(orProfile.id, WINDOWED_CONFIG);
+		return orProfile.id;
+	}
+
+	test("OpenRouter regular key polls only /key, preserves transitions, and never leaks keyRevision to HTTP", async () => {
+		jest.setSystemTime(Date.parse("2026-12-08T10:00:00.000Z"));
+		const orProfileId = await setupIsolatedOpenRouterProfile("OpenRouter", "sk-or-v1-first");
+
+		const seenUrls: string[] = [];
+		const warnings: ProviderQuotaLowRemainingEvent[] = [];
+		events.on(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, (event) => { warnings.push(event); });
+
+		const orService = new QuotaService({
+			quota,
+			profiles: profileService,
+			events,
+			resolveFetch: async () => testFetch(async (input) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				seenUrls.push(url);
+				if (url.endsWith("/credits")) return new Response("Only management keys", { status: 403 });
+				return Response.json({
+					data: {
+						label: "sk-or-v1-fir...rst",
+						limit: 50,
+						limit_remaining: 5,
+						limit_reset: "monthly",
+						free_model_daily_requests: { limit: 50, used: 12, remaining: 38 },
+					},
+				});
+			}),
+			now: () => new Date("2026-12-08T10:00:00.000Z"),
+			random: () => 0.5,
+		});
+
+		try {
+			await orService.start();
+			jest.advanceTimersByTime(0);
+			await settle();
+
+			expect(seenUrls).toEqual(["https://openrouter.ai/api/v1/key"]);
+
+			const stored = await quota.getSnapshot(orProfileId);
+			const storedProfile = await providers.getById(orProfileId);
+			expect(stored?.lastError).toBeNull();
+			expect(stored?.snapshot).toEqual({
+				kind: PROVIDER_QUOTA_KIND.windowed,
+				providerProfileId: orProfileId,
+				capabilityId: "openrouter",
+				capabilityVersion: 2,
+				observedAt: "2026-12-08T10:00:00.000Z",
+				windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "sk-or-v1-fir...rst", usedPercent: 90, resetsAt: null }],
+				openRouterKey: {
+					spendLimit: { state: "limited", remainingUsd: "5", limitUsd: "50", reset: "monthly" },
+					freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
+				},
+			});
+			expect(stored?.transitionState?.keyRevision).toBe(storedProfile?.keyRevision);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toMatchObject({ remainingPercent: 10, thresholdPercent: 25, resetsAt: null });
+
+			const route = new Hono();
+			route.route("/", createQuotaRoutes({ quota, profiles: profileService, quotaService: orService }));
+			const httpText = await (await route.request(`/api/providers/${orProfileId}/quota`)).text();
+			expect(httpText).toContain("freeModelDailyRequests");
+			expect(httpText).not.toContain("keyRevision");
+			expect(httpText).not.toContain("transitionState");
+			expect(httpText).not.toContain(storedProfile!.keyRevision!);
+		} finally {
+			orService.stop();
+		}
+	});
+
+	test("in-flight OpenRouter poll and direct keyRevision rotation never leak old-key observations onto a new credential", async () => {
+		const orProfileId = await setupIsolatedOpenRouterProfile("OpenRouter Rotation", "sk-or-v1-alpha");
+
+		let clock = Date.parse("2026-12-08T10:00:00.000Z");
+		let releaseFirstPoll!: () => void;
+		let parkFirstPoll = true;
+		const seenAuth: string[] = [];
+
+		const orService = new QuotaService({
+			quota,
+			profiles: profileService,
+			events,
+			resolveFetch: async () => testFetch(async (_input, init) => {
+				const headers = new Headers(init?.headers);
+				const auth = headers.get("Authorization") ?? "";
+				seenAuth.push(auth);
+				if (auth.includes("alpha") && parkFirstPoll) {
+					parkFirstPoll = false;
+					await new Promise<void>((resolve) => { releaseFirstPoll = resolve; });
+					return Response.json({
+						data: {
+							label: "alpha",
+							limit: 10,
+							limit_remaining: 1,
+							free_model_daily_requests: { limit: 50, used: 49, remaining: 1 },
+						},
+					});
+				}
+				return Response.json({
+					data: {
+						label: "beta",
+						limit: null,
+						limit_remaining: null,
+						free_model_daily_requests: { limit: 1000, used: 1004, remaining: 0 },
+					},
+				});
+			}),
+			now: () => new Date(clock),
+			random: () => 0.5,
+		});
+
+		try {
+			await orService.start();
+			jest.advanceTimersByTime(0);
+			await settle();
+			expect(seenAuth).toEqual(["Bearer sk-or-v1-alpha"]);
+
+			// Rotate the API key while the first poll for `alpha` is still in flight.
+			clock += 1_000;
+			await profileService.updateProviderProfile(orProfileId, { apiKey: "sk-or-v1-beta" });
+			await settle();
+			// Resolve the superseded `alpha` response AFTER `beta` already rotated the profile.
+			releaseFirstPoll();
+			await settle();
+			expect(await quota.getSnapshot(orProfileId)).toBeNull();
+
+			jest.advanceTimersByTime(0);
+			await settle();
+
+			const storedBeta = await quota.getSnapshot(orProfileId);
+			const betaRow = await providers.getById(orProfileId);
+			expect(storedBeta?.snapshot).toMatchObject({
+				openRouterKey: {
+					spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
+					freeModelDailyRequests: { limit: 1000, used: 1004, remaining: 0 },
+				},
+			});
+			expect(storedBeta?.transitionState?.keyRevision).toBe(betaRow?.keyRevision);
+
+			// Unrelated OpenRouter preference edit keeps keyRevision, snapshot, and latches intact.
+			clock += 1_000;
+			await profileService.updateProviderProfile(orProfileId, {
+				openRouterModelPreferences: { "vendor/model": { routeTag: null } },
+			});
+			await settle();
+			expect((await providers.getById(orProfileId))?.keyRevision).toBe(betaRow?.keyRevision);
+			expect((await quota.getSnapshot(orProfileId))?.snapshot).toEqual(storedBeta!.snapshot);
+
+			// If DB rotates keyRevision directly without emitting an event, resyncProfile() discards old observations/events.
+			await quota.recordEvent({
+				kind: "low_remaining",
+				eventId: `${orProfileId}:openrouter:spend_limit:low_remaining:noreset`,
+				providerProfileId: orProfileId,
+				capabilityId: "openrouter",
+				windowKind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit,
+				windowLabel: "beta",
+				usedPercent: 95,
+				remainingPercent: 5,
+				thresholdPercent: 25,
+				resetsAt: null,
+				crossing: QUOTA_LOW_REMAINING_CROSSING.observed,
+				observedAt: "2026-12-08T10:00:01.000Z",
+			});
+			await providers.update(orProfileId, { apiKey: "sk-or-v1-gamma" });
+			await orService.resyncProfile(orProfileId);
+			expect(await quota.getSnapshot(orProfileId)).toBeNull();
+			expect(await quota.listEvents(orProfileId)).toHaveLength(0);
+		} finally {
+			orService.stop();
+		}
+	});
+
+	test("upgrades a legacy v1 OpenRouter snapshot without wiping settings or re-firing deduped alerts", async () => {
+		const orProfileId = await setupIsolatedOpenRouterProfile("OpenRouter Legacy", "sk-or-v1-legacy");
+		await quota.upsertSnapshot(orProfileId, {
+			snapshot: {
+				kind: PROVIDER_QUOTA_KIND.windowed,
+				providerProfileId: orProfileId,
+				capabilityId: "openrouter",
+				capabilityVersion: 1,
+				observedAt: "2026-12-08T09:00:00.000Z",
+				windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "legacy", usedPercent: 90, resetsAt: null }],
+				balances: [{ kind: "credits", unit: "credits", amount: "4", primary: true }],
+			},
+			transitionState: {
+				capabilityId: "openrouter",
+				capabilityVersion: 1,
+				thresholdPercent: 25,
+				lowQuotaEnabled: true,
+				observedAt: "2026-12-08T09:00:00.000Z",
+				windows: {
+					[PROVIDER_QUOTA_WINDOW_KIND.spendLimit]: {
+						lastUsedPercent: 90,
+						lastResetsAt: null,
+						lowQuotaLatched: true,
+						rearmCount: 0,
+					},
+				},
+			},
+			lastError: null,
+		});
+		await quota.recordEvent({
+			kind: "low_remaining",
+			eventId: `${orProfileId}:openrouter:spend_limit:low_remaining:noreset`,
+			providerProfileId: orProfileId,
+			capabilityId: "openrouter",
+			windowKind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit,
+			windowLabel: "legacy",
+			usedPercent: 90,
+			remainingPercent: 10,
+			thresholdPercent: 25,
+			resetsAt: null,
+			crossing: QUOTA_LOW_REMAINING_CROSSING.observed,
+			observedAt: "2026-12-08T09:00:00.000Z",
+		});
+
+		const emitted: ProviderQuotaLowRemainingEvent[] = [];
+		events.on(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, (event) => { emitted.push(event); });
+
+		const orService = new QuotaService({
+			quota,
+			profiles: profileService,
+			events,
+			resolveFetch: async () => testFetch(async () => Response.json({
+				data: {
+					label: "legacy",
+					limit: 50,
+					limit_remaining: 5,
+					free_model_daily_requests: { limit: 50, used: 3, remaining: 47 },
+				},
+			})),
+			now: () => new Date("2026-12-08T10:00:00.000Z"),
+			random: () => 0.5,
+		});
+
+		try {
+			await orService.start();
+			jest.advanceTimersByTime(0);
+			await settle();
+
+			const upgraded = await quota.getSnapshot(orProfileId);
+			const row = await providers.getById(orProfileId);
+			expect((await quota.getSettings(orProfileId))?.config).toEqual(WINDOWED_CONFIG);
+			expect(upgraded?.snapshot).toMatchObject({
+				capabilityVersion: 2,
+				openRouterKey: {
+					spendLimit: { state: "limited", remainingUsd: "5", limitUsd: "50", reset: null },
+					freeModelDailyRequests: { limit: 50, used: 3, remaining: 47 },
+				},
+			});
+			expect(upgraded?.transitionState?.capabilityVersion).toBe(2);
+			expect(upgraded?.transitionState?.keyRevision).toBe(row?.keyRevision);
+			expect(upgraded?.transitionState?.windows[PROVIDER_QUOTA_WINDOW_KIND.spendLimit]?.lowQuotaLatched).toBe(true);
+			expect(emitted).toEqual([]);
+		} finally {
+			orService.stop();
+		}
 	});
 });

@@ -37,7 +37,7 @@ const plan = wireProviderProfile({ id: "saved_plan", name: "Exact provider", pro
 function setup() {
   let readiness: "needs_sign_in" | "ready" = "needs_sign_in";
   const calls: Array<{ operation: string; body?: unknown }> = [];
-  const settings = { temperature: 0.42, maxTokens: 4444, streamResponse: false, showReasoning: false };
+  const settings = { temperature: 0.42, maxTokens: 4444, streamResponse: true, showReasoning: false };
   const uiSettings = { ...wireUiSettings(), coauthorProviderId: plan.id };
   globalThis.fetch = testFetch(async (input, init) => {
     const request = input instanceof Request ? input : undefined;
@@ -103,17 +103,20 @@ test("Co-Author lists and tests only the ready profile on explicit action and ke
   expect(calls).toEqual([{ operation: "list" }, { operation: "test", body: { model: "kept-model", transport: "responses" } }]);
 });
 
-test("Co-Author keeps plan tuning on Responses and saves a supported change without rewriting inert settings", async () => {
+test("Co-Author saves app-side streaming off without changing Responses or inert samplers", async () => {
   const { view, calls, signedIn } = setup();
   await view.findByText("provider_plan_configuration_hint");
   expect(view.queryByRole("button", { name: "coauthor.provider.transport_chat_completions" })).toBeNull();
   expect(view.getByText("coauthor.provider.transport_responses")).toBeDefined();
-  expect(view.queryByText("stream_response")).toBeNull();
+  const streaming = view.getByRole("switch", { name: "stream_response" });
+  expect(streaming.getAttribute("aria-checked")).toBe("true");
   expect(view.queryByText("sampler_max_context")).toBeNull();
   expect(view.queryByText("sampler_temperature")).toBeNull();
   expect(view.getByText("context_length")).toBeDefined();
   expect(view.getByText("reasoning_effort")).toBeDefined();
   await signedIn();
+  fireEvent.click(streaming);
+  expect(streaming.getAttribute("aria-checked")).toBe("false");
   fireEvent.click(view.getByRole("switch", { name: "show_reasoning" }));
   fireEvent.click(view.getByTestId("coauthor-models-refresh"));
   await waitFor(() => expect(view.getByTestId("coauthor-models-refresh").hasAttribute("disabled")).toBe(false));

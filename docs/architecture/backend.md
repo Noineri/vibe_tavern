@@ -307,6 +307,11 @@ After the final model is locked on the RP path, the per-model overlay is applied
 
 **Fail-closed semantics** — a null or dangling Co-Author binding (provider id absent, profile deleted, or no model resolvable) throws the typed `coauthor_model_required` error instead of falling back to the RP active profile; the frontend maps it to the "choose a model for the Co-Author" state. `ui_settings` is never implicitly written.
 
+**ChatGPT-plan delivery** — `streamResponse` selects SSE deltas or one complete JSON reply from Vibe Tavern to the browser.
+RP uses the active model's effective setting, and Co-Author uses its bound connection's independent generation set.
+Both paths still call OpenAI Responses with `stream: true` and `store: false`; the JSON path waits for `response.completed` before treating the reply as complete.
+Changing Co-Author settings requires an existing profile, not a usable provider credential; sending a turn still goes through activity admission and the exact binding's authorized transport.
+
 ---
 
 ## Insights Subsystem (Objective & Scene Tracker)

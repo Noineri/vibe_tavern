@@ -271,3 +271,5 @@ export type { TokenCountKey, TokenCountRow, TokenCountPut } from './token-count-
 
 export { StoryDeckStore, StoryCardBindError } from './story-deck-store.js';
 export type { StoryCardBindErrorCode } from './story-deck-store.js';
+
+export { OpenRouterRequestStore, type OpenRouterDispatch, type OpenRouterSettlement, type OpenRouterRequest } from './openrouter-request-store.js';

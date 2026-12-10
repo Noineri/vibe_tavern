@@ -1,0 +1,221 @@
+/**
+ * ORR-65 — the chat Quota warming quick toggle, shared by both hosts.
+ *
+ * One component (`ChatQuotaWarmingToggle`) renders inside
+ * `ChatQuotaDetailsForProfile`, so the desktop Quota popover and the mobile
+ * model sheet mount the same row. The pins: OFF from either host flips the
+ * saved store preference through the explicit warming-intent endpoint and
+ * both hosts reflect it; an enabled-but-ineligible model still turns OFF
+ * while ON stays gated with a Cache-settings pointer; a failed save reports
+ * honestly with the switch unmoved.
+ */
+import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { PROVIDER_QUOTA_KIND, brandId, type ChatId } from "@vibe-tavern/domain";
+import { testFetch } from "@vibe-tavern/test-fetch";
+import type { DetachedWindowAPI } from "happy-dom";
+import { wireBranch, wireChat, wireProviderProfile } from "../../../test/wire-fixtures.js";
+import { useDomEnv } from "../../../test/dom-env.js";
+import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
+import type { ProviderProfileRecord } from "../../api/types.js";
+
+useDomEnv();
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_limits", "openrouter_warming_enabled_hint"] });
+
+async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
+  const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
+  const current = useProviderDataStore.getState().profiles.find((profile) => profile.id === profileId);
+  if (!current) throw new Error(`Provider profile '${profileId}' was not found.`);
+  return {
+    ...current,
+    openRouterModelPreferences: {
+      ...current.openRouterModelPreferences,
+      [model]: { ...current.openRouterModelPreferences?.[model], warmingEnabled },
+    },
+  };
+}
+const setWarmingIntentApi = mock(warmingIntentStub);
+const realProviderApi = { ...(await import("../../api/provider-api.js")) };
+mock.module("../../api/provider-api.js", () => ({
+  ...realProviderApi,
+  setOpenRouterWarmingIntent: setWarmingIntentApi,
+}));
+
+const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { QuotaIndicator } = await import("./QuotaIndicator.js");
+const { MobileModelSheet } = await import("./mobile-model-sheet.js");
+const { TooltipProvider } = await import("../shared/Tooltip.js");
+const { useQuotaStore } = await import("../../stores/quota-store.js");
+const { useChatStore } = await import("../../stores/chat-store.js");
+const { useSnapshotStore } = await import("../../stores/snapshot-store.js");
+const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
+const { chatQuotaModel } = await import("../../hooks/chat-quota-model.js");
+
+const originalFetch = globalThis.fetch;
+const quotaState = useQuotaStore.getState();
+const chatState = useChatStore.getState();
+const snapshotState = useSnapshotStore.getState();
+const providerState = useProviderDataStore.getState();
+const browser = window as typeof window & { happyDOM: DetachedWindowAPI };
+const width = window.innerWidth;
+
+function restore() {
+  cleanup();
+  chatQuotaModel.clear();
+  globalThis.fetch = originalFetch;
+  setWarmingIntentApi.mockReset();
+  setWarmingIntentApi.mockImplementation(warmingIntentStub);
+  useQuotaStore.setState(quotaState, true);
+  useChatStore.setState(chatState, true);
+  useSnapshotStore.setState(snapshotState, true);
+  useProviderDataStore.setState(providerState, true);
+  browser.happyDOM.setWindowSize({ width });
+}
+beforeEach(restore);
+afterAll(restore);
+
+const config = { kind: PROVIDER_QUOTA_KIND.windowed, displayEnabled: true, lowQuotaEnabled: false, lowQuotaRemainingPercent: 10, resetNotifyEnabled: false, pollIntervalMinutes: 5 } as const;
+const capability = { providerProfileId: "p", kind: PROVIDER_QUOTA_KIND.windowed, capabilityId: "openrouter", capabilityVersion: 1, pollIntervalMs: 300000, reason: null } as const;
+const snapshot = { kind: PROVIDER_QUOTA_KIND.windowed, providerProfileId: "p", capabilityId: "openrouter", capabilityVersion: 1, observedAt: "2026-01-01T00:00:00.000Z", windows: [] } as const;
+const chat = {
+  chatId: "chat-1",
+  branchId: "b1",
+  totals: { requestCount: 2, knownCount: 1, unknownCount: 1, knownCostUsd: "0.000001" },
+};
+
+function seedStores(profile: ProviderProfileRecord) {
+  useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
+  useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
+  useProviderDataStore.getState().setProfiles([profile]);
+  useQuotaStore.setState({
+    entries: {
+      p: { status: "success", capability, config, snapshot, lastError: null, loadError: null, updatedAt: null },
+    },
+  });
+  globalThis.fetch = testFetch((input) => {
+    const path = String(input);
+    if (path.includes("quota-capability")) return Promise.resolve(Response.json(capability));
+    if (path.includes("/chats/")) return Promise.resolve(Response.json(chat));
+    return Promise.resolve(Response.json({ providerProfileId: "p", config, snapshot, lastError: null }));
+  });
+}
+
+function eligibleProfile(): ProviderProfileRecord {
+  return wireProviderProfile({
+    id: "p",
+    providerPreset: "openrouter",
+    defaultModel: "model",
+    openRouterModelPreferences: {
+      model: {
+        routeTag: "anthropic",
+        cache: { enabled: true, ttl: "5m" },
+        warmingEnabled: true,
+        warmingLimitUsd: "0.10",
+        warmingLimitMinutes: "30",
+      },
+    },
+  });
+}
+
+function warmingSwitch(view: ReturnType<typeof render>) {
+  return view.getByRole("switch", { name: "quota_chat_warming" });
+}
+
+function renderDesktop() {
+  return render(<TooltipProvider><QuotaIndicator providerProfileId="p" /></TooltipProvider>);
+}
+
+function renderMobile(profile: ProviderProfileRecord) {
+  return render(
+    <TooltipProvider>
+      <MobileModelSheet
+        open
+        onClose={() => undefined}
+        providerProfile={profile}
+        activeModelId="model"
+        favoriteModels={[]}
+        onSelectModel={() => undefined}
+        context={{ permanent: 0, history: 0, inputTokens: 0, maxTokens: 0, availableBudget: 0, tokenState: "ok", permanentItems: [] }}
+      />
+    </TooltipProvider>,
+  );
+}
+
+describe("ChatQuotaWarmingToggle", () => {
+  test("toggle-off from desktop updates the store and the mobile host", async () => {
+    const profile = eligibleProfile();
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const desktopSwitch = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(desktop.getByText("$0.10 · 30 min")).toBeTruthy();
+    fireEvent.click(desktopSwitch);
+    await waitFor(() => {
+      expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model?.warmingEnabled).toBe(false);
+    });
+    expect(setWarmingIntentApi.mock.calls).toEqual([["p", "model", false]]);
+    expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("false");
+    desktop.unmount();
+    const mobile = renderMobile(profile);
+    expect(warmingSwitch(mobile).getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("ineligible-but-enabled model still turns off; enabling points at Cache settings", async () => {
+    const profile = wireProviderProfile({
+      id: "p",
+      providerPreset: "openrouter",
+      defaultModel: "model",
+      openRouterModelPreferences: { model: { warmingEnabled: true } },
+    });
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const desktopSwitch = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    expect(desktopSwitch.getAttribute("aria-checked")).toBe("true");
+    // OFF stays operable even though the route and limits are gone.
+    fireEvent.click(desktopSwitch);
+    await waitFor(() => {
+      expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model?.warmingEnabled).toBe(false);
+    });
+    expect(setWarmingIntentApi.mock.calls).toEqual([["p", "model", false]]);
+    expect(desktop.getByText("quota_chat_warming_needs_limits")).toBeTruthy();
+    // With warming off and no saved limits, ON is gated: the click is a
+    // no-op and the row keeps pointing at Cache settings.
+    setWarmingIntentApi.mockClear();
+    fireEvent.click(warmingSwitch(desktop));
+    expect(setWarmingIntentApi.mock.calls).toEqual([]);
+    expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("invalid saved attempt limit prevents the quick toggle from enabling", async () => {
+    const profile = eligibleProfile();
+    profile.openRouterModelPreferences!.model = { ...profile.openRouterModelPreferences!.model, warmingEnabled: false, warmingLimitAttempts: 100 };
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const toggle = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    fireEvent.click(toggle);
+    expect(setWarmingIntentApi.mock.calls).toEqual([]);
+    expect(desktop.getByText("quota_chat_warming_needs_limits")).toBeTruthy();
+  });
+
+  test("ORR-68: the quota row shares the paid-warming hint", async () => {
+    seedStores(eligibleProfile());
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    expect(desktop.getByText("Warming uses a paid request before cache expiry.")).toBeTruthy();
+  });
+
+  test("a failed save reports honestly with the switch unmoved", async () => {
+    seedStores(eligibleProfile());
+    setWarmingIntentApi.mockRejectedValueOnce(new Error("boom"));
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const desktopSwitch = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    fireEvent.click(desktopSwitch);
+    await desktop.findByText("boom");
+    expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model?.warmingEnabled).toBe(true);
+    expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("true");
+  });
+});

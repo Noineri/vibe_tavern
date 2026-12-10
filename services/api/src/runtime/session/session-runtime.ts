@@ -13,7 +13,7 @@ import {
 } from "@vibe-tavern/domain";
 import { ChatApplicationService } from "../../domain/chat/chat-application-service.js";
 import { findBranchOfChat } from "../../domain/chat/chat-branch-ownership.js";
-import { getChatModeStrategy, type ChatModeStrategy, type ChatModeAssembleLoaders } from "../../domain/chat/chat-mode-strategy.js";
+import { getChatModeStrategy, type SummaryCapableChatMode } from "../../domain/chat/chat-mode-strategy.js";
 import {
 	internal,
 	notFound,
@@ -37,7 +37,7 @@ import { buildBootstrapState } from "./session-runtime-bootstrap.js";
 import { createContextSearchSession } from "../../domain/context/context-search-service.js";
 import { buildContextSearchStoreReads } from "../../domain/context/context-search-store-reads.js";
 import { createLoreEntityLookup } from "../../domain/coauthor/lore/lore-entity-lookup.js";
-import { assembleSessionPrompt, type SessionPromptAssemblyOptions } from "./session-runtime-prompt-assembly.js";
+import { assembleSessionPrompt, estimateSessionSummaryInputTokens, type SessionPromptAssemblyDeps, type SessionPromptAssemblyOptions } from "./session-runtime-prompt-assembly.js";
 import {
 	mapChatBranch,
 	mapChatDto,
@@ -182,8 +182,9 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 			buildConfigPatchResponse: (chatId, opts) => this.buildConfigPatchResponse(chatId, opts),
 			seedImportedOpening: (chatId, firstMessage, alternateGreetings) =>
 				this.chatLifecycle.seedImportedOpening(chatId, firstMessage, alternateGreetings),
-			assemblePrompt: (chatId, branchId, opts) =>
-				this.assemblePrompt(chatId, branchId, opts),
+			assemblePrompt: (chatId, branchId, opts) => this.assemblePrompt(chatId, branchId, opts),
+			estimateSummaryInputTokens: (chatId, branchId, opts) =>
+				estimateSessionSummaryInputTokens(this.promptAssemblyDeps(), chatId, branchId, opts),
 			buildPipelineContext: (chatId, branchId, opts) =>
 				this.promptService.buildPipelineContext({
 					chatId,
@@ -651,7 +652,7 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 	 * assembly input would force a rewrite of `assembleForChat`, which the plan
 	 * forbids until a second mode actually duplicates the loader (rule of three).
 	 */
-	async resolveChatModeStrategy(chatId: ChatId): Promise<ChatModeStrategy> {
+	async resolveChatModeStrategy(chatId: ChatId): Promise<SummaryCapableChatMode> {
 		const chat = await this.stores.chats.getById(chatId);
 		if (!chat) {
 			throw new Error(`Chat '${chatId}' was not found.`);
@@ -686,23 +687,18 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 		);
 	}
 
-	/**
-	 * Wiring method: resolves the chat's mode strategy and delegates to
-	 * `strategy.assemble(...)`. RP delegates to the existing `assembleForChat`
-	 * unchanged; co-author builds its editor prompt (CA-5). The mode is read
-	 * per-call from `chat.mode`, so the hardcoded RP-only path is gone.
-	 */
-	private async assemblePrompt(
-		chatId: ChatId,
-		branchId?: ChatBranchId,
-		options?: SessionPromptAssemblyOptions,
-	) {
-		return assembleSessionPrompt({
+	private assemblePrompt(chatId: ChatId, branchId?: ChatBranchId, options?: SessionPromptAssemblyOptions) {
+		return assembleSessionPrompt(this.promptAssemblyDeps(), chatId, branchId, options);
+	}
+
+	/** Both prompt paths resolve the same chat-mode strategy and sources. */
+	private promptAssemblyDeps(): SessionPromptAssemblyDeps {
+		return {
 			stores: this.stores,
 			promptService: this.promptService,
 			resolveChatModeStrategy: (id) => this.resolveChatModeStrategy(id),
 			getActiveProviderProfile: this.getActiveProviderProfile,
-			buildChatModeLoaders: () => this.buildChatModeLoaders(),
+			buildChatModeLoaders: () => buildChatModeLoaders(this.stores, this.getSkillCatalog),
 			buildLoreDelegate: async () => createSessionLoreDelegate({
 				stores: this.stores,
 				buildDelegate: this.buildLoreDelegate,
@@ -713,12 +709,7 @@ import type { ImportStreamEvent } from "../../shared/st-directory-scanner.js";
 			}),
 			createLoreEntityLookup: () => this.stores?.lorebooks ? createLoreEntityLookup(this.stores.lorebooks) : undefined,
 			buildContextSearchSession: (id) => this.stores ? this.buildContextSearchSession(id) : undefined,
-		}, chatId, branchId, options);
-	}
-
-	/** Build raw state access for non-RP chat-mode strategies. */
-	private buildChatModeLoaders(): ChatModeAssembleLoaders {
-		return buildChatModeLoaders(this.stores, this.getSkillCatalog);
+		};
 	}
 
 	/**

@@ -22,6 +22,8 @@ import {
 } from "../settings/provider/index.js";
 import { ProviderTestHelloButton } from "../settings/provider/ProviderTestHelloButton.js";
 import { ProviderPlanTuning } from "../settings/provider/provider-plan-tuning.js";
+import { OpenRouterRoutePicker, useProviderOpenRouterRoute } from "../settings/provider/OpenRouterRoutePicker.js";
+import { OpenRouterCacheSection } from "../settings/provider/OpenRouterCacheSection.js";
 import { ConfirmCloseModal } from "../shared/confirm-close-modal.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useModalStore } from "../../stores/modal-store.js";
@@ -42,7 +44,7 @@ import { ImageGenSection } from "../settings/provider/imagegen/ImageGenSection.j
 import { ImageGenProfileEditor } from "../settings/provider/imagegen/ImageGenProfileEditor.js";
 import { ImageGenFooter } from "../settings/provider/imagegen/ImageGenFooter.js";
 import { useImageProfiles } from "../../hooks/use-image-profiles.js";
-import { profileToForm, type FormState } from "./provider-profile-to-form.js";
+import { isOfficialOpenRouterChatRoute, profileToForm, type FormState } from "./provider-profile-to-form.js";
 import { useProviderBindingFollow } from "./provider-modal-follow.js";
 import { useProviderModelFacts } from "../../lib/provider-model-capabilities.js";
 import { findPlanRecoveryProfile, resolveProviderPlanSource } from "../../lib/provider-plan-presentation.js";
@@ -238,12 +240,28 @@ export function ProviderModal({
   // call MUST stay ABOVE `if (!isOpen) return null;` — a hook after a
   // conditional return broke the closed→open transition (React #310,
   // pinned by ProviderModal.follow.test.tsx).
+  const showAutoSaveFlash = () => {
+    setAutoSaveFlash(true);
+    if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
+    autoSaveTimer.current = setTimeout(() => setAutoSaveFlash(false), 1200);
+  };
+
   const resetBindingFollow = useProviderBindingFollow({
     form,
     providerProfiles,
     favoriteModelsByProfile,
     setForm,
     latestFormRef,
+  });
+  const openRouterRouteControl = useProviderOpenRouterRoute({
+    form,
+    setForm,
+    latestFormRef,
+    isDraft: isNew || headerMode !== "view",
+    enabled: isOpen && activeCategory === "llm" && headerMode === "view" && !isNew,
+    proxies,
+    defaultProxyId,
+    onSaved: showAutoSaveFlash,
   });
 
   if (!isOpen) return null;
@@ -272,12 +290,6 @@ export function ProviderModal({
       };
     });
     setDirty(true);
-  };
-
-  const showAutoSaveFlash = () => {
-    setAutoSaveFlash(true);
-    if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
-    autoSaveTimer.current = setTimeout(() => setAutoSaveFlash(false), 1200);
   };
 
   const persistForm = (next: FormState) => {
@@ -445,6 +457,7 @@ export function ProviderModal({
     try {
       let fetched: ModelOption[];
       if (editingId && !isNew) {
+        openRouterRouteControl.refreshIfEligible();
         // MCE-6e: consume the refresh result behind the request-authority
         // check — a late result must not repaint or auto-write another
         // profile.
@@ -644,6 +657,31 @@ export function ProviderModal({
                     localEndpoint={form.baseUrl}
                     localConnectionStatus={isLocalProvider ? (fetching || testing ? "checking" : fetchError || testOk === false ? "offline" : testOk === true ? "online" : "unknown") : undefined}
                   />
+
+                  {form.model.trim() && isOfficialOpenRouterChatRoute({
+                    endpoint: form.baseUrl,
+                    providerPreset: form.providerPreset,
+                    generationMode: form.generationMode,
+                    authorization: form.authorization,
+                  }) && (
+                    <>
+                      <OpenRouterRoutePicker
+                        routes={openRouterRouteControl.routes}
+                        saving={openRouterRouteControl.saving}
+                        saveError={openRouterRouteControl.saveError}
+                        onSelectRoute={(tag) => void openRouterRouteControl.selectRoute(tag)}
+                        className="mb-3"
+                      />
+                      <OpenRouterCacheSection
+                        routes={openRouterRouteControl.routes}
+                        saving={openRouterRouteControl.saving}
+                        saveError={openRouterRouteControl.saveError}
+                        onSaveCache={(patch) => openRouterRouteControl.saveCachePreference(patch)}
+                        onSaveWarming={(enabled) => void openRouterRouteControl.saveWarmingIntent(enabled)}
+                        className="mb-3"
+                      />
+                    </>
+                  )}
 
                   {form.model && (
                     <ProviderTestHelloButton

@@ -175,6 +175,7 @@ export const BACKUP_TABLE_CLASSES: Readonly<Record<string, BackupTableClass>> = 
 	cached_models: "local",
 	provider_quota_events: "local",
 	provider_quota_snapshots: "local",
+	openrouter_requests: "local",
 	provider_oauth_registrations: "local",
 	provider_oauth_links: "local",
 	tts_listing_snapshots: "local",
@@ -338,6 +339,8 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "lorebooks", column: "chat_id", kind: "fk", scope: "external", note: "nullable: chat-scoped lorebook; NULL = global" },
 			{ table: "experience_visuals", column: "chat_id", kind: "fk", scope: "external", note: "nullable: chat-scoped visual kit" },
 			{ table: "scene_backfill_runs", column: "chat_id", kind: "fk", scope: "external", note: "local job-state table; site declared for completeness" },
+			{ table: "openrouter_requests", column: "chat_id", kind: "fk", scope: "external" },
+			{ table: "openrouter_requests", column: "branch_id", kind: "fk", scope: "external", via: "chat_branches" },
 			{ table: "experience_copilot_threads", column: "chat_id", kind: "fk", scope: "external", note: "chat-owned threads; script-owned rows keep chat_id NULL" },
 			{ table: "experience_copilot_threads", column: "branch_id", kind: "fk", scope: "external", via: "chat_branches", note: "branch the thread runs on" },
 			{ table: "agent_review_rounds", column: "chat_id", kind: "fk", scope: "external", note: "chat-owned review rounds (thread XOR chat owner)" },
@@ -407,6 +410,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 		class: "content",
 		owns: ["coauthor_connection_settings", "provider_model_settings", "provider_model_favorites", "provider_quota_settings"],
 		sites: [
+			{ table: "openrouter_requests", column: "provider_profile_id", kind: "pointer", scope: "external" },
 			{ table: "ui_settings", column: "ai_assistant_provider_id", kind: "pointer", scope: "external" },
 			{ table: "ui_settings", column: "summary_provider_id", kind: "pointer", scope: "external" },
 			{ table: "ui_settings", column: "message_editor_provider_id", kind: "pointer", scope: "external" },
@@ -545,6 +549,8 @@ export interface NonEntityIdColumn {
 }
 
 export const NON_ENTITY_ID_COLUMNS: readonly NonEntityIdColumn[] = [
+	{ table: "openrouter_requests", column: "request_id", reason: "server dispatch identity" },
+	{ table: "openrouter_requests", column: "generation_id", reason: "external OpenRouter generation identity" },
 	{ table: "builtin_experience_dismissals", column: "builtin_id", reason: "built-in experience catalog id (code-defined, no table)" },
 	{ table: "copilot_profiles", column: "source_builtin_id", reason: "built-in seed provenance (code-defined)" },
 	{ table: "dice_rolls", column: "request_id", reason: "snapshot column — deliberately self-contained" },

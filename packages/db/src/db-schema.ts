@@ -1133,6 +1133,8 @@ export const providerProfiles = sqliteTable('provider_profiles', {
   // Not foreign keys: signed-out, revoked, or foreign/restored bindings must keep their exact target.
   oauthAccountId: text('oauth_account_id'),
   oauthLinkId: text('oauth_link_id'),
+  // Server-only opaque credential revision for quota/free-counter isolation; never returned to clients.
+  keyRevision: text('key_revision').notNull().default('rev_legacy'),
   defaultModel: text('default_model'),
   contextBudget: integer('context_budget'),
   pinContextBudget: integer('pin_context_budget', { mode: 'boolean' }).notNull().default(false),
@@ -1142,6 +1144,9 @@ export const providerProfiles = sqliteTable('provider_profiles', {
   /** When true, sampler/context edits in the modal write to a per-model overlay
    *  (providerModelSettings) instead of the profile base. See resolveEffectiveSettings. */
   bindPerModel: integer('bind_per_model', { mode: 'boolean' }).notNull().default(false),
+  /** Sparse per-model OpenRouter preferences (route pin, explicit cache, warning, warming);
+   *  independent of bindPerModel and providerModelSettings sampler overlays. */
+  openRouterModelPreferencesJson: text('openrouter_model_preferences_json').notNull().default('{}'),
   // Model-list display prefs (MODEL_LIST_FILTERS). Pure UI — no backend logic reads these;
   // they round-trip to the selectors via the profile record.
   modelFreeOnly: integer('model_free_only', { mode: 'boolean' }).notNull().default(false),
@@ -2530,4 +2535,36 @@ export const tokenCounts = sqliteTable('token_counts', {
   createdAt: text('created_at').notNull(),
 }, (table) => ({
   pk: primaryKey({ columns: [table.textHash, table.tokenizer] }),
+}));
+
+// OpenRouter dispatch facts are independent of messages and diagnostic traces.
+export const openRouterRequests = sqliteTable('openrouter_requests', {
+  requestId: text('request_id').primaryKey(),
+  providerProfileId: text('provider_profile_id').notNull(),
+  keyRevision: text('key_revision').notNull(),
+  chatId: text('chat_id').references(() => chats.id),
+  branchId: text('branch_id').references(() => chatBranches.id, { onDelete: 'set null' }),
+  purpose: text('purpose').notNull(),
+  sentAt: text('sent_at').notNull(),
+  freeAttempt: integer('free_attempt', { mode: 'boolean' }).notNull(),
+  generationId: text('generation_id'),
+  provider: text('provider'),
+  serviceTier: text('service_tier'),
+  endpointTag: text('endpoint_tag'),
+  cost: text('cost'),
+  inputTokens: integer('input_tokens'),
+  cacheReadTokens: integer('cache_read_tokens'),
+  cacheWriteTokens: integer('cache_write_tokens'),
+  cachePolicy: text('cache_policy', { enum: ['claude', 'gemini'] }),
+  cacheRequestTtl: text('cache_request_ttl', { enum: ['5m', '1h'] }),
+  cachePrefixIdentity: text('cache_prefix_identity'),
+  cacheRouteTag: text('cache_route_tag'),
+  cacheModel: text('cache_model'),
+  cacheEventAt: integer('cache_event_at'),
+  firstResponseAt: integer('first_response_at'),
+  pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
+}, (table) => ({
+  generationIdIdx: uniqueIndex('idx_openrouter_requests_generation_id').on(table.generationId),
+  chatIdIdx: index('idx_openrouter_requests_chat_id').on(table.chatId),
+  freeAttemptsIdx: index('idx_openrouter_requests_free_attempts').on(table.providerProfileId, table.keyRevision, table.sentAt),
 }));

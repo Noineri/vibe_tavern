@@ -39,12 +39,15 @@ async function makeApp() {
 
 describe("provider profile authorization authority", () => {
   test("preserves the API-key save, patch, and explicit activation path", async () => {
-    const { app, send, providers } = await makeApp();
+    const { app, send, providers, service } = await makeApp();
     const saved = await send("POST", "/api/providers", { ...OPENAI, apiKey: "  legacy-fake-key  " });
     expect(saved.status).toBe(200);
     const dto = await saved.json();
     expect(dto).toMatchObject({ authorization: KEY, hasStoredApiKey: true, coauthorTransport: "chat_completions", isActive: false });
     expect(dto).not.toHaveProperty("apiKey");
+    expect(dto).not.toHaveProperty("openRouterModelPreferences");
+    const roundTrip = await service.saveProviderProfile({ name: "Round trip", providerPreset: "openai", endpoint: CHATGPT_PLAN_ENDPOINT });
+    expect((await service.saveProviderProfile({ ...roundTrip, visionModel: "fallback" })).visionModel).toBe("fallback");
     const { id } = profileResponse.parse(dto);
     const path = `/api/providers/${id}`;
     expect((await send("PATCH", path, { apiKey: "", defaultModel: "selected" })).status).toBe(200);
@@ -120,6 +123,46 @@ describe("provider profile authorization authority", () => {
     await oauth.revokeLink("link_1");
     expect((await send("POST", "/api/providers", { ...OPENAI, authorization: HELPER })).status).toBe(400);
     expect(await (await app.request(path)).json()).toMatchObject({ authorization: { ...HELPER, readiness: "helper_revoked", displayLabel: "Private VT" } });
+  });
+
+  test("persists independent OpenRouter model edits through draft and saved routes without exposing key revision", async () => {
+    const { app, send, providers, service } = await makeApp();
+    const draft = await send("POST", "/api/providers", {
+      name: "Router", providerPreset: "openai", endpoint: "https://openrouter.ai/api/v1",
+      apiKey: "private-key", bindPerModel: false,
+      openRouterModelPreferences: { a: { routeTag: "first" } },
+    });
+    expect(draft.status).toBe(200);
+    const dto = z.record(z.string(), z.unknown()).parse(await draft.json());
+    expect(dto.openRouterModelPreferences).toEqual({ a: { routeTag: "first" } });
+    expect(dto).not.toHaveProperty("keyRevision");
+    const id = profileResponse.parse(dto).id;
+    const before = await providers.getById(id);
+    const path = `/api/providers/${id}`;
+    for (const [patch, expected] of [
+      [{ b: { expiryWarningEnabled: true } }, { a: { routeTag: "first" }, b: { expiryWarningEnabled: true } }],
+      [{ a: {} }, { a: {}, b: { expiryWarningEnabled: true } }],
+    ] as const) {
+      const response = await send("PATCH", path, { openRouterModelPreferences: patch });
+      expect(response.status).toBe(200);
+      expect(z.record(z.string(), z.unknown()).parse(await response.json()).openRouterModelPreferences).toEqual(expected);
+    }
+    expect((await send("POST", "/api/providers", { id, name: "Renamed", providerPreset: "openai", endpoint: "https://openrouter.ai/api/v1", openRouterModelPreferences: { a: { routeTag: "last" } } })).status).toBe(200);
+    expect((await send("PATCH", path, { temperature: 0.8 })).status).toBe(200);
+    const stored = await providers.getById(id);
+    expect(stored).toMatchObject({ apiKey: "private-key", keyRevision: before?.keyRevision, bindPerModel: false, openRouterModelPreferences: { a: { routeTag: "last" }, b: { expiryWarningEnabled: true } } });
+    const read = z.record(z.string(), z.unknown()).parse(await (await app.request(path)).json());
+    expect(read.openRouterModelPreferences).toEqual(stored?.openRouterModelPreferences);
+    expect(read).not.toHaveProperty("keyRevision");
+    expect((await send("PATCH", path, { openRouterModelPreferences: { a: { unknown: true } } })).status).toBe(400);
+    await expect(service.updateProviderProfile(id, { openRouterModelPreferences: { a: { warmingEnabled: true } } })).rejects.toMatchObject({ kind: "Validation" });
+    for (const override of [
+      { endpoint: "https://example.test/api/v1" }, { endpoint: "http://openrouter.ai/api/v1" },
+      { endpoint: "https://openrouter.ai/other" }, { providerPreset: "anthropic" }, { generationMode: "completion" },
+    ]) {
+      expect((await send("PATCH", path, { ...override, openRouterModelPreferences: { a: {} } })).status).toBe(400);
+    }
+    expect((await providers.getById(id))?.openRouterModelPreferences).toEqual(stored?.openRouterModelPreferences);
   });
 
   test("serializes the route change with a concurrent endpoint patch", async () => {

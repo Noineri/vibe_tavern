@@ -52,6 +52,29 @@ export const MODEL_FAVORITE_SCOPE = {
 
 export type ModelFavoriteScope = typeof MODEL_FAVORITE_SCOPE[keyof typeof MODEL_FAVORITE_SCOPE];
 
+export const OPENROUTER_CACHE_TTL = {
+  fiveMinutes: "5m",
+  oneHour: "1h",
+} as const;
+
+export type OpenRouterCacheTtl = typeof OPENROUTER_CACHE_TTL[keyof typeof OPENROUTER_CACHE_TTL];
+
+// Older saved preferences omit the count; their effective limit is the default.
+export const OPENROUTER_WARMING_DEFAULT_ATTEMPTS = 3;
+
+/** Absent fields leave OpenRouter behavior unchanged; null routeTag selects Auto. */
+export interface OpenRouterModelPreference {
+  routeTag?: string | null;
+  cache?: { enabled: boolean; ttl: OpenRouterCacheTtl };
+  expiryWarningEnabled?: boolean;
+  warmingEnabled?: boolean;
+  warmingLimitUsd?: string;
+  warmingLimitMinutes?: string;
+  warmingLimitAttempts?: number | null;
+}
+
+export type OpenRouterModelPreferences = Record<string, OpenRouterModelPreference>;
+
 export interface StoredProviderProfileRecord {
   id: string;
   name: string;
@@ -77,6 +100,8 @@ export interface StoredProviderProfileRecord {
    *  model's overlay merges over the base at generation time via
    *  {@link resolveEffectiveSettings}. */
   bindPerModel: boolean;
+  /** Saved RP routing preferences keyed by the actual model, independent of sampler overlays. */
+  openRouterModelPreferences?: OpenRouterModelPreferences;
   /** Model-list display prefs (MODEL_LIST_FILTERS) — pure UI, no backend logic. */
   modelFreeOnly: boolean;
   modelGroupByOwner: boolean;

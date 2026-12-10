@@ -1,11 +1,14 @@
+import type { OpenRouterLocalFreeAttempts } from "@vibe-tavern/api-contracts";
 import {
+  OPENROUTER_KEY_LIMIT_STATE,
   PROVIDER_QUOTA_KIND,
+  type OpenRouterKeyQuota,
   type ProviderBalanceAmount,
   type ProviderQuotaErrorKind,
   type ProviderQuotaSnapshot,
   type ProviderQuotaWindow,
 } from "@vibe-tavern/domain";
-import { useT } from "../../i18n/context.js";
+import { useT, type TFunc } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { OverflowTooltip } from "./OverflowTooltip.js";
 import {
@@ -37,12 +40,130 @@ export interface QuotaSummaryRowsProps {
   lastError: ProviderQuotaErrorKind | null;
   /** Timestamp the countdowns are computed against (sampled when the surface opens). */
   now: number;
+  /** Local VT free-request fallback count when OpenRouter `/key` lacks a current counter. */
+  openRouterFreeAttempts?: OpenRouterLocalFreeAttempts;
 }
 
-export function QuotaSummaryRows({ snapshot, lastError, now }: QuotaSummaryRowsProps) {
+export function formatOpenRouterUsd(amount: string): string {
+  return amount.startsWith("-") ? `-$${amount.slice(1)}` : `$${amount}`;
+}
+
+function formatOpenRouterResetLabel(reset: string | null, t: TFunc): string | null {
+  if (!reset) return null;
+  if (reset === "daily") return t("quota_openrouter_reset_daily");
+  if (reset === "weekly") return t("quota_openrouter_reset_weekly");
+  if (reset === "monthly") return t("quota_openrouter_reset_monthly");
+  return reset;
+}
+
+function OpenRouterQuotaRows({
+  openRouterKey,
+  openRouterFreeAttempts,
+  t,
+}: {
+  openRouterKey: OpenRouterKeyQuota | undefined;
+  openRouterFreeAttempts: OpenRouterLocalFreeAttempts | undefined;
+  t: TFunc;
+}) {
+  const spendLimit = openRouterKey?.spendLimit;
+  const serverFree = openRouterKey?.freeModelDailyRequests;
+
+  const limitDetail = spendLimit
+    ? [
+        spendLimit.limitUsd !== null
+          ? t("quota_openrouter_key_cap", { amount: formatOpenRouterUsd(spendLimit.limitUsd) })
+          : null,
+        formatOpenRouterResetLabel(spendLimit.reset, t),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+
+  const isDepleted =
+    spendLimit?.state === OPENROUTER_KEY_LIMIT_STATE.limited &&
+    (spendLimit.remainingUsd === "0" || spendLimit.remainingUsd.startsWith("-"));
+
+  return (
+    <div className="space-y-1.5">
+      {spendLimit && (
+        <div className="text-[calc(var(--ui-fs)-2px)] leading-4">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 break-words text-t2">{t("quota_openrouter_key_remaining")}</span>
+            <span
+              className={cn(
+                "shrink-0 tabular-nums",
+                spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.limited
+                  ? isDepleted
+                    ? "font-medium text-danger-text"
+                    : "font-medium text-t1"
+                  : spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.unlimited
+                    ? "font-medium text-t2"
+                    : "text-t3",
+              )}
+            >
+              {spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.limited
+                ? formatOpenRouterUsd(spendLimit.remainingUsd)
+                : spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.unlimited
+                  ? t("quota_openrouter_key_unlimited")
+                  : t("quota_openrouter_key_unknown")}
+            </span>
+          </div>
+          {limitDetail && (
+            <div className="mt-0.5 text-[calc(var(--ui-fs)-4px)] leading-snug text-t4 tabular-nums">
+              {limitDetail}
+            </div>
+          )}
+        </div>
+      )}
+
+      {serverFree ? (
+        <div className="text-[calc(var(--ui-fs)-2px)] leading-4">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 break-words text-t2">{t("quota_openrouter_free_today")}</span>
+            <span className="shrink-0 font-medium tabular-nums text-t1">
+              {t("quota_openrouter_free_server_value", {
+                used: serverFree.used,
+                limit: serverFree.limit,
+              })}
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-2 text-[calc(var(--ui-fs)-4px)] leading-snug text-t4">
+            <span className="min-w-0 break-words">{t("quota_openrouter_free_source_server")}</span>
+            <span className="shrink-0 tabular-nums">
+              {t("quota_openrouter_free_remaining", { remaining: serverFree.remaining })}
+            </span>
+          </div>
+        </div>
+      ) : openRouterFreeAttempts ? (
+        <div className="text-[calc(var(--ui-fs)-2px)] leading-4">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 break-words text-t2">{t("quota_openrouter_free_today")}</span>
+            <span className="shrink-0 font-medium tabular-nums text-t1">
+              {t("quota_openrouter_free_local_value", { sent: openRouterFreeAttempts.sentCount })}
+            </span>
+          </div>
+          <div className="mt-0.5 text-[calc(var(--ui-fs)-4px)] leading-snug text-t4 tabular-nums">
+            {t("quota_openrouter_free_source_local", { day: openRouterFreeAttempts.utcDay })}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function QuotaSummaryRows({
+  snapshot,
+  lastError,
+  now,
+  openRouterFreeAttempts,
+}: QuotaSummaryRowsProps) {
   const { t, tDynamic } = useT();
 
   const rows = snapshot ? snapshotRows(snapshot) : null;
+  const openRouterKey = snapshot?.kind === PROVIDER_QUOTA_KIND.windowed ? snapshot.openRouterKey : undefined;
+  const hasWindows = Boolean(rows && rows.windows.length > 0);
+  const hasOpenRouterSection = Boolean(openRouterKey || openRouterFreeAttempts);
+  const showWaitingForSnapshot = !rows && (!openRouterFreeAttempts || !lastError);
 
   return (
     <>
@@ -52,7 +173,9 @@ export function QuotaSummaryRows({ snapshot, lastError, now }: QuotaSummaryRowsP
         </div>
       )}
 
-      {!rows && <div className="py-1 text-[calc(var(--ui-fs)-2px)] leading-4 text-t3">{t("quota_no_data")}</div>}
+      {showWaitingForSnapshot && (
+        <div className="py-1 text-[calc(var(--ui-fs)-2px)] leading-4 text-t3">{t("quota_no_data")}</div>
+      )}
 
       {rows?.windows.map((window) => {
         const state = quotaUsageState(window.usedPercent);
@@ -87,8 +210,18 @@ export function QuotaSummaryRows({ snapshot, lastError, now }: QuotaSummaryRowsP
         );
       })}
 
+      {hasOpenRouterSection && (
+        <div className={cn((hasWindows || showWaitingForSnapshot) && "mt-2 border-t border-border pt-1.5")}>
+          <OpenRouterQuotaRows
+            openRouterKey={openRouterKey}
+            openRouterFreeAttempts={openRouterFreeAttempts}
+            t={t}
+          />
+        </div>
+      )}
+
       {rows && rows.balances.length > 0 && (
-        <div className={cn(rows.windows.length > 0 && "mt-2 border-t border-border pt-1.5")}>
+        <div className={cn((hasWindows || hasOpenRouterSection) && "mt-2 border-t border-border pt-1.5")}>
           {rows.balances.map((balance) => {
             const formatted = formatBalance(balance);
             return (

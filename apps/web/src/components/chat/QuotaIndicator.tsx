@@ -4,9 +4,11 @@ import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { quotaTextClass } from "../../lib/quota-display.js";
 import { useProviderQuotaDisplay } from "../../hooks/use-provider-quota-display.js";
+import { useQuotaStore } from "../../stores/quota-store.js";
 import { Icons } from "../shared/icons.js";
 import { CustomTooltip } from "../shared/Tooltip.js";
 import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
+import { ChatQuotaDetailsForProfile } from "./chat-quota-details.js";
 
 /**
  * Provider-quota flyout for the chat input toolbar — the visible half of the
@@ -21,6 +23,7 @@ import { QuotaSummaryRows } from "../shared/QuotaSummaryRows.js";
  * and kept current by the global SSE channel; this component never polls.
  * The popover body is the shared {@link QuotaSummaryRows} — the same snapshot
  * presentation the provider profile (settings) renders on mobile (MUI step 4).
+ * OpenRouter additionally renders the shared chat-scoped details in this body.
  */
 
 export interface QuotaIndicatorProps {
@@ -41,11 +44,17 @@ export function QuotaIndicator({ providerProfileId }: QuotaIndicatorProps) {
 
   if (!visible) return null;
 
+  const isOpenRouter = entry.capability?.capabilityId === "openrouter";
   return (
     <Popover.Root
       open={open}
       onOpenChange={(next) => {
-        if (next) setOpenedAt(Date.now());
+        if (next) {
+          setOpenedAt(Date.now());
+          // The toolbar outlives the flyout, unlike the mobile sheet body.
+          // Re-read the local projection; this does not poll OpenRouter.
+          if (isOpenRouter && providerProfileId) void useQuotaStore.getState().fetchQuota(providerProfileId);
+        }
         setOpen(next);
       }}
     >
@@ -75,7 +84,8 @@ export function QuotaIndicator({ providerProfileId }: QuotaIndicatorProps) {
             {t("quota_section")}
           </div>
 
-          <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} />
+          <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} openRouterFreeAttempts={entry.openRouterFreeAttempts} />
+          {providerProfileId && isOpenRouter && <ChatQuotaDetailsForProfile providerProfileId={providerProfileId} />}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

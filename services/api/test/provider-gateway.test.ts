@@ -237,6 +237,31 @@ describe("provider gateway", () => {
 			expect(headers["Authorization"]).toBe("Bearer test-key");
 		});
 
+		it("projects OpenRouter catalogue rates as USD per million without mistaking missing prices for free", async () => {
+			const models = await listProviderModels({
+				...baseInput,
+				baseUrl: "https://openrouter.ai/api/v1",
+				fetch: testFetch(() => Response.json({ data: [
+					{ id: "vendor/sol", pricing: { prompt: "0.000002", completion: "0.00001" } },
+					{ id: "vendor/fraction", pricing: { prompt: "0.000001875" } },
+					{ id: "vendor/free", pricing: { prompt: "0", completion: "0" } },
+					{ id: "vendor/variable", pricing: { prompt: "-1", completion: "" } },
+				] })),
+			});
+			expect(models.find(({ id }) => id === "vendor/sol")?.pricing).toEqual({ input: 2, output: 10 });
+			expect(models.find(({ id }) => id === "vendor/fraction")?.pricing).toEqual({ input: 1.875 });
+			expect(models.find(({ id }) => id === "vendor/free")?.pricing).toEqual({ input: 0, output: 0 });
+			expect(models.find(({ id }) => id === "vendor/variable")?.pricing).toBeUndefined();
+		});
+
+		it("does not reinterpret another provider's catalogue unit", async () => {
+			const models = await listProviderModels({
+				...baseInput,
+				fetch: testFetch(() => Response.json({ data: [{ id: "other", pricing: { input: 2, output: 10 } }] })),
+			});
+			expect(models[0]?.pricing).toEqual({ input: 2, output: 10 });
+		});
+
 		it("throws on non-OK response", async () => {
 			fetchMock = mock(() => new Response("Bad Gateway", { status: 502 }));
 			globalThis.fetch = testFetch(fetchMock);

@@ -101,10 +101,47 @@ export function getActiveOpenAiPlanInvocation(): OpenAiPlanInvocation | undefine
 // Generation result
 // ---------------------------------------------------------------------------
 
+export interface OpenRouterObservation {
+  sentAt: number;
+  firstResponseAt?: number;
+  generationId?: string;
+  provider?: string;
+  serviceTier?: string;
+  endpointTag?: string;
+  cost?: string;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  isByok?: boolean;
+  cachePolicy?: "claude" | "gemini";
+  cacheRequestTtl?: "5m" | "1h";
+  cachePrefixIdentity?: string;
+  cacheRouteTag?: string;
+  cacheEventAt?: number;
+  pinMismatch?: boolean;
+}
+
+export type OpenRouterReceiptSink = (observation: OpenRouterObservation) => void;
+
+/** An in-memory candidate, not proof of the provider's automatic cache breakpoint. */
+export interface OpenRouterPreparedWarmCandidate {
+  readonly prefixIdentity: string;
+  readonly prefixBytes: string;
+  readonly messagesBytes: string;
+  readonly boundary: number;
+  readonly settings: Readonly<Record<string, unknown>>;
+  readonly routeTag: string;
+  readonly serviceTier: string;
+  readonly limitUsd: string;
+  readonly limitMinutes: string;
+  readonly limitAttempts: number;
+}
+
 /** Non-streaming generation result. */
 export interface GenerationResult {
   /** The generated text content. */
   text: string;
+  openRouterObservations?: OpenRouterObservation[];
   /** Reasoning/thinking content if the model returns it. */
   reasoning?: string;
   /** Usage metadata if the provider returns it. */
@@ -191,6 +228,7 @@ export interface ProviderStreamFinish {
 
 /** Result returned by the streaming executor. */
 export interface ProviderStreamResult {
+  openRouterObservations?: OpenRouterObservation[];
   stream: AsyncIterable<ProviderStreamChunk>;
   finished: Promise<ProviderStreamFinish>;
   text: Promise<string>;
@@ -206,6 +244,10 @@ export interface ProviderStreamResult {
 export interface ProviderExecutionInput {
   profile: StoredProviderProfileRecord;
   model: string;
+  /** Explicit RP-only use of saved OpenRouter routing preferences. */
+  rpRouting?: boolean;
+  /** Called at the official OpenRouter transport boundary, once per attempt. */
+  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterPreparedWarmCandidate }) => OpenRouterReceiptSink;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's
@@ -285,6 +327,7 @@ export type { VoiceTranscriber } from "./stt-gate.js";
 
 /** Normalized error thrown by the execution boundary. */
 export class ProviderExecutionError extends Error {
+  openRouterObservations?: OpenRouterObservation[];
   readonly category: ProviderErrorCategory;
   readonly providerType: ProviderType;
   readonly statusCode?: number;

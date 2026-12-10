@@ -75,7 +75,7 @@ async function setup(execute: Execute = async () => result()) {
     : c.json({ error: error.message }, 500));
   const input = { providerProfileId: "profile", summarizedFrom: 1, summarizedTo: 2, label: "Manual memory" };
   const path = `/api/chats/${chat.id}/summaries/generate`;
-  function start(signal?: AbortSignal, body = input, chatId = chat.id) {
+  function start(signal?: AbortSignal, body: Omit<import("../src/domain/chat/chat-summary-service.js").GenerateChatSummaryInput, "chatId"> = input, chatId = chat.id) {
     return app.request(`/api/chats/${chatId}/summaries/generate`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal,
     });
@@ -84,6 +84,41 @@ async function setup(execute: Execute = async () => result()) {
 }
 
 describe("manual summary routes", () => {
+  test("estimates an explicit owned branch without starting a run or saving memory", async () => {
+    const h = await setup(async () => { throw new Error("Preflight must not execute a provider"); });
+    const path = `/api/chats/${h.chat.id}/summaries/budget`;
+    const input = { ...h.input, branchId: h.chat.activeBranchId, contextBudget: 128 };
+    const estimate = (body: typeof input) => h.app.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const response = await estimate(input);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ branchId: h.chat.activeBranchId, inputTokens: expect.any(Number), contextBudget: 128 });
+    expect((await estimate({ ...input, contextBudget: 0 })).status).toBe(400);
+    const other = await h.createChat("Other branch owner");
+    expect((await estimate({ ...input, branchId: other.activeBranchId })).status).toBe(404);
+    expect((await estimate({ ...input, providerProfileId: "missing" })).status).toBe(404);
+    expect(await (await h.app.request(h.path)).json()).toBeNull();
+    expect(await h.stores.chatSummaries.listByChatBranch(h.chat.id, h.chat.activeBranchId)).toEqual([]);
+    expect(h.notifications).toEqual([]);
+  });
+
+  test("generation observes the selected prior count and a separate output limit", async () => {
+    let sent: Parameters<Execute>[0] | undefined;
+    const h = await setup(async (input) => { sent = input; return result(); });
+    await h.stores.chatSummaries.create({
+      chatId: h.chat.id, branchId: h.chat.activeBranchId, label: "Earlier",
+      summarizedFrom: 1, summarizedTo: 1, content: "Earlier continuity sentinel.",
+      includeInContext: false, excludeSummarized: false,
+    });
+    const input = { ...h.input, summarizedFrom: 2, maxPriorSummaries: 0, maxOutputTokens: 42, contextBudget: 128_000 };
+    expect((await h.start(undefined, input)).status).toBe(200);
+    expect(sent?.overrideMaxTokens).toBe(42);
+    expect(JSON.stringify(sent?.prompt.finalPayload)).not.toContain("Earlier continuity sentinel.");
+    expect((await h.start(undefined, { ...input, maxPriorSummaries: 1 })).status).toBe(200);
+    expect(JSON.stringify(sent?.prompt.finalPayload)).toContain("Earlier continuity sentinel.");
+  });
+
   test("a watched ranged summary retains its existing response and saved fields", async () => {
     const h = await setup();
     const response = await h.start();

@@ -23,6 +23,7 @@ bun run test-instance stop               # kill by recorded PID, delete the temp
 | `--quota-polling` | Keep the provider quota poller on (off by default, see below). |
 
 `start` prints the URL, PID, data dir and log path once the server logs `[prod] Application ready.`, then returns; the server keeps running detached until `stop`.
+On Windows the launcher hides its subprocess windows; use headless mode separately for any browser automation.
 
 ## What `start` does
 

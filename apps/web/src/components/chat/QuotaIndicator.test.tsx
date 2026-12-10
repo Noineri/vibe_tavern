@@ -22,7 +22,7 @@ import {
   type ProviderQuotaConfig,
   type ProviderQuotaSnapshot,
 } from "@vibe-tavern/domain";
-import type { ProviderQuotaCapabilityRecord } from "@vibe-tavern/api-contracts";
+import type { ProviderQuotaCapabilityRecord, ProviderQuotaRecord } from "@vibe-tavern/api-contracts";
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 
@@ -30,11 +30,13 @@ useDomEnv();
 
 const PROFILE = "prov_1";
 
-const realQuotaApi = await import("../../api/quota-api.js");
+const parkedQuota = () => new Promise<ProviderQuotaRecord>(() => {});
+const fetchQuotaRecord = mock((_profileId: string) => parkedQuota());
+const realQuotaApi = { ...await import("../../api/quota-api.js") };
 mock.module("../../api/quota-api.js", () => ({
   ...realQuotaApi,
   fetchQuotaCapability: () => new Promise<never>(() => {}),
-  fetchQuota: () => new Promise<never>(() => {}),
+  fetchQuota: fetchQuotaRecord,
   updateQuotaConfig: () => new Promise<never>(() => {}),
 }));
 
@@ -56,9 +58,10 @@ let QuotaIndicator: typeof import("./QuotaIndicator.js").QuotaIndicator;
 let useQuotaStore: typeof import("../../stores/quota-store.js").useQuotaStore;
 let render: typeof import("@testing-library/react").render;
 let fireEvent: typeof import("@testing-library/react").fireEvent;
+let waitFor: typeof import("@testing-library/react").waitFor;
 
 beforeAll(async () => {
-  ({ render, fireEvent } = await import("@testing-library/react"));
+  ({ render, fireEvent, waitFor } = await import("@testing-library/react"));
   ({ QuotaIndicator } = await import("./QuotaIndicator.js"));
   ({ useQuotaStore } = await import("../../stores/quota-store.js"));
 });
@@ -226,6 +229,44 @@ describe("QuotaIndicator flyout", () => {
     fireEvent.click(getByLabelText("quota_indicator_tooltip"));
 
     expect(getByText("quota_no_data")).toBeTruthy();
+  });
+
+  test("reads the latest OpenRouter counter on open without switching profiles", async () => {
+    const capability = { ...WINDOWED_CAPABILITY, capabilityId: "openrouter", capabilityVersion: 2 };
+    function record(used: number): ProviderQuotaRecord {
+      const observedAt = new Date().toISOString();
+      return {
+        providerProfileId: PROFILE,
+        config: WINDOWED_CONFIG,
+        lastError: null,
+        updatedAt: observedAt,
+        snapshot: {
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: PROFILE,
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt,
+          windows: [],
+          openRouterKey: {
+            spendLimit: { state: "unlimited", limitUsd: null, remainingUsd: null, reset: null },
+            freeModelDailyRequests: { limit: 1000, used, remaining: 1000 - used },
+          },
+        },
+      };
+    }
+    seed({ capability });
+    fetchQuotaRecord.mockResolvedValueOnce(record(0)).mockResolvedValueOnce(record(3));
+    const view = render(<QuotaIndicator providerProfileId={PROFILE} />);
+    try {
+      await waitFor(() => expect(useQuotaStore.getState().entries[PROFILE]?.status).toBe("success"));
+      const trigger = view.getByRole("button", { name: "quota_indicator_tooltip" });
+      fireEvent.click(trigger);
+      await waitFor(() => expect(view.getByText('quota_openrouter_free_server_value:{"used":3,"limit":1000}')).toBeTruthy());
+      expect(view.getByText('quota_openrouter_free_remaining:{"remaining":997}')).toBeTruthy();
+    } finally {
+      view.unmount();
+      fetchQuotaRecord.mockReset().mockImplementation(parkedQuota);
+    }
   });
 
   test("surfaces a rejected API key instead of silently showing stale numbers", () => {

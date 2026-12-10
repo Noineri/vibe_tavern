@@ -16,6 +16,7 @@ import {
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { ChatRuntime } from "../src/runtime/session/session-runtime-chat.js";
 import { ChatApplicationService } from "../src/domain/chat/chat-application-service.js";
+import type { ChatRegexHooks } from "../src/domain/chat/live-chat-regex-layer.js";
 import type { ChatModeAssembleResult, ChatModeStrategy } from "../src/domain/chat/chat-mode-strategy.js";
 import { RegexHookService } from "../src/domain/regex/regex-hook-service.js";
 import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
@@ -176,7 +177,7 @@ function fakeAssembleResult(chatId: string, branchId: string): ChatModeAssembleR
  *  wired exactly as server-runtime.ts wires it. */
 function makeHarness(
   chat: TestChat,
-  hooksOverride?: { onUserInput: (t: string, c: never) => string; onAiOutput: (t: string, c: never) => string; onReasoning: (t: string, c: never) => string },
+  hooksOverride?: ChatRegexHooks,
 ): InstanceType<typeof LiveChatOrchestrator> {
   const rt = new ChatRuntime({
     chats: chat.stores.chats,

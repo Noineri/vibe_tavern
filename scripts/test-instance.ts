@@ -221,7 +221,7 @@ export function parseNetstatListeners(output: string, port: number): number[] {
 
 async function listenerPids(port: number): Promise<number[]> {
 	if (process.platform === "win32") {
-		const proc = Bun.spawn(["netstat", "-ano"], { stdout: "pipe", stderr: "ignore" });
+		const proc = Bun.spawn(["netstat", "-ano"], { stdout: "pipe", stderr: "ignore", windowsHide: true });
 		const output = await new Response(proc.stdout).text();
 		await proc.exited;
 		return parseNetstatListeners(output, port);
@@ -338,6 +338,7 @@ async function ensureWebBuild(mode: CliOptions["build"]): Promise<void> {
 	console.log("[test-instance] Frontend: building (bun run --filter @vibe-tavern/web build)...");
 	const proc = Bun.spawn(["bun", "run", "--filter", "@vibe-tavern/web", "build"], {
 		cwd: ROOT,
+		windowsHide: true,
 		stdout: "inherit",
 		stderr: "inherit",
 	});
@@ -415,6 +416,7 @@ async function start(opts: CliOptions, tempBase: string): Promise<void> {
 			stdout: logFd,
 			stderr: logFd,
 			detached: true,
+			windowsHide: true,
 		},
 	);
 	child.unref();

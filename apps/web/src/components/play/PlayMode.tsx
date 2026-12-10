@@ -6,11 +6,13 @@ import { StoryCardsPendingChip } from "../chat/StoryCardsPendingChip.js";
 import { NarrationPlaylistPanel } from "../chat/NarrationPlaylistPanel.js";
 import { ImageGenFineTuningChip } from "../chat/ImageGenFineTuningChip.js";
 import { ImageGenProgressRow } from "../chat/ImageGenProgressRow.js";
+import { ActiveChatCacheExpiryToast } from "../chat/cache-expiry-toast.js";
 import { MessageAiEditorModal } from "../chat/MessageAiEditorModal.js";
 import { ExperienceLauncher } from "../experience/ExperienceLauncher.js";
 import { StoryPlanStrip } from "../chat/sidechat/StoryPlanStrip.js";
 import { AgentShell } from "../shared/agent-shell/AgentShell.js";
 import { AgentShellTabButton } from "../shared/agent-shell/AgentShellTabButton.js";
+import { useWarmingLease } from "../../hooks/use-warming-lease.js";
 import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { useBootstrapStore } from "../../stores/api-actions/bootstrap-actions.js";
 import { useSidechatMobileStore } from "../../stores/sidechat-mobile-store.js";
@@ -147,6 +149,12 @@ function PlayModeMobileSidechat({
  * measured row height reserves clearance without reflowing the transcript.
  */
 function PlayModeChatPane() {
+  // Visible-chat warming lease (ORR-66): the pane is the RP chat host on
+  // both viewports, so the renewal loop mounts exactly once per tab while
+  // this surface is alive. Invisible — no UI, no locale keys. Renewal runs
+  // for the shared open RP chat across Chat/Sidechat tab switches; only
+  // document-hidden stops it.
+  useWarmingLease();
   // Remount at the chat/branch boundary so message-local UI and Virtuoso's
   // old-history measurement cache cannot leak across conversations. The shared
   // scroll hook establishes the new scope's native bottom position.
@@ -162,6 +170,11 @@ function PlayModeChatPane() {
   const [launcherBarRef, launcherBarHeight] = useElementHeight<HTMLDivElement>();
   const [storyStripRef, storyStripHeight] = useElementHeight<HTMLDivElement>();
   const [messagePaneRef, messagePaneHeight] = useElementHeight<HTMLDivElement>();
+  // ORR-67: the composer stack's mounted height (QueueManager rows +
+  // InputArea — the launcher bar is absolute so it never contributes)
+  // becomes the advisory toast's desktop lift, tracked live as multiline
+  // drafts, queue/prefill rows, attachments, and UI scale resize the stack.
+  const [composerRef, composerHeight] = useElementHeight<HTMLDivElement>();
   // The launcher bar's chat id (the FT pill's gate reads it; DicePanel reads
   // its own chat context internally).
   const launcherChatId = useSnapshotStore((s) => s.activeChat?.id ?? null);
@@ -177,7 +190,7 @@ function PlayModeChatPane() {
           <StoryPlanStrip />
         </div>
       </div>
-      <div className="relative shrink-0">
+      <div ref={composerRef} className="relative shrink-0">
         <QueueManager />
         {/* Shared absolute launcher bar: Dice, the Experience launcher, and
          * the IG-17 fine-tuning pill are independent siblings. Any may return
@@ -215,6 +228,12 @@ function PlayModeChatPane() {
        *  MessageList so an in-flight generation survives MessageBlock
        *  unmount on scroll/chat-switch and only one editor can exist.
        *  The modal's open state is driven by useMessageAiEditorStore. */}
+      {/* Cache-expiry advisory (ORR-54): chat-scoped, fires at most once per
+       *  window while the estimate, identity, preference, chat, and tab all
+       *  hold. Mounted here so desktop and mobile share the one owner; the
+       *  pane's measured composer height lifts the advisory above Send/Cancel
+       *  on desktop (ORR-67), ignored on the top-center phone. */}
+      <ActiveChatCacheExpiryToast composerHeight={composerHeight} />
       <MessageAiEditorModal />
     </>
   );

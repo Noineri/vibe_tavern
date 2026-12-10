@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { createDb, QuotaStore, ProviderStore, type AppDb } from "@vibe-tavern/db";
+import { createDb, OpenRouterRequestStore, QuotaStore, ProviderStore, type AppDb } from "@vibe-tavern/db";
 import {
 	DEFAULT_QUOTA_POLL_INTERVAL_MINUTES,
 	EventBus,
@@ -17,8 +17,16 @@ import {
 import { createQuotaFeature, createQuotaRoutes } from "../src/domain/quota/quota-feature.js";
 import type { QuotaService } from "../src/domain/quota/quota-service.js";
 import type { ProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import type { RuntimeApi } from "../src/api/routes/index.js";
+import { createApp } from "../src/server/app-factory.js";
+import { FeatureRegistry } from "../src/shared/feature-registry.js";
 import { isDomainError } from "../src/shared/errors.js";
 import { strictTestDouble } from "./strict-test-double.js";
+import { testFetch } from "./test-fetch-seam.js";
+
+const originalFetch = globalThis.fetch;
+beforeEach(() => { globalThis.fetch = originalFetch; });
+afterAll(() => { globalThis.fetch = originalFetch; });
 
 const BASE_CREATE = {
 	endpoint: "https://api.z.ai/api/paas/v4",
@@ -260,6 +268,263 @@ describe("quota routes", () => {
 				expect((await app.request(path, { method })).status).toBe(404);
 			}
 		}
+	});
+});
+
+describe("OpenRouter key fallback on provider quota routes", () => {
+	const TODAY = "2026-12-09";
+	const YESTERDAY = "2026-12-08";
+
+	async function setupOpenRouter(endpoint = "https://openrouter.ai/api/v1") {
+		const db = await createDb(":memory:");
+		const quota = new QuotaStore(db);
+		const providers = new ProviderStore(db);
+		const openRouterRequests = new OpenRouterRequestStore(db);
+		const profile = await providers.create({
+			name: "OpenRouter",
+			providerPreset: "openrouter",
+			endpoint,
+			apiKey: "sk-test",
+			defaultModel: "vendor/model:free",
+		});
+		if (!profile.keyRevision) throw new Error("Expected keyRevision on OpenRouter profile");
+		const initialRevision = profile.keyRevision;
+		const quotaService = strictTestDouble<QuotaService>(
+			{ resyncProfile: async () => {} },
+			"QuotaService (openrouter fallback test)",
+		);
+		const profiles = strictTestDouble<ProviderProfileService>(
+			{ getProviderProfile: async (id: string) => (await providers.getById(id)) ?? null },
+			"ProviderProfileService (openrouter fallback test)",
+		);
+		let nowIso = `${TODAY}T12:00:00.000Z`;
+		const mount = (enforceAuth = false) => {
+			const features = new FeatureRegistry();
+			features.register(createQuotaFeature({
+				quota,
+				profiles,
+				quotaService,
+				openRouterRequests,
+				now: () => new Date(nowIso),
+			}));
+			return createApp({
+				runtime: {} as RuntimeApi,
+				mobileAccessToken: enforceAuth ? "quota-secret" : undefined,
+				enforceMobileAuth: enforceAuth,
+				configureFeatures: (router) => features.activateAll({ events: new EventBus(), router }),
+			});
+		};
+		return {
+			db,
+			quota,
+			providers,
+			openRouterRequests,
+			profile,
+			initialRevision,
+			setNow: (iso: string) => { nowIso = iso; },
+			mount,
+		};
+	}
+
+	function openRouterSnapshot(profileId: string, observedAt: string, daily?: { limit: number; used: number; remaining: number }): WindowedProviderQuotaSnapshot {
+		return {
+			kind: PROVIDER_QUOTA_KIND.windowed,
+			providerProfileId: profileId,
+			capabilityId: "openrouter",
+			capabilityVersion: 2,
+			observedAt,
+			windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "sk-or", usedPercent: 20, resetsAt: null }],
+			openRouterKey: {
+				spendLimit: { state: "limited", remainingUsd: "8", limitUsd: "10", reset: "monthly" },
+				...(daily ? { freeModelDailyRequests: daily } : {}),
+			},
+		};
+	}
+
+	test("gives precedence to current OR daily counter, then falls back cleanly across missing, stale day, and key rotation without calling provider", async () => {
+		const h = await setupOpenRouter();
+		let fetchCalls = 0;
+		globalThis.fetch = testFetch(() => {
+			fetchCalls += 1;
+			throw new Error("Quota read must not hit OpenRouter");
+		});
+		const app = await h.mount(false);
+		const read = async () => {
+			const res = await app.request(`/api/providers/${h.profile.id}/quota`);
+			expect(res.status).toBe(200);
+			const text = await res.text();
+			expect(text).not.toContain("keyRevision");
+			expect(text).not.toContain(h.initialRevision);
+			return JSON.parse(text) as {
+				snapshot: WindowedProviderQuotaSnapshot | null;
+				lastError: string | null;
+				openRouterFreeAttempts?: { utcDay: string; sentCount: number };
+			};
+		};
+
+		// Record yesterday and today free attempts (plus a paid attempt that must never count).
+		h.openRouterRequests.dispatch({
+			requestId: "req-yesterday",
+			providerProfileId: h.profile.id,
+			keyRevision: h.initialRevision,
+			chatId: null,
+			branchId: null,
+			purpose: "chat",
+			sentAt: `${YESTERDAY}T23:59:59.000Z`,
+			freeAttempt: true,
+		});
+		h.openRouterRequests.dispatch({
+			requestId: "req-today-1",
+			providerProfileId: h.profile.id,
+			keyRevision: h.initialRevision,
+			chatId: null,
+			branchId: null,
+			purpose: "chat",
+			sentAt: `${TODAY}T00:05:00.000Z`,
+			freeAttempt: true,
+		});
+		h.openRouterRequests.dispatch({
+			requestId: "req-today-2",
+			providerProfileId: h.profile.id,
+			keyRevision: h.initialRevision,
+			chatId: null,
+			branchId: null,
+			purpose: "chat",
+			sentAt: `${TODAY}T09:15:00.000Z`,
+			freeAttempt: true,
+		});
+		h.openRouterRequests.dispatch({
+			requestId: "req-today-paid",
+			providerProfileId: h.profile.id,
+			keyRevision: h.initialRevision,
+			chatId: null,
+			branchId: null,
+			purpose: "chat",
+			sentAt: `${TODAY}T09:20:00.000Z`,
+			freeAttempt: false,
+		});
+
+		// 1. Before any poll: fallback counts only today's free attempts for this revision.
+		expect(await read()).toMatchObject({
+			snapshot: null,
+			openRouterFreeAttempts: { utcDay: TODAY, sentCount: 2 },
+		});
+
+		// 2. A fresh OR counter for this revision and UTC day takes precedence,
+		// including while a jittered two-minute poll can still be in flight.
+		await h.quota.upsertSettings(h.profile.id, WINDOWED_CONFIG);
+		h.setNow(`${TODAY}T10:02:15.000Z`);
+		await h.quota.upsertSnapshot(h.profile.id, {
+			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T10:00:00.000Z`, { limit: 50, used: 12, remaining: 38 }),
+			transitionState: {
+				capabilityId: "openrouter",
+				capabilityVersion: 2,
+				keyRevision: h.profile.keyRevision,
+				thresholdPercent: 10,
+				lowQuotaEnabled: false,
+				observedAt: `${TODAY}T10:00:00.000Z`,
+				windows: {},
+			},
+			lastError: null,
+		});
+		const withOrCounter = await read();
+		expect(withOrCounter.snapshot?.openRouterKey?.freeModelDailyRequests).toEqual({ limit: 50, used: 12, remaining: 38 });
+		expect(withOrCounter.openRouterFreeAttempts).toBeUndefined();
+
+		// A same-day snapshot can outlive its polling window, e.g. on an
+		// isolated instance with polling disabled. It cannot mask local sends.
+		h.setNow(`${TODAY}T10:02:23.000Z`);
+		const staleWithinDay = await read();
+		expect(staleWithinDay.snapshot?.openRouterKey?.spendLimit).toMatchObject({ state: "limited", remainingUsd: "8" });
+		expect(staleWithinDay.snapshot?.openRouterKey?.freeModelDailyRequests).toBeUndefined();
+		expect(staleWithinDay.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 2 });
+
+		// 3. Today's poll omits freeModelDailyRequests -> keep spendLimit, fall back to today's local attempts.
+		h.setNow(`${TODAY}T10:30:25.000Z`);
+		await h.quota.upsertSnapshot(h.profile.id, {
+			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T10:30:00.000Z`),
+			transitionState: {
+				capabilityId: "openrouter",
+				capabilityVersion: 2,
+				keyRevision: h.profile.keyRevision,
+				thresholdPercent: 10,
+				lowQuotaEnabled: false,
+				observedAt: `${TODAY}T10:30:00.000Z`,
+				windows: {},
+			},
+			lastError: null,
+		});
+		const withoutOrDaily = await read();
+		expect(withoutOrDaily.snapshot?.openRouterKey?.spendLimit).toMatchObject({ state: "limited", remainingUsd: "8" });
+		expect(withoutOrDaily.snapshot?.openRouterKey?.freeModelDailyRequests).toBeUndefined();
+		expect(withoutOrDaily.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 2 });
+
+		// 4. Yesterday's snapshot must never present yesterday's daily counter or yesterday's attempts as today's.
+		await h.quota.upsertSnapshot(h.profile.id, {
+			snapshot: openRouterSnapshot(h.profile.id, `${YESTERDAY}T23:55:00.000Z`, { limit: 50, used: 49, remaining: 1 }),
+			transitionState: {
+				capabilityId: "openrouter",
+				capabilityVersion: 2,
+				keyRevision: h.profile.keyRevision,
+				thresholdPercent: 10,
+				lowQuotaEnabled: false,
+				observedAt: `${YESTERDAY}T23:55:00.000Z`,
+				windows: {},
+			},
+			lastError: PROVIDER_QUOTA_ERROR_KIND.network,
+		});
+		const staleDay = await read();
+		expect(staleDay.lastError).toBe(PROVIDER_QUOTA_ERROR_KIND.network);
+		expect(staleDay.snapshot?.openRouterKey?.spendLimit).toMatchObject({ state: "limited", remainingUsd: "8" });
+		expect(staleDay.snapshot?.openRouterKey?.freeModelDailyRequests).toBeUndefined();
+		expect(staleDay.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 2 });
+
+		// 5. Rotating the key isolates both the previous snapshot and previous revision's local attempts.
+		h.setNow(`${TODAY}T11:30:01.000Z`);
+		await h.quota.upsertSnapshot(h.profile.id, {
+			snapshot: openRouterSnapshot(h.profile.id, `${TODAY}T11:00:00.000Z`, { limit: 50, used: 5, remaining: 45 }),
+			transitionState: {
+				capabilityId: "openrouter",
+				capabilityVersion: 2,
+				keyRevision: h.profile.keyRevision,
+				thresholdPercent: 10,
+				lowQuotaEnabled: false,
+				observedAt: `${TODAY}T11:00:00.000Z`,
+				windows: {},
+			},
+			lastError: null,
+		});
+		await h.providers.update(h.profile.id, { apiKey: "sk-or-rotated" });
+		const rotated = (await h.providers.getById(h.profile.id))!;
+		expect(rotated.keyRevision).toBeTruthy();
+		expect(rotated.keyRevision).not.toBe(h.initialRevision);
+		const afterRotate = await read();
+		expect(afterRotate.snapshot).toBeNull();
+		expect(afterRotate.lastError).toBeNull();
+		expect(afterRotate.openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 0 });
+		h.openRouterRequests.dispatch({
+			requestId: "req-rotated-free",
+			providerProfileId: h.profile.id,
+			keyRevision: rotated.keyRevision!,
+			chatId: null,
+			branchId: null,
+			purpose: "chat",
+			sentAt: `${TODAY}T11:30:00.000Z`,
+			freeAttempt: true,
+		});
+		expect((await read()).openRouterFreeAttempts).toEqual({ utcDay: TODAY, sentCount: 1 });
+		expect(fetchCalls).toBe(0);
+	});
+
+	test("enforces auth when enabled and omits local fallback off the official OpenRouter endpoint", async () => {
+		const h = await setupOpenRouter("https://custom.proxy.invalid/v1");
+		const authedApp = await h.mount(true);
+		expect((await authedApp.request(`/api/providers/${h.profile.id}/quota`)).status).toBe(401);
+		const okRes = await authedApp.request(`/api/providers/${h.profile.id}/quota`, {
+			headers: { Authorization: "Bearer quota-secret" },
+		});
+		expect(okRes.status).toBe(200);
+		expect((await okRes.json() as { openRouterFreeAttempts?: unknown }).openRouterFreeAttempts).toBeUndefined();
 	});
 });
 

@@ -31,6 +31,7 @@ import {
 	type ProviderQuotaConfig,
 	type ProviderQuotaErrorKind,
 	type ProviderQuotaEvent,
+	type QuotaTransitionState,
 	type StoredProviderProfileRecord,
 	type WindowedProviderQuotaConfig,
 	type WindowedProviderQuotaSnapshot,
@@ -43,6 +44,7 @@ import {
 	isPollableCapability,
 	isQuotaResponseJson,
 	type QuotaCapabilityAdapter,
+	type QuotaNormalizedReading,
 	type QuotaRequestResult,
 	type QuotaRequestSpec,
 	type QuotaResponseJson,
@@ -82,6 +84,7 @@ export interface QuotaServiceDeps {
 export class QuotaService {
 	private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly failures = new Map<string, number>();
+	private readonly pollGenerations = new Map<string, number>();
 	private lifecycle: (() => void) | null = null;
 	private running = false;
 
@@ -149,11 +152,15 @@ export class QuotaService {
 			await this.deps.quota.upsertSettings(profileId, rebaseConfig(stored.config, capability.kind));
 		}
 
-		const identityChanged = change.presetChanged || change.endpointChanged || change.apiKeyChanged;
+		const explicitIdentityReset = Boolean(change.presetChanged || change.endpointChanged || change.apiKeyChanged);
+		const storedSnapshot = explicitIdentityReset ? null : await this.deps.quota.getSnapshot(profileId);
+		const revisionMismatch = hasKeyRevisionMismatch(storedSnapshot?.transitionState, profile);
+
+		const identityChanged = explicitIdentityReset || revisionMismatch;
 		if (identityChanged) {
 			await this.deps.quota.deleteSnapshot(profileId);
 		}
-		if (change.apiKeyChanged) {
+		if (change.apiKeyChanged || revisionMismatch) {
 			// A different account may legitimately re-cross the same threshold.
 			await this.deps.quota.deleteEvents(profileId);
 		}
@@ -162,7 +169,18 @@ export class QuotaService {
 		if (this.running && config && isQuotaPollingEnabled(config)) this.schedule(profileId, 0);
 	}
 
+	private bumpGeneration(profileId: string): number {
+		const next = (this.pollGenerations.get(profileId) ?? 0) + 1;
+		this.pollGenerations.set(profileId, next);
+		return next;
+	}
+
+	private isCurrentGeneration(profileId: string, generation: number): boolean {
+		return this.running && (this.pollGenerations.get(profileId) ?? 0) === generation;
+	}
+
 	private cancel(profileId: string): void {
+		this.bumpGeneration(profileId);
 		const timer = this.timers.get(profileId);
 		if (timer !== undefined) clearTimeout(timer);
 		this.timers.delete(profileId);
@@ -245,16 +263,21 @@ export class QuotaService {
 			return;
 		}
 
+		const generation = this.pollGenerations.get(profileId) ?? 0;
+
 		try {
 			const results = await this.executeRequests(capability, profile, profile.apiKey);
+			if (!this.isCurrentGeneration(profileId, generation)) return;
 			const reading = capability.normalize(results);
-			await this.applyReading(profileId, capability, settings.config, reading.windows, reading.balances);
+			const applied = await this.applyReading(profileId, capability, settings.config, reading, profile, generation);
+			if (!applied || !this.isCurrentGeneration(profileId, generation)) return;
 			this.failures.delete(profileId);
 			this.schedule(profileId, this.jittered(pollIntervalOf(settings.config)));
 		} catch (error) {
+			if (!this.isCurrentGeneration(profileId, generation)) return;
 			const kind = classifyError(error);
 			log.warn("poll failed for profile %s (%s)", profileId, kind);
-			await this.recordFailure(profileId, kind);
+			await this.recordFailure(profileId, kind, generation);
 		}
 	}
 
@@ -279,14 +302,16 @@ export class QuotaService {
 		profileId: string,
 		adapter: QuotaCapabilityAdapter,
 		config: ProviderQuotaConfig,
-		windows: QuotaReading["windows"],
-		balances: QuotaReading["balances"],
-	): Promise<void> {
+		reading: QuotaNormalizedReading,
+		profile: StoredProviderProfileRecord,
+		generation: number,
+	): Promise<boolean> {
 		const observedAt = this.nowIso();
 		const stored = await this.deps.quota.getSnapshot(profileId);
+		if (!this.isCurrentGeneration(profileId, generation)) return false;
 
 		if (adapter.kind === PROVIDER_QUOTA_KIND.balance) {
-			if (!balances || balances.length === 0) {
+			if (!reading.balances || reading.balances.length === 0) {
 				throw new Error(`Adapter ${adapter.id} is a balance adapter but reported no balances`);
 			}
 			const snapshot: BalanceProviderQuotaSnapshot = {
@@ -295,10 +320,10 @@ export class QuotaService {
 				capabilityId: adapter.id,
 				capabilityVersion: adapter.version,
 				observedAt,
-				balances,
+				balances: reading.balances,
 			};
 			await this.deps.quota.upsertSnapshot(profileId, { snapshot, transitionState: null, lastError: null });
-			return;
+			return true;
 		}
 
 		const snapshot: WindowedProviderQuotaSnapshot = {
@@ -307,31 +332,45 @@ export class QuotaService {
 			capabilityId: adapter.id,
 			capabilityVersion: adapter.version,
 			observedAt,
-			windows: windows ?? [],
-			...(balances && balances.length > 0 ? { balances } : {}),
+			windows: reading.windows ?? [],
+			...(reading.balances && reading.balances.length > 0 ? { balances: reading.balances } : {}),
+			...(reading.openRouterKey ? { openRouterKey: reading.openRouterKey } : {}),
 		};
 
-		const previous = stored?.snapshot?.kind === PROVIDER_QUOTA_KIND.windowed
+		const keyRevision = keyRevisionOf(profile);
+		const revisionMismatch = hasKeyRevisionMismatch(stored?.transitionState, profile);
+		if (revisionMismatch) {
+			await this.deps.quota.deleteEvents(profileId);
+			if (!this.isCurrentGeneration(profileId, generation)) return false;
+		}
+
+		const previous = !revisionMismatch
+			&& stored?.snapshot?.kind === PROVIDER_QUOTA_KIND.windowed
 			&& stored.snapshot.providerProfileId === profileId
 			&& stored.snapshot.capabilityId === adapter.id
 			? stored.snapshot
 			: null;
 
+		const previousState = revisionMismatch ? null : (stored?.transitionState ?? null);
+
 		// A response that arrived out of order must not rewrite newer memory.
-		if (previous && previous.observedAt > observedAt) return;
+		if (previous && previous.observedAt > observedAt) return true;
 
 		const windowedConfig = asWindowedConfig(config);
 		const { events, state } = evaluateWindowedQuotaTransitions(
 			previous,
 			snapshot,
 			windowedConfig,
-			stored?.transitionState ?? null,
+			previousState,
 			observedAt,
 		);
+		const stateWithRevision: QuotaTransitionState = keyRevision
+			? { ...state, keyRevision }
+			: state;
 
 		await this.deps.quota.upsertSnapshot(profileId, {
 			snapshot,
-			transitionState: state,
+			transitionState: stateWithRevision,
 			lastError: null,
 		});
 
@@ -340,6 +379,7 @@ export class QuotaService {
 			// reach the bus a second time, however we got here.
 			if (await this.deps.quota.recordEvent(event)) this.emit(event);
 		}
+		return true;
 	}
 
 	private emit(event: ProviderQuotaEvent): void {
@@ -351,11 +391,13 @@ export class QuotaService {
 	}
 
 	/** Record the error next to the existing snapshot and back off. */
-	private async recordFailure(profileId: string, kind: ProviderQuotaErrorKind): Promise<void> {
+	private async recordFailure(profileId: string, kind: ProviderQuotaErrorKind, generation?: number): Promise<void> {
+		if (generation !== undefined && !this.isCurrentGeneration(profileId, generation)) return;
 		const failures = (this.failures.get(profileId) ?? 0) + 1;
 		this.failures.set(profileId, failures);
 
 		const stored = await this.deps.quota.getSnapshot(profileId);
+		if (generation !== undefined && !this.isCurrentGeneration(profileId, generation)) return;
 		await this.deps.quota.upsertSnapshot(profileId, {
 			snapshot: stored?.snapshot ?? null,
 			transitionState: stored?.transitionState ?? null,
@@ -369,9 +411,18 @@ export class QuotaService {
 	}
 }
 
-interface QuotaReading {
-	windows?: WindowedProviderQuotaSnapshot["windows"];
-	balances?: BalanceProviderQuotaSnapshot["balances"];
+function keyRevisionOf(profile: StoredProviderProfileRecord): string | undefined {
+	return "keyRevision" in profile && typeof profile.keyRevision === "string"
+		? profile.keyRevision
+		: undefined;
+}
+
+function hasKeyRevisionMismatch(
+	transitionState: QuotaTransitionState | null | undefined,
+	profile: StoredProviderProfileRecord,
+): boolean {
+	const current = keyRevisionOf(profile);
+	return transitionState?.keyRevision !== undefined && current !== undefined && transitionState.keyRevision !== current;
 }
 
 /**
@@ -385,6 +436,18 @@ interface QuotaReading {
  */
 function pollIntervalOf(config: ProviderQuotaConfig): number {
 	return Math.max(QUOTA_MIN_POLL_INTERVAL_MS, quotaPollIntervalMs(config));
+}
+
+/** Keep a reading current through the latest normal poll and its request budget. */
+export function isQuotaObservationFresh(
+	observedAt: string,
+	now: Date,
+	config: ProviderQuotaConfig,
+	requestTimeoutMs: number,
+): boolean {
+	const ageMs = now.getTime() - Date.parse(observedAt);
+	const maxAgeMs = Math.round(pollIntervalOf(config) * (1 + JITTER_RATIO)) + requestTimeoutMs;
+	return ageMs >= 0 && ageMs <= maxAgeMs;
 }
 
 /**

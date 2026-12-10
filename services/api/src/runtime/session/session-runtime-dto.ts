@@ -251,7 +251,7 @@ function toClientProviderAuthorization(profile: StoredProviderProfileWithAuthori
   return { authKind, planBinding: { kind: planBinding.kind, linkId: planBinding.linkId }, readiness: link?.revokedAt ? "helper_revoked" : "helper_offline", displayLabel: link?.alias ?? null };
 }
 
-export function toClientProviderProfile(profile: StoredProviderProfileWithAuthorization, metadata?: ProviderConnectionMetadata): ClientProviderProfileRecord {
+export function toClientProviderProfile(profile: StoredProviderProfileWithAuthorization & { openRouterModelPreferences?: import("@vibe-tavern/domain").OpenRouterModelPreferences }, metadata?: ProviderConnectionMetadata): ClientProviderProfileRecord {
   const authorization = toClientProviderAuthorization(profile, metadata);
   return {
     id: profile.id,
@@ -266,6 +266,8 @@ export function toClientProviderProfile(profile: StoredProviderProfileWithAuthor
     tokenPadding: profile.tokenPadding,
     generationMode: profile.generationMode,
     bindPerModel: profile.bindPerModel,
+    ...(profile.openRouterModelPreferences && Object.keys(profile.openRouterModelPreferences).length > 0
+      ? { openRouterModelPreferences: profile.openRouterModelPreferences } : {}),
     modelFreeOnly: profile.modelFreeOnly,
     modelGroupByOwner: profile.modelGroupByOwner,
     maxTokens: profile.maxTokens,

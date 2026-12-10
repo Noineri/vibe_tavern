@@ -120,6 +120,65 @@ export interface ProviderBalanceAmount {
   readonly primary: boolean;
 }
 
+// ─── OpenRouter key metadata ────────────────────────────────────────────────
+
+export const OPENROUTER_KEY_LIMIT_STATE = {
+  /** Key has an explicit remaining USD spend limit (`limit_remaining` is a finite amount). */
+  limited: "limited",
+  /** `/key` confirmed no per-key spend limit (`limit` is null/0 and `limit_remaining` is null). */
+  unlimited: "unlimited",
+  /** Spend cap remainder was omitted or could not be established from `/key`. */
+  unknown: "unknown",
+} as const;
+
+export type OpenRouterKeyLimitState =
+  typeof OPENROUTER_KEY_LIMIT_STATE[keyof typeof OPENROUTER_KEY_LIMIT_STATE];
+
+/**
+ * Per-key USD cap remainder reported by OpenRouter `GET /api/v1/key`.
+ * Stored separately from account `balances`: key limits are not account funds,
+ * `unlimited` (`limit_remaining: null`) is never `0`, and `unknown` (absent) is never `0`.
+ */
+export type OpenRouterKeySpendLimit =
+  | {
+      readonly state: typeof OPENROUTER_KEY_LIMIT_STATE.limited;
+      /** Authoritative `/key` `limit_remaining` in USD as a canonical decimal string (may be `"0"` or negative when overspent). */
+      readonly remainingUsd: string;
+      /** Configured key `limit` in USD when present and positive; null otherwise. */
+      readonly limitUsd: string | null;
+      /** Reset cadence reported in `limit_reset` (e.g. `"daily"`, `"weekly"`, `"monthly"`), or null. */
+      readonly reset: string | null;
+    }
+  | {
+      readonly state: typeof OPENROUTER_KEY_LIMIT_STATE.unlimited;
+      readonly remainingUsd: null;
+      readonly limitUsd: null;
+      readonly reset: string | null;
+    }
+  | {
+      readonly state: typeof OPENROUTER_KEY_LIMIT_STATE.unknown;
+      readonly remainingUsd: null;
+      readonly limitUsd: string | null;
+      readonly reset: string | null;
+    };
+
+export interface OpenRouterFreeModelDailyRequests {
+  readonly limit: number;
+  readonly used: number;
+  readonly remaining: number;
+}
+
+export interface OpenRouterKeyQuota {
+  readonly spendLimit: OpenRouterKeySpendLimit;
+  /**
+   * Account-level `:free` daily request counter reported by `/key` when valid.
+   * Omitted when absent, null, or malformed so downstream views do not read unknown as 0.
+   * Note: OpenRouter documents this as applicable account policy rather than an enforced
+   * ceiling for exempt accounts/endpoints or BYOK traffic (`used` may exceed `limit`).
+   */
+  readonly freeModelDailyRequests?: OpenRouterFreeModelDailyRequests;
+}
+
 // ─── Snapshots ──────────────────────────────────────────────────────────────
 
 export interface WindowedProviderQuotaSnapshot {
@@ -132,8 +191,10 @@ export interface WindowedProviderQuotaSnapshot {
   /** Canonical UTC instant the vendor response was observed. Stale polls are dropped. */
   readonly observedAt: string;
   readonly windows: readonly ProviderQuotaWindow[];
-  /** Present when the vendor reports money alongside windows (NanoGPT, OpenRouter). */
+  /** Present when the vendor reports money alongside windows (NanoGPT, OpenRouter `/credits`). */
   readonly balances?: readonly ProviderBalanceAmount[];
+  /** Typed OpenRouter `/key` cap remainder and free-model daily request counter. */
+  readonly openRouterKey?: OpenRouterKeyQuota;
 }
 
 export interface BalanceProviderQuotaSnapshot {
@@ -299,6 +360,8 @@ export interface QuotaWindowTransitionState {
 export interface QuotaTransitionState {
   readonly capabilityId: string;
   readonly capabilityVersion: number;
+  /** Server-only opaque credential revision that produced the latest snapshot/state. */
+  readonly keyRevision?: string;
   /** The threshold these latches were computed against; changing it re-baselines them. */
   readonly thresholdPercent: number;
   /**

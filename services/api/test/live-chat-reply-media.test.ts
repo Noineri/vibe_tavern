@@ -20,6 +20,9 @@ import { VisionNotSupportedError } from "../src/infrastructure/ai/vision-gate.js
 import { VoiceTranscribeUnavailableError } from "../src/infrastructure/ai/stt-gate.js";
 import { ProviderExecutionError } from "../src/infrastructure/ai/provider-execution-types.js";
 import { strictTestDouble } from "./strict-test-double.js";
+import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
+import { testFetch } from "./test-fetch-seam.js";
 
 // T1 characterization: only the runtime and executor constructor seams are
 // doubled. No global state, module mocks, sleeps or machine-specific paths.
@@ -74,6 +77,7 @@ interface EnvOptions {
   fallback?: boolean;
   rejectPrefill?: boolean;
   descriptions?: Array<{ attachmentId: string; description: string }>;
+  realWire?: boolean;
 }
 
 // T2 executor boundary; everything below it (adapter, profile overlays/cache,
@@ -83,9 +87,26 @@ async function withEnv(options: EnvOptions, run: (env: {
   profile: StoredProviderProfileRecord; inputs: ProviderExecutionInput[];
   prepared: Array<Awaited<ReturnType<typeof prepareSdkMessages>>>;
   stores: Awaited<ReturnType<typeof createStoreContainer>>;
+  wire: Array<Record<string, unknown>>;
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "vt-reply-media-"));
+  const oldFetch = globalThis.fetch;
+  const oldMirror = getOpenRouterEndpointsMirror();
+  const wire: Array<Record<string, unknown>> = [];
   try {
+    if (options.realWire) {
+      setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(dir));
+      globalThis.fetch = testFetch(async (url, init) => {
+        if (String(url).endsWith("/endpoints")) {
+          const model = String(url).includes("vendor%2F") ? "vendor/actual" : String(url).split("/models/")[1]!.split("/endpoints")[0]!;
+          return Response.json({ data: { id: model, endpoints: [{ tag: "provider/flex", provider_name: "Provider", service_tier: "flex", pricing: {} }] } });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        wire.push(body);
+        if (body.stream) return new Response(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { content: "Reply" }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+        return Response.json({ id: "x", object: "chat.completion", created: 0, model: body.model, choices: [{ index: 0, message: { role: "assistant", content: "Reply" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } });
+      });
+    }
     const stores = await createStoreContainer(":memory:", dir);
     await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
     const voiceProfile = options.media === "raw-voice" ? null : await stores.stt.create({
@@ -94,14 +115,16 @@ async function withEnv(options: EnvOptions, run: (env: {
     });
     const profiles = createProviderProfileService(stores.providers, stores.proxies);
     const base = await stores.providers.create({
-      name: "Media probe", providerPreset: options.fallback ? "anthropic" : "multiai",
-      endpoint: "https://provider.invalid/v1", defaultModel: options.model ?? "vision-model", bindPerModel: true,
+      name: "Media probe", providerPreset: options.realWire ? "openrouter" : options.fallback ? "anthropic" : "multiai",
+      endpoint: options.realWire ? "https://openrouter.ai/api/v1" : "https://provider.invalid/v1", defaultModel: options.realWire ? "vendor/default" : options.model ?? "vision-model", bindPerModel: true,
+      ...(options.realWire ? { openRouterModelPreferences: { "vendor/default": { routeTag: "provider/flex" }, "vendor/actual": { routeTag: "provider/flex" } } } : {}),
     });
     await profiles.activateProviderProfile(base.id);
     await profiles.upsertProviderModelSettings(base.id, "text-model", { temperature: 0.25 });
     await stores.providers.saveCachedModels(base.id, [
       { modelSlug: "vision-model", modelName: "Vision", contextLength: null, capabilities: { vision: true } },
       { modelSlug: "text-model", modelName: "Text", contextLength: null, capabilities: { vision: false } },
+      ...(options.realWire ? ["vendor/default", "vendor/actual"].map((modelSlug) => ({ modelSlug, modelName: modelSlug, contextLength: null, capabilities: { vision: false } })) : []),
     ]);
     const runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => profiles.resolveActiveProviderProfile() });
     const created = await runtime.character.createFromScratch({ name: "ReplyProbe", description: "A probe", firstMessage: "Hello" });
@@ -149,7 +172,7 @@ async function withEnv(options: EnvOptions, run: (env: {
     };
     const orchestrator = new LiveChatOrchestrator(
       runtime.chatRuntime, runtime.chatApp, new ProviderOrchestrator(profiles), new EventBus(), async () => new RpModeStrategy(),
-      undefined, undefined, {
+      undefined, undefined, options.realWire ? undefined : {
         nonstreaming: execute,
         stream: async (input) => {
           await execute(input, false);
@@ -170,8 +193,10 @@ async function withEnv(options: EnvOptions, run: (env: {
       if (id !== voiceProfile?.id) throw new Error("Wrong voice profile binding");
       return { text: "Probe transcript" };
     });
-    await run({ adapter, chatId: chat.id, userId: user.id, assistantId: assistant.id, attachment, profile: base, inputs, prepared, stores });
+    await run({ adapter, chatId: chat.id, userId: user.id, assistantId: assistant.id, attachment, profile: base, inputs, prepared, stores, wire });
   } finally {
+    globalThis.fetch = oldFetch;
+    setOpenRouterEndpointsMirror(oldMirror);
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -196,6 +221,20 @@ async function invoke(path: ReplyPath, env: Parameters<Parameters<typeof withEnv
     expect(received.some((event) => event.event === "error")).toBe(false);
   }
 }
+
+describe("saved OpenRouter RP routing through the real adapter and SDK", () => {
+  for (const path of paths) {
+    test(`${path} sends the saved exact pin for the effective model`, async () => {
+      await withEnv({ media: "none", realWire: true }, async (env) => {
+        const model = path.startsWith("regenerate") ? "vendor/actual" : "vendor/default";
+        await invoke(path, env, model);
+        expect(env.wire).toHaveLength(1);
+        expect(env.wire[0]).toMatchObject({ model, provider: { only: ["provider/flex"], allow_fallbacks: false }, service_tier: "flex" });
+        expect(env.wire[0]?.models).toBeUndefined();
+      });
+    });
+  }
+});
 
 describe("reply media through real adapter and runtime (CA-1b2)", () => {
   for (const path of paths) {

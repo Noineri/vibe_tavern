@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import type { TFunc } from "../i18n/locale-helpers.js";
 import type Resources from "../i18n/resources.js";
 import { isUserMessageSavedError, ProviderStreamError } from "../api/provider-stream-error.js";
+import { RpcError } from "../api/unwrap.js";
 import { useModalStore } from "../stores/modal-store.js";
 import { providerPlanRecovery, type ProviderPlanRecoveryTarget } from "./provider-plan-presentation.js";
 
@@ -15,9 +16,14 @@ import { providerPlanRecovery, type ProviderPlanRecoveryTarget } from "./provide
 // the message alone is enough; we just add a "try again" hint.
 const TRANSIENT_PROVIDER_CATEGORIES = new Set(["rate_limit", "timeout", "network", "server_error"]);
 
+function getPlanRecovery(error: unknown, target?: ProviderPlanRecoveryTarget) {
+  const category = error instanceof ProviderStreamError ? error.category : error instanceof RpcError ? error.providerCategory : undefined;
+  return category ? providerPlanRecovery(category, target) : undefined;
+}
+
 /** The user-facing headline shared by the toast and queue failure rows. */
 export function getProviderErrorText(error: unknown, t: TFunc, fallbackKey: keyof Resources["en"] = "message_send_failed"): string {
-  const plan = error instanceof ProviderStreamError ? providerPlanRecovery(error.category) : undefined;
+  const plan = getPlanRecovery(error);
   return plan ? t(plan.message) : error instanceof Error && error.message ? error.message : t(fallbackKey);
 }
 
@@ -34,7 +40,7 @@ export function showProviderErrorToast(
   error: unknown, t: TFunc, fallbackKey: keyof Resources["en"] = "message_send_failed", planTarget?: ProviderPlanRecoveryTarget,
 ): void {
   const category = error instanceof ProviderStreamError ? error.category : "unknown";
-  const plan = providerPlanRecovery(category, planTarget);
+  const plan = getPlanRecovery(error, planTarget);
   if (plan) {
     const { action } = plan;
     const description = [

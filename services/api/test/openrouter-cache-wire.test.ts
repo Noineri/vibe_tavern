@@ -1,0 +1,355 @@
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
+import { chatOpenRouterQuotaRecordSchema } from "@vibe-tavern/api-contracts";
+import { Hono } from "hono";
+import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
+import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
+import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { nonstreamingProviderExecute } from "../src/infrastructure/ai/nonstreaming-provider-executor.js";
+import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
+import { testFetch } from "./test-fetch-seam.js";
+import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
+
+test("cache estimate rejects legacy bindings and anchors proven writes to observed time", () => {
+  const legacy: OpenRouterCacheFact = { requestId: "write", sentAt: new Date(0).toISOString(), branchId: "branch", providerProfileId: "profile", keyRevision: "key", cacheModel: "model", cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "route", cacheReadTokens: 0, cacheWriteTokens: 2048, cacheEventAt: null };
+  expect(estimateOpenRouterCache([legacy], "branch", 0)).toBeNull();
+  const proven = { ...legacy, cacheEventAt: 35_000 };
+  expect(estimateOpenRouterCache([proven], "branch", 0)?.warmUntil).toBe(new Date(335_000).toISOString());
+});
+
+test("cache estimate follows sent order, identity and write-time TTL", () => {
+  const base: OpenRouterCacheFact = { requestId: "write", sentAt: new Date(0).toISOString(), branchId: "branch", providerProfileId: "profile", keyRevision: "key", cacheModel: "model", cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "route", cacheReadTokens: 0, cacheWriteTokens: 2, cacheEventAt: 0 };
+  const read: OpenRouterCacheFact = { ...base, requestId: "read", sentAt: new Date(240_000).toISOString(), cacheEventAt: 240_000, cacheRequestTtl: "1h", cacheReadTokens: 4, cacheWriteTokens: 0 };
+  expect(estimateOpenRouterCache([], "branch", 0)).toBeNull();
+  expect(estimateOpenRouterCache([read], "branch", 240_000)).toBeNull();
+  // Finish order is reversed: the later-sent read settles before the earlier write.
+  expect(estimateOpenRouterCache([read, base], "branch", 300_000)).toMatchObject({
+    state: "warm", warmUntil: new Date(540_000).toISOString(), provenance: { requestId: "write", ttl: "5m" },
+  });
+  expect(estimateOpenRouterCache([base, { ...read, cachePrefixIdentity: "other" }], "branch", 300_000)?.warmUntil).toBe(new Date(300_000).toISOString());
+  expect(estimateOpenRouterCache([base, { ...read, cacheReadTokens: 0 }], "branch", 300_000)?.state).toBe("expired");
+  expect(estimateOpenRouterCache([{ ...base, cacheEventAt: 35_000 }, { ...read, cacheEventAt: 10_000 }], "branch", 0)?.warmUntil).toBe(new Date(335_000).toISOString());
+  expect(estimateOpenRouterCache([{ ...base, cacheWriteTokens: null, cacheReadTokens: null }], "branch", 0)).toBeNull();
+  expect(estimateOpenRouterCache([base, { ...read, cacheWriteTokens: 1, cachePrefixIdentity: "longer" }], "branch", 300_000)).toMatchObject({
+    warmUntil: new Date(3_840_000).toISOString(), provenance: { requestId: "read", ttl: "1h", prefixIdentity: "longer" },
+  });
+  expect(estimateOpenRouterCache([base, { ...read, sentAt: new Date(300_000).toISOString(), cacheEventAt: 300_000 }], "branch", 300_000)?.state).toBe("expired");
+  const fixed = { ...base, cacheRequestTtl: "1h" as const };
+  expect(estimateOpenRouterCache([fixed, read], "branch", 300_000)?.warmUntil).toBe(new Date(3_600_000).toISOString());
+  const gemini = { ...base, cachePolicy: "gemini" as const };
+  expect(estimateOpenRouterCache([gemini, { ...read, cachePolicy: "gemini" as const }], "branch", 300_000)?.warmUntil).toBe(new Date(300_000).toISOString());
+  for (const change of [{ cacheRouteTag: "different" }, { keyRevision: "other" }, { branchId: "other" }, { cacheModel: "other" }]) {
+    const other = { ...read, ...change };
+    expect(estimateOpenRouterCache([base, other], other.branchId ?? "", 240_000)).toBeNull();
+  }
+});
+
+test("metering settles overlapping sends out of order and quota projects the write provenance", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-facts-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const start = Date.now() - 10_000;
+  const timestamp = new Date(start).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: "chat", characterId: "character", activeBranchId: "branch", title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: "branch", chatId: "chat", label: "Branch", createdAt: timestamp }).run();
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture" });
+  if (!profile.keyRevision) throw new Error("The fixture must have a stored key revision");
+  const dispatch = { providerProfileId: profile.id, keyRevision: profile.keyRevision, chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" };
+  const finishWrite = meter.dispatch({ ...dispatch, sentAt: start });
+  const finishRead = meter.dispatch({ ...dispatch, sentAt: start + 1_000 });
+  const binding = { cachePolicy: "claude" as const, cacheRequestTtl: "5m" as const, cachePrefixIdentity: "prefix", cacheRouteTag: "route" };
+  finishRead({ sentAt: start + 1_000, ...binding, cacheReadTokens: 10, cacheEventAt: start + 1_000 });
+  expect(estimateOpenRouterCache(requests.listByChat("chat"), "branch", start + 2_000)).toBeNull();
+  finishWrite({ sentAt: start, ...binding, cacheWriteTokens: 10, cacheEventAt: start });
+  const app = new Hono().route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests, providers: stores.providers }));
+  const response = await app.request("/api/chats/chat/quota");
+  expect(response.status).toBe(200);
+  const quota = chatOpenRouterQuotaRecordSchema.parse(await response.json());
+  expect(quota.cacheEstimate).toMatchObject({ state: "warm", warmUntil: new Date(start + 301_000).toISOString(), provenance: { providerProfileId: profile.id, model: "model", routeTag: "route", branchId: "branch", ttl: "5m" } });
+  expect(quota.cacheEstimate?.provenance).not.toHaveProperty("keyRevision");
+  expect(quota.cacheEstimate?.provenance).not.toHaveProperty("prefixIdentity");
+
+  await stores.providers.update(profile.id, { apiKey: "fixture-rotated" });
+  const afterRotation = chatOpenRouterQuotaRecordSchema.parse(await (await app.request("/api/chats/chat/quota")).json());
+  expect(afterRotation.cacheEstimate).toBeUndefined();
+  expect(afterRotation.totals).toEqual(quota.totals);
+  expect(afterRotation.lastReply).toEqual(quota.lastReply);
+});
+
+test("observed response settles only proven cache events through quota", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-evidence-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  const timestamp = new Date(start).toISOString();
+  stores.db.insert(characters).values({ id: "evidence-character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: "evidence-chat", characterId: "evidence-character", activeBranchId: "evidence-branch", title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: "evidence-branch", chatId: "evidence-chat", label: "Branch", createdAt: timestamp }).run();
+  const model = "anthropic/test";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: true, ttl: "5m" } } } });
+  if (!profile.keyRevision) throw new Error("Missing credential revision");
+  const previous = getOpenRouterEndpointsMirror();
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  let now = start;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  let provider: string | undefined = "Anthropic";
+  let tier: string | undefined = "default";
+  let ambiguous = false;
+  let ambiguousTier: string | null = null;
+  let streaming = true;
+  let content = true;
+  let contradictory = false;
+  let calls = 0;
+  try {
+    const transport = testFetch((url) => {
+      calls++;
+      if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [
+        { tag: "anthropic", provider_name: "Anthropic", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } },
+        { tag: "bedrock", provider_name: "Amazon Bedrock", service_tier: "flex", pricing: {} },
+        ...(ambiguous ? [{ tag: "other", provider_name: "Anthropic", service_tier: ambiguousTier, pricing: {} }] : []),
+      ] } });
+      const usage = { prompt_tokens: 3000, prompt_tokens_details: { cache_write_tokens: 2048 }, cost: "0.02" };
+      if (!streaming) return Response.json({ id: `g${calls}`, provider, service_tier: tier, choices: [{ message: { content: "hello" } }], usage });
+      const encoder = new TextEncoder();
+      let step = 0;
+      return new Response(new ReadableStream<Uint8Array>({ pull(controller) {
+        if (step === 0) { now = start + 10_000; controller.enqueue(encoder.encode(': heartbeat\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')); }
+        else if (step === 1) { now = start + 35_000; controller.enqueue(encoder.encode(content ? 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n' : ': heartbeat\n\n')); }
+        else if (step === 2) { now = start + 70_000; controller.enqueue(encoder.encode(`${contradictory ? 'data: {"provider":"Amazon Bedrock","service_tier":"default"}\n\n' : ''}data: ${JSON.stringify({ id: `g${calls}`, provider, service_tier: tier, usage })}\n\n`)); }
+        else controller.close();
+        step++;
+      } }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+    });
+    const run = async () => {
+      now = start;
+      const prepared = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} },
+        openRouterDispatch: ({ sentAt, freeAttempt }) => meter.dispatch({ sentAt, freeAttempt, providerProfileId: profile.id, keyRevision: profile.keyRevision!, chatId: "evidence-chat", branchId: "evidence-branch", purpose: "chat", model }) }, transport);
+      await (await prepared.fetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages: [{ role: "system", content: "stable" }, { role: "user", content: "tail" }] }) })).text();
+      return requests.listByChat("evidence-chat").at(-1)!;
+    };
+    const first = await run();
+    expect(first).toMatchObject({ provider: "Anthropic", serviceTier: "default", endpointTag: null, cost: "0.02", cacheWriteTokens: 2048, cacheEventAt: start + 35_000 });
+    expect(estimateOpenRouterCache([first], "evidence-branch", start)?.warmUntil).toBe(new Date(start + 335_000).toISOString());
+    const beforeQuota = calls;
+    const app = new Hono().route("/", createChatQuotaRoutes({ chats: stores.chats, openRouterRequests: requests, providers: stores.providers }));
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await app.request("/api/chats/evidence-chat/quota")).json());
+    expect(quota.cacheEstimate?.warmUntil).toBe(new Date(start + 335_000).toISOString());
+    expect(calls).toBe(beforeQuota);
+    streaming = false;
+    expect((await run()).cacheEventAt).toBe(start);
+    streaming = true; content = false;
+    expect((await run()).cacheEventAt).toBe(start);
+    content = true; contradictory = true;
+    expect((await run()).cacheEventAt).toBeNull();
+    contradictory = false; provider = "Amazon Bedrock"; tier = "flex";
+    const mismatch = await run();
+    expect(mismatch).toMatchObject({ provider, serviceTier: tier, endpointTag: null, pinMismatch: true, cost: "0.02", cacheEventAt: null });
+    expect(estimateOpenRouterCache([mismatch], "evidence-branch", start)).toBeNull();
+    provider = undefined; tier = "default";
+    expect((await run()).cacheEventAt).toBeNull();
+    provider = "Anthropic"; tier = undefined;
+    expect((await run()).cacheEventAt).toBeNull();
+    tier = "default"; ambiguous = true;
+    expect((await run()).cacheEventAt).toBeNull();
+    ambiguousTier = "fast";
+    expect((await run()).cacheEventAt).toBeNull();
+  } finally { clock.mockRestore(); setOpenRouterEndpointsMirror(previous); }
+});
+
+async function observeTimedCacheFrames(frames: Array<{ at: number; data?: object; raw?: string }>) {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-frames-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  const timestamp = new Date(start).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: "chat", characterId: "character", activeBranchId: "branch", title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: "branch", chatId: "chat", label: "Branch", createdAt: timestamp }).run();
+  const requests = new OpenRouterRequestStore(stores.db);
+  const meter = new OpenRouterMetering(requests);
+  const settle = meter.dispatch({ sentAt: start, providerProfileId: "profile", keyRevision: "key", chatId: "chat", branchId: "branch", purpose: "chat", freeAttempt: false, model: "model" });
+  let now = start;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const observations: import("../src/infrastructure/ai/provider-execution-types.js").OpenRouterObservation[] = [];
+  try {
+    let index = 0;
+    const encoder = new TextEncoder();
+    const source = new ReadableStream<Uint8Array>({ pull(controller) {
+      const frame = frames[index++];
+      if (!frame) return controller.close();
+      now = start + frame.at;
+      controller.enqueue(encoder.encode(frame.raw ?? `data: ${JSON.stringify(frame.data)}\n\n`));
+    } }, { highWaterMark: 0 });
+    const response = observeOpenRouterResponse(new Response(source, { headers: { "content-type": "text/event-stream" } }), observations, start,
+      { providerName: "Anthropic", tier: "default", knownProviderNames: ["Anthropic"], providerTierUnambiguous: true }, { settle },
+      { cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "anthropic" });
+    const raw = await response.text();
+    const row = requests.listByChat("chat")[0]!;
+    return { start, row, raw, observations, estimate: estimateOpenRouterCache([row], "branch", start) };
+  } finally { clock.mockRestore(); }
+}
+
+const cacheUsage = { prompt_tokens: 3000, prompt_tokens_details: { cache_write_tokens: 2048 }, cost: "0.02" };
+
+test("whitespace stream frames do not establish the write anchor", async () => {
+  const result = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " \n " } }] } },
+    { at: 35_000, data: { id: "g1", choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(result.row).toMatchObject({ generationId: "g1", firstResponseAt: result.start + 10_000, cacheEventAt: result.start + 35_000, cost: "0.02", cacheWriteTokens: 2048 });
+  expect(result.estimate?.warmUntil).toBe(new Date(result.start + 335_000).toISOString());
+});
+
+test("foreign generation route evidence cannot authorize the settled generation", async () => {
+  const result = await observeTimedCacheFrames([
+    { at: 35_000, data: { id: "g1", choices: [{ delta: { content: "Hello" } }] } },
+    { at: 60_000, data: { id: "g2", provider: "Anthropic", service_tier: "default" } },
+    { at: 70_000, data: { id: "g1", usage: cacheUsage } },
+  ]);
+  expect(result.row).toMatchObject({ generationId: "g1", provider: null, serviceTier: null, endpointTag: null, cost: "0.02", cacheWriteTokens: 2048, cacheEventAt: null });
+  expect(result.estimate).toBeNull();
+  expect(result.raw).toContain('"id":"g2"');
+});
+
+test("unidentifiable long content falls back and id-less continuation retains matching evidence", async () => {
+  const continuation = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " ".repeat(5000) } }] } },
+    { at: 35_000, data: { choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(continuation.row).toMatchObject({ generationId: "g1", cacheEventAt: continuation.start, cost: "0.02", cacheWriteTokens: 2048 });
+  expect(continuation.estimate?.warmUntil).toBe(new Date(continuation.start + 300_000).toISOString());
+  const ordinary = await observeTimedCacheFrames([
+    { at: 10_000, data: { id: "g1", choices: [{ delta: { content: " " } }] } },
+    { at: 35_000, data: { choices: [{ delta: { content: "Hello" } }] } },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(ordinary.row.cacheEventAt).toBe(ordinary.start + 35_000);
+  const split = await observeTimedCacheFrames([
+    { at: 10_000, raw: 'data: {"id":"g1","choices":[{"delta":{"content":" \\u0020' },
+    { at: 35_000, raw: 'Hello"}}]}\n\n' },
+    { at: 70_000, data: { id: "g1", provider: "Anthropic", service_tier: "default", usage: cacheUsage } },
+  ]);
+  expect(split.row).toMatchObject({ firstResponseAt: split.start + 10_000, cacheEventAt: split.start + 35_000 });
+});
+
+const originalFetch = globalThis.fetch;
+const originalMirror = getOpenRouterEndpointsMirror();
+beforeEach(() => { globalThis.fetch = originalFetch; setOpenRouterEndpointsMirror(originalMirror); });
+afterAll(() => { globalThis.fetch = originalFetch; setOpenRouterEndpointsMirror(originalMirror); });
+
+test("Claude caches the growing prefix at request level and records its binding", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-wire-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "anthropic/test";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: true, ttl: "1h" } } } });
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  let body: Record<string, unknown> | undefined;
+  let bodyBytes = "";
+  let implicit = false;
+  globalThis.fetch = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag: "anthropic", provider_name: "Anthropic", service_tier: null, supports_implicit_caching: implicit, pricing: { input_cache_write_1h: "0.01" } }] } });
+    bodyBytes = String(init?.body);
+    body = JSON.parse(bodyBytes);
+    return Response.json({ id: "generation", object: "chat.completion", created: 0, model, choices: [{ index: 0, message: { role: "assistant", content: "Reply" }, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 } });
+  });
+  const result = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: { messages: [{ role: "system", content: "Stable" }, { role: "user", content: "Volatile" }] } } });
+  expect(body?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+  expect(body?.messages).toEqual([{ role: "system", content: "Stable" }, { role: "user", content: "Volatile" }]);
+  expect(result.openRouterObservations?.[0]).toMatchObject({ cacheRequestTtl: "1h", cachePolicy: "claude" });
+  const firstHash = result.openRouterObservations?.[0]?.cachePrefixIdentity;
+  expect(firstHash).toHaveLength(64);
+  const prompt = { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: { messages: [{ role: "system", content: "Stable" }, { role: "user", content: "Another tail" }] } };
+  const second = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt });
+  expect(second.openRouterObservations?.[0]?.cachePrefixIdentity).toBe(firstHash);
+  const fiveMinute = { ...profile, openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: true, ttl: "5m" as const } } } };
+  const fiveMinuteResult = await nonstreamingProviderExecute({ profile: fiveMinute, model, rpRouting: true, prompt });
+  expect(fiveMinuteResult.openRouterObservations?.[0]?.cachePrefixIdentity).toBe(firstHash);
+  expect(body?.cache_control).toEqual({ type: "ephemeral" });
+  const disabled = { ...profile, openRouterModelPreferences: { [model]: { routeTag: "anthropic", cache: { enabled: false, ttl: "1h" as const } } } };
+  await nonstreamingProviderExecute({ profile: disabled, model, rpRouting: true, prompt });
+  expect(body?.messages).toEqual(prompt.finalPayload.messages);
+  const unmarkedBytes = bodyBytes;
+  implicit = true;
+  await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt });
+  expect(bodyBytes).toBe(unmarkedBytes);
+});
+
+
+test("Gemini marks history immediately before the final user, excluding prefill and continuation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-gemini-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "google/test";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: { routeTag: "google-ai-studio", cache: { enabled: true, ttl: "5m" } } } });
+  setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
+  let body: Record<string, unknown> | undefined;
+  globalThis.fetch = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag: "google-ai-studio", provider_name: "Google", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } }] } });
+    body = JSON.parse(String(init?.body));
+    return Response.json({ id: "generation", object: "chat.completion", created: 0, model, choices: [{ index: 0, message: { role: "assistant", content: "Reply" }, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 } });
+  });
+  const messages = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "assistant", content: "History" }, { role: "user", content: "Continue" }, { role: "assistant", content: "Prefill" }];
+  const prompt = { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: { messages } };
+  const result = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt });
+  expect(body?.cache_control).toBeUndefined();
+  expect(body?.messages).toEqual([messages[0], messages[1], { role: "assistant", content: [{ type: "text", text: "History", cache_control: { type: "ephemeral" } }] }, messages[3], messages[4]]);
+  const hash = result.openRouterObservations?.[0]?.cachePrefixIdentity;
+  expect(hash).toHaveLength(64);
+  const changedTail = { ...prompt, finalPayload: { messages: [...messages.slice(0, 3), { role: "user", content: "Different continuation" }, messages[4]!] } };
+  const samePrefix = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt: changedTail });
+  expect(samePrefix.openRouterObservations?.[0]?.cachePrefixIdentity).toBe(hash);
+  const changedHistory = { ...prompt, finalPayload: { messages: [messages[0]!, messages[1]!, { role: "assistant", content: "Changed history" }, ...messages.slice(3)] } };
+  const differentPrefix = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt: changedHistory });
+  expect(differentPrefix.openRouterObservations?.[0]?.cachePrefixIdentity).not.toBe(hash);
+  const firstUser = { ...prompt, finalPayload: { messages: [{ role: "user", content: "First" }] } };
+  const noBoundary = await nonstreamingProviderExecute({ profile, model, rpRouting: true, prompt: firstUser });
+  expect(body?.messages).toEqual(firstUser.finalPayload.messages);
+  expect(noBoundary.openRouterObservations?.[0]?.cachePrefixIdentity).toBeUndefined();
+});
+
+test("Gemini block-array boundary: text tail is marked, non-text tail fails closed", async () => {
+  // Owner ruling 2026-12-09: the OpenRouter cache doc shows cache_control only on text
+  // blocks, so a boundary whose last content block is NOT text is unmarkable — no marker,
+  // byte-identical request, no cache binding (a marker on a media part risks a silent
+  // cache miss or an upstream 4xx). The block-array boundary itself is the pre-existing
+  // wire shape (user attachments go multimodal, tool-call histories end in a text part),
+  // driven here at the rp-routing seam that owns the marking.
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-gemini-blocks-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const model = "google/test";
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: { routeTag: "google-ai-studio", cache: { enabled: true, ttl: "5m" } } } });
+  const mirror = new OpenRouterEndpointsMirror(root);
+  await mirror.refresh(model, async () => ({ data: { id: model, endpoints: [{ tag: "google-ai-studio", provider_name: "Google", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } }] } }));
+  setOpenRouterEndpointsMirror(mirror);
+  let body: Record<string, unknown> | undefined;
+  let bodyBytes = "";
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag: "google-ai-studio", provider_name: "Google", service_tier: null, supports_implicit_caching: false, pricing: { input_cache_write: "0.01" } }] } });
+    bodyBytes = String(init?.body);
+    body = JSON.parse(bodyBytes);
+    return Response.json({ id: "generation", object: "chat.completion", created: 0, model, choices: [{ index: 0, message: { role: "assistant", content: "Reply" }, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 } });
+  });
+  const { fetch: rpFetch } = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} } }, transport);
+  expect(rpFetch).toBeDefined();
+  const send = (messages: unknown[]) => rpFetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages }) });
+  // (а) pre-existing block array ending in text: the marker lands on the last text block only.
+  const textBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two" }] }, { role: "user", content: "Continue" }];
+  await send(textBlocks);
+  expect(body?.cache_control).toBeUndefined();
+  expect(body?.messages).toEqual([textBlocks[0], textBlocks[1], { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two", cache_control: { type: "ephemeral" } }] }, textBlocks[3]]);
+  // (б) block array ending in a non-text block (media): fail closed — no marker anywhere,
+  // byte-identical messages, no cache binding on the observation.
+  const mediaBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "user", content: [{ type: "text", text: "Look at this" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }, { role: "user", content: "Continue" }];
+  await send(mediaBlocks);
+  expect(body?.messages).toEqual(mediaBlocks);
+  expect(JSON.stringify(body)).not.toContain("cache_control");
+  expect(bodyBytes).toBe(JSON.stringify({ model, messages: mediaBlocks, provider: { only: ["google-ai-studio"], allow_fallbacks: false }, service_tier: "default" }));
+});

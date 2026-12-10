@@ -118,12 +118,11 @@ A denied start is refused before the store opens — no restore point, no start 
 
 ### Storage unification schema
 
-The text-in-the-DB move also landed two generated migrations: `0149` added the three text columns (`characters.st_original_json`, `chat_summaries.content`, `character_versions.content_json`), and `0150` dropped the file-tracking columns — `has_file_on_disk` from six tables and `content_hash` from seven — which tracked text files the stores no longer write.
+The text-in-the-DB move also landed two generated migrations: `0150` added the three text columns (`characters.st_original_json`, `chat_summaries.content`, `character_versions.content_json`), and `0151` dropped the file-tracking columns — `has_file_on_disk` from six tables and `content_hash` from seven — which tracked text files the stores no longer write.
 With them gone the schema carries no per-entity file bookkeeping: entity rows and the three text columns are the whole text model, and the data dir holds media (avatars, galleries, assets, generated images, audio) plus the two file-canonical stores, co-author skills (`data/coauthor/skills/`) and user themes (`data/themes/<id>.css`), which never had a database copy.
-Renumbered on 2026-12-10 by the owner's ruling.
-The two migrations were generated as 0146 and 0147 before the branch `feat/data-backup-restore` took the numbers 0146–0148.
-The content of both is unchanged.
-The numbering gap between 0145 and 0149 is intended and closes when the two branches merge.
+Their numbers moved twice on 2026-12-10 by the owner's ruling: the migrations of the branch where she neither plays nor runs the server follow hers.
+They were generated as 0146 and 0147 while the branch `feat/data-backup-restore` was taking 0146 to 0149 for its own, renumbered to 0149 and 0150, and generated again at the merge of the two branches, after that branch's four.
+The content of both is unchanged through both moves.
 
 ---
 

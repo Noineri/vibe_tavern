@@ -16,6 +16,7 @@
 import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
+import { autocompleteTooltipThinLane } from "./vibe-md-tooltip-lane.js";
 import { getMacroCatalog } from "@vibe-tavern/prompt-pipeline";
 import {
   macroCategoryLabel,
@@ -105,5 +106,8 @@ export function macroAutocomplete(): Extension[] {
       icons: false,
     }),
     tooltipTheme,
+    // The tooltip list rides the shared thin lane instead of its native
+    // scrollbar (the owner-reported missed migration on this panel).
+    ...autocompleteTooltipThinLane(),
   ];
 }

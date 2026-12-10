@@ -1,3 +1,8 @@
+import type { OpenRouterEndpointsLookup, OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
+import { OpenRouterEndpointsMirror, type OpenRouterEndpointsStatus } from "../../domain/providers/openrouter-endpoints-mirror.js";
+import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
+import { refreshOpenRouterEndpoints } from "../../domain/providers/openrouter-endpoints-lookup.js";
+import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
 import type { ProviderRuntimeApi } from "../contract/runtime-api.js";
 import type { ClientProviderProfileRecord } from "../../runtime/session/session-runtime-dto.js";
 import { notFound } from "../../shared/errors.js";
@@ -58,11 +63,61 @@ function withDisplayOnlyVendorFacts(
 	});
 }
 
+/**
+ * Attach the server-derived cache policy facts to every endpoint (ORR-53).
+ *
+ * The single derivation lives in `openrouter-cache-policy.ts` (ORR-51); the
+ * lookup projects its result per route so the picker form only renders the
+ * facts and never re-derives policy from raw route fields. Pure and
+ * deterministic — a cached snapshot re-projects to the identical DTO.
+ */
+function attachOpenRouterCachePolicies(modelId: string, status: OpenRouterEndpointsStatus): OpenRouterEndpointsStatusDto {
+  if (!status.snapshot) return { loading: status.loading, snapshot: null, error: status.error };
+  return {
+    loading: status.loading,
+    error: status.error,
+    snapshot: {
+      lastSuccessAt: status.snapshot.lastSuccessAt,
+      catalog: {
+        modelId: status.snapshot.catalog.modelId,
+        endpoints: status.snapshot.catalog.endpoints.map((endpoint) => {
+          const policy = deriveOpenRouterCachePolicy({ model: modelId, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
+          return {
+            ...endpoint,
+            cachePolicy: policy.kind === "explicit" ? { ...policy, ttls: [...policy.ttls] } : policy,
+          };
+        }),
+      },
+    },
+  };
+}
+
 export class ProviderAdapter implements ProviderRuntimeApi {
 	constructor(
 		private readonly stores: StoreContainer,
 		private readonly providerProfileService: ProviderProfileService,
+		private readonly endpointsMirror?: OpenRouterEndpointsMirror,
+		private readonly endpointsNow: () => number = Date.now,
 	) {}
+
+	private readonly endpointAttempts = new Map<string, number>();
+
+	lookupOpenRouterEndpoints = async (body: OpenRouterEndpointsLookup): Promise<OpenRouterEndpointsStatusDto> => {
+		if (!this.endpointsMirror) throw new Error("OpenRouter endpoint mirror is unavailable.");
+		const mirror = this.endpointsMirror;
+		const profile = body.context === "saved" ? await this.getRequiredStoredProfile(body.profileId) : null;
+		let transport: typeof fetch | undefined;
+		try {
+			transport = profile ? await resolveProviderFetchForProfile(profile) : await this.resolveDraftFetch(body.context === "draft" ? body.proxyMode : undefined, body.context === "draft" ? body.proxyId : undefined);
+		} catch {
+			return { ...attachOpenRouterCachePolicies(body.modelId, await mirror.getStatus(body.modelId)), error: "proxy-unavailable" };
+		}
+		const now = this.endpointsNow();
+		const previous = this.endpointAttempts.get(body.modelId);
+		if (previous !== undefined && now - previous < 2_000) return attachOpenRouterCachePolicies(body.modelId, await mirror.getStatus(body.modelId));
+		this.endpointAttempts.set(body.modelId, now);
+		return attachOpenRouterCachePolicies(body.modelId, await refreshOpenRouterEndpoints(mirror, body.modelId, transport));
+	};
 
 	listProviderProfiles = () => this.providerProfileService.listProviderProfiles();
 	reorderProviderProfiles = (updates: Array<{ id: string; sortOrder: number }>) => this.providerProfileService.reorderProviderProfiles(updates);
@@ -208,12 +263,12 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	// (the domain resolver applies the Co-Author defaults), never an RP fallback.
 
 	reorderCoauthorProviderProfiles = async (updates: Array<{ id: string; sortOrder: number }>) => {
-		await Promise.all(updates.map((update) => this.getRequiredProviderProfile(update.id)));
+		await Promise.all(updates.map((update) => this.getRequiredStoredProfile(update.id)));
 		await this.stores.coauthorSettings.reorder(updates);
 	};
 
 	getCoauthorConnectionSettings = async (providerProfileId: string) => {
-		await this.getRequiredProviderProfile(providerProfileId);
+		await this.getRequiredStoredProfile(providerProfileId);
 		return this.stores.coauthorSettings.getByProviderId(providerProfileId);
 	};
 
@@ -223,7 +278,7 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	) => {
 		// Validation happens in the route (zValidator); re-checking the profile here
 		// keeps the adapter fail-closed regardless of the caller.
-		return this.getRequiredProviderProfile(providerProfileId).then(() =>
+		return this.getRequiredStoredProfile(providerProfileId).then(() =>
 			this.stores.coauthorSettings.upsert(providerProfileId, body),
 		);
 	};
@@ -271,6 +326,16 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 	testProviderChatByProfile = async (providerProfileId: string, model: string, transport?: CoauthorTransport) => {
 		const profile = await this.getRequiredStoredProfile(providerProfileId);
 		const fetch = await resolveProviderFetchForProfile(profile);
+		const routing = await resolveOpenRouterProfilePin({
+			profile,
+			model,
+			transport,
+			mirror: this.endpointsMirror,
+			fetch,
+		});
+		if (routing.kind === "unavailable") {
+			return { success: false, error: routing.error };
+		}
 		const authorization = resolveProviderAuthorization(profile.authorization);
 		if (authorization.authKind === PROVIDER_AUTH_KIND.chatgptPlan) {
 			// SO-35: the provider test chat runs through the actual selected
@@ -296,6 +361,7 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 				apiKey: profile.apiKey ?? "",
 				model,
 				providerType: profile.providerPreset,
+				...(routing.kind === "pin" ? { openRouterPin: routing.wire } : {}),
 				...(fetch ? { fetch } : {}),
 			});
 		}
@@ -319,15 +385,10 @@ export class ProviderAdapter implements ProviderRuntimeApi {
 		return profile;
 	}
 
-	/**
-	 * The stored record for the SO-35 plan-aware seams. The service's
-	 * `getProviderProfile` keeps SO-14's blanket not-ready guard for every
-	 * caller that must not execute a plan profile; these seams ARE the
-	 * authorized plan surfaces and enforce readiness themselves through the
-	 * catalog's typed gate (the SO-33 execution seams read the store the same
-	 * way). For an API-key profile the two reads are behavior-identical — the
-	 * guard is a no-op there.
-	 */
+	/** Existence check for local Co-Author settings and plan-aware provider
+	 * operations. Settings never open a provider transport; operations that
+	 * do check the exact binding's readiness before a plan request. Keep the
+	 * API-key guard on draft probes via `getRequiredProviderProfile`. */
 	private async getRequiredStoredProfile(providerProfileId: string) {
 		const profile = await this.stores.providers.getById(providerProfileId);
 		if (!profile) {

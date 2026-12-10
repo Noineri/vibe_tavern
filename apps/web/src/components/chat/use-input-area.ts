@@ -52,7 +52,14 @@ export function useInputArea() {
 
   const personas = useBootstrapStore((s) => s.personas) ?? [];
   const activePromptTrace = useActiveTrace(useChatStore((s) => s.selectedTraceId));
-  const canUseLiveApi = connection.status === "connected" && Boolean(connection.model);
+  // Owner ruling 2026-12-09: the background connection probe is diagnostic
+  // only. Its failure colors the TopBar provider dot red but must NEVER gate
+  // sending — the send itself surfaces real provider errors, and the probe
+  // lands asynchronously, so gating on it killed the button "through time"
+  // until a manual model-list refresh. The button needs a send TARGET: an
+  // active profile with a default model; without one, handleSend's backstop
+  // toasts the localized no-provider message on click.
+  const hasSendTarget = provider.canSendViaActiveProfile;
 
   const activePersonaId = chatMeta?.persona?.id ?? null;
   const promptPresets = bootstrapData?.promptPresets ?? [];
@@ -169,7 +176,10 @@ export function useInputArea() {
   const activeDiceLane = diceEnabled && diceLanes ? diceLanes[diceMode] : null;
   const diceBlockReason = diceSendBlockReason(activeDiceLane, activePersonaId, activeCharacterId);
 
-  const canSend = Boolean(draft.trim() || draftAttachments.length > 0) && !isSending && canUseLiveApi && diceBlockReason === null;
+  // Not gated on connection.status — see hasSendTarget above (owner ruling
+  // 2026-12-09): a draft + not sending + no dice block keeps the button
+  // enabled; the click surfaces any real error itself.
+  const canSend = Boolean(draft.trim() || draftAttachments.length > 0) && !isSending && diceBlockReason === null;
 
   // --- Token counting from backend prompt trace layers ---
   const TEMPORARY_TYPES = new Set(["chat_history", "compaction"]);
@@ -209,7 +219,7 @@ export function useInputArea() {
   return {
     t,
     chat, character, provider, preset,
-    draft, setDraft, isSending, activeChatId, chatMeta, canUseLiveApi,
+    draft, setDraft, isSending, activeChatId, chatMeta, hasSendTarget,
     personas, activePersonaId, promptPresets, activePromptPresetId,
     contextSize, maxTokens, favoriteModels, activeModelId, handleSelectFavoriteModel,
     ...attachmentDraft, draftAttachments, handleVoiceRecorded,

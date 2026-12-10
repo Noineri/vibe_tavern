@@ -25,9 +25,11 @@
  */
 
 import type { AutoSummaryConfig, Chat, InsightsConfig, ObjectiveState, SceneBackfillErrorEntry, SceneBackfillMode, SceneBackfillRunStatus, SceneBackfillSummary, SceneTrackerConfig } from "@vibe-tavern/domain";
+import type { OpenRouterModelPreferences } from "@vibe-tavern/domain";
 import type { ModelCapabilities } from "@vibe-tavern/domain";
 import type { CharacterId, ChatId, ChatMode, CoauthorTransport, ExperienceController, GenerationMode, ModelFavoriteScope, ModelSettingsOverlay, PhraseRepPen, PronounForms, ProviderGenerationFormat, ProviderProxyMode, ProviderQuotaConfig, ProviderQuotaErrorKind, ProviderQuotaKind, ProviderQuotaNoneReason, ProviderQuotaSnapshot, ThinkingMode } from "@vibe-tavern/domain";
 import type { ClientProviderAuthorization } from "./schemas/provider-oauth-schema.js";
+import type { OpenRouterLocalFreeAttempts } from "./schemas/provider-quota-schema.js";
 
 // ─── Provider ──────────────────────────────────────────────────────────
 
@@ -57,6 +59,7 @@ export interface ClientProviderProfileRecord {
 	 *  Profile-level — see `GENERATION_MODE` in @vibe-tavern/domain. */
 	generationMode: GenerationMode;
 	bindPerModel: boolean;
+	openRouterModelPreferences?: OpenRouterModelPreferences;
 	/** Model-list display prefs (MODEL_LIST_FILTERS) — pure UI, round-trip like bindPerModel. */
 	modelFreeOnly: boolean;
 	modelGroupByOwner: boolean;
@@ -550,6 +553,11 @@ export interface ProviderQuotaRecord {
 	lastError: ProviderQuotaErrorKind | null;
 	/** When the stored poll result was last written; null when nothing is stored. */
 	updatedAt: string | null;
+	/**
+	 * Local VT `:free`/free-router dispatch count for the current key revision
+	 * and UTC day when no current valid OpenRouter `/key` daily counter exists.
+	 */
+	openRouterFreeAttempts?: OpenRouterLocalFreeAttempts;
 }
 
 // ─── Interactive experience (tester response fragments) ─────────────────────

@@ -31,6 +31,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterEach, afterAll } fr
 import {
 	countTokens,
 	countTokensDefault,
+	runWithReadOnlyTokenCounts,
 	warmupTokenizers,
 	resolveTokenizerId,
 	setPersistentTokenCountStore,
@@ -295,6 +296,26 @@ describe("tokenizer-service counts (characterization, warmed)", () => {
 });
 
 describe("layered count cache (TC-2)", () => {
+	test("summary preflight uses the tokenizer without persisting its misses", async () => {
+		const fake = makeFakeStore();
+		setPersistentTokenCountStore(fake.store);
+		const text = "cold input counted by Memory before generation";
+		const expected = countTokens("an unrelated persisted count", "gpt-4o");
+		const known = fake.puts[0]!;
+		fake.rows.set(`${known.tokenizer}::${known.textHash}`, expected);
+		resetTokenCountLayerForTests();
+		const [cached, cold] = await runWithReadOnlyTokenCounts(async () => {
+			await Promise.resolve();
+			return [countTokens("an unrelated persisted count", "gpt-4o"), countTokens(text, "gpt-4o")];
+		});
+		expect(cached).toBe(expected);
+		expect(getTokenCountLayerStatsForTests().storeReadHits).toBe(1);
+		expect(cold).toBeGreaterThan(0);
+		expect(fake.puts).toHaveLength(1);
+		expect(countTokens(text, "gpt-4o")).toBe(cold);
+		expect(fake.puts).toHaveLength(2);
+	});
+
 	test("a repeated text encodes once — the second count is a cache hit", () => {
 		const text = "the same text is never encoded twice in one process";
 		const first = countTokens(text, "gpt-4o");

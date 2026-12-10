@@ -1,8 +1,8 @@
-import { activateProviderProfile, addFavoriteProviderModel, deleteProviderProfile, fetchModelsByEndpoint, fetchProviderProfile, fetchProviderProfileModels, getCoauthorConnectionSettings, getProviderModelSettings, listFavoriteProviderModels, listProviderModelSettings, listProviderProfiles, removeFavoriteProviderModel, saveProviderProfile, testProfileChat, testProviderChat, testProviderDraft, testProviderProfile, updateProviderProfile, upsertCoauthorConnectionSettings, upsertProviderModelSettings, reorderProviderProfiles, reorderCoauthorProviderProfiles } from "../../api/provider-api.js";
+import { activateProviderProfile, addFavoriteProviderModel, deleteProviderProfile, fetchModelsByEndpoint, fetchProviderProfile, fetchProviderProfileModels, getCoauthorConnectionSettings, getProviderModelSettings, listFavoriteProviderModels, listProviderModelSettings, listProviderProfiles, lookupOpenRouterEndpoints, removeFavoriteProviderModel, saveProviderProfile, setOpenRouterWarmingIntent, testProfileChat, testProviderChat, testProviderDraft, testProviderProfile, updateProviderProfile, upsertCoauthorConnectionSettings, upsertProviderModelSettings, reorderProviderProfiles, reorderCoauthorProviderProfiles } from "../../api/provider-api.js";
 import type { CoauthorConnectionSettingsRecord, FavoriteProviderModelRecord, ProviderModelSettingsRecord, ProviderProfileRecord, TestChatResponse } from "../../api/types.js";
-import type { CoauthorTransport, ModelFavoriteScope, ModelSettingsOverlay, ProviderProbeResponse, ProviderProxyMode } from "@vibe-tavern/domain";
-import type { UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
-import { useProviderDataStore } from "../provider-data-store.js";
+import type { CoauthorTransport, ModelFavoriteScope, ModelSettingsOverlay, OpenRouterModelPreferences, ProviderProbeResponse, ProviderProxyMode } from "@vibe-tavern/domain";
+import type { OpenRouterEndpointsLookup, UpsertCoauthorConnectionSettingsValue } from "@vibe-tavern/api-contracts";
+import { useProviderDataStore, type OpenRouterEndpointsEntry } from "../provider-data-store.js";
 import { getProviderOAuthStatus } from "../../api/provider-api.js";
 
 // ---------------------------------------------------------------------------
@@ -25,8 +25,29 @@ export async function refreshProviderOAuthStatusAction(signal?: AbortSignal): Pr
   }
 }
 
+let profilesMutationEpoch = 0;
+
+function mergeUpdatedProfileInStore(updated: ProviderProfileRecord): void {
+  useProviderDataStore.setState((state) => {
+    if (!state.profiles.some((candidate) => candidate.id === updated.id)) return state;
+    return {
+      profiles: state.profiles.map((candidate) => {
+        if (candidate.id !== updated.id) return candidate;
+        return {
+          ...updated,
+          ...(updated.cachedModels === undefined && candidate.cachedModels !== undefined
+            ? { cachedModels: candidate.cachedModels }
+            : {}),
+        };
+      }),
+    };
+  });
+}
+
 export async function loadProviderProfilesAction(): Promise<void> {
+  const epoch = profilesMutationEpoch;
   const profiles = await listProviderProfiles();
+  if (profilesMutationEpoch !== epoch) return;
   useProviderDataStore.getState().setProfiles(profiles);
 }
 
@@ -112,6 +133,8 @@ export async function saveProviderProfileAction(
   input: Parameters<typeof saveProviderProfile>[0]
 ): Promise<ProviderProfileRecord> {
   const result = await saveProviderProfile(input);
+  profilesMutationEpoch++;
+  mergeUpdatedProfileInStore(result);
   void loadProviderProfilesAction();
   return result;
 }
@@ -121,17 +144,53 @@ export async function updateProviderProfileAction(
   patch: Parameters<typeof updateProviderProfile>[1]
 ): Promise<ProviderProfileRecord> {
   const result = await updateProviderProfile(id, patch);
+  profilesMutationEpoch++;
+  mergeUpdatedProfileInStore(result);
   void loadProviderProfilesAction();
   return result;
 }
 
+/** Save only dirty OpenRouter model preferences and project the confirmed profile record immediately. */
+export async function saveOpenRouterModelPreferencesAction(
+  profileId: string,
+  openRouterModelPreferences: OpenRouterModelPreferences,
+): Promise<ProviderProfileRecord> {
+  if (Object.keys(openRouterModelPreferences).length === 0) {
+    const existing = useProviderDataStore.getState().profiles.find((candidate) => candidate.id === profileId);
+    if (!existing) throw new Error(`Provider profile '${profileId}' was not found.`);
+    return existing;
+  }
+  const updated = await updateProviderProfile(profileId, { openRouterModelPreferences });
+  profilesMutationEpoch++;
+  mergeUpdatedProfileInStore(updated);
+  return updated;
+}
+
+/**
+ * Flip one model's warming switch through the explicit warming-intent
+ * endpoint — the ONLY writer of `warmingEnabled` (ORR-63). Projects the
+ * confirmed profile record immediately, like the generic preference saver.
+ */
+export async function saveOpenRouterWarmingIntentAction(
+  profileId: string,
+  model: string,
+  warmingEnabled: boolean,
+): Promise<ProviderProfileRecord> {
+  const updated = await setOpenRouterWarmingIntent(profileId, model, warmingEnabled);
+  profilesMutationEpoch++;
+  mergeUpdatedProfileInStore(updated);
+  return updated;
+}
+
 export async function deleteProviderProfileAction(id: string): Promise<void> {
   await deleteProviderProfile(id);
+  profilesMutationEpoch++;
   void loadProviderProfilesAction();
 }
 
 export async function reorderProviderProfilesAction(updates: Array<{ id: string; sortOrder: number }>): Promise<void> {
   await reorderProviderProfiles(updates);
+  profilesMutationEpoch++;
   void loadProviderProfilesAction();
 }
 
@@ -153,6 +212,7 @@ export async function reorderCoauthorProviderProfilesAction(updates: Array<{ id:
 
 export async function activateProviderProfileAction(id: string): Promise<void> {
   await activateProviderProfile(id);
+  profilesMutationEpoch++;
   void loadProviderProfilesAction();
 }
 
@@ -275,6 +335,71 @@ export async function testProviderChatAction(
   proxyId?: string | null,
 ): Promise<TestChatResponse> {
   return await testProviderChat(baseUrl, apiKey, model, providerType, proxyMode, proxyId);
+}
+
+const openRouterEndpointReads = new Map<string, symbol>();
+
+/**
+ * Look up OpenRouter endpoints for a model under an explicit request key
+ * (profile/draft endpoint, model, and proxy revision), dropping aborted or
+ * out-of-order responses while retaining last-good snapshots across errors.
+ */
+export async function lookupOpenRouterEndpointsAction(input: {
+  requestKey: string;
+  lookup: OpenRouterEndpointsLookup;
+  signal?: AbortSignal;
+  readEndpoints?: typeof lookupOpenRouterEndpoints;
+}): Promise<OpenRouterEndpointsEntry | null> {
+  if (input.signal?.aborted) return null;
+  const previous = useProviderDataStore.getState().openRouterEndpointsByKey[input.requestKey];
+  const ticket = Symbol();
+  openRouterEndpointReads.set(input.requestKey, ticket);
+  useProviderDataStore.getState().setOpenRouterEndpoints(input.requestKey, {
+    pending: true,
+    snapshot: previous?.snapshot ?? null,
+    error: previous?.error ?? null,
+  });
+  try {
+    const status = await (input.readEndpoints ?? lookupOpenRouterEndpoints)(input.lookup, input.signal);
+    if (input.signal?.aborted || openRouterEndpointReads.get(input.requestKey) !== ticket) {
+      return null;
+    }
+    const currentSnapshot = useProviderDataStore.getState().openRouterEndpointsByKey[input.requestKey]?.snapshot
+      ?? previous?.snapshot
+      ?? null;
+    const modelMatches = !status.snapshot || status.snapshot.catalog.modelId === input.lookup.modelId;
+    const nextEntry: OpenRouterEndpointsEntry = modelMatches
+      ? {
+          pending: status.loading,
+          snapshot: status.snapshot ?? (status.loading || status.error !== null ? currentSnapshot : null),
+          error: status.error,
+        }
+      : {
+          pending: false,
+          snapshot: currentSnapshot,
+          error: "invalid-catalog",
+        };
+    useProviderDataStore.getState().setOpenRouterEndpoints(input.requestKey, nextEntry);
+    return nextEntry;
+  } catch {
+    if (input.signal?.aborted || openRouterEndpointReads.get(input.requestKey) !== ticket) {
+      return null;
+    }
+    const currentSnapshot = useProviderDataStore.getState().openRouterEndpointsByKey[input.requestKey]?.snapshot
+      ?? previous?.snapshot
+      ?? null;
+    const failedEntry: OpenRouterEndpointsEntry = {
+      pending: false,
+      snapshot: currentSnapshot,
+      error: "request-failed",
+    };
+    useProviderDataStore.getState().setOpenRouterEndpoints(input.requestKey, failedEntry);
+    return failedEntry;
+  } finally {
+    if (openRouterEndpointReads.get(input.requestKey) === ticket) {
+      openRouterEndpointReads.delete(input.requestKey);
+    }
+  }
 }
 
 export async function fetchModelsByEndpointAction(

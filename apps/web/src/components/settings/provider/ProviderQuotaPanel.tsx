@@ -137,7 +137,12 @@ export function ProviderQuotaPanel({ providerProfileId }: ProviderQuotaPanelProp
             room for the flyout, so this disclosure is where quota becomes
             viewable — the same shared body the flyout renders. */}
         <div className="mb-3 rounded-lg border border-border2 bg-s2 px-4 py-3">
-          <QuotaSummaryRows snapshot={entry.snapshot} lastError={entry.lastError} now={openedAt} />
+          <QuotaSummaryRows
+            snapshot={entry.snapshot}
+            lastError={entry.lastError}
+            now={openedAt}
+            openRouterFreeAttempts={entry.openRouterFreeAttempts}
+          />
         </div>
 
         {windowed && (

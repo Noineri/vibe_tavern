@@ -133,6 +133,35 @@ describe("MAE-53 variant jump browser — > 6 gate (unchanged)", () => {
 });
 
 describe("MAE-53 desktop Popover — row select jumps; star toggle is independent", () => {
+  test("wraps full labels beside the stars in one thin viewport", async () => {
+    const model = "route-with-a-long-model-name-and-a-dated-preview-release";
+    const unbroken = "X".repeat(88);
+    const preset = "A long preset name that must remain fully visible in the variant browser";
+    const items = buildItems(14, { models: [model, unbroken], presets: [preset] });
+    const view = render(<VariantJump items={items} messageId={MESSAGE_ID_RAW} selectedVariantIndex={0}
+      variantCount={items.length} onSelect={NOOP} />);
+    await act(async () => { fireEvent.click(view.getByRole("button", { name: "Variant 1 of 14" })); });
+    const first = await waitForRowSelect(1);
+    const lane = first.closest('[data-scroll-area="thin"]');
+    expect(lane).not.toBeNull();
+    const dialog = view.getByRole("dialog");
+    const viewport = first.closest("[data-scroll-viewport]");
+    expect(dialog.querySelectorAll("[data-scroll-viewport]")).toHaveLength(1);
+    expect(dialog.querySelector("[data-scroll-viewport]")).toBe(viewport);
+    expect(viewport?.querySelector('[data-testid="variant-select-14"]')).toBe(await waitForRowSelect(14));
+    const modelText = view.getByText(model, { exact: true });
+    const presetText = view.getByText(`· ${preset}`, { exact: true });
+    const label = modelText.parentElement;
+    expect(label).toBe(presetText.parentElement);
+    expect(label?.classList.contains("min-w-0")).toBe(true);
+    expect(label?.classList.contains("[overflow-wrap:anywhere]")).toBe(true);
+    expect(presetText.classList.contains("truncate")).toBe(false);
+    expect(view.getByText(unbroken, { exact: true }).textContent).toBe(unbroken);
+    const star = await waitForStarButton(1);
+    expect(star.parentElement).toBe(first.parentElement);
+    expect(first.contains(star)).toBe(false);
+  });
+
   test("row click fires onSelect(index) and closes the popover", async () => {
     const items = buildItems(7);
     const onSelect = mock();
