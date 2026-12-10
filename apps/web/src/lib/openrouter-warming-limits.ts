@@ -18,6 +18,11 @@ export const WARMING_DEFAULT_LIMIT_MINUTES = "30";
 
 const WHOLE_MINUTES_PATTERN = /^[1-9][0-9]*$/;
 
+/** Client mirror of the server's bounded whole-attempts rule. */
+export function isValidWarmingLimitAttempts(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= 99;
+}
+
 /** Client mirror of the server's positive whole-minutes rule. */
 export function isValidWarmingLimitMinutes(value: string): boolean {
   return WHOLE_MINUTES_PATTERN.test(value);

@@ -185,12 +185,24 @@ describe("ChatQuotaWarmingToggle", () => {
     expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("false");
   });
 
-  test("ORR-67: the quota row shares the settled no-live-dispatch hint", async () => {
+  test("invalid saved attempt limit prevents the quick toggle from enabling", async () => {
+    const profile = eligibleProfile();
+    profile.openRouterModelPreferences!.model = { ...profile.openRouterModelPreferences!.model, warmingEnabled: false, warmingLimitAttempts: 100 };
+    seedStores(profile);
+    const desktop = renderDesktop();
+    fireEvent.click(desktop.getByRole("button"));
+    const toggle = await desktop.findByRole("switch", { name: "quota_chat_warming" });
+    fireEvent.click(toggle);
+    expect(setWarmingIntentApi.mock.calls).toEqual([]);
+    expect(desktop.getByText("quota_chat_warming_needs_limits")).toBeTruthy();
+  });
+
+  test("ORR-68: the quota row shares the paid-warming hint", async () => {
     seedStores(eligibleProfile());
     const desktop = renderDesktop();
     fireEvent.click(desktop.getByRole("button"));
     await desktop.findByRole("switch", { name: "quota_chat_warming" });
-    expect(desktop.getByText(/does not send warming requests/)).toBeTruthy();
+    expect(desktop.getByText("Warming uses a paid request before cache expiry.")).toBeTruthy();
   });
 
   test("a failed save reports honestly with the switch unmoved", async () => {

@@ -341,9 +341,27 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0.10");
     expect((view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement).value).toBe("30");
+    expect((view.getByTestId("openrouter-warming-attempts-input") as HTMLInputElement).value).toBe("3");
     const section = view.getByTestId("openrouter-cache-section");
     expect(section.textContent).toContain(en.openrouter_warming_enabled_hint);
     expect(section.textContent).toContain(en.openrouter_warming_window_hint);
+  });
+
+  test("rejects an invalid saved attempt limit when enabling", () => {
+    const view = renderWarming({ preference: { routeTag: "anthropic", warmingLimitAttempts: 100 } });
+    expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).hasAttribute("disabled")).toBe(true);
+    expect(view.getByTestId("openrouter-cache-section").textContent).toContain(en.openrouter_warming_invalid_attempts);
+  });
+
+  test("invalid attempt drafts show danger and prevent enabling", () => {
+    const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
+    const view = renderWarming({}, { onSaveCache: (patch) => { seen.cache.push(patch); }, onSaveWarming: (enabled) => { seen.warming.push(enabled); } });
+    const attempts = view.getByTestId("openrouter-warming-attempts-input");
+    fireEvent.change(attempts, { target: { value: "1.5" } });
+    fireEvent.blur(attempts);
+    expect(view.getByText(en.openrouter_warming_invalid_attempts)).toBeTruthy();
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    expect(seen).toEqual({ cache: [], warming: [] });
   });
 
   test("keeps the toggle disabled until both limits are valid positive values", () => {
@@ -372,7 +390,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
   test("sends the toggle through the warming intent, never the generic patch", async () => {
     const seen: { cache: unknown[]; warming: unknown[] } = { cache: [], warming: [] };
     const view = renderWarming(
-      { preference: { routeTag: "anthropic", warmingLimitUsd: "0.10", warmingLimitMinutes: "30" } },
+      { preference: { routeTag: "anthropic", warmingLimitUsd: "0.10", warmingLimitMinutes: "30", warmingLimitAttempts: 3 } },
       {
         onSaveCache: (patch) => { seen.cache.push(patch); },
         onSaveWarming: (enabled) => { seen.warming.push(enabled); },
@@ -393,7 +411,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     fireEvent.change(usd, { target: { value: "0,50" } });
     fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
     await waitFor(() => expect(seen.warming).toEqual([true]));
-    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.50", warmingLimitMinutes: "30" }]);
+    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.50", warmingLimitMinutes: "30", warmingLimitAttempts: 3 }]);
   });
 
   test("turning OFF always saves through the intent, even with invalid limits", () => {
@@ -444,12 +462,11 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0,10");
   });
 
-  test("ORR-67: the shared hint states this build saves the preference but sends no warming requests", async () => {
+  test("ORR-68: the shared hint describes paid warming in both locales", async () => {
     const view = renderWarming();
     openDisclosure(view, en.openrouter_cache_title);
     const section = view.getByTestId("openrouter-cache-section");
-    expect(section.textContent).toContain("You can save this setting, but this build does not send warming requests.");
-    expect(section.textContent).toContain("warming uses a paid request before cache expiry");
+    expect(section.textContent).toContain("Warming uses a paid request before cache expiry.");
     await i18next.changeLanguage("ru");
     view.unmount();
     const ruView = render(
@@ -462,7 +479,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
       </LocaleProvider>,
     );
     openDisclosure(ruView, ru.openrouter_cache_title);
-    expect(ruView.getByTestId("openrouter-cache-section").textContent).toContain(ru.openrouter_warming_enabled_hint);
+    expect(ruView.getByTestId("openrouter-cache-section").textContent).toContain("Прогрев отправляет платный запрос перед истечением кэша.");
   });
 });
 
@@ -797,7 +814,10 @@ describe("ProviderModal cache seam (network boundary)", () => {
     fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
     await waitFor(() => expect(intentCalls).toHaveLength(1));
     expect(intentCalls[0]).toEqual({ model: "google/gemini-2.5-pro", warmingEnabled: true });
-    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls).toHaveLength(2);
+    expect(patchCalls[1]).toEqual({ openRouterModelPreferences: { "google/gemini-2.5-pro": {
+      routeTag: "google-ai-studio", warmingLimitUsd: "0.25", warmingLimitMinutes: "30", warmingLimitAttempts: 3,
+    } } });
     await waitFor(() => expect(
       view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked"),
     ).toBe("true"));

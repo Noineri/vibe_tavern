@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import { openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { OPENROUTER_WARMING_DEFAULT_ATTEMPTS, openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { formatChatQuotaCharge } from "../../../hooks/chat-quota-model.js";
 import { useT, type TFunc } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
@@ -8,6 +8,7 @@ import {
   WARMING_DEFAULT_LIMIT_MINUTES,
   WARMING_DEFAULT_LIMIT_USD,
   formatWarmingUsdForLocale,
+  isValidWarmingLimitAttempts,
   isValidWarmingLimitMinutes,
   parseLocalizedWarmingUsd,
 } from "../../../lib/openrouter-warming-limits.js";
@@ -99,6 +100,7 @@ export function OpenRouterCacheSection({
   const [open, setOpen] = useState(false);
   const usdId = useId();
   const minutesId = useId();
+  const attemptsId = useId();
 
   const policy = selectedEndpoint(routes)?.cachePolicy;
   const explicit = policy?.kind === "explicit" ? policy : null;
@@ -126,17 +128,21 @@ export function OpenRouterCacheSection({
   const warmingEnabled = routes.preference?.warmingEnabled ?? false;
   const savedUsd = routes.preference?.warmingLimitUsd ?? WARMING_DEFAULT_LIMIT_USD;
   const savedMinutes = routes.preference?.warmingLimitMinutes ?? WARMING_DEFAULT_LIMIT_MINUTES;
+  const savedAttempts = routes.preference?.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS;
   const parsedMinutes = Number(savedMinutes);
   const minutesNumber = Number.isSafeInteger(parsedMinutes) && parsedMinutes >= 1 ? parsedMinutes : 30;
   const [usdText, setUsdText] = useState(() => formatWarmingUsdForLocale(savedUsd, locale));
   const [usdTouched, setUsdTouched] = useState(false);
+  const [attemptsDraft, setAttemptsDraft] = useState(savedAttempts);
   useEffect(() => {
     setUsdText(formatWarmingUsdForLocale(savedUsd, locale));
     setUsdTouched(false);
   }, [savedUsd, savedMinutes, locale, routes.selectedModelId]);
+  useEffect(() => { setAttemptsDraft(savedAttempts); }, [savedAttempts, routes.selectedModelId]);
   const usdValid = parseLocalizedWarmingUsd(usdText) !== null;
   const minutesValid = isValidWarmingLimitMinutes(savedMinutes);
-  const limitsValid = usdValid && minutesValid;
+  const attemptsValid = isValidWarmingLimitAttempts(attemptsDraft);
+  const limitsValid = usdValid && minutesValid && attemptsValid;
   // Turning OFF must always work — even with invalid drafts. Turning ON
   // requires both limits valid, and commits an uncommitted USD draft first
   // so the switch can never enable warming with no saved limits.
@@ -158,13 +164,13 @@ export function OpenRouterCacheSection({
     const canonicalUsd = parseLocalizedWarmingUsd(usdText);
     if (canonicalUsd === null) return;
     const canonicalMinutes = String(minutesNumber);
-    if (canonicalUsd === savedUsd && canonicalMinutes === savedMinutes) {
+    if (canonicalUsd === savedUsd && canonicalMinutes === savedMinutes && attemptsDraft === savedAttempts && routes.preference?.warmingLimitAttempts != null) {
       onSaveWarming?.(true);
       return;
     }
     setUsdText(formatWarmingUsdForLocale(canonicalUsd, locale));
     void Promise.resolve(
-      onSaveCache({ warmingLimitUsd: canonicalUsd, warmingLimitMinutes: canonicalMinutes }),
+      onSaveCache({ warmingLimitUsd: canonicalUsd, warmingLimitMinutes: canonicalMinutes, warmingLimitAttempts: attemptsDraft }),
     ).then(() => onSaveWarming?.(true));
   };
 
@@ -293,6 +299,25 @@ export function OpenRouterCacheSection({
                   if (canonical !== savedMinutes) onSaveCache({ warmingLimitMinutes: canonical });
                 }}
               />
+            </div>
+            <div>
+              <label className={lblCls} htmlFor={attemptsId}>{t("openrouter_warming_limit_attempts")}</label>
+              <NumberInput
+                id={attemptsId}
+                value={attemptsDraft}
+                min={1}
+                max={99}
+                step={1}
+                hideControls
+                disabled={saving}
+                inputTestId="openrouter-warming-attempts-input"
+                ariaLabel={t("openrouter_warming_limit_attempts")}
+                onChange={(next) => {
+                  setAttemptsDraft(next);
+                  if (isValidWarmingLimitAttempts(next) && next !== savedAttempts) onSaveCache({ warmingLimitAttempts: next });
+                }}
+              />
+              {!attemptsValid && <p className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-danger">{t("openrouter_warming_invalid_attempts")}</p>}
             </div>
             <p className="font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
               {t("openrouter_warming_window_hint")}

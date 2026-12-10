@@ -1,7 +1,8 @@
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
+import { OPENROUTER_WARMING_DEFAULT_ATTEMPTS } from "@vibe-tavern/domain";
 import { useState } from "react";
 import { formatChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
-import { formatWarmingUsdForLocale, isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../../lib/openrouter-warming-limits.js";
+import { formatWarmingUsdForLocale, isValidWarmingLimitAttempts, isValidWarmingLimitMinutes, parseLocalizedWarmingUsd } from "../../lib/openrouter-warming-limits.js";
 import { saveOpenRouterWarmingIntentAction } from "../../stores/api-actions/provider-actions.js";
 import { cacheCountdown, isCacheEstimateForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate } from "../../hooks/use-cache-expiry.js";
 import { useT } from "../../i18n/context.js";
@@ -117,7 +118,8 @@ export function ChatQuotaWarmingToggle({ providerProfileId, model }: { providerP
   const savedUsd = preference?.warmingLimitUsd ?? "";
   const savedMinutes = preference?.warmingLimitMinutes ?? "";
   const canonicalUsd = parseLocalizedWarmingUsd(savedUsd);
-  const limitsValid = canonicalUsd !== null && isValidWarmingLimitMinutes(savedMinutes);
+  const limitsValid = canonicalUsd !== null && isValidWarmingLimitMinutes(savedMinutes)
+    && isValidWarmingLimitAttempts(preference?.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS);
   const routeEligible = (preference?.routeTag?.trim() ?? "") !== "";
   const canEnable = limitsValid && routeEligible;
 
