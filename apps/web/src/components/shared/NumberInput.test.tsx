@@ -131,4 +131,48 @@ describe("NumberInput", () => {
 		expect(onBlur).toHaveBeenCalledTimes(1);
 		expect(onBlur.mock.calls[0]![0].relatedTarget).toBe(next);
 	});
+
+	it("commits an intentionally empty nullable draft once on Enter and reflects saved values", () => {
+		const onChange = mock();
+		const { container, rerender } = render(<NumberInput nullable value={3} min={1} max={99} onChange={onChange} />);
+		const field = textbox(container);
+		act(() => field.focus());
+		fireEvent.change(field, { target: { value: "" } });
+		fireEvent.keyDown(field, { key: "Enter" });
+		expect(onChange).toHaveBeenCalledTimes(1);
+		expect(onChange).toHaveBeenLastCalledWith(null);
+		rerender(<NumberInput nullable value={null} min={1} max={99} onChange={onChange} />);
+		expect(field.value).toBe("");
+		fireEvent.blur(field);
+		expect(onChange).toHaveBeenCalledTimes(1);
+	});
+
+	it("rejects incomplete or invalid nullable counts rather than saving a prefix or clearing the cap", () => {
+		const onChange = mock();
+		const { container } = render(<NumberInput nullable value={7} min={1} max={99} onChange={onChange} />);
+		const field = textbox(container);
+		for (const value of ["-", "1.", "2e", "3oops", "3.5", "100", "0", " "]) {
+			fireEvent.change(field, { target: { value } });
+			fireEvent.blur(field);
+			expect(field.value).toBe("7");
+		}
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it("steps upward from a blank nullable value without changing the required mode", () => {
+		const onChange = mock();
+		const { container } = render(<NumberInput nullable value={null} min={1} max={99} onChange={onChange} />);
+		const field = textbox(container);
+		expect(field.value).toBe("");
+		fireEvent.keyDown(field, { key: "ArrowDown" });
+		expect(onChange).not.toHaveBeenCalled();
+		fireEvent.keyDown(field, { key: "ArrowUp" });
+		expect(onChange).toHaveBeenLastCalledWith(1);
+		const required = render(<NumberInput value={3} onChange={onChange} />);
+		const requiredField = textbox(required.container);
+		fireEvent.change(requiredField, { target: { value: "" } });
+		fireEvent.blur(requiredField);
+		expect(requiredField.value).toBe("3");
+		expect(onChange).toHaveBeenCalledTimes(1);
+	});
 });

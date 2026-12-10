@@ -580,6 +580,7 @@ JSON-array paste inserts every element at once in both modes.
 | Prop | Type | Description |
 |------|------|-------------|
 | `value` / `onChange` | `number` / `(val: number) => void` | Controlled value |
+| `nullable` | `true` | Opt into `number \| null` for both value and callback; a deliberately cleared field commits `null` on blur or Enter |
 | `min` / `max` / `step` | `number?` | Bounds and increment |
 | `hideControls` | `boolean?` | Hide the +/- stepper buttons (plain input) |
 | `onBlur` | `((event: FocusEvent<HTMLInputElement>) => void)?` | Fires after the blur commit; the event's `relatedTarget` shows where focus is going |
@@ -590,6 +591,8 @@ JSON-array paste inserts every element at once in both modes.
 | `className` / `inputClassName` | `string?` | Classes on wrapper / input (a conflicting base utility needs the `!` modifier) |
 
 Clamps to `[min, max]` and steps by `step`. Steppers disable at the bounds.
+In nullable mode, incomplete or out-of-range drafts restore the saved value instead of clamping a partial number or clearing it.
+An integer step requires whole values in this mode, and stepping up from blank starts at the configured minimum when present.
 
 ---
 
