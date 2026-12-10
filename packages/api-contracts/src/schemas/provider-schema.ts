@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isPositiveOpenRouterDecimal, COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
+import { isPositiveOpenRouterDecimal, isOpenRouterWarmingAttemptCap, isOpenRouterWarmingDuration, isOpenRouterWarmingInterval, normalizeOpenRouterMoney, resolveOpenRouterWarmingLimits, COAUTHOR_TRANSPORT, GENERATION_MODE, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, PHRASE_REP_PEN, PROVIDER_AUTH_KIND, THINKING_MODE, type OpenRouterModelPreference, type SamplerFieldId } from "@vibe-tavern/domain";
 import { providerAuthorizationSchema } from "./provider-oauth-schema.js";
 import { providerProxyModeSchema } from "./proxy-schema.js";
 import { generationFormatSchema as generationFormatSchemaRef } from "./prompt-preset-schema.js";
@@ -90,9 +90,10 @@ export const testProviderDraftSchema = z.object({
 });
 
 const positiveDecimalString = z.string().refine(isPositiveOpenRouterDecimal, "Must be positive");
-const positiveWholeMinutes = z.string().regex(/^[1-9][0-9]*$/);
+const positiveWholeMinutes = z.string().refine(isOpenRouterWarmingDuration);
+const warmingAttemptCap = z.number().refine(isOpenRouterWarmingAttemptCap).nullable();
 
-/** Sparse model edits; warming may only be enabled with both explicit limits. */
+/** Sparse model edits; ON requires a time window and valid canonical or legacy caps. */
 export const openRouterModelPreferenceSchema = z.object({
   routeTag: z.string().min(1).nullable().optional(),
   cache: z.object({
@@ -103,10 +104,12 @@ export const openRouterModelPreferenceSchema = z.object({
   warmingEnabled: z.boolean().optional(),
   warmingLimitUsd: positiveDecimalString.optional(),
   warmingLimitMinutes: positiveWholeMinutes.optional(),
-  warmingLimitAttempts: z.number().int().min(1).max(99).nullable().optional(),
+  warmingLimitAttempts: warmingAttemptCap.optional(),
+  warmingIntervalSeconds: z.number().refine(isOpenRouterWarmingInterval).optional(),
+  warmingCaps: z.object({ usd: positiveDecimalString.transform(normalizeOpenRouterMoney).nullable(), attempts: warmingAttemptCap }).strict().optional(),
 }).strict().refine(
-  (value) => value.warmingEnabled !== true || (value.warmingLimitUsd !== undefined && value.warmingLimitMinutes !== undefined),
-  { message: "Enabling warming requires spend and time limits" },
+  (value) => value.warmingEnabled !== true || resolveOpenRouterWarmingLimits(value) !== undefined,
+  { message: "Enabling warming requires a valid time window and caps" },
 ) satisfies z.ZodType<OpenRouterModelPreference>;
 
 export const openRouterModelPreferencesSchema = z.record(z.string().min(1), openRouterModelPreferenceSchema);

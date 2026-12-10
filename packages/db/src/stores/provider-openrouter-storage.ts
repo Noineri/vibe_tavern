@@ -1,5 +1,10 @@
 import {
   isPositiveOpenRouterDecimal,
+  isOpenRouterWarmingAttemptCap,
+  isOpenRouterWarmingDuration,
+  isOpenRouterWarmingInterval,
+  normalizeOpenRouterWarmingCaps,
+  resolveOpenRouterWarmingLimits,
   OPENROUTER_CACHE_TTL,
   PROVIDER_AUTH_KIND,
   type OpenRouterCacheTtl,
@@ -13,15 +18,10 @@ import type { AppDb } from '../db-connection.js';
 import { providerProfiles } from '../db-schema.js';
 import { authorizationColumns } from './provider-oauth-store.js';
 
-const POSITIVE_WHOLE_MINUTES_PATTERN = /^[1-9][0-9]*$/;
 const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isPositiveWholeMinutes(value: unknown): value is string {
-  return typeof value === 'string' && POSITIVE_WHOLE_MINUTES_PATTERN.test(value);
 }
 
 function isOpenRouterCacheTtl(value: unknown): value is OpenRouterCacheTtl {
@@ -47,26 +47,30 @@ function sanitizePreferenceEntry(raw: unknown): OpenRouterModelPreference | null
     entry.expiryWarningEnabled = raw.expiryWarningEnabled;
   }
 
-  if (isPositiveOpenRouterDecimal(raw.warmingLimitUsd)) {
+  // Never fall back to legacy limits if a canonical object was present, even if corrupted.
+  if (raw.warmingCaps !== undefined) {
+    const caps = normalizeOpenRouterWarmingCaps(raw.warmingCaps);
+    if (caps) entry.warmingCaps = caps;
+  } else if (isPositiveOpenRouterDecimal(raw.warmingLimitUsd)) {
     entry.warmingLimitUsd = raw.warmingLimitUsd;
   }
 
-  if (isPositiveWholeMinutes(raw.warmingLimitMinutes)) {
+  const validLegacyAttempts = raw.warmingLimitAttempts == null || isOpenRouterWarmingAttemptCap(raw.warmingLimitAttempts);
+  if ((raw.warmingCaps !== undefined || validLegacyAttempts)
+    && (raw.warmingIntervalSeconds === undefined || isOpenRouterWarmingInterval(raw.warmingIntervalSeconds)) && isOpenRouterWarmingDuration(raw.warmingLimitMinutes)) {
     entry.warmingLimitMinutes = raw.warmingLimitMinutes;
   }
 
-  if (raw.warmingLimitAttempts === null || typeof raw.warmingLimitAttempts === 'number') {
+  if (isOpenRouterWarmingInterval(raw.warmingIntervalSeconds)) entry.warmingIntervalSeconds = raw.warmingIntervalSeconds;
+
+  if (raw.warmingCaps === undefined && (raw.warmingLimitAttempts === null || isOpenRouterWarmingAttemptCap(raw.warmingLimitAttempts))) {
     entry.warmingLimitAttempts = raw.warmingLimitAttempts;
   }
-  const validAttempts = raw.warmingLimitAttempts == null || (typeof raw.warmingLimitAttempts === 'number'
-    && Number.isInteger(raw.warmingLimitAttempts) && raw.warmingLimitAttempts >= 1 && raw.warmingLimitAttempts <= 99);
-
   if (raw.warmingEnabled === false) {
     entry.warmingEnabled = false;
   } else if (
     raw.warmingEnabled === true &&
-    entry.warmingLimitUsd !== undefined &&
-    entry.warmingLimitMinutes !== undefined && validAttempts
+    resolveOpenRouterWarmingLimits(raw) !== undefined
   ) {
     // Corrupted or incomplete rows must never leave autonomous paid warming enabled.
     entry.warmingEnabled = true;

@@ -299,6 +299,19 @@ describe("OpenRouter model preferences", () => {
     }
   });
 
+  it("accepts explicit blank and independent canonical caps only with a valid saved duration for ON", () => {
+    for (const usd of [null, "0.01"]) for (const attempts of [null, 8]) {
+      const model = { warmingEnabled: true, warmingLimitMinutes: "30", warmingIntervalSeconds: 420, warmingCaps: { usd, attempts } };
+      expect(openRouterModelPreferencesSchema.parse({ model })).toEqual({ model });
+    }
+    expect(openRouterModelPreferencesSchema.parse({ model: { warmingCaps: { usd: "0.100", attempts: null } } })).toEqual({ model: { warmingCaps: { usd: "0.1", attempts: null } } });
+    for (const patch of [
+      { warmingIntervalSeconds: 0 }, { warmingIntervalSeconds: 1.5 }, { warmingIntervalSeconds: "270" },
+      { warmingCaps: null }, { warmingCaps: { usd: null } }, { warmingCaps: { usd: "", attempts: null } },
+      { warmingCaps: { usd: "1", attempts: 100 } }, { warmingEnabled: true, warmingCaps: { usd: null, attempts: null } },
+    ]) expectReject(openRouterModelPreferencesSchema.safeParse({ model: patch }));
+  });
+
   it("does not add preferences to the sampler clipboard", () => {
     expect(samplerPresetPayloadSchema.parse({ temperature: 0.7, openRouterModelPreferences: { model: { warmingEnabled: false } } })).toEqual({ temperature: 0.7 });
   });

@@ -149,7 +149,7 @@ function openRouterBindingChangedModels(
 
 /**
  * ORR-64: profile-level binding facts whose change must abort a live warm
- * episode. A limit-only (`warmingLimitUsd`/`warmingLimitMinutes`) or cosmetic
+ * episode. A limit-only, cadence-only, or cosmetic
  * save keeps the episode and its running spending window — receipts are never
  * discarded. Binding facts are the route identity (endpoint, preset,
  * generation mode), the credential/model binding (key, default model, auth),
@@ -221,8 +221,10 @@ function mergeOpenRouterPreferences(current: ProviderProfile | null, input: Open
   // Only an explicit warming intent can change this field.
   const entries = Object.fromEntries(Object.entries(parsed.data).map(([model, entry]) => {
     const { warmingEnabled: _ignored, ...rest } = entry;
-    const saved = current?.openRouterModelPreferences?.[model]?.warmingEnabled;
-    return [model, { ...rest, ...(saved !== undefined ? { warmingEnabled: saved } : {}) }];
+    const saved = current?.openRouterModelPreferences?.[model];
+    // An explicitly empty entry resets the model; sparse fields (e.g. cadence) do not.
+    const merged = Object.keys(entry).length ? { ...saved, ...rest } : {};
+    return [model, { ...merged, ...(saved?.warmingEnabled !== undefined ? { warmingEnabled: saved.warmingEnabled } : {}) }];
   }));
   return { ...current?.openRouterModelPreferences, ...entries };
 }
@@ -476,7 +478,7 @@ export function createProviderProfileService(providers: ProviderStore, proxies: 
         const { model, warmingEnabled } = openRouterWarmingIntent;
         const entry = { ...(preferences ?? existing.openRouterModelPreferences)?.[model], warmingEnabled };
         const checked = openRouterModelPreferencesSchema.safeParse({ [model]: entry });
-        if (!checked.success || !model) throw validation("Invalid OpenRouter warming intent.");
+        if (!checked.success || !model || (warmingEnabled && !entry.routeTag)) throw validation("Invalid OpenRouter warming intent.");
         // Validate the effective route only: the generic merge result is discarded because it strips warmingEnabled.
         mergeOpenRouterPreferences(existing, checked.data, route);
         preferences = { ...existing.openRouterModelPreferences, ...preferences, [model]: entry };

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHATGPT_PLAN_ENDPOINT, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, type OpenRouterModelPreferences } from "@vibe-tavern/domain";
+import { CHATGPT_PLAN_ENDPOINT, MODEL_FAVORITE_SCOPE, OPENROUTER_CACHE_TTL, resolveOpenRouterWarmingLimits, type OpenRouterModelPreferences } from "@vibe-tavern/domain";
 import { createDb } from "../src/db-connection.js";
 import { ProviderStore } from "../src/stores/provider-store.js";
 import type { StoreClock, StoreIdGenerator } from "../src/persistence.js";
@@ -210,6 +210,32 @@ describe("ProviderStore OpenRouter preferences and key revision (ORR-12)", () =>
         warmingLimitMinutes: "45",
       },
     });
+  });
+
+  test("canonical clears and legacy count defaults survive storage without enabling corrupt settings", async () => {
+    const db = await createDb(":memory:");
+    const store = makeStore(db);
+    const armed = { routeTag: "anthropic", warmingEnabled: true, warmingLimitMinutes: "30" };
+    const legacy = { ...armed, warmingLimitUsd: "0.10" };
+    const created = await store.create(makeCreateProviderData({ openRouterModelPreferences: {
+      legacy, counted: { ...legacy, warmingLimitAttempts: 7 }, legacyNull: { ...legacy, warmingLimitAttempts: null },
+      canonical: { ...legacy, warmingLimitAttempts: 7, warmingCaps: { usd: null, attempts: null }, warmingIntervalSeconds: 420 },
+    } }));
+    const saved = (await store.getById(created.id))?.openRouterModelPreferences;
+    expect(resolveOpenRouterWarmingLimits(saved?.legacy)).toEqual({ intervalSeconds: 270, minutes: "30", caps: { usd: "0.1", attempts: 3 } });
+    expect(resolveOpenRouterWarmingLimits(saved?.legacyNull)?.caps.attempts).toBe(3);
+    expect(resolveOpenRouterWarmingLimits(saved?.counted)?.caps.attempts).toBe(7);
+    expect(saved?.canonical).not.toHaveProperty("warmingLimitUsd");
+    expect(saved?.canonical).not.toHaveProperty("warmingLimitAttempts");
+    expect(saved?.canonical?.warmingEnabled).toBe(true);
+    expect(resolveOpenRouterWarmingLimits(saved?.canonical)).toEqual({ intervalSeconds: 420, minutes: "30", caps: { usd: null, attempts: null } });
+
+    for (const bad of [{ warmingCaps: { usd: "", attempts: null } }, { warmingIntervalSeconds: 0 }, { warmingLimitAttempts: 100 }]) {
+      db.$client.run("UPDATE provider_profiles SET openrouter_model_preferences_json = ? WHERE id = ?", [JSON.stringify({ model: { ...legacy, ...bad } }), created.id]);
+      const read = (await store.getById(created.id))?.openRouterModelPreferences?.model;
+      expect(read?.warmingEnabled).not.toBe(true);
+      expect(resolveOpenRouterWarmingLimits(read)).toBeUndefined();
+    }
   });
 
   test("rotates keyRevision only on real credential changes and ignores spoofed revisions", async () => {

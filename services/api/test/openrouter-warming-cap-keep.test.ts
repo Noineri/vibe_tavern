@@ -47,7 +47,7 @@ async function setup() {
   expect(created.status).toBe(200);
   const profile = profileSchema.parse(await created.json());
   const path = `/api/providers/${profile.id}`;
-  return { path, send, revoked };
+  return { path, send, revoked, read: () => stores.providers.getById(profile.id) };
 }
 
 test("a limit-only save keeps the warm episode alive", async () => {
@@ -103,4 +103,23 @@ test("an explicit warming OFF intent still revokes", async () => {
   expect(response.status).toBe(200);
   expect(revoked).toHaveLength(1);
   expect(revoked[0]?.model).toBe("model");
+});
+
+test("cadence and cap patches keep other saved fields, models and explicit OFF intent", async () => {
+  const { path, send, revoked, read } = await setup();
+  const intent = (warmingEnabled: boolean) => send("PATCH", `${path}/openrouter-warming`, { model: "model", warmingEnabled });
+  const patch = (openRouterModelPreferences: object) => send("PATCH", path, { openRouterModelPreferences });
+  expect((await intent(true)).status).toBe(200);
+  revoked.length = 0;
+  expect((await patch({ model: { warmingIntervalSeconds: 420 }, other: { routeTag: "other" } })).status).toBe(200);
+  expect((await read())?.openRouterModelPreferences?.model).toMatchObject({ routeTag: "route", warmingEnabled: true, warmingLimitUsd: "0.10", warmingLimitMinutes: "30", warmingIntervalSeconds: 420 });
+  expect(revoked.map(({ model }) => model)).toEqual(["other"]);
+  expect((await patch({ model: { warmingCaps: { usd: "0.4", attempts: 8 } } })).status).toBe(200);
+  expect((await intent(false)).status).toBe(200);
+  expect((await patch({ model: { warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: 8 } } })).status).toBe(200);
+  const saved = (await read())?.openRouterModelPreferences;
+  expect(saved?.model).toMatchObject({ routeTag: "route", warmingEnabled: false, warmingLimitMinutes: "30", warmingIntervalSeconds: 420, warmingCaps: { usd: null, attempts: 8 } });
+  expect(saved?.other?.routeTag).toBe("other");
+  expect((await intent(true)).status).toBe(200);
+  expect((await read())?.openRouterModelPreferences?.model?.warmingEnabled).toBe(true);
 });

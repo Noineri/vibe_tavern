@@ -1,7 +1,9 @@
 import type { CoauthorTransport } from "./coauthor-transport-capabilities.js";
 import type { ProviderGenerationFormat } from "./generation-format.js";
+import { isPositiveOpenRouterDecimal, normalizeOpenRouterMoney } from "./openrouter-money.js";
 import type { ProviderAuthorization } from "./provider-auth.js";
 import type { PhraseRepPen, ThinkingMode } from "./sampler-params.js";
+import { isRecord } from "./is-record.js";
 
 /** Generation mode (LOCAL_SUPPORT_PLAN LS-2a): how the server talks to the
  *  provider backend for this profile's generations.
@@ -61,6 +63,12 @@ export type OpenRouterCacheTtl = typeof OPENROUTER_CACHE_TTL[keyof typeof OPENRO
 
 // Older saved preferences omit the count; their effective limit is the default.
 export const OPENROUTER_WARMING_DEFAULT_ATTEMPTS = 3;
+export const OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS = 270;
+
+export interface OpenRouterWarmingCaps {
+  usd: string | null;
+  attempts: number | null;
+}
 
 /** Absent fields leave OpenRouter behavior unchanged; null routeTag selects Auto. */
 export interface OpenRouterModelPreference {
@@ -71,6 +79,39 @@ export interface OpenRouterModelPreference {
   warmingLimitUsd?: string;
   warmingLimitMinutes?: string;
   warmingLimitAttempts?: number | null;
+  warmingIntervalSeconds?: number;
+  warmingCaps?: OpenRouterWarmingCaps;
+}
+
+export function isOpenRouterWarmingAttemptCap(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 99;
+}
+
+export function isOpenRouterWarmingInterval(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value * 1000) && Number.isInteger(value) && value > 0;
+}
+
+export function isOpenRouterWarmingDuration(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value) * 60_000);
+}
+
+/** A malformed cap is distinct from an explicitly unset cap. */
+export function normalizeOpenRouterWarmingCaps(value: unknown): OpenRouterWarmingCaps | undefined {
+  if (!isRecord(value) || Object.keys(value).length !== 2) return undefined;
+  const { usd, attempts } = value;
+  if ((usd !== null && !isPositiveOpenRouterDecimal(usd)) || (attempts !== null && !isOpenRouterWarmingAttemptCap(attempts))) return undefined;
+  return { usd: usd === null ? null : normalizeOpenRouterMoney(usd), attempts };
+}
+
+/** Single effective read for episode admission and the saved-settings surfaces. No consent is implied. */
+export function resolveOpenRouterWarmingLimits(value: unknown): { intervalSeconds: number; minutes: string; caps: OpenRouterWarmingCaps } | undefined {
+  if (!isRecord(value) || !isOpenRouterWarmingDuration(value.warmingLimitMinutes)) return undefined;
+  const intervalSeconds = value.warmingIntervalSeconds === undefined ? OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS : value.warmingIntervalSeconds;
+  if (!isOpenRouterWarmingInterval(intervalSeconds)) return undefined;
+  const caps = value.warmingCaps === undefined
+    ? normalizeOpenRouterWarmingCaps({ usd: value.warmingLimitUsd, attempts: value.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS })
+    : normalizeOpenRouterWarmingCaps(value.warmingCaps);
+  return caps ? { intervalSeconds, minutes: value.warmingLimitMinutes, caps } : undefined;
 }
 
 export type OpenRouterModelPreferences = Record<string, OpenRouterModelPreference>;
