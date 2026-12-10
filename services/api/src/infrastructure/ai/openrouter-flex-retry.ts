@@ -28,7 +28,7 @@ export function blocksFlexFallback(target: object): boolean {
   return outcome === "uncertain" || outcome === "capacity" || outcome === "accepted" || outcome === "other-response";
 }
 
-const FLEX_BUDGET_MS = 600_000;
+export const FLEX_BUDGET_MS = 600_000;
 
 export interface FlexRetryDependencies {
   now: () => number;

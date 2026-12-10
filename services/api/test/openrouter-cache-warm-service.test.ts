@@ -581,7 +581,7 @@ test("the real prepared wire captures only compatible text, with the original au
   expect(captured[0]?.settings).not.toHaveProperty("max_tokens");
 });
 
-test("a matching metered replay capture stays inert even with a visible lease", async () => {
+test("a replay capture without a settled generation stays inert even with a visible lease", async () => {
   const h = await setup();
   h.lease();
   const keyRevision = h.profile.keyRevision;
@@ -590,8 +590,8 @@ test("a matching metered replay capture stays inert even with a visible lease", 
     model: MODEL, sentAt: h.clock.now(), purpose: "chat", freeAttempt: false,
     warmCandidate: { replayIdentity: "replay", providerProfileId: h.profile.id, keyRevision, model: MODEL, routeTag: ROUTE, serviceTier: TIER,
       messagesBytes: PREFIX, settings: { model: MODEL } },
-  })({ sentAt: h.clock.now(), provider: "Anthropic", serviceTier: TIER, generationId: "replayable-foreground", cost: "0.01", inputTokens: 3000 }));
-  expect(h.meter.cacheReceipts(CHAT).find((row) => row.generationId === "replayable-foreground")).toMatchObject({ branchId: BRANCH, cacheEventAt: null, cost: "0.01" });
+  })({ sentAt: h.clock.now(), provider: "Anthropic", serviceTier: TIER, cost: "0.01", inputTokens: 3000 }));
+  expect(h.meter.cacheReceipts(CHAT).find((row) => row.cost === "0.01")).toMatchObject({ branchId: BRANCH, cacheEventAt: null, generationId: null });
   await h.keepVisible(0, 300_000);
   expect(h.refreshes).toEqual([]);
   expect(h.sends).toEqual([]);

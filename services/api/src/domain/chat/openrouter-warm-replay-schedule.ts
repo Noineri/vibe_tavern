@@ -1,0 +1,44 @@
+import { compareOpenRouterMoney, isRecord, resolveOpenRouterWarmingLimits, type OpenRouterWarmingCaps } from "@vibe-tavern/domain";
+import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
+import { isWarmCount } from "./openrouter-replay-admission.js";
+
+export type SavedWarmLimits = NonNullable<ReturnType<typeof resolveOpenRouterWarmingLimits>>;
+type EpisodeLimits = Pick<SavedWarmLimits, "minutes" | "caps">;
+
+/** Tightening is effective before dispatch; loosening never enlarges the original episode. */
+export function tightenWarmLimits(captured: EpisodeLimits, current: EpisodeLimits): EpisodeLimits {
+  const { usd, attempts } = captured.caps;
+  return {
+    minutes: Number(captured.minutes) <= Number(current.minutes) ? captured.minutes : current.minutes,
+    caps: {
+      usd: usd === null ? current.caps.usd : current.caps.usd === null || compareOpenRouterMoney(usd, current.caps.usd) <= 0 ? usd : current.caps.usd,
+      attempts: attempts === null ? current.caps.attempts : current.caps.attempts === null ? attempts : Math.min(attempts, current.caps.attempts),
+    },
+  };
+}
+
+export function warmCountReached(attempts: number, caps: OpenRouterWarmingCaps): boolean {
+  return caps.attempts !== null && attempts >= caps.attempts;
+}
+
+export function replayExpiresAt(completedAt: number, minutes: string): number {
+  return Math.min(Number.MAX_SAFE_INTEGER, completedAt + Number(minutes) * 60_000);
+}
+
+export function replayRequestBudget(now: number, completedAt: number, minutes: string): number {
+  return Math.max(0, Math.min(FLEX_BUDGET_MS, replayExpiresAt(completedAt, minutes) - now));
+}
+
+/** Receipt shape shared by both lanes; the sliding lane still excludes billable reasoning. */
+export function boundedWarmCompletion(value: unknown, outputBound: number, allowReasoning: boolean): boolean {
+  if (!isRecord(value) || value.error || !Array.isArray(value.choices) || value.choices.length !== 1 || !isRecord(value.choices[0]) || !isRecord(value.usage)) return false;
+  const { finish_reason, message } = value.choices[0];
+  const output = value.usage.completion_tokens;
+  const details = value.usage.completion_tokens_details;
+  if ((finish_reason !== "stop" && finish_reason !== "length") || !isRecord(message) || message.role !== "assistant"
+    || message.tool_calls || message.function_call || !isWarmCount(output) || output > outputBound) return false;
+  if (details != null && !isRecord(details)) return false;
+  const reasoning = details?.reasoning_tokens;
+  return allowReasoning ? reasoning == null || (isWarmCount(reasoning) && reasoning <= output)
+    : !message.reasoning && !message.reasoning_details && (reasoning == null || reasoning === 0);
+}

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { COAUTHOR_TRANSPORT, OPENROUTER_WARMING_DEFAULT_ATTEMPTS, isRecord } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, isRecord, resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
 import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
 import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-routing.js";
@@ -31,7 +31,8 @@ function completionBody(body: string): Record<string, unknown> | null {
 function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<string, unknown>, messages: unknown[], boundary: number,
   prefixIdentity: string, wire: OpenRouterPinWire): OpenRouterPreparedWarmCandidate | undefined {
   const preference = input.profile.openRouterModelPreferences?.[input.model];
-  if (!preference?.warmingEnabled || !preference.warmingLimitUsd || !preference.warmingLimitMinutes
+  const limits = resolveOpenRouterWarmingLimits(preference);
+  if (!preference?.warmingEnabled || !limits
     || boundary < 0 || boundary !== messages.length - 2 || input.prefill || input.continuationFallback || input.tools
     || input.prompt.scriptInjections.length || input.prompt.retrievedMemories.length || input.prompt.activatedLoreEntries.length
     || input.prompt.layers.some((layer) => layer.injectionDepth !== undefined)
@@ -40,8 +41,8 @@ function prepareWarmCandidate(input: ProviderExecutionInput, request: Record<str
   // upstream breakpoint; capturing these bytes alone does not prove which part of the request was cached.
   const settings = warmRequestSettings(request);
   return { prefixIdentity, prefixBytes: JSON.stringify(messages.slice(0, boundary + 1)), messagesBytes: JSON.stringify(messages), boundary, settings,
-    routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: preference.warmingLimitUsd, limitMinutes: preference.warmingLimitMinutes,
-    limitAttempts: preference.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS };
+    routeTag: wire.provider.only[0], serviceTier: wire.service_tier, limitUsd: limits.caps.usd, limitMinutes: limits.minutes,
+    limitAttempts: limits.caps.attempts };
 }
 
 /** Prepare only the RP model's inference fetch; attachment and feature calls keep their own transport. */

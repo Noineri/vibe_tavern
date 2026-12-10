@@ -1,0 +1,248 @@
+import { afterAll, beforeEach, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
+import type { AgentRunOwner, OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
+import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
+import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
+import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
+import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import { testFetch } from "./test-fetch-seam.js";
+
+const previous = getOpenRouterEndpointsMirror();
+beforeEach(() => setOpenRouterEndpointsMirror(previous));
+afterAll(() => setOpenRouterEndpointsMirror(previous));
+
+const api = "https://openrouter.ai/api/v1";
+const chatId = "chat";
+const branchId = "branch";
+const origin = Date.parse("2040-01-01T00:00:00Z");
+const messages = [{ role: "system", content: "Personality and resolved lore\nsecond line" }, { role: "user", content: "Now what?" }];
+const reasoning = { effort: "low" };
+const routes = [
+  { model: "google/gemini-4-carbon", tag: "google-ai-studio/flex", provider: "Google AI Studio", tier: "flex", prompt: "0.000002", completion: "0.00001", read: "0.0000001", write: "0.0000001875" },
+  { model: "google/gemini-4-carbon", tag: "google-vertex/global", provider: "Google", tier: "default", prompt: "0.000004", completion: "0.00002", read: "0.0000002", write: "0.000000375" },
+  { model: "openai/gpt-5.6", tag: "openai", provider: "OpenAI", tier: "default", prompt: "0.000005", completion: "0.00003", read: "0.0000005", write: "0.00000625" },
+] as const;
+
+class ReplayClock {
+  private at = 0;
+  private jobs = new Map<number, { at: number; run: () => void | Promise<void> }>();
+  private ticket = 0;
+  now = () => origin + this.at;
+  schedule = (at: number, run: () => void | Promise<void>) => {
+    const id = this.ticket++;
+    this.jobs.set(id, { at, run });
+    return () => { this.jobs.delete(id); };
+  };
+  jump(at: number) {
+    this.at = at;
+    const jobs: Promise<void>[] = [];
+    for (const [id, job] of this.jobs) if (job.at <= this.now() && this.jobs.delete(id)) jobs.push(Promise.resolve(job.run()));
+    return Promise.all(jobs);
+  }
+}
+
+async function setup(route: typeof routes[number] = routes[0], options: Partial<OpenRouterModelPreference> = {}) {
+  const { model, tag, provider, tier } = route;
+  const root = await mkdtemp(join(tmpdir(), "vt-replay-service-"));
+  const stores = await createStoreContainer(":memory:", root);
+  const timestamp = new Date(origin).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: chatId, characterId: "character", activeBranchId: branchId, title: "Replay", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: branchId, chatId, label: "Branch", createdAt: timestamp }).run();
+  const create = { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null }, ...options };
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: api, apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: create } });
+  const keyRevision = profile.keyRevision;
+  if (!keyRevision) throw new Error("Missing fixture credential revision");
+  let settings = create;
+  const edit = async (patch: Partial<OpenRouterModelPreference>) => {
+    settings = { ...settings, ...patch };
+    return stores.providers.update(profile.id, { openRouterModelPreferences: { [model]: settings } });
+  };
+  const clock = new ReplayClock();
+  const mirror = new OpenRouterEndpointsMirror(root, () => new Date(clock.now()));
+  setOpenRouterEndpointsMirror(mirror);
+  const meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db));
+  const registry = new AgentRunRegistry<AgentRunOwner>({ nowMs: clock.now });
+  const warms: { body: unknown; bytes: string; signal?: AbortSignal | null; at: number }[] = [];
+  function reply(id: string, cached = 4500, cost = "0.0009", output = 5) {
+    return Response.json({ id, provider, service_tier: tier, choices: [{ finish_reason: "length", message: { role: "assistant", content: "Reply" } }],
+      usage: { prompt_tokens: 5000, completion_tokens: output, completion_tokens_details: { reasoning_tokens: output }, prompt_tokens_details: { cached_tokens: cached }, cost } });
+  }
+  let onWarm = (): Response | Promise<Response> => reply(`warm-${warms.length}`);
+  let foregroundCount = 0;
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: provider,
+      service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
+      pricing: { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } }] } });
+    expect(url).toBe(`${api}/chat/completions`);
+    const bytes = String(init?.body);
+    const body = JSON.parse(bytes);
+    if (body.max_tokens !== 1) return reply(`foreground-${++foregroundCount}`, 0, "0.01");
+    warms.push({ body, bytes, signal: init?.signal, at: clock.now() - origin });
+    return onWarm();
+  });
+  const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock, resolveFetch: async () => transport });
+  service.bindForegroundRuns(registry);
+  const lease = (id = "tab", visible = true) => service.setVisible(chatId, branchId, id, visible);
+  const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
+    await service.waitForWarm(chatId);
+    await service.prepareForegroundAuthority(chatId, branchId);
+    await run();
+  }, { kind: "rp", title: "Fixture" }).done;
+  const send = async (finishAt = 0) => foreground(async () => {
+    const current = await stores.providers.getById(profile.id);
+    if (!current) throw new Error("Missing profile");
+    const prepared = await prepareOpenRouterRpFetch({ profile: current, model, rpRouting: true,
+      prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: ["lore"], scriptInjections: [], retrievedMemories: [], finalPayload: {} },
+      openRouterDispatch: (attempt) => meter.dispatch({ ...attempt, chatId, branchId, providerProfileId: profile.id, keyRevision, model, purpose: "chat" }),
+    }, transport);
+    await (await prepared.fetch!(`${api}/chat/completions`, { method: "POST", body: JSON.stringify({ model, messages, reasoning, max_tokens: 80 }) })).text();
+    if (finishAt) await clock.jump(finishAt);
+  });
+  const visibleThrough = async (from: number, to: number) => {
+    for (let at = from + 20_000; at < to; at += 20_000) { await clock.jump(at); lease(); }
+    await clock.jump(to);
+    lease();
+  };
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply,
+    onWarm: (fn: typeof onWarm) => { onWarm = fn; },
+    rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
+    quota: () => createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: new OpenRouterRequestStore(stores.db) }).request(`/api/chats/${chatId}/quota`),
+  };
+}
+
+test.each(routes)("runs and settles one replay on $tag without inventing expiry", async (route) => {
+  const h = await setup(route);
+  try {
+    h.lease(); h.lease("second");
+    h.onWarm(() => h.reply("miss", 0));
+    await h.send(10_000);
+    h.lease();
+    await h.visibleThrough(10_000, 279_999);
+    expect(h.warms).toHaveLength(0);
+    await h.clock.jump(280_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toEqual({ model: route.model, provider: { only: [route.tag], allow_fallbacks: false }, service_tier: route.tier, stream: false, max_tokens: 1, messages, reasoning });
+    expect(h.warms[0]?.bytes.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);
+    expect(h.rows()).toEqual([expect.objectContaining({ branchId, generationId: "miss", cost: "0.0009", cacheReadTokens: 0, cacheEventAt: null })]);
+    const quota = await (await h.quota()).json();
+    expect(quota).not.toHaveProperty("cacheEstimate");
+    expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" } });
+    await h.visibleThrough(280_000, 600_000);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("the captured seven-minute delay starts again at settlement, not dispatch; a new tighter count applies", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 420 });
+  try {
+    h.lease(); await h.send();
+    await h.edit({ warmingIntervalSeconds: 60 });
+    await h.visibleThrough(0, 419_999);
+    const pending = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const first = h.clock.jump(420_000);
+    await posted.promise;
+    await h.visibleThrough(420_000, 450_000);
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    pending.resolve(h.reply("hit"));
+    await first;
+    await h.edit({ warmingCaps: { usd: null, attempts: 2 } });
+    h.onWarm(() => h.reply("second-hit"));
+    await h.visibleThrough(450_000, 869_999);
+    expect(h.warms).toHaveLength(1);
+    await h.clock.jump(870_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([420_000, 870_000]);
+    await h.edit({ warmingCaps: { usd: null, attempts: null } });
+    await h.visibleThrough(870_000, 1_300_000);
+    expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+test.each(["expired", "off", "hidden", "edited", "tighter-duration", "cleared-cap"] as const)("does not dispatch a replay after %s", async (state) => {
+  const h = await setup(routes[0], state === "expired" ? { warmingLimitMinutes: "4" }
+    : state === "cleared-cap" ? { warmingCaps: { usd: "0.001", attempts: null } } : {});
+  try {
+    h.lease(); await h.send();
+    await h.visibleThrough(0, 200_000);
+    if (state === "off") { await h.edit({ warmingEnabled: false }); h.service.revoke(h.profile.id, routes[0].model); }
+    if (state === "hidden") h.lease("tab", false);
+    if (state === "edited") h.service.invalidateChat(chatId);
+    if (state === "tighter-duration") await h.edit({ warmingLimitMinutes: "4" });
+    if (state === "cleared-cap") await h.edit({ warmingCaps: { usd: null, attempts: null } });
+    await h.visibleThrough(200_000, 300_000);
+    expect(h.warms).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+test("foreground aborts a stuck Flex warm, waits only five seconds and keeps its known late charge", async () => {
+  const h = await setup();
+  try {
+    h.lease(); await h.send(); await h.visibleThrough(0, 269_999);
+    const pending = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const attempt = h.clock.jump(270_000);
+    await posted.promise;
+    let entered = false;
+    const next = h.foreground(() => { entered = true; });
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    await h.clock.jump(274_999);
+    expect(entered).toBe(false);
+    await h.clock.jump(275_000);
+    await next;
+    expect(entered).toBe(true);
+    pending.resolve(h.reply("late")); await attempt;
+    await h.visibleThrough(275_000, 600_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ generationId: "late", cost: "0.0009", cacheEventAt: null })]);
+  } finally { h.service.dispose(); }
+});
+
+test.each(["capacity", "over-output", "over-price", "unknown"] as const)("stops without retry after %s", async (result) => {
+  const h = await setup();
+  try {
+    h.lease(); await h.send(); await h.visibleThrough(0, 269_999);
+    const response = () => {
+      switch (result) {
+        case "capacity": return new Response(null, { status: 503, headers: { "Retry-After": "1" } });
+        case "over-output": return h.reply("large", 4500, "0.0009", 17);
+        case "over-price": return h.reply("expensive", 4500, "0.05");
+        case "unknown": return h.reply("unclear", 4500, "unknown");
+      }
+    };
+    h.onWarm(response);
+    await h.clock.jump(270_000);
+    await h.visibleThrough(270_000, 600_000);
+    const costs = { capacity: "0", "over-output": "0.0009", "over-price": "0.05", unknown: null };
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: costs[result], cacheEventAt: null })]);
+  } finally { h.service.dispose(); }
+});
+
+test("aborts a Flex transport at the wall-time ceiling without scheduling a retry", async () => {
+  const h = await setup();
+  try {
+    h.lease(); await h.send(); await h.visibleThrough(0, 269_999);
+    const pending = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const attempt = h.clock.jump(270_000);
+    await posted.promise;
+    await h.visibleThrough(270_000, 869_999);
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    await h.clock.jump(870_000);
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    pending.reject(new Error("fixture abort")); await attempt;
+    await h.visibleThrough(870_000, 1_300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: null, cacheEventAt: null })]);
+  } finally { h.service.dispose(); }
+});

@@ -133,9 +133,9 @@ export interface OpenRouterPreparedWarmCandidate {
   readonly settings: Readonly<Record<string, unknown>>;
   readonly routeTag: string;
   readonly serviceTier: string;
-  readonly limitUsd: string;
+  readonly limitUsd: string | null;
   readonly limitMinutes: string;
-  readonly limitAttempts: number;
+  readonly limitAttempts: number | null;
 }
 
 /** Observational replay has its own identity and never invents cache-entry metadata. */
