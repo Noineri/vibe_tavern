@@ -53,6 +53,11 @@ function normalizedQuantization(value: string | null | undefined): string {
   return trimmed;
 }
 
+/** Use the provider's product name for display only; never rewrite the selector or receipt. */
+function routeProviderName(endpoint: OpenRouterEndpoint): string {
+  return endpoint.tag.split("/", 1)[0] === "google-vertex" ? "Google Vertex" : endpoint.providerName;
+}
+
 function extractTagTail(endpoint: OpenRouterEndpoint): { segments: string[]; tierSuffix: string | null } {
   const segments = endpoint.tag.split("/").filter(Boolean);
   const tier = endpoint.serviceTier;
@@ -100,7 +105,7 @@ export function formatOpenRouterEndpointLabels(
   const groups = new Map<string, OpenRouterEndpoint[]>();
 
   for (const endpoint of endpoints) {
-    const key = `${endpoint.providerName}\u0000${knownTierKey(endpoint.serviceTier)}`;
+    const key = `${routeProviderName(endpoint)}\u0000${knownTierKey(endpoint.serviceTier)}`;
     const group = groups.get(key);
     if (group) group.push(endpoint);
     else groups.set(key, [endpoint]);
@@ -110,7 +115,8 @@ export function formatOpenRouterEndpointLabels(
     if (members.length === 1) {
       const only = members[0]!;
       const tier = knownTierLabel(only.serviceTier, t);
-      labels.set(only.tag, tier ? `${only.providerName} · ${tier}` : only.providerName);
+      const provider = routeProviderName(only);
+      labels.set(only.tag, tier ? `${provider} · ${tier}` : provider);
       continue;
     }
 
@@ -143,7 +149,7 @@ export function formatOpenRouterEndpointLabels(
       const tier = knownTierLabel(member.serviceTier, t);
       const quant = quantDiffers ? quantValues[index] : "";
       const variant = variantDiffers ? variantTokens[index] : "";
-      return [member.providerName, tier, quant, variant].filter(Boolean).join(" · ");
+      return [routeProviderName(member), tier, quant, variant].filter(Boolean).join(" · ");
     });
 
     const counts = new Map<string, number>();
@@ -157,7 +163,7 @@ export function formatOpenRouterEndpointLabels(
         const tier = knownTierLabel(member.serviceTier, t);
         labels.set(
           member.tag,
-          [member.providerName, tier, member.tag].filter(Boolean).join(" · "),
+          [routeProviderName(member), tier, member.tag].filter(Boolean).join(" · "),
         );
       } else {
         labels.set(member.tag, label);
@@ -386,7 +392,7 @@ export function OpenRouterRoutePicker({
   const isStaleQuote = routes.catalogStatus === "stale";
 
   const options: DropdownOption[] = selectableEndpoints.map((endpoint) => {
-    const label = labelByTag.get(endpoint.tag) ?? endpoint.providerName;
+    const label = labelByTag.get(endpoint.tag) ?? routeProviderName(endpoint);
     const priceSummary = formatOpenRouterEndpointPrices(endpoint.pricing, t);
     const detail = isStaleQuote ? (
       <span className="inline-flex flex-wrap items-baseline gap-x-1.5">

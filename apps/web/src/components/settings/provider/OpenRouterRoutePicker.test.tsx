@@ -145,7 +145,7 @@ describe("OpenRouterRoutePicker formatting helpers", () => {
     const hydrogenLabels = formatOpenRouterEndpointLabels(hydrogenEndpoints, keyEchoT);
     expect(hydrogenLabels.get("google-ai-studio/flex")).toBe("Google AI Studio · Flex");
     expect(hydrogenLabels.get("google-ai-studio")).toBe("Google AI Studio · Standard");
-    expect(hydrogenLabels.get("google-vertex/global")).toBe("Google · Standard");
+    expect(hydrogenLabels.get("google-vertex/global")).toBe("Google Vertex · Standard");
 
     const colliding = [
       makeEndpoint({ tag: "deepinfra/fp8", providerName: "DeepInfra", serviceTier: null, quantization: "fp8" }),
@@ -158,8 +158,8 @@ describe("OpenRouterRoutePicker formatting helpers", () => {
     const collidingLabels = formatOpenRouterEndpointLabels(colliding, keyEchoT);
     expect(collidingLabels.get("deepinfra/fp8")).toBe("DeepInfra · Standard · fp8");
     expect(collidingLabels.get("deepinfra/bf16")).toBe("DeepInfra · Standard · bf16");
-    expect(collidingLabels.get("google-vertex/us-central1")).toBe("Google · Standard · us-central1");
-    expect(collidingLabels.get("google-vertex/europe-west1")).toBe("Google · Standard · europe-west1");
+    expect(collidingLabels.get("google-vertex/us-central1")).toBe("Google Vertex · Standard · us-central1");
+    expect(collidingLabels.get("google-vertex/europe-west1")).toBe("Google Vertex · Standard · europe-west1");
     expect(collidingLabels.get("together/priority")).toBe("Together · Priority · priority");
     expect(collidingLabels.get("together/fast")).toBe("Together · Priority · fast");
   });
@@ -353,6 +353,25 @@ describe("OpenRouterRoutePicker component states and interaction", () => {
 
     fireEvent.click(view.getByRole("button", { name: en.openrouter_route_use_auto }));
     expect(selected).toEqual([null]);
+  });
+
+  test("lists Argon Vertex and AI Studio Standard independently without changing the saved selector", async () => {
+    const vertex = makeEndpoint({ tag: "google-vertex/global", providerName: "Google" });
+    const studio = makeEndpoint({ tag: "google-ai-studio", providerName: "Google AI Studio" });
+    const endpoints = [vertex, studio];
+    const saved: (string | null)[] = [];
+    const picker = (pinned: boolean) => <LocaleProvider initialLocale="en"><OpenRouterRoutePicker
+      routes={makeRoutesState({ endpoints, selectedModelId: "google/gemini-4-argon", ...(pinned ? {
+        routeTag: vertex.tag, pinState: { kind: "pinned", routeTag: vertex.tag, endpoint: vertex, lastSuccessAt: "2026-12-08T12:00:00.000Z" },
+      } : {}) })} onSelectRoute={(tag) => saved.push(tag)} />
+    </LocaleProvider>;
+    const view = render(picker(false));
+    fireEvent.click(getTrigger(view));
+    expect(await view.findByText("Google AI Studio · Standard")).toBeTruthy();
+    fireEvent.click(await view.findByText("Google Vertex · Standard"));
+    expect(saved).toEqual(["google-vertex/global"]);
+    view.unmount();
+    expect(getTrigger(render(picker(true))).textContent).toContain("Google Vertex · Standard");
   });
 
   test("excludes ambiguous/unsupported endpoints from options and flags unavailable saved pins", async () => {

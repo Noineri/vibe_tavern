@@ -34,7 +34,7 @@ const PAID_MODEL = "vendor/model";
 const CATALOGUE_MODEL = "vendor/catalogue";
 const FLEX_TAG = "example/flex";
 
-async function setup({ endpoint = OPENROUTER, model = FREE_MODEL, flex = false } = {}) {
+async function setup({ endpoint = OPENROUTER, model = FREE_MODEL, flex = false, routeTag = flex ? FLEX_TAG : undefined }: { endpoint?: string; model?: string; flex?: boolean; routeTag?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), "vt-openrouter-metering-"));
   const stores = await createStoreContainer(":memory:", root);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
@@ -43,9 +43,9 @@ async function setup({ endpoint = OPENROUTER, model = FREE_MODEL, flex = false }
   const profile = await stores.providers.create({
     name: "Metering profile", providerPreset: endpoint === OPENROUTER ? "openrouter" : "multiai", endpoint,
     apiKey: "fixture-one", defaultModel: model, proxyMode: "direct",
-    ...(flex ? { openRouterModelPreferences: { [model]: { routeTag: FLEX_TAG } } } : {}),
+    ...(routeTag ? { openRouterModelPreferences: { [model]: { routeTag } } } : {}),
   });
-  await stores.providers.saveCachedModels(profile.id, [FREE_MODEL, PAID_MODEL, CATALOGUE_MODEL, "openrouter/free"].map((modelSlug) => ({
+  await stores.providers.saveCachedModels(profile.id, [...new Set([model, FREE_MODEL, PAID_MODEL, CATALOGUE_MODEL, "openrouter/free"])].map((modelSlug) => ({
     modelSlug, modelName: modelSlug, capabilities: { vision: false },
   })));
   await profiles.activateProviderProfile(profile.id);
@@ -230,6 +230,47 @@ test("Flex capacity retry gets a new dispatch across UTC midnight but keeps the 
     expect(count(current.keyRevision!, oldDay)).toBe(0);
     expect(count(current.keyRevision!, newDay)).toBe(1);
   } finally { clock.mockRestore(); }
+});
+
+test("Argon normal RP uses the saved Standard endpoint and does not substitute Studio after Vertex refuses", async () => {
+  const model = "google/gemini-4-argon";
+  const vertex = "google-vertex/global";
+  const studio = "google-ai-studio";
+  const pricing = { prompt: "0.000004", completion: "0.00002", input_cache_read: "0.0000002" };
+  const h = await setup({ model, routeTag: vertex });
+  const bodies: Record<string, unknown>[] = [];
+  let refuses = false;
+  useTransport((url, init) => {
+    if (url.endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [
+      { tag: vertex, provider_name: "Google", service_tier: null, pricing },
+      { tag: studio, provider_name: "Google AI Studio", service_tier: null, pricing },
+    ] } });
+    expect(url).toBe(COMPLETIONS);
+    const body = JSON.parse(String(init?.body));
+    bodies.push(body);
+    if (refuses) return Response.json({ error: { message: "Vertex unavailable" } }, { status: 400 });
+    const provider = body.provider?.only?.[0] === vertex ? "Google" : "Google AI Studio";
+    return Response.json({ id: `reply-${bodies.length}`, model, provider, service_tier: "default",
+      choices: [{ index: 0, message: { role: "assistant", content: provider }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5, cost: "0.01" } });
+  });
+  const send = () => h.request("/messages", "POST", { content: "An ordinary RP turn" });
+  expect((await send()).status).toBe(200);
+  expect(h.rows()).toContainEqual(expect.objectContaining({ generationId: "reply-1", provider: "Google", serviceTier: "default" }));
+  refuses = true;
+  expect((await send()).ok).toBe(false);
+  expect(bodies).toHaveLength(2);
+  refuses = false;
+  await h.stores.providers.update(h.profile.id, { openRouterModelPreferences: { [model]: { routeTag: studio } } });
+  expect((await send()).status).toBe(200);
+  expect(h.rows()).toContainEqual(expect.objectContaining({ generationId: "reply-3", provider: "Google AI Studio", serviceTier: "default" }));
+  await h.stores.providers.update(h.profile.id, { openRouterModelPreferences: { [model]: { routeTag: null } } });
+  expect((await send()).status).toBe(200);
+  for (const [i, tag] of [vertex, vertex, studio].entries()) {
+    expect(bodies[i]).toMatchObject({ model, provider: { only: [tag], allow_fallbacks: false }, service_tier: "default" });
+  }
+  expect(bodies[3]).not.toHaveProperty("provider");
+  expect(bodies[3]).not.toHaveProperty("service_tier");
 });
 
 test("a draft, an already cancelled native turn, and another provider record nothing", async () => {
