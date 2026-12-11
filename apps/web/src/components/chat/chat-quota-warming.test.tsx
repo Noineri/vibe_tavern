@@ -17,9 +17,10 @@ import { wireBranch, wireChat, wireProviderProfile } from "../../../test/wire-fi
 import { useDomEnv } from "../../../test/dom-env.js";
 import { installI18nContextSeam } from "../../../test/i18n-context-seam.js";
 import type { ProviderProfileRecord } from "../../api/types.js";
+import type { ChatOpenRouterManualWarmState } from "@vibe-tavern/api-contracts";
 
 useDomEnv();
-installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint"] });
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint", "quota_chat_warm_now_cost"] });
 
 async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
   const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -40,7 +41,7 @@ mock.module("../../api/provider-api.js", () => ({
   setOpenRouterWarmingIntent: setWarmingIntentApi,
 }));
 
-const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { QuotaIndicator } = await import("./QuotaIndicator.js");
 const { MobileModelSheet } = await import("./mobile-model-sheet.js");
 const { TooltipProvider } = await import("../shared/Tooltip.js");
@@ -264,5 +265,71 @@ describe("ChatQuotaWarmingToggle", () => {
     await desktop.findByText("boom");
     expect(useProviderDataStore.getState().profiles[0]?.openRouterModelPreferences?.model?.warmingEnabled).toBe(true);
     expect(warmingSwitch(desktop).getAttribute("aria-checked")).toBe("true");
+  });
+});
+
+describe("One-shot warming in both Quota hosts", () => {
+  const intent = { actionId: "one-use-action", requestId: "foreground-request", branchId: "b1", profileId: "p", model: "model", route: "anthropic" };
+
+  function fixture(host: "desktop" | "mobile", state?: ChatOpenRouterManualWarmState) {
+    const profile = eligibleProfile();
+    profile.endpoint = "https://openrouter.ai/api/v1";
+    profile.openRouterModelPreferences!.model = { routeTag: "anthropic", warmingEnabled: false };
+    seedStores(profile);
+    const fallback = globalThis.fetch;
+    const posted: unknown[] = [];
+    const post = Promise.withResolvers<Response>();
+    let manualWarm = state;
+    globalThis.fetch = testFetch((input, init) => {
+      const path = String(input);
+      if (path.endsWith("/warming-once")) {
+        posted.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+        return post.promise;
+      }
+      if (path.includes("/chats/") && path.includes("/quota")) return Promise.resolve(Response.json({ ...chat, manualWarm }));
+      return fallback(input, init);
+    });
+    if (host === "mobile") browser.happyDOM.setWindowSize({ width: 360 });
+    const view = host === "desktop" ? renderDesktop() : renderMobile(profile);
+    if (host === "desktop") fireEvent.click(view.getByRole("button"));
+    return { view, posted, post, update: async (state: ChatOpenRouterManualWarmState) => {
+      manualWarm = state;
+      await act(() => chatQuotaModel.invalidate("chat-1"));
+    } };
+  }
+
+  test.each(["desktop", "mobile"] as const)("%s submits once and renders the receipt without enabling auto", async (host) => {
+    const h = fixture(host, { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+    expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
+    await act(async () => h.post.resolve(Response.json({ actionId: intent.actionId }, { status: 202 })));
+    await h.update({ status: "pending", intent });
+    expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
+    await h.update({ status: "settled", intent, outcome: "hit", costUsd: "0.0009" });
+    expect(h.view.getByText("quota_chat_warm_now_hit")).toBeTruthy();
+    expect(h.view.getByText("Reported warming charge: $0.0009")).toBeTruthy();
+    expect(warmingSwitch(h.view).getAttribute("aria-checked")).toBe("false");
+    expect(setWarmingIntentApi).not.toHaveBeenCalled();
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(h.posted).toHaveLength(1);
+  });
+
+  test("requires a fresh eligible reply and ignores a receipt for a stale selection", async () => {
+    const h = fixture("desktop", { status: "settled", intent: { ...intent, route: "different" }, outcome: "hit", costUsd: "1" });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    expect(await h.view.findByText("quota_chat_warm_now_new_reply")).toBeTruthy();
+    expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+    expect(h.posted).toEqual([]);
+    await h.update({ status: "settled", intent, outcome: "miss", costUsd: "0.003" });
+    expect(h.view.getByText("quota_chat_warm_now_miss")).toBeTruthy();
+    await h.update({ status: "settled", intent, outcome: "unknown", costUsd: null });
+    expect(h.view.getByText("quota_chat_warm_now_unknown")).toBeTruthy();
+    expect(h.view.getByText("Reported warming charge: quota_chat_unknown")).toBeTruthy();
   });
 });

@@ -12,6 +12,7 @@
 
 import type {
   ChatOpenRouterQuotaRecord,
+  ChatOpenRouterManualWarmIntent,
   ProviderQuotaCapabilityRecord,
   ProviderQuotaRecord,
 } from "@vibe-tavern/api-contracts";
@@ -45,6 +46,14 @@ export function fetchChatQuota(chatId: string, branchId: string): Promise<ChatOp
     `/api/chats/${encodeURIComponent(chatId)}/quota?branchId=${encodeURIComponent(branchId)}`,
     { headers: authHeaders() },
   );
+}
+
+export function postChatManualWarm(chatId: string, intent: ChatOpenRouterManualWarmIntent): Promise<{ actionId: string }> {
+  return requestJson(`/api/chats/${encodeURIComponent(chatId)}/warming-once`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(intent),
+  });
 }
 
 export function fetchQuotaCapability(providerProfileId: string): Promise<ProviderQuotaCapabilityRecord> {

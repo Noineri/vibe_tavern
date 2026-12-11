@@ -1,7 +1,9 @@
 import type { ChatOpenRouterQuotaRecord } from "@vibe-tavern/api-contracts";
 import { resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
 import { useState } from "react";
-import { formatChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
+import { formatLocalizedChatQuotaCharge, useChatQuotaModel, useChatWarmingPreference } from "../../hooks/chat-quota-model.js";
+import { isOfficialOpenRouterChatRoute } from "../modals/provider-profile-to-form.js";
+import { ChatQuotaWarmNow } from "./chat-quota-warm-now.js";
 import { formatWarmingUsdForLocale } from "../../lib/openrouter-warming-limits.js";
 import { saveOpenRouterWarmingIntentAction } from "../../stores/api-actions/provider-actions.js";
 import { cacheCountdown, isCacheEstimateForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate } from "../../hooks/use-cache-expiry.js";
@@ -30,14 +32,7 @@ interface ChatQuotaDetailsProps {
  *  + identity match. */
 export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cacheSelection, nowMs }: ChatQuotaDetailsProps) {
   const { t, locale } = useT();
-  const charge = (amount: string | null) => {
-    const result = formatChatQuotaCharge(amount);
-    if (result.kind === "unknown") return t("quota_chat_unknown");
-    const [whole, fraction] = result.value.split(".");
-    const separator = new Intl.NumberFormat(locale).formatToParts(1.1).find((part) => part.type === "decimal")?.value ?? ".";
-    const value = `$${new Intl.NumberFormat(locale).format(BigInt(whole!))}${fraction ? separator + fraction : ""}`;
-    return result.kind === "below-precision" ? `<${value}` : value;
-  };
+  const charge = (amount: string | null) => formatLocalizedChatQuotaCharge(amount, locale) ?? t("quota_chat_unknown");
   const last = chat?.lastReply;
   const rows = [
     [t("quota_chat_total"), charge(chat?.totals.knownCostUsd ?? null)],
@@ -101,6 +96,9 @@ export function ChatQuotaDetailsForProfile({ providerProfileId }: { providerProf
         nowMs={nowMs}
       />
       {model ? <ChatQuotaWarmingToggle providerProfileId={providerProfileId} model={model} /> : null}
+      {scope && profile && model && isOfficialOpenRouterChatRoute(profile) && (
+        <ChatQuotaWarmNow key={JSON.stringify(scope)} scope={scope} state={data.chat?.manualWarm} />
+      )}
     </>
   );
 }

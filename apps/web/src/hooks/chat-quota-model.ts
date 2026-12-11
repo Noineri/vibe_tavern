@@ -34,6 +34,16 @@ export function formatChatQuotaCharge(amount: string | null, precision?: number)
   return { kind: "known", value: defaultPrecision ? value.replace(/(\.\d{2}.*?)0+$/, "$1") : value };
 }
 
+export function formatLocalizedChatQuotaCharge(amount: string | null, locale: string): string | null {
+  const result = formatChatQuotaCharge(amount);
+  if (result.kind === "unknown") return null;
+  const [whole, fraction] = result.value.split(".");
+  const number = new Intl.NumberFormat(locale);
+  const separator = number.formatToParts(1.1).find((part) => part.type === "decimal")?.value ?? ".";
+  const value = `$${number.format(BigInt(whole!))}${fraction ? separator + fraction : ""}`;
+  return result.kind === "below-precision" ? `<${value}` : value;
+}
+
 interface ChatQuotaState {
   scope: ChatQuotaScope | null;
   chat: ChatOpenRouterQuotaRecord | null;
