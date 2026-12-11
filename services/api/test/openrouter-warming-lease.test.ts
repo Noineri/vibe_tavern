@@ -38,6 +38,11 @@ test("warming lease requires authenticated current unexpired scope and rejects s
   const now = Date.now();
   const body = { clientId: "client", branchId: chat.activeBranchId, profileId: profile.id, model: "model", route: "route", visible: true, issuedAt: now, expiresAt: now + 20_000 };
   const send = (payload: object, auth = true) => app.request(`/api/chats/${chat.id}/warming-lease`, { method: "POST", headers: { "Content-Type": "application/json", ...(auth ? { Authorization: "Bearer fixture-token" } : {}) }, body: JSON.stringify(payload) });
+  const manual = (payload: object, auth = true) => app.request(`/api/chats/${chat.id}/warming-once`, { method: "POST", headers: { "Content-Type": "application/json", ...(auth ? { Authorization: "Bearer fixture-token" } : {}) }, body: JSON.stringify(payload) });
+  const intent = { actionId: crypto.randomUUID(), requestId: "absent", branchId: chat.activeBranchId, profileId: profile.id, model: "model", route: "route" };
+  expect((await manual(intent, false)).status).toBe(401);
+  expect((await manual({ ...intent, prompt: "not allowed" })).status).toBe(400);
+  expect((await manual(intent)).status).toBe(409);
   expect((await send(body, false)).status).toBe(401);
   for (const bad of [{ ...body, branchId: "wrong" }, { ...body, issuedAt: now - 60_000, expiresAt: now - 30_000 }, { ...body, expiresAt: now - 1 }, { ...body, prompt: "not allowed" }, { ...body, apiKey: "not allowed" }, { ...body, model: "wrong" }]) {
     expect((await send(bad)).status).toBe(400);

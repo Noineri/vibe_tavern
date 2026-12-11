@@ -162,8 +162,10 @@ export class OpenRouterCacheWarmService {
       const { chatId } = owner;
       if (state === "started") {
         this.manualRuns.cancel(chatId);
+        const discarded = this.manualCaptures.get(chatId);
         this.manualCaptures.discard(chatId);
         this.foreground.set(chatId, { count: 0 });
+        this.notifyManualState(chatId, discarded);
         this.invalidate(chatId);
       } else {
         const turn = this.foreground.get(chatId);
@@ -173,6 +175,7 @@ export class OpenRouterCacheWarmService {
         if (capture && replay) {
           const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
           this.manualCaptures.keep(chatId, replay, row, capture.authority);
+          this.notifyManualState(chatId);
         }
         if (capture && !("replayIdentity" in capture.candidate)) this.completed(chatId, { ...capture, candidate: capture.candidate });
         else {
@@ -254,6 +257,7 @@ export class OpenRouterCacheWarmService {
         branchId: intent.branchId, capture: { candidate: captured.candidate, requestId: intent.requestId }, foreground: captured.foreground,
         controller, attempts: 0 }, fetcher, profile, admission, now, timeoutMs, classify),
       changed: (result) => {
+        this.notifyManualState(chatId, captured);
         const auto = this.episodes.get(chatId);
         if (!auto) return;
         if (result && result.outcome !== "not-sent" && auto.lane === "replay" && auto.capture.requestId === intent.requestId) {
@@ -264,6 +268,10 @@ export class OpenRouterCacheWarmService {
       },
     });
     return { actionId: captured.actionId, done };
+  }
+
+  private notifyManualState(chatId: string, captured = this.manualCaptures.get(chatId)): void {
+    if (captured) this.deps.meter.notifyManualWarmState(chatId, captured.foreground.branchId, captured.foreground.providerProfileId);
   }
 
   /** Server-granted TTL; renewing another device's lease neither admits nor duplicates an attempt. */
@@ -318,7 +326,9 @@ export class OpenRouterCacheWarmService {
 
   invalidateChat(chatId: string): void {
     this.manualRuns.cancel(chatId);
+    const discarded = this.manualCaptures.get(chatId);
     this.manualCaptures.discard(chatId);
+    if (discarded) this.notifyManualState(chatId, discarded);
     const turn = this.foreground.get(chatId);
     if (turn) { turn.invalidated = true; turn.capture = undefined; }
     this.lineages.delete(chatId);
@@ -333,6 +343,7 @@ export class OpenRouterCacheWarmService {
     this.episodes.delete(chatId);
     episode.cancelTimer?.();
     episode.controller.abort();
+    this.notifyManualState(chatId);
   }
 
   dispose(): void {
@@ -470,6 +481,7 @@ export class OpenRouterCacheWarmService {
     if (warmCountReached(episode.attempts, limits.caps) || (limits.caps.usd !== null && compareOpenRouterMoney(episode.settled, limits.caps.usd) >= 0)) return stop();
     episode.nextAt = this.clock.now() + captured.intervalSeconds * 1_000;
     episode.attempted = false;
+    this.notifyManualState(episode.chatId);
     this.schedule(episode);
   }
 
@@ -631,6 +643,7 @@ export class OpenRouterCacheWarmService {
         episode.capture.observation = receipt;
         episode.estimate = revised;
         episode.attempted = false;
+        this.notifyManualState(episode.chatId);
         if (warmCountReached(episode.attempts, limits.caps)) stop();
         else this.schedule(episode);
         return;

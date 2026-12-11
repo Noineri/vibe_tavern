@@ -3,7 +3,8 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
-import type { AgentRunOwner, OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { chatOpenRouterQuotaRecordSchema, type ChatOpenRouterManualWarmIntent } from "@vibe-tavern/api-contracts";
+import { EventBus, type AgentRunOwner, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
@@ -68,7 +69,8 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
   const clock = new ReplayClock();
   const mirror = new OpenRouterEndpointsMirror(root, () => new Date(clock.now()));
   setOpenRouterEndpointsMirror(mirror);
-  const meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db));
+  const events = new EventBus();
+  const meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db), events);
   const registry = new AgentRunRegistry<AgentRunOwner>({ nowMs: clock.now });
   const warms: { body: unknown; bytes: string; signal?: AbortSignal | null; at: number }[] = [];
   function reply(id: string, cached = 4500, cost = "0.0009", output = 5) {
@@ -116,10 +118,15 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
     if (!capture) throw new Error("Missing local manual replay capture");
     return manualReplayIntent(capture);
   };
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent,
+  const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
+    openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events,
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
     rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
-    quota: () => createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: new OpenRouterRequestStore(stores.db) }).request(`/api/chats/${chatId}/quota`),
+    quota: () => app.request(`/api/chats/${chatId}/quota`),
+    postManual: (body: ChatOpenRouterManualWarmIntent) => app.request(`/api/chats/${chatId}/warming-once`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }),
   };
 }
 
@@ -276,6 +283,35 @@ test("the manual wall deadline settles a stuck flex action without retry", async
     pending.reject(new Error("fixture abort"));
     expect(h.warms).toHaveLength(1);
   } finally { h.service.dispose(); }
+});
+
+test("Quota exposes only a scoped action, accepts promptly, and reads final spend after local invalidation", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  const notifications = new AbortController();
+  try {
+    const read = async () => chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect((await read()).manualWarm).toBeUndefined();
+    await h.send();
+    const ready = (await read()).manualWarm;
+    if (ready?.status !== "ready") throw new Error("No manual readiness");
+    expect(Object.keys(ready.intent).sort()).toEqual(["actionId", "branchId", "model", "profileId", "requestId", "route"]);
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => pending.promise);
+    const response = await h.postManual(ready.intent);
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ actionId: ready.intent.actionId });
+    expect((await read()).manualWarm).toEqual({ status: "pending", intent: ready.intent });
+    const result = Promise.withResolvers<Awaited<ReturnType<typeof read>>>();
+    h.events.on("chat.notification", (event) => {
+      if (event.kind !== "openrouter.quota.updated" || event.purpose !== "warm") return;
+      void read().then((quota) => { if (quota.manualWarm?.status === "settled") result.resolve(quota); }, result.reject);
+    }, { signal: notifications.signal });
+    pending.resolve(h.reply("manual-miss", 0));
+    const quota = await result.promise;
+    expect(quota.manualWarm).toEqual({ status: "settled", intent: ready.intent, outcome: "miss", costUsd: "0.0009" });
+    expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
+    expect(await read()).toEqual(quota);
+  } finally { notifications.abort(); h.service.dispose(); }
 });
 
 test("the captured seven-minute delay starts again at settlement, not dispatch; a new tighter count applies", async () => {

@@ -312,6 +312,25 @@ export const chatOpenRouterQuotaQuerySchema = z.object({
 
 export type ChatOpenRouterQuotaQuery = z.infer<typeof chatOpenRouterQuotaQuerySchema>;
 
+export const chatOpenRouterManualWarmIntentSchema = z.object({
+  actionId: z.string().uuid(),
+  requestId: z.string().min(1),
+  branchId: z.string().min(1),
+  profileId: z.string().min(1),
+  model: z.string().min(1),
+  route: z.string().min(1),
+}).strict();
+export type ChatOpenRouterManualWarmIntent = z.infer<typeof chatOpenRouterManualWarmIntentSchema>;
+
+const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ready"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
+  z.object({ status: z.literal("busy") }).strict(),
+  z.object({ status: z.literal("pending"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
+  z.object({ status: z.literal("settled"), intent: chatOpenRouterManualWarmIntentSchema,
+    outcome: z.enum(["hit", "miss", "unknown", "not-sent"]), costUsd: openRouterNonNegativeUsdSchema.nullable() }).strict(),
+]);
+export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
+
 export const chatOpenRouterQuotaRecordSchema = z.object({
   chatId: z.string().min(1),
   branchId: z.string().min(1),
@@ -321,6 +340,7 @@ export const chatOpenRouterQuotaRecordSchema = z.object({
     warm: chatOpenRouterSpendSummarySchema,
   }).strict(),
   lastReply: chatOpenRouterLastReplySchema.nullable(),
+  manualWarm: chatOpenRouterManualWarmStateSchema.optional(),
   cacheEstimate: z.object({
     state: z.enum(["warm", "expired"]),
     warmUntil: canonicalUtcInstantSchema,

@@ -2,19 +2,22 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import {
   chatOpenRouterQuotaQuerySchema,
+  chatOpenRouterManualWarmIntentSchema,
   chatOpenRouterWarmingLeaseSchema,
-  type ChatOpenRouterWarmingLease,
   type ChatOpenRouterLastReply,
+  type ChatOpenRouterManualWarmState,
   type ChatOpenRouterQuotaRecord,
   type ChatOpenRouterSpendSummary,
 } from "@vibe-tavern/api-contracts";
 import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
 import { GENERATION_MODE, PROVIDER_AUTH_KIND, normalizeOpenRouterMoney, resolveProviderAuthorization, sumOpenRouterMoney, type ChatNotification, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
-import { notFound, validation } from "../../shared/errors.js";
+import { conflict, notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
+import type { OpenRouterCacheWarmService } from "./openrouter-cache-warm-service.js";
+import { manualReplayIntent } from "./openrouter-manual-replay.js";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Chat Events Feature — reusable per-chat SSE channel + chat-scoped Quota read
@@ -38,7 +41,7 @@ export interface ChatEventsFeatureDeps {
   readonly chats: Pick<ChatStore, "getById" | "getBranches">;
   readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
-  readonly warm?: { leaseVersion(chatId: string): string; updateLease(lease: ChatOpenRouterWarmingLease & { chatId: string }, version: string): boolean };
+  readonly warm?: Pick<OpenRouterCacheWarmService, "leaseVersion" | "updateLease"> & Partial<Pick<OpenRouterCacheWarmService, "getManualReplay" | "manualReplayBusy" | "startManualReplay">>;
   readonly resolveActive?: () => Promise<StoredProviderProfileWithAuthorization | null>;
 }
 
@@ -113,6 +116,18 @@ async function readChatOpenRouterQuota(
     branchId = requestedBranchId;
   }
 
+  let manualWarm: ChatOpenRouterManualWarmState | undefined;
+  if (branchId && branchId === chat.activeBranchId) {
+    const capture = await deps.warm?.getManualReplay?.(chatId, branchId);
+    if (capture) {
+      const intent = manualReplayIntent(capture);
+      manualWarm = capture.state === "pending" ? { status: "pending", intent }
+        : capture.state ? { status: "settled", intent, ...capture.state }
+          : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" } : { status: "ready", intent };
+    } else if (deps.warm?.manualReplayBusy?.(chatId)) {
+      manualWarm = { status: "busy" };
+    }
+  }
   const rows = deps.openRouterRequests.listByChat(chatId);
   const chatRows: OpenRouterRequest[] = [];
   const warmRows: OpenRouterRequest[] = [];
@@ -150,6 +165,7 @@ async function readChatOpenRouterQuota(
       warm: summarizeSpend(warmRows),
     },
     lastReply: latest ? toLastReply(latest) : null,
+    ...(manualWarm ? { manualWarm } : {}),
     ...(cacheEstimate ? { cacheEstimate } : {}),
   };
 }
@@ -173,6 +189,12 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
       || preference?.routeTag !== lease.route || !preference.warmingEnabled
       || !deps.warm.updateLease({ ...lease, chatId }, version)) throw validation("Invalid warming lease scope.");
     return c.json({ ok: true });
+  }).post("/api/chats/:chatId/warming-once", async (c) => {
+    const parsed = chatOpenRouterManualWarmIntentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw validation("Invalid one-shot warming intent.");
+    const action = await deps.warm?.startManualReplay?.(c.req.param("chatId"), parsed.data);
+    if (!action) throw conflict("One-shot warming is unavailable for this request.");
+    return c.json({ actionId: action.actionId }, 202);
   }).get("/api/chats/:chatId/quota", async (c) => {
     const rawBranchId = c.req.query("branchId");
     let branchId: string | undefined;

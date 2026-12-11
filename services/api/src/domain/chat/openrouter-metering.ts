@@ -12,7 +12,11 @@ export class OpenRouterMetering {
     private readonly events?: EventBus,
   ) {}
 
-  private notifyChatUpdated(attempt: MeteredDispatch): void {
+  notifyManualWarmState(chatId: string, branchId: string | null, providerProfileId: string): void {
+    this.notifyChatUpdated({ chatId, branchId, providerProfileId, purpose: "warm" });
+  }
+
+  private notifyChatUpdated(attempt: Pick<MeteredDispatch, "chatId" | "branchId" | "providerProfileId" | "purpose">): void {
     if (!attempt.chatId || !this.events) return;
     this.events.emit("chat.notification", {
       chatId: attempt.chatId,

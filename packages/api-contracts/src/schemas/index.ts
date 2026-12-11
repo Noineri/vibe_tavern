@@ -740,6 +740,7 @@ export {
   chatOpenRouterLastReplySchema,
   chatOpenRouterQuotaQuerySchema,
   chatOpenRouterQuotaRecordSchema,
+  chatOpenRouterManualWarmIntentSchema,
 } from "./provider-quota-schema.js";
 export type {
   OpenRouterLocalFreeAttempts,
@@ -747,6 +748,8 @@ export type {
   ChatOpenRouterLastReply,
   ChatOpenRouterQuotaQuery,
   ChatOpenRouterQuotaRecord,
+  ChatOpenRouterManualWarmIntent,
+  ChatOpenRouterManualWarmState,
 } from "./provider-quota-schema.js";
 export { MAX_USER_THEME_BYTES, USER_THEME_SLUG_PATTERN, userThemeSlugSchema, uploadUserThemeSchema, userThemeSummarySchema, userThemeSchema } from "./user-theme-schema.js";
 export type { UploadUserTheme, UserThemeSummary, UserTheme } from "./user-theme-schema.js";
