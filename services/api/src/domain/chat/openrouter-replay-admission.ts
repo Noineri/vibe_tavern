@@ -117,11 +117,11 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
 }
 
 /** Observational replay admission is about authority and budget, not proof of an existing cache entry. */
-export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput): OpenRouterReplayDecision {
+export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, origin: "auto" | "manual" = "auto"): OpenRouterReplayDecision {
   const { now, binding, capture, captureRequestId, foreground, route, allowance } = input;
   const preference = binding.preference;
-  const limits = resolveOpenRouterWarmingLimits(preference);
-  if (preference?.warmingEnabled !== true || !preference.routeTag || !limits) return deny("invalid-preference");
+  const limits = origin === "auto" ? resolveOpenRouterWarmingLimits(preference) : undefined;
+  if (!preference?.routeTag || (origin === "auto" && (preference.warmingEnabled !== true || !limits))) return deny("invalid-preference");
   const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag: preference.routeTag, connection: binding.connection });
   if (!pin) return deny("unverified-route");
   if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision || !captureRequestId || !capture.replayIdentity
@@ -136,8 +136,9 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput): O
   if (!endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return deny("unsupported-body");
   const inputTokens = foreground.inputTokens;
   if (!isWarmCount(inputTokens) || inputTokens === 0) return deny("unbounded-input");
-  if (!warmFitsTime(now, allowance.foregroundCompletedAt, limits.minutes, allowance.requestTimeUpperBoundMs)) return deny("time-limit");
-  if (!isWarmCount(allowance.attemptsUsed) || (limits.caps.attempts !== null && allowance.attemptsUsed >= limits.caps.attempts)) return deny("attempt-limit");
+  if (!isWarmCount(allowance.requestTimeUpperBoundMs) || allowance.requestTimeUpperBoundMs === 0
+    || (limits && !warmFitsTime(now, allowance.foregroundCompletedAt, limits.minutes, allowance.requestTimeUpperBoundMs))) return deny("time-limit");
+  if (limits && (!isWarmCount(allowance.attemptsUsed) || (limits.caps.attempts !== null && allowance.attemptsUsed >= limits.caps.attempts))) return deny("attempt-limit");
 
   const quote = highestPrices(endpoint, inputTokens);
   if (!isOpenRouterMoney(endpoint.pricing.prompt) || !isOpenRouterMoney(endpoint.pricing.completion) || !quote.prompt || !quote.completion) return deny("unknown-price");
@@ -149,6 +150,6 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput): O
   // token-priced quote is not a reason to synthesize a request rate in the catalogue or a charge in the ledger.
   const reservationUsd = sumOpenRouterMoney([multiplyOpenRouterMoney(sumOpenRouterMoney([quote.prompt, possibleWrite]), inputTokens),
     multiplyOpenRouterMoney(maxOutputRate, outputTokensUpperBound), quote.request ?? "0"]);
-  const denial = warmReservationDenial(allowance, limits.caps.usd, reservationUsd);
+  const denial = warmReservationDenial(allowance, limits?.caps.usd ?? null, reservationUsd);
   return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound: inputTokens, outputTokensUpperBound };
 }

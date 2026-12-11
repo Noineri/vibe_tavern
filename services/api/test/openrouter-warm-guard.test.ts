@@ -297,3 +297,14 @@ test("replay refuses stale prices, incomplete or mismatched bindings and receipt
   expect(decideOpenRouterReplay({ ...ctx, foreground: { ...ctx.foreground, inputTokens: null } })).toEqual({ admissible: false, reason: "unbounded-input" });
   expect(decideOpenRouterReplay(replayInput({ ...carbonRates, completion: undefined }))).toEqual({ admissible: false, reason: "unknown-price" });
 });
+
+test("manual replay bypasses only automatic limits, not the current key allowance or receipt binding", () => {
+  const ctx = replayInput();
+  const binding = { ...ctx.binding, preference: { routeTag: ctx.capture.routeTag, warmingEnabled: false } };
+  expect(decideOpenRouterReplay({ ...ctx, binding }, "manual").admissible).toBe(true);
+  expect(decideOpenRouterReplay({ ...ctx, binding }, "auto")).toEqual({ admissible: false, reason: "invalid-preference" });
+  const allowance = { ...ctx.allowance, keySpendLimit: { state: "limited" as const, remainingUsd: "0", limitUsd: "1", reset: null } };
+  expect(decideOpenRouterReplay({ ...ctx, binding, allowance }, "manual")).toEqual({ admissible: false, reason: "key-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, binding, foreground: { ...ctx.foreground, keyRevision: "rotated" } }, "manual"))
+    .toEqual({ admissible: false, reason: "unmatched-replay" });
+});

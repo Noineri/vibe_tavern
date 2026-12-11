@@ -18,9 +18,9 @@ import type { OpenRouterMetering } from "./openrouter-metering.js";
 import { decideOpenRouterWarm, type OpenRouterWarmGuardInput } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
 import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
-import { decideOpenRouterReplay, isWarmCount, matchesPaidWarmEcho, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
-import { boundedWarmCompletion, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
-import { matchingReplayForeground, OpenRouterManualCaptures } from "./openrouter-manual-replay.js";
+import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
+import { boundedWarmCompletion, classifyReplay, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type ObservedReplayOutcome, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
+import { matchingReplayForeground, matchesManualReplayIntent, OpenRouterManualCaptures, OpenRouterManualRuns, type ManualReplayCapture, type ManualReplayIntent } from "./openrouter-manual-replay.js";
 
 const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
 const LEASE_MS = 30_000;
@@ -99,6 +99,7 @@ interface ReplayEpisode extends WarmEpisode<OpenRouterPreparedReplay> {
   nextAt: number;
 }
 type ActiveEpisode = Episode | ReplayEpisode;
+type ManualDispatch = Pick<ReplayEpisode, "chatId" | "branchId" | "foreground" | "capture" | "attempts" | "controller"> & { lane: "manual" };
 interface Flight {
   profileId: string;
   keyRevision: string;
@@ -117,7 +118,7 @@ function compatibleEcho(observed: Echo, expected: Echo, routeTag: string): boole
     && (observed.endpointTag === null || observed.endpointTag === routeTag);
 }
 
-const episodeModel = (episode: ActiveEpisode) => episode.lane === "replay" ? episode.capture.candidate.model : episode.foreground.cacheModel;
+const episodeModel = (episode: ActiveEpisode | ManualDispatch) => episode.lane === "sliding" ? episode.foreground.cacheModel : episode.capture.candidate.model;
 
 /** ORR-63 owns authenticated lease/revocation calls; ORR-64/65 own the stop surfaces and ORR-66 supplies visible presence.
  * Nothing is resumed from storage on boot. Foreground always wins the shared run gate.
@@ -126,6 +127,7 @@ export class OpenRouterCacheWarmService {
   private readonly clock: WarmClock;
   private readonly episodes = new Map<string, ActiveEpisode>();
   private readonly manualCaptures = new OpenRouterManualCaptures();
+  private readonly manualRuns = new OpenRouterManualRuns();
   private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
@@ -159,6 +161,7 @@ export class OpenRouterCacheWarmService {
       if (this.disposed || owner.kind !== "chat" || !("mode" in owner)) return;
       const { chatId } = owner;
       if (state === "started") {
+        this.manualRuns.cancel(chatId);
         this.manualCaptures.discard(chatId);
         this.foreground.set(chatId, { count: 0 });
         this.invalidate(chatId);
@@ -219,16 +222,48 @@ export class OpenRouterCacheWarmService {
   async getManualReplay(chatId: string, branchId: string) {
     const captured = this.manualCaptures.get(chatId);
     if (!captured || captured.foreground.branchId !== branchId || this.foreground.has(chatId)) return;
+    return await this.resolveManualBinding(chatId, captured) ? captured : undefined;
+  }
+
+  private async resolveManualBinding(chatId: string, captured: ManualReplayCapture) {
     const { candidate, foreground, authority } = captured;
     const currentAuthority = await this.deps.authority?.(chatId);
-    const current = await this.deps.resolveCurrent({ chatId, branchId });
-    if (this.manualCaptures.get(chatId) !== captured) return;
+    const current = await this.deps.resolveCurrent({ chatId, branchId: foreground.branchId });
+    if (this.manualCaptures.get(chatId) !== captured || this.foreground.has(chatId)) return null;
     if (authority !== currentAuthority || !current || !this.matchesConnection(current.profile, foreground, candidate.model)
       || current.profile.openRouterModelPreferences?.[candidate.model]?.routeTag !== candidate.routeTag) {
       this.manualCaptures.discard(chatId);
-      return;
+      return null;
     }
-    return captured;
+    return current;
+  }
+
+  manualReplayBusy(chatId: string): boolean {
+    return this.foreground.has(chatId) || this.manualRuns.busy(chatId) || this.flights.has(chatId) || this.episodes.get(chatId)?.attempted === true;
+  }
+
+  async startManualReplay(chatId: string, intent: ManualReplayIntent) {
+    const captured = await this.getManualReplay(chatId, intent.branchId);
+    if (this.disposed || this.deps.liveFailClosed || !captured || captured.state || this.manualReplayBusy(chatId)
+      || this.manualCaptures.get(chatId) !== captured || !matchesManualReplayIntent(captured, intent)) return;
+    const done = this.manualRuns.start(chatId, captured, {
+      now: this.clock.now, schedule: (at, run) => this.clock.schedule(at, run),
+      current: () => this.resolveManualBinding(chatId, captured), refresh: this.deps.refresh, resolveFetch: this.deps.resolveFetch,
+      reservations: () => this.reservations(captured.foreground),
+      dispatch: (controller) => (fetcher, profile, admission, now, timeoutMs, classify) => this.dispatchWarm({ lane: "manual", chatId,
+        branchId: intent.branchId, capture: { candidate: captured.candidate, requestId: intent.requestId }, foreground: captured.foreground,
+        controller, attempts: 0 }, fetcher, profile, admission, now, timeoutMs, classify),
+      changed: (result) => {
+        const auto = this.episodes.get(chatId);
+        if (!auto) return;
+        if (result && result.outcome !== "not-sent" && auto.lane === "replay" && auto.capture.requestId === intent.requestId) {
+          if (result.outcome !== "hit" || !auto.limits) return this.stopEpisode(auto);
+          auto.nextAt = this.clock.now() + auto.limits.intervalSeconds * 1_000;
+        }
+        this.schedule(auto);
+      },
+    });
+    return { actionId: captured.actionId, done };
   }
 
   /** Server-granted TTL; renewing another device's lease neither admits nor duplicates an attempt. */
@@ -282,6 +317,7 @@ export class OpenRouterCacheWarmService {
   }
 
   invalidateChat(chatId: string): void {
+    this.manualRuns.cancel(chatId);
     this.manualCaptures.discard(chatId);
     const turn = this.foreground.get(chatId);
     if (turn) { turn.invalidated = true; turn.capture = undefined; }
@@ -306,6 +342,7 @@ export class OpenRouterCacheWarmService {
     this.detachSettlement();
     this.lineages.clear();
     this.manualCaptures.clear();
+    this.manualRuns.dispose();
     for (const chatId of this.episodes.keys()) this.invalidate(chatId);
     this.leases.clear();
     this.leaseUpdates.clear();
@@ -348,7 +385,7 @@ export class OpenRouterCacheWarmService {
     void this.deps.resolveCurrent(episode).then((current) => {
       if (this.episodes.get(chatId) !== episode) return;
       const limits = current && this.currentReplayLimits(current.profile, episode);
-      if (!limits || !this.canAttempt(episode)) return this.stopEpisode(episode);
+      if (!limits || !this.canAttempt(episode, true)) return this.stopEpisode(episode);
       episode.limits = limits;
       episode.nextAt = episode.foregroundCompletedAt + limits.intervalSeconds * 1_000;
       this.schedule(episode);
@@ -367,7 +404,7 @@ export class OpenRouterCacheWarmService {
     if (!limits) return;
     const end = replayExpiresAt(episode.foregroundCompletedAt, limits.minutes);
     if (now >= end || episode.nextAt >= end || warmCountReached(episode.attempts, limits.caps)) return this.stopEpisode(episode);
-    const alarm = Math.min(end, lease, episode.attempted ? end : Math.max(now, episode.nextAt));
+    const alarm = Math.min(end, lease, episode.attempted || this.manualRuns.busy(episode.chatId) ? end : Math.max(now, episode.nextAt));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= episode.nextAt && this.clock.now() < end) {
@@ -426,12 +463,8 @@ export class OpenRouterCacheWarmService {
     if (!decision.admissible || !pin) return stop();
     // Admission and reservation are synchronous after the final authority/profile read. No other flight
     // can slip in between the key-budget calculation and the single POST.
-    const settled = await this.dispatchWarm(episode, fetcher, current.profile, decision, now, requestTimeUpperBoundMs, (value, receipt) =>
-      boundedWarmCompletion(value, decision.outputTokensUpperBound, true) && isWarmCount(receipt.cacheReadTokens) && receipt.cacheReadTokens > 0
-      && isWarmCount(receipt.inputTokens) && receipt.cacheReadTokens <= receipt.inputTokens && receipt.inputTokens <= decision.inputTokensUpperBound
-      && matchesPaidWarmEcho(rowEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null,
-        endpointTag: receipt.endpointTag ?? null, pinMismatch: receipt.pinMismatch ?? null }), pin));
-    if (!settled?.hit || !isOpenRouterMoney(settled.row?.cost) || !this.canAttempt(episode)) return stop();
+    const settled = await this.dispatchWarm(episode, fetcher, current.profile, decision, now, requestTimeUpperBoundMs, classifyReplay(decision, pin));
+    if (settled?.outcome !== "hit" || !isOpenRouterMoney(settled.row?.cost) || !this.canAttempt(episode)) return stop();
     episode.settled = sumOpenRouterMoney([episode.settled, settled.row.cost]);
     episode.limits = { ...captured, ...limits };
     if (warmCountReached(episode.attempts, limits.caps) || (limits.caps.usd !== null && compareOpenRouterMoney(episode.settled, limits.caps.usd) >= 0)) return stop();
@@ -463,9 +496,9 @@ export class OpenRouterCacheWarmService {
     return deadline;
   }
 
-  private canAttempt(episode: ActiveEpisode): boolean {
+  private canAttempt(episode: ActiveEpisode, ignoreManual = false): boolean {
     return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId)
-      && this.clock.now() < this.leaseDeadline(episode);
+      && (ignoreManual || !this.manualRuns.busy(episode.chatId)) && this.clock.now() < this.leaseDeadline(episode);
   }
 
   private schedule(episode: ActiveEpisode): void {
@@ -477,7 +510,7 @@ export class OpenRouterCacheWarmService {
     const visible = lease > now;
     if (now >= expiry || (episode.leaseBound && !visible)) return this.invalidate(episode.chatId);
     episode.leaseBound ||= visible;
-    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted ? expiry : Math.max(now, expiry - LEAD_MS));
+    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted || this.manualRuns.busy(episode.chatId) ? expiry : Math.max(now, expiry - LEAD_MS));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= expiry - LEAD_MS) {
@@ -588,9 +621,9 @@ export class OpenRouterCacheWarmService {
       && receipt.inputTokens !== undefined && receipt.cacheReadTokens <= receipt.inputTokens && receipt.inputTokens <= (proof.inputTokensUpperBound ?? -1)
       && (receipt.endpointTag !== undefined || withoutTagIsUnambiguous)
       && compatibleEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null, endpointTag: receipt.endpointTag ?? null,
-        pinMismatch: receipt.pinMismatch ?? null }, echo, candidate.routeTag));
+        pinMismatch: receipt.pinMismatch ?? null }, echo, candidate.routeTag) ? "hit" : "unknown");
     const { row: recorded, receipt } = result ?? {};
-    if (result?.hit && recorded?.cost != null && this.canAttempt(episode)) {
+    if (result?.outcome === "hit" && recorded?.cost != null && this.canAttempt(episode)) {
       const revised = this.estimate(this.deps.meter.cacheReceipts(episode.chatId), episode.branchId, this.clock.now());
       if (revised?.state === "warm" && revised.provenance.requestId === episode.estimate.provenance.requestId && revised.warmUntil > episode.estimate.warmUntil) {
         episode.settled = sumOpenRouterMoney([episode.settled, recorded.cost]);
@@ -622,27 +655,31 @@ export class OpenRouterCacheWarmService {
     return before.proxyMode === after.proxyMode && before.proxyId === after.proxyId;
   }
 
-  private allowance(episode: ActiveEpisode, keySpendLimit: Allowance["keySpendLimit"]) {
-    const { providerProfileId, keyRevision } = episode.foreground;
-    return { foregroundCompletedAt: episode.foregroundCompletedAt, settledWarmChargesUsd: episode.settled, attemptsUsed: episode.attempts,
-      outstandingReservationsUsd: sumOpenRouterMoney([...this.flights.values()].filter((flight) => flight.profileId === providerProfileId
-        && flight.keyRevision === keyRevision).map((flight) => flight.reservation)), keySpendLimit };
+  private reservations({ providerProfileId, keyRevision }: OpenRouterRequest) {
+    return sumOpenRouterMoney([...this.flights.values()].filter((flight) => flight.profileId === providerProfileId
+      && flight.keyRevision === keyRevision).map((flight) => flight.reservation));
   }
 
-  private async dispatchWarm(episode: ActiveEpisode, fetcher: ProviderFetch, profile: StoredProviderProfileWithAuthorization,
+  private allowance(episode: ActiveEpisode, keySpendLimit: Allowance["keySpendLimit"]) {
+    return { foregroundCompletedAt: episode.foregroundCompletedAt, settledWarmChargesUsd: episode.settled, attemptsUsed: episode.attempts,
+      outstandingReservationsUsd: this.reservations(episode.foreground), keySpendLimit };
+  }
+
+  private async dispatchWarm(episode: ActiveEpisode | ManualDispatch, fetcher: ProviderFetch, profile: StoredProviderProfileWithAuthorization,
     decision: { reservationUsd: string; wire: OpenRouterPinWire }, now: number, timeoutMs: number,
-    matchesHit: (value: unknown, receipt: OpenRouterObservation) => boolean) {
+    classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome) {
     const { chatId, branchId, capture: { candidate }, foreground: { providerProfileId, keyRevision } } = episode;
-    if (!this.canAttempt(episode) || this.flights.has(chatId)) return;
+    const eligible = () => episode.lane === "manual" ? !this.foreground.has(chatId) && !episode.controller.signal.aborted : this.canAttempt(episode);
+    if (!eligible() || this.flights.has(chatId)) return;
     const deadline = now + timeoutMs;
     const joined = Promise.withResolvers<void>();
     this.flights.set(chatId, { profileId: providerProfileId, keyRevision, reservation: decision.reservationUsd, wait: joined.promise, deadline });
-    const timeout = this.clock.schedule(deadline, () => this.stopEpisode(episode));
+    const timeout = episode.lane === "manual" ? undefined : this.clock.schedule(deadline, () => this.stopEpisode(episode));
     try {
       const { requestId, settle } = this.deps.meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
         sentAt: now, purpose: "warm", freeAttempt: false });
       let receipt: OpenRouterObservation = { sentAt: now };
-      let hit = false;
+      let outcome: ObservedReplayOutcome = "unknown";
       const signal = episode.controller.signal;
       try {
         episode.attempts++;
@@ -651,19 +688,22 @@ export class OpenRouterCacheWarmService {
         if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
           const observed = observeOpenRouterResponse(response, [], now, undefined, { settle: (value) => { receipt = value; } });
           const value: unknown = await observed.json();
-          hit = this.canAttempt(episode) && this.clock.now() < deadline && !!receipt.generationId && isOpenRouterMoney(receipt.cost)
-            && compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0 && matchesHit(value, receipt);
+          if (eligible() && this.clock.now() < deadline && !!receipt.generationId && isOpenRouterMoney(receipt.cost)
+            && compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0) outcome = classify(value, receipt);
         } else {
           if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) receipt.cost = "0";
           await response.body?.cancel();
         }
+      } catch {
+        // A transport abort or malformed body is not evidence of a cache read; keep any observed spend.
+        outcome = "unknown";
       } finally {
-        settle(hit && episode.lane === "sliding" ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m",
+        settle(outcome === "hit" && episode.lane === "sliding" ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m",
           cachePrefixIdentity: episode.capture.candidate.prefixIdentity, cacheRouteTag: candidate.routeTag, cacheEventAt: now } : receipt);
       }
-      return { hit, receipt, row: this.deps.meter.cacheReceipts(chatId).find((row) => row.requestId === requestId) };
+      return { outcome, receipt, row: this.deps.meter.cacheReceipts(chatId).find((row) => row.requestId === requestId) };
     } finally {
-      timeout();
+      timeout?.();
       this.flights.delete(chatId);
       joined.resolve();
     }

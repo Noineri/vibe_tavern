@@ -1,13 +1,117 @@
 import { randomUUID } from "node:crypto";
-import { isOpenRouterMoney } from "@vibe-tavern/domain";
+import { isOpenRouterMoney, resolveProviderAuthorization, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import type { OpenRouterRequest } from "@vibe-tavern/db";
-import type { OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
+import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
+import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
+import type { OpenRouterEndpointsRefresh } from "../providers/openrouter-endpoints-mirror.js";
+import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
+import { decideOpenRouterReplay, resolvePaidWarmRoute, type OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
+import { classifyReplay, type ApprovedReplay, type ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
 
 export interface ManualReplayCapture {
   readonly actionId: string;
   readonly candidate: OpenRouterPreparedReplay;
   readonly foreground: OpenRouterRequest & { branchId: string };
   readonly authority: string;
+  state?: "pending" | ManualReplayResult;
+}
+
+export interface ManualReplayIntent {
+  actionId: string;
+  requestId: string;
+  branchId: string;
+  profileId: string;
+  model: string;
+  route: string;
+}
+
+export interface ManualReplayResult {
+  outcome: ObservedReplayOutcome | "not-sent";
+  costUsd: string | null;
+}
+
+export type ManualReplayScope = { chatId: string; branchId: string };
+type Current = { profile: StoredProviderProfileWithAuthorization; keySpendLimit: OpenRouterWarmAllowance["keySpendLimit"] };
+type Classifier = (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome;
+type ManualTransport = (transport: ProviderFetch, profile: Current["profile"], admission: ApprovedReplay, now: number,
+  timeoutMs: number, classify: Classifier) => Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
+
+export const manualReplayIntent = ({ actionId, foreground, candidate }: ManualReplayCapture): ManualReplayIntent => ({
+  actionId, requestId: foreground.requestId, branchId: foreground.branchId, profileId: candidate.providerProfileId,
+  model: candidate.model, route: candidate.routeTag,
+});
+
+export function matchesManualReplayIntent(capture: ManualReplayCapture, intent: ManualReplayIntent): boolean {
+  const current = manualReplayIntent(capture);
+  return current.actionId === intent.actionId && current.requestId === intent.requestId && current.branchId === intent.branchId
+    && current.profileId === intent.profileId && current.model === intent.model && current.route === intent.route;
+}
+
+const notSent: ManualReplayResult = { outcome: "not-sent", costUsd: null };
+
+/** Local one-shot ownership from claim through preparation and the existing shared flight. */
+export class OpenRouterManualRuns {
+  private readonly pending = new Map<string, AbortController>();
+
+  busy(chatId: string): boolean { return this.pending.has(chatId); }
+  cancel(chatId: string): void { this.pending.get(chatId)?.abort(); }
+  dispose(): void { for (const controller of this.pending.values()) controller.abort(); }
+
+  start(chatId: string, captured: ManualReplayCapture, deps: {
+    now(): number;
+    schedule(at: number, run: () => void): () => void;
+    current(): Promise<Current | null>;
+    refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
+    resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
+    reservations(): string;
+    dispatch(controller: AbortController): ManualTransport;
+    changed(result?: ManualReplayResult): void;
+  }): Promise<ManualReplayResult> {
+    const controller = new AbortController();
+    this.pending.set(chatId, controller);
+    captured.state = "pending";
+    const completed = Promise.withResolvers<ManualReplayResult>();
+    const deadline = deps.now() + FLEX_BUDGET_MS;
+    let dispatched = false;
+    const cancelTimer = deps.schedule(deadline, () => controller.abort());
+    controller.signal.addEventListener("abort", () => completed.resolve(dispatched ? { outcome: "unknown", costUsd: null } : notSent), { once: true });
+    deps.changed();
+    const run = async (): Promise<ManualReplayResult> => {
+      const { candidate, foreground } = captured;
+      const before = await deps.current();
+      if (!before || controller.signal.aborted) return notSent;
+      const fetcher = await deps.resolveFetch(before.profile) ?? fetch;
+      if (controller.signal.aborted) return notSent;
+      const pricesFreshSince = deps.now();
+      const refresh = await deps.refresh(candidate.model, fetcher, controller.signal);
+      const current = await deps.current();
+      if (!current || controller.signal.aborted || current.profile.proxyMode !== before.profile.proxyMode || current.profile.proxyId !== before.profile.proxyId) return notSent;
+      const { profile, keySpendLimit } = current;
+      const now = deps.now();
+      const requestTimeUpperBoundMs = deadline - now;
+      const route = { refresh, pricesFreshSince };
+      const connection = { endpoint: profile.endpoint, generationMode: profile.generationMode, providerPreset: profile.providerPreset,
+        authKind: resolveProviderAuthorization(profile.authorization).authKind };
+      const decision = decideOpenRouterReplay({ now, route, foreground, capture: candidate, captureRequestId: foreground.requestId,
+        binding: { chatId, branchId: foreground.branchId, providerProfileId: profile.id, keyRevision: candidate.keyRevision, model: candidate.model,
+          connection, preference: profile.openRouterModelPreferences?.[candidate.model] },
+        allowance: { foregroundCompletedAt: now, settledWarmChargesUsd: "0", outstandingReservationsUsd: deps.reservations(), keySpendLimit,
+          attemptsUsed: 0, requestTimeUpperBoundMs },
+      }, "manual");
+      const pin = resolvePaidWarmRoute({ ...route, now, model: candidate.model, tag: candidate.routeTag, connection });
+      if (!decision.admissible || !pin) return notSent;
+      dispatched = true;
+      const receipt = await deps.dispatch(controller)(fetcher, profile, decision, now, requestTimeUpperBoundMs, classifyReplay(decision, pin));
+      return receipt ? { outcome: receipt.outcome, costUsd: receipt.row?.cost ?? null } : notSent;
+    };
+    return Promise.race([completed.promise, run().catch(() => dispatched ? { outcome: "unknown" as const, costUsd: null } : notSent)]).then((result) => {
+      cancelTimer();
+      this.pending.delete(chatId);
+      captured.state = result;
+      deps.changed(result);
+      return result;
+    });
+  }
 }
 
 export function matchingReplayForeground(candidate: OpenRouterPreparedReplay, row: OpenRouterRequest | undefined): row is ManualReplayCapture["foreground"] {

@@ -1,8 +1,11 @@
 import { compareOpenRouterMoney, isRecord, resolveOpenRouterWarmingLimits, type OpenRouterWarmingCaps } from "@vibe-tavern/domain";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
-import { isWarmCount } from "./openrouter-replay-admission.js";
+import type { OpenRouterObservation } from "../../infrastructure/ai/provider-execution-types.js";
+import { isWarmCount, matchesPaidWarmEcho, type OpenRouterReplayDecision, type resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 
 export type SavedWarmLimits = NonNullable<ReturnType<typeof resolveOpenRouterWarmingLimits>>;
+export type ObservedReplayOutcome = "hit" | "miss" | "unknown";
+export type ApprovedReplay = Extract<OpenRouterReplayDecision, { admissible: true }>;
 type EpisodeLimits = Pick<SavedWarmLimits, "minutes" | "caps">;
 
 /** Tightening is effective before dispatch; loosening never enlarges the original episode. */
@@ -41,4 +44,14 @@ export function boundedWarmCompletion(value: unknown, outputBound: number, allow
   const reasoning = details?.reasoning_tokens;
   return allowReasoning ? reasoning == null || (isWarmCount(reasoning) && reasoning <= output)
     : !message.reasoning && !message.reasoning_details && (reasoning == null || reasoning === 0);
+}
+
+export function classifyReplay(decision: ApprovedReplay, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
+  return (value: unknown, receipt: OpenRouterObservation): ObservedReplayOutcome => {
+    if (!boundedWarmCompletion(value, decision.outputTokensUpperBound, true) || !isWarmCount(receipt.cacheReadTokens)
+      || !isWarmCount(receipt.inputTokens) || receipt.cacheReadTokens > receipt.inputTokens || receipt.inputTokens > decision.inputTokensUpperBound
+      || !matchesPaidWarmEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null,
+        endpointTag: receipt.endpointTag ?? null, pinMismatch: receipt.pinMismatch ?? null }, pin)) return "unknown";
+    return receipt.cacheReadTokens > 0 ? "hit" : "miss";
+  };
 }

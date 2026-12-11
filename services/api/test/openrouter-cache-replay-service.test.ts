@@ -8,7 +8,7 @@ import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
-import { OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
+import { manualReplayIntent, OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
@@ -111,7 +111,12 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
     await clock.jump(to);
     lease();
   };
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply,
+  const manualIntent = async () => {
+    const capture = await service.getManualReplay(chatId, branchId);
+    if (!capture) throw new Error("Missing local manual replay capture");
+    return manualReplayIntent(capture);
+  };
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent,
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
     rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
     quota: () => createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: new OpenRouterRequestStore(stores.db) }).request(`/api/chats/${chatId}/quota`),
@@ -184,6 +189,92 @@ test("the capture buffer rejects mismatched receipts and evicts old prompts with
     buffer.keep("another-chat", candidate, { ...foreground, chatId: "another-chat" }, authority);
     expect(buffer.get(chatId)).toBeUndefined();
     expect(buffer.get("another-chat")).toBeDefined();
+  } finally { h.service.dispose(); }
+});
+
+test.each([false, true])("manual sends once on Carbon Flex even with auto off or unable to afford a replay (auto %s)", async (warmingEnabled) => {
+  const h = await setup(routes[0], { warmingEnabled, warmingLimitMinutes: "1", warmingCaps: { usd: "0.0001", attempts: 1 } });
+  try {
+    if (warmingEnabled) h.lease();
+    await h.send();
+    await h.clock.jump(61_000);
+    const intent = await h.manualIntent();
+    const requests = await Promise.all([h.service.startManualReplay(chatId, intent), h.service.startManualReplay(chatId, intent)]);
+    expect(requests.filter(Boolean)).toHaveLength(1);
+    expect(await requests.find(Boolean)?.done).toEqual({ outcome: "hit", costUsd: "0.0009" });
+    expect(await h.service.startManualReplay(chatId, intent)).toBeUndefined();
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toEqual({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false }, service_tier: "flex", stream: false, max_tokens: 1, messages, reasoning });
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheEventAt: null })]);
+    expect(await (await h.quota()).json()).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
+  } finally { h.service.dispose(); }
+});
+
+test.each([0, 4500])("manual result %s stops or defers an already scheduled observational replay", async (cached) => {
+  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 1 } });
+  try {
+    h.lease(); await h.send(); await h.visibleThrough(0, 260_000);
+    h.onWarm(() => h.reply("manual", cached));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toEqual({ outcome: cached > 0 ? "hit" : "miss", costUsd: "0.0009" });
+    await h.visibleThrough(260_000, 529_999);
+    expect(h.warms).toHaveLength(1);
+    h.onWarm(() => h.reply("automatic"));
+    await h.clock.jump(530_000);
+    await h.visibleThrough(530_000, 850_000);
+    expect(h.warms.map(({ at }) => at)).toEqual(cached > 0 ? [260_000, 530_000] : [260_000]);
+  } finally { h.service.dispose(); }
+});
+
+test("OFF does not abort an accepted manual shot, but foreground cancels it and preserves a late observed charge", async () => {
+  const h = await setup();
+  try {
+    h.lease(); await h.send();
+    const pending = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    await h.edit({ warmingEnabled: false });
+    h.service.revoke(h.profile.id, routes[0].model);
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    const next = h.foreground(() => undefined);
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    expect(await action.done).toEqual({ outcome: "unknown", costUsd: null });
+    pending.resolve(h.reply("late-manual"));
+    await next;
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheEventAt: null })]);
+  } finally { h.service.dispose(); }
+});
+
+test("manual capacity refusal is not retried and does not masquerade as a verified miss", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  try {
+    await h.send();
+    h.onWarm(() => new Response(null, { status: 503, headers: { "Retry-After": "1" } }));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toEqual({ outcome: "unknown", costUsd: "0" });
+    await h.clock.jump(600_000);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("the manual wall deadline settles a stuck flex action without retry", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  try {
+    await h.send();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    await h.clock.jump(600_000);
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    expect(await action.done).toEqual({ outcome: "unknown", costUsd: null });
+    pending.reject(new Error("fixture abort"));
+    expect(h.warms).toHaveLength(1);
   } finally { h.service.dispose(); }
 });
 
