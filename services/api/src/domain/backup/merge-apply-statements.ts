@@ -3,15 +3,19 @@
  * wave 5 items 3–4) — one cohesive concern, extracted from
  * backup-merge-apply.ts when the skip pass pushed that file over its
  * 800-line arch-gate cap (the recorded-outcome extraction to
- * restore-result.ts set the precedent). Pure SQL-shape builders over the
- * BR-7 schema facts and the BR-2 inventory: how an arriving entity's family
- * rows are attributed, and how each column of an arriving row is rewritten
- * through the engine's id map. The engine owns the transaction and the
- * phases; this module owns what those phases' statements look like.
+ * restore-result.ts set the precedent). SQL-shape builders over the BR-7
+ * schema facts and the BR-2 inventory: how an arriving entity's family rows
+ * are attributed, how each column of an arriving row is rewritten through
+ * the engine's id map, and the «take from backup» write statements (the
+ * scoped family delete, the root update — moved here with the BR-8b JSON
+ * pass, the same cap remedy). The engine owns the transaction and the
+ * phases; this module owns what those phases' statements look like, and the
+ * two write statements execute exactly what they build.
  */
 
+import { Database } from "bun:sqlite";
 import { NON_ENTITY_ID_COLUMNS, ROOT_ENTITIES, type ReferenceSite, type RootEntityRule } from "./backup-inventory.js";
-import { cascadeChains, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
+import { BACKUP_SCHEMA, cascadeChains, comparedColumnsFor, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -185,4 +189,56 @@ export function identityColumns(tableFacts: MergeSchemaFacts, rule: RootEntityRu
 	if (tableFacts.primaryKeys.length > 0) return tableFacts.primaryKeys;
 	if (tableFacts.table === rule.root) return ruleKeyColumns;
 	throw new Error(`The merge engine cannot identify rows of ${tableFacts.table}.`);
+}
+
+// ─── «Take from backup» write phases ─────────────────────────────────────────
+// Moved here from the engine when the JSON fix-up pass pushed it over its
+// arch-gate cap (the same recorded-extraction remedy as the skip pass before
+// it): both are single statements built from the attribution / key
+// predicates this module owns.
+
+/** Scoped deletion of one arriving entity's family rows — every row the
+ *  cascade chains attribute to it, in the given schema. Never the root row. */
+export function deleteFamilyRows(
+	db: Database,
+	rule: RootEntityRule,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	keyColumns: readonly string[],
+	keyValues: readonly MergeKeyValue[],
+): void {
+	const family = [rule.root, ...rule.owns].filter((table) => table !== rule.root);
+	const familySet = new Set<string>(family);
+	const depthOf = (table: string): number =>
+		cascadeChains(table, rule.root, familySet, byTable).reduce((max, hops) => Math.max(max, hops.length), 0);
+	const ordered = [...family].sort((a, b) => depthOf(b) - depthOf(a));
+	for (const table of ordered) {
+		const filter = ownedAttribution("main", table, rule, byTable, keyColumns, keyValues, table);
+		db.query(`DELETE FROM main.${q(table)} WHERE ${filter.sql}`).run(...filter.params);
+	}
+}
+
+/** The root row's update for «take from backup»: every compared column takes
+ *  the backup's value; secret columns stay when the backup does not carry
+ *  secrets (a keys-off backup does not claim the key — the current value is
+ *  the one that exists). The row is updated by id, never deleted. */
+export function updateRootRow(
+	db: Database,
+	work: { readonly rule: RootEntityRule; readonly keyColumns: readonly string[] },
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	keyValues: readonly MergeKeyValue[],
+	secretsIncluded: boolean,
+): void {
+	const rootFacts = byTable.get(work.rule.root);
+	if (rootFacts === undefined) return;
+	const compared = comparedColumnsFor(rootFacts, secretsIncluded);
+	if (compared.length === 0) return;
+	const sets = compared
+		.map((column) => `${q(column)} = (SELECT meB.${q(column)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} AS meB WHERE ${keyPredicate(work.keyColumns, "meB")})`)
+		.join(", ");
+	// Binding order is statement order: every SET's subquery predicate first
+	// (one key-predicate copy per compared column), the outer WHERE last.
+	const params: MergeKeyValue[] = [];
+	for (let index = 0; index < compared.length; index += 1) params.push(...keyValues);
+	params.push(...keyValues);
+	db.query(`UPDATE main.${q(work.rule.root)} SET ${sets} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`).run(...params);
 }

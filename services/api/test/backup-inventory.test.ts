@@ -20,11 +20,13 @@ import {
 	DATA_DIR_EXCLUSIONS,
 	SECRET_COLUMNS,
 	BACKUP_TABLE_CLASSES,
+	type DataDirExclusion,
+} from "../src/domain/backup/backup-inventory.js";
+import {
 	findBackupInventoryViolations,
 	findDataDirExclusionViolations,
-	type DataDirExclusion,
 	type SchemaTableFacts,
-} from "../src/domain/backup/backup-inventory.js";
+} from "../src/domain/backup/backup-inventory-guard.js";
 import { matchingDataDirExclusion, walkDataDir } from "../src/domain/backup/backup-service.js";
 
 let dataRoot = "";
@@ -201,5 +203,75 @@ describe("backup inventory guard — synthetic facts prove each rule fires", () 
 		expect(violations[0]?.detail).toContain("../outside");
 		// The real list stays clean.
 		expect(findDataDirExclusionViolations(DATA_DIR_EXCLUSIONS)).toHaveLength(0);
+	});
+
+	// BR-8b: every JSON column of a content/traces table needs a verdict in
+	// backup-json-columns.ts — a new JSON column without one turns red here.
+	it("flags a JSON column that carries neither a site nor a non-entity verdict", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "lore_entries");
+		if (!target) throw new Error("lore_entries table missing from schema facts");
+		target.columns = [...target.columns, "brand_new_json"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "json-column-unresolved" && v.detail.includes("lore_entries.brand_new_json")),
+		).toBe(true);
+	});
+
+	it("sees a JSON column only on a traces table, too", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "prompt_traces");
+		if (!target) throw new Error("prompt_traces table missing from schema facts");
+		target.columns = [...target.columns, "future_trace_json"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "json-column-unresolved" && v.detail.includes("prompt_traces.future_trace_json")),
+		).toBe(true);
+	});
+
+	it("does not flag a non-JSON-named column without the declared exception", () => {
+		// The recognition contract is the `*_json` convention plus the declared
+		// non-suffix exceptions (backup-json-columns.ts): a plain column named
+		// `notes` is not seen by the JSON rule — it must either follow the
+		// convention or join the exception list to be guarded.
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "lore_entries");
+		if (!target) throw new Error("lore_entries table missing from schema facts");
+		target.columns = [...target.columns, "notes"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(violations.some((v) => v.rule === "json-column-unresolved")).toBe(false);
+	});
+
+	it("flags a declared JSON reference site whose column the schema dropped", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "chats");
+		if (!target) throw new Error("chats table missing from schema facts");
+		target.columns = target.columns.filter((c) => c !== "coauthor_lorebook_ids_json");
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "json-site-column-missing" && v.detail.includes("chats.coauthor_lorebook_ids_json")),
+		).toBe(true);
+	});
+
+	it("flags a JSON non-entity verdict naming a column that does not exist", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "prompt_traces");
+		if (!target) throw new Error("prompt_traces table missing from schema facts");
+		target.columns = target.columns.filter((c) => c !== "sent_config_json");
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "json-verdict-column-missing" && v.detail.includes("prompt_traces.sent_config_json")),
+		).toBe(true);
+	});
+
+	it("flags a JSON-name exception whose column disappeared", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "service_prompt_profiles");
+		if (!target) throw new Error("service_prompt_profiles table missing from schema facts");
+		target.columns = target.columns.filter((c) => c !== "overrides");
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "json-exception-column-missing" && v.detail.includes("service_prompt_profiles.overrides")),
+		).toBe(true);
 	});
 });

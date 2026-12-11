@@ -26,7 +26,14 @@
  *   under it, re-id'ing colliding family-row ids too, and rewrites every
  *   ARRIVING row's references through the inventory's reference sites —
  *   foreign keys, FK-less soft pointers, polymorphic junctions, and the
- *   legacy flat-asset pointers (relocated per the probed file facts);
+ *   legacy flat-asset pointers (relocated per the probed file facts) — plus
+ *   every declared JSON reference site (BR-8b, backup-json-columns.ts): the
+ *   engine's post-insert pass rewrites an inserted row's JSON columns
+ *   through the declared shapes with the SAME seeded id map, carries an
+ *   unparseable document exactly as it came (counted in
+ *   `skippedJsonDocuments`), and never touches rows of the CURRENT install
+ *   (only the rows this merge inserted are addressed, by the identity
+ *   RETURNING captured at insert time);
  *   rows in the CURRENT install are never rewritten (the current entity the
  *   user kept keeps every reference pointing at it);
  * - entities only in the backup are inserted under every policy; identical
@@ -84,26 +91,28 @@ import { renameWithRetry } from "@vibe-tavern/db";
 import { unprocessable } from "../../shared/errors.js";
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
 import { NON_ENTITY_ID_COLUMNS, ROOT_ENTITIES, type RootEntityRule } from "./backup-inventory.js";
+import type { JsonReferenceSite } from "./backup-json-columns.js";
 import {
 	BACKUP_SCHEMA,
-	cascadeChains,
 	collectRootEntitySets,
-	comparedColumnsFor,
 	q,
 	readSchemaFacts,
 	type MergeSchemaFacts,
 } from "./backup-merge-analysis.js";
 import {
 	buildSiteIndex,
+	deleteFamilyRows,
 	ID_MAP_TABLE,
 	identityColumns,
 	isProvenanceColumn,
 	keyPredicate,
 	ownedAttribution,
 	rewriteForColumn,
+	updateRootRow,
 	type DeclaredSite,
 	type MergeKeyValue,
 } from "./merge-apply-statements.js";
+import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -178,6 +187,10 @@ export interface MergeApplyResult {
 	 *  collides with a current row (unresolvable keys, content-addressed
 	 *  chunks) — counted per table (diagnostics for the log). */
 	readonly skippedRows: Readonly<Record<string, number>>;
+	/** Arriving JSON documents that could not be parsed and were carried
+	 *  exactly as they came (BR-8b's no-silent-skip rule) — counted per
+	 *  `<table>.<column>`. */
+	readonly skippedJsonDocuments: Readonly<Record<string, number>>;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -212,9 +225,12 @@ interface RootWork {
 }
 
 // The statement builders this module's phases are written with — the key
-// predicates, the family-row attribution, and the per-column reference
-// rewrites — live in merge-apply-statements.ts (extracted when the skip pass
-// pushed this file over the arch-gate cap).
+// predicates, the family-row attribution, the per-column reference
+// rewrites, and the «take from backup» write statements (the scoped family
+// delete and the root update) — live in merge-apply-statements.ts
+// (extracted when the skip pass pushed this file over the arch-gate cap;
+// the write statements moved with the BR-8b JSON pass). The JSON rewrite
+// lives in merge-json-rewrite.ts (the same remedy, BR-8b).
 
 
 // ─── The engine ──────────────────────────────────────────────────────────────
@@ -238,6 +254,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		const byTable = new Map(facts.map((f) => [f.table, f]));
 		const assetsRule = ROOT_ENTITIES.find((r) => r.root === "assets");
 		const sitesByTable = buildSiteIndex();
+		const jsonSitesByTable = buildJsonSiteIndex();
 
 		// ── Phase A (read-only): classify every root's backup entities. The
 		// traces family participates through the same sets — a backup taken
@@ -288,6 +305,11 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			const applied = { inserted: 0, overwritten: 0, keptBoth: 0 };
 			const mediaEntities: MergeMediaEntityEntry[] = [];
 			const mediaAssets: MergeMediaAssetEntry[] = [];
+			// The JSON rewrite's id map read (BR-8b): the map is fully seeded in
+			// B2/B3 before the first insert, so every arriving row's JSON sees
+			// the complete mapping — the COALESCE rule of the scalar rewrites.
+			const jsonLookup: JsonIdLookup = (root, id) => seededMap.get(root)?.get(id) ?? id;
+			const jsonSkips: Record<string, number> = {};
 			// The flat arriving-entity list, in the roots' own order — every
 			// write phase below walks THIS list, and the skip pass (B2c)
 			// addresses each entity by its index in it.
@@ -487,8 +509,17 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				const work = entity.work;
 				const arrival = entity.arrival;
 				const keyValues = decodeKey(arrival.encodedKey);
-				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, keyValues)) {
+				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, jsonSitesByTable, jsonLookup, jsonSkips, keyValues)) {
 					skippedRows[table] = (skippedRows[table] ?? 0) + count;
+				}
+				// A «take from backup» conflict's ROOT row was UPDATEd in place
+				// (B1) — it never passes the insert above, so its JSON fix-up
+				// runs through its unchanged key (see rewriteJsonForRootRow).
+				if (input.conflictPolicy === "take-backup" && arrival.classification === "conflict") {
+					const rootSkips = rewriteJsonForRootRow(db, byTable.get(work.rule.root), work.keyColumns, keyValues, jsonSitesByTable.get(work.rule.root) ?? [], jsonLookup);
+					for (const [key, count] of Object.entries(rootSkips.skipped)) {
+						jsonSkips[key] = (jsonSkips[key] ?? 0) + count;
+					}
 				}
 				if (arrival.classification === "new") applied.inserted += 1;
 				else if (input.conflictPolicy === "keep-both") applied.keptBoth += 1;
@@ -516,6 +547,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				applied,
 				skippedEntities,
 				skippedRows,
+				skippedJsonDocuments: jsonSkips,
 			};
 		} catch (error) {
 			try {
@@ -643,52 +675,6 @@ function decodeKey(encodedKey: string): readonly MergeKeyValue[] {
 	return parsed.map((value) => (value === null ? null : String(value)));
 }
 
-/** Scoped deletion of one arriving entity's family rows — every row the
- *  cascade chains attribute to it, in the given schema. Never the root row. */
-function deleteFamilyRows(
-	db: Database,
-	rule: RootEntityRule,
-	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	keyColumns: readonly string[],
-	keyValues: readonly MergeKeyValue[],
-): void {
-	const family = [rule.root, ...rule.owns].filter((table) => table !== rule.root);
-	const familySet = new Set<string>(family);
-	const depthOf = (table: string): number =>
-		cascadeChains(table, rule.root, familySet, byTable).reduce((max, hops) => Math.max(max, hops.length), 0);
-	const ordered = [...family].sort((a, b) => depthOf(b) - depthOf(a));
-	for (const table of ordered) {
-		const filter = ownedAttribution("main", table, rule, byTable, keyColumns, keyValues, table);
-		db.query(`DELETE FROM main.${q(table)} WHERE ${filter.sql}`).run(...filter.params);
-	}
-}
-
-/** The root row's update for «take from backup»: every compared column takes
- *  the backup's value; secret columns stay when the backup does not carry
- *  secrets (a keys-off backup does not claim the key — the current value is
- *  the one that exists). The row is updated by id, never deleted. */
-function updateRootRow(
-	db: Database,
-	work: RootWork,
-	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	keyValues: readonly MergeKeyValue[],
-	secretsIncluded: boolean,
-): void {
-	const rootFacts = byTable.get(work.rule.root);
-	if (rootFacts === undefined) return;
-	const compared = comparedColumnsFor(rootFacts, secretsIncluded);
-	if (compared.length === 0) return;
-	const sets = compared
-		.map((column) => `${q(column)} = (SELECT meB.${q(column)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} AS meB WHERE ${keyPredicate(work.keyColumns, "meB")})`)
-		.join(", ");
-	// Binding order is statement order: every SET's subquery predicate first
-	// (one key-predicate copy per compared column), the outer WHERE last.
-	const params: MergeKeyValue[] = [];
-	for (let index = 0; index < compared.length; index += 1) params.push(...keyValues);
-	params.push(...keyValues);
-	db.query(`UPDATE main.${q(work.rule.root)} SET ${sets} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`).run(...params);
-}
-
 /**
  * Insert one arriving entity's whole family (root row + owned rows) with
  * every reference column rewritten through the id map and every unique
@@ -700,12 +686,21 @@ function updateRootRow(
  * updated in place a moment ago. Returns the per-table count of those
  * skipped rows — a skip is acceptable, a silent one is not (the caller
  * reports them in the result's `skippedRows`).
+ *
+ * Tables with declared JSON reference sites (BR-8b) also capture their
+ * inserted rows' post-rewrite identities through `RETURNING` and pass them
+ * to the JSON fix-up (`rewriteInsertedJsonColumns`) — the only rows that
+ * pass may be rewritten, so a current install's row is never touched even
+ * when a skipped arriving row's would-be identity belongs to one.
  */
 function insertEntityFamily(
 	db: Database,
 	work: RootWork,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
 	sitesByTable: ReadonlyMap<string, readonly DeclaredSite[]>,
+	jsonSitesByTable: ReadonlyMap<string, readonly JsonReferenceSite[]>,
+	jsonLookup: JsonIdLookup,
+	jsonSkips: Record<string, number>,
 	keyValues: readonly MergeKeyValue[],
 ): ReadonlyMap<string, number> {
 	const skippedByTable = new Map<string, number>();
@@ -716,6 +711,7 @@ function insertEntityFamily(
 		const tableFacts = byTable.get(table);
 		if (tableFacts === undefined) continue;
 		const identity = identityColumns(tableFacts, work.rule, work.keyColumns);
+		const jsonSites = jsonSitesByTable.get(table) ?? [];
 		const filter = table === work.rule.root
 			? { sql: keyPredicate(work.keyColumns, "meS"), params: [...keyValues] }
 			: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS");
@@ -741,9 +737,25 @@ function insertEntityFamily(
 			.query(`SELECT COUNT(*) AS n FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)
 			.get(...filter.params) as { n: number }).n;
 		try {
-			const insertResult = db.query(sql).run(...filter.params);
-			const skipped = arrivingCount - insertResult.changes;
+			// With declared JSON sites the insert also returns each inserted
+			// row's post-rewrite identity (one tuple per inserted row, so the
+			// tuple count IS the change count).
+			const identityRows =
+				jsonSites.length > 0
+					? (db.query(`${sql} RETURNING ${identity.map(q).join(", ")}`).all(...filter.params) as Record<string, unknown>[])
+					: [];
+			const changes =
+				jsonSites.length > 0
+					? identityRows.length
+					: db.query(sql).run(...filter.params).changes;
+			const skipped = arrivingCount - changes;
 			if (skipped > 0) skippedByTable.set(table, skipped);
+			if (jsonSites.length > 0 && identityRows.length > 0) {
+				const jsonResult = rewriteInsertedJsonColumns(db, table, identity, identityRows, jsonSites, jsonLookup);
+				for (const [key, count] of Object.entries(jsonResult.skipped)) {
+					jsonSkips[key] = (jsonSkips[key] ?? 0) + count;
+				}
+			}
 		} catch (error) {
 			// The statement context rides on the error: a constraint failure
 			// names the exact entity/table it hit, so a refusal is diagnosable

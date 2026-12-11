@@ -20,8 +20,9 @@
  *
  * The guard (`findBackupInventoryViolations`) runs over freshly migrated DB
  * facts and turns schema growth into a red test: a new table without a class,
- * a new `*_id` column without a site or a non-entity reason, a moved secret —
- * nothing silently falls out of backup or merge.
+ * a new `*_id` column without a site or a non-entity reason, a new JSON
+ * column without a verdict, a moved secret — nothing silently falls out of
+ * backup or merge.
  *
  * Polymorphic junction convention: `*_links` tables carry `target_type` +
  * `target_id`; the site declares the discriminator column and the slug values
@@ -31,10 +32,20 @@
  * lifecycle changes by design; live soft bindings (dangling-tolerant but
  * current) are sites.
  *
- * JSON paths: ids may also sit inside JSON columns; none are known today, and
- * none are declared speculatively — sites with `jsonPath` are added when the
- * merge analysis (BR-7) proves one exists.
+ * JSON paths: ids also sit inside JSON columns; every JSON-storing column of
+ * every content/traces table carries a verdict in `backup-json-columns.ts`
+ * (BR-8b) — either a declared reference site with its JSON shape (the merge
+ * engine rewrites an arriving row's document through it) or a named reason it
+ * carries no root-entity id. Recognition follows the `*_json` storage
+ * convention over the freshly migrated schema facts, plus the declared
+ * non-suffix exceptions — a new JSON column without a verdict is a red test.
  */
+
+import {
+	JSON_COLUMN_NAME_EXCEPTIONS,
+	JSON_NON_ENTITY_COLUMNS,
+	JSON_REFERENCE_SITES,
+} from "./backup-json-columns.js";
 
 // ─── Data-dir exclusion list ─────────────────────────────────────────────────
 // Inclusion-by-default: everything under the data dir rides the backup except
@@ -217,7 +228,9 @@ export interface ReferenceSite {
 	readonly discriminator?: string;
 	/** For polymorphic sites: the discriminator values that resolve to this root. */
 	readonly targetTypes?: readonly string[];
-	/** For future JSON-path sites (none proven today — see the header). */
+	/** JSON-column references are NOT declared here: their shapes live in the
+	 *  dedicated verdict table (`backup-json-columns.ts`, BR-8b), which the
+	 *  guard checks and the merge engine's post-insert pass rewrites through. */
 	readonly jsonPath?: string;
 	readonly note?: string;
 }
@@ -284,7 +297,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 		class: "content",
 		owns: ["lore_entries", "lorebook_links"],
 		sites: [],
-		note: "Lorebook files (data/lorebooks) move with the entity; a chat-scoped lorebook references its chat via the site on the chats root.",
+		note: "Lorebook rows live in the database since the storage change (the retired data/lorebooks files were moved under backups/ by the reconcile); a chat-scoped lorebook references its chat via the site on the chats root.",
 	},
 	{
 		root: "scripts",
@@ -296,7 +309,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "experience_copilot_threads", column: "script_id", kind: "pointer", scope: "external", note: "soft link, set on first save" },
 			{ table: "experience_chat_configs", column: "script_id", kind: "fk", scope: "external" },
 		],
-		note: "Script files (data/scripts) move with the entity.",
+		note: "Script rows live in the database since the storage change (the retired data/scripts files moved under backups/ by the reconcile).",
 	},
 	{
 		root: "prompt_presets",
@@ -309,7 +322,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "regex_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["prompt_preset"] },
 			{ table: "regex_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["prompt_preset"] },
 		],
-		note: "Preset files (data/promptPresets) move with the entity.",
+		note: "Preset rows live in the database since the storage change (the retired data/promptPresets files moved under backups/ by the reconcile).",
 	},
 	{
 		root: "regex_presets",
@@ -355,7 +368,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "chats", column: "active_branch_id", kind: "pointer", scope: "internal", via: "chat_branches" },
 			{ table: "experience_attachments", column: "session_id", kind: "pointer", scope: "internal", via: "experience_sessions" },
 		],
-		note: "Chat mirrors (data/chatMirrors) and summaries files move with the entity.",
+		note: "Chat content (messages, branches, summaries, scene records) lives in the database since the storage change — the retired data/chatMirrors and data/summaries files moved under backups/ by the reconcile.",
 	},
 	{
 		root: "coauthor_modules",
@@ -422,6 +435,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "experience_context_bundles", column: "provider_profile_id", kind: "pointer", scope: "external" },
 			{ table: "experience_copilot_threads", column: "last_provider_profile_id", kind: "pointer", scope: "external" },
 			{ table: "image_gen_profiles", column: "llm_provider_profile_id", kind: "pointer", scope: "external" },
+			{ table: "tts_profiles", column: "provider_ref", kind: "pointer", scope: "external", note: "TE2-16 soft link — the linked provider supplies key + baseUrl at synthesis time; no _id suffix, declared here so keep-both re-ids rewrite it (found by the BR-8b column sweep)" },
 			{ table: "cached_models", column: "provider_profile_id", kind: "fk", scope: "external", note: "local cache table — site declared for completeness" },
 			{ table: "provider_quota_events", column: "provider_profile_id", kind: "fk", scope: "external", note: "local telemetry" },
 			{ table: "provider_quota_snapshots", column: "provider_profile_id", kind: "fk", scope: "external", note: "local telemetry" },
@@ -590,209 +604,9 @@ export const NON_ENTITY_ID_COLUMNS: readonly NonEntityIdColumn[] = [
 	{ table: "tts_profiles", column: "narrator_voice_id", reason: "voice catalog id" },
 ] as const;
 
-// ─── Guard ───────────────────────────────────────────────────────────────────
 
-export interface SchemaTableFacts {
-	readonly table: string;
-	readonly columns: readonly string[];
-	/** Declared FKs: (column → target table). */
-	readonly foreignKeys: readonly { readonly column: string; readonly targetTable: string }[];
-}
-
-export interface InventoryViolation {
-	readonly rule: string;
-	readonly detail: string;
-}
-
-const familyOf = new Map<string, string>();
-for (const rule of ROOT_ENTITIES) {
-	familyOf.set(rule.root, rule.root);
-	for (const owned of rule.owns) familyOf.set(owned, rule.root);
-}
-
-/** Does this FK site declare a reference that the schema's FK list backs up? */
-function fkMatchesSite(
-	site: ReferenceSite,
-	foreignKeys: readonly { readonly column: string; readonly targetTable: string }[],
-	root: string,
-): boolean {
-	const expected = site.via ?? root;
-	return foreignKeys.some((fk) => fk.column === site.column && fk.targetTable === expected);
-}
-
-/**
- * Check freshly migrated schema facts against the inventory. Returns every
- * violation; an empty array is the green state. Pure — tests feed synthetic
- * facts to prove each rule fires.
- *
- * `overrides.extraTableClasses` exists so a test can simulate "the next
- * agent classified a new table but forgot its root rule" without mutating
- * the frozen exports; production callers omit it.
- */
-export function findBackupInventoryViolations(
-	facts: readonly SchemaTableFacts[],
-	overrides?: { extraTableClasses?: Readonly<Record<string, BackupTableClass>> },
-): readonly InventoryViolation[] {
-	const violations: InventoryViolation[] = [];
-	const byTable = new Map(facts.map((f) => [f.table, f]));
-	const classify = (table: string): BackupTableClass | undefined =>
-		overrides?.extraTableClasses?.[table] ?? BACKUP_TABLE_CLASSES[table];
-
-	// 1. every table is classified
-	for (const f of facts) {
-		if (!classify(f.table)) {
-			violations.push({ rule: "unclassified-table", detail: `${f.table} has no backup class` });
-		}
-	}
-
-	// Index every declared site and non-entity entry for lookup.
-	const siteKey = (table: string, column: string) => `${table}.${column}`;
-	const declaredSites = new Map<string, ReferenceSite[]>();
-	for (const rule of ROOT_ENTITIES) {
-		for (const site of rule.sites) {
-			const key = siteKey(site.table, site.column);
-			const list = declaredSites.get(key) ?? [];
-			list.push({ ...site, targetTypes: site.targetTypes });
-			declaredSites.set(key, list);
-		}
-	}
-	const nonEntity = new Set(NON_ENTITY_ID_COLUMNS.map((c) => siteKey(c.table, c.column)));
-
-	// 2. every FK-less `*_id` column is a site or explicitly non-entity. FK
-	// columns are covered by 2b (declared fk sites must match the schema) and
-	// 2c (cross-family FKs must carry a site): an internal-family FK is the
-	// ownership edge the merge engine rewrites during the entity copy itself.
-	for (const f of facts) {
-		const fkColumns = new Set(f.foreignKeys.map((fk) => fk.column));
-		for (const column of f.columns) {
-			if (!column.endsWith("_id") || fkColumns.has(column)) continue;
-			const key = siteKey(f.table, column);
-			const sites = declaredSites.get(key);
-			if (sites) {
-				// 2b. declared `fk` sites must match the schema's actual FK list
-				for (const site of sites) {
-					if (site.kind === "fk" && !fkColumns.has(site.column)) {
-						violations.push({ rule: "fk-site-not-an-fk", detail: `${f.table}.${column} is declared kind "fk" but the schema has no such FK` });
-					}
-				}
-				continue;
-			}
-			if (nonEntity.has(key)) continue;
-			violations.push({
-				rule: "id-column-unresolved",
-				detail: `${f.table}.${column} is neither a reference site nor a non-entity column`,
-			});
-		}
-	}
-
-	// 2c. every cross-family FK must carry a site (internal-family FKs are the
-	// ownership edges the merge engine rewrites during the entity copy).
-	for (const f of facts) {
-		for (const fk of f.foreignKeys) {
-			if (!fk.column.endsWith("_id")) continue;
-			const sourceFamily = familyOf.get(f.table);
-			const targetFamily = familyOf.get(fk.targetTable) ?? fk.targetTable;
-			if (sourceFamily === targetFamily) continue;
-			const targetClass = classify(fk.targetTable);
-			if (targetClass !== "content" && targetClass !== "traces") continue;
-			const key = siteKey(f.table, fk.column);
-			if (declaredSites.has(key)) continue;
-			violations.push({
-				rule: "cross-family-fk-without-site",
-				detail: `${f.table}.${fk.column} → ${fk.targetTable} crosses entity families but has no reference site`,
-			});
-		}
-	}
-
-	// 3. content/traces tables belong to exactly one root family
-	const ownedCount = new Map<string, number>();
-	for (const rule of ROOT_ENTITIES) {
-		if (byTable.has(rule.root) && classify(rule.root) !== rule.class) {
-			violations.push({ rule: "root-class-mismatch", detail: `${rule.root} is class ${classify(rule.root)} but its root rule says ${rule.class}` });
-		}
-		for (const owned of rule.owns) {
-			ownedCount.set(owned, (ownedCount.get(owned) ?? 0) + 1);
-			const cls = classify(owned);
-			if (cls !== "content" && cls !== "traces") {
-				violations.push({ rule: "owned-table-class", detail: `${owned} is owned by ${rule.root} but classed ${cls ?? "unclassified"}` });
-			}
-			if (!byTable.has(owned)) {
-				violations.push({ rule: "owned-table-missing", detail: `${owned} is owned by ${rule.root} but does not exist in the schema` });
-			}
-		}
-	}
-	for (const [table, count] of ownedCount) {
-		if (count > 1) violations.push({ rule: "owned-table-ambiguous", detail: `${table} is owned by ${count} roots` });
-	}
-	const rootTables = new Set(ROOT_ENTITIES.map((r) => r.root));
-	for (const f of facts) {
-		const cls = classify(f.table);
-		if ((cls === "content" || cls === "traces") && !rootTables.has(f.table) && !ownedCount.has(f.table)) {
-			violations.push({ rule: "content-table-without-root", detail: `${f.table} is class ${cls} but no root owns or declares it` });
-		}
-	}
-	for (const root of ROOT_ENTITIES) {
-		if (root.root !== "assets" && !byTable.has(root.root)) {
-			violations.push({ rule: "root-table-missing", detail: `${root.root} does not exist in the schema` });
-		}
-	}
-
-	// 4. declared sites point at existing tables/columns (fk resolution is
-	// cross-checked by 2b/2c; here the column must at least exist)
-	for (const [key, sites] of declaredSites) {
-		const [table, column] = key.split(".");
-		const f = byTable.get(table);
-		if (!f) {
-			violations.push({ rule: "site-table-missing", detail: `${key} references table ${table}, which does not exist` });
-			continue;
-		}
-		if (!f.columns.includes(column)) {
-			violations.push({ rule: "site-column-missing", detail: `${key}: column does not exist` });
-		}
-		for (const site of sites) {
-			if (site.discriminator && !f.columns.includes(site.discriminator)) {
-				violations.push({ rule: "site-discriminator-missing", detail: `${key}: discriminator ${site.discriminator} does not exist` });
-			}
-			if (site.via && !byTable.has(site.via)) {
-				violations.push({ rule: "site-via-missing", detail: `${key}: via table ${site.via} does not exist` });
-			}
-		}
-	}
-	for (const entry of NON_ENTITY_ID_COLUMNS) {
-		const f = byTable.get(entry.table);
-		if (!f || !f.columns.includes(entry.column)) {
-			violations.push({ rule: "non-entity-column-missing", detail: `${entry.table}.${entry.column} does not exist` });
-		}
-	}
-
-	// 5. secret columns exist
-	for (const secret of SECRET_COLUMNS) {
-		const f = byTable.get(secret.table);
-		if (!f || !f.columns.includes(secret.column)) {
-			violations.push({ rule: "secret-column-missing", detail: `${secret.table}.${secret.column} does not exist` });
-		}
-	}
-
-	// 6. exclusion entries are sane single-segment relative paths
-	violations.push(...findDataDirExclusionViolations(DATA_DIR_EXCLUSIONS));
-
-	return violations;
-}
-
-/** Exclusion-list sanity, separable so tests can drive it with a bad entry. */
-export function findDataDirExclusionViolations(
-	exclusions: readonly DataDirExclusion[],
-): readonly InventoryViolation[] {
-	return exclusions
-		.filter(
-				(exclusion) =>
-					exclusion.entry.includes("/") ||
-					exclusion.entry.includes("\\") ||
-					exclusion.entry.includes("..") ||
-					/^[a-zA-Z]:/.test(exclusion.entry),
-		)
-		.map((exclusion) => ({
-			rule: "exclusion-entry-unsafe",
-			detail: `${exclusion.entry} is not a single relative data-dir segment`,
-		}));
-}
+// The guard lives in backup-inventory-guard.ts (extracted when the JSON
+// verdict rules pushed this file past the arch-gate cap — the same
+// recorded-extraction remedy as the merge engine's statement builders). It
+// imports THIS module's registries; there is deliberately no re-export
+// cycle — consumers of the guard import it from there directly.

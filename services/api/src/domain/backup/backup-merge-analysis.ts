@@ -78,7 +78,8 @@ import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createDb, openedDatabases, type AppDb } from "@vibe-tavern/db";
 import { unprocessable } from "../../shared/errors.js";
-import { ROOT_ENTITIES, SECRET_COLUMNS, type InventoryViolation, type RootEntityRule } from "./backup-inventory.js";
+import { ROOT_ENTITIES, SECRET_COLUMNS, type RootEntityRule } from "./backup-inventory.js";
+import type { InventoryViolation } from "./backup-inventory-guard.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
