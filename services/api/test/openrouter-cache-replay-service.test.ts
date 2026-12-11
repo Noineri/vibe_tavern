@@ -121,6 +121,7 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
   const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
     openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
   return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events,
+    current: () => stores.providers.getById(profile.id),
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
     rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
     quota: () => app.request(`/api/chats/${chatId}/quota`),
@@ -285,13 +286,16 @@ test("the manual wall deadline settles a stuck flex action without retry", async
   } finally { h.service.dispose(); }
 });
 
-test("Quota exposes only a scoped action, accepts promptly, and reads final spend after local invalidation", async () => {
-  const h = await setup(routes[0], { warmingEnabled: false });
+test.each(["off", "expired", "active"] as const)("Carbon Flex Quota action is scoped, prompt, and metered separately with auto %s", async (mode) => {
+  const h = await setup(routes[0], { warmingEnabled: mode !== "off", ...(mode === "expired" ? { warmingLimitMinutes: "1" } : {}) });
   const notifications = new AbortController();
   try {
     const read = async () => chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
     expect((await read()).manualWarm).toBeUndefined();
+    if (mode !== "off") h.lease();
     await h.send();
+    const before = mode === "expired" ? 61_000 : 0;
+    if (before) await h.visibleThrough(0, before);
     const ready = (await read()).manualWarm;
     if (ready?.status !== "ready") throw new Error("No manual readiness");
     expect(Object.keys(ready.intent).sort()).toEqual(["actionId", "branchId", "model", "profileId", "requestId", "route"]);
@@ -310,6 +314,12 @@ test("Quota exposes only a scoped action, accepts promptly, and reads final spen
     const quota = await result.promise;
     expect(quota.manualWarm).toEqual({ status: "settled", intent: ready.intent, outcome: "miss", costUsd: "0.0009" });
     expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
+    expect(quota.cacheEstimate).toBeUndefined();
+    expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false },
+      service_tier: "flex", max_tokens: 1, stream: false, messages, reasoning });
+    expect((await h.current())?.openRouterModelPreferences?.[routes[0].model]?.warmingEnabled).toBe(mode !== "off");
+    await h.visibleThrough(before, 600_000);
+    expect(h.warms).toHaveLength(1);
     expect(await read()).toEqual(quota);
   } finally { notifications.abort(); h.service.dispose(); }
 });

@@ -75,4 +75,16 @@ The switch in desktop Quota and the mobile Model sheet edits the same saved per-
 Use either to turn it off without opening the provider editor; a successful OFF revokes warming for that model across tabs.
 Leaving the chat or backgrounding the browser stops renewing visibility without changing the saved preference; changing between Chat and Sidechat does not leave the RP chat.
 
+## Warm once from Quota
+
+After an eligible RP reply on a pinned OpenRouter route, choose **Warm now** in desktop Quota or the mobile **Model** sheet.
+This is consent for one paid request using the prepared text of that reply's request on the same endpoint and tier, with `max_tokens: 1`.
+It does not turn on automatic warming, consume its local caps, or restart its time window; route, pricing and key-limit checks still apply.
+The action can be unavailable while a request is running, or require another ordinary reply after switching routes or branches, editing the prompt, restarting the server, or using the action for that reply.
+
+Quota distinguishes a reported hit, a reported miss and an unknown result, and shows the charge when it is reported.
+The request is metered as warming, separate from the last reply; it adds no chat message and does not invent an expiry or retry automatically.
+If an observational automatic series is already running, a confirmed manual hit delays its next replay within its existing window, while a dispatched miss or unclear result stops that series.
+**Warn before expiry** still makes no requests, and a manual action is not a guarantee of savings.
+
 See the [API reference](../architecture/api-reference.md#openrouter-route-preferences-and-quota) for the distinction between preferences, catalogue data, and receipts.
