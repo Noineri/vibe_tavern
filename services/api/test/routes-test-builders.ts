@@ -33,6 +33,7 @@ export function makeRuntimeApi(
 			system: uncalled("system"),
 			diagnostics: uncalled("diagnostics"),
 			backup: uncalled("backup"),
+			storage: uncalled("storage"),
 			bootstrap: uncalled("bootstrap"),
 			servicePrompts: uncalled("servicePrompts"),
 			imagePromptProfiles: uncalled("imagePromptProfiles"),

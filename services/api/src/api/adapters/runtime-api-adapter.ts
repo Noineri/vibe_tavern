@@ -5,6 +5,7 @@ import { UserThemeLibrary } from "../../domain/themes/user-theme-library.js";
 import { SystemAdapter } from "./system-adapter.js";
 import { DiagnosticsAdapter } from "./diagnostics-adapter.js";
 import { BackupAdapter } from "./backup-adapter.js";
+import { StorageAdapter } from "./storage-adapter.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ProviderProfileService } from "../../domain/providers/provider-profile-service.js";
@@ -85,6 +86,7 @@ export class RuntimeApiAdapter implements RuntimeApi {
   readonly system: SystemAdapter;
   readonly diagnostics: DiagnosticsAdapter;
   readonly backup: BackupAdapter;
+  readonly storage: StorageAdapter;
 	readonly bootstrap: RuntimeApi["bootstrap"];
 	readonly servicePrompts: ServicePromptAdapter;
 	readonly imagePromptProfiles: ImagePromptProfileAdapter;
@@ -183,6 +185,9 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		// BR-3: the whole-install .vtbackup download; the DB path is resolved
 		// inside the adapter through the runtime store seam, not here.
 		this.backup = new BackupAdapter({ stores, dataDir: dataDir ?? "" });
+		// BR-9: storage usage + the user-requested trace cleanup; the DB path
+		// is resolved inside the adapter through the runtime store seam.
+		this.storage = new StorageAdapter({ stores, dataDir: dataDir ?? "" });
 		// STT first (ST-6): ChatAdapter receives the SttAdapter's bound
 		// transcription path for voice-message attachments — the adapter graph
 		// stays acyclic (no cross-imports, constructor injection only).

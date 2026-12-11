@@ -58,6 +58,17 @@ export interface DataDirExclusion {
 	readonly entry: string;
 	readonly kind: DataDirExclusionKind;
 	readonly reason: string;
+	/**
+	 * How the storage usage report (BR-9, GET /api/storage/usage) lists this
+	 * entry. Absent = an ordinary folder/file the report counts in place.
+	 * `"cache"` = a re-downloadable cache the report lists SEPARATELY from the
+	 * folder bars (its model files would drown the content folders), so the
+	 * bars and the cache list never double-count the same bytes. The
+	 * classification lives HERE — the one list of what the data dir holds
+	 * that is not the install's content — never a second name list in the
+	 * usage module.
+	 */
+	readonly usageKind?: "cache";
 }
 
 export const DATA_DIR_EXCLUSIONS: readonly DataDirExclusion[] = [
@@ -69,8 +80,8 @@ export const DATA_DIR_EXCLUSIONS: readonly DataDirExclusion[] = [
 	{ entry: "mobile-access.json", kind: "exact", reason: "install-local mobile access tokens" },
 	{ entry: "manifest.json", kind: "exact", reason: "reserved archive name — the service's own manifest travels here; a user file of this name is skipped and recorded" },
 	{ entry: "logs", kind: "exact", reason: "install-local logs" },
-	{ entry: "kokoro-model-cache", kind: "exact", reason: "re-downloadable TTS model cache" },
-	{ entry: "whisper-model-cache", kind: "exact", reason: "re-downloadable STT model cache" },
+	{ entry: "kokoro-model-cache", kind: "exact", reason: "re-downloadable TTS model cache", usageKind: "cache" },
+	{ entry: "whisper-model-cache", kind: "exact", reason: "re-downloadable STT model cache", usageKind: "cache" },
 	{ entry: ".tmp-", kind: "prefix", reason: "temp files mid-write" },
 ] as const;
 

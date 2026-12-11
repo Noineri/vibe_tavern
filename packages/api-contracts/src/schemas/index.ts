@@ -771,6 +771,8 @@ export type {
   BackupValidateRequest,
   BackupRestoreRequest,
 } from "./backup-schema.js";
+export { storageTraceCleanupScopeSchema } from "./storage-schema.js";
+export type { StorageTraceCleanupScope } from "./storage-schema.js";
 export { RECOVERY_ARCHIVE_NAME_MAX_LENGTH, RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema, recoveryStartupFailureSchema } from "./recovery-schema.js";
 export type { RecoveryRestoreRequest, RecoveryStartupFailure } from "./recovery-schema.js";
 // The image-description setting's record types stay domain-owned

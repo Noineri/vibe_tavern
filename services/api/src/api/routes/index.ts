@@ -26,6 +26,7 @@ import { createRuntimeRoutes } from "./runtime.js";
 import { createFsRoutes } from "./fs.js";
 import { createDiagnosticsRoutes } from "./diagnostics.js";
 import { createBackupRoutes } from "./backup.js";
+import { createStorageRoutes } from "./storage.js";
 import { createCoauthorSkillRoutes } from "./coauthor-skill.js";
 import { createCopilotSkillRoutes } from "./copilot-skill.js";
 import { createCopilotProfileRoutes } from "./copilot-profile.js";
@@ -88,6 +89,7 @@ export function createApiRouter(runtime: RuntimeApi) {
     .route("/", createFsRoutes(runtime.system))
     .route("/", createDiagnosticsRoutes(runtime.diagnostics))
     .route("/", createBackupRoutes(runtime.backup))
+    .route("/", createStorageRoutes(runtime.storage))
     .route("/", createCoauthorSkillRoutes(runtime.coauthorSkills))
     .route("/", createCopilotSkillRoutes(runtime.copilotSkills))
     .route("/", createCopilotProfileRoutes(runtime.copilotProfiles))

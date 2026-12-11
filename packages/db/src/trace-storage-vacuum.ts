@@ -20,6 +20,17 @@ export interface TraceStorageVacuumOptions {
   readonly onDone?: (durationMs: number) => void;
 }
 
+/** The compaction pair itself: plain VACUUM, then a truncating WAL checkpoint
+ * so the file size (and the usage report's file stat) answers immediately
+ * after. Blocking by design — both callers own the "no concurrent work"
+ * context (boot before readiness, or the user-requested trace cleanup).
+ * Extracted when BR-9's cleanup routes gained the explicit, user-requested
+ * VACUUM; the boot one-shot below is marker-gated around the same pair. */
+export function vacuumDatabase(db: AppDb): void {
+  db.$client.exec('VACUUM');
+  db.$client.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+}
+
 /** Run at the NEXT boot, before readiness, after the background pass finished.
  * No request/transaction can be active in this single-process startup phase.
  * Mark only after VACUUM/checkpoint succeeds: an error or interruption retries
@@ -33,8 +44,7 @@ export function vacuumTraceStorageOnce(db: AppDb, options: TraceStorageVacuumOpt
   const now = options.now ?? Date.now;
   options.onStart?.();
   const startedAt = now();
-  client.exec('VACUUM');
-  client.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  vacuumDatabase(db);
   markTraceStorageVacuumed(db);
   options.onDone?.(now() - startedAt);
   return true;

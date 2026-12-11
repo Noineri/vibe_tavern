@@ -3,7 +3,9 @@ export { createDb, closeAllDbs, openedDatabases, resolveMigrationsFolder, type A
 export { readSchemaVersion } from './schema-version.js';
 export { enableTestDbTemplate, type CreateDbOptions } from './db-template.js';
 export { runTraceStorageConversion, isTraceStorageConversionRunning, TRACE_STORAGE_CONVERSION_MARKER, type TraceStorageConversionOptions, type TraceStorageConversionStats } from './trace-storage-converter.js';
-export { vacuumTraceStorageOnce, markTraceStorageVacuumed, TRACE_STORAGE_VACUUM_MARKER, type TraceStorageVacuumOptions } from './trace-storage-vacuum.js';
+export { vacuumTraceStorageOnce, vacuumDatabase, markTraceStorageVacuumed, TRACE_STORAGE_VACUUM_MARKER, type TraceStorageVacuumOptions } from './trace-storage-vacuum.js';
+export { readDbstatTableSizes } from './storage-usage.js';
+export { PromptTraceStore, type PromptTrace, type SaveTraceData, type TraceCleanupByteEstimate } from './stores/prompt-trace-store.js';
 export {
   createStoreContainer,
   IncrementingStoreIdGenerator,

@@ -17,6 +17,7 @@ import type { UserThemeRuntimeApi } from "./user-theme-api.js";
 import type { SystemRuntimeApi } from "./system-api.js";
 import type { DiagnosticsRuntimeApi } from "./diagnostics-api.js";
 import type { BackupRuntimeApi } from "./backup-api.js";
+import type { StorageRuntimeApi } from "./storage-api.js";
 import type { ProviderOAuthRuntimeApi } from "./provider-oauth-api.js";
 
 /** Composition only; feature contracts remain independently importable. */
@@ -27,6 +28,9 @@ export interface RuntimeApi extends TrackerTemplateApi {
   /** The whole-install .vtbackup download (BR-3); the restore flow arrives
    * with BR-4/BR-5 on its own slice. */
   backup: BackupRuntimeApi;
+  /** BR-9: the usage report and the explicitly user-requested trace cleanup
+   *  (preview + run); traces only, never chats or messages. */
+  storage: StorageRuntimeApi;
   bootstrap: BootstrapRuntimeApi["bootstrap"];
   servicePrompts: ServicePromptRuntimeApi;
   imagePromptProfiles: ImagePromptProfileRuntimeApi;

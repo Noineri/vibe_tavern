@@ -1,4 +1,4 @@
-import { eq, and, desc, inArray, sql } from 'drizzle-orm';
+import { eq, and, desc, inArray, lt, sql } from 'drizzle-orm';
 import { promptTraces, promptTraceChunks, promptTraceChunkRefs } from '../db-schema.js';
 import type { ActivatedLoreDetail, OverflowedLorebook, ProviderResponseTrace } from '@vibe-tavern/domain';
 import type { AppDb } from '../db-connection.js';
@@ -85,6 +85,33 @@ export interface SaveTraceData {
       }>
   } | null;
   providerResponse?: ProviderResponseTrace | null;
+}
+
+// ─── Cleanup estimate ─────────────────────────────────────────────────────────
+
+/**
+ * The compressed-byte accounting behind the trace cleanup's freed-space
+ * preview (DATA_BACKUP_RESTORE_PLAN wave 6). Every number is ACTUAL stored
+ * bytes — compressed payloads as stored, chunk `byte_size` — never inflated
+ * text lengths. Per-row header/page overhead is excluded by design: VACUUM's
+ * release is page-rounded, and this estimate is the honest byte sum the
+ * user-facing numbers are built from, not a page-exact forecast.
+ */
+export interface TraceCleanupByteEstimate {
+  /** The dying traces' own rows: every stored column's byte content (the
+   *  payload columns are compressed skeletons — measured as stored). */
+  traceRowBytes: number;
+  /** The dying traces' `prompt_trace_chunk_refs` rows' stored bytes. */
+  traceRefBytes: number;
+  /** `byte_size` sum of the chunks ONLY the dying traces still reference —
+   *  exactly what `reclaimChunksForTraces` frees when it runs now. Chunks
+   *  with a surviving owner (or an orphan ref from an interrupted earlier
+   *  reclaim) are excluded, mirroring the reclaim's own guard. */
+  reclaimableChunkBytes: number;
+  /** True while trace-storage v2 is repairing legacy refs: reclamation (and
+   *  these chunk bytes) is DEFERRED to that pass — the caller must not claim
+   *  them as freed by the cleanup itself. Same marker the reclaim checks. */
+  chunkReclaimDeferred: boolean;
 }
 
 // ─── Store ────────────────────────────────────────────────────────────────────
@@ -275,6 +302,133 @@ export class PromptTraceStore {
       .where(and(...conditions))
       .all();
     return rows.map((row) => row.id);
+  }
+
+  /** Retention listing — EVERY trace's id (BR-9's "delete all" scope). The
+   *  chat-scoped {@link listTraceIds} above cannot express this: it requires
+   *  a chatId because its callers capture ids for FK-cascade reclamation,
+   *  while the retention scopes address traces across all chats. Ids only:
+   *  no hydration, no payload reads. */
+  async listAllTraceIds(): Promise<string[]> {
+    const rows = await this.db.select({ id: promptTraces.id }).from(promptTraces).all();
+    return rows.map((row) => row.id);
+  }
+
+  /** Retention listing — traces created STRICTLY before the cutoff instant
+   *  (BR-9's "older than N days" scope; the caller computes the ISO cutoff).
+   *  `created_at` holds the store clock's ISO-8601 UTC strings
+   *  (SystemStoreClock → toISOString), so lexicographic comparison is
+   *  chronological and the cutoff compares as strictly-before. */
+  async listTraceIdsBefore(cutoff: string): Promise<string[]> {
+    const rows = await this.db
+      .select({ id: promptTraces.id })
+      .from(promptTraces)
+      .where(lt(promptTraces.createdAt, cutoff))
+      .all();
+    return rows.map((row) => row.id);
+  }
+
+  /** The retention delete (BR-9): removes exactly the given trace ROWS.
+   *  Traces are leaf rows — their outgoing FKs point at chats/branches/
+   *  messages, nothing references a trace by FK — so a direct delete by id
+   *  is cascade-safe. Refs and chunk reclamation are NOT part of this
+   *  method: the runtime's documented order is capture (the listings above)
+   *  → delete → reclaimChunksForTraces(ids) → VACUUM, keeping the delete
+   *  itself as small and observable as the FK-cascade deletes it mirrors.
+   *  Batched IN clauses (SQLite variable limits), one transaction. */
+  async deleteTracesByIds(traceIds: readonly string[]): Promise<void> {
+    if (traceIds.length === 0) return;
+    this.db.transaction((tx) => {
+      const BATCH = 500; // keep IN clauses inside SQLite variable limits
+      for (let i = 0; i < traceIds.length; i += BATCH) {
+        tx.delete(promptTraces)
+          .where(inArray(promptTraces.id, traceIds.slice(i, i + BATCH)))
+          .run();
+      }
+    });
+  }
+
+  /** The freed-space accounting for a cleanup scope (see
+   *  {@link TraceCleanupByteEstimate} for the four numbers' contracts).
+   *  Measured BEFORE any deletion — the dry-run preview and the real run
+   *  call it on the same captured id set, which is what makes the preview
+   *  equal the run's reported bytes. Ids stage into a TEMP table so the
+   *  three measurements are plain SQL joins (no per-batch IN re-scans); the
+   *  whole estimate is synchronous between CREATE and DROP — the
+   *  single-threaded server cannot interleave another statement into the
+   *  window — and the table is dropped on every path. */
+  async estimateCleanupBytes(traceIds: readonly string[]): Promise<TraceCleanupByteEstimate> {
+    const chunkReclaimDeferred = isTraceStorageConversionRunning(this.db);
+    if (traceIds.length === 0) {
+      return { traceRowBytes: 0, traceRefBytes: 0, reclaimableChunkBytes: 0, chunkReclaimDeferred };
+    }
+    const client = this.db.$client;
+    client.exec('CREATE TEMP TABLE IF NOT EXISTS temp.trace_cleanup_ids (id TEXT PRIMARY KEY)');
+    try {
+      client.exec('DELETE FROM temp.trace_cleanup_ids');
+      const insertId = client.query('INSERT INTO temp.trace_cleanup_ids(id) VALUES (?)');
+      for (const id of traceIds) insertId.run(id);
+      // Row bytes: every stored column of the dying rows. `length(CAST(x AS
+      // BLOB))` is the byte length whatever the column's stored class — the
+      // compressed skeletons count as the bytes they occupy.
+      const rowBytes = client
+        .query<{ bytes: number }, []>(
+          `SELECT COALESCE(SUM(
+            length(CAST(p.assembled_layers_json AS BLOB))
+            + length(CAST(p.final_payload_json AS BLOB))
+            + COALESCE(length(CAST(p.provider_response_json AS BLOB)), 0)
+            + length(CAST(p.token_accounting_json AS BLOB))
+            + length(CAST(p.activated_lore_entries_json AS BLOB))
+            + COALESCE(length(CAST(p.activated_lore_detail_json AS BLOB)), 0)
+            + length(CAST(p.overflowed_lorebooks_json AS BLOB))
+            + length(CAST(p.retrieved_memories_json AS BLOB))
+            + length(CAST(p.script_injections_json AS BLOB))
+            + COALESCE(length(CAST(p.prefill AS BLOB)), 0)
+            + COALESCE(length(CAST(p.compaction_summary AS BLOB)), 0)
+            + COALESCE(length(CAST(p.sent_config_json AS BLOB)), 0)
+            + length(CAST(p.id AS BLOB))
+            + length(CAST(p.chat_id AS BLOB))
+            + length(CAST(p.branch_id AS BLOB))
+            + length(CAST(p.message_id AS BLOB))
+            + COALESCE(length(CAST(p.variant_id AS BLOB)), 0)
+            + length(CAST(p.model AS BLOB))
+            + length(CAST(p.preset_name AS BLOB))
+            + length(CAST(p.created_at AS BLOB))
+          ), 0) AS bytes
+          FROM prompt_traces p JOIN temp.trace_cleanup_ids c ON c.id = p.id`,
+        )
+        .get()!.bytes;
+      const refBytes = client
+        .query<{ bytes: number }, []>(
+          `SELECT COALESCE(SUM(length(CAST(r.trace_id AS BLOB)) + length(CAST(r.chunk_id AS BLOB))), 0) AS bytes
+          FROM prompt_trace_chunk_refs r JOIN temp.trace_cleanup_ids c ON c.id = r.trace_id`,
+        )
+        .get()!.bytes;
+      // Chunk bytes, mirroring reclaimChunksForTraces' guard WITHOUT its
+      // mutation: a candidate (referenced by a dying trace) counts only when
+      // no ref from OUTSIDE the dying set remains. Orphan refs left by an
+      // interrupted earlier reclaim block the same way the reclaim's own
+      // NOT EXISTS blocks, so the estimate never promises more than the
+      // reclaim will free.
+      const chunkBytes = client
+        .query<{ bytes: number }, []>(
+          `SELECT COALESCE(SUM(ch.byte_size), 0) AS bytes
+          FROM prompt_trace_chunks ch
+          WHERE EXISTS (
+            SELECT 1 FROM prompt_trace_chunk_refs r JOIN temp.trace_cleanup_ids c ON c.id = r.trace_id
+            WHERE r.chunk_id = ch.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM prompt_trace_chunk_refs r2
+            WHERE r2.chunk_id = ch.id
+            AND r2.trace_id NOT IN (SELECT id FROM temp.trace_cleanup_ids)
+          )`,
+        )
+        .get()!.bytes;
+      return { traceRowBytes: Number(rowBytes), traceRefBytes: Number(refBytes), reclaimableChunkBytes: Number(chunkBytes), chunkReclaimDeferred };
+    } finally {
+      client.exec('DROP TABLE IF EXISTS temp.trace_cleanup_ids');
+    }
   }
 
   // ─── Chunk maintenance ────────────────────────────────────────────────
