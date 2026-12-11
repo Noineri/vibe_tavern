@@ -1,6 +1,7 @@
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { BackupCreateRequest, BackupRestoreRequest } from "@vibe-tavern/api-contracts";
 import type {
+  BackupArchiveNameRequest,
   BackupDownload,
   BackupRestoreInput,
   BackupRestoreStaged,
@@ -14,6 +15,8 @@ import type {
   BackupValidated,
   BackupValidateInput,
 } from "../contract/backup-api.js";
+import type { RestorableArchive } from "../../domain/backup/restore-service.js";
+import type { RecoveryRestoreResponse } from "../contract/recovery-api.js";
 import { createVtBackup } from "../../domain/backup/backup-service.js";
 import {
   appendStagedUploadChunk,
@@ -23,8 +26,14 @@ import {
   startStagedUpload,
 } from "../../domain/backup/upload-staging.js";
 import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
-import { stageReplaceRestore } from "../../domain/backup/restore-service.js";
+import {
+  deleteRestorableArchive,
+  listRestorableArchives,
+  stageRecoveryRestore,
+  stageReplaceRestore,
+} from "../../domain/backup/restore-service.js";
 import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js";
+import { readApplicationMigrationJournal } from "../../server/migration-journal-file.js";
 import { readPendingRestoreResult } from "../../server/pending-restore.js";
 import { internal, validation } from "../../shared/errors.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
@@ -61,6 +70,12 @@ export class BackupAdapter implements BackupRuntimeApi {
         private readonly deps: { stores: StoreContainer; dataDir: string },
     ) {}
 
+    /** The injected-logger idiom of the callers' wiring — the console owned here. */
+    private readonly log: (message: string, error?: unknown) => void = (message, error) => {
+        if (error !== undefined) console.error(message, error);
+        else console.log(message);
+    };
+
     createBackup = async (input: BackupCreateRequest): Promise<BackupDownload> => {
         const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
         return await createVtBackup({
@@ -70,6 +85,32 @@ export class BackupAdapter implements BackupRuntimeApi {
             secretsIncluded: input.secretsIncluded,
             tracesIncluded: input.tracesIncluded,
         });
+    };
+
+    listBackupArchives = async (): Promise<readonly RestorableArchive[]> => {
+        return await listRestorableArchives(this.deps.dataDir, { log: this.log });
+    };
+
+    restoreBackupArchive = async (input: BackupArchiveNameRequest): Promise<RecoveryRestoreResponse> => {
+        // The SU-11/A1 journal fallback (the owner's decision) rides along: in
+        // the running app the live store's journal is the first reader, and a
+        // live read that fails falls back to the application's own migrations
+        // — the same two readers the recovery route wires. The domain's
+        // staging result maps onto the ONE wire declaration (the recovery
+        // contract's RecoveryRestoreResponse) here, so the route answers
+        // exactly what the recovery route answers.
+        const staged = await stageRecoveryRestore({
+            archiveName: input.name,
+            dataDir: this.deps.dataDir,
+            readRunningMigrationJournal: () => Promise.resolve(this.readRunningMigrationJournal()),
+            readApplicationMigrationJournal: readApplicationMigrationJournal(),
+            log: this.log,
+        });
+        return { restartRequired: true, name: staged.archiveName, kind: staged.kind, createdAt: staged.createdAt };
+    };
+
+    deleteBackupArchive = async (input: BackupArchiveNameRequest): Promise<void> => {
+        return await deleteRestorableArchive({ archiveName: input.name, dataDir: this.deps.dataDir });
     };
 
     startBackupUpload = async (): Promise<BackupUploadStarted> => {
@@ -105,10 +146,7 @@ export class BackupAdapter implements BackupRuntimeApi {
 
     restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreStaged> => {
         const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
-        const log: (message: string, error?: unknown) => void = (message, error) => {
-            if (error !== undefined) console.error(message, error);
-            else console.log(message);
-        };
+        const log = this.log;
         if (input.mode === "merge") {
             // The domain re-gate behind the schema: a merge without its ONE
             // conflict choice is a named refusal (BR-10's i18n key), never a

@@ -36,7 +36,14 @@ const INSTALL_KIND_KEYS = {
   dev: "settings_about_install_dev",
 } as const;
 
-/** Compact canon action button (frontend skill): icon by meaning, one shape. */
+/** Compact canon action button (frontend skill): icon by meaning, one shape.
+ *  forks: 4 — diagnostics-settings-block.tsx and sound-alerts-section.tsx
+ *  (inline copies) and backup-restore/section-chrome.tsx (fork #4). The
+ *  unification proposal goes to the owner with BR-10, together with the
+ *  sibling idiom it grew alongside: the h-9 accent action button, inlined
+ *  byte-identical in AiAssistantModal.tsx:427, LorebookImportModal.tsx:396,
+ *  ScriptEditor.tsx:532, MessageAiEditorModal.tsx (three sites) and
+ *  backup-restore/restore-backup-block.tsx (the restore confirm). */
 const compactActionCls = "flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:cursor-default disabled:opacity-60";
 
 function AboutProjectBlock() {

@@ -44,8 +44,9 @@ import { fetchRecoveryBackups, stageRecoveryRestore, type RecoveryRestoreRefusal
 import { recoveryRestoreFailureKey } from "../../api/recovery-restore-failure-key.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useT } from "../../i18n/context.js";
-import { getLocale } from "../../i18n/locale-helpers.js";
 import { cn } from "../../lib/cn.js";
+import { ARCHIVE_CONTENT_KEYS, ARCHIVE_IDENTITY_KEYS, archiveIdentity } from "../../lib/archive-identity.js";
+import { formatArchiveDate } from "../../lib/format-archive-date.js";
 import { formatBytes } from "../../lib/format-bytes.js";
 import { BottomSheet } from "../shared/BottomSheet.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";
@@ -86,18 +87,6 @@ type Phase =
 	 *  rides under the sentence as the bug-report line. */
 	| { readonly kind: "failed"; readonly refusal: Extract<RecoveryRestoreStageResult, { kind: "refused" }> };
 
-/** Static literals only — never a dynamic key (i18n extraction). */
-const IDENTITY_KEYS = {
-	updatePoint: "recovery_backup_update_point",
-	preRestore: "recovery_backup_pre_restore",
-} as const;
-
-const CONTENT_KEYS = {
-	full: "recovery_backup_full",
-	dbOnly: "recovery_backup_db_only",
-	unknown: "recovery_backup_unknown_content",
-} as const;
-
 /** The modal footer pair (AvatarCropModal canon): cancel / confirm. */
 const CANCEL_CLS =
 	"h-[37px] cursor-pointer rounded-md bg-transparent py-0 px-4 font-ui text-[calc(var(--ui-fs)-2px)] text-t3 transition-all hover:text-t1";
@@ -112,37 +101,9 @@ function archiveNameOfRestorePoint(path: string): string {
 	return segments[segments.length - 1] ?? "";
 }
 
-/**
- * What a row says about its content, by the facts the list and the status
- * give — the approved rules in their order of precedence: the update's own
- * copy wins BY NAME (the wire kind cannot tell it apart), then a pre-restore
- * copy by kind, then the automatic backups (database alone, without
- * pictures), and anything else is checked only when chosen.
- */
-function rowIdentity(
-	archive: Archive,
-	restorePointName: string | null,
-): { readonly identityKey: keyof typeof IDENTITY_KEYS | null; readonly contentKey: keyof typeof CONTENT_KEYS } {
-	if (restorePointName !== null && archive.name === restorePointName) {
-		return { identityKey: "updatePoint", contentKey: "full" };
-	}
-	if (archive.kind === "pre-restore") return { identityKey: "preRestore", contentKey: "full" };
-	if (archive.kind === "auto-backup") return { identityKey: null, contentKey: "dbOnly" };
-	return { identityKey: null, contentKey: "unknown" };
-}
-
-/** The row's date and time in the user's locale, MINUTE precision — the
- * seconds are gone (owner's answer of 2026-12-07: the seconds only, nothing
- * else in the look may change), so every field is numeric exactly as the
- * default rendering was, with the year kept because archives can lie months
- * apart. A bad timestamp shows raw, never "Invalid Date"
- * (formatTraceTimestamp's fallback). */
-function formatArchiveDate(iso: string): string {
-	const date = new Date(iso);
-	return Number.isNaN(date.getTime())
-		? iso
-		: date.toLocaleString(getLocale(), { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" });
-}
+// The row's identity rules and the row date formatter live in ONE place now:
+// lib/archive-identity.ts and lib/format-archive-date.ts (moved verbatim,
+// BR-10 — the Data section's archive rows render both too).
 
 export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused }: RecoveryRestoreDialogProps) {
 	const { t } = useT();
@@ -241,7 +202,7 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 	};
 
 	const rows = backups.map((archive) => {
-		const identity = rowIdentity(archive, restorePointName);
+		const identity = archiveIdentity(archive, restorePointName);
 		const chosenRow = chosenName === archive.name;
 		// SU-12/B item 3: the Item IS the row's button — Radix's RadioGroup (the
 		// repository's radio engine, SegmentedControl's own base) owns the
@@ -258,14 +219,14 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 				<span className="flex w-5 shrink-0 justify-center text-accent-t">{chosenRow && <Icons.Check />}</span>
 				<span className="flex min-w-0 flex-col gap-0.5">
 					{identity.identityKey !== null && (
-						<span className="font-medium text-t1">{t(IDENTITY_KEYS[identity.identityKey])}</span>
+						<span className="font-medium text-t1">{t(ARCHIVE_IDENTITY_KEYS[identity.identityKey])}</span>
 					)}
 					<span>
 						{formatArchiveDate(archive.modifiedAt)}
 						{" · "}
 						{formatBytes(archive.size)}
 					</span>
-					<span className="text-[calc(var(--ui-fs)-2px)] text-t3">{t(CONTENT_KEYS[identity.contentKey])}</span>
+					<span className="text-[calc(var(--ui-fs)-2px)] text-t3">{t(ARCHIVE_CONTENT_KEYS[identity.contentKey])}</span>
 				</span>
 			</RadioGroup.Item>
 		);

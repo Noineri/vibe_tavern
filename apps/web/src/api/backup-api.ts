@@ -1,0 +1,477 @@
+/**
+ * The Data section's fetch seam (BR-10, DATA_BACKUP_RESTORE_PLAN): every
+ * call the section makes — the create-backup download, the chunked restore
+ * upload (start → slices → complete, resumable), the validation preview, the
+ * restore staging of an uploaded archive AND of one already in `backups/`,
+ * the per-archive delete, the storage usage report and the trace-cleanup
+ * pair — through THE api seam (client.ts's apiFetch — never a bare fetch).
+ *
+ * Conventions, per surface:
+ *
+ * - The RESTORE FLOW returns discriminated RESULTS, never thrown errors
+ *   (the recovery seam's law — `recovery-api.ts`, whose refusal-facts shape
+ *   this file's `RefusalFacts` mirrors): a refused restore is a state to
+ *   draw, with the stable `error.details.reason` code the i18n mapping keys
+ *   on. The chunked upload resumes a 409 `offset_mismatch` from the
+ *   `currentSize` the conflict carries (the BR-4 wire contract) — a retry of
+ *   already-staged bytes is the normal recovery path, not an error.
+ * - The REPORT surfaces (usage, cleanup preview/run) throw on failure like
+ *   the diagnostics client — the section draws one failed line and the user
+ *   retries by reopening.
+ *
+ * The wire shapes are TYPE imports from `@vibe-tavern/api` (the ONE
+ * declaration — `BackupValidateWireResponse`, `RestorableArchive`,
+ * `StorageUsageReport`, `TraceCleanupPreview`, `TraceCleanupResult`) — never
+ * redeclared or re-zodded here. The upload hash: SHA-256 is computed
+ * INCREMENTALLY while slicing (@noble/hashes — constant memory; WebCrypto's
+ * `digest` would need the whole multi-GB file in one buffer), with a hasher
+ * snapshot per chunk boundary so a 409 resume rewinds the hash exactly to
+ * the server's staged position.
+ */
+
+import { sha256 } from "@noble/hashes/sha2.js";
+import { recoveryRestoreRequestSchema, type StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
+import type {
+  BackupValidateWireResponse,
+  RecoveryRestoreResponse,
+  RestorableArchive,
+  StorageUsageReport,
+  TraceCleanupPreview,
+  TraceCleanupResult,
+} from "@vibe-tavern/api";
+import { apiFetch } from "./client.js";
+
+// ─── Shared refusal facts ────────────────────────────────────────────────────
+
+/** What a refused call carries for the UI's plain-sentence mapping: the HTTP
+ *  status (null when no answer came), the stable code
+ *  (`error.details.reason`), the server's message, and the technical detail
+ *  (`error.details.detail`) — each null when the body has none. */
+export interface RefusalFacts {
+  readonly status: number | null;
+  readonly code: string | null;
+  readonly message: string | null;
+  readonly detail: string | null;
+}
+
+interface ErrorBody {
+  error?: { message?: unknown; details?: Record<string, unknown> };
+}
+
+/** One body read → the refusal's facts PLUS the raw details record (the 409
+ *  resume reads `currentSize` from it). Field-by-field, never a blind cast. */
+async function readErrorBody(response: Response): Promise<{ facts: RefusalFacts; details: Record<string, unknown> | null }> {
+  let body: ErrorBody | null = null;
+  try {
+    body = (await response.json()) as ErrorBody;
+  } catch {
+    // Not JSON at all — the status still says who answered, nothing else.
+    return { facts: { status: response.status, code: null, message: null, detail: null }, details: null };
+  }
+  const error = body?.error;
+  const details = typeof error?.details === "object" && error.details !== null ? error.details : null;
+  const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+  return {
+    facts: {
+      status: response.status,
+      code: text(details?.["reason"]),
+      message: text(error?.message),
+      detail: text(details?.["detail"]),
+    },
+    details,
+  };
+}
+
+/** One body read → the refusal's facts. */
+async function refusalFacts(response: Response): Promise<RefusalFacts> {
+  return (await readErrorBody(response)).facts;
+}
+
+const REFUSED_NO_ANSWER: RefusalFacts = { status: null, code: null, message: null, detail: null };
+
+// ─── Create backup ───────────────────────────────────────────────────────────
+
+export interface CreateBackupOptions {
+  readonly secretsIncluded: boolean;
+  readonly tracesIncluded: boolean;
+}
+
+export interface BackupDownload {
+  readonly blob: Blob;
+  /** The server's `Content-Disposition` filename, or the mechanical default. */
+  readonly filename: string;
+}
+
+function attachmentFilename(response: Response): string {
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = disposition.match(/filename="([^"]+)"/);
+  if (match?.[1]) return match[1];
+  // The server names archives `vibe-tavern-<timestamp>.vtbackup`; a lost
+  // header still lands a working name (the date, not the machine's clock
+  // format — same vocabulary as the server's stamp).
+  return `vibe-tavern-${new Date().toISOString().replace(/[:.]/g, "-")}.vtbackup`;
+}
+
+/**
+ * `POST /api/backup` — the whole-install `.vtbackup`, streamed as one
+ * response body. Throws on failure (the click's toast draws it); the caller
+ * turns the blob into the browser download.
+ */
+export async function createBackupDownload(options: CreateBackupOptions): Promise<BackupDownload> {
+  const response = await apiFetch("/api/backup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options),
+  });
+  if (!response.ok) throw new Error(`backup download: HTTP ${response.status}`);
+  return { blob: await response.blob(), filename: attachmentFilename(response) };
+}
+
+// ─── Chunked restore upload ──────────────────────────────────────────────────
+
+/**
+ * The client's slice size — BELOW the server's per-chunk ceiling
+ * (MAX_UPLOAD_CHUNK_BYTES = 16 MiB, `services/api/src/domain/backup/
+ * upload-staging.ts`, the ONE ceiling constant this client must stay under)
+ * with headroom for the request's own overhead. The ceiling itself lives
+ * server-side; this client slices smaller on purpose.
+ */
+export const RESTORE_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+export interface UploadProgress {
+  readonly uploadedBytes: number;
+  readonly totalBytes: number;
+}
+
+export type BackupUploadOutcome =
+  | { readonly kind: "uploaded"; readonly uploadId: string }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts }
+  /** The user's abort — not a server refusal; the staged upload dies in the
+   *  start-up sweep (the documented abandoned-upload contract). */
+  | { readonly kind: "aborted" };
+
+const UPLOAD_ATTEMPTS_PER_CHUNK = 3;
+
+/**
+ * Start → slices → complete for one restore archive: each chunk POSTs raw
+ * bytes with `?index=&offset=` metadata, and the WHOLE-file SHA-256 grows
+ * incrementally while slicing (a hasher snapshot per chunk boundary makes a
+ * 409 resume rewind the hash to the server's exact staged position). A 409
+ * `offset_mismatch` rewinds to the `currentSize` the conflict carries and
+ * continues — the BR-4 resume contract. Network failures and 5xx retry the
+ * chunk a bounded number of times; any other refusal surfaces as `refused`
+ * with its facts (the i18n mapping's key material). Progress rides
+ * `onProgress` (uploaded / total bytes) and `signal` aborts the wait.
+ */
+export async function uploadRestoreArchive(
+  file: File,
+  hooks: { onProgress?: (progress: UploadProgress) => void; signal?: AbortSignal } = {},
+): Promise<BackupUploadOutcome> {
+  const { onProgress, signal } = hooks;
+  const report = (uploadedBytes: number): void => onProgress?.({ uploadedBytes, totalBytes: file.size });
+
+  let startResponse: Response;
+  try {
+    startResponse = await apiFetch("/api/backup/upload", { method: "POST", signal });
+  } catch {
+    return signal?.aborted ? { kind: "aborted" } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!startResponse.ok) return { kind: "refused", facts: await refusalFacts(startResponse) };
+  let startBody: unknown;
+  try {
+    startBody = await startResponse.json();
+  } catch {
+    return { kind: "refused", facts: { status: startResponse.status, code: null, message: null, detail: null } };
+  }
+  const uploadId = (startBody as { uploadId?: unknown } | null)?.uploadId;
+  if (typeof uploadId !== "string" || uploadId === "") {
+    return { kind: "refused", facts: { status: startResponse.status, code: null, message: null, detail: null } };
+  }
+
+  let hasher: ReturnType<typeof sha256.create> = sha256.create();
+  /**
+   * The hasher state AT each chunk boundary (`boundaries[i].hash` = the state
+   * after exactly `offsets[i]` bytes) — a 409 resume ADOPTS the stored clone
+   * as the working hasher, so the whole-file digest stays exact without
+   * re-reading the staged prefix. Truncated on every rewind: snapshots past
+   * the resumed position were cloned from the abandoned chain.
+   */
+  const boundaries: Array<{ readonly offset: number; readonly hash: ReturnType<typeof sha256.create> }> = [];
+  let offset = 0;
+  let index = 0;
+
+  while (offset < file.size) {
+    if (signal?.aborted) return { kind: "aborted" };
+    const slice = file.slice(offset, offset + RESTORE_UPLOAD_CHUNK_BYTES);
+    const bytes = new Uint8Array(await slice.arrayBuffer());
+    if (bytes.byteLength === 0) break; // The file shrank under the pick — complete what is staged.
+    boundaries.length = index; // A rewind invalidated every later snapshot.
+    boundaries.push({ offset, hash: hasher.clone() });
+    hasher.update(bytes);
+
+    let delivered = false;
+    let resumed = false;
+    for (let attempt = 0; attempt < UPLOAD_ATTEMPTS_PER_CHUNK && !delivered; attempt++) {
+      let response: Response;
+      try {
+        response = await apiFetch(
+          `/api/backup/upload/${encodeURIComponent(uploadId)}/chunk?index=${index}&offset=${offset}`,
+          { method: "POST", body: bytes, signal },
+        );
+      } catch {
+        if (signal?.aborted) return { kind: "aborted" };
+        continue; // A transient network error — the bounded retry.
+      }
+      if (response.ok) {
+        delivered = true;
+        break;
+      }
+      const { facts, details } = await readErrorBody(response);
+      // The BR-4 resume contract: the server's staged position is the truth;
+      // rewind the offset AND the hash to it and re-slice from there — the
+      // current slice's bytes are re-read and re-hashed (the snapshot keeps
+      // the digest exact).
+      if (response.status === 409 && facts.code === "offset_mismatch") {
+        const currentSize = details?.["currentSize"];
+        const rewindTo = typeof currentSize === "number" && Number.isFinite(currentSize) ? currentSize : null;
+        const rewind = rewindTo === null ? -1 : boundaries.findIndex((boundary) => boundary.offset === rewindTo);
+        if (rewindTo !== null && rewind >= 0) {
+          hasher = boundaries[rewind].hash; // The snapshot IS the state at that offset.
+          offset = rewindTo;
+          index = rewind;
+          report(offset);
+          resumed = true;
+          break;
+        }
+        return { kind: "refused", facts };
+      }
+      if (response.status >= 500) continue; // Server-side — the bounded retry.
+      return { kind: "refused", facts };
+    }
+    if (resumed) continue; // The outer loop re-slices from the restored position.
+    if (!delivered) {
+      return signal?.aborted
+        ? { kind: "aborted" }
+        : { kind: "refused", facts: { status: null, code: null, message: null, detail: null } };
+    }
+    offset += bytes.byteLength;
+    index += 1;
+    report(offset);
+  }
+
+  // Complete: the declared size + the whole-file SHA-256 the increments built.
+  let completeResponse: Response;
+  try {
+    completeResponse = await apiFetch(`/api/backup/upload/${encodeURIComponent(uploadId)}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ size: file.size, sha256: toHex(hasher.digest()) }),
+      signal,
+    });
+  } catch {
+    return signal?.aborted ? { kind: "aborted" } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!completeResponse.ok) return { kind: "refused", facts: await refusalFacts(completeResponse) };
+  return { kind: "uploaded", uploadId };
+}
+
+function toHex(digest: Uint8Array): string {
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// ─── Validate ────────────────────────────────────────────────────────────────
+
+export type BackupValidateOutcome =
+  | { readonly kind: "preview"; readonly preview: BackupValidateWireResponse }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts }
+  | { readonly kind: "aborted" };
+
+/** `POST /api/backup/upload/validate` — the full check + the preview. */
+export async function validateBackupUpload(uploadId: string, signal?: AbortSignal): Promise<BackupValidateOutcome> {
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/upload/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uploadId }),
+      signal,
+    });
+  } catch {
+    return signal?.aborted ? { kind: "aborted" as const } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  return { kind: "preview", preview: (await response.json()) as BackupValidateWireResponse };
+}
+
+// ─── Restore staging (uploaded archive) ──────────────────────────────────────
+
+export type MergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
+
+export type BackupRestoreOutcome =
+  | { readonly kind: "staged" }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts }
+  | { readonly kind: "aborted" };
+
+/** `POST /api/backup/restore` — stage the validated upload; the 200 means the
+ *  process is about to exit (the non-dismissable restart notice). */
+export async function restoreBackupUpload(
+  input: { uploadId: string; mode: "replace" | "merge"; conflictPolicy?: MergeConflictPolicy },
+  signal?: AbortSignal,
+): Promise<BackupRestoreOutcome> {
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+      signal,
+    });
+  } catch {
+    return signal?.aborted ? { kind: "aborted" as const } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  return { kind: "staged" };
+}
+
+// ─── Archives already in backups/ ────────────────────────────────────────────
+
+export type BackupArchivesOutcome =
+  | { readonly kind: "list"; readonly archives: readonly RestorableArchive[] }
+  | { readonly kind: "refused" };
+
+/** `GET /api/backup/archives` — the list, newest first, not validated here. */
+export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/archives");
+  } catch {
+    return { kind: "refused" };
+  }
+  if (!response.ok) return { kind: "refused" };
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    return { kind: "refused" };
+  }
+  const archives = (parsed as { archives?: unknown } | null)?.archives;
+  if (!Array.isArray(archives)) return { kind: "refused" };
+  for (const item of archives) {
+    // Field-by-field over exactly the fields the rows read — a list this
+    // build cannot trust is the failed-list line, never half-usable rows.
+    if (typeof item !== "object" || item === null) return { kind: "refused" };
+    const archive = item as Record<string, unknown>;
+    if (typeof archive["name"] !== "string" || archive["name"] === "") return { kind: "refused" };
+    if (typeof archive["size"] !== "number" || !Number.isFinite(archive["size"])) return { kind: "refused" };
+    if (typeof archive["modifiedAt"] !== "string") return { kind: "refused" };
+    if (archive["kind"] !== "auto-backup" && archive["kind"] !== "pre-restore" && archive["kind"] !== "other") {
+      return { kind: "refused" };
+    }
+  }
+  return { kind: "list", archives: archives as RestorableArchive[] };
+}
+
+/**
+ * What the archive restore answers on the wire — the ONE declared shape, the
+ * recovery contract's `RecoveryRestoreResponse` (exported through the barrel;
+ * the recovery screen's dialog renders the same answer). The section shows
+ * its facts in the restart notice. */
+export type BackupArchiveStaged = RecoveryRestoreResponse;
+
+export type BackupArchiveRestoreOutcome =
+  | { readonly kind: "staged"; readonly staged: BackupArchiveStaged }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts };
+
+/** `POST /api/backup/archives/restore` — stage one archive already in
+ *  `backups/`. LOCAL ONLY on the wire (a remote viewer is the named 403 —
+ *  the refusal's facts carry it). No abort: the action is quick, and the
+ *  staging's outcome is exactly what the restart notice is about. */
+export async function restoreBackupArchive(name: string): Promise<BackupArchiveRestoreOutcome> {
+  // A name the schema refuses never leaves the client (the recovery seam's
+  // order); a listed archive's name always passes it.
+  const parsed = recoveryRestoreRequestSchema.safeParse({ name });
+  if (!parsed.success) {
+    return { kind: "refused", facts: { status: null, code: "invalid_archive_name", message: null, detail: null } };
+  }
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/archives/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(parsed.data),
+    });
+  } catch {
+    return { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return { kind: "refused", facts: { status: response.status, code: null, message: null, detail: null } };
+  }
+  const candidate = body as { restartRequired?: unknown; name?: unknown; kind?: unknown; createdAt?: unknown } | null;
+  if (candidate?.restartRequired !== true || typeof candidate.name !== "string") {
+    return { kind: "refused", facts: { status: response.status, code: null, message: null, detail: null } };
+  }
+  return {
+    kind: "staged",
+    staged: {
+      restartRequired: true,
+      name: candidate.name,
+      kind: candidate.kind === "db-only" ? "db-only" : "full",
+      createdAt: typeof candidate.createdAt === "string" ? candidate.createdAt : null,
+    },
+  };
+}
+
+export type BackupArchiveDeleteOutcome =
+  | { readonly kind: "deleted" }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts };
+
+/** `DELETE /api/backup/archives/:name` — LOCAL ONLY on the wire. */
+export async function deleteBackupArchive(name: string): Promise<BackupArchiveDeleteOutcome> {
+  const parsed = recoveryRestoreRequestSchema.safeParse({ name });
+  if (!parsed.success) {
+    return { kind: "refused", facts: { status: null, code: "invalid_archive_name", message: null, detail: null } };
+  }
+  let response: Response;
+  try {
+    response = await apiFetch(`/api/backup/archives/${encodeURIComponent(parsed.data.name)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    return { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  return { kind: "deleted" };
+}
+
+// ─── Storage usage + trace cleanup ───────────────────────────────────────────
+
+/** `GET /api/storage/usage` — throws on failure (the section draws one failed line). */
+export async function fetchStorageUsage(): Promise<StorageUsageReport> {
+  const response = await apiFetch("/api/storage/usage");
+  if (!response.ok) throw new Error(`storage usage: HTTP ${response.status}`);
+  return (await response.json()) as StorageUsageReport;
+}
+
+/** `GET /api/storage/traces/cleanup/preview` — the dry run (throws on failure). */
+export async function previewTraceCleanup(scope: StorageTraceCleanupScope): Promise<TraceCleanupPreview> {
+  const query =
+    scope.scope === "olderThan" ? `?scope=olderThan&olderThanDays=${scope.olderThanDays}` : "?scope=all";
+  const response = await apiFetch(`/api/storage/traces/cleanup/preview${query}`);
+  if (!response.ok) throw new Error(`trace cleanup preview: HTTP ${response.status}`);
+  return (await response.json()) as TraceCleanupPreview;
+}
+
+/** `POST /api/storage/traces/cleanup` — the real run (throws on failure). */
+export async function runTraceCleanup(scope: StorageTraceCleanupScope): Promise<TraceCleanupResult> {
+  const response = await apiFetch("/api/storage/traces/cleanup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(scope),
+  });
+  if (!response.ok) throw new Error(`trace cleanup: HTTP ${response.status}`);
+  return (await response.json()) as TraceCleanupResult;
+}

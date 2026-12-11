@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { Context } from "hono";
 import {
   backupCreateRequestSchema,
   backupRestoreRequestSchema,
@@ -6,9 +7,12 @@ import {
   backupUploadCompleteRequestSchema,
   backupUploadStartRequestSchema,
   backupValidateRequestSchema,
+  recoveryRestoreRequestSchema,
 } from "@vibe-tavern/api-contracts";
 import type { BackupCreateRequest } from "@vibe-tavern/api-contracts";
-import type { BackupRuntimeApi } from "../contract/backup-api.js";
+import type { BackupRuntimeApi, BackupValidateWireResponse } from "../contract/backup-api.js";
+import type { RecoveryRestoreResponse } from "../contract/recovery-api.js";
+import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 import { shutdownAfterUpdate } from "../../domain/update/update-orchestrator.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { validation } from "../../shared/errors.js";
@@ -40,6 +44,25 @@ const PRODUCTION_EXIT: RestoreExitDeps = {
  * REFUSED staging never exits (one derivation of the window).
  */
 export const RESTORE_EXIT_GRACE_MS = 1_500;
+
+/**
+ * The local-peer law of the archive ACTIONS (BR-10; the recovery app's gate,
+ * provider-oauth's answer shape): staging a restore from the list ENDS THE
+ * PROCESS, and deleting an archive removes a file of the install — both run
+ * only for a request that reaches the server directly from the machine it
+ * runs on (the ONE `isDirectLocalRequest` derivation). A remote viewer — a
+ * phone with a valid mobile token included — is the named 403; the archive
+ * list itself stays an ordinary authenticated read so the section serves
+ * every viewport. The answer shape is provider-oauth's `{ kind: "Forbidden" }`
+ * (there is no Forbidden DomainError kind), `no-store` included.
+ */
+const ARCHIVE_LOCAL_MESSAGE = "Backup archive actions run on the machine the server runs on.";
+
+function directLocalRefusal(c: Context): Response | null {
+  const url = new URL(c.req.url);
+  if (isDirectLocalRequest({ remoteIp: c.get("remoteIp"), url, headers: c.req.raw.headers })) return null;
+  return c.json({ error: { kind: "Forbidden", message: ARCHIVE_LOCAL_MESSAGE } }, 403, { "Cache-Control": "no-store" });
+}
 
 /**
  * The backup routes (DATA_BACKUP_RESTORE_PLAN).
@@ -122,6 +145,19 @@ export const RESTORE_EXIT_GRACE_MS = 1_500;
  * body is the result the start-up hook wrote (ok, or failed with its stable
  * reason code), or literal `null` when no outcome is recorded. The client
  * reads it after a restart to report how the swap went; BR-10 owns the copy.
+ *
+ * GET /api/backup/archives + POST /api/backup/archives/restore + DELETE
+ * /api/backup/archives/:name (BR-10): the Data section's archive surface —
+ * the recovery machinery reused, not rebuilt (`listRestorableArchives`,
+ * `stageRecoveryRestore`, and the ONE `isDirectLocalRequest` derivation as
+ * the actions' local-peer gate, see `directLocalRefusal` above). The list is
+ * an ordinary authenticated read; the two actions answer a remote viewer the
+ * named 403 BEFORE the body is read — a staged restore ends the process, and
+ * only the machine the server runs on may trigger that. The staging reuses
+ * the recovery request schema (`{ name }`), validates the archive IN FULL,
+ * writes the marker (no restore-point archive — the recovery staging's own
+ * contract), and exits through the updater's path exactly as the upload
+ * flow's restore route does, after the same grace.
  */
 export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreExitDeps = PRODUCTION_EXIT) {
   return new Hono()
@@ -229,22 +265,20 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       const parsed = backupValidateRequestSchema.safeParse(json);
       if (!parsed.success) throw validation("Invalid backup validation request.", { issues: parsed.error.issues });
       const validated = await runtime.validateBackupUpload({ uploadId: parsed.data.uploadId });
-      return c.json(
-        {
-          vtVersion: validated.preview.vtVersion,
-          createdAt: validated.preview.createdAt,
-          entityCounts: validated.preview.entityCounts,
-          // BR-7: the merge analysis rides the same preview — per root entity,
-          // how many backup entities are new / identical / in conflict against
-          // the current install. Never-analysed roots carry zeros.
-          mergeAnalysis: validated.preview.mergeAnalysis,
-          secretsIncluded: validated.preview.secretsIncluded,
-          tracesIncluded: validated.preview.tracesIncluded,
-          droppedEntries: validated.droppedEntries,
-        },
-        200,
-        { "Cache-Control": "no-store" },
-      );
+      // The wire shape is the ONE declared response (`BackupValidateWireResponse`):
+      // BR-7's merge analysis rides the same preview — per root entity, how many
+      // backup entities are new / identical / in conflict against the current
+      // install; never-analysed roots carry zeros.
+      const wire: BackupValidateWireResponse = {
+        vtVersion: validated.preview.vtVersion,
+        createdAt: validated.preview.createdAt,
+        entityCounts: validated.preview.entityCounts,
+        mergeAnalysis: validated.preview.mergeAnalysis ?? {},
+        secretsIncluded: validated.preview.secretsIncluded,
+        tracesIncluded: validated.preview.tracesIncluded,
+        droppedEntries: validated.droppedEntries,
+      };
+      return c.json(wire, 200, { "Cache-Control": "no-store" });
     })
     .post("/api/backup/restore", async (c) => {
       const raw = await c.req.text().catch(() => "");
@@ -273,5 +307,48 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
     .get("/api/backup/restore/status", async (c) => {
       const outcome = await runtime.readRestoreStatus();
       return c.json(outcome, 200, { "Cache-Control": "no-store" });
+    })
+    // ── BR-10: the Data section's archive surface ──────────────────────────
+    // The list is an ordinary authenticated read (a phone sees it too); the
+    // two actions carry the local-peer gate ABOVE, before the body is read.
+    .get("/api/backup/archives", async (c) => {
+      const archives = await runtime.listBackupArchives();
+      return c.json({ archives }, 200, { "Cache-Control": "no-store" });
+    })
+    .post("/api/backup/archives/restore", async (c) => {
+      const localRefusal = directLocalRefusal(c);
+      if (localRefusal !== null) return localRefusal;
+      const raw = await c.req.text().catch(() => "");
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        throw validation("Backup archive restore body must be JSON.");
+      }
+      // The ONE wire name schema — the recovery screen's request shape reused.
+      const parsed = recoveryRestoreRequestSchema.safeParse(json);
+      if (!parsed.success) throw validation("Invalid backup archive restore request.", { issues: parsed.error.issues });
+      const staged = await runtime.restoreBackupArchive({ name: parsed.data.name });
+      // The staging completed — the marker is in place (no restore-point
+      // archive: the staging's own contract, the recovery screen's law).
+      // ONLY NOW does the process end, through the updater's path, after the
+      // same grace — the restart notice is BR-10's, identical to the upload
+      // flow's. A refused staging never exits.
+      setTimeout(() => {
+        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit);
+      }, RESTORE_EXIT_GRACE_MS);
+      // `staged` is already the ONE declared wire answer
+      // (`RecoveryRestoreResponse` — the recovery contract's shape, mapped in
+      // the adapter); the route forwards it verbatim.
+      return c.json(staged, 200, { "Cache-Control": "no-store" });
+    })
+    .delete("/api/backup/archives/:name", async (c) => {
+      const localRefusal = directLocalRefusal(c);
+      if (localRefusal !== null) return localRefusal;
+      // Hono decodes the percent-encoding; the name reaches the staging
+      // module's own gate, which refuses anything that is not a plain
+      // `.vtbackup` file name before any path is built.
+      await runtime.deleteBackupArchive({ name: c.req.param("name") });
+      return c.json({ deleted: true }, 200, { "Cache-Control": "no-store" });
     });
 }

@@ -112,8 +112,10 @@ import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, retainRestorePoints } fro
 // staging flag stays HERE, shared by both stagers through the exported
 // runStagingExclusive.
 export {
+	deleteRestorableArchive,
 	listRestorableArchives,
 	stageRecoveryRestore,
+	type DeleteRestorableArchiveInput,
 	type RestorableArchive,
 	type RestorableArchiveKind,
 	type StageRecoveryRestoreInput,

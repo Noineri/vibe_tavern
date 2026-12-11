@@ -1,0 +1,95 @@
+/**
+ * A refused restore's ONE plain-sentence key (the recovery seam's precedent,
+ * `recovery-restore-failure-key.ts`): the Data section's failed states
+ * render `t(key)` of what this function returns — never the server's raw
+ * code, never the technical English line. Table-driven over the stable
+ * refusal codes the landed layers name (BR-4's staging reasons, BR-5's
+ * validator reasons, BR-6/BR-8's staging reasons — each documented on the
+ * contract slice's operations). Where the recovery screen's owner-approved
+ * sentence already says the right thing (a damaged archive, a newer VT, a
+ * busy staging, a vanished archive), its KEY is reused — one copy of the
+ * sentence; the settings-specific cases (a failed upload, a local-only
+ * action) carry their own. Anything this build does not know falls back to
+ * the generic technical-error sentence.
+ *
+ * Pure and DOM-free on purpose — the mapping is pinned by its own module
+ * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
+ * static literals — never a built key (i18n extraction).
+ */
+
+/** The refused result's mapping facts — the seam's refused shape, read
+ *  structurally so this module stays import-free (the seam lives next door:
+ *  `backup-api.ts`). */
+interface RefusedFacts {
+  /** The HTTP status of the refusal; null when no answer came. */
+  readonly status: number | null;
+  /** The server's stable code (`error.details.reason`); null when none. */
+  readonly code: string | null;
+}
+
+/** BR-4's upload staging reasons — the file never became a usable upload. */
+const UPLOAD_CODES = [
+  "invalid_upload_id",
+  "invalid_offset",
+  "empty_chunk",
+  "chunk_too_large",
+  "invalid_declared_size",
+  "invalid_checksum",
+  "unknown_upload",
+  "offset_mismatch",
+  "size_mismatch",
+  "checksum_mismatch",
+] as const;
+
+/** The damaged-archive family (BR-5): the file is not a full, valid Vibe
+ *  Tavern backup — or one this build cannot read (`db_upgrade_failed`,
+ *  BR-7). */
+const DAMAGED_CODES = [
+  "corrupt_archive",
+  "invalid_manifest",
+  "not_a_backup",
+  "unlisted_entry",
+  "missing_entry",
+  "checksum_mismatch",
+  "db_missing",
+  "corrupt_db",
+  "db_upgrade_failed",
+] as const;
+
+/** The archive is fine but this build cannot restore it — a newer schema or format. */
+const NEWER_CODES = ["newer_format_version", "schema_newer"] as const;
+
+/** One key per sentence of the section's copy; the four recovery keys are
+ *  the recovery screen's owner-approved sentences reused (one copy each). */
+const CODE_KEYS = {
+  upload: "settings_data_restore_fail_upload",
+  damaged: "recovery_restore_fail_damaged",
+  newer: "recovery_restore_fail_newer",
+  gone: "recovery_restore_fail_gone",
+  busy: "recovery_restore_fail_busy",
+  localOnly: "settings_data_restore_fail_local_only",
+} as const;
+
+const FALLBACK_KEY = "settings_data_restore_fail_generic";
+
+export type BackupRefusalKey =
+  | (typeof CODE_KEYS)[keyof typeof CODE_KEYS]
+  | typeof FALLBACK_KEY;
+
+/**
+ * Maps a refused call to the ONE key the section renders. Order: the 403
+ * local gate first (the gate answers no code by design), then the named
+ * codes — upload family before the damaged family (`checksum_mismatch`
+ * names a failed upload verification on BR-4's seam), then the fallback.
+ */
+export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
+  if (refusal.status === 403) return CODE_KEYS.localOnly;
+  if (refusal.code !== null) {
+    if ((UPLOAD_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.upload;
+    if ((DAMAGED_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.damaged;
+    if ((NEWER_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.newer;
+    if (refusal.code === "archive_not_found") return CODE_KEYS.gone;
+    if (refusal.code === "staging_in_progress") return CODE_KEYS.busy;
+  }
+  return FALLBACK_KEY;
+}

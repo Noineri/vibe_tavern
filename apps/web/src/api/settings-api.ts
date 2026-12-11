@@ -28,6 +28,7 @@ export type UiSettingsPatch = Partial<Pick<UiSettingsRecord,
   | "githubStarred" | "nextStarPromptAt" | "starPromptDeferrals" | "activeDictationProfileId"
   | "modelCatalogAutoRefresh" | "modelCatalogUseProxy" | "reasoningEffortFallbackDirection"
   | "imageDescriptionSetting"
+  | "autoBackupsEnabled" | "autoBackupKeepCount"
 >>;
 
 /**

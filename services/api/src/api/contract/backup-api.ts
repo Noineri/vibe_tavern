@@ -4,12 +4,15 @@ import type {
   BackupUploadChunkRequest,
   BackupUploadCompleteRequest,
   BackupValidateRequest,
+  RecoveryRestoreRequest,
 } from "@vibe-tavern/api-contracts";
 import type { CreatedVtBackup } from "../../domain/backup/backup-service.js";
 import type { CompletedStagedUpload, StagedUploadProgress, StagedUploadStart } from "../../domain/backup/upload-staging.js";
-import type { ValidatedBackup } from "../../domain/backup/backup-validator.js";
+import type { ValidatedBackup, DroppedArchiveEntry } from "../../domain/backup/backup-validator.js";
+import type { MergeAnalysis } from "../../domain/backup/backup-merge-analysis.js";
 import type { StagedMergeRestore } from "../../domain/backup/merge-restore-staging.js";
-import type { StagedReplaceRestore } from "../../domain/backup/restore-service.js";
+import type { RestorableArchive, RestorableArchiveKind, StagedReplaceRestore } from "../../domain/backup/restore-service.js";
+import type { RecoveryRestoreResponse } from "./recovery-api.js";
 import type { PendingRestoreResult } from "../../server/pending-restore.js";
 
 /**
@@ -117,8 +120,73 @@ export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
  */
 export type BackupRestoreStatus = PendingRestoreResult | null;
 
+/**
+ * The wire preview the validate route answers (BR-10 reads it): exactly the
+ * preview fields plus the dropped-entries list — the server-side staging
+ * facts (`extractionDir`, `dbFile`, `rootPrefix`, the parsed `manifest`)
+ * stay off the wire. Declared HERE so the route and the web client share one
+ * declaration of the shape (the recovery contract's precedent).
+ */
+export interface BackupValidateWireResponse {
+  /** The VT version that produced the backup; null for a legacy zip. */
+  readonly vtVersion: string | null;
+  /** When the backup was created; null for a legacy zip. */
+  readonly createdAt: string | null;
+  /** Rows per ROOT_ENTITIES root table in the extracted DB. */
+  readonly entityCounts: Readonly<Record<string, number>>;
+  /** Per-root new/identical/conflict counts against THIS install (BR-7).
+   *  Never-analysed roots carry zeros. */
+  readonly mergeAnalysis: MergeAnalysis;
+  readonly secretsIncluded: boolean;
+  readonly tracesIncluded: boolean;
+  /** Every extracted entry the exclusion list removed, with its reason. */
+  readonly droppedEntries: readonly DroppedArchiveEntry[];
+}
+
+/**
+ * The Data section's archive surface (BR-10): the list of what lies in
+ * `backups/`, the staging of one of those archives for the restore swap, and
+ * the per-row delete — the recovery mode's machinery reused, not rebuilt.
+ * The list and the delete are ordinary authenticated reads/writes of
+ * metadata the user can already see on disk; the RESTORE staging carries the
+ * recovery app's local-peer law (the route answers a remote viewer its 403
+ * before the body is read) because a staged restore ENDS THE PROCESS: only
+ * the machine the server runs on may trigger that. Refusals are the
+ * staging's named `DomainError`s (`invalid_archive_name`,
+ * `archive_not_found`, `staging_in_progress`) and the validator's stable
+ * reasons, through the shared error mapping.
+ */
+/** The body of the archive restore and the archive delete: the ONE wire name
+ *  schema (`recoveryRestoreRequestSchema` — the recovery screen's shape). */
+export type BackupArchiveNameRequest = RecoveryRestoreRequest;
+
+/** Re-exported under the contract's names — the wire item shapes the web client reads.
+ *  The archive restore's ANSWER is not re-declared here: it IS the recovery
+ *  contract's `RecoveryRestoreResponse` (one declaration, imported above). */
+export type { RestorableArchive, RestorableArchiveKind };
+
 export interface BackupRuntimeApi {
   createBackup: (input: BackupCreateRequest) => Promise<BackupDownload>;
+  /**
+   * Every `.vtbackup` FILE directly in `<dataDir>/backups/`, newest first,
+   * with size, date and the name's kind (auto-backup / pre-restore / other)
+   * — NOT validated here; the chosen archive is validated in full when it is
+   * staged. ALIASED from the staging module's export (one source per shape).
+   */
+  listBackupArchives: () => Promise<readonly RestorableArchive[]>;
+  /**
+   * Stage ONE archive already in `backups/` for the replace-restore swap —
+   * `stageRecoveryRestore` reused: hard-linked into the validator's layout,
+   * validated IN FULL, the marker written LAST. No restore-point archive is
+   * written (the recovery staging's own contract: the swap never deletes —
+   * every current item moves aside into `backups/replaced-<timestamp>/`).
+   * The marker's `kind` travels (`full` / `db-only` — a db-only archive
+   * swaps the DB alone and leaves every file as it is). The caller schedules
+   * the updater-path exit ONLY after a completed staging.
+   */
+  restoreBackupArchive: (input: BackupArchiveNameRequest) => Promise<RecoveryRestoreResponse>;
+  /** Delete ONE named archive directly in `backups/`; a vanished archive is the named NotFound. */
+  deleteBackupArchive: (input: BackupArchiveNameRequest) => Promise<void>;
   /** Begin one staged upload; the id is generated server-side. */
   startBackupUpload: () => Promise<BackupUploadStarted>;
   /** Append one chunk at its declared offset (the resume point on mismatch). */

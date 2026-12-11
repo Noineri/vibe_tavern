@@ -11,6 +11,7 @@ import { registerNetworkSettingsSection } from "./components/settings/network-se
 import { registerModelCatalogSettingsBlock } from "./components/settings/model-catalog-settings-block.js";
 import { registerImageDescriptionSettingsSection } from "./components/settings/image-description-settings-section.js";
 import { registerAboutSettingsSection } from "./components/settings/about-settings-section.js";
+import { registerDataSettingsSection } from "./components/settings/backup-restore/data-settings-section.js";
 import { registerSoundAlertsSection } from "./components/settings/sound-alerts-section.js";
 import { ThemeTuner } from "./components/dev/ThemeTuner.js";
 import { VibeMdThemePreview } from "./components/build/editors/VibeMdThemePreview.js";
@@ -56,6 +57,7 @@ const initialLocale = useInterfaceSettingsStore.getState().settings.lang;
 initI18n(initialLocale);
 registerInterfaceSettingsSection();
 registerSoundAlertsSection();
+registerDataSettingsSection();
 registerNetworkSettingsSection();
 registerModelCatalogSettingsBlock();
 registerImageDescriptionSettingsSection();

@@ -128,6 +128,27 @@ function assertRestorableArchiveName(archiveName: string): void {
 	}
 }
 
+/**
+ * The path of an archive named on the wire, directly in
+ * `<dataDir>/backups/` — the ONE derivation both consumers of a wire archive
+ * name share (the staging's step 3 and the delete).
+ */
+function restorableArchivePath(dataDir: string, archiveName: string): string {
+	return join(resolve(dataDir), "backups", archiveName);
+}
+
+/** The named NotFound both wire-name consumers answer for a name that is not
+ *  a regular archive file directly in `backups/` (an unknown name, or a
+ *  directory named `x.vtbackup`). */
+function restorableArchiveNotFound(): DomainError {
+	return new DomainError({
+		kind: "NotFound",
+		resource: "Backup archive",
+		message: "No archive with this name exists in the backups folder.",
+		details: { reason: "archive_not_found" },
+	});
+}
+
 async function stageRecoveryChecked(input: StageRecoveryRestoreInput): Promise<StagedRecoveryRestore> {
 	const now = input.now ?? (() => new Date());
 	const createdAt = now();
@@ -136,16 +157,12 @@ async function stageRecoveryChecked(input: StageRecoveryRestoreInput): Promise<S
 	const stagingRoot = backupStagingRoot(dataDir);
 
 	// 3. The file — must exist and be a regular file. This refusal happens
-	// before the staging directory is created.
-	const sourcePath = join(backupsDir, input.archiveName);
+	// before the staging directory is created. ONE path derivation and ONE
+	// existence gate, shared with the Data section's delete below.
+	const sourcePath = restorableArchivePath(input.dataDir, input.archiveName);
 	const sourceStat = await stat(sourcePath).catch(() => null);
 	if (sourceStat === null || !sourceStat.isFile()) {
-		throw new DomainError({
-			kind: "NotFound",
-			resource: "Backup archive",
-			message: "No archive with this name exists in the backups folder.",
-			details: { reason: "archive_not_found" },
-		});
+		throw restorableArchiveNotFound();
 	}
 
 	// 4. Reachable for the validator — the validator accepts an archive only
@@ -380,4 +397,31 @@ export async function listRestorableArchives(
 		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 	});
 	return archives;
+}
+
+// ─── The Data section's archive delete (BR-10) ─────────────────────────────
+
+export interface DeleteRestorableArchiveInput {
+	/** The archive's file NAME, directly in `<dataDir>/backups/` — it comes
+	 *  from the wire. */
+	readonly archiveName: string;
+	/** The install's data directory. */
+	readonly dataDir: string;
+}
+
+/**
+ * Delete ONE archive already in `backups/` (the Data section's per-row
+ * delete, BR-10): the same name gate as {@link stageRecoveryRestore} (the
+ * gate refuses before any path is built), the file must EXIST and be a
+ * regular file (a directory named `x.vtbackup` is not an archive), then the
+ * ONE removal. Nothing else in `backups/` is ever touched: the caller's list
+ * is `listRestorableArchives`, and a file that vanished between the list and
+ * the delete is the named NotFound, never a silent no-op.
+ */
+export async function deleteRestorableArchive(input: DeleteRestorableArchiveInput): Promise<void> {
+	assertRestorableArchiveName(input.archiveName);
+	const archivePath = restorableArchivePath(input.dataDir, input.archiveName);
+	const archiveStat = await stat(archivePath).catch(() => null);
+	if (archiveStat === null || !archiveStat.isFile()) throw restorableArchiveNotFound();
+	await rm(archivePath);
 }

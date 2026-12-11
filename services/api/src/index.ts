@@ -16,6 +16,12 @@ export * from "./domain/prompt/prompt-assembly-service.js";
 export type { AppType } from "./api/routes/index.js";
 export type { RecoveryStatusResponse } from "./api/contract/recovery-api.js";
 export type { RecoveryBackupsResponse } from "./api/contract/recovery-api.js";
+export type { RecoveryRestoreResponse } from "./api/contract/recovery-api.js";
+// BR-10: the Data section's wire shapes, TYPE-only re-exports (type imports
+// vanish from the web bundle — the barrel's value exports stay server-only).
+export type { BackupValidateWireResponse, BackupRestoreStatus } from "./api/contract/backup-api.js";
+export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/backup-api.js";
+export type { StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "./api/contract/storage-api.js";
 // Image-gen static capability table: lives in the DOMAIN leaf
 // (packages/domain/src/imagegen-capabilities.ts) — NOT re-exported from this
 // barrel. apps/web imports it from @vibe-tavern/domain directly: this barrel

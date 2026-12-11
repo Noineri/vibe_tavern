@@ -43,6 +43,7 @@ import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from 
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { validateStagedBackup, walkFiles, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
 import {
+	deleteRestorableArchive,
 	listRestorableArchives,
 	pendingRestoreMarkerPath,
 	stageRecoveryRestore,
@@ -1219,6 +1220,66 @@ describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () =
  * holds the failure window open deterministically (Windows semantics; on
  * POSIX the hold is inert and the pin pins the bytes alone).
  */
+describe("deleteRestorableArchive — the Data section's archive delete (BR-10)", () => {
+	it("deletes a listed archive and leaves every sibling untouched", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, "auto-2026-12-01T00-00-00-000Z.vtbackup");
+		await putBackupArchive(fixture, "auto-2026-12-02T00-00-00-000Z.vtbackup");
+		const before = await readFile(join(fixture.backupsDir, "auto-2026-12-02T00-00-00-000Z.vtbackup"));
+
+		await deleteRestorableArchive({ archiveName: "auto-2026-12-01T00-00-00-000Z.vtbackup", dataDir: fixture.dataDir });
+
+		expect(await exists(join(fixture.backupsDir, "auto-2026-12-01T00-00-00-000Z.vtbackup"))).toBe(false);
+		// The sibling archive is byte-identical, and the foreign classes survive.
+		expect(await readFile(join(fixture.backupsDir, "auto-2026-12-02T00-00-00-000Z.vtbackup"))).toEqual(before);
+		expect(await exists(join(fixture.backupsDir, "pre-existing.txt"))).toBe(true);
+	});
+
+	it("refuses a name that is not a plain .vtbackup file name before any path is built", async () => {
+		const fixture = await makeFixture();
+		for (const hostile of ["../escape.vtbackup", "nested/inner.vtbackup", ".tmp-auto-1.vtbackup", "backup.zip", "."]) {
+			let refusal: DomainError | null = null;
+			try {
+				await deleteRestorableArchive({ archiveName: hostile, dataDir: fixture.dataDir });
+			} catch (error) {
+				refusal = error as DomainError;
+			}
+			expect(refusal?.details?.["reason"], hostile).toBe("invalid_archive_name");
+		}
+		// Nothing appeared under backups/ — the refusal answered before any path.
+		const listed = await listRestorableArchives(fixture.dataDir);
+		expect(listed).toHaveLength(0);
+	});
+
+	it("refuses an unknown name with the named NotFound — a vanished archive is never a silent no-op", async () => {
+		const fixture = await makeFixture();
+		let refusal: DomainError | null = null;
+		try {
+			await deleteRestorableArchive({ archiveName: "auto-2026-12-01T00-00-00-000Z.vtbackup", dataDir: fixture.dataDir });
+		} catch (error) {
+			refusal = error as DomainError;
+		}
+		expect(refusal?.kind).toBe("NotFound");
+		expect(refusal?.details?.["reason"]).toBe("archive_not_found");
+	});
+
+	it("refuses a directory named like a backup — a directory is not an archive", async () => {
+		const fixture = await makeFixture();
+		await mkdir(join(fixture.backupsDir, "folder.vtbackup"), { recursive: true });
+		await writeFile(join(fixture.backupsDir, "folder.vtbackup", "inside.bin"), "x", "utf-8");
+
+		let refusal: DomainError | null = null;
+		try {
+			await deleteRestorableArchive({ archiveName: "folder.vtbackup", dataDir: fixture.dataDir });
+		} catch (error) {
+			refusal = error as DomainError;
+		}
+		expect(refusal?.details?.["reason"]).toBe("archive_not_found");
+		// The directory and its content survive.
+		expect(await exists(join(fixture.backupsDir, "folder.vtbackup", "inside.bin"))).toBe(true);
+	});
+});
+
 describe("writeMarker — the one atomic marker write (SU-12/A3)", () => {
 	it("replaces a marker held open by a read handle shortly after the call — the new marker is on disk", async () => {
 		const root = await mkdtemp(join(tmpdir(), "vt-restore-stage-"));
