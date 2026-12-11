@@ -9,7 +9,7 @@ export { toVtfContent } from './character-projection.js';
 
 export { CharacterFolder } from './character-folder.js';
 
-export { CharacterDirectoryRegistry, DuplicateStorageIdError } from './character-directory-registry.js';
+export { CharacterDirectoryRegistry, DuplicateStorageIdError, CHARACTER_IDENTITY_FILE, sanitizeDirectoryName } from './character-directory-registry.js';
 
 export { VersionStore } from './version-store.js';
 

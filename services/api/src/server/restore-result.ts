@@ -74,7 +74,7 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 	const result: PendingRestoreResult = {
 		resultVersion: RESULT_VERSION,
 		status: record["status"],
-		mode: record["mode"] === "replace" ? "replace" : null,
+		mode: record["mode"] === "replace" || record["mode"] === "merge" ? record["mode"] : null,
 		nonce: typeof record["nonce"] === "string" ? record["nonce"] : null,
 		restorePoint: typeof record["restorePoint"] === "string" ? record["restorePoint"] : null,
 		reason: typeof record["reason"] === "string" ? record["reason"] : null,

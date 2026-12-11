@@ -57,9 +57,15 @@
  * secret columns when the backup does not include secrets (a keys-off
  * backup does not claim to carry the key; its absence is not content).
  *
- * The temp copy is `.tmp-`-named beside the extraction dir (never a member
- * of the extracted set) and is removed with its own `-wal`/`-shm` sidecars
- * on every exit path, like the validator's inspection copy.
+ * The temp copy is `.tmp-`-named in the STAGING ROOT — a direct child the
+ * start-up sweep reaches, beside the upload dirs but never INSIDE one: the
+ * upload dir must hold only the archive and the extraction after the
+ * analysis (the pin's boundary), and a copy held open past the analysis by
+ * the OS's asynchronous handle release — seconds under load, measured past
+ * every in-process budget — must not be able to break that. It is removed
+ * with its own `-wal`/`-shm` sidecars on every exit path, like the
+ * validator's inspection copy; a removal that the held handle outlasts is
+ * the sweep's documented leftover.
  *
  * Stable refusal reason in `details.reason` (BR-10's i18n keys):
  * `db_upgrade_failed` — the copy's `createDb` (migrations and boot passes)
@@ -70,7 +76,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createDb, openedDatabases, renameWithRetry, type AppDb } from "@vibe-tavern/db";
+import { createDb, openedDatabases, type AppDb } from "@vibe-tavern/db";
 import { unprocessable } from "../../shared/errors.js";
 import { ROOT_ENTITIES, SECRET_COLUMNS, type InventoryViolation, type RootEntityRule } from "./backup-inventory.js";
 
@@ -104,9 +110,24 @@ export interface AnalyseStagedBackupForMergeInput {
 	/** The current install's DB file path — opened read-only here. */
 	readonly currentDbPath: string;
 	readonly secretsIncluded: boolean;
+	/** True → the upgraded snapshot copy is NOT removed after the comparison:
+	 *  the merge staging (BR-8) consumes it as the merge's backup side, so
+	 *  the schema-upgraded content is produced ONCE (a second createDb pass
+	 *  over the already-reconciled staged tree would find its text files
+	 *  moved away and fill nothing). Default false — every preview analysis
+	 *  cleans up after itself exactly as before. */
+	readonly keepCopy?: boolean;
 }
 
-/** Schema facts the comparison and its guard read from a migrated database. */
+/** What the analyser answers: the per-root counts, plus the kept upgraded
+ *  copy's path when (and only when) the caller asked to keep it. */
+export interface MergeAnalysisResult {
+	readonly analysis: MergeAnalysis;
+	readonly copyPath: string | null;
+}
+
+/** Schema facts the comparison, its guard and the merge engine read from a
+ *  migrated database. */
 export interface MergeSchemaFacts {
 	readonly table: string;
 	readonly columns: readonly string[];
@@ -193,9 +214,13 @@ export function findMergeAnalysisChainViolations(facts: readonly MergeSchemaFact
 
 // ─── Schema facts from the live connection ───────────────────────────────────
 
-/** Read MAIN's tables (the current install's schema — unqualified
- *  `sqlite_master` reads main even with a schema ATTACHed). */
-function readSchemaFacts(db: Database): MergeSchemaFacts[] {
+/**
+ * Read MAIN's tables (the current install's schema — unqualified
+ * `sqlite_master` reads main even with a schema ATTACHed). Exported for the
+ * merge engine (BR-8), which reads the same facts off its own connection —
+ * one schema-facts reader, never a fork.
+ */
+export function readSchemaFacts(db: Database): MergeSchemaFacts[] {
 	const tables = db
 		.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
 		.all() as { name: string }[];
@@ -241,37 +266,51 @@ function readSchemaFacts(db: Database): MergeSchemaFacts[] {
 /** `created_at`/`updated_at` are bookkeeping: a pure touch is not content. */
 const BOOKKEEPING_COLUMNS: ReadonlySet<string> = new Set(["created_at", "updated_at"]);
 
-/** `backup_side` — the ATTACH alias the upgraded copy rides under. */
-const BACKUP_SCHEMA = "backup_side";
+/** `backup_side` — the ATTACH alias the upgraded copy rides under. Shared
+ *  with the merge engine (BR-8), which attaches the same copy under the same
+ *  alias. */
+export const BACKUP_SCHEMA = "backup_side";
 
 /** Reserved alias prefix for a diff row's entity-key columns; no schema
  *  column carries it. */
 const ENTITY_KEY_PREFIX = "__merge_key_";
 
-/** Identifier quoting — every name comes from PRAGMA facts, never user input. */
-function q(identifier: string): string {
+/** Identifier quoting — every name comes from PRAGMA facts, never user input.
+ *  Shared with the merge engine (BR-8), which builds statements from the same
+ *  PRAGMA facts. */
+export function q(identifier: string): string {
 	return `"${identifier.replaceAll('"', '""')}"`;
 }
 
 /** The columns the comparison sees for one table: all minus bookkeeping minus
- *  (when the backup carries no secrets) the table's secret columns. */
-function comparedColumnsFor(facts: MergeSchemaFacts, secretsIncluded: boolean): readonly string[] {
+ *  (when the backup carries no secrets) the table's secret columns. Exported
+ *  for the merge engine (BR-8): a «take from backup» root update writes the
+ *  SAME column set — one derivation of what the backup claims. */
+export function comparedColumnsFor(facts: MergeSchemaFacts, secretsIncluded: boolean): readonly string[] {
 	const secrets = new Set(
 		secretsIncluded ? [] : SECRET_COLUMNS.filter((s) => s.table === facts.table).map((s) => s.column),
 	);
 	return facts.columns.filter((column) => !BOOKKEEPING_COLUMNS.has(column) && !secrets.has(column));
 }
 
-interface CascadeHop {
+/** One FK hop of a cascade attribution chain: child (row's own table) →
+ *  parent. Exported for the merge engine, which rebuilds the same joins for
+ *  its attribution filters. */
+export interface CascadeHop {
 	readonly childTable: string;
 	readonly childColumn: string;
 	readonly parentTable: string;
 	readonly parentColumn: string;
 }
 
-/** Every SIMPLE cascade chain from `from` to `root` within the family — each
- *  attribution path ON DELETE CASCADE would follow. */
-function cascadeChains(
+/**
+ * Every SIMPLE cascade chain from `from` to `root` within the family — each
+ * attribution path ON DELETE CASCADE would follow. Exported for the merge
+ * engine (BR-8): its family-row filters must attribute rows through the SAME
+ * chains the analysis flags through, so a merge moves exactly the rows a
+ * real cascade delete would take.
+ */
+export function cascadeChains(
 	from: string,
 	root: string,
 	family: ReadonlySet<string>,
@@ -375,29 +414,50 @@ function ownedDiffStatement(table: string, compared: readonly string[], hops: re
 	return diffStatement(outerKeys, projection);
 }
 
-/** One content root's analysis against the attached sides. */
-function analyseRoot(
+/**
+ * The entity key columns of one root: the single-column primary key, else the
+ * keyless root's whole-table single-column UNIQUE columns. Empty when the
+ * schema facts offer neither — the guard (`findMergeAnalysisChainViolations`)
+ * keeps drifted schemas away from the empty result. Exported for the merge
+ * engine (BR-8), which keys entities by the SAME columns the analysis does.
+ */
+export function mergeEntityKeyColumns(rootFacts: MergeSchemaFacts): readonly string[] {
+	return rootFacts.primaryKeys.length === 1
+		? rootFacts.primaryKeys
+		: rootFacts.primaryKeys.length === 0 && rootFacts.uniqueColumns.length > 0
+			? rootFacts.uniqueColumns
+			: [];
+}
+
+/** The per-root entity sets behind the analysis counts: every backup entity
+ *  key, every current entity key, and every key flagged by a family-table
+ *  difference. Exported for the merge engine (BR-8), which classifies each
+ *  backup entity from the SAME sets — one derivation of new/identical/
+ *  conflict, never a second one. */
+export interface RootEntitySets {
+	/** Encoded entity keys present in the backup side. */
+	readonly backupIds: ReadonlySet<string>;
+	/** Encoded entity keys present in the current (main) side. */
+	readonly currentIds: ReadonlySet<string>;
+	/** Encoded entity keys with at least one differing family row. */
+	readonly flaggedIds: ReadonlySet<string>;
+	/** The key columns the sets are encoded from (column order fixed). */
+	readonly keyColumns: readonly string[];
+}
+
+/** Collect the per-root entity sets over one open connection with the
+ *  upgraded backup attached as `backup_side`. */
+export function collectRootEntitySets(
 	db: Database,
 	rule: RootEntityRule,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
 	secretsIncluded: boolean,
-): MergeEntityCounts {
-	const zero: MergeEntityCounts = { new: 0, identical: 0, conflict: 0 };
-	// Never analysed — the current install wins there: the traces family
-	// (behind its checkbox) and the `assets` pseudo-root (no table). Both
-	// carry all-zero counts so the analysis covers the ONE entity list.
-	if (rule.class !== "content" || rule.root === "assets") return zero;
+): RootEntitySets {
 	const rootFacts = byTable.get(rule.root);
-	if (rootFacts === undefined) return zero;
-	// The entity key: the single-column pk, else the keyless root's
-	// single-column UNIQUE columns. The guard keeps drift away from the
-	// empty branch (no key to match on).
-	const keyColumns =
-		rootFacts.primaryKeys.length === 1
-			? rootFacts.primaryKeys
-			: rootFacts.primaryKeys.length === 0 && rootFacts.uniqueColumns.length > 0
-				? rootFacts.uniqueColumns
-				: [];
+	if (rootFacts === undefined) {
+		return { backupIds: new Set(), currentIds: new Set(), flaggedIds: new Set(), keyColumns: [] };
+	}
+	const keyColumns = mergeEntityKeyColumns(rootFacts);
 	if (keyColumns.length === 0) {
 		throw new Error(
 			`The merge analysis cannot key ${rule.root}: ${rootFacts.primaryKeys.length} primary-key and ${rootFacts.uniqueColumns.length} single-column UNIQUE columns.`,
@@ -423,8 +483,26 @@ function analyseRoot(
 			collectEntityKeys(db, ownedDiffStatement(owned, ownedCompared, hops, keyColumns), flagged, keyColumns.length);
 		}
 	}
+	return { backupIds, currentIds, flaggedIds: flagged, keyColumns };
+}
 
-	const conflict = [...backupIds].filter((key) => currentIds.has(key) && flagged.has(key)).length;
+/** One content root's analysis against the attached sides. */
+function analyseRoot(
+	db: Database,
+	rule: RootEntityRule,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	secretsIncluded: boolean,
+): MergeEntityCounts {
+	const zero: MergeEntityCounts = { new: 0, identical: 0, conflict: 0 };
+	// Never analysed — the current install wins there: the traces family
+	// (behind its checkbox) and the `assets` pseudo-root (no table). Both
+	// carry all-zero counts so the analysis covers the ONE entity list.
+	if (rule.class !== "content" || rule.root === "assets") return zero;
+	const rootFacts = byTable.get(rule.root);
+	if (rootFacts === undefined) return zero;
+	const { backupIds, currentIds, flaggedIds } = collectRootEntitySets(db, rule, byTable, secretsIncluded);
+
+	const conflict = [...backupIds].filter((key) => currentIds.has(key) && flaggedIds.has(key)).length;
 	const both = [...backupIds].filter((key) => currentIds.has(key)).length;
 	return {
 		new: backupIds.size - both,
@@ -453,9 +531,10 @@ function compareAgainstCurrent(db: Database, secretsIncluded: boolean): MergeAna
  * read-only. Returns the per-root new/identical/conflict counts; refuses
  * with `db_upgrade_failed` when the copy cannot be upgraded.
  */
-export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForMergeInput): Promise<MergeAnalysis> {
+export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForMergeInput): Promise<MergeAnalysisResult> {
 	const uploadDir = dirname(input.extractionDir);
-	const copyPath = join(uploadDir, `.tmp-merge-analysis-${randomUUID()}.db`);
+	const stagingRoot = dirname(uploadDir);
+	const copyPath = join(stagingRoot, `.tmp-merge-analysis-${randomUUID()}.db`);
 	let current: Database | null = null;
 	try {
 		// (1) The temp copy — byte-identical, never the extracted file itself
@@ -498,7 +577,8 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 		// backup side. The comparison reads only — neither side is written.
 		current = new Database(input.currentDbPath, { readonly: true });
 		current.exec(`ATTACH DATABASE '${copyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
-		return compareAgainstCurrent(current, input.secretsIncluded);
+		const analysis = compareAgainstCurrent(current, input.secretsIncluded);
+		return { analysis, copyPath: input.keepCopy === true ? copyPath : null };
 	} finally {
 		if (current !== null) {
 			try {
@@ -521,17 +601,31 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 		// The temp copy and any sidecars SQLite materialized next to it —
 		// never a member of the extracted set. Windows releases bun:sqlite's
 		// file handles ASYNCHRONOUSLY after sqlite.close() — measured 400 ms
-		// idle, 0.7–1.5 s under load (the db package's test sweep waits 700 ms
-		// for the same reason) — so the rm retries at 500/1500 ms cover the
-		// measured window; only the locked attempts pay the wait. A failure
-		// that survives them is a warning, never a failed analysis: the copy
-		// is `.tmp-`-named inside BR-4's staging tree, whose start-up sweep
-		// removes leftovers.
-		for (const path of [copyPath, `${copyPath}-wal`, `${copyPath}-shm`]) {
-			try {
-				await renameWithRetry(path, path, () => rm(path, { force: true }), 500);
-			} catch (error) {
-				console.warn(`[backup] merge analysis: the temp copy could not be removed and is left for the staging sweep — ${path} (${error instanceof Error ? error.message : String(error)})`);
+		// idle, 0.7–1.5 s under load, and BEYOND that while the whole test
+		// suite runs beside this analysis (the gate's loaded runs measured
+		// past renameWithRetry's ~1.5 s budget) — so the removal carries its
+		// own explicit handle budget: attempts at 0 / 0.5 / 1 / 2 s — a
+		// prompt clean-up when the handle releases, never a long in-band
+		// wait; the sweep owns whatever the held handle outlasts. Only the
+		// locked attempts pay the wait — a clean
+		// close removes on the first try. A failure that survives the budget
+		// is a warning, never a failed analysis: the copy is `.tmp-`-named
+		// inside BR-4's staging tree, whose start-up sweep removes leftovers.
+		for (const path of input.keepCopy === true ? [`${copyPath}-wal`, `${copyPath}-shm`] : [copyPath, `${copyPath}-wal`, `${copyPath}-shm`]) {
+			let removed = false;
+			let lastError: unknown = null;
+			for (const delayMs of [0, 500, 1000, 2000]) {
+				if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+				try {
+					await rm(path, { force: true });
+					removed = true;
+					break;
+				} catch (error) {
+					lastError = error;
+				}
+			}
+			if (!removed) {
+				console.warn(`[backup] merge analysis: the temp copy could not be removed and is left for the staging sweep — ${path} (${lastError instanceof Error ? lastError.message : String(lastError)})`);
 			}
 		}
 	}

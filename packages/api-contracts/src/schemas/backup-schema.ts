@@ -106,27 +106,31 @@ export type BackupValidateRequest = z.infer<typeof backupValidateRequestSchema>;
 // hook, before any DB connection opens.
 
 /**
- * POST the staging of one VALIDATED upload for the replace-restore swap: the
- * body names WHICH validated upload and the mode the user chose — the
- * "replace everything" choice is `mode: "replace"`, the only value this
- * build implements (merge is BR-8's and widens the literal additively). The
- * domain re-gates the mode behind the schema (two-layer precedent: a wire
- * 400 would hide the named `unsupported_restore_mode` rejection BR-10 keys
- * on). Strict per the api-contracts norm.
+ * POST the staging of one VALIDATED upload for the restore swap: the body
+ * names WHICH validated upload, the mode the user chose, and — for the
+ * "merge with current" mode (BR-8, widened additively from the original
+ * `replace` literal) — the ONE conflict choice for all conflicts. The domain
+ * re-gates the mode and the choice behind the schema (two-layer precedent: a
+ * wire 400 would hide the named `unsupported_restore_mode` /
+ * `missing_conflict_policy` rejections BR-10 keys on). Strict per the
+ * api-contracts norm.
  *
  * The RESULT carries `restartRequired: true` — the non-dismissable restart
  * notice is the UI's (BR-10); the route answers what the staging produced.
  * Refusals are `DomainError`s with the stable validator reasons documented
  * on the contract slice's validate operation, plus the staging layer's own
- * `unsupported_restore_mode` and `staging_in_progress` (a second concurrent
- * staging is refused, never interleaved).
+ * `unsupported_restore_mode`, `missing_conflict_policy` and
+ * `staging_in_progress` (a second concurrent staging is refused, never
+ * interleaved).
  */
 export const backupRestoreRequestSchema = z
   .object({
     uploadId: z.string(),
-    mode: z.literal("replace"),
+    mode: z.enum(["replace", "merge"]),
+    conflictPolicy: z.enum(["keep-current", "take-backup", "keep-both"]).optional(),
   })
   .strict();
 
-/** Parsed restore body: the validated upload id and the chosen mode. */
+/** Parsed restore body: the validated upload id, the chosen mode, and the
+ *  merge's conflict choice when the mode is `merge`. */
 export type BackupRestoreRequest = z.infer<typeof backupRestoreRequestSchema>;

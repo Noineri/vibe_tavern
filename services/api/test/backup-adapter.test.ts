@@ -364,14 +364,33 @@ describe("backup adapter validate slice (BR-5)", () => {
 	});
 });
 
-describe("backup adapter restore slice (BR-6)", () => {
+describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 	it("refuses an unsupported mode before anything else, through the adapter", async () => {
-		// Hostile input: the wire schema's literal is what a real client hits;
+		// Hostile input: the wire schema's enum is what a real client hits;
 		// this cast is the attack input that reaches the domain's own gate.
+		// (`merge` is a real mode since BR-8 — the attack is a mode neither
+		// stager implements.)
 		const caught = expectDomainError(
-			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "merge" as "replace" })),
+			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "overwrite-everything" as "replace" })),
 		);
 		expect(caught.details?.reason).toBe("unsupported_restore_mode");
+	});
+
+	it("refuses a merge without its conflict choice with the stable reason (BR-8)", async () => {
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "merge" })),
+		);
+		expect(caught.details?.reason).toBe("missing_conflict_policy");
+	});
+
+	it("refuses a replace carrying a conflict choice instead of dropping it (BR-8)", async () => {
+		// The wire field is optional for the merge mode's sake; a replace body
+		// with a choice is contradictory input — a named refusal, never a
+		// silently discarded value.
+		const caught = expectDomainError(
+			await caughtRejection(() => adapter.restoreBackup({ uploadId: randomUUID(), mode: "replace", conflictPolicy: "keep-both" })),
+		);
+		expect(caught.details?.reason).toBe("conflict_policy_on_replace");
 	});
 
 	it("refuses an unknown upload as NotFound with the stable reason", async () => {

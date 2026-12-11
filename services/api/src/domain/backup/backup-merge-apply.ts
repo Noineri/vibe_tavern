@@ -1,0 +1,755 @@
+/**
+ * The merge engine (DATA_BACKUP_RESTORE_PLAN BR-8, wave 5 items 3–4).
+ *
+ * Applies ONE conflict choice to every conflict while merging a validated,
+ * schema-upgraded backup snapshot into a COPY of the current database — the
+ * live database is only ever read, through `vacuumIntoWithRetry` (the shared
+ * consistent-copy core, the same one the backup create side uses). The copy
+ * is what the next start swaps in; this module never touches a live file.
+ *
+ * The rules, per the plan's merge text:
+ * - conflicts are per ROOT ENTITY, never half an entity: an entity is its
+ *   root row plus every family row its rule owns (attributed through the
+ *   SAME cascade chains the BR-7 analysis flags through), and the one choice
+ *   applies to all of them;
+ * - «take from backup» overwrites the entity's rows by id — the entity's
+ *   current family rows are deleted by a SCOPED delete (the entity's own
+ *   rows only) and the backup's rows inserted; the ROOT row is UPDATEd,
+ *   never DELETEd. A root-row delete would fire its ON DELETE CASCADE into
+ *   OTHER families (deleting a character would cascade away the user's
+ *   current chats with it) — that is exactly what this module never does.
+ *   What a scoped delete still takes with it are the rows whose own FK
+ *   actions point into the entity's family (traces of replaced messages, a
+ *   copilot thread bound to a replaced branch) — the FK-true content of the
+ *   entity being replaced, preserved by the restore point;
+ * - «keep both» gives the backup entity a fresh id and inserts its family
+ *   under it, re-id'ing colliding family-row ids too, and rewrites every
+ *   ARRIVING row's references through the inventory's reference sites —
+ *   foreign keys, FK-less soft pointers, polymorphic junctions, and the
+ *   legacy flat-asset pointers (relocated per the probed file facts);
+ *   rows in the CURRENT install are never rewritten (the current entity the
+ *   user kept keeps every reference pointing at it);
+ * - entities only in the backup are inserted under every policy; identical
+ *   entities write nothing; the current install's singleton and install-
+ *   local tables are never touched (the merged copy starts as a copy of the
+ *   current database, so they survive by construction); the traces family
+ *   follows its checkbox — a backup taken without traces carries no trace
+ *   rows, so nothing arrives (a backup with traces merges per the policy).
+ *
+ * The write phase runs in ONE transaction with `PRAGMA defer_foreign_keys`:
+ * arriving rows may reference entities inserted later in the same pass, and
+ * a missed rewrite surfaces as a COMMIT failure — the merge refuses with
+ * `merge_apply_failed` and its copy is removed, never half-installed.
+ *
+ * Identities and skips: a re-id is generated for the kept-both root entity
+ * and for every arriving family row whose id collides with a current row of
+ * the same table (both installs may share history). Two named exceptions
+ * skip the arriving copy instead: content-addressed rows
+ * (`prompt_trace_chunks` — the id IS the content hash, so a collision is the
+ * identical chunk, and the arriving references simply keep pointing at the
+ * current one), and entities whose key cannot be rewritten (a keyless root
+ * whose key columns reference nothing that was re-id'd — e.g. a
+ * `builtin_experience_dismissals` tombstone that already exists: keep-both
+ * degrades to keep-current for that one entity). Unique NON-entity columns
+ * (`scripts.creation_intent_id`, `experience_visuals.stable_key` —
+ * idempotency/provenance keys per the inventory's own reasons) are nulled on
+ * a colliding arriving value instead of blocking the insert.
+ *
+ * No silent skip: every skip is counted and reported. An arriving entity
+ * whose family FOREIGN KEY points at a row that will not exist in the merged
+ * database skips WHOLE (root row and family together — a review round bound
+ * to a skipped thread skips with it): the row describes something the merged
+ * install does not have (under keep-current a conflicting chat does not
+ * arrive, so a copilot thread bound to a branch only the backup's version
+ * has would otherwise refuse the WHOLE merge at COMMIT), and losing it
+ * without a trace is not acceptable. Both skip kinds — these entity skips
+ * and the insert's own per-row identity skips — ride the result per table
+ * (`skippedEntities`, `skippedRows`) for the stager's log line.
+ *
+ * Media plan: the engine knows which entities carry on-disk media
+ * (`characters/` folders keyed by identity file, `personas/` folders keyed
+ * by id) and returns a plan of arriving entities + relocated/copied flat
+ * legacy assets for the STAGER (`merge-restore-staging.ts`), which owns the
+ * filesystem: staged folder moves, the identity file rewritten to the NEW id
+ * for a re-id'd character, collision-resolved directory names. Every other
+ * data folder holds retired text since the storage change (SU-8 moved it
+ * into the staged tree's own pre-unification folder during validation), so
+ * the plan is media only by construction.
+ */
+
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { renameWithRetry } from "@vibe-tavern/db";
+import { unprocessable } from "../../shared/errors.js";
+import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
+import { NON_ENTITY_ID_COLUMNS, ROOT_ENTITIES, type RootEntityRule } from "./backup-inventory.js";
+import {
+	BACKUP_SCHEMA,
+	cascadeChains,
+	collectRootEntitySets,
+	comparedColumnsFor,
+	q,
+	readSchemaFacts,
+	type MergeSchemaFacts,
+} from "./backup-merge-analysis.js";
+import {
+	buildSiteIndex,
+	ID_MAP_TABLE,
+	identityColumns,
+	isProvenanceColumn,
+	keyPredicate,
+	ownedAttribution,
+	rewriteForColumn,
+	type DeclaredSite,
+	type MergeKeyValue,
+} from "./merge-apply-statements.js";
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+/** The ONE conflict choice the user made for all conflicts (the plan's
+ *  "ask on restore" rule — one choice, per root entity). */
+export type MergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
+
+export const MERGE_CONFLICT_POLICIES: readonly MergeConflictPolicy[] = [
+	"keep-current",
+	"take-backup",
+	"keep-both",
+] as const;
+
+/** The probed file fact for one legacy flat-asset id (`data/assets/{id}.{ext}`),
+ *  supplied by the stager which owns the filesystem. */
+export type AssetFileFact = "missing-live" | "identical" | "differs";
+
+export interface ApplyMergePoliciesInput {
+	/** The live SQLite database file path — only ever read (VACUUM INTO). */
+	readonly currentDbPath: string;
+	/** The schema-upgraded backup snapshot copy, ATTACHed as the backup side. */
+	readonly backupDbCopyPath: string;
+	/** The merged copy to create (must not exist — VACUUM INTO refuses). */
+	readonly destinationPath: string;
+	readonly conflictPolicy: MergeConflictPolicy;
+	/** Whether the backup claims to carry the secret columns; when false a
+	 *  «take from backup» root update preserves the CURRENT secret values
+	 *  (a keys-off backup does not claim to carry the key). */
+	readonly secretsIncluded: boolean;
+	/** Per flat-asset id, how the two sides' files compare. */
+	readonly assetFileFacts: Readonly<Record<string, AssetFileFact>>;
+}
+
+/** One arriving media-bearing entity the stager must move a folder for. */
+export interface MergeMediaEntityEntry {
+	readonly kind: "character" | "persona";
+	/** The entity's id in the BACKUP (the staged folder's identity). */
+	readonly backupId: string;
+	/** The id the entity carries after the merge (fresh when re-id'd). */
+	readonly appliedId: string;
+	readonly action: "insert" | "overwrite" | "reid";
+	/** The arriving display name, for the stager's directory-name derivation. */
+	readonly displayName: string;
+}
+
+/** One flat legacy asset the stager must place (`assets/{id}.{ext}`). */
+export interface MergeMediaAssetEntry {
+	readonly fromAssetId: string;
+	/** Equal to `fromAssetId` for a plain copy; fresh when relocated. */
+	readonly toAssetId: string;
+}
+
+export interface MergeMediaPlan {
+	readonly entities: readonly MergeMediaEntityEntry[];
+	readonly assets: readonly MergeMediaAssetEntry[];
+}
+
+export interface MergeApplyResult {
+	readonly mediaPlan: MergeMediaPlan;
+	readonly destinationPath: string;
+	/** How many entities each policy branch applied (diagnostics for the log). */
+	readonly applied: {
+		readonly inserted: number;
+		readonly overwritten: number;
+		readonly keptBoth: number;
+	};
+	/** Arriving entities skipped WHOLE (family included) because a family FK
+	 *  of theirs points into the family of an entity that does not arrive —
+	 *  counted per ROOT table (diagnostics for the log; see the module doc). */
+	readonly skippedEntities: Readonly<Record<string, number>>;
+	/** Arriving family rows skipped because their rewritten identity still
+	 *  collides with a current row (unresolvable keys, content-addressed
+	 *  chunks) — counted per table (diagnostics for the log). */
+	readonly skippedRows: Readonly<Record<string, number>>;
+}
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+/** The content roots whose entities carry an on-disk media folder, and the
+ *  kind the stager must handle. Every other data folder holds retired text
+ *  since the storage change (see the module doc). */
+const FAMILY_MEDIA_ROOTS: Readonly<Record<string, "character" | "persona">> = {
+	characters: "character",
+	personas: "persona",
+};
+
+/** The display-name column of the media roots (the stager's directory-name
+ *  derivation input). */
+const MEDIA_DISPLAY_NAME_COLUMN = "name";
+
+/** Family tables whose id IS the content (see the module doc). */
+const CONTENT_ADDRESSED_TABLES: ReadonlySet<string> = new Set(["prompt_trace_chunks"]);
+
+/** Which entities each policy arrives with: identical entities never arrive
+ *  (nothing differs), keep-current arrives with new entities only, the other
+ *  two also apply their choice to every conflict. */
+function arrivalsFor(policy: MergeConflictPolicy): readonly ("new" | "conflict")[] {
+	return policy === "keep-current" ? ["new"] : ["new", "conflict"];
+}
+
+interface RootWork {
+	readonly rule: RootEntityRule;
+	readonly keyColumns: readonly string[];
+	/** The arriving entities: classification + encoded key. */
+	readonly arrivals: readonly { readonly classification: "new" | "conflict"; readonly encodedKey: string }[];
+}
+
+// The statement builders this module's phases are written with — the key
+// predicates, the family-row attribution, and the per-column reference
+// rewrites — live in merge-apply-statements.ts (extracted when the skip pass
+// pushed this file over the arch-gate cap).
+
+
+// ─── The engine ──────────────────────────────────────────────────────────────
+
+/**
+ * Merge the upgraded backup copy into a fresh copy of the current database
+ * under the ONE conflict policy, and return the media plan the stager turns
+ * into folder/file operations. Refuses with `merge_apply_failed` when any
+ * write fails (a commit-time FK violation included) — the destination is
+ * removed, nothing half-merged survives.
+ */
+export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promise<MergeApplyResult> {
+	// The consistent copy: a single self-contained file of the live database.
+	await vacuumIntoWithRetry(input.currentDbPath, input.destinationPath);
+	const db = new Database(input.destinationPath);
+	let succeeded = false;
+	try {
+		db.exec("PRAGMA foreign_keys = ON");
+		db.exec(`ATTACH DATABASE '${input.backupDbCopyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
+		const facts = readSchemaFacts(db);
+		const byTable = new Map(facts.map((f) => [f.table, f]));
+		const assetsRule = ROOT_ENTITIES.find((r) => r.root === "assets");
+		const sitesByTable = buildSiteIndex();
+
+		// ── Phase A (read-only): classify every root's backup entities. The
+		// traces family participates through the same sets — a backup taken
+		// without traces carries no trace rows, so nothing arrives.
+		const roots: RootWork[] = [];
+		for (const rule of ROOT_ENTITIES) {
+			if (rule.class !== "content" && rule.class !== "traces") continue;
+			if (rule.root === "assets") continue;
+			const rootFacts = byTable.get(rule.root);
+			if (rootFacts === undefined) continue;
+			const sets = collectRootEntitySets(db, rule, byTable, input.secretsIncluded);
+			const wanted = new Set(arrivalsFor(input.conflictPolicy));
+			const arrivals = [];
+			for (const encodedKey of sets.backupIds) {
+				const inCurrent = sets.currentIds.has(encodedKey);
+				const classification = !inCurrent ? ("new" as const) : sets.flaggedIds.has(encodedKey) ? ("conflict" as const) : ("identical" as const);
+				if (classification !== "identical" && wanted.has(classification)) {
+					arrivals.push({ classification, encodedKey });
+				}
+			}
+			roots.push({ rule, keyColumns: [...sets.keyColumns], arrivals });
+		}
+
+		// ── Phase B (writes): one transaction, deferred FKs — arriving rows
+		// may reference entities inserted later in the pass, and any missed
+		// rewrite surfaces as a commit failure instead of a silent dangling id.
+		db.exec("BEGIN");
+		try {
+			db.exec("PRAGMA defer_foreign_keys = ON");
+			db.exec(
+				`CREATE TEMP TABLE ${q(ID_MAP_TABLE)} (target_table TEXT NOT NULL, old_id TEXT NOT NULL, new_id TEXT NOT NULL, PRIMARY KEY (target_table, old_id))`,
+			);
+			const seededMap = new Map<string, Map<string, string>>();
+			// Every seed lands in BOTH places: the JS map (the media plan reads
+			// the re-id decisions) and the temp table (the statement rewrite
+			// expressions read it at INSERT time).
+			const seedMap = (targetTable: string, oldId: string, newId: string): void => {
+				let perTable = seededMap.get(targetTable);
+				if (perTable === undefined) {
+					perTable = new Map();
+					seededMap.set(targetTable, perTable);
+				}
+				if (!perTable.has(oldId)) {
+					db.query(`INSERT INTO ${q(ID_MAP_TABLE)} (target_table, old_id, new_id) VALUES (?, ?, ?)`).run(targetTable, oldId, newId);
+				}
+				perTable.set(oldId, newId);
+			};
+			const applied = { inserted: 0, overwritten: 0, keptBoth: 0 };
+			const mediaEntities: MergeMediaEntityEntry[] = [];
+			const mediaAssets: MergeMediaAssetEntry[] = [];
+			// The flat arriving-entity list, in the roots' own order — every
+			// write phase below walks THIS list, and the skip pass (B2c)
+			// addresses each entity by its index in it.
+			const entities: ArrivingEntity[] = roots.flatMap((work) => work.arrivals.map((arrival) => ({ work, arrival })));
+
+			// ── B1. «take from backup»: scoped family deletions + the root row's
+			// update. Children before parents (deepest chains first), so the
+			// cascade never does the work twice. The root row is UPDATEd, never
+			// DELETEd — see the module doc.
+			if (input.conflictPolicy === "take-backup") {
+				for (const entity of entities) {
+					if (entity.arrival.classification !== "conflict") continue;
+					const keyValues = decodeKey(entity.arrival.encodedKey);
+					deleteFamilyRows(db, entity.work.rule, byTable, entity.work.keyColumns, keyValues);
+					updateRootRow(db, entity.work, byTable, keyValues, input.secretsIncluded);
+					applied.overwritten += 1;
+				}
+			}
+
+			// ── B2. Collision maps (post-deletion state): every arriving family
+			// row whose id collides with a current row of the same table gets a
+			// fresh id. Content-addressed tables are skipped (see module doc).
+			// The ROOT table joins the walk only where its id may actually be
+			// re-id'd: a kept-both conflict (always), a new entity (cannot
+			// collide — nothing to seed); a «take from backup» conflict NEVER
+			// (its root id is updated in place, and a seeded map would insert a
+			// duplicate copy next to the updated row).
+			for (const entity of entities) {
+				const work = entity.work;
+				const arrival = entity.arrival;
+				const keyValues = decodeKey(arrival.encodedKey);
+				const rootSeedsArrival = !(input.conflictPolicy === "take-backup" && arrival.classification === "conflict");
+				const idKeyedRoot = byTable.get(work.rule.root)?.primaryKeys.length === 1;
+				for (const table of [work.rule.root, ...work.rule.owns]) {
+					if (CONTENT_ADDRESSED_TABLES.has(table)) continue;
+					if (table === work.rule.root && !(rootSeedsArrival && idKeyedRoot)) continue;
+					const tableFacts = byTable.get(table);
+					if (tableFacts === undefined) continue;
+					const identity = identityColumns(tableFacts, work.rule, work.keyColumns);
+					if (identity.length !== 1) continue; // junction pks are structurally collision-free (owner part is fresh)
+					// A catalog id is the row's identity by definition (the
+					// inventory's non-entity list): it is never re-id'd — its
+					// collision skips at insert time (keep-current degradation).
+					if (NON_ENTITY_ID_COLUMNS.some((entry) => entry.table === table && entry.column === identity[0])) continue;
+					const filter = table === work.rule.root
+						? { sql: keyPredicate(work.keyColumns, table), params: [...keyValues] }
+						: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, table);
+					// The COLLIDING arriving rows only: the id exists in main —
+					// those are the ones a fresh id must replace.
+					const rows = db
+						.query(
+							`SELECT ${identity.map((c) => `${q(table)}.${q(c)}`).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} WHERE ${filter.sql} AND EXISTS (SELECT 1 FROM main.${q(table)} AS meX WHERE meX.${q(identity[0])} = ${q(table)}.${q(identity[0])})`,
+						)
+						.all(...filter.params) as Record<string, unknown>[];
+					for (const row of rows) {
+						seedMap(table, String(row[identity[0]]), randomUUID());
+					}
+				}
+				// A kept-both conflict's ROOT id is ALWAYS re-id'd — that is the
+				// policy's whole point (the current row keeps the old id) — even
+				// when the collision walk above found no family collision. The ONE
+				// exception mirrors the walk's own rule: a catalog id is the
+				// entity's identity by definition (the inventory's non-entity
+				// list) and is never re-id'd — a re-id'd tombstone would point at
+				// a built-in no code defines — so its collision degrades to
+				// keep-current at insert time, like the keyless roots' does.
+				const rootIdentity = idKeyedRoot ? identityColumns(byTable.get(work.rule.root)!, work.rule, work.keyColumns)[0] : undefined;
+				if (
+					input.conflictPolicy === "keep-both" && arrival.classification === "conflict" && idKeyedRoot
+					&& !NON_ENTITY_ID_COLUMNS.some((entry) => entry.table === work.rule.root && entry.column === rootIdentity)
+				) {
+					const oldId = String(keyValues[0]);
+					if (!seededMap.get(work.rule.root)?.has(oldId)) {
+						seedMap(work.rule.root, oldId, randomUUID());
+					}
+				}
+			}
+
+			// ── B2b. The arriving-row owners index: for every arriving entity,
+			// the raw backup identity ids of its family rows. A skip candidate's
+			// FK value resolves through THIS index to the entity its target row
+			// belongs to — the entity whose own decision then decides the value.
+			// Raw ids on purpose: the id map only renames ARRIVING rows, so a
+			// mapped id is always an arriving row's id and the raw value finds
+			// the same owner either way — while a main-side row keeps its id
+			// untouched (only current content is never rewritten).
+			const owners = new Map<string, Map<string, number>>();
+			entities.forEach((entity, index) => {
+				const keyValues = decodeKey(entity.arrival.encodedKey);
+				for (const table of [entity.work.rule.root, ...entity.work.rule.owns]) {
+					const tableFacts = byTable.get(table);
+					if (tableFacts === undefined) continue;
+					const identity = identityColumns(tableFacts, entity.work.rule, entity.work.keyColumns);
+					if (identity.length !== 1) continue; // junction pks are never FK targets
+					const filter = table === entity.work.rule.root
+						? { sql: keyPredicate(entity.work.keyColumns, table), params: [...keyValues] }
+						: ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, table);
+					const rows = db
+						.query(`SELECT ${q(identity[0])} FROM ${q(BACKUP_SCHEMA)}.${q(table)} WHERE ${filter.sql}`)
+						.all(...filter.params) as Record<string, unknown>[];
+					let perTable = owners.get(table);
+					if (perTable === undefined) {
+						perTable = new Map();
+						owners.set(table, perTable);
+					}
+					for (const row of rows) perTable.set(String(row[identity[0]]), index);
+				}
+			});
+
+			// ── B2c. The skip decisions: an arriving entity whose family FOREIGN
+			// KEY points at a row that will not exist in the merged database
+			// skips WHOLE (root row and family together) — the row describes
+			// something the merged install does not have, and letting it arrive
+			// would refuse the whole merge at COMMIT (`merge_apply_failed`).
+			// Resolution of one FK value: an arriving row (the owners index) →
+			// its entity's decision; anything else must already sit in main —
+			// and B1's deletions have executed, so main IS the post-deletion
+			// state the COMMIT checks against. The fixpoint lets a skip cascade
+			// (a review round bound to a skipped thread skips with it) and an
+			// entity with undecided targets wait for them; whatever stays
+			// undecided at convergence is mutually dependent and inserts — the
+			// deferred FKs at COMMIT still refuse a genuinely broken case.
+			// «Take from backup» conflicts never skip: their family was deleted
+			// and their root updated in B1 before this pass, and every FK value
+			// of a backup row resolves to a backup row (the backup is
+			// FK-consistent) whose entity arrives under this policy or sits
+			// identical in main — so a half-applied overwrite is impossible by
+			// construction, not by hope.
+			const decisions = new Map<number, "insert" | "skip" | "pending">();
+			entities.forEach((entity, index) => {
+				decisions.set(index, input.conflictPolicy === "take-backup" && entity.arrival.classification === "conflict" ? "insert" : "pending");
+			});
+			const mainRowExists = (table: string, id: string): boolean => {
+				const pk = byTable.get(table)?.primaryKeys ?? [];
+				if (pk.length !== 1) {
+					throw new Error(`The merge engine cannot resolve an FK target of ${table}: expected a single-column primary key.`);
+				}
+				return db.query(`SELECT 1 FROM main.${q(table)} WHERE ${q(pk[0])} = ? LIMIT 1`).get(id) !== null;
+			};
+			let progressed = true;
+			while (progressed) {
+				progressed = false;
+				for (const [index, entity] of entities.entries()) {
+					if (decisions.get(index) !== "pending") continue;
+					const verdict = decideArrival(db, entity, byTable, owners, decisions, index, mainRowExists);
+					if (verdict !== "defer") {
+						decisions.set(index, verdict);
+						progressed = true;
+					}
+				}
+			}
+			const skippedEntities: Record<string, number> = {};
+			for (const [index, verdict] of decisions) {
+				if (verdict === "skip") {
+					const root = entities[index]!.work.rule.root;
+					skippedEntities[root] = (skippedEntities[root] ?? 0) + 1;
+				}
+			}
+
+			// ── B3. Flat-asset pointers: the probed file facts decide relocate
+			// (fresh id, pointer rewritten through the map) or copy (same id).
+			// Skipped entities contribute nothing — their media must not move.
+			for (const [index, entity] of entities.entries()) {
+				if (decisions.get(index) !== "insert") continue;
+				const work = entity.work;
+				const pointerSites = (assetsRule?.sites ?? []).filter((s) => s.table === work.rule.root && s.kind === "pointer");
+				if (pointerSites.length === 0) continue;
+				const keyValues = decodeKey(entity.arrival.encodedKey);
+				const columns = pointerSites.map((s) => s.column);
+				const row = db
+					.query(`SELECT ${columns.map((c) => `${q(work.rule.root)}.${q(c)}`).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`)
+					.get(...keyValues) as Record<string, unknown> | null;
+				if (row === null) continue;
+				for (const column of columns) {
+					const value = row[column];
+					if (typeof value !== "string" || value.length === 0) continue;
+					const fact = input.assetFileFacts[value];
+					if (fact === "differs") {
+						const newId = randomUUID();
+						seedMap("assets", value, newId);
+						mediaAssets.push({ fromAssetId: value, toAssetId: newId });
+					} else if (fact === "missing-live") {
+						mediaAssets.push({ fromAssetId: value, toAssetId: value });
+					}
+				}
+			}
+
+			// ── B4. The inserts: one statement per arriving entity per family
+			// table, every reference column rewritten through the id map, and a
+			// post-rewrite NOT EXISTS so a row whose identity cannot be made
+			// unique skips instead of failing the merge (see module doc). The
+			// skip-decided entities (B2c) never reach this loop; the per-row
+			// skips of the ones that do are counted per table — no silent skip.
+			const skippedRows: Record<string, number> = {};
+			for (const [index, entity] of entities.entries()) {
+				if (decisions.get(index) !== "insert") continue;
+				const work = entity.work;
+				const arrival = entity.arrival;
+				const keyValues = decodeKey(arrival.encodedKey);
+				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, keyValues)) {
+					skippedRows[table] = (skippedRows[table] ?? 0) + count;
+				}
+				if (arrival.classification === "new") applied.inserted += 1;
+				else if (input.conflictPolicy === "keep-both") applied.keptBoth += 1;
+				// (a take-backup conflict was counted at its update, above)
+
+				const mediaKind = FAMILY_MEDIA_ROOTS[work.rule.root];
+				if (mediaKind !== undefined) {
+					const backupId = String(keyValues[0]);
+					const reidTo = seededMap.get(work.rule.root)?.get(backupId);
+					mediaEntities.push({
+						kind: mediaKind,
+						backupId,
+						appliedId: reidTo ?? backupId,
+						action: reidTo !== undefined ? "reid" : arrival.classification === "new" ? "insert" : "overwrite",
+						displayName: readDisplayName(byTable.get(work.rule.root), db, work, keyValues),
+					});
+				}
+			}
+
+			db.exec("COMMIT");
+			succeeded = true;
+			return {
+				mediaPlan: { entities: mediaEntities, assets: mediaAssets },
+				destinationPath: input.destinationPath,
+				applied,
+				skippedEntities,
+				skippedRows,
+			};
+		} catch (error) {
+			try {
+				db.exec("ROLLBACK");
+			} catch (rollbackError) {
+				console.warn(`[backup] merge engine: the failed transaction could not be rolled back cleanly (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
+			}
+			throw unprocessable("The merge could not be applied to the copy of the current database.", {
+				reason: "merge_apply_failed",
+				detail: error instanceof Error ? error.message : String(error),
+			});
+		}
+	} finally {
+		try {
+			db.exec(`DETACH DATABASE ${BACKUP_SCHEMA}`);
+		} catch (error) {
+			console.warn(`[backup] merge engine: detaching the backup copy failed (${error instanceof Error ? error.message : String(error)})`);
+		}
+		// The packed snapshot's own rule: a self-contained single file, no
+		// `-wal`/`-shm` sidecar any consumer could ever look for.
+		try {
+			db.exec("PRAGMA journal_mode = DELETE");
+		} catch (error) {
+			console.warn(`[backup] merge engine: the merged copy could not be switched to the portable journal mode (${error instanceof Error ? error.message : String(error)})`);
+		}
+		db.close();
+		if (!succeeded) {
+			// The failure path removes its copy — through the same measured
+			// Windows handle-release window the analysis module covers; a
+			// surviving `.tmp-` file is left for the staging sweep.
+			try {
+				await renameWithRetry(input.destinationPath, input.destinationPath, () => rm(input.destinationPath, { force: true }), 500);
+			} catch (error) {
+				console.warn(`[backup] merge engine: the failed merged copy could not be removed and is left for the staging sweep — ${input.destinationPath} (${error instanceof Error ? error.message : String(error)})`);
+			}
+		}
+	}
+}
+
+/** One arriving entity of the flat write-phase list: its root rule and its
+ *  classification + encoded key. */
+interface ArrivingEntity {
+	readonly work: RootWork;
+	readonly arrival: { readonly classification: "new" | "conflict"; readonly encodedKey: string };
+}
+
+/**
+ * One arriving entity's skip verdict (the B2c fixpoint step): "insert" when
+ * every family FK value resolves in the merged database, "skip" when one
+ * dangles, "defer" while a target's owning entity is still undecided.
+ * Resolution of one value: an arriving row (the owners index) follows its
+ * entity's decision — the entity's own rows arrive with it; anything else
+ * must already sit in main, whose state is post-deletion (B1 executed).
+ * FK-less pointers are deliberately not resolved here: they are
+ * dangling-tolerant by design and never refuse a COMMIT.
+ */
+function decideArrival(
+	db: Database,
+	entity: ArrivingEntity,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	owners: ReadonlyMap<string, ReadonlyMap<string, number>>,
+	decisions: ReadonlyMap<number, "insert" | "skip" | "pending">,
+	selfIndex: number,
+	mainRowExists: (table: string, id: string) => boolean,
+): "insert" | "skip" | "defer" {
+	const keyValues = decodeKey(entity.arrival.encodedKey);
+	for (const table of [entity.work.rule.root, ...entity.work.rule.owns]) {
+		const tableFacts = byTable.get(table);
+		if (tableFacts === undefined) continue;
+		const fkTargets = new Map(tableFacts.foreignKeys.map((fk) => [fk.column, fk.targetTable]));
+		if (fkTargets.size === 0) continue;
+		const filter = table === entity.work.rule.root
+			? { sql: keyPredicate(entity.work.keyColumns, "meS"), params: [...keyValues] }
+			: ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, "meS");
+		const fkColumns = [...fkTargets.keys()];
+		const rows = db
+			.query(`SELECT ${fkColumns.map(q).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)
+			.all(...filter.params) as Record<string, unknown>[];
+		for (const row of rows) {
+			for (const column of fkColumns) {
+				const value = row[column];
+				if (value === null || value === undefined) continue;
+				const targetTable = fkTargets.get(column)!;
+				const owner = owners.get(targetTable)?.get(String(value));
+				if (owner !== undefined) {
+					if (owner === selfIndex) continue; // the entity's own family arrives with it
+					const ownerDecision = decisions.get(owner);
+					if (ownerDecision === "insert") continue;
+					if (ownerDecision === "skip") return "skip";
+					return "defer";
+				}
+				if (mainRowExists(targetTable, String(value))) continue;
+				return "skip";
+			}
+		}
+	}
+	return "insert";
+}
+
+/** The arriving root row's display name, for the stager's directory-name
+ *  derivation; "" when the schema has no such column. */
+function readDisplayName(
+	rootFacts: MergeSchemaFacts | undefined,
+	db: Database,
+	work: RootWork,
+	keyValues: readonly MergeKeyValue[],
+): string {
+	if (rootFacts === undefined || !rootFacts.columns.includes(MEDIA_DISPLAY_NAME_COLUMN)) return "";
+	const row = db
+		.query(`SELECT ${q(MEDIA_DISPLAY_NAME_COLUMN)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`)
+		.get(...keyValues) as Record<string, unknown> | null;
+	return typeof row?.[MEDIA_DISPLAY_NAME_COLUMN] === "string" ? (row[MEDIA_DISPLAY_NAME_COLUMN] as string) : "";
+}
+
+/** An entity key for diagnostics: the values, comma-joined. */
+function arrivalKeyLabel(keyValues: readonly MergeKeyValue[]): string {
+	return keyValues.map((value) => (value === null ? "NULL" : value)).join(",");
+}
+
+/** Decode an encoded entity key back to its column values (the analysis's
+ *  `keyOf` encoding is a JSON array in fixed key order). */
+function decodeKey(encodedKey: string): readonly MergeKeyValue[] {
+	const parsed: unknown = JSON.parse(encodedKey);
+	if (!Array.isArray(parsed)) throw new Error(`The merge engine cannot decode the entity key ${encodedKey}.`);
+	return parsed.map((value) => (value === null ? null : String(value)));
+}
+
+/** Scoped deletion of one arriving entity's family rows — every row the
+ *  cascade chains attribute to it, in the given schema. Never the root row. */
+function deleteFamilyRows(
+	db: Database,
+	rule: RootEntityRule,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	keyColumns: readonly string[],
+	keyValues: readonly MergeKeyValue[],
+): void {
+	const family = [rule.root, ...rule.owns].filter((table) => table !== rule.root);
+	const familySet = new Set<string>(family);
+	const depthOf = (table: string): number =>
+		cascadeChains(table, rule.root, familySet, byTable).reduce((max, hops) => Math.max(max, hops.length), 0);
+	const ordered = [...family].sort((a, b) => depthOf(b) - depthOf(a));
+	for (const table of ordered) {
+		const filter = ownedAttribution("main", table, rule, byTable, keyColumns, keyValues, table);
+		db.query(`DELETE FROM main.${q(table)} WHERE ${filter.sql}`).run(...filter.params);
+	}
+}
+
+/** The root row's update for «take from backup»: every compared column takes
+ *  the backup's value; secret columns stay when the backup does not carry
+ *  secrets (a keys-off backup does not claim the key — the current value is
+ *  the one that exists). The row is updated by id, never deleted. */
+function updateRootRow(
+	db: Database,
+	work: RootWork,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	keyValues: readonly MergeKeyValue[],
+	secretsIncluded: boolean,
+): void {
+	const rootFacts = byTable.get(work.rule.root);
+	if (rootFacts === undefined) return;
+	const compared = comparedColumnsFor(rootFacts, secretsIncluded);
+	if (compared.length === 0) return;
+	const sets = compared
+		.map((column) => `${q(column)} = (SELECT meB.${q(column)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} AS meB WHERE ${keyPredicate(work.keyColumns, "meB")})`)
+		.join(", ");
+	// Binding order is statement order: every SET's subquery predicate first
+	// (one key-predicate copy per compared column), the outer WHERE last.
+	const params: MergeKeyValue[] = [];
+	for (let index = 0; index < compared.length; index += 1) params.push(...keyValues);
+	params.push(...keyValues);
+	db.query(`UPDATE main.${q(work.rule.root)} SET ${sets} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`).run(...params);
+}
+
+/**
+ * Insert one arriving entity's whole family (root row + owned rows) with
+ * every reference column rewritten through the id map and every unique
+ * provenance column nulled on a colliding value. The post-rewrite identity
+ * NOT EXISTS makes the insert idempotent under a re-run and skips rows whose
+ * rewritten identity still collides (unresolvable keyless entities,
+ * content-addressed chunks — see the module doc). For a «take from backup»
+ * conflict the root row's insert is always skipped this way: the id was
+ * updated in place a moment ago. Returns the per-table count of those
+ * skipped rows — a skip is acceptable, a silent one is not (the caller
+ * reports them in the result's `skippedRows`).
+ */
+function insertEntityFamily(
+	db: Database,
+	work: RootWork,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	sitesByTable: ReadonlyMap<string, readonly DeclaredSite[]>,
+	keyValues: readonly MergeKeyValue[],
+): ReadonlyMap<string, number> {
+	const skippedByTable = new Map<string, number>();
+	const family = [work.rule.root, ...work.rule.owns];
+	// Parents first so a plain read of the statement order tells the story;
+	// deferred FKs make the order irrelevant to correctness.
+	for (const table of family) {
+		const tableFacts = byTable.get(table);
+		if (tableFacts === undefined) continue;
+		const identity = identityColumns(tableFacts, work.rule, work.keyColumns);
+		const filter = table === work.rule.root
+			? { sql: keyPredicate(work.keyColumns, "meS"), params: [...keyValues] }
+			: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS");
+		const expressions = tableFacts.columns.map((column) => {
+			const referenced = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
+			const base = referenced ?? `meS.${q(column)}`;
+			// The provenance rule WRAPS the base (it never replaces a reference
+			// rewrite — the two concern different columns today, and a future
+			// overlap must keep both semantics).
+			if (!isProvenanceColumn(column, tableFacts, work.keyColumns)) return base;
+			return `CASE WHEN EXISTS (SELECT 1 FROM main.${q(table)} AS meU WHERE meU.${q(column)} IS ${base}) THEN NULL ELSE ${base} END`;
+		});
+		const identityMatch = identity
+			.map((column) => {
+				const rewritten = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
+				return `meX.${q(column)} IS ${rewritten ?? `meS.${q(column)}`}`;
+			})
+			.join(" AND ");
+		const sql = `INSERT INTO main.${q(table)} (${tableFacts.columns.map(q).join(", ")}) SELECT ${expressions.join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql} AND NOT EXISTS (SELECT 1 FROM main.${q(table)} AS meX WHERE ${identityMatch})`;
+		// The arriving-row count and the insert run in the same transaction, so
+		// the difference is exactly the rows the NOT EXISTS skipped.
+		const arrivingCount = (db
+			.query(`SELECT COUNT(*) AS n FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)
+			.get(...filter.params) as { n: number }).n;
+		try {
+			const insertResult = db.query(sql).run(...filter.params);
+			const skipped = arrivingCount - insertResult.changes;
+			if (skipped > 0) skippedByTable.set(table, skipped);
+		} catch (error) {
+			// The statement context rides on the error: a constraint failure
+			// names the exact entity/table it hit, so a refusal is diagnosable
+			// without reproducing the merge.
+			throw new Error(`merge insert into ${table} for entity ${arrivalKeyLabel(keyValues)} failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	return skippedByTable;
+}

@@ -24,8 +24,9 @@ import {
 } from "../../domain/backup/upload-staging.js";
 import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
 import { stageReplaceRestore } from "../../domain/backup/restore-service.js";
+import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js";
 import { readPendingRestoreResult } from "../../server/pending-restore.js";
-import { internal } from "../../shared/errors.js";
+import { internal, validation } from "../../shared/errors.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 import { getCurrentVersion } from "../../server/updater.js";
 
@@ -104,6 +105,40 @@ export class BackupAdapter implements BackupRuntimeApi {
 
     restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreStaged> => {
         const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
+        const log: (message: string, error?: unknown) => void = (message, error) => {
+            if (error !== undefined) console.error(message, error);
+            else console.log(message);
+        };
+        if (input.mode === "merge") {
+            // The domain re-gate behind the schema: a merge without its ONE
+            // conflict choice is a named refusal (BR-10's i18n key), never a
+            // silent default.
+            if (input.conflictPolicy === undefined) {
+                throw validation("The merge restore requires a conflict policy.", {
+                    reason: "missing_conflict_policy",
+                });
+            }
+            return await stageMergeRestore({
+                uploadId: input.uploadId,
+                dataDir: this.deps.dataDir,
+                dbPath,
+                conflictPolicy: input.conflictPolicy,
+                vtVersion: getCurrentVersion(),
+                readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+                resolveCharacterDirectory: (characterId) => this.deps.stores.characterDirectory.resolve(characterId),
+                listCharacterDirectories: async () => this.deps.stores.content.listSubdirs("characters"),
+                log,
+            });
+        }
+        // The domain re-gate behind the schema, the replace twin: the wire
+        // field is optional for the merge mode's sake, so a replace body
+        // carrying a choice is contradictory input — a named refusal (the
+        // same two-layer precedent), never a silently dropped value.
+        if (input.conflictPolicy !== undefined) {
+            throw validation("The replace restore does not take a conflict policy.", {
+                reason: "conflict_policy_on_replace",
+            });
+        }
         return await stageReplaceRestore({
             uploadId: input.uploadId,
             dataDir: this.deps.dataDir,
@@ -111,10 +146,7 @@ export class BackupAdapter implements BackupRuntimeApi {
             mode: input.mode,
             vtVersion: getCurrentVersion(),
             readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
-            log: (message, error) => {
-                if (error !== undefined) console.error(message, error);
-                else console.log(message);
-            },
+            log,
         });
     };
 

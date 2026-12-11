@@ -104,9 +104,12 @@ export const RESTORE_EXIT_GRACE_MS = 1_500;
  * keys). No-store here too: a preview of an archive that may hold API keys
  * is no cache content.
  *
- * POST /api/backup/restore (BR-6, wave 4): stage one VALIDATED upload for the
- * replace-restore swap — the body is `{ uploadId, mode }` and the schema's
- * literal is the only mode this build implements. Staging writes nothing
+ * POST /api/backup/restore (BR-6 wave 4 + BR-8): stage one VALIDATED upload
+ * for the restore swap — the body is `{ uploadId, mode, conflictPolicy? }`.
+ * `mode: "replace"` stages the replace swap; `mode: "merge"` (BR-8) stages
+ * the merged database (built from a copy of the current DB and the upgraded
+ * backup snapshot under the ONE conflict choice) plus the media operations
+ * of the inserted, overwritten and re-id'd entities. Staging writes nothing
  * live: the complete restore point, the marker and the staged set land under
  * the excluded backups/ tree. ONLY when the staging completed does the route
  * end the process through the updater's path — `shutdownAfterUpdate` stops
@@ -253,7 +256,11 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       }
       const parsed = backupRestoreRequestSchema.safeParse(json);
       if (!parsed.success) throw validation("Invalid backup restore request.", { issues: parsed.error.issues });
-      const staged = await runtime.restoreBackup({ uploadId: parsed.data.uploadId, mode: parsed.data.mode });
+      const staged = await runtime.restoreBackup({
+        uploadId: parsed.data.uploadId,
+        mode: parsed.data.mode,
+        conflictPolicy: parsed.data.conflictPolicy,
+      });
       // The staging completed — restore point written, verified and retained,
       // marker in place. ONLY NOW does the process end, through the updater's
       // path: stop serving, exit, never relaunch. The grace lets this very

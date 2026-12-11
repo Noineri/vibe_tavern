@@ -71,6 +71,15 @@ import {
 import { extractArchive } from "../src/server/archive-extract.js";
 
 const VT_VERSION = "1.5.2-test";
+/**
+ * SU-12/A2 (Item 10) discipline, applied to this file: the analysis's whole
+ * run — the temp copy's createDb upgrade plus the two storage passes, and
+ * under load the OS releasing the closed sqlite file handle (measured well
+ * past bun's 5s per-test default while the suite runs beside it) — needs
+ * explicit generous headroom. A loaded runner must not turn any of these
+ * tests red. No assertion changes: the constant rides on every case.
+ */
+const SLOW_TEST_TIMEOUT_MS = 30_000;
 
 let dataRoot = "";
 let dataDir = "";
@@ -232,7 +241,10 @@ async function validate(archivePath: string): Promise<ValidatedBackup> {
 async function analyseArchive(bytes: Uint8Array, secretsIncluded: boolean): Promise<{ validated: ValidatedBackup; analysis: MergeAnalysis; staged: StagedPaths }> {
 	const staged = await stageArchive(bytes);
 	const validated = await validate(staged.archivePath);
-	const analysis = await analyseStagedBackupForMerge({
+	// The analyser answers { analysis, copyPath } since BR-8 (the merge
+	// staging consumes the kept upgraded copy); the pinned boundary here is
+	// the analysis itself.
+	const { analysis } = await analyseStagedBackupForMerge({
 		extractionDir: validated.extractionDir,
 		dbFile: validated.dbFile,
 		rootPrefix: validated.rootPrefix,
@@ -271,7 +283,7 @@ describe("merge analysis over a same-install backup", () => {
 		// Never-analysed roots stay at zero even on a green same-install run.
 		expect(analysis.prompt_traces).toEqual({ new: 0, identical: 0, conflict: 0 });
 		expect(analysis.assets).toEqual({ new: 0, identical: 0, conflict: 0 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("splits a divergent edit (conflict) from an untouched character (identical); current-only entities are not counted", async () => {
 		const bytes = await createBackupBytes(false, false);
@@ -290,7 +302,7 @@ describe("merge analysis over a same-install backup", () => {
 		expect(analysis.characters).toEqual({ new: 0, identical: 1, conflict: 1 });
 		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a row present on only one side is a differing row (a new message conflicts its chat)", async () => {
 		const bytes = await createBackupBytes(false, false);
@@ -320,7 +332,7 @@ describe("merge analysis over a same-install backup", () => {
 			identical: validated.preview.entityCounts.characters,
 			conflict: 0,
 		});
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a timestamp-only difference is not a conflict (bookkeeping is not content)", async () => {
 		const bytes = await createBackupBytes(false, false);
@@ -337,7 +349,7 @@ describe("merge analysis over a same-install backup", () => {
 			identical: validated.preview.entityCounts.characters,
 			conflict: 0,
 		});
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("disjoint installs", () => {
@@ -360,7 +372,7 @@ describe("disjoint installs", () => {
 
 		const staged = await stageArchive(bytes);
 		const validated = await validate(staged.archivePath);
-		const analysis = await analyseStagedBackupForMerge({
+		const { analysis } = await analyseStagedBackupForMerge({
 			extractionDir: validated.extractionDir,
 			dbFile: validated.dbFile,
 			rootPrefix: validated.rootPrefix,
@@ -372,7 +384,7 @@ describe("disjoint installs", () => {
 		expect(analysis.characters).toEqual({ new: 1, identical: 0, conflict: 0 });
 		expect(analysis.chats).toEqual({ new: 0, identical: 0, conflict: 0 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 0, conflict: 0 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("a backup older than the storage change", () => {
@@ -458,7 +470,7 @@ describe("a backup older than the storage change", () => {
 		expect(analysis.characters.identical).toBe(validated.preview.entityCounts.characters - 1);
 		expect(analysis.chats).toEqual({ new: 0, identical: 1, conflict: 1 });
 		expect(analysis.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("secret columns", () => {
@@ -475,7 +487,7 @@ describe("secret columns", () => {
 		const { analysis: withSecrets } = await analyseArchive(bytes, true);
 		expect(withSecrets.provider_profiles).toEqual({ new: 0, identical: 0, conflict: 1 });
 		expect(withSecrets.proxy_profiles).toEqual({ new: 0, identical: 0, conflict: 1 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("never-analysed tables", () => {
@@ -499,7 +511,7 @@ describe("never-analysed tables", () => {
 
 		expect(analysis.prompt_traces).toEqual({ new: 0, identical: 0, conflict: 0 });
 		expect(analysis.chats).toEqual({ new: 0, identical: 2, conflict: 0 });
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("the temp copy never lingers", () => {
@@ -507,7 +519,7 @@ describe("the temp copy never lingers", () => {
 		const bytes = await createBackupBytes(false, false);
 		const { staged } = await analyseArchive(bytes, false);
 		expect((await readdir(staged.uploadDir)).sort()).toEqual([STAGED_ARCHIVE_NAME, "extracted"]);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 // ─── The schema guard ────────────────────────────────────────────────────────
@@ -565,7 +577,7 @@ describe("merge-analysis chain guard", () => {
 		const violations = findMergeAnalysisChainViolations(facts);
 		expect(violations.map((v) => `${v.rule}: ${v.detail}`).join("\n")).toBe("");
 		expect(violations).toHaveLength(0);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("names an owned table whose every cascade chain is severed", async () => {
 		const facts = await readMergeFacts(dbPath);
@@ -577,7 +589,7 @@ describe("merge-analysis chain guard", () => {
 		};
 		const violations = findMergeAnalysisChainViolations(facts.map((f) => (f.table === target.table ? severed : f)));
 		expect(violations.some((v) => v.detail.includes("chat_agent_settings"))).toBe(true);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("keeps green while at least one cascade chain survives (multi-chain tables)", async () => {
 		// messages reaches chats over chat_id AND over branch_id → chat_branches;
@@ -593,5 +605,5 @@ describe("merge-analysis chain guard", () => {
 			),
 		};
 		expect(findMergeAnalysisChainViolations(facts.map((f) => (f.table === target.table ? severed : f)))).toHaveLength(0);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });

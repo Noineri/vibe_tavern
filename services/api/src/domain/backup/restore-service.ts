@@ -126,11 +126,39 @@ export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 /**
- * How the staged set is applied at the next start. `replace` is this unit;
- * merge is BR-8's and widens this union additively (the seam both the
+ * How the staged set is applied at the next start. `replace` is BR-6's;
+ * `merge` is BR-8's and widened this union additively (the seam both the
  * marker and the startup hook read).
  */
-export type ReplaceRestoreMode = "replace";
+export type ReplaceRestoreMode = "replace" | "merge";
+
+/**
+ * The ONE conflict choice a merge marker carries for all its conflicts —
+ * the engine's own policy type (backup-merge-apply.ts), aliased here so the
+ * marker's shape owner and the gate share one source.
+ */
+export type MarkerMergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
+
+/**
+ * One media operation of a merge marker, derived by the merge staging from
+ * the engine's media plan and applied by the startup hook:
+ * - `entity-folder` — a whole entity media FOLDER (a character's folder keyed
+ *   by its identity file, a persona's folder keyed by id): the hook moves the
+ *   live folder at `toName` aside and the staged folder `fromName` into its
+ *   place;
+ * - `asset-file` — one flat legacy asset file (`assets/{id}.{ext}`): the
+ *   same move-aside-then-in primitive, file granularity.
+ * `folder` is a STORAGE_FOLDERS name; `fromName`/`toName` are single
+ * directory-or-file segments (never paths) — the gate validates each.
+ */
+export interface PendingMergeMediaOp {
+	readonly kind: "entity-folder" | "asset-file";
+	readonly folder: "characters" | "personas" | "assets";
+	/** The staged folder/file name inside the extraction's scope root. */
+	readonly fromName: string;
+	/** The live folder/file name under the data dir (fresh when re-id'd). */
+	readonly toName: string;
+}
 
 /** The pending-restore marker the startup hook consumes. */
 export interface PendingRestoreMarker {
@@ -160,6 +188,16 @@ export interface PendingRestoreMarker {
 	 *  app could not start (SU-11/B). Absent on every marker the restore
 	 *  route writes. */
 	readonly origin?: "recovery";
+	/** Merge only (BR-8): the ONE conflict choice this merge applies to every
+	 *  conflict. Required on a merge marker (a merge without it is corrupt);
+	 *  its presence on a replace marker is corrupt too. */
+	readonly conflictPolicy?: MarkerMergeConflictPolicy;
+	/** Merge only (BR-8): the media operations the hook applies after the
+	 *  merged database swaps in — the merged DB alone is the marker's staged
+	 *  DB item, and these ops carry the media of the inserted, overwritten
+	 *  and re-id'd entities. A merge NEVER triggers the extras walk (it
+	 *  touches only its own items); this list IS its items beyond the DB. */
+	readonly mediaOps?: readonly PendingMergeMediaOp[];
 	/** Random value tying this marker to one staging attempt. */
 	readonly nonce: string;
 	/** When the staging completed (ISO UTC). */
@@ -198,8 +236,13 @@ export interface PendingRestoreJournalEntry {
 	readonly path: string;
 	/** `swapped` — the staged content is in place, the old content aside;
 	 *  `moved-aside` — a local extra moved aside (nothing moved into its
-	 *  place). */
-	readonly kind: "swapped" | "moved-aside";
+	 *  place); `media-swapped` — a merge's media op applied: the staged
+	 *  folder/file `from` (extraction-relative) is in place at `path`, the
+	 *  old content aside. */
+	readonly kind: "swapped" | "moved-aside" | "media-swapped";
+	/** `media-swapped` only: where the staged copy came from (may differ
+	 *  from `path` — a re-id'd folder lands under a new name). */
+	readonly from?: string;
 }
 
 export interface StageReplaceRestoreInput {
@@ -214,7 +257,9 @@ export interface StageReplaceRestoreInput {
 	 * there) — never recomputed here.
 	 */
 	readonly dbPath: string;
-	/** The restore mode the user chose. Only `replace` exists so far. */
+	/** The restore mode the user chose (`replace` stages here; `merge`
+	 *  stages through merge-restore-staging.ts, which reuses the restore
+	 *  point writer below). */
 	readonly mode: ReplaceRestoreMode;
 	/** The running VT version for the restore point's manifest (updater seam). */
 	readonly vtVersion: string;
@@ -359,7 +404,10 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 
 // ─── The restore point ───────────────────────────────────────────────────────
 
-interface RestorePointDeps {
+/** The restore point writer's inputs — exported for the merge staging
+ *  (merge-restore-staging.ts), which stages the SAME complete restore point
+ *  (it is the rollback) before its marker. */
+export interface RestorePointDeps {
 	readonly dataDir: string;
 	readonly dbPath: string;
 	readonly backupsDir: string;
@@ -378,7 +426,14 @@ interface RestorePointDeps {
  * verified. Any failure removes the verify directory and propagates — the
  * pump's own exit paths remove its temp snapshot.
  */
-async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
+/**
+ * Write the COMPLETE restore point of the current state (see the header):
+ * snapshot → no scrubbing → data-dir walk → pack pump, through the landed
+ * create pipeline; verified readable by BR-5's validator in the staging
+ * tree; renamed to `pre-restore-<timestamp>.vtbackup` only when verified.
+ * Exported for the merge staging (BR-8) — ONE restore-point writer.
+ */
+export async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
 	const stamp = backupTimestamp(deps.createdAt);
 	const restorePointName = `pre-restore-${stamp}.vtbackup`;
 	const finalPath = join(deps.backupsDir, restorePointName);

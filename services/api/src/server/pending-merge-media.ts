@@ -1,0 +1,98 @@
+/**
+ * The merge's media operations of the pending-restore hook (DATA_BACKUP_
+ * RESTORE_PLAN BR-8, wave 5) — one cohesive concern, extracted from
+ * pending-restore.ts when the merge mode pushed that file over its 800-line
+ * arch-gate cap (the recorded-outcome extraction to restore-result.ts set
+ * the precedent). The orchestrator (`applyPendingRestore`) stays the one
+ * boot-contract owner: this module holds only the merge's own items — the
+ * folder/file moves the merge staging derived — and nothing else of the
+ * swap.
+ *
+ * Each op is the SAME move-aside-then-in primitive the item swap uses, at
+ * folder/file granularity: the live content at `folder/toName` moves aside
+ * whole (never deleted) into the replaced folder, then the staged copy at
+ * `folder/fromName` inside the extraction moves into its place. A re-id'd
+ * entity's folder lands under its NEW name with the identity file already
+ * rewritten in the staged tree by the staging (`merge-restore-staging.ts`),
+ * so the apply is a pure rename. Journal discipline — the rollback contract
+ * rides on it: the aside is journaled as `moved-aside` THE MOMENT it
+ * completes (before the into-place rename can fail — a failure then rolls
+ * the live content back from the replaced folder instead of the clean
+ * rollback tail deleting the folder with the only live copy in it), and the
+ * completed op is journaled as `media-swapped` (with its extraction-relative
+ * `from`); a resume that finds the op complete but unjournaled reconciles
+ * the journal first. The marker is saved through the hook's own writer seam
+ * around each journal write — the crash contract is the hook's: each op's
+ * state derives from file existence, so a crash anywhere before the journal
+ * write is recovered by running the same logic again.
+ */
+
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { PendingMergeMediaOp, PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
+
+/** The facts the ops move between — the hook's gated MarkerFacts, narrowed
+ *  to the paths this module touches (structural: the hook passes its own). */
+export interface MergeMediaFacts {
+	readonly dataDirAbs: string;
+	/** The extraction's data-dir root (the staged media lives here). */
+	readonly scopeRoot: string;
+	readonly replacedDirAbs: string;
+	readonly mediaOps: readonly PendingMergeMediaOp[];
+	/** Mutated as ops complete — the hook journals and saves around this. */
+	readonly journal: PendingRestoreJournalEntry[];
+}
+
+/**
+ * Apply every merge media op, idempotently, journaling as each completes
+ * (`saveMarker` is the hook's marker-writer seam). Throws on a damaged
+ * staged set — the caller's rollback covers it exactly as an item swap's
+ * failure does.
+ */
+export async function applyMergeMediaOps(
+	facts: MergeMediaFacts,
+	move: (from: string, to: string) => Promise<void>,
+	saveMarker: () => Promise<void>,
+	exists: (path: string) => Promise<boolean>,
+): Promise<void> {
+	for (const op of facts.mediaOps) {
+		const targetRel = `${op.folder}/${op.toName}`;
+		const fromRel = `${op.folder}/${op.fromName}`;
+		if (facts.journal.some((entry) => entry.path === targetRel && entry.kind === "media-swapped")) continue;
+		const stagedAbs = join(facts.scopeRoot, ...fromRel.split("/"));
+		const targetAbs = join(facts.dataDirAbs, ...targetRel.split("/"));
+		const asideAbs = join(facts.replacedDirAbs, ...targetRel.split("/"));
+		if (!(await exists(stagedAbs))) {
+			// The extraction copy is consumed (the renames above moved it) —
+			// with the target present that IS the resume state; without it
+			// the staged set is damaged. A resume from the crash window
+			// between the into-place rename and its journal write lands here
+			// with the op unjournaled: reconcile the journal NOW, before
+			// anything later can fail — a rollback must know the op completed
+			// (its old content sits in the replaced folder), or a clean tail
+			// would delete that folder with the only live copy in it.
+			if (!(await exists(targetAbs))) {
+				throw new Error(`the merge staged set is damaged: ${fromRel} is missing`);
+			}
+			facts.journal.push({ path: targetRel, kind: "media-swapped", from: fromRel });
+			await saveMarker();
+		} else {
+			if (await exists(targetAbs)) {
+				// The live content moves aside whole — never deleted; the
+				// aside is journaled THE MOMENT it completes, so a failure of
+				// the into-place rename below (or of anything after it)
+				// rolls the live content back from the replaced folder
+				// instead of a journal-less clean rollback tail deleting the
+				// only copy with it.
+				await mkdir(dirname(asideAbs), { recursive: true });
+				await move(targetAbs, asideAbs);
+				facts.journal.push({ path: targetRel, kind: "moved-aside" });
+				await saveMarker();
+			}
+			await mkdir(dirname(targetAbs), { recursive: true });
+			await move(stagedAbs, targetAbs);
+			facts.journal.push({ path: targetRel, kind: "media-swapped", from: fromRel });
+			await saveMarker();
+		}
+	}
+}

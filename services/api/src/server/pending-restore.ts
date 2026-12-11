@@ -18,9 +18,13 @@
  *   1. every current item is first moved aside into
  *      `<dataDir>/backups/replaced-<timestamp>/` (same volume — a rename,
  *      never a copy), then the staged item moves into place;
- *   2. the journal in the marker file records each item as it completes, the
- *      marker rewritten through the staging commit's atomic write after
- *      EVERY item;
+ *   2. the journal in the marker file records each COMPLETED MOVE — an aside
+ *      as `moved-aside` the moment it lands (a failure of the into-place
+ *      rename, or of anything later, rolls the moved content back from the
+ *      replaced folder instead of the clean rollback tail deleting the
+ *      folder with the only copy in it), the whole item as `swapped` when it
+ *      is in place — the marker rewritten through the staging commit's
+ *      atomic write after EVERY item;
  *   3. the database's `-wal`/`-shm` travel with the DB file, and a resumed
  *      run moves any sidecar the crashed pass left behind aside BEFORE the
  *      staged snapshot lands — a stale WAL can never survive next to the new
@@ -63,6 +67,12 @@
  * marker kept with the reduced journal, the next start resuming forward to
  * the restored install.
  *
+ * The merge variant (BR-8): a marker with `mode: "merge"` swaps the MERGED
+ * database the merge staging built, then applies the marker's media ops (its
+ * own module, pending-merge-media.ts) — and NEVER runs the extras walk: a
+ * merge touches only its own items, never the files it did not bring. The
+ * rollback is a replace's, media entries included.
+ *
  * On failure: roll back through the journal in reverse — the staged content
  * moves back into the extraction, the old content (plus DB sidecars) moves
  * back into place, moved-aside extras return; where a rename-back fails, the
@@ -78,12 +88,13 @@
  * the hook NEVER throws into the boot sequence: every path returns a value.
  */
 
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { renameWithRetry } from "@vibe-tavern/db";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
+import { DB_SIDECAR_SUFFIXES, exists, isFile, swapItem } from "./pending-restore-swap-item.js";
 import {
 	pendingRestoreMarkerPath,
 	writeMarker,
@@ -92,6 +103,7 @@ import {
 	type ReplaceRestoreMode,
 } from "../domain/backup/restore-service.js";
 import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restore-marker-gate.js";
+import { applyMergeMediaOps } from "./pending-merge-media.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 // The recorded outcome — moved VERBATIM to restore-result.ts (SU-12/A1: the
 // completion/rollback records pushed this file over its 800-line cap) and
@@ -117,9 +129,6 @@ export {
 } from "./restore-result.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-
-/** Sidecars that travel with the DB file, wherever it goes. */
-const DB_SIDECAR_SUFFIXES = ["-wal", "-shm"] as const;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -164,11 +173,6 @@ export interface ApplyPendingRestoreInput {
 // ─── Paths ───────────────────────────────────────────────────────────────────
 
 // ─── Small helpers ───────────────────────────────────────────────────────────
-
-const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
-
-const isFile = (path: string): Promise<boolean> =>
-	stat(path).then((entry) => entry.isFile(), () => false);
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -315,20 +319,30 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	try {
 		for (const item of stagedItems) {
 			if (facts.journal.some((entry) => entry.path === item && entry.kind === "swapped")) continue;
-			await swapItem(input, facts, item, stagedDbAbs, move);
+			await swapItem(dbPath, facts, item, stagedDbAbs, move);
 			facts.journal.push({ path: item, kind: "swapped" });
 			await saveMarker();
 		}
 
+		// ── 5b. The merge's media ops (BR-8): the merged database swapped
+		// above; now each staged folder/file moves into place under the SAME
+		// move-aside-then-in primitive, journaled per op — the ops live in
+		// their own module (pending-merge-media.ts, extracted when the merge
+		// mode pushed this file over the arch-gate cap); this call hands it
+		// the hook's gated facts, its move seam and its marker-writer seam.
+		await applyMergeMediaOps(facts, move, saveMarker, exists);
+
 		// ── 6. The extras walk — locals not in the archive move aside, never
-		// deleted; a db-only archive skips it entirely (the DB alone swaps).
+		// deleted; a db-only archive skips it entirely (the DB alone swaps);
+		// a MERGE always skips it (BR-8: a merge touches only its own items —
+		// the media ops above — never the files it did not bring).
 		// The hook's OWN live DB (plus its sidecars) is never an extra: the
 		// walker excludes it by its RESOLVED path — the ONE derivation shared
 		// with the create side (`isLiveDbDataDirPath`) — because the documented
 		// `VIBE_TAVERN_DB_PATH` seam can put the live database INSIDE the data
 		// dir under another name, and the freshly swapped database sits exactly
 		// there after its item moved into place.
-		if ((facts.marker.kind ?? "full") !== "db-only") {
+		if (facts.marker.mode !== "merge" && (facts.marker.kind ?? "full") !== "db-only") {
 			const walked = await walkDataDir(dataDir, dbPath);
 			const incoming = new Set(stagedItems);
 			const extras = walked.files.filter((path) => !incoming.has(path)).sort();
@@ -439,7 +453,7 @@ async function recordAppliedAndCleanup(
 		reason: null,
 		detail: null,
 		movedAsideDir: facts.replacedDirName,
-		appliedCount: facts.journal.filter((entry) => entry.kind === "swapped").length,
+		appliedCount: facts.journal.filter((entry) => entry.kind === "swapped" || entry.kind === "media-swapped").length,
 		finishedAt: now().toISOString(),
 	};
 	// A re-run over an already-recorded applied outcome leaves the record
@@ -504,60 +518,9 @@ async function recordRolledBackAgain(
 	return answered;
 }
 
-// ─── The item swap ───────────────────────────────────────────────────────────
-
-/**
- * Swap one item, idempotently: the state is derived from file existence, so
- * a crash anywhere before the journal write lands is recovered by running
- * the same logic again.
- */
-async function swapItem(
-	input: ApplyPendingRestoreInput,
-	facts: MarkerFacts,
-	item: string,
-	stagedDbAbs: string,
-	move: (from: string, to: string) => Promise<void>,
-): Promise<void> {
-	const isDb = item === SNAPSHOT_ARCHIVE_NAME;
-	const stagedAbs = isDb ? stagedDbAbs : join(facts.scopeRoot, ...item.split("/"));
-	const targetAbs = isDb ? resolve(input.dbPath) : join(facts.dataDirAbs, ...item.split("/"));
-	const asideAbs = isDb ? join(facts.replacedDirAbs, SNAPSHOT_ARCHIVE_NAME) : join(facts.replacedDirAbs, ...item.split("/"));
-	if (!(await isFile(stagedAbs))) {
-		// The extraction copy is consumed. Renames MOVE — the staged copy can
-		// only vanish through this item's own into-place rename — so a
-		// consumed copy with the item present at its target IS the resume
-		// state "already fully in place, only the journal write was lost": the
-		// caller journals it and moves on. An existing local item additionally
-		// has its old bytes aside; a FRESH item (the install never had this
-		// file) legitimately does not — its absence proves nothing wrong.
-		// Without the target, nothing placed the item: a damaged staged set.
-		if (await isFile(targetAbs)) return;
-		throw new Error(`the staged set is damaged: ${item} is missing`);
-	}
-	if (isDb) {
-		// The old DB's sidecars travel with it — and a resumed run moves any
-		// sidecar the crashed pass left behind aside BEFORE the staged
-		// snapshot lands (a stale WAL next to the new database would corrupt
-		// it). rename overwrites, so a twice-moved sidecar stays correct.
-		for (const suffix of DB_SIDECAR_SUFFIXES) {
-			const sidecar = targetAbs + suffix;
-			const asideSidecar = asideAbs + suffix;
-			if ((await exists(sidecar)) && !(await exists(asideSidecar))) {
-				await move(sidecar, asideSidecar);
-			}
-		}
-		if (await exists(targetAbs)) await move(targetAbs, asideAbs);
-	} else if ((await exists(targetAbs)) && !(await exists(asideAbs))) {
-		// Fresh item: the old bytes move aside first (same volume — a rename).
-		// A resumed mid-item crash finds the aside copy already there and
-		// skips this (its target is then absent, so the staged rename lands
-		// without an aside overwrite).
-		await mkdir(dirname(asideAbs), { recursive: true });
-		await move(targetAbs, asideAbs);
-	}
-	await mkdir(dirname(targetAbs), { recursive: true });
-	await move(stagedAbs, targetAbs);
-}
+// The item swap lives in its own module (pending-restore-swap-item.ts) —
+// extracted when the aside-move journaling pushed this file over the
+// arch-gate cap; the rollback below walks the journal that module writes.
 
 // ─── Rollback ────────────────────────────────────────────────────────────────
 
@@ -586,9 +549,14 @@ async function rollBackAndRecord(
 		const stagedAbs = isDb ? stagedDbAbs : join(facts.scopeRoot, ...entry.path.split("/"));
 		const asideAbs = isDb ? join(facts.replacedDirAbs, SNAPSHOT_ARCHIVE_NAME) : join(facts.replacedDirAbs, ...entry.path.split("/"));
 		try {
-			if (entry.kind === "swapped") {
-				// The staged content returns to the extraction...
-				if (await exists(targetAbs)) await move(targetAbs, stagedAbs);
+			if (entry.kind === "swapped" || entry.kind === "media-swapped") {
+				// The staged content returns to the extraction — for a media op,
+				// to its EXTRACTION-RELATIVE source (`from` may differ from the
+				// live path when a re-id'd folder landed under a new name).
+				const stagedSource = entry.kind === "media-swapped" && entry.from !== undefined
+					? join(facts.scopeRoot, ...entry.from.split("/"))
+					: stagedAbs;
+				if (await exists(targetAbs)) await move(targetAbs, stagedSource);
 				// ...and the old content returns to place (sidecars included).
 				if (await exists(asideAbs)) {
 					await move(asideAbs, targetAbs);

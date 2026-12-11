@@ -8,6 +8,7 @@ import type {
 import type { CreatedVtBackup } from "../../domain/backup/backup-service.js";
 import type { CompletedStagedUpload, StagedUploadProgress, StagedUploadStart } from "../../domain/backup/upload-staging.js";
 import type { ValidatedBackup } from "../../domain/backup/backup-validator.js";
+import type { StagedMergeRestore } from "../../domain/backup/merge-restore-staging.js";
 import type { StagedReplaceRestore } from "../../domain/backup/restore-service.js";
 import type { PendingRestoreResult } from "../../server/pending-restore.js";
 
@@ -84,11 +85,11 @@ export type BackupValidated = ValidatedBackup;
 export type BackupValidateInput = BackupValidateRequest;
 
 /**
- * The replace-restore staging (BR-6, wave 4): WHICH validated upload to stage
- * and the mode the user chose — the "replace everything" choice is
- * `mode: "replace"`, the only value this build implements (the wire schema is
- * a literal; the domain re-gates behind it, so a hostile value reaches its
- * named `unsupported_restore_mode` rejection instead of a generic 400).
+ * The restore staging (BR-6 wave 4 + BR-8): WHICH validated upload to stage,
+ * the mode the user chose, and — for `merge` — the ONE conflict choice for
+ * all conflicts. The domain re-gates behind the schema, so a hostile value
+ * reaches its named `unsupported_restore_mode` (or a merge without a choice
+ * its named `missing_conflict_policy`) rejection instead of a generic 400.
  * Staging writes nothing live: the restore point, the marker and the staged
  * set all land under the excluded backups/ tree, and the swap itself is the
  * NEXT start's hook.
@@ -99,10 +100,11 @@ export type BackupRestoreInput = BackupRestoreRequest;
  * What the staging answers: `restartRequired: true` (the non-dismissable
  * restart notice is BR-10's), the mode, the restore point's file name, the
  * staging nonce, and the restore points retention removed — ALIASED from the
- * staging module's own export (one source per shape). The route may expose
- * the subset it answers with; the shape is this one.
+ * staging modules' own exports (one source per shape; a merge answer also
+ * echoes the conflict choice and its media-op count). The route may expose
+ * the subset it answers with; the shape is this union.
  */
-export type BackupRestoreStaged = StagedReplaceRestore;
+export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
 
 /**
  * The last swap's recorded outcome (BR-6): what the start-up hook wrote to
@@ -150,15 +152,22 @@ export interface BackupRuntimeApi {
    */
   validateBackupUpload: (input: BackupValidateInput) => Promise<BackupValidated>;
   /**
-   * Stage one validated upload for the replace-restore swap: validate the
-   * staged archive IN FULL again (a refused archive never costs the user a
-   * restore point), write and verify the COMPLETE restore point of the
-   * current state (secrets and traces included — it exists to lose nothing),
-   * apply its retention (the newest three), and write the pending-restore
-   * marker LAST. Nothing live is written; the live DB is opened read-only at
-   * most. Refusals carry the stable reasons documented on `validateBackupUpload`
-   * plus `unsupported_restore_mode` and `staging_in_progress` (BR-10's i18n
-   * keys).
+   * Stage one validated upload for the restore swap: validate the staged
+   * archive IN FULL again (a refused archive never costs the user a restore
+   * point), write and verify the COMPLETE restore point of the current state
+   * (secrets and traces included — it exists to lose nothing), apply its
+   * retention (the newest `RESTORE_POINT_KEEP_COUNT`), and write the
+   * pending-restore marker LAST. Nothing live is written; the live DB is
+   * opened read-only at most. `mode: "replace"` runs BR-6's replace staging;
+   * `mode: "merge"` (BR-8) runs the merge staging: validate with the kept
+   * upgraded snapshot copy, merge into a `VACUUM INTO` copy of the current
+   * database under the ONE conflict choice, turn the media plan into staged
+   * folder/file operations (a re-id'd character's media lands under a folder
+   * carrying its NEW identity), then restore point, retention, marker — as
+   * replace does. Refusals carry the stable reasons documented on
+   * `validateBackupUpload` plus `unsupported_restore_mode`,
+   * `missing_conflict_policy`, `merge_apply_failed` and `staging_in_progress`
+   * (BR-10's i18n keys).
    */
   restoreBackup: (input: BackupRestoreInput) => Promise<BackupRestoreStaged>;
   /** Read the last swap's recorded outcome (see {@link BackupRestoreStatus}). */

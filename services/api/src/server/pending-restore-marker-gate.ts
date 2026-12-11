@@ -23,6 +23,8 @@ import { backupTimestamp } from "../domain/backup/auto-backup-service.js";
 import {
 	isReplacedDirName,
 	isRestorePointName,
+	type MarkerMergeConflictPolicy,
+	type PendingMergeMediaOp,
 	type PendingRestoreJournalEntry,
 	type PendingRestoreMarker,
 } from "../domain/backup/restore-service.js";
@@ -46,6 +48,9 @@ export interface MarkerFacts {
 	/** True when the marker carries swap progress (the swap has begun) — a
 	 *  begun swap's marker is never removed, whatever goes wrong. */
 	readonly swapStarted: boolean;
+	/** Merge only (BR-8): the conflict choice and the media ops, gated. */
+	readonly conflictPolicy: MarkerMergeConflictPolicy | undefined;
+	readonly mediaOps: readonly PendingMergeMediaOp[];
 }
 
 /** A refusal waiting to be recorded (no side effects at gate time). */
@@ -69,6 +74,24 @@ function safeDataDirPath(dataDir: string, relativePath: string): string | null {
 }
 
 /**
+ * One single-segment name (a directory or file name, never a path) a merge
+ * marker's media op names. The op is joined into a move target by the hook,
+ * so every segment passes the same shape rule the journal paths do, minus
+ * the separator: a traversal, backslash, NUL, drive-qualified or empty
+ * spelling is a crafted marker.
+ */
+function isSafeRelativeEntrySegment(segment: string): boolean {
+	return (
+		segment.length > 0 &&
+		!segment.includes("/") &&
+		!segment.includes("\\") &&
+		segment !== "." &&
+		segment !== ".." &&
+		isSafeRelativeEntryPath(segment)
+	);
+}
+
+/**
  * Gate the parsed marker into typed facts — no side effects; every refusal
  * comes back as a descriptor for the caller to record. See the module doc
  * for the removal policy.
@@ -85,10 +108,55 @@ export function gateMarker(
 	if (record["markerVersion"] !== 1) {
 		return { refusal: { reason: "unsupported_marker_version", detail: String(record["markerVersion"]), removeMarker: false } };
 	}
-	if (record["mode"] !== "replace") {
-		// The seam BR-8 widens: this build never removes a marker whose mode
-		// it does not implement — a newer VT may have written it mid-swap.
+	if (record["mode"] !== "replace" && record["mode"] !== "merge") {
+		// The seam future modes widen: this build never removes a marker whose
+		// mode it does not implement — a newer VT may have written it mid-swap.
 		return { refusal: { reason: "unsupported_restore_mode", detail: String(record["mode"]), removeMarker: false } };
+	}
+	const isMerge = record["mode"] === "merge";
+	// The merge fields (BR-8): the conflict choice is REQUIRED on a merge
+	// marker and must be one the engine implements; the media ops list is
+	// optional (a db-only archive merges with no media to move) but every op
+	// on it must be fully typed with single-segment names of known folders.
+	// Anything malformed is a marker this build cannot drive — corrupt, never
+	// removed (the same policy as an unknown mode).
+	let conflictPolicy: "keep-current" | "take-backup" | "keep-both" | undefined;
+	if (isMerge) {
+		const rawPolicy = record["conflictPolicy"];
+		if (rawPolicy !== "keep-current" && rawPolicy !== "take-backup" && rawPolicy !== "keep-both") {
+			return { refusal: { reason: "corrupt_marker", detail: `conflictPolicy ${String(rawPolicy)}`, removeMarker: false } };
+		}
+		conflictPolicy = rawPolicy;
+	} else if (record["conflictPolicy"] !== undefined || record["mediaOps"] !== undefined) {
+		// Merge fields on a REPLACE marker: no replace hook writes them.
+		return { refusal: { reason: "corrupt_marker", detail: "merge fields on a replace marker", removeMarker: false } };
+	}
+	const mediaOps: PendingMergeMediaOp[] = [];
+	if (isMerge && record["mediaOps"] !== undefined) {
+		if (!Array.isArray(record["mediaOps"])) {
+			return { refusal: { reason: "corrupt_marker", detail: "mediaOps not an array", removeMarker: false } };
+		}
+		for (const entry of record["mediaOps"]) {
+			if (typeof entry !== "object" || entry === null) {
+				return { refusal: { reason: "corrupt_marker", detail: "mediaOps entry not an object", removeMarker: false } };
+			}
+			const candidate = entry as Record<string, unknown>;
+			const kind = candidate["kind"];
+			const folder = candidate["folder"];
+			const fromName = candidate["fromName"];
+			const toName = candidate["toName"];
+			if (
+				(kind !== "entity-folder" && kind !== "asset-file") ||
+				(folder !== "characters" && folder !== "personas" && folder !== "assets") ||
+				typeof fromName !== "string" ||
+				typeof toName !== "string" ||
+				!isSafeRelativeEntrySegment(fromName) ||
+				!isSafeRelativeEntrySegment(toName)
+			) {
+				return { refusal: { reason: "corrupt_marker", detail: `mediaOps entry ${JSON.stringify(candidate)}`, removeMarker: false } };
+			}
+			mediaOps.push({ kind, folder, fromName, toName });
+		}
 	}
 	const kind = record["kind"];
 	if (kind !== undefined && kind !== "full" && kind !== "db-only") {
@@ -182,6 +250,18 @@ export function gateMarker(
 			if (!isSafeRelativeEntryPath(candidate["path"])) {
 				return { refusal: { reason: "unsafe_marker_path", detail: `journal path ${candidate["path"]}`, removeMarker: false } };
 			}
+			if (candidate["kind"] === "media-swapped") {
+				// A merge's media op (BR-8): the staged source rides on `from`
+				// and is about to become a move target too — the same entry-path
+				// shape rule. A replace hook never writes this kind; a replace
+				// marker carrying one degrades as any unknown kind does.
+				if (!isMerge) continue;
+				if (typeof candidate["from"] !== "string" || !isSafeRelativeEntryPath(candidate["from"])) {
+					return { refusal: { reason: "unsafe_marker_path", detail: `journal from ${String(candidate["from"])}`, removeMarker: false } };
+				}
+				journal.push({ path: candidate["path"], kind: candidate["kind"], from: candidate["from"] });
+				continue;
+			}
 			if (candidate["kind"] !== "swapped" && candidate["kind"] !== "moved-aside") continue;
 			journal.push({ path: candidate["path"], kind: candidate["kind"] });
 		}
@@ -198,10 +278,17 @@ export function gateMarker(
 	const stagedList = Array.isArray(record["staged"])
 		? record["staged"].filter((entry): entry is string => typeof entry === "string")
 		: undefined;
+	if (isMerge && stagedList === undefined) {
+		// The merge staging ALWAYS persists the staged set (the merged DB is
+		// its only staged item — walking the extraction would sweep the media
+		// of entities the merge never touched). Its absence is a marker this
+		// build cannot drive: corrupt, never removed.
+		return { refusal: { reason: "corrupt_marker", detail: "merge marker without a staged list", removeMarker: false } };
+	}
 
 	const marker: PendingRestoreMarker = {
 		markerVersion: 1,
-		mode: "replace",
+		mode: isMerge ? "merge" : "replace",
 		kind,
 		uploadId: typeof record["uploadId"] === "string" ? record["uploadId"] : "",
 		extractionDir: record["extractionDir"],
@@ -216,6 +303,10 @@ export function gateMarker(
 		...(swapCompleted === true ? { swapCompleted: true as const } : {}),
 		// The rollback record travels the same way (SU-12/A1 R5).
 		...(swapRolledBack === true ? { swapRolledBack: true as const } : {}),
+		// The merge fields travel the same way (BR-8) — a merge marker must
+		// still be one after every progress save below.
+		...(conflictPolicy !== undefined ? { conflictPolicy } : {}),
+		...(mediaOps.length > 0 ? { mediaOps } : {}),
 		nonce: typeof record["nonce"] === "string" ? record["nonce"] : "",
 		stagedAt: typeof record["stagedAt"] === "string" ? record["stagedAt"] : "",
 		replacedDir: replacedDirName,
@@ -235,6 +326,8 @@ export function gateMarker(
 			journal,
 			stagedItems: stagedList ?? [],
 			swapStarted,
+			conflictPolicy,
+			mediaOps,
 		},
 	};
 }

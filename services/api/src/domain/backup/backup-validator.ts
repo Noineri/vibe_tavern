@@ -136,6 +136,14 @@ export interface ValidateStagedBackupInput {
 	 * staging and recovery staging re-validate without paying for it).
 	 */
 	readonly currentDbPath?: string;
+	/**
+	 * BR-8 (the merge staging's re-validation): true → the BR-7 analysis's
+	 * upgraded snapshot copy is NOT removed and its path rides the result as
+	 * {@link ValidatedBackup.mergeCopyPath} — the merge engine consumes it as
+	 * the backup side, so the schema-upgraded content is produced ONCE.
+	 * Requires `currentDbPath` (the analysis is what produces the copy).
+	 */
+	readonly keepMergeCopy?: boolean;
 }
 
 /** What the restore flow shows the user before any restore happens. */
@@ -176,6 +184,10 @@ export interface ValidatedBackup {
 	readonly droppedEntries: readonly DroppedArchiveEntry[];
 	/** The parsed manifest; null for a legacy zip. */
 	readonly manifest: BackupManifest | null;
+	/** The schema-upgraded snapshot copy the merge staging consumes (BR-8) —
+	 *  present only when the caller asked (`keepMergeCopy`); the caller owns
+	 *  its removal. */
+	readonly mergeCopyPath?: string;
 }
 
 // ─── Small helpers ───────────────────────────────────────────────────────────
@@ -479,7 +491,7 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 				detail: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath);
+		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.keepMergeCopy === true);
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
@@ -498,6 +510,7 @@ async function checkExtractedArchive(
 	uploadDir: string,
 	readRunningMigrationJournal: ReadRunningMigrationJournal,
 	currentDbPath: string | undefined,
+	keepMergeCopy: boolean,
 ): Promise<ValidatedBackup> {
 	// (2) shape — manifest or legacy data-dir zip.
 	const files = await walkFiles(extractionDir);
@@ -666,14 +679,18 @@ async function checkExtractedArchive(
 	// a refusal here (the copy cannot be upgraded) cleans the extraction
 	// dir like every other refusal via the caller's catch.
 	let mergeAnalysis: MergeAnalysis | undefined;
+	let mergeCopyPath: string | undefined;
 	if (currentDbPath !== undefined) {
-		mergeAnalysis = await analyseStagedBackupForMerge({
+		const analysed = await analyseStagedBackupForMerge({
 			extractionDir,
 			dbFile,
 			rootPrefix,
 			currentDbPath,
 			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
+			keepCopy: keepMergeCopy === true,
 		});
+		mergeAnalysis = analysed.analysis;
+		mergeCopyPath = analysed.copyPath ?? undefined;
 	}
 
 	return {
@@ -690,6 +707,7 @@ async function checkExtractedArchive(
 		rootPrefix,
 		droppedEntries,
 		manifest,
+		...(mergeCopyPath !== undefined ? { mergeCopyPath } : {}),
 	};
 }
 
