@@ -251,7 +251,7 @@ describe("ChatQuotaWarmingToggle", () => {
     const desktop = renderDesktop();
     fireEvent.click(desktop.getByRole("button"));
     await desktop.findByRole("switch", { name: "quota_chat_warming" });
-    expect(desktop.getByText("Warming can send a paid request. A cache hit isn’t guaranteed.")).toBeTruthy();
+    expect(desktop.getByText("Warming can repeat the last prompt as a paid request. A cache hit isn’t guaranteed.")).toBeTruthy();
   });
 
   test("a failed save reports honestly with the switch unmoved", async () => {

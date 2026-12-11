@@ -4707,7 +4707,7 @@
   "openrouter_cache_notify": "Warn before expiry",
   "openrouter_cache_notify_hint": "Notify in the open chat when the lifetime can be estimated. No warming, no extra requests.",
   "openrouter_warming_enabled": "Warm the cache",
-  "openrouter_warming_enabled_hint": "Warming can send a paid request. A cache hit isn’t guaranteed.",
+  "openrouter_warming_enabled_hint": "Warming can repeat the last prompt as a paid request. A cache hit isn’t guaranteed.",
   "openrouter_warming_limit_attempts": "Max warming requests (optional)",
   "openrouter_warming_invalid_attempts": "Enter a whole number from 1 to 99.",
   "openrouter_warming_limit_usd": "Spend limit (USD, optional)",

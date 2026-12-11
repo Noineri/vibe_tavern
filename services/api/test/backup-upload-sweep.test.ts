@@ -10,7 +10,7 @@
  * abandoned staging is actually emptied while foreign files survive.
  */
 import { describe, it, expect } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile, readdir, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,20 +23,6 @@ type SweepDeps = Parameters<typeof scheduleStagingSweep>[0];
  *  settles before it; the fire-and-forget boot-pass idiom. */
 async function tick(): Promise<void> {
 	await new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-/**
- * The wiring is fire-and-forget (it never awaits the sweep it starts), so a
- * real-FS case waits on the TERMINAL DISK STATE — bounded turns of the event
- * loop until the path is gone — never a bare sleep and never a fixed tick
- * count.
- */
-async function waitUntilGone(path: string): Promise<void> {
-	for (let attempt = 0; attempt < 200; attempt++) {
-		if (!(await stat(path).then(() => true, () => false))) return;
-		await tick();
-	}
-	throw new Error(`still present after 200 turns: ${path}`);
 }
 
 function recordingSweep(calls: string[]): SweepDeps["sweepStagedUploads"] {
@@ -110,10 +96,15 @@ describe("scheduleStagingSweep — the boot wiring (BR-4)", () => {
 		const foreignBytes = await readFile(foreignPath);
 		const dbBytes = await readFile(dbStandIn);
 
-		scheduleStagingSweep(baseDeps({ dataDir, sweepStagedUploads: sweepStagedUploads }));
-		// The abandoned upload is gone once the fire-and-forget sweep's own fs
-		// chain reached its terminal state; staging/ itself remains, empty.
-		await waitUntilGone(stagingDir);
+		// The wrapper stays fire-and-forget; observe completion at the existing
+		// injection seam without racing real FS work against event-loop ticks.
+		const finished = Promise.withResolvers<ReturnType<typeof sweepStagedUploads>>();
+		scheduleStagingSweep(baseDeps({ dataDir, sweepStagedUploads(dir) {
+			const sweep = sweepStagedUploads(dir);
+			finished.resolve(sweep);
+			return sweep;
+		} }));
+		expect(await finished.promise).toEqual({ removedUploadIds: [uploadId] });
 		expect(await readdir(join(dataDir, "backups", "staging"))).toEqual([]);
 		// Every foreign file survives byte-identical.
 		expect(await readFile(foreignPath)).toEqual(foreignBytes);

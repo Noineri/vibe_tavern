@@ -55,15 +55,20 @@ Treat the timer as an estimate for an observed entry, not a guarantee that the n
 For a matching estimate it shows one advisory per observed expiry in the open, visible RP chat during the final minute, even with Quota closed.
 The warning and its countdown do not send a request to OpenRouter.
 
-## Warming preference and quick OFF
+## Automatic warming
 
 **Warm the cache** is off by default.
-The **Spend limit (USD)** and **Max wait (minutes)** fields start at suggestions of `$0.10` and `30` minutes; they are not charges.
-Warming can extend a confirmed sliding entry near expiry with a paid request that does not create a chat message.
-If there is no next turn, that request does not save anything.
-The saved spend and time limits apply to the period after the last foreground reply: each warming request counts toward the same spend limit and does not restart the wait.
-The attempt-count limit also applies to that episode; its default is 3, including when a saved count is absent.
-An eligible visible chat dispatches warming near expiry under these limits when the required route and prefix evidence is available.
+Choose a specific route and set the required **Warming time limit** (initially 30 minutes).
+The **Spend limit** and **Max warming requests** are independent: leave either blank to remove that cap, or keep or edit the value already saved for the model.
+The time window starts when the ordinary reply finishes; a warm request never resets the original time window or its budgets.
+
+When Vibe Tavern can verify a cache entry whose expiry slides, warming can try to renew it shortly before the estimated deadline.
+On compatible pinned routes without a reliable sliding deadline, Vibe Tavern can replay the same prepared text request on the exact route with `max_tokens: 1`.
+The editable **Replay delay** defaults to **4 minutes 30 seconds** after the ordinary reply finishes, then starts again only after a compatible settled cache hit.
+The delay is not a cache lifetime: a first replay does not require a prior hit, and a new hit does not create a countdown on a route with unknown expiry.
+A miss, an unusable or missing receipt, a limit, or the end of the eligible visible chat stops the series; there is no automatic retry after a warm failure.
+Both kinds of warming can cost money without producing another chat message or changing the last reply in Quota.
+Neither a hit nor a saving is guaranteed.
 For BYOK, catalogue rates are an approximation used for the warming cost arithmetic.
 
 The switch in desktop Quota and the mobile Model sheet edits the same saved per-model preference as Provider Settings.

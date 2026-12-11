@@ -2390,7 +2390,7 @@ export default interface Resources {
     "openrouter_warming_delay_minutes": "Minutes",
     "openrouter_warming_delay_seconds": "Seconds",
     "openrouter_warming_enabled": "Warm the cache",
-    "openrouter_warming_enabled_hint": "Warming can send a paid request. A cache hit isn’t guaranteed.",
+    "openrouter_warming_enabled_hint": "Warming can repeat the last prompt as a paid request. A cache hit isn’t guaranteed.",
     "openrouter_warming_invalid_attempts": "Enter a whole number from 1 to 99.",
     "openrouter_warming_invalid_delay": "Set a delay above zero, with seconds from 0 to 59.",
     "openrouter_warming_invalid_minutes": "Enter a positive number of whole minutes.",
