@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isRecord, resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
+import { isRecord } from "@vibe-tavern/domain";
 import type { OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import type { OpenRouterPreparedReplay, ProviderExecutionInput } from "./provider-execution-types.js";
 
@@ -21,11 +21,11 @@ export function warmRequestSettings(request: Record<string, unknown>): Readonly<
   return settings;
 }
 
-export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: Record<string, unknown>, wire: OpenRouterPinWire): OpenRouterPreparedReplay | undefined {
+export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: Record<string, unknown>, wire: OpenRouterPinWire,
+  manualEcho?: OpenRouterPreparedReplay["manualEcho"]): OpenRouterPreparedReplay | undefined {
   const { profile, model } = input;
-  const preference = profile.openRouterModelPreferences?.[model];
   const keyRevision = "keyRevision" in profile && typeof profile.keyRevision === "string" ? profile.keyRevision : undefined;
-  if (!keyRevision || !preference?.warmingEnabled || !resolveOpenRouterWarmingLimits(preference)
+  if (!keyRevision
     || input.prefill || input.continuationFallback || input.tools || input.prompt.scriptInjections.length
     || !reusableWarmText(request, true)) return undefined;
   const messagesBytes = JSON.stringify(request.messages);
@@ -33,7 +33,7 @@ export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: 
   const identity = { providerProfileId: profile.id, keyRevision, model, routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
   // The metering dispatch binds this process-local candidate to the server-owned chat and branch.
   const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
-  return { ...identity, replayIdentity, messagesBytes, settings };
+  return { ...identity, replayIdentity, messagesBytes, settings, ...(manualEcho ? { manualEcho } : {}) };
 }
 
 export function serializeOpenRouterWarmRequest(candidate: { settings: Readonly<Record<string, unknown>>; messagesBytes: string }, wire: OpenRouterPinWire): string {

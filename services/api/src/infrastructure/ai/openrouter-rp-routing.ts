@@ -62,7 +62,7 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
   const meterDispatch = "openRouterDispatch" in input ? input.openRouterDispatch : undefined;
   const modelPreference = input.profile.openRouterModelPreferences?.[input.model];
   const preference = modelPreference?.cache;
-  const status = wire && (preference?.enabled || (meterDispatch && modelPreference?.warmingEnabled))
+  const status = wire && (preference?.enabled || meterDispatch)
     ? await getOpenRouterEndpointsMirror()?.getStatus(input.model) : undefined;
   const endpoint = status && !status.error && status.snapshot?.catalog.modelId === input.model
     ? status.snapshot.catalog.endpoints.find((row) => row.tag === wire?.provider.only[0]) : undefined;
@@ -149,9 +149,16 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
         }
       }
     }
-    if (meterDispatch && wire && request && !warmCandidate && policy.replayReadBenefit
-      && !(policy.kind === "explicit" && policy.sliding && cache?.cacheRequestTtl === "5m")) {
-      warmCandidate = prepareOpenRouterReplay(input, request, wire);
+    if (meterDispatch && wire && request && policy.replayReadBenefit) {
+      const manualEcho = receiptExpectation?.providerName && endpoint?.supportedParameters?.includes("max_tokens")
+        ? { provider: receiptExpectation.providerName, tagMayBeOmitted: receiptExpectation.providerTierUnambiguous === true } : undefined;
+      const explicitlySliding = policy.kind === "explicit" && policy.sliding && cache?.cacheRequestTtl === "5m";
+      const autoReplay = !explicitlySliding && modelPreference?.warmingEnabled === true && !!resolveOpenRouterWarmingLimits(modelPreference);
+      if (manualEcho || autoReplay) {
+        const replay = prepareOpenRouterReplay(input, request, wire, manualEcho);
+        if (replay && warmCandidate && "prefixIdentity" in warmCandidate) warmCandidate = { ...warmCandidate, manualReplay: replay };
+        else if (replay) warmCandidate = autoReplay ? replay : { ...replay, manualOnly: true };
+      }
     }
     const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;
     let sentAt = 0;

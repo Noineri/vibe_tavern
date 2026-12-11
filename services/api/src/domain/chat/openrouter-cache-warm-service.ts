@@ -20,6 +20,7 @@ import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenR
 import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
 import { decideOpenRouterReplay, isWarmCount, matchesPaidWarmEcho, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 import { boundedWarmCompletion, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
+import { matchingReplayForeground, OpenRouterManualCaptures } from "./openrouter-manual-replay.js";
 
 const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
 const LEASE_MS = 30_000;
@@ -124,7 +125,8 @@ const episodeModel = (episode: ActiveEpisode) => episode.lane === "replay" ? epi
 export class OpenRouterCacheWarmService {
   private readonly clock: WarmClock;
   private readonly episodes = new Map<string, ActiveEpisode>();
-  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
+  private readonly manualCaptures = new OpenRouterManualCaptures();
+  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
   private leaseGeneration = 0;
@@ -157,27 +159,46 @@ export class OpenRouterCacheWarmService {
       if (this.disposed || owner.kind !== "chat" || !("mode" in owner)) return;
       const { chatId } = owner;
       if (state === "started") {
+        this.manualCaptures.discard(chatId);
         this.foreground.set(chatId, { count: 0 });
         this.invalidate(chatId);
       } else {
         const turn = this.foreground.get(chatId);
         this.foreground.delete(chatId);
         const capture = state === "finished" ? turn?.capture : undefined;
+        const replay = capture && ("replayIdentity" in capture.candidate ? capture.candidate : capture.candidate.manualReplay);
+        if (capture && replay) {
+          const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
+          this.manualCaptures.keep(chatId, replay, row, capture.authority);
+        }
         if (capture && !("replayIdentity" in capture.candidate)) this.completed(chatId, { ...capture, candidate: capture.candidate });
         else {
           this.lineages.delete(chatId);
-          if (capture && "replayIdentity" in capture.candidate) this.completeReplay(chatId, { ...capture, candidate: capture.candidate });
+          if (capture && "replayIdentity" in capture.candidate && !capture.candidate.manualOnly && !turn?.autoRevoked) {
+            this.completeReplay(chatId, { ...capture, candidate: capture.candidate });
+          }
         }
       }
     });
   }
 
-  /** Only a visible lease requests authority reads; chats without warming incur no authority I/O. */
+  /** A lease or an eligible saved pin can request local authority reads; neither starts provider work. */
   prepareForegroundAuthority(chatId: string, branchId: string): Promise<void> | undefined {
     const turn = this.foreground.get(chatId);
     const authority = this.deps.authority;
-    if (!turn || !authority || ![...(this.leases.get(chatId)?.values() ?? [])].some((lease) => lease.branchId === branchId && lease.expiresAt > this.clock.now())) return undefined;
-    return authority(chatId).then((value) => { if (this.foreground.get(chatId) === turn) turn.authority = value; }, (error: unknown) => {
+    if (!turn || !authority) return undefined;
+    const leased = [...(this.leases.get(chatId)?.values() ?? [])].some((lease) => lease.branchId === branchId && lease.expiresAt > this.clock.now());
+    const snapshot = async () => {
+      if (!leased) {
+        const current = await this.deps.resolveCurrent({ chatId, branchId });
+        const profile = current?.profile;
+        if (!profile?.defaultModel || !profile.openRouterModelPreferences?.[profile.defaultModel]?.routeTag
+          || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat
+          || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return null;
+      }
+      return authority(chatId);
+    };
+    return snapshot().then((value) => { if (this.foreground.get(chatId) === turn) turn.authority = value; }, (error: unknown) => {
       log.tag("openrouter-warm").error("Failed to capture prompt authority: %s", error instanceof Error ? error.message : String(error));
       if (this.foreground.get(chatId) === turn) turn.authority = null;
     });
@@ -192,6 +213,22 @@ export class OpenRouterCacheWarmService {
     if (now >= flight.deadline) return undefined;
     const cancel = this.clock.schedule(Math.min(flight.deadline, now + REQUEST_MS), () => bound.resolve());
     return Promise.race([flight.wait, bound.promise]).finally(cancel);
+  }
+
+  /** Local read only; revalidate the active scope and snapshot before offering a capture. */
+  async getManualReplay(chatId: string, branchId: string) {
+    const captured = this.manualCaptures.get(chatId);
+    if (!captured || captured.foreground.branchId !== branchId || this.foreground.has(chatId)) return;
+    const { candidate, foreground, authority } = captured;
+    const currentAuthority = await this.deps.authority?.(chatId);
+    const current = await this.deps.resolveCurrent({ chatId, branchId });
+    if (this.manualCaptures.get(chatId) !== captured) return;
+    if (authority !== currentAuthority || !current || !this.matchesConnection(current.profile, foreground, candidate.model)
+      || current.profile.openRouterModelPreferences?.[candidate.model]?.routeTag !== candidate.routeTag) {
+      this.manualCaptures.discard(chatId);
+      return;
+    }
+    return captured;
   }
 
   /** Server-granted TTL; renewing another device's lease neither admits nor duplicates an attempt. */
@@ -239,13 +276,13 @@ export class OpenRouterCacheWarmService {
     for (const turn of this.foreground.values()) {
       const candidate = turn.capture?.candidate;
       if (candidate && "replayIdentity" in candidate && candidate.providerProfileId === profileId && candidate.model === model) {
-        turn.invalidated = true;
-        turn.capture = undefined;
+        turn.autoRevoked = true;
       }
     }
   }
 
   invalidateChat(chatId: string): void {
+    this.manualCaptures.discard(chatId);
     const turn = this.foreground.get(chatId);
     if (turn) { turn.invalidated = true; turn.capture = undefined; }
     this.lineages.delete(chatId);
@@ -268,6 +305,7 @@ export class OpenRouterCacheWarmService {
     this.detachCapture();
     this.detachSettlement();
     this.lineages.clear();
+    this.manualCaptures.clear();
     for (const chatId of this.episodes.keys()) this.invalidate(chatId);
     this.leases.clear();
     this.leaseUpdates.clear();
@@ -302,10 +340,7 @@ export class OpenRouterCacheWarmService {
   private completeReplay(chatId: string, capture: Capture<OpenRouterPreparedReplay>): void {
     const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
     const { candidate } = capture;
-    if (!row?.branchId || !row.generationId || !isOpenRouterMoney(row.cost) || !row.inputTokens || !row.provider
-      || row.pinMismatch === true || row.serviceTier !== candidate.serviceTier || (row.endpointTag !== null && row.endpointTag !== candidate.routeTag)
-      || row.providerProfileId !== candidate.providerProfileId || row.keyRevision !== candidate.keyRevision
-      || (this.deps.authority && !capture.authority)) return;
+    if (!matchingReplayForeground(candidate, row) || (this.deps.authority && !capture.authority)) return;
     const episode: ReplayEpisode = { lane: "replay", chatId, branchId: row.branchId, capture, foreground: row, foregroundCompletedAt: this.clock.now(),
       nextAt: 0, settled: "0", attempts: 0, attempted: false, leaseBound: true, controller: new AbortController() };
     if (this.leaseDeadline(episode) <= this.clock.now()) return;

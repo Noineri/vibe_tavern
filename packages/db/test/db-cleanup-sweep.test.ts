@@ -66,21 +66,25 @@ describe("closeAllDbs temp-dir sweep", () => {
 			return nowCalls === 1 ? realNow : realNow + 5_000;
 		});
 		const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+		const timerSpy = spyOn(globalThis, "setTimeout");
 		let warnCalls: string[] = [];
-		const startedAt = performance.now();
+		let delays: (number | undefined)[] = [];
 		try {
 			await closeAllDbs({ sweepSince: realNow - 60_000, sweepDeadlineMs: 50 });
 			warnCalls = warnSpy.mock.calls.map((args) => String(args[0] ?? ""));
+			delays = timerSpy.mock.calls.map((args) => args[1]);
 		} finally {
+			timerSpy.mockRestore();
 			nowSpy.mockRestore();
 			warnSpy.mockRestore();
 		}
-		const elapsedMs = performance.now() - startedAt;
 
 		expect(await exists(fresh)).toBe(true);
 		expect(warnCalls).toHaveLength(1);
 		expect(warnCalls[0]).toContain("sweep deadline hit");
-		expect(elapsedMs).toBeLessThan(2_500);
+		// Only the initial handle-release grace is allowed; actual wall time also
+		// includes disk and scheduler contention outside the sweep's control.
+		expect(delays).toEqual([700]);
 	});
 
 	afterAll(async () => {

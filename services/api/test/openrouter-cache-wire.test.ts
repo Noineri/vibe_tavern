@@ -379,12 +379,12 @@ test("Carbon Flex ignores a saved explicit marker while preserving reported usag
   expect(prepared.observations?.[0]?.cachePolicy).toBeUndefined();
 });
 
-test("prepares the same Carbon Flex text and thinking for a bounded replay without changing foreground wire", async () => {
+test.each([true, false])("prepares the same Carbon Flex text and thinking without changing foreground wire (auto %s)", async (warmingEnabled) => {
   const root = await mkdtemp(join(tmpdir(), "vt-replay-wire-"));
   const stores = await createStoreContainer(":memory:", root);
   const model = "google/gemini-4-carbon";
   const tag = "google-ai-studio/flex";
-  const options = { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } };
+  const options = { routeTag: tag, warmingEnabled, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } };
   const profile = await stores.providers.create({ name: "Replay", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: model, openRouterModelPreferences: { [model]: options } });
   setOpenRouterEndpointsMirror(new OpenRouterEndpointsMirror(root));
   const messages = [{ role: "system", content: "Resolved lore\nsecond line" }, { content: "A depth injection", role: "assistant" }, { role: "user", content: "Next" }];
@@ -393,7 +393,7 @@ test("prepares the same Carbon Flex text and thinking for a bounded replay witho
   const sent: string[] = [];
   const captured: (OpenRouterForegroundCandidate | undefined)[] = [];
   const transport = testFetch((url, init) => {
-    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: "Google AI Studio", service_tier: "flex", supports_implicit_caching: false, pricing: { prompt: "0.000002", input_cache_read: "0.0000001" } }] } });
+    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: "Google AI Studio", service_tier: "flex", supports_implicit_caching: false, supported_parameters: ["max_tokens"], pricing: { prompt: "0.000002", input_cache_read: "0.0000001" } }] } });
     sent.push(String(init?.body));
     return Response.json({ id: "generation", provider: "Google AI Studio", service_tier: "flex", usage: { prompt_tokens: 5000, cost: "0.001" } });
   });
@@ -407,6 +407,7 @@ test("prepares the same Carbon Flex text and thinking for a bounded replay witho
   expect(captured[0]).toMatchObject({ replayIdentity: expect.any(String), messagesBytes: JSON.stringify(messages), settings: { reasoning: body.reasoning }, providerProfileId: profile.id, keyRevision: profile.keyRevision, model, routeTag: tag, serviceTier: "flex" });
   const candidate = captured[0];
   if (!candidate || !("replayIdentity" in candidate)) throw new Error("Missing replay capture");
+  expect(candidate.manualOnly).toBe(warmingEnabled ? undefined : true);
   const replay = serializeOpenRouterWarmRequest(candidate, pin);
   expect(JSON.parse(replay)).toEqual({ ...pin, reasoning: body.reasoning, max_tokens: 1, stream: false, messages });
   expect(replay.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);

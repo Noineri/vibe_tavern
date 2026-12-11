@@ -8,6 +8,7 @@ import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
@@ -136,6 +137,53 @@ test.each(routes)("runs and settles one replay on $tag without inventing expiry"
     expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" } });
     await h.visibleThrough(280_000, 600_000);
     expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("keeps a local exact Carbon capture with auto OFF and no lease, then discards it on a chat edit", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  try {
+    await h.send();
+    const retained = await h.service.getManualReplay(chatId, branchId);
+    expect(retained?.candidate).toMatchObject({ model: routes[0].model, routeTag: routes[0].tag, serviceTier: "flex", messagesBytes: JSON.stringify(messages) });
+    expect(retained?.foreground).toMatchObject({ generationId: "foreground-1", cost: "0.01" });
+    expect(await h.service.getManualReplay(chatId, "other-branch")).toBeUndefined();
+    await h.clock.jump(300_000);
+    expect(h.warms).toEqual([]);
+    h.service.invalidateChat(chatId);
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+  } finally { h.service.dispose(); }
+});
+
+test("changing the saved route makes a retained prompt unavailable", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  try {
+    await h.send();
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeDefined();
+    await h.edit({ routeTag: null });
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+    expect(h.warms).toEqual([]);
+  } finally { h.service.dispose(); }
+});
+
+test("the capture buffer rejects mismatched receipts and evicts old prompts within its memory bounds", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false });
+  try {
+    await h.send();
+    const retained = await h.service.getManualReplay(chatId, branchId);
+    if (!retained) throw new Error("Expected a retained request");
+    const { candidate, foreground, authority } = retained;
+    const tooSmall = new OpenRouterManualCaptures(10, 4);
+    tooSmall.keep(chatId, candidate, foreground, authority);
+    expect(tooSmall.get(chatId)).toBeUndefined();
+    const buffer = new OpenRouterManualCaptures(1);
+    buffer.keep(chatId, candidate, { ...foreground, provider: "Google" }, authority);
+    expect(buffer.get(chatId)).toBeUndefined();
+    buffer.keep(chatId, candidate, foreground, authority);
+    expect(buffer.get(chatId)).toBeDefined();
+    buffer.keep("another-chat", candidate, { ...foreground, chatId: "another-chat" }, authority);
+    expect(buffer.get(chatId)).toBeUndefined();
+    expect(buffer.get("another-chat")).toBeDefined();
   } finally { h.service.dispose(); }
 });
 
