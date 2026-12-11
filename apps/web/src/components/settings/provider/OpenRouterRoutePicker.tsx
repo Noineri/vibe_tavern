@@ -184,7 +184,7 @@ export interface ProviderOpenRouterRouteControl {
   saving: boolean;
   saveError: string | null;
   selectRoute: (routeTag: string | null) => Promise<void>;
-  saveCachePreference: (patch: Partial<OpenRouterModelPreference>) => Promise<void>;
+  saveCachePreference: (patch: Partial<OpenRouterModelPreference>) => Promise<boolean>;
   /**
    * Flip the model's warming switch through the explicit warming-intent
    * endpoint (ORR-63) — never the generic preference patch. Shares the
@@ -229,9 +229,9 @@ export function useProviderOpenRouterRoute({
 
   const projectPreferencePatch = useCallback(async (patch: Partial<OpenRouterModelPreference>) => {
     const current = latestFormRef.current;
-    if (!current?.id || isDraft || !enabled) return;
+    if (!current?.id || isDraft || !enabled) return false;
     const targetModelId = current.model.trim();
-    if (!targetModelId) return;
+    if (!targetModelId) return false;
 
     const ticket = Symbol();
     ticketRef.current = ticket;
@@ -249,7 +249,7 @@ export function useProviderOpenRouterRoute({
 
     try {
       const saved = await routes.savePreference(patch, targetModelId);
-      if (ticketRef.current !== ticket) return;
+      if (ticketRef.current !== ticket) return false;
       if (saved) {
         setForm((prev) => {
           if (!prev || prev.id !== saved.id) return prev;
@@ -259,8 +259,9 @@ export function useProviderOpenRouterRoute({
         });
         latestOnSavedRef.current();
       }
+      return !!saved && latestFormRef.current?.id === current.id && latestFormRef.current.model.trim() === targetModelId;
     } catch (error) {
-      if (ticketRef.current !== ticket) return;
+      if (ticketRef.current !== ticket) return false;
       setForm((prev) => {
         if (!prev || prev.id !== current.id) return prev;
         const nextPrefs = cloneOpenRouterModelPreferences(prev.openRouterModelPreferences);
@@ -280,6 +281,7 @@ export function useProviderOpenRouterRoute({
         return next;
       });
       setSaveError(error instanceof Error ? error.message : t("openrouter_route_save_failed"));
+      return false;
     } finally {
       if (ticketRef.current === ticket) setSaving(false);
     }
@@ -289,9 +291,7 @@ export function useProviderOpenRouterRoute({
     await projectPreferencePatch({ routeTag });
   }, [projectPreferencePatch]);
 
-  const saveCachePreference = useCallback(async (patch: Partial<OpenRouterModelPreference>) => {
-    await projectPreferencePatch(patch);
-  }, [projectPreferencePatch]);
+  const saveCachePreference = projectPreferencePatch;
 
   const refreshIfEligible = useCallback(() => {
     if (routes.eligibility.eligible) void routes.refresh();

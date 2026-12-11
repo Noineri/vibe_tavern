@@ -1,16 +1,15 @@
-import { useEffect, useId, useState } from "react";
-import { OPENROUTER_WARMING_DEFAULT_ATTEMPTS, openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
+import { OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS, isOpenRouterWarmingAttemptCap, isOpenRouterWarmingDuration, isOpenRouterWarmingInterval, openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { formatChatQuotaCharge } from "../../../hooks/chat-quota-model.js";
 import { useT, type TFunc } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
 import { lblCls } from "../../../lib/field-tokens.js";
 import {
   WARMING_DEFAULT_LIMIT_MINUTES,
-  WARMING_DEFAULT_LIMIT_USD,
   formatWarmingUsdForLocale,
-  isValidWarmingLimitAttempts,
-  isValidWarmingLimitMinutes,
+  parseWholeWarmingNumber,
   parseLocalizedWarmingUsd,
+  warmingCapsForEditor,
 } from "../../../lib/openrouter-warming-limits.js";
 import type { OpenRouterModelRoutesState } from "../../../hooks/use-openrouter-model-routes.js";
 import { AnimatedDisclosure } from "../../shared/AnimatedDisclosure.js";
@@ -56,7 +55,7 @@ export interface OpenRouterCacheSectionProps {
   };
   saving?: boolean;
   saveError?: string | null;
-  onSaveCache: (patch: Partial<OpenRouterModelPreference>) => void | Promise<void>;
+  onSaveCache: (patch: Partial<OpenRouterModelPreference>) => void | Promise<void | boolean>;
   /**
    * Saves the warming switch through the explicit warming-intent endpoint
    * (ORR-63) — never the generic preference patch, so a stale editor cannot
@@ -101,6 +100,10 @@ export function OpenRouterCacheSection({
   const usdId = useId();
   const minutesId = useId();
   const attemptsId = useId();
+  const delayMinutesId = useId();
+  const delaySecondsId = useId();
+  const warmingSwitch = useRef<HTMLDivElement>(null);
+  const enabling = useRef(false);
 
   const policy = selectedEndpoint(routes)?.cachePolicy;
   const explicit = policy?.kind === "explicit" ? policy : null;
@@ -122,37 +125,47 @@ export function OpenRouterCacheSection({
     : ttl === "1h" ? explicit?.writePrice1h : explicit?.writePrice5m;
   const priceText = writePriceLine(writePrice, t) ?? t("openrouter_cache_write_price_unknown");
 
-  // ── Warming limits (ORR-64): drafts follow the saved preference, falling
-  // back to the presented $0.10 / 30-minute defaults. The USD draft accepts
-  // the locale's decimal separator and canonicalizes to the stored dot form.
-  const warmingEnabled = routes.preference?.warmingEnabled ?? false;
-  const savedUsd = routes.preference?.warmingLimitUsd ?? WARMING_DEFAULT_LIMIT_USD;
-  const savedMinutes = routes.preference?.warmingLimitMinutes ?? WARMING_DEFAULT_LIMIT_MINUTES;
-  const savedAttempts = routes.preference?.warmingLimitAttempts ?? OPENROUTER_WARMING_DEFAULT_ATTEMPTS;
-  const parsedMinutes = Number(savedMinutes);
-  const minutesNumber = Number.isSafeInteger(parsedMinutes) && parsedMinutes >= 1 ? parsedMinutes : 30;
-  const [usdText, setUsdText] = useState(() => formatWarmingUsdForLocale(savedUsd, locale));
-  const [usdTouched, setUsdTouched] = useState(false);
-  const [attemptsDraft, setAttemptsDraft] = useState(savedAttempts);
+  const preference = routes.preference;
+  const warmingEnabled = preference?.warmingEnabled ?? false;
+  const savedCaps = warmingCapsForEditor(preference);
+  const savedUsdText = formatWarmingUsdForLocale(savedCaps.usd ?? "", locale);
+  const savedMinutes = preference?.warmingLimitMinutes ?? WARMING_DEFAULT_LIMIT_MINUTES;
+  const savedInterval = preference?.warmingIntervalSeconds ?? OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS;
+  const savedDelayMinutes = Math.floor(savedInterval / 60);
+  const savedDelaySeconds = savedInterval % 60;
+  const [usdText, setUsdText] = useState(savedUsdText);
+  const [minutesText, setMinutesText] = useState(savedMinutes);
+  const [attemptsText, setAttemptsText] = useState(String(savedCaps.attempts ?? ""));
+  const [delayMinutesText, setDelayMinutesText] = useState(String(savedDelayMinutes));
+  const [delaySecondsText, setDelaySecondsText] = useState(String(savedDelaySeconds));
+  const model = routes.selectedModelId;
+  useEffect(() => setUsdText(savedUsdText), [savedUsdText, model]);
+  useEffect(() => setMinutesText(savedMinutes), [savedMinutes, model]);
+  useEffect(() => setAttemptsText(String(savedCaps.attempts ?? "")), [savedCaps.attempts, model]);
   useEffect(() => {
-    setUsdText(formatWarmingUsdForLocale(savedUsd, locale));
-    setUsdTouched(false);
-  }, [savedUsd, savedMinutes, locale, routes.selectedModelId]);
-  useEffect(() => { setAttemptsDraft(savedAttempts); }, [savedAttempts, routes.selectedModelId]);
-  const usdValid = parseLocalizedWarmingUsd(usdText) !== null;
-  const minutesValid = isValidWarmingLimitMinutes(savedMinutes);
-  const attemptsValid = isValidWarmingLimitAttempts(attemptsDraft);
-  const limitsValid = usdValid && minutesValid && attemptsValid;
-  // Turning OFF must always work — even with invalid drafts. Turning ON
-  // requires both limits valid, and commits an uncommitted USD draft first
-  // so the switch can never enable warming with no saved limits.
-  const warmingToggleDisabled = saving || onSaveWarming === undefined || (!warmingEnabled && !limitsValid);
+    setDelayMinutesText(String(savedDelayMinutes));
+    setDelaySecondsText(String(savedDelaySeconds));
+  }, [savedDelayMinutes, savedDelaySeconds, model]);
 
-  const commitUsdDraft = (): void => {
-    const canonical = parseLocalizedWarmingUsd(usdText);
-    if (canonical === null) return;
-    setUsdText(formatWarmingUsdForLocale(canonical, locale));
-    if (canonical !== savedUsd) onSaveCache({ warmingLimitUsd: canonical });
+  const usd = parseLocalizedWarmingUsd(usdText);
+  const attempts = attemptsText === "" ? null : parseWholeWarmingNumber(attemptsText);
+  const minutes = String(parseWholeWarmingNumber(minutesText));
+  const seconds = parseWholeWarmingNumber(delaySecondsText);
+  const interval = parseWholeWarmingNumber(delayMinutesText) * 60 + seconds;
+  const usdValid = usdText === "" || usd !== null;
+  const minutesValid = isOpenRouterWarmingDuration(minutes);
+  const attemptsValid = attempts === null || isOpenRouterWarmingAttemptCap(attempts);
+  const intervalValid = seconds <= 59 && isOpenRouterWarmingInterval(interval);
+  const limitsValid = usdValid && minutesValid && attemptsValid;
+  const routeReady = routes.pinState.kind === "pinned" && preference?.routeTag === routes.pinState.routeTag;
+  const warmingToggleDisabled = onSaveWarming === undefined || (!warmingEnabled && (saving || !routeReady || !limitsValid || !intervalValid));
+  const capsPatch = usdValid && attemptsValid && (usd !== savedCaps.usd || attempts !== savedCaps.attempts)
+    ? { warmingCaps: { usd, attempts } } : {};
+  const intervalPatch = intervalValid && interval !== savedInterval ? { warmingIntervalSeconds: interval } : {};
+  const commitDraft = (event: FocusEvent<HTMLInputElement>, patch: Partial<OpenRouterModelPreference>) => {
+    // Let ON commit the whole draft in one acknowledged write. OFF never waits for drafts.
+    if (warmingSwitch.current?.contains(event.relatedTarget) || !Object.keys(patch).length) return;
+    void onSaveCache(patch);
   };
 
   const handleWarmingToggle = (next: boolean): void => {
@@ -160,18 +173,23 @@ export function OpenRouterCacheSection({
       onSaveWarming?.(false);
       return;
     }
-    if (!limitsValid) return;
-    const canonicalUsd = parseLocalizedWarmingUsd(usdText);
-    if (canonicalUsd === null) return;
-    const canonicalMinutes = String(minutesNumber);
-    if (canonicalUsd === savedUsd && canonicalMinutes === savedMinutes && attemptsDraft === savedAttempts && routes.preference?.warmingLimitAttempts != null) {
+    if (warmingToggleDisabled || enabling.current) return;
+    const needsCanonical = !preference?.warmingCaps && preference?.warmingLimitUsd === undefined;
+    const patch = {
+      ...(needsCanonical ? { warmingCaps: { usd, attempts } } : capsPatch),
+      ...(minutes !== preference?.warmingLimitMinutes ? { warmingLimitMinutes: minutes } : {}),
+      ...intervalPatch,
+    };
+    if (!Object.keys(patch).length) {
       onSaveWarming?.(true);
       return;
     }
-    setUsdText(formatWarmingUsdForLocale(canonicalUsd, locale));
-    void Promise.resolve(
-      onSaveCache({ warmingLimitUsd: canonicalUsd, warmingLimitMinutes: canonicalMinutes, warmingLimitAttempts: attemptsDraft }),
-    ).then(() => onSaveWarming?.(true));
+    enabling.current = true;
+    void Promise.resolve().then(() => onSaveCache(patch)).then((saved) => {
+      if (saved !== false) onSaveWarming?.(true);
+    }, () => { /* The save boundary owns error presentation; never enable on rejection. */ }).finally(() => {
+      enabling.current = false;
+    });
   };
 
   return (
@@ -241,7 +259,7 @@ export function OpenRouterCacheSection({
         )}
 
         <div className="mb-3 rounded-lg border border-border2 bg-s2 px-4 py-3">
-          <div className="flex items-center gap-3">
+          <div ref={warmingSwitch} className="flex items-center gap-3">
             <Toggle
               checked={warmingEnabled}
               onChange={handleWarmingToggle}
@@ -256,7 +274,7 @@ export function OpenRouterCacheSection({
             </div>
           </div>
 
-          <div className="mt-3 space-y-3">
+          <div key={model ?? ""} className="mt-3 space-y-3">
             <div>
               <label className={lblCls} htmlFor={usdId}>{t("openrouter_warming_limit_usd")}</label>
               <TextInput
@@ -265,11 +283,8 @@ export function OpenRouterCacheSection({
                 inputMode="decimal"
                 autoComplete="off"
                 value={usdText}
-                onChange={(event) => {
-                  setUsdText(event.target.value);
-                  setUsdTouched(true);
-                }}
-                onBlur={commitUsdDraft}
+                onChange={(event) => setUsdText(event.target.value)}
+                onBlur={(event) => commitDraft(event, capsPatch)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") event.currentTarget.blur();
                 }}
@@ -277,7 +292,7 @@ export function OpenRouterCacheSection({
                 aria-label={t("openrouter_warming_limit_usd")}
                 aria-invalid={!usdValid}
               />
-              {usdTouched && !usdValid && (
+              {!usdValid && (
                 <p className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-danger">
                   {t("openrouter_warming_invalid_usd")}
                 </p>
@@ -287,24 +302,25 @@ export function OpenRouterCacheSection({
               <label className={lblCls} htmlFor={minutesId}>{t("openrouter_warming_limit_minutes")}</label>
               <NumberInput
                 id={minutesId}
-                value={minutesNumber}
+                value={Number(savedMinutes)}
                 min={1}
                 step={1}
                 hideControls
                 disabled={saving}
                 inputTestId="openrouter-warming-minutes-input"
-                aria-label={t("openrouter_warming_limit_minutes")}
-                onChange={(next) => {
-                  const canonical = String(next);
-                  if (canonical !== savedMinutes) onSaveCache({ warmingLimitMinutes: canonical });
-                }}
+                onChange={() => {}}
+                draftText={minutesText}
+                onDraftChange={setMinutesText}
+                onBlur={(event) => commitDraft(event, minutesValid && minutes !== preference?.warmingLimitMinutes ? { warmingLimitMinutes: minutes } : {})}
               />
+              {!minutesValid && <p className="mt-1.5 text-[calc(var(--ui-fs)-3px)] text-danger">{t("openrouter_warming_invalid_minutes")}</p>}
             </div>
             <div>
               <label className={lblCls} htmlFor={attemptsId}>{t("openrouter_warming_limit_attempts")}</label>
               <NumberInput
                 id={attemptsId}
-                value={attemptsDraft}
+                nullable
+                value={savedCaps.attempts}
                 min={1}
                 max={99}
                 step={1}
@@ -312,13 +328,33 @@ export function OpenRouterCacheSection({
                 disabled={saving}
                 inputTestId="openrouter-warming-attempts-input"
                 ariaLabel={t("openrouter_warming_limit_attempts")}
-                onChange={(next) => {
-                  setAttemptsDraft(next);
-                  if (isValidWarmingLimitAttempts(next) && next !== savedAttempts) onSaveCache({ warmingLimitAttempts: next });
-                }}
+                onChange={() => {}}
+                draftText={attemptsText}
+                onDraftChange={setAttemptsText}
+                onBlur={(event) => commitDraft(event, capsPatch)}
               />
               {!attemptsValid && <p className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-danger">{t("openrouter_warming_invalid_attempts")}</p>}
             </div>
+            <p className="font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">{t("openrouter_warming_optional_hint")}</p>
+            <fieldset>
+              <legend className={lblCls}>{t("openrouter_warming_delay")}</legend>
+              <div className="flex flex-wrap gap-3">
+                <div className="min-w-0 flex-1 basis-32">
+                  <label className={lblCls} htmlFor={delayMinutesId}>{t("openrouter_warming_delay_minutes")}</label>
+                  <NumberInput id={delayMinutesId} value={savedDelayMinutes} min={0} hideControls disabled={saving}
+                    inputTestId="openrouter-warming-delay-minutes" onChange={() => {}} draftText={delayMinutesText} onDraftChange={setDelayMinutesText}
+                    onBlur={(event) => commitDraft(event, intervalPatch)} />
+                </div>
+                <div className="min-w-0 flex-1 basis-32">
+                  <label className={lblCls} htmlFor={delaySecondsId}>{t("openrouter_warming_delay_seconds")}</label>
+                  <NumberInput id={delaySecondsId} value={savedDelaySeconds} min={0} max={59} hideControls disabled={saving}
+                    inputTestId="openrouter-warming-delay-seconds" onChange={() => {}} draftText={delaySecondsText} onDraftChange={setDelaySecondsText}
+                    onBlur={(event) => commitDraft(event, intervalPatch)} />
+                </div>
+              </div>
+              {!intervalValid && <p className="mt-1.5 text-[calc(var(--ui-fs)-3px)] text-danger">{t("openrouter_warming_invalid_delay")}</p>}
+              <p className="mt-1.5 text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">{t("openrouter_warming_delay_hint")}</p>
+            </fieldset>
             <p className="font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
               {t("openrouter_warming_window_hint")}
             </p>

@@ -22,6 +22,10 @@ interface NumberInputOptions {
   ariaLabel?: string;
   /** Fires after the blur commit; the event tells callers where focus is going (`relatedTarget`). */
   onBlur?: (event: React.FocusEvent<HTMLInputElement>) => void;
+  /** Observes raw edits before commit, for forms that validate or save several fields together. */
+  onDraftChange?: (text: string) => void;
+  /** Optional controlled text for a form that owns validation and the draft lifetime. */
+  draftText?: string;
   min?: number;
   max?: number;
   step?: number;
@@ -49,6 +53,8 @@ export function NumberInput({
   id,
   ariaLabel,
   onBlur,
+  onDraftChange,
+  draftText,
   min = -Infinity,
   max = Infinity,
   step = 1,
@@ -63,6 +69,7 @@ export function NumberInput({
   const { t } = useT();
   const savedText = value === null ? "" : String(value);
   const [internalVal, setInternalVal] = useState<string>(savedText);
+  const text = draftText ?? internalVal;
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -94,16 +101,16 @@ export function NumberInput({
   };
 
   const parseNullableDraft = () => {
-    if (!/^[+-]?\d+(?:\.\d+)?$/.test(internalVal)) return NaN;
-    const parsed = Number(internalVal);
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(text)) return NaN;
+    const parsed = Number(text);
     return Number.isFinite(parsed) && (!Number.isInteger(step) || Number.isSafeInteger(parsed)) ? parsed : NaN;
   };
 
   const handleBlur = (e: React.FocusEvent<HTMLInputElement>) => {
-    if (nullable && internalVal === "") {
+    if (nullable && text === "") {
       if (value !== null) onChange(null);
     } else {
-      let parsed = nullable ? parseNullableDraft() : parseFloat(internalVal);
+      let parsed = nullable ? parseNullableDraft() : parseFloat(text);
       if (isNaN(parsed) || (nullable && (parsed < min || parsed > max))) {
         setInternalVal(savedText);
       } else {
@@ -117,9 +124,8 @@ export function NumberInput({
 
   const adjustValue = (delta: number) => {
     if (disabled) return;
-    let current = nullable ? parseNullableDraft() : parseFloat(internalVal);
-    if (nullable && internalVal === "") current = NaN;
-    const blank = nullable && (internalVal === "" || (value === null && isNaN(current)));
+    let current = nullable ? parseNullableDraft() : parseFloat(text);
+    const blank = nullable && (text === "" || (value === null && isNaN(current)));
     if (blank && delta < 0) return;
     if (isNaN(current)) current = blank ? (Number.isFinite(min) ? min - delta : 0) : (value ?? 0);
     
@@ -128,6 +134,7 @@ export function NumberInput({
     const next = clampAndSnap(Math.round((current + delta) * factor) / factor);
     
     setInternalVal(String(next));
+    onDraftChange?.(String(next));
     onChange(next);
   };
 
@@ -158,7 +165,7 @@ export function NumberInput({
           type="button"
           aria-label={t("number_decrease")}
           tabIndex={-1}
-          disabled={disabled || (nullable && internalVal === "") || (value !== null && value <= min)}
+          disabled={disabled || (nullable && text === "") || (value !== null && value <= min)}
           onClick={() => adjustValue(-step)}
           className="flex h-full w-8 shrink-0 items-center justify-center text-t3 transition-[background-color,color,transform] duration-150 ease-out hover:bg-s3 hover:text-t1 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-30"
         >
@@ -178,10 +185,13 @@ export function NumberInput({
           hideControls ? "px-3 text-left" : "text-center",
           inputClassName
         )}
-        value={internalVal}
+        value={text}
         disabled={disabled}
         data-testid={inputTestId}
-        onChange={(e) => setInternalVal(e.target.value)}
+        onChange={(e) => {
+          setInternalVal(e.target.value);
+          onDraftChange?.(e.target.value);
+        }}
         onBlur={handleBlur}
         onKeyDown={handleKeyDown}
       />
@@ -190,7 +200,7 @@ export function NumberInput({
           type="button"
           aria-label={t("number_increase")}
           tabIndex={-1}
-          disabled={disabled || (value !== null && !(nullable && internalVal === "") && value >= max)}
+          disabled={disabled || (value !== null && !(nullable && text === "") && value >= max)}
           onClick={() => adjustValue(step)}
           className="flex h-full w-8 shrink-0 items-center justify-center text-t3 transition-[background-color,color,transform] duration-150 ease-out hover:bg-s3 hover:text-t1 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-30"
         >

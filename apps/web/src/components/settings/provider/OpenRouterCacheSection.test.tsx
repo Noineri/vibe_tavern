@@ -10,7 +10,7 @@
  * TTL. Toggles project narrow dirty patches through the same seam the route
  * picker uses (route → cache → warning saved per model, never a bulk rewrite).
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import type { ComponentProps } from "react";
 import type { OpenRouterEndpointsStatusDto } from "@vibe-tavern/api-contracts";
 import { testFetch } from "@vibe-tavern/test-fetch";
@@ -318,7 +318,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
   function renderWarming(
     routesOver: Partial<CacheRoutes> = {},
     handlers: {
-      onSaveCache?: (patch: Record<string, unknown>) => void;
+      onSaveCache?: (patch: Record<string, unknown>) => void | Promise<boolean>;
       onSaveWarming?: (enabled: boolean) => void;
     } = {},
   ) {
@@ -335,13 +335,15 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     return view;
   }
 
-  test("presents the warming toggle OFF with $0.10 and 30-minute defaults when nothing is saved", () => {
+  test("defaults to OFF, blank caps, 30 minutes and a 4:30 delay", () => {
     const view = renderWarming();
     const toggle = view.getByRole("switch", { name: en.openrouter_warming_enabled });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
-    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0.10");
+    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("");
     expect((view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement).value).toBe("30");
-    expect((view.getByTestId("openrouter-warming-attempts-input") as HTMLInputElement).value).toBe("3");
+    expect((view.getByTestId("openrouter-warming-attempts-input") as HTMLInputElement).value).toBe("");
+    expect((view.getByTestId("openrouter-warming-delay-minutes") as HTMLInputElement).value).toBe("4");
+    expect((view.getByTestId("openrouter-warming-delay-seconds") as HTMLInputElement).value).toBe("30");
     const section = view.getByTestId("openrouter-cache-section");
     expect(section.textContent).toContain(en.openrouter_warming_enabled_hint);
     expect(section.textContent).toContain(en.openrouter_warming_window_hint);
@@ -384,7 +386,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     fireEvent.change(usd(), { target: { value: "0,25" } });
     expect(view.queryByText(en.openrouter_warming_invalid_usd)).toBeNull();
     fireEvent.blur(usd());
-    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.25" }]);
+    expect(seen.cache).toEqual([{ warmingCaps: { usd: "0.25", attempts: null } }]);
   });
 
   test("sends the toggle through the warming intent, never the generic patch", async () => {
@@ -411,7 +413,42 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     fireEvent.change(usd, { target: { value: "0,50" } });
     fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
     await waitFor(() => expect(seen.warming).toEqual([true]));
-    expect(seen.cache).toEqual([{ warmingLimitUsd: "0.50", warmingLimitMinutes: "30", warmingLimitAttempts: 3 }]);
+    expect(seen.cache).toEqual([{ warmingCaps: { usd: "0.50", attempts: null }, warmingLimitMinutes: "30" }]);
+  });
+
+  test("a failed limits save never issues an ON intent", async () => {
+    const pending = Promise.withResolvers<boolean>();
+    const warming = mock();
+    const save = mock(() => pending.promise);
+    const view = renderWarming({}, { onSaveCache: save, onSaveWarming: warming });
+    fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(warming).not.toHaveBeenCalled();
+    pending.resolve(false);
+    await pending.promise;
+    expect(warming).not.toHaveBeenCalled();
+  });
+
+  test.each([[
+    "usd", { usd: null, attempts: 7 },
+  ], [
+    "attempts", { usd: "0.10", attempts: null },
+  ]] as const)("clearing %s preserves the other legacy cap", (field, warmingCaps) => {
+    const save = mock();
+    const view = renderWarming({ preference: { routeTag: "anthropic", warmingLimitUsd: "0.10", warmingLimitMinutes: "30", warmingLimitAttempts: 7 } }, { onSaveCache: save });
+    const input = view.getByTestId(`openrouter-warming-${field}-input`);
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.blur(input);
+    expect(save.mock.calls).toEqual([[{ warmingCaps }]]);
+  });
+
+  test("saves delay independently of caps and duration", () => {
+    const save = mock();
+    const view = renderWarming({}, { onSaveCache: save });
+    const input = view.getByTestId("openrouter-warming-delay-minutes");
+    fireEvent.change(input, { target: { value: "7" } });
+    fireEvent.blur(input);
+    expect(save.mock.calls).toEqual([[{ warmingIntervalSeconds: 450 }]]);
   });
 
   test("turning OFF always saves through the intent, even with invalid limits", () => {
@@ -449,7 +486,7 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
     const view = render(
       <LocaleProvider initialLocale="ru">
         <OpenRouterCacheSection
-          routes={makeCacheRoutes({ preference: { routeTag: "anthropic" } })}
+          routes={makeCacheRoutes({ preference: { routeTag: "anthropic", warmingLimitUsd: "0.10" } })}
           onSaveCache={() => {}}
           onSaveWarming={() => {}}
         />
@@ -791,9 +828,9 @@ describe("ProviderModal cache seam (network boundary)", () => {
     fireEvent.click(view.getByText(en.openrouter_cache_title));
     await waitFor(() => view.getByTestId("openrouter-cache-section"));
 
-    // Presented defaults: OFF with $0.10 and 30 minutes.
+    // Presented defaults: OFF with no optional caps and 30 minutes.
     expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked")).toBe("false");
-    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("0.10");
+    expect((view.getByTestId("openrouter-warming-usd-input") as HTMLInputElement).value).toBe("");
     expect((view.getByTestId("openrouter-warming-minutes-input") as HTMLInputElement).value).toBe("30");
 
     // A comma decimal canonicalizes to the stored dot form through the generic seam.
@@ -805,18 +842,19 @@ describe("ProviderModal cache seam (network boundary)", () => {
       openRouterModelPreferences: {
         "google/gemini-2.5-pro": {
           routeTag: "google-ai-studio",
-          warmingLimitUsd: "0.25",
+          warmingCaps: { usd: "0.25", attempts: null },
         },
       },
     });
 
     // The toggle itself never rides the generic patch — it uses the intent endpoint.
+    await waitFor(() => expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(view.getByRole("switch", { name: en.openrouter_warming_enabled }));
     await waitFor(() => expect(intentCalls).toHaveLength(1));
     expect(intentCalls[0]).toEqual({ model: "google/gemini-2.5-pro", warmingEnabled: true });
     expect(patchCalls).toHaveLength(2);
     expect(patchCalls[1]).toEqual({ openRouterModelPreferences: { "google/gemini-2.5-pro": {
-      routeTag: "google-ai-studio", warmingLimitUsd: "0.25", warmingLimitMinutes: "30", warmingLimitAttempts: 3,
+      routeTag: "google-ai-studio", warmingCaps: { usd: "0.25", attempts: null }, warmingLimitMinutes: "30",
     } } });
     await waitFor(() => expect(
       view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked"),
