@@ -88,11 +88,17 @@ export class BackupAdapter implements BackupRuntimeApi {
     };
 
     validateBackupUpload = async (input: BackupValidateInput): Promise<BackupValidated> => {
+        const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
         return await validateStagedBackup({
             archivePath: stagedUploadArchivePath(this.deps.dataDir, input.uploadId),
             stagingRoot: backupStagingRoot(this.deps.dataDir),
             dataDir: this.deps.dataDir,
             readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+            // BR-7: the merge analysis compares the staged snapshot against THIS
+            // install — the same runtime-seam db path, never a recomputed
+            // default (the validator itself still never opens the live DB; the
+            // analysis module opens it read-only).
+            currentDbPath: dbPath,
         });
     };
 

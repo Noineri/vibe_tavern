@@ -62,12 +62,14 @@ export type BackupUploadCompleteInput = BackupUploadCompleteRequest & {
  * The validated staged backup (BR-5): the preview the restore flow shows —
  * VT version and date (null for a legacy data-dir zip, which carries no
  * manifest), counts per ROOT_ENTITIES root table, `secretsIncluded`,
- * `tracesIncluded`, and the dropped-entries list the exclusion rule reports —
- * ALIASED from the validator's own export (one source per shape). The value
- * also carries the server-side staging facts (`extractionDir`, `dbFile`,
- * `rootPrefix`, the parsed `manifest`) BR-6's swap reads; the WIRE response
- * exposes only the preview fields and the dropped list — the staging paths
- * stay server-side, exactly as the upload start keeps its paths off the wire.
+ * `tracesIncluded`, the dropped-entries list the exclusion rule reports, and
+ * (BR-7 — the adapter always supplies the runtime-seam db path) the merge
+ * analysis's per-root new/identical/conflict counts — ALIASED from the
+ * validator's own export (one source per shape). The value also carries the
+ * server-side staging facts (`extractionDir`, `dbFile`, `rootPrefix`, the
+ * parsed `manifest`) BR-6's swap reads; the WIRE response exposes only the
+ * preview fields and the dropped list — the staging paths stay server-side,
+ * exactly as the upload start keeps its paths off the wire.
  */
 export type BackupValidated = ValidatedBackup;
 
@@ -124,19 +126,27 @@ export interface BackupRuntimeApi {
   /**
    * Validate one completed staged upload: extract, check in the wave's order
    * (safe unzip → manifest-or-legacy shape → exclusion drop → checksums →
-   * `PRAGMA integrity_check` → schema-version comparison), and return the
-   * preview or refuse. The adapter supplies the running install's migration
-   * journal through the stores seam (routes never run SQL; the validator
-   * never opens the live DB). A newer schema or formatVersion is refused as
-   * needing a newer Vibe Tavern.
+   * `PRAGMA integrity_check` → schema-version comparison → BR-7's merge
+   * analysis), and return the preview or refuse. The adapter supplies the
+   * running install's migration journal through the stores seam (routes
+   * never run SQL; the validator never opens the live DB) and the runtime
+   * db path the merge analysis reads the current install through (opened
+   * read-only there). A newer schema or formatVersion is refused as needing
+   * a newer Vibe Tavern.
+   *
+   * The preview carries the merge analysis (BR-7): per ROOT_ENTITIES root,
+   * how many backup entities are new (only in the backup), identical (on
+   * both sides with no differing row) and in conflict (on both sides with
+   * at least one differing row). Never-analysed roots — the traces family,
+   * the `assets` pseudo-root — carry zeros: the current install wins there.
    *
    * Stable refusal reasons in `details.reason` (BR-10's i18n keys):
    * `invalid_staging_path`, `unknown_upload`, `unsafe_entry`,
    * `duplicate_entry`, `corrupt_archive`, `invalid_manifest`,
    * `newer_format_version`, `not_a_backup`, `unlisted_entry`,
    * `missing_entry`, `checksum_mismatch`, `db_missing`, `corrupt_db`,
-   * `schema_newer`.
-   * the user updates Vibe Tavern).
+   * `schema_newer`, `db_upgrade_failed` (the backup's database cannot be
+   * brought to this VT's shape).
    */
   validateBackupUpload: (input: BackupValidateInput) => Promise<BackupValidated>;
   /**

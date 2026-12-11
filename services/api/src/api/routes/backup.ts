@@ -90,16 +90,19 @@ export const RESTORE_EXIT_GRACE_MS = 1_500;
  * a named 400. Validation runs the wave's checks IN FULL before anything
  * else happens to the archive and answers 200 with the preview as JSON —
  * VT version and date (null for a legacy data-dir zip), counts per entity,
- * `secretsIncluded`, `tracesIncluded`, and the dropped-entries list the
- * exclusion rule reports. The server-side staging facts (the extraction
- * directory, the DB file, the legacy root, the parsed manifest) stay OFF the
- * wire — they are BR-6's to read from the staged tree, not the client's.
- * Every refusal — a hostile body id (the validator's staging-layout guard),
- * an unknown upload, a traversal or duplicate entry, a corrupt or newer
- * archive or database — surfaces as its named `DomainError` through the
- * shared error mapping, with the stable reason codes documented on the
- * contract slice's validate operation (BR-10's i18n keys). No-store here too:
- * a preview of an archive that may hold API keys is no cache content.
+ * the merge analysis's per-root new/identical/conflict counts (BR-7: how
+ * many backup entities are new, identical and in conflict against THIS
+ * install), `secretsIncluded`, `tracesIncluded`, and the dropped-entries
+ * list the exclusion rule reports. The server-side staging facts (the
+ * extraction directory, the DB file, the legacy root, the parsed manifest)
+ * stay OFF the wire — they are BR-6's to read from the staged tree, not the
+ * client's. Every refusal — a hostile body id (the validator's
+ * staging-layout guard), an unknown upload, a traversal or duplicate entry,
+ * a corrupt, newer or unupgradable database — surfaces as its named
+ * `DomainError` through the shared error mapping, with the stable reason
+ * codes documented on the contract slice's validate operation (BR-10's i18n
+ * keys). No-store here too: a preview of an archive that may hold API keys
+ * is no cache content.
  *
  * POST /api/backup/restore (BR-6, wave 4): stage one VALIDATED upload for the
  * replace-restore swap — the body is `{ uploadId, mode }` and the schema's
@@ -228,6 +231,10 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
           vtVersion: validated.preview.vtVersion,
           createdAt: validated.preview.createdAt,
           entityCounts: validated.preview.entityCounts,
+          // BR-7: the merge analysis rides the same preview — per root entity,
+          // how many backup entities are new / identical / in conflict against
+          // the current install. Never-analysed roots carry zeros.
+          mergeAnalysis: validated.preview.mergeAnalysis,
           secretsIncluded: validated.preview.secretsIncluded,
           tracesIncluded: validated.preview.tracesIncluded,
           droppedEntries: validated.droppedEntries,

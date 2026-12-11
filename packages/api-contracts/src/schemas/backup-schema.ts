@@ -84,7 +84,8 @@ export type BackupUploadCompleteRequest = z.infer<typeof backupUploadCompleteReq
  *
  * The RESULT is the restore preview — VT version and date (null for a legacy
  * data-dir zip, which carries no manifest), counts per ROOT_ENTITIES root
- * table, `secretsIncluded`, `tracesIncluded`, and the dropped-entries list
+ * table, the merge analysis's per-root new/identical/conflict counts (BR-7),
+ * `secretsIncluded`, `tracesIncluded`, and the dropped-entries list
  * the exclusion rule reports. Every refusal is a `DomainError` whose
  * `details.reason` is one of the stable codes documented on the contract
  * slice's validate operation (BR-10's i18n keys).

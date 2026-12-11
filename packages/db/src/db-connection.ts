@@ -34,7 +34,10 @@ export type AppDb = ReturnType<typeof drizzle<typeof schema>>;
 // barrel and the test preloads are untouched.
 import { openedDatabases } from './db-test-sweep.js';
 
-export { closeAllDbs } from './db-test-sweep.js';
+// openedDatabases rides along: a production caller that closes its OWN
+// createDb handle (the backup merge analysis' temp copy is the first) must
+// deregister it, or every later closeAllDbs warns on the already-closed one.
+export { closeAllDbs, openedDatabases } from './db-test-sweep.js';
 
 /**
  * A drizzle transaction client (the `tx` passed to `db.transaction(cb)`'s

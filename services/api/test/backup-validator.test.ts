@@ -381,6 +381,23 @@ describe("green path — a service-built manifest archive", () => {
 		const result = await validate(join(greenUploadDir, STAGED_ARCHIVE_NAME));
 		expect(result.manifest?.lastMigrationCreatedAt).toBe(runningLastMigrationCreatedAt);
 	});
+
+	it("a second validation re-extracts into a clean dir — no residue survives between passes", async () => {
+		// The replace-restore staging re-validates the SAME upload into the SAME
+		// extraction dir, so a validation must see exactly the archive's
+		// entries: whatever an earlier pass left in the tree (a planted file
+		// here; in production, files the merge analysis's storage passes moved
+		// or wrote inside the staged data root) must not survive as an
+		// unlisted_entry refusal of an archive the producer itself built.
+		const result = await validate(join(greenUploadDir, STAGED_ARCHIVE_NAME));
+		expectSeededCounts(result.preview.entityCounts);
+		await writeFile(join(greenUploadDir, "extracted", "characters", "planted.json"), '{"planted":true}', "utf-8");
+		expect(await exists(join(greenUploadDir, "extracted", "characters", "planted.json"))).toBe(true);
+
+		const second = await validate(join(greenUploadDir, STAGED_ARCHIVE_NAME));
+		expectSeededCounts(second.preview.entityCounts);
+		expect(await exists(join(greenUploadDir, "extracted", "characters", "planted.json"))).toBe(false);
+	});
 });
 
 describe("the db-only manifest kind", () => {

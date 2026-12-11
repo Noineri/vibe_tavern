@@ -225,7 +225,7 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		expectNoStore(res);
 		const preview = (await res.json()) as Record<string, unknown>;
 		expect(Object.keys(preview).sort()).toEqual(
-			["createdAt", "droppedEntries", "entityCounts", "secretsIncluded", "tracesIncluded", "vtVersion"],
+			["createdAt", "droppedEntries", "entityCounts", "mergeAnalysis", "secretsIncluded", "tracesIncluded", "vtVersion"],
 		);
 		expect(preview.vtVersion).toBe(getCurrentVersion());
 		expect(typeof preview.createdAt).toBe("string");
@@ -234,6 +234,11 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		const counts = preview.entityCounts as Record<string, number>;
 		expect(counts.provider_profiles).toBe(1);
 		expect(counts.characters).toBe(0);
+		// BR-7: the merge analysis rides the same preview. A backup of THIS
+		// install against THIS install is all identical, zero conflicts.
+		const merge = preview.mergeAnalysis as Record<string, { new: number; identical: number; conflict: number }>;
+		expect(merge.provider_profiles).toEqual({ new: 0, identical: 1, conflict: 0 });
+		expect(merge.characters).toEqual({ new: 0, identical: 0, conflict: 0 });
 		const dropped = preview.droppedEntries as ReadonlyArray<{ path: string; reason: string }>;
 		expect(dropped.map((entry) => entry.path)).toContain("manifest.json");
 	});
@@ -259,6 +264,11 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		expect(preview.tracesIncluded).toBe(true);
 		const counts = preview.entityCounts as Record<string, number>;
 		expect(counts.provider_profiles).toBe(1);
+		// A legacy zip claims nothing about secrets, so the may-contain
+		// direction rules the analysis: the keys-off snapshot's nulled key IS a
+		// difference against the live install's key — the honest conflict.
+		const merge = preview.mergeAnalysis as Record<string, { new: number; identical: number; conflict: number }>;
+		expect(merge.provider_profiles).toEqual({ new: 0, identical: 0, conflict: 1 });
 		const dropped = preview.droppedEntries as unknown[];
 		expect(dropped).toEqual([]);
 	});

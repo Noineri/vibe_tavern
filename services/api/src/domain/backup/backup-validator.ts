@@ -64,12 +64,22 @@
  *      oldest cases and are accepted — the plan refuses only a NEWER
  *      schema. The running reader is consulted only when the backup
  *      carries a journal version to compare.
+ *   7. BR-7 merge analysis (only when the caller supplies `currentDbPath`):
+ *      the staged snapshot is brought to the current shape on its own temp
+ *      copy — `createDb` migrations plus the two storage passes with the
+ *      staged data root as their `dataDir` — and compared against the
+ *      current database, opened read-only by the analysis module; the
+ *      per-root new/identical/conflict counts ride the preview. The
+ *      extracted DB file itself is never opened here either way.
  *
  * The preview: VT version of the backup, date, counts per entity (one count
  * per ROOT_ENTITIES root — the one entity list; a missing table counts 0),
- * `secretsIncluded`, `tracesIncluded`. A legacy zip carries no manifest, so
- * its version and date are unknown (null) and its flags are the may-contain
- * direction (true): the old DB holds whatever the producing install held.
+ * `secretsIncluded`, `tracesIncluded`, and (BR-7, when the caller supplies
+ * the current DB path) the merge analysis's per-root
+ * new/identical/conflict counts over the same entity list. A legacy zip
+ * carries no manifest, so its version and date are unknown (null) and its
+ * flags are the may-contain direction (true): the old DB holds whatever the
+ * producing install held.
  *
  * After a SUCCESSFUL validation the extracted set stays staged for the
  * restore step (BR-6 reads `extractionDir`); after ANY refusal the
@@ -81,7 +91,9 @@
  * `invalid_staging_path`, `unknown_upload`, `unsafe_entry`,
  * `duplicate_entry`, `corrupt_archive`, `invalid_manifest`,
  * `newer_format_version`, `not_a_backup`, `unlisted_entry`, `missing_entry`,
- * `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`.
+ * `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`,
+ * `db_upgrade_failed` (BR-7: the merge analysis's copy could not be brought
+ * to this VT's shape).
  */
 
 import { Database } from "bun:sqlite";
@@ -90,6 +102,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../../server/archive-extract.js";
 import { DomainError, unprocessable, validation } from "../../shared/errors.js";
 import { ROOT_ENTITIES } from "./backup-inventory.js";
+import { analyseStagedBackupForMerge, type MergeAnalysis } from "./backup-merge-analysis.js";
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestSkippedEntry } from "./backup-manifest.js";
@@ -114,6 +127,15 @@ export interface ValidateStagedBackupInput {
 	readonly dataDir: string;
 	/** The running install's journal reader (the adapter's seam). */
 	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	/**
+	 * The current install's DB file path (the ONE runtime seam — never
+	 * recomputed here). PRESENT → the merge analysis (BR-7) runs after every
+	 * check and the preview carries its per-root new/identical/conflict
+	 * counts; the current database is only ever read by the analysis module,
+	 * opened read-only there. ABSENT → no analysis runs (the replace-restore
+	 * staging and recovery staging re-validate without paying for it).
+	 */
+	readonly currentDbPath?: string;
 }
 
 /** What the restore flow shows the user before any restore happens. */
@@ -126,6 +148,13 @@ export interface BackupPreview {
 	readonly entityCounts: Readonly<Record<string, number>>;
 	readonly secretsIncluded: boolean;
 	readonly tracesIncluded: boolean;
+	/**
+	 * BR-7: the merge analysis's per-root new/identical/conflict counts —
+	 * present only when the caller supplied `currentDbPath`. Never-analysed
+	 * roots (the traces family, the `assets` pseudo-root) carry zeros so the
+	 * analysis covers the ONE entity list.
+	 */
+	readonly mergeAnalysis?: MergeAnalysis;
 }
 
 /** One extracted entry the exclusion list removed, with that exclusion's reason. */
@@ -419,6 +448,13 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 
 	const extractionDir = join(uploadDir, "extracted");
 	try {
+		// Each validation sees exactly the archive's entries: any earlier
+		// validation's extraction is removed first, so re-extracting into the
+		// same upload dir (the replace-restore staging re-validates the SAME
+		// upload, and BR-7's analysis runs the storage passes against the
+		// staged tree) can never read residue the archive does not carry as
+		// an unlisted entry. A refusal below removes the dir again anyway.
+		await rm(extractionDir, { recursive: true, force: true });
 		await mkdir(extractionDir, { recursive: true });
 		try {
 			await extractArchive(archiveResolved, extractionDir);
@@ -443,7 +479,7 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 				detail: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal);
+		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath);
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
@@ -454,11 +490,14 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 
 /** Checks 2–6 over the extracted tree (check 1, safe unzip, already passed).
  *  `uploadDir` hosts the DB inspection copy — a `.tmp-` sibling of the
- *  extraction dir, never a member of the extracted set. */
+ *  extraction dir, never a member of the extracted set. With `currentDbPath`
+ *  the merge analysis (BR-7) runs after every check and its counts ride the
+ *  preview; its refusals clean the extraction dir like every other refusal. */
 async function checkExtractedArchive(
 	extractionDir: string,
 	uploadDir: string,
 	readRunningMigrationJournal: ReadRunningMigrationJournal,
+	currentDbPath: string | undefined,
 ): Promise<ValidatedBackup> {
 	// (2) shape — manifest or legacy data-dir zip.
 	const files = await walkFiles(extractionDir);
@@ -620,6 +659,23 @@ async function checkExtractedArchive(
 		await rm(`${inspectionDbPath}-shm`, { force: true });
 	}
 
+	// (7) BR-7: the merge analysis — the staged snapshot is brought to the
+	// current shape on its own temp copy (migrations + the two storage
+	// passes against the staged data root) and compared against the current
+	// database read-only. The extracted DB file itself is never opened, and
+	// a refusal here (the copy cannot be upgraded) cleans the extraction
+	// dir like every other refusal via the caller's catch.
+	let mergeAnalysis: MergeAnalysis | undefined;
+	if (currentDbPath !== undefined) {
+		mergeAnalysis = await analyseStagedBackupForMerge({
+			extractionDir,
+			dbFile,
+			rootPrefix,
+			currentDbPath,
+			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
+		});
+	}
+
 	return {
 		preview: {
 			vtVersion: manifest === null ? null : manifest.vtVersion,
@@ -627,6 +683,7 @@ async function checkExtractedArchive(
 			entityCounts,
 			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
 			tracesIncluded: manifest === null ? true : manifest.tracesIncluded,
+			mergeAnalysis,
 		},
 		extractionDir,
 		dbFile,
