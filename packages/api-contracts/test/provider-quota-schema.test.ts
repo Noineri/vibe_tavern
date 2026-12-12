@@ -159,6 +159,20 @@ describe("providerQuotaSnapshotSchema round-trip", () => {
     expect(OPENROUTER_SNAPSHOT.windows[0].resetsAt).toBeNull();
   });
 
+  test("account balance round-trips independently of key facts and preserves high precision", () => {
+    for (const balance of [
+      { state: "fresh", availableUsd: "0", observedAt: OPENROUTER_KEY_SNAPSHOT.observedAt },
+      { state: "stale", availableUsd: "0.000000000000000001", observedAt: "2026-08-07T09:00:00.000Z" },
+      { state: "unavailable" },
+    ] as const) {
+      const snapshot = { ...OPENROUTER_KEY_SNAPSHOT, openRouterAccountBalance: balance };
+      expect(providerQuotaSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+      expect(providerQuotaSnapshotSchema.safeParse({ ...snapshot, capabilityId: "zai" }).success).toBe(false);
+    }
+    const invalid = { ...OPENROUTER_KEY_SNAPSHOT, openRouterAccountBalance: { state: "unavailable", availableUsd: "0" } };
+    expect(providerQuotaSnapshotSchema.safeParse(invalid).success).toBe(false);
+  });
+
   test("OpenRouter v2 snapshot preserves high-precision key remainder, zero, unlimited, exempt, and unknown states", () => {
     expect(providerQuotaSnapshotSchema.parse(OPENROUTER_KEY_SNAPSHOT)).toEqual(OPENROUTER_KEY_SNAPSHOT);
 
