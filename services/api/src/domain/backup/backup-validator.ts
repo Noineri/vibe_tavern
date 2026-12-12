@@ -25,22 +25,41 @@
  *      segments outright, and every checksum read re-derives the target
  *      through `resolveEntryPath` (the ONE path-safety check) — a crafted
  *      manifest can never point a read outside the extraction dir.
- *   3. exclusion drop — every extracted entry the ONE inventory list names
+ *   3. legacy WAL reconciliation (RV-5a, legacy zips only) — a legacy zip of
+ *      a RUNNING install carries the database together with its `-wal`
+ *      sidecar, and the install's last committed transactions may live only
+ *      in the log. Before exclusion and validation, the log is folded into
+ *      the database ON AN ISOLATED COPY (`.tmp-`-named inside the upload
+ *      dir, SQLite itself checkpoints it, `PRAGMA integrity_check` must
+ *      answer ok) and the copy replaces the extracted DB — so the preview,
+ *      the merge analysis and the replace swap all read the same committed
+ *      data over the one extracted file. The folding never refuses: a log
+ *      that cannot be folded in (no committed frame, a pair whose page
+ *      sizes disagree — the one detectable foreign-log signal, any fold
+ *      failure) leaves the extracted DB exactly as the archive carried it,
+ *      and the sidecar's dropped-entry report says folded, or warns that
+ *      the last changes may be missing (owner, 2026-12-12: the user is
+ *      never blocked from trying to repair an install). A manifest archive
+ *      carries no live sidecar — its `VACUUM INTO` snapshot supersedes any
+ *      stray `-wal` — so reconciliation runs only for the legacy shape.
+ *   4. exclusion drop — every extracted entry the ONE inventory list names
  *      (`isExcludedDataDirPath`) is removed from the extracted set right
- *      after shape detection and reported with the exclusion's reason.
+ *      after the reconciliation and reported with the exclusion's reason.
  *      Matching folds letter case where the filesystem does (Windows, macOS):
  *      an archive entry named `Local-Provider-Auth` lands ON the install's
  *      `local-provider-auth` there, so it must drop the same way. The DB
  *      snapshot itself is the one exemption (the create side packs it
  *      outside the walk, the same way). This is the read side of the vault
  *      rule: `local-provider-auth/` is install-local — it never reaches the
- *      destination, whatever the API-key checkbox says.
- *   4. checksums — every manifest entry's size and SHA-256 must equal the
+ *      destination, whatever the API-key checkbox says. The folded (or
+ *      lost-log) `-wal` sidecar's ordinary exclusion reason is replaced by
+ *      the reconciliation's report.
+ *   5. checksums — every manifest entry's size and SHA-256 must equal the
  *      extracted file's, and every remaining extracted file must be listed
  *      (an archive that carries content its manifest does not own would
  *      restore more than the preview shows). Dropped entries are not
  *      checksummed — they are not being restored.
- *   5. the DB — inspected READ-ONLY, without opening the extracted file
+ *   6. the DB — inspected READ-ONLY, without opening the extracted file
  *      itself: opening a WAL-mode DB — even read-only — makes SQLite create
  *      `-wal`/`-shm` sidecars NEXT TO it, and those excluded files would
  *      linger in the extracted set handed to BR-6 (Bun 1.4.4 exposes no
@@ -49,7 +68,7 @@
  *      (`.tmp-`-named, removed with its own sidecars after close); the
  *      extracted DB is never opened at all. `PRAGMA integrity_check` must
  *      answer `ok`.
- *   6. schema version — the snapshot's highest `created_at` from its own
+ *   7. schema version — the snapshot's highest `created_at` from its own
  *      `__drizzle_migrations` (the number Drizzle compares; read the way
  *      the migration repair reads it — `ORDER BY created_at DESC LIMIT 1`,
  *      not merely the last-inserted row) against the running install's
@@ -64,7 +83,7 @@
  *      oldest cases and are accepted — the plan refuses only a NEWER
  *      schema. The running reader is consulted only when the backup
  *      carries a journal version to compare.
- *   7. BR-7 merge analysis (only when the caller supplies `currentDbPath`):
+ *   8. BR-7 merge analysis (only when the caller supplies `currentDbPath`):
  *      the staged snapshot is brought to the current shape on its own temp
  *      copy — `createDb` migrations plus the two storage passes with the
  *      staged data root as their `dataDir` — and compared against the
@@ -103,6 +122,7 @@ import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../../ser
 import { DomainError, unprocessable, validation } from "../../shared/errors.js";
 import { ROOT_ENTITIES } from "./backup-inventory.js";
 import { analyseStagedBackupForMerge, type MergeAnalysis } from "./backup-merge-analysis.js";
+import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalSidecars, type LegacyWalReconcileResult } from "./legacy-wal-reconcile.js";
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestSkippedEntry } from "./backup-manifest.js";
@@ -236,8 +256,12 @@ export async function walkFiles(root: string): Promise<string[]> {
  * with its exclusion's reason. The DB snapshot is the one exemption — the
  * create side packs it outside the walked tree, and the restore side must
  * never treat the archive's own DB as an excluded entry. A live legacy zip
- * can carry `-wal`/`-shm` sidecars: they are excluded (stale pages over a
- * fresh DB would corrupt it) and reported.
+ * can carry `-wal`/`-shm` sidecars: they are excluded and reported here (a
+ * log's stale pages over a database they do not belong to would corrupt it),
+ * but the reconciliation (RV-5a) has already folded the log's committed
+ * frames into the extracted DB when the pair allowed it — the sidecar's
+ * ordinary exclusion reason is then replaced by the reconciliation's report
+ * (folded, or the may-be-missing warning).
  */
 async function dropExcludedEntries(scopeRoot: string, prefix: string, dbRelativePath: string, dropped: DroppedArchiveEntry[]): Promise<void> {
 	const dirents = await readdir(join(scopeRoot, ...prefix.split("/").filter(Boolean)), { withFileTypes: true });
@@ -500,11 +524,12 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 	}
 }
 
-/** Checks 2–6 over the extracted tree (check 1, safe unzip, already passed).
- *  `uploadDir` hosts the DB inspection copy — a `.tmp-` sibling of the
- *  extraction dir, never a member of the extracted set. With `currentDbPath`
- *  the merge analysis (BR-7) runs after every check and its counts ride the
- *  preview; its refusals clean the extraction dir like every other refusal. */
+/** Checks 2–7 over the extracted tree (check 1, safe unzip, already passed).
+ *  `uploadDir` hosts the DB inspection copy and the legacy WAL fold copy —
+ *  `.tmp-` siblings of the extraction dir, never members of the extracted
+ *  set. With `currentDbPath` the merge analysis (BR-7) runs after every
+ *  check and its counts ride the preview; its refusals clean the extraction
+ *  dir like every other refusal. */
 async function checkExtractedArchive(
 	extractionDir: string,
 	uploadDir: string,
@@ -534,11 +559,40 @@ async function checkExtractedArchive(
 	const dbRelativePath = SNAPSHOT_ARCHIVE_NAME;
 	const dbFile = join(scopeRoot, dbRelativePath);
 
-	// (3) exclusion drop — the read side of the vault rule.
+	// (3) legacy WAL reconciliation (RV-5a) — a legacy zip of a RUNNING
+	// install carries the database together with its `-wal` sidecar, and the
+	// last committed transactions may live only in the log. The log is
+	// folded into the database on an isolated copy BEFORE the exclusion drop
+	// and every later read, so the preview, the merge analysis and the
+	// replace swap all see the same committed data over the one extracted
+	// file. A manifest archive needs no fold: its `VACUUM INTO` snapshot
+	// supersedes any stray sidecar (which the exclusion drop removes as
+	// unlisted-or-excluded as before). The fold NEVER refuses (owner,
+	// 2026-12-12: the user is never blocked from trying to repair an
+	// install) — every non-folded disposition keeps the archive's own DB,
+	// and the sidecar's report below says what happened to the log.
+	let walReconcile: LegacyWalReconcileResult | null = null;
+	if (manifest === null) {
+		walReconcile = await reconcileLegacyWalSidecars({ scopeRoot, dbRelativePath, uploadDir });
+	}
+
+	// (4) exclusion drop — the read side of the vault rule.
 	const droppedEntries: DroppedArchiveEntry[] = [];
 	await dropExcludedEntries(scopeRoot, "", dbRelativePath, droppedEntries);
+	// The reconciled log's report replaces the sidecar's ordinary exclusion
+	// reason: folded (the log's committed frames are IN the extracted DB the
+	// restore carries), or the may-be-missing warning when the log carried
+	// committed frames that did not land. "already-contained" and
+	// "nothing-to-fold" keep the ordinary reason — nothing of the log went
+	// missing.
+	const { disposition: walDisposition, sidecarPath: walSidecarPath } = walReconcile ?? {};
+	if (walSidecarPath !== undefined && (walDisposition === "folded" || walDisposition === "lost")) {
+		const override = walDisposition === "folded" ? FOLDED_WAL_SIDECAR_REASON : LOST_WAL_SIDECAR_REASON;
+		const sidecarIndex = droppedEntries.findIndex((entry) => namesMatchOnThisFilesystem(entry.path, walSidecarPath));
+		if (sidecarIndex >= 0) droppedEntries[sidecarIndex] = { path: droppedEntries[sidecarIndex].path, reason: override };
+	}
 
-	// (4) manifest consistency and checksums.
+	// (5) manifest consistency and checksums.
 	const droppedPaths = new Set(droppedEntries.map((entry) => entry.path));
 	if (manifest !== null) {
 		const listed = new Set(manifest.entries.map((entry) => entry.path));
@@ -563,7 +617,7 @@ async function checkExtractedArchive(
 		}
 	}
 
-	// (5) the DB — inspected read-only on a byte-identical temp copy INSIDE
+	// (6) the DB — inspected read-only on a byte-identical temp copy INSIDE
 	// the upload dir, never on the extracted file itself: opening a WAL-mode
 	// DB, even with `readonly: true`, makes SQLite create `-wal`/`-shm`
 	// sidecars NEXT TO the file, and those excluded files would linger in the
@@ -608,7 +662,7 @@ async function checkExtractedArchive(
 				});
 			}
 
-			// (6) schema version — the snapshot's own journal against the running
+			// (7) schema version — the snapshot's own journal against the running
 			// install's (the number Drizzle compares). Older or equal is accepted:
 			// the normal migration run upgrades it at restore.
 			if (tableExists(db, "__drizzle_migrations")) {
@@ -672,7 +726,7 @@ async function checkExtractedArchive(
 		await rm(`${inspectionDbPath}-shm`, { force: true });
 	}
 
-	// (7) BR-7: the merge analysis — the staged snapshot is brought to the
+	// (8) BR-7: the merge analysis — the staged snapshot is brought to the
 	// current shape on its own temp copy (migrations + the two storage
 	// passes against the staged data root) and compared against the current
 	// database read-only. The extracted DB file itself is never opened, and

@@ -22,8 +22,11 @@
  * date, counts per entity, `secretsIncluded`, `tracesIncluded`) — plus the
  * vault rule: excluded entries leave the extracted set and are reported.
  *
- * forks: 1 — services/api/test/backup-validate-api.test.ts (manifestJson,
- * zipWithDuplicateEntries — the hostile-archive fixture builders).
+ * forks: 2 — services/api/test/backup-validate-api.test.ts (manifestJson,
+ * zipWithDuplicateEntries — the hostile-archive fixture builders);
+ * services/api/test/backup-validator-legacy-wal.test.ts (stageArchive, the
+ * staged-layout helper and the validate-over-roots idiom — the RV-5a legacy
+ * WAL fixtures).
  *
  * Audit pins (post-implementation review): manifest entry paths can never
  * point a read outside the extraction dir (shape parser refuses
