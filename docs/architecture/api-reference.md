@@ -1827,6 +1827,219 @@ Get the default system prompt for an AI Assistant mode (used by the Settings pro
 
 ---
 
+## Backups, restore and storage usage
+
+The backup and storage routes serve the Data section of the settings modal; `apps/web/src/api/backup-api.ts` is its web client.
+How the archive, the restore swap at the next start and the merge work is in [Backend Architecture](./backend.md#backups-restore-and-merge).
+Routes: `services/api/src/api/routes/backup.ts` and `services/api/src/api/routes/storage.ts`; the wire shapes are declared once in `services/api/src/api/contract/backup-api.ts` and `services/api/src/api/contract/storage-api.ts`, the request schemas (`backupCreateRequestSchema`, `backupRestoreRequestSchema`, `storageTraceCleanupScopeSchema`, …) in `packages/api-contracts/src/schemas/backup-schema.ts` and `packages/api-contracts/src/schemas/storage-schema.ts`.
+Every response carries `Cache-Control: no-store` — an archive can hold API keys, so a browser cache is no place for it.
+Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
+These are ordinary authenticated routes of the real app; only the two archive actions (`POST /api/backup/archives/restore`, `DELETE /api/backup/archives/:name`) are restricted to a direct local request.
+A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — the app closes and does not relaunch, and the swap happens at the next start.
+A refused staging never exits: the server keeps serving so another archive can be picked.
+The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
+
+### `POST /api/backup`
+
+Creates a full backup of this install and answers the archive itself, streamed — never buffered as one byte array.
+Options live in the JSON body: an absent or empty body means both flags off, and a body that is present must parse and validate.
+
+**Body:** `{ "secretsIncluded": false, "tracesIncluded": false }` — both default to `false`.
+
+**Response:** the `.vtbackup` bytes (`application/zip`) with `Content-Disposition: attachment` and a `vibe-tavern-<timestamp>.vtbackup` file name.
+
+**Non-2xx:** `400` (a body that is not JSON or fails the schema).
+
+### `POST /api/backup/upload`
+
+Starts one chunked upload of an archive to restore; the server issues the id.
+
+**Body:** optional; `{}` (`backupUploadStartRequestSchema`, strict).
+
+**Response:** `{ uploadId }` — the client echoes it on every later call.
+
+**Non-2xx:** `400` (a body that is not JSON or fails the schema).
+
+### `POST /api/backup/upload/:uploadId/chunk?index=<n>&offset=<bytes>`
+
+Appends one chunk; the request body IS the chunk's raw bytes (never base64).
+The metadata is parsed and validated before the body is read.
+`offset` must equal the staged file's current size — the staged position is keyed on the offset alone, `index` is carried for the wire contract.
+One chunk may be at most 16 MiB (`MAX_UPLOAD_CHUNK_BYTES`); the web client sends 8 MiB.
+
+**Response:** `{ stagedBytes }` — the staged file's size after this chunk, the client's next offset.
+
+**Non-2xx:** `400` — `invalid_upload_id`, `invalid_offset`, `empty_chunk`, `chunk_too_large`, or a body that could not be read; `404` `unknown_upload`; `409` `offset_mismatch`, carrying `details.declaredOffset` and `details.currentSize` — a retry of an already-received chunk is the normal resume path, not an error to escalate.
+
+### `POST /api/backup/upload/:uploadId/complete`
+
+Verifies the assembled file against the declared size and the SHA-256 of the whole file (hashed by the server in one streaming pass) and keeps the staged archive for validation.
+A size or checksum mismatch removes the staged upload.
+
+**Body:** `{ "size": <bytes>, "sha256": "<64 lowercase hex characters>" }` (strict).
+
+**Response:** `{ uploadId, size, sha256 }`.
+
+**Non-2xx:** `400` — `invalid_upload_id`, `invalid_declared_size`, `invalid_checksum`; `404` `unknown_upload`; `422` — `size_mismatch`, `checksum_mismatch`.
+
+### `POST /api/backup/upload/validate`
+
+Validates one completed upload in full and answers the restore preview (the check order is in [Backend Architecture](./backend.md#restore-step-by-step)).
+After a success the extracted set stays staged for the restore; after a refusal the extraction is removed.
+
+**Body:** `{ "uploadId": "…" }` (strict).
+
+**Response:** `BackupValidateWireResponse`:
+
+```json
+{
+  "vtVersion": "1.5.1",
+  "createdAt": "2026-12-11T23:32:53.071Z",
+  "entityCounts": { "characters": 12, "personas": 2 },
+  "mergeAnalysis": { "characters": { "new": 1, "identical": 10, "conflict": 1 } },
+  "secretsIncluded": false,
+  "tracesIncluded": false,
+  "droppedEntries": [{ "path": "logs/app.log", "reason": "install-local logs" }]
+}
+```
+
+- `vtVersion`, `createdAt` — from the manifest; `null` for a legacy data-dir zip without one.
+- `entityCounts` — rows per root entity of the backup (one count per `ROOT_ENTITIES` root; a missing table counts 0).
+- `mergeAnalysis` — per root entity, against THIS install: `new` (only in the backup), `identical` (on both sides, no differing row), `conflict` (on both sides, at least one differing row); roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
+- `secretsIncluded`, `tracesIncluded` — the archive's two flags; both `true` for a legacy zip (it may carry anything).
+- `droppedEntries` — every extracted entry the exclusion list removed, with the exclusion's reason.
+
+**Non-2xx:** `400` — a body that is not JSON or fails the schema, `invalid_staging_path`; `404` `unknown_upload`; `422` — the validator's named refusals: `unsafe_entry`, `duplicate_entry`, `corrupt_archive`, `invalid_manifest`, `newer_format_version` (made by a newer Vibe Tavern), `not_a_backup`, `unlisted_entry`, `missing_entry`, `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`, `db_upgrade_failed`.
+
+### `POST /api/backup/restore`
+
+Stages a restore of a validated upload; nothing live is written — the restore point, the marker and the staged set land under `backups/`, and the swap is the next start's first step.
+`mode: "replace"` stages the replace swap; `mode: "merge"` stages the merged database plus its media operations.
+
+**Body:**
+
+```json
+{ "uploadId": "…", "mode": "merge", "conflictPolicy": "keep-both" }
+```
+
+`conflictPolicy` (`"keep-current"` | `"take-backup"` | `"keep-both"`) is the ONE choice for every conflict: required for a merge, and refused on a replace instead of being silently dropped.
+
+**Response:** `200 { restartRequired: true }` — then the process stops serving and exits; the client shows a non-dismissable restart notice.
+
+**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging at a time, whichever stager runs); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied; nothing was staged).
+
+### `GET /api/backup/restore/status`
+
+The recorded outcome of the last swap — what the start-up hook wrote to `backups/restore-result.json` — read after a restart to say how the restore went.
+
+**Response:** `null` when no outcome is recorded (no swap has ever run, or the file is unreadable), otherwise `PendingRestoreResult`:
+
+```json
+{
+  "resultVersion": 1,
+  "status": "applied",
+  "mode": "merge",
+  "nonce": "…",
+  "restorePoint": "pre-restore-2026-12-11T23-48-02-000Z.vtbackup",
+  "reason": null,
+  "detail": null,
+  "movedAsideDir": "replaced-2026-12-11T23-48-20-000Z",
+  "appliedCount": 2,
+  "finishedAt": "2026-12-11T23:48:21.180Z"
+}
+```
+
+- `status` — `"applied"`, `"rolled-back"` or `"failed"`.
+- `mode` — `"replace"` or `"merge"`; `null` when the outcome was recorded before the marker's mode could be read.
+- `restorePoint` — the restore point's file name in `backups/`; `null` for a restore staged from the archives list (no restore point is written there).
+- `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, or a marker refusal such as `corrupt_marker` / `unsupported_marker_version`).
+- `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved.
+- `appliedCount` — how many items were swapped into place; files moved aside are not counted.
+
+### `GET /api/backup/archives`
+
+Lists the archives the Data section shows: automatic backups and restore points.
+An ordinary authenticated read — a phone sees the list too.
+
+**Response:** `{ archives: [{ name, size, modifiedAt, archivedAt, kind }] }` — every `.vtbackup` file directly in `backups/`, newest first by `archivedAt` (then by name), NOT validated here (the chosen one is validated in full when it is staged); `kind` is `"auto-backup"` | `"pre-restore"` | `"other"`, read from the file name; `archivedAt` is when the archive was taken — the stamp in its name when it carries one, otherwise the file's modification time — and is the date both screens show; `modifiedAt` is the file's modification time, ISO UTC.
+
+### `POST /api/backup/archives/restore`
+
+Stages one archive from that list for the restore swap at the NEXT start — the recovery screen's staging (`stageRecoveryRestore`), reused on the real app.
+Guard: a direct local request only — staging a restore ends the process, so only the machine the server runs on may trigger it; the 403 is answered before the body is read.
+A remote viewer — a phone with a valid mobile token included — gets the 403.
+
+**Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (the recovery screen's request shape: non-empty, ≤ 255 characters, strict).
+
+**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point — no restore-point archive is written on this path; what keeps the data safe is the swap's own rule that nothing is deleted (every current item moves into `backups/replaced-<timestamp>/`).
+A `db-only` archive (an automatic backup) swaps the database alone.
+Only then does the process schedule its exit, after the same 1.5 s grace as the upload flow's restore.
+
+**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, `null` for a legacy zip.
+
+**Non-2xx:** `403` for a non-local peer (`{ error: { kind: "Forbidden", message } }`, no `details`); `400` (a body that is not JSON or fails the schema; `invalid_archive_name` — a schema-valid name that is not a plain `.vtbackup` file name); `404` `archive_not_found`; `409` `staging_in_progress`; `422` (the validator's named refusals, as for validate); a staging failure outside those named refusals (the disk filled, a refused permission, a held file) answers `500`.
+
+### `DELETE /api/backup/archives/:name`
+
+Deletes one archive from that list.
+Guard: the same direct-local gate as the restore — deleting removes a file of the install.
+The name reaches the staging layer's own gate, which refuses anything that is not a plain `.vtbackup` file name before any path is built.
+
+**Response:** `{ deleted: true }`.
+
+**Non-2xx:** `403` for a non-local peer; `400` `invalid_archive_name`; `404` `archive_not_found`.
+
+### `GET /api/storage/usage`
+
+What the install's storage holds — the Data section's bars.
+Reads actual bytes and writes nothing.
+
+**Response:** `StorageUsageReport`:
+
+```json
+{
+  "database": {
+    "fileSizeBytes": 1474560,
+    "groups": { "chats": 274432, "traces": 32768, "other": 1134592 }
+  },
+  "dataDir": {
+    "folders": [{ "name": "assets", "sizeBytes": 0 }, { "name": "backups", "sizeBytes": 1639367 }],
+    "excludedCaches": [{ "name": "kokoro-model-cache", "sizeBytes": 31850496, "reason": "re-downloadable TTS model cache" }]
+  }
+}
+```
+
+- `database.groups` — `dbstat` page sums with each table's indexes attributed back, grouped into `chats`, `traces` and `other` through the inventory's own `ROOT_ENTITIES` rules; a family whose root table holds no rows reports `0` in its group and its pages count under `other`, so the three groups always sum to the whole database image.
+- `database.fileSizeBytes` — the size on disk of the database file with its `-wal` and `-shm` sidecars.
+- `dataDir.folders` — the data dir's top-level folders, sized recursively, sorted by name; `backups/` is counted like every other folder.
+- `dataDir.excludedCaches` — the re-downloadable model caches, listed apart so they never drown the content bars; each with the exclusion list's own reason.
+The database files and other loose root files are in neither list.
+
+### `GET /api/storage/traces/cleanup/preview?scope=all`
+
+The dry run of the trace cleanup: writes nothing.
+
+**Query:** `scope=all`, or `scope=olderThan&olderThanDays=<integer ≥ 1>` — parsed through the same schema as the run's body; a missing or malformed `olderThanDays` is a named `400`, never silently treated as `all`.
+Unknown query parameters are ignored.
+
+**Response:** `TraceCleanupPreview` — `{ scope, traceCount, estimatedFreeableBytes, deferredChunkBytes }` (plus `olderThanDays` for `olderThan`): the number of traces the scope resolves to, the compressed bytes freed now, and the chunk space held back while the trace-storage v2 pass repairs legacy references (never claimed as freeable now).
+
+**Non-2xx:** `400` (a scope that fails the schema).
+
+### `POST /api/storage/traces/cleanup`
+
+Deletes prompt traces on the user's explicit request — traces only: never a chat, a message or a branch — reclaims their chunks, and runs the explicit `VACUUM`.
+Nothing cleans up automatically.
+An empty scope runs nothing at all (no `VACUUM`) and answers zeros.
+
+**Body:** `{ "scope": "all" }` or `{ "scope": "olderThan", "olderThanDays": 30 }` (`storageTraceCleanupScopeSchema`, strict — unknown fields are refused).
+
+**Response:** `TraceCleanupResult` — the preview's fields plus `deletedTraceCount` and `vacuumed` (false when nothing was deleted).
+
+**Non-2xx:** `400` (a body that is not JSON or fails the schema).
+
+---
+
 ## Recovery mode (a refused or failed start)
 
 Served by the recovery app (`services/api/src/server/recovery-app.ts`) instead of the real API while a start is refused or failed (AD-033): the same process, the same port, the same static bundle; the database is never opened, so no mobile token is checked and these routes never answer 401.
@@ -1874,7 +2087,7 @@ What happened, for a local peer (no token needed to read; the token is handed ou
 
 What can be staged from `backups/` right now, for a local peer; the route reads no token.
 
-**Response:** `{ backups: [{ name, size, modifiedAt, kind }] }` — every `.vtbackup` FILE directly in the backups folder, newest first, NOT validated here (the chosen one is validated in full when it is staged); `kind` is `auto-backup` | `pre-restore` | `other`, read from the file name.
+**Response:** `{ backups: [{ name, size, modifiedAt, archivedAt, kind }] }` — every `.vtbackup` FILE directly in the backups folder, newest first by `archivedAt` (then by name), NOT validated here (the chosen one is validated in full when it is staged); `kind` is `auto-backup` | `pre-restore` | `other`, read from the file name; `archivedAt` is when the archive was taken (the stamp in its name when it carries one, otherwise the file's modification time) — the same list the Data section's archives block reads.
 
 **Non-2xx:** `403` for a non-local peer.
 

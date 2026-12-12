@@ -833,7 +833,7 @@ Legacy full-list APIs, custom transports without `feed`, and every model-context
 
 **Rationale:**
 - One copy per text ends the divergence: every write is transactional and every reader sees the same bytes, including across the named-version switch (the active row and the version document update in one transaction).
-- The automatic backups (`DATA_BACKUP_RESTORE_PLAN`) carry the database — keys and traces included — plus the data-dir files, so DB-only text is not a single-point risk.
+- The automatic backups (`DATA_BACKUP_RESTORE_PLAN`) carry the database — API keys included, traces excluded — so DB-only text is not a single-point risk (corrected 2026-12-12 to the shipped behavior: an automatic backup is the database alone, and the data-dir files travel only in a full backup made from the Data section).
 - The migration is honest about the old copies: a one-shot reconcile pass (with a complete restore point taken before its first write) copies in what the app actually showed — the folder for characters, the `.md` for summaries, nothing for personas/lorebooks/scripts/presets, whose database rows were already authoritative — and a file that exists but does not parse never overwrites the database.
 - No user file is deleted: the retired text files move to `data/backups/pre-unification-<date>/`, structure kept.
 - A character folder names its owner in `.vt-storage-id` — the storage id as plain text, the identity `profile.md` used to carry — written before a folder's first media file, by the file-move pass, and kept through renames; backups carry the file.

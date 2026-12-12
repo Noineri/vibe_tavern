@@ -68,7 +68,7 @@ Both entry points delegate to `server-runtime.ts:startServerRuntime()`, which us
 **Phase 2 — Background initialization** (~2–7s, port already bound):
 5. Data directories are created (`dataDir`, `assetsDir`, every `extraDataDirs` entry, `logsDir`)
 6. `runStartupFileChecks()` — verify runtime files exist (data/asset directories, DB or "will be created", migrations, tokenizers, prompt assets, web bundle or embedded files)
-7. `swapPendingRestoreBeforeStore()` — a staged replace-restore swaps the DB and the included data paths BEFORE any connection to the old database exists (BR-6)
+7. `swapPendingRestoreBeforeStore()` — a staged restore swaps the DB and the included data paths BEFORE any connection to the old database exists: a replace, or a merge — which swaps in the merged database and then applies its media operations (BR-6, BR-8; [Backups, Restore and Merge](#backups-restore-and-merge))
 8. The storage reconcile gate `ensureStorageReconcileRestorePoint()` (`storage-reconcile-gate.ts`) — before the reconcile pass could write its first byte, a complete restore-point archive is written and validated into `backups/` (or reused, or not needed on a fresh/already-reconciled install); a **denied** gate refuses the start: a typed `StartupRefusedError` is thrown and nothing is opened or changed (AD-033)
 9. `createRuntimeStore()` → `createStoreContainer()` → `createDb()` (SQLite + migrations); on an approved gate the store open carries `{ storageReconcile: { dataDir } }` so the reconcile pass runs inside `createDb`'s boot passes
 10. Seed data (default persona, default preset, UI settings defaults)
@@ -957,6 +957,155 @@ Token-based authentication with optional TLS for LAN/Tailscale/mobile clients.
 - TLS via self-signed certs is optional (user accepts warning once)
 
 **API base URL:** `apps/web/src/gateway-client.ts` prefers `window.location.origin` when the web app is opened from a non-loopback host but `VIBE_TAVERN_WEB_API_URL` points at `localhost`/`127.0.0.1`. This prevents LAN/Tailscale clients from trying to call their own loopback address.
+
+---
+
+## Backups, Restore and Merge
+
+A backup is one `.vtbackup` file — a zip whose root mirrors the data dir — created and restored by the app itself.
+The settings modal's Data section (`apps/web/src/components/settings/backup-restore/`, registered as the `data` section in `apps/web/src/main.tsx`) is its user surface, through the web client `apps/web/src/api/backup-api.ts`.
+The domain lives in `services/api/src/domain/backup/`, the swap at the next start in `services/api/src/server/` (`pending-restore*.ts`), and the routes are in the [API reference](./api-reference.md#backups-restore-and-storage-usage).
+The recovery screen stages a restore the same way from archives already on disk when a start is refused (AD-033).
+
+### The archive
+
+The layout is a cross-unit contract (`backup-manifest.ts` — changing it is an escalation, not a choice): `manifest.json` at the root, the database as `vibe-tavern.db` at the root, every included data-dir file at its data-dir-relative path with forward slashes, and no directory entries.
+The database travels as a consistent single-file snapshot — `VACUUM INTO` through `vacuumIntoWithRetry` (`services/api/src/domain/update/update-db-snapshot.ts`), the core the updater's pre-update snapshot uses — so the live database is only ever opened read-only.
+`createVtBackup` (`backup-service.ts`) builds the archive as a stream, one 256 KiB chunk per pull, so memory stays bounded on a large install; already-compressed media (images, audio, video) is stored, everything else deflated.
+Its temp snapshot sits at `<dataDir>/backups/.tmp-vtbackup-<stamp>-<random>.db` — inside the excluded `backups/` folder and under the excluded `.tmp-` prefix — and is removed on every exit path.
+A download is named `vibe-tavern-<timestamp>.vtbackup` by default.
+
+The manifest is written last, because it carries every other entry's size and SHA-256: `formatVersion` (`BACKUP_FORMAT_VERSION = 1`), `kind`, `vtVersion`, `createdAt`, `sourcePlatform`, `secretsIncluded`, `tracesIncluded`, the snapshot's own migration fact (`lastMigrationCreatedAt`, `appliedMigrationCount`) and `skippedEntries`.
+Two kinds exist: `"full"` is the whole install the Create button downloads; `"db-only"` is the snapshot alone, written by the automatic startup backup.
+
+Everything under the data dir is included by default except `DATA_DIR_EXCLUSIONS` — the one list, in `backup-inventory.ts`; `isExcludedDataDirPath` is the single matcher and folds letter case where the filesystem does:
+- `vibe-tavern.db` and its `-wal` / `-shm` sidecars — the snapshot replaces them.
+- `backups/` — backup outputs and the updater's snapshots; a backup never re-enters a backup.
+- `local-provider-auth/` — the SIWC OAuth vault; install-local credentials never cross installs.
+- `mobile-access.json` — install-local mobile access tokens.
+- `logs/`.
+- `kokoro-model-cache/` and `whisper-model-cache/` — re-downloadable model caches.
+- `manifest.json` at the data-dir root — the reserved archive name (a user file of that name is skipped and recorded; a file of that name deeper in the tree is ordinary content).
+- any path segment starting with `.tmp-`, at any depth — files mid-write.
+
+A symbolic link is never followed and never archived as a link; every skipped link is recorded in the manifest's `skippedEntries`, so a backup is never silently incomplete.
+
+**The two checkboxes, both off by default.** Both are applied to the snapshot copy only (`scrubSnapshotCopy`), never to the live database:
+- API keys off — the five `SECRET_COLUMNS` are nulled: `api_key` of `provider_profiles`, `tts_profiles`, `stt_profiles` and `image_gen_profiles`, and `password` of `proxy_profiles`.
+- Traces off — every table of class `traces` is emptied in the copy, and the copy is VACUUMed, which is what actually releases the pages.
+
+The copy is forced to `journal_mode = DELETE`, so the packed snapshot is one self-contained file and no consumer looks for a `-wal` sidecar next to it.
+An archive without a manifest is accepted on restore too: a `vibe-tavern.db` at the root or under exactly one top-level folder is a legacy data-dir zip from an install that predates the backup button; its version and date are unknown, and its two flags read as the may-contain direction.
+
+### Automatic backups
+
+`runAutomaticBackup` (`auto-backup-service.ts`) runs by itself at every server start, after "Application ready", through `scheduleAutomaticStartupBackup` (`services/api/src/server/startup-maintenance.ts`) — fire-and-forget, and only after the trace-storage conversion has finished.
+When the newest automatic backup is older than 24 hours it writes `<dataDir>/backups/auto-<timestamp>.vtbackup`: `db-only`, with API keys **included** (the file sits on the same disk as the database that already holds them) and traces excluded.
+Then count-based retention runs, oldest first, down to the keep count; the settings are `ui_settings.auto_backups_enabled` (default on) and `ui_settings.auto_backup_keep_count` (default 5).
+Three rules hold because this code runs unattended against the user's real data: the live database is opened read-only at most; the archive is written under a `.tmp-auto-` name and renamed only when complete, and retention runs only after that — a failed write never costs a backup; and the only files retention ever deletes are files directly in `backups/` whose whole name matches this module's own `auto-…` pattern.
+No failure is thrown: every outcome, a failure included, is logged.
+
+### The inventory and its guard
+
+A new table or folder is carried by a backup automatically; what does not carry automatically is the knowledge of what each table *is*.
+`backup-inventory.ts` is the one classification:
+- `BACKUP_TABLE_CLASSES` — how a table behaves in a merge: `content` (merged per root entity), `singleton` (the current install always wins), `local` (install-local state that never transfers) or `traces` (behind its checkbox).
+- `ROOT_ENTITIES` — the whole-unit boundaries a merge works on: each root table, the tables cascade-owned by it, and the columns that reference its ids.
+- Reference sites — every column that points at a root's ids: a foreign key, an FK-less soft pointer, or a polymorphic junction with its discriminator.
+- `NON_ENTITY_ID_COLUMNS` — `*_id` columns that deliberately hold external ids, each with its reason.
+- `SECRET_COLUMNS` and `DATA_DIR_EXCLUSIONS`.
+
+`backup-json-columns.ts` is the verdict table for ids stored inside JSON: every JSON-storing column of every `content` or `traces` table either declares the shape of the references it carries (rewritten by a merge) or a named reason why it carries none.
+The guard — `findBackupInventoryViolations` and `findDataDirExclusionViolations` in `backup-inventory-guard.ts`, run by `services/api/test/backup-inventory.test.ts` over the freshly migrated schema — turns unclassified schema growth into a red test.
+[The migration guide](../DATABASE_MIGRATIONS.md#backup-classification-the-inventory-guard) says what a new table, `*_id` column or JSON column must bring.
+
+### Restore, step by step
+
+**1. Upload.** An archive is too large for one request — Bun caps a request body at 128 MB and Vibe Tavern deliberately sets no override — so the web client slices it into 8 MiB chunks (`RESTORE_UPLOAD_CHUNK_BYTES`).
+`upload-staging.ts` appends each chunk to `<dataDir>/backups/staging/<uploadId>/archive.vtbackup`:
+- the server issues the upload id and validates its exact UUID shape before any path is built from it;
+- a chunk's `offset` must equal the staged file's current size — a mismatch is a `409` carrying the current size, which is the client's resume point — and one chunk may be at most 16 MiB (`MAX_UPLOAD_CHUNK_BYTES`);
+- `complete` verifies the declared size and the SHA-256 of the whole file, hashed in one streaming pass; a mismatch removes the staged upload.
+
+Abandoned uploads never survive a restart: `sweepStagedUploads` removes every direct child of `backups/staging/` once per boot.
+
+**2. Validation.** `validateStagedBackup` (`backup-validator.ts`) treats an uploaded archive as untrusted and checks it in full before anything else happens to it: a safe unzip through the one extractor; the shape (a manifest archive, or a legacy zip); the exclusion drop, every dropped entry reported with its reason; the checksums (every manifest entry's size and SHA-256, and every remaining file must be listed); the database; the schema version; the merge analysis.
+The database is inspected on a byte-identical temp copy: opening the extracted file itself — even read-only — would make SQLite create `-wal`/`-shm` sidecars inside the extracted set.
+A snapshot whose schema is newer than the running install's is refused (`schema_newer`); an older or equal one is accepted and upgraded at restore.
+The live database is never opened for this — the running install's migration journal arrives through an adapter seam.
+The result is the preview: version, date, entity counts per root, the two flags, the dropped entries and the merge analysis; a refusal removes the extraction.
+
+**3. Merge analysis.** `analyseStagedBackupForMerge` (`backup-merge-analysis.ts`) brings the staged snapshot to the current shape on its own temp copy — the `createDb` migrations and the two storage passes, with the staged tree as their data dir — and compares it with the current database, opened read-only.
+Each root entity of the backup is counted `new` (only in the backup), `identical` (on both sides, no differing row) or `conflict` (on both sides, at least one differing row) — per root entity, never half an entity.
+Roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
+
+**4. Staging.** `stageReplaceRestore` (`restore-service.ts`) and `stageMergeRestore` (`merge-restore-staging.ts`) write nothing live while the server runs — only inside the excluded `backups/` tree:
+1. The archive is validated in full again: a refused archive must never cost a restore point.
+2. The restore point — `backups/pre-restore-<timestamp>.vtbackup`, the complete current state with secrets and traces included, because it exists to lose nothing — is written inside the staging tree, verified by the same validator in place, and only then renamed to its final name.
+3. Retention keeps the newest `RESTORE_POINT_KEEP_COUNT` (3) restore points; the only files it deletes are files directly in `backups/` matching the restore-point pattern.
+4. The marker `backups/pending-restore.json` is written last, under a `.tmp-` name and then renamed — a marker without a verified restore point would send the next start into a swap it could not roll back.
+
+A merge builds two more things before the restore point: the merged database (below), which becomes the marker's only staged item, and the list of media operations the next start applies.
+One staging runs at a time — a second concurrent staging is a `409` `staging_in_progress` — and a marker that already exists is overwritten: the last staging intent wins.
+
+**5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first; the app closes and does not relaunch.
+A refused staging never exits — the server keeps serving so another archive can be picked.
+
+**6. The swap at the next start.** `applyPendingRestore` (`services/api/src/server/pending-restore.ts`) is step 7 of the boot (see [Entry Points](#entry-points)): awaited before any connection to the old database exists and before the staging sweep could delete the staged extraction.
+With no marker it is a no-op.
+- `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
+- Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
+- A replace also moves aside every local file the archive does not carry — moved, never deleted; a `db-only` archive swaps the database alone; excluded paths are never touched.
+- A merge swaps the merged database and applies its media operations (`services/api/src/server/pending-merge-media.ts`): the character folders, persona folders and flat `assets/` files of the entities that arrived, a re-identified character's folder landing under its new name with its identity file (`.vt-storage-id`) already rewritten in the staged tree.
+  A merge never moves aside the files it did not bring — it touches only its own items.
+- The database's `-wal`/`-shm` sidecars travel with the database file, and a stale sidecar left by a crashed pass is moved aside before the new database lands.
+- The journal in the marker records each completed move, but each item's state is derived from file existence, so a crash at any point leaves a state the next start brings to exactly one whole state — resumed forward, or rolled back.
+- On a failure the journal is replayed in reverse; where a rename back fails, the item is restored from the restore point.
+  A clean rollback removes the marker, the staged extraction and the emptied replaced folder and records `rolled-back`; a rollback that fails for an item leaves the marker in place so the next start resumes, and records `failed`.
+
+The outcome is always written to `<dataDir>/backups/restore-result.json` (`services/api/src/server/restore-result.ts`) — `applied`, `rolled-back` or `failed`, with its reason — which `GET /api/backup/restore/status` and the recovery status serve; the hook never throws into the boot sequence.
+After a successful swap the `replaced-<timestamp>/` folder stays where it is.
+
+### The merge
+
+`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-statements.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a `VACUUM INTO` copy of the current database; the copy is what the next start swaps in, and the live database is only read.
+The user makes ONE conflict choice, and it applies to every conflict per root entity:
+
+| Policy | Entities only in the backup | A conflicting entity |
+|---|---|---|
+| `keep-current` | arrive | stays as it is — nothing arrives |
+| `take-backup` | arrive | its own family rows are replaced by the backup's; its root row is updated, never deleted |
+| `keep-both` | arrive | the backup's copy is inserted beside the current one under a fresh id |
+
+- A root row is never deleted: its `ON DELETE CASCADE` would reach other families — deleting a character would cascade away the user's current chats with it.
+  What a scoped replace still takes with it are the rows whose own foreign keys point into the replaced family (the traces of replaced messages, the copilot thread bound to a replaced branch); they are preserved by the restore point and are not counted in the result.
+- `keep-both` gives the arriving copy a fresh id, re-ids every colliding family-row id too, and rewrites every ARRIVING row's references through the inventory's reference sites — columns and JSON documents alike.
+  Rows of the current install are never rewritten, so the entity the user kept keeps every reference pointing at it.
+- Columns recorded as frozen history — a trace shows exactly what was sent — are declared non-entity on purpose and are not rewritten; the verdict table names each with its reason.
+- Identical entities write nothing; singletons and install-local tables are never touched; traces follow the flag — a backup taken without traces leaves the current traces untouched.
+- A backup made with API keys off does not claim to carry them: a `take-backup` update preserves the current secret values.
+- An arriving entity whose family references a row that will not exist in the merged database skips whole — root row and family together — and is counted (`skippedEntities`, `skippedRows`) in the server log; nothing is skipped silently.
+- The write phase is one transaction with deferred foreign keys: a reference nobody rewrote fails at commit, the merge refuses with `merge_apply_failed`, and its copy is removed — never half-installed.
+
+### Restore from the archives list
+
+`recovery-staging.ts` is the recovery screen's machinery, reused by the Data section's archive list: `listRestorableArchives` lists every `.vtbackup` file directly in `backups/`, newest first by the moment each was taken (`archivedAt` — the stamp in the file name when it carries one, else the file's modification time), and `stageRecoveryRestore` stages one — hard-linked into the validator's layout, validated in full, the marker written last with `origin: "recovery"` and `restorePoint: null`.
+No restore-point archive is written on this path: the recovery screen runs exactly when the current state could not be archived.
+What keeps the data safe without it is the swap's own rule — nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
+The rollback's restore-point fallback is therefore absent there: a rename back that fails is recorded as `failed` with the reason `recovery_incomplete`, the marker stays, and the next start resumes forward to the restored install.
+
+### Storage usage and trace cleanup
+
+`services/api/src/domain/storage/` answers the Data section's storage bars and its trace cleanup.
+The usage report (`computeStorageUsage`) reads actual bytes and writes nothing:
+- the database, as `dbstat` page sums with each table's indexes attributed back (`readDbstatTableSizes`, `packages/db/src/storage-usage.ts`), grouped into `chats`, `traces` and `other` through the inventory's own `ROOT_ENTITIES` rules — a compressed trace payload is measured as the pages it occupies, and a family whose root table holds no rows (`tableHasRows`) reports 0 while its pages count under `other`, so the three groups always cover the whole image;
+- `fileSizeBytes`, the size on disk of the database file with its `-wal` and `-shm` sidecars;
+- the data dir's top-level folders, sized recursively, with `backups/` counted like any other folder.
+
+The re-downloadable model caches are listed apart (`excludedCaches`, through `usageKind: "cache"` on the one exclusion list) so their size never drowns the content bars; the database files and other loose root files are not listed.
+The trace cleanup (`trace-cleanup.ts`) is explicit and never automatic, and deletes traces only — never a chat, a message or a branch.
+The preview is a dry run: `traceCount`, `estimatedFreeableBytes` (compressed bytes freed now) and `deferredChunkBytes` (chunk space held back while the trace-storage v2 pass repairs legacy references).
+The real run captures the affected ids first, measures them with the same call the preview makes, deletes the trace rows, reclaims their chunks (`reclaimChunksForTraces`) and then runs an explicit `VACUUM` (`vacuumDatabase`, `packages/db/src/trace-storage-vacuum.ts`); an empty scope runs nothing at all.
 
 ---
 

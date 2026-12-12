@@ -124,6 +124,31 @@ Their numbers moved twice on 2026-12-10 by the owner's ruling: the migrations of
 They were generated as 0146 and 0147 while the branch `feat/data-backup-restore` was taking 0146 to 0149 for its own, renumbered to 0149 and 0150, and generated again at the merge of the two branches, after that branch's four.
 The content of both is unchanged through both moves.
 
+### Backup classification (the inventory guard)
+
+A backup carries every table automatically — the archive is a snapshot of the database plus the data dir — but a **restore that merges** needs to know what each table *is*, and nothing in the schema says so.
+That knowledge is declared by hand in one place, `services/api/src/domain/backup/`, and a test keeps the declarations equal to the real schema: [`services/api/test/backup-inventory.test.ts`](../services/api/test/backup-inventory.test.ts) reads the facts of a freshly migrated database and runs `findBackupInventoryViolations` (`backup-inventory-guard.ts`) over them.
+The first case of that file must stay at zero violations, so a migration that grows the schema turns the suite red until the classification is updated.
+The fix is always a declaration, never a test change.
+
+What a schema change must bring:
+
+| The change | What goes red | What to add |
+|---|---|---|
+| A new table | `unclassified-table` | Its class in `BACKUP_TABLE_CLASSES` (`backup-inventory.ts`). |
+| A new table of class `content` or `traces` | `content-table-without-root` | A rule in `ROOT_ENTITIES`, or an entry in exactly one root's `owns` list (`owned-table-ambiguous` when two roots own it). |
+| A new column ending in `_id` with no declared foreign key | `id-column-unresolved` | Either a reference site on the root it points at, or an entry in `NON_ENTITY_ID_COLUMNS` with the reason it holds an external id. |
+| A new declared foreign key (its column ending in `_id`) from one root's family into a `content` or `traces` table of another | `cross-family-fk-without-site` | A reference site for it on the target root. |
+| A new JSON-storing column named `*_json`, on a `content` or `traces` table | `json-column-unresolved` | A `JSON_REFERENCE_SITES` entry (`backup-json-columns.ts`) when its documents hold root-entity ids, or a `JSON_NON_ENTITY_COLUMNS` reason when they do not. |
+| A new JSON-storing column named without the suffix | nothing — the guard cannot see it | An entry in `JSON_COLUMN_NAME_EXCEPTIONS`, and then a verdict as above. |
+| A new column that stores a credential | nothing — the list is not derived | Its entry in `SECRET_COLUMNS`, or the API-keys checkbox stops covering it. |
+| A new data-dir folder or file that must never travel in a backup | nothing on its own | Its entry in `DATA_DIR_EXCLUSIONS` — one relative name segment (`exclusion-entry-unsafe` only rejects a malformed entry). |
+
+The four classes decide how a table behaves in a merge: `content` is merged per root entity, `singleton` is a table where the current install always wins, `local` is install-local state that never transfers, and `traces` is the trace family behind its checkbox.
+A reference site names how a column points at a root's ids — `fk` (a declared foreign key; `fk-site-not-an-fk` fires when the schema has none), `pointer` (a soft id with no foreign key) or `polymorphic` (a junction's `target_type` + `target_id` pair).
+Every declaration is existence-checked too (`site-table-missing`, `site-column-missing`, `non-entity-column-missing`, `secret-column-missing`, `json-site-column-missing`, …): a column that is renamed or dropped must take its declaration with it, or the same test stays red.
+The same registries feed two more consumers — the storage usage report groups its tables through `ROOT_ENTITIES`, and the list of secret columns is what a backup with API keys off nulls — so the declarations are read in one direction only, by the guard and the consumers, and never derived a second time.
+
 ---
 
 ## The #5782 foreign-key defense
