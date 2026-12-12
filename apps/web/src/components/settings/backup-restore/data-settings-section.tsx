@@ -11,9 +11,13 @@
  * for the restart (the About update flow's non-dismissable law, the same
  * host guard; the server exits behind the answer, so there is nothing to go
  * back to). While that notice is up, the open page asks `/health` every
- * second — the loading placeholder's own endpoint and interval (RV-0): a
- * network error and the start's 503 both mean "not back yet"; a 200 means
- * Vibe Tavern is serving again and the page reloads ONCE into it.
+ * second — the loading placeholder's own endpoint, interval and rules (RV-0)
+ * plus the one distinction the placeholder can never have (RV-0b): the OLD
+ * server answers ok through its whole exit grace, so a 200 counts only when
+ * the recorded outcome it carries differs from the one the page read right
+ * after staging; a 503 carrying `recovery` and a 500 reload like the
+ * placeholder's own; a network error and a plain 503 keep waiting. Any
+ * reload happens ONCE — after it the navigation owns the page.
  *
  * On mount the section also reads the recorded restore outcome
  * (`GET /api/backup/restore/status`) and shows it as one notice — applied,
@@ -29,7 +33,7 @@ import type { BackupRestoreStatus } from "@vibe-tavern/api";
 import { registerSettingsSection, SETTINGS_SECTION } from "../../../lib/settings-section-registry.js";
 import { Icons } from "../../shared/icons.js";
 import { useSettingsSectionLeaveGuard } from "../settings-section-lifecycle.js";
-import { askServerHealth, fetchRestoreStatus } from "../../../api/backup-api.js";
+import { askServerHealth, fetchRestoreStatus, restoreRecordChanged } from "../../../api/backup-api.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
@@ -37,7 +41,8 @@ import { StorageUsageBlock } from "./storage-usage-block.js";
 import { TraceCleanupBlock } from "./trace-cleanup-block.js";
 import { DataBlock } from "./section-chrome.js";
 
-/** The restart wait's poll — the loading placeholder's own interval (1 s):
+/** The restart wait's poll — the loading placeholder's own interval (1 s),
+ *  measured between one settled answer and the next ask:
  *  `services/api/src/server/loading-placeholder.ts`. */
 const RESTART_POLL_INTERVAL_MS = 1_000;
 
@@ -70,26 +75,57 @@ export function DataSettingsSection() {
     };
   }, []);
 
-  // The restart wait: while the staged notice is up, ask /health every
-  // second, exactly the loading placeholder's way. Ends when the section
-  // unmounts or the notice goes away; reloads ONCE — after the reload the
-  // navigation owns the page, and a stale in-flight answer must not reload
-  // again.
+  // The restart wait (RV-0b): while the staged notice is up, ask /health
+  // every second — the loading placeholder's rules plus the one distinction
+  // the placeholder can never have (a placeholder is only ever served by a
+  // NEW process, so any ok is the return; THIS page is served by the OLD
+  // one, which answers ok through its whole exit grace). So the recorded
+  // outcome is read once right after staging — the route answers the
+  // PREVIOUS swap's record, or null, until the swap applies — and every
+  // serving answer is compared against it. A 200 with a changed record, a
+  // 503 carrying `recovery`, and a 500 each reload ONCE — after the reload
+  // the navigation owns the page, and a stale in-flight answer must not
+  // reload again; a network error and a plain 503 keep waiting. The wait
+  // ends when the section unmounts or the notice goes away. One ask at a
+  // time, the placeholder's own shape: the next ask is scheduled only after
+  // the current answer settled, so no answer can stack a second poll.
   useEffect(() => {
     if (!restoreStaged) return;
     let cancelled = false;
     let reloading = false;
-    const timer = setInterval(() => {
-      if (reloading) return;
-      void askServerHealth().then((back) => {
-        if (cancelled || reloading || !back) return;
-        reloading = true;
-        window.location.reload();
-      });
-    }, RESTART_POLL_INTERVAL_MS);
+    let baseline: BackupRestoreStatus = null;
+    const baselineRead = fetchRestoreStatus().then((record) => {
+      if (!cancelled) baseline = record;
+    });
+    const poll = async (): Promise<void> => {
+      const answer = await askServerHealth();
+      if (cancelled || reloading) return;
+      if (answer.kind === "waiting") return;
+      if (answer.kind === "serving") {
+        await baselineRead;
+        if (cancelled || reloading) return;
+        // An ok from the OLD server (the exit grace) carries the record
+        // this page already read — keep waiting; only the swap's changed
+        // record means Vibe Tavern is back with the restore applied.
+        if (!restoreRecordChanged(baseline, answer.record)) return;
+      }
+      // `recovery` and `failed` reload unconditionally — the placeholder's
+      // own rules (the recovery screen is served 503-forever; a 500 of any
+      // content type is the error page that tells the person what to do).
+      reloading = true;
+      window.location.reload();
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (): void => {
+      if (cancelled || reloading) return;
+      timer = setTimeout(() => {
+        void poll().finally(schedule);
+      }, RESTART_POLL_INTERVAL_MS);
+    };
+    schedule();
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, [restoreStaged]);
 

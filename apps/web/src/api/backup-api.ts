@@ -465,22 +465,73 @@ export async function deleteBackupArchive(name: string): Promise<BackupArchiveDe
   return { kind: "deleted" };
 }
 
-// ─── The restart wait + the recorded outcome (RV-0) ──────────────────────────
+// ─── The restart wait + the recorded outcome (RV-0, RV-0b) ───────────────────
 
 /**
- * One `GET /health` ask — the loading placeholder's poll, reused verbatim
- * (`services/api/src/server/loading-placeholder.ts`): while the staged-restore
- * notice is up, the open page asks this every second. A network error (the
- * process is down) and a non-ok answer (the start's 503) both mean "not back
- * yet"; ok means the server is serving again and the page may reload into it.
+ * How one `/health` answer classifies — the loading placeholder's own poll
+ * rules (the script at the end of
+ * `services/api/src/server/loading-placeholder.ts`) plus the one distinction
+ * the placeholder can never have: a placeholder is only ever served by a NEW
+ * process, so any ok there is the return, while the staged page is served by
+ * the OLD one, which answers ok through its whole exit grace.
+ *
+ * - `serving` — HTTP 200: a Vibe Tavern process answers. `record` is the
+ *   recorded outcome the status route serves at that same moment (null on
+ *   any failed read) — the caller compares it against the post-staging
+ *   record (`restoreRecordChanged`) to tell the OLD server's ok from the
+ *   swap's.
+ * - `recovery` — a non-ok answer whose JSON body carries a truthy
+ *   `recovery` object: the start is over, the recovery screen is served
+ *   (503 forever) — reload into it instead of polling forever.
+ * - `failed` — HTTP 500 of any content type (SU-12/A2): when the recovery
+ *   app itself failed to build, every path answers the static error page as
+ *   a 500, and that page tells the person what to do; polling it forever
+ *   spins in place.
+ * - `waiting` — a network error (the process is down) or the start's plain
+ *   503: not back yet.
  */
-export async function askServerHealth(): Promise<boolean> {
+export type ServerHealthAnswer =
+  | { readonly kind: "serving"; readonly record: BackupRestoreStatus }
+  | { readonly kind: "recovery" }
+  | { readonly kind: "failed" }
+  | { readonly kind: "waiting" };
+
+export async function askServerHealth(): Promise<ServerHealthAnswer> {
+  let response: Response;
   try {
-    const response = await apiFetch("/health", { cache: "no-store" });
-    return response.ok;
+    response = await apiFetch("/health", { cache: "no-store" });
   } catch {
-    return false;
+    return { kind: "waiting" };
   }
+  if (response.ok) return { kind: "serving", record: await fetchRestoreStatus() };
+  if (response.status === 500) return { kind: "failed" };
+  try {
+    const body: unknown = await response.json();
+    if (typeof body === "object" && body !== null && (body as Record<string, unknown>).recovery) {
+      return { kind: "recovery" };
+    }
+  } catch {
+    // A body that is not JSON — the starting 503's own shape never hits
+    // this, but a foreign answer must not throw into the poll; the
+    // placeholder's own `.catch` keeps polling too.
+  }
+  return { kind: "waiting" };
+}
+
+/**
+ * Whether a serving answer's recorded outcome differs from the one the page
+ * read right after staging (RV-0b). The swap's record is written before the
+ * returned server answers, so a change means THIS page's restore applied:
+ * a record that was null after staging and is present now is one, and
+ * `finishedAt` or `nonce` differing is one. A failed or empty read (null)
+ * never is — the next poll reads again; the same finishedAt and nonce is
+ * exactly the record the page already read (the re-run tail can leave it so,
+ * `recordOutcomeForRerun`).
+ */
+export function restoreRecordChanged(baseline: BackupRestoreStatus, current: BackupRestoreStatus): boolean {
+  if (current === null) return false;
+  if (baseline === null) return true;
+  return baseline.finishedAt !== current.finishedAt || baseline.nonce !== current.nonce;
 }
 
 /**

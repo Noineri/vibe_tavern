@@ -11,7 +11,10 @@
  * the hash staying exact, the bounded 5xx retry — plus the preview's refusal
  * facts (`error.details.reason`), the staged answers, the archives list's
  * shape guard (a hostile item is `refused`, never half-painted rows), the
- * local-only archive actions, and the cleanup pair's query/body shapes.
+ * local-only archive actions, the cleanup pair's query/body shapes, and the
+ * RV-0b restart wait — `/health`'s classification (serving / recovery /
+ * failed / waiting) and the changed-record comparison that decides the
+ * reload.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
@@ -60,6 +63,15 @@ function jsonOk(payload: unknown): Response {
 
 function errorBody(status: number, reason: string, extra: Record<string, unknown> = {}): Response {
 	return Response.json({ error: { kind: "X", message: `boom ${reason}`, details: { reason, ...extra } } }, { status });
+}
+
+/** A /health answer with the endpoint's own content type and no-store — the
+ *  shape every server process answers this path with. */
+function healthJson(status: number, body: unknown): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+	});
 }
 
 /** A deterministic byte blob of the given size (LCG — never Math.random).
@@ -430,5 +442,120 @@ describe("storage usage + trace cleanup", () => {
 describe("backupRefusalKey", () => {
 	it("a 403 is no special sentence any more — the local gate is gone (RV-0)", () => {
 		expect(refusalKey.backupRefusalKey({ status: 403, code: null })).toBe("settings_data_restore_fail_generic");
+	});
+});
+
+// ─── RV-0b: the restart wait's health classification + the changed-record
+// derivation. The shapes answered here are the server's real ones: the
+// serving 200 (`app-factory.ts`), the placeholder's plain starting 503, the
+// recovery screen's 503 with the `recovery` object (`recovery-app.ts`), and
+// SU-12/A2's 500 error page.
+describe("askServerHealth — the restart wait's classification (RV-0b)", () => {
+	const OUTCOME = {
+		resultVersion: 1 as const,
+		status: "applied" as const,
+		mode: "replace" as const,
+		nonce: "nonce-seam",
+		restorePoint: "pre-restore-2026-12-13T00-00-00-000Z.vtbackup",
+		reason: null,
+		detail: null,
+		movedAsideDir: "replaced-2026-12-13T00-00-00-000Z",
+		appliedCount: 4,
+		finishedAt: "2026-12-13T00:10:00.000Z",
+	};
+
+	it("an ok answer is serving and carries the record the status route answers", async () => {
+		globalThis.fetch = mockFetch(async (input) => {
+			const url = String(input);
+			record(url, "GET", null);
+			if (url === "/health") {
+				return jsonOk({ ok: true, service: "vibe-tavern-api", time: "2026-12-13T00:00:00.000Z" });
+			}
+			if (url === "/api/backup/restore/status") return jsonOk(OUTCOME);
+			throw new Error(`unexpected ${url}`);
+		});
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "serving", record: OUTCOME });
+		// The serving answer reads the record in the SAME ask — the caller
+		// compares against one snapshot, never a second derivation.
+		expect(calls.map((call) => call.url)).toEqual(["/health", "/api/backup/restore/status"]);
+	});
+
+	it("an ok answer whose record read fails is still serving, with a null record", async () => {
+		globalThis.fetch = mockFetch(async (input) => {
+			const url = String(input);
+			if (url === "/health") return jsonOk({ ok: true, service: "vibe-tavern-api", time: "2026-12-13T00:00:00.000Z" });
+			if (url === "/api/backup/restore/status") return new Response("down", { status: 500 });
+			throw new Error(`unexpected ${url}`);
+		});
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "serving", record: null });
+	});
+
+	it("a plain starting 503 keeps waiting", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			healthJson(503, { ok: false, service: "vibe-tavern-api", error: "Server is still starting up" }),
+		);
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "waiting" });
+	});
+
+	it("a 503 whose body carries a recovery object is the return", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			healthJson(503, {
+				ok: false,
+				service: "vibe-tavern-api",
+				error: "Server could not start — recovery mode",
+				recovery: { stage: "database", storageUpdate: null, storeOpened: false },
+			}),
+		);
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "recovery" });
+	});
+
+	it("a 500 of any content type is failed (SU-12/A2 — the error page tells the person what to do)", async () => {
+		globalThis.fetch = mockFetch(async () => new Response("<html>recover by hand</html>", { status: 500 }));
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "failed" });
+	});
+
+	it("a network error keeps waiting", async () => {
+		globalThis.fetch = mockFetch(async () => {
+			throw new TypeError("the process is down");
+		});
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "waiting" });
+	});
+
+	it("a 503 whose body is not JSON keeps waiting", async () => {
+		globalThis.fetch = mockFetch(async () => new Response("not json", { status: 503 }));
+		expect(await backupApi.askServerHealth()).toEqual({ kind: "waiting" });
+	});
+});
+
+describe("restoreRecordChanged — the changed-record derivation (RV-0b)", () => {
+	const OUTCOME = {
+		resultVersion: 1 as const,
+		status: "applied" as const,
+		mode: "merge" as const,
+		nonce: "nonce-seam",
+		restorePoint: null,
+		reason: null,
+		detail: null,
+		movedAsideDir: null,
+		appliedCount: 2,
+		finishedAt: "2026-12-13T00:10:00.000Z",
+	};
+
+	it("a record absent after staging and present now is a change", () => {
+		expect(backupApi.restoreRecordChanged(null, OUTCOME)).toBe(true);
+	});
+
+	it("a failed or empty read (null) is never a change", () => {
+		expect(backupApi.restoreRecordChanged(OUTCOME, null)).toBe(false);
+		expect(backupApi.restoreRecordChanged(null, null)).toBe(false);
+	});
+
+	it("the same finishedAt and nonce is the record the page already read", () => {
+		expect(backupApi.restoreRecordChanged(OUTCOME, { ...OUTCOME })).toBe(false);
+	});
+
+	it("a differing finishedAt or nonce is a change", () => {
+		expect(backupApi.restoreRecordChanged(OUTCOME, { ...OUTCOME, finishedAt: "2026-12-13T00:20:00.000Z" })).toBe(true);
+		expect(backupApi.restoreRecordChanged(OUTCOME, { ...OUTCOME, nonce: "nonce-returned" })).toBe(true);
 	});
 });

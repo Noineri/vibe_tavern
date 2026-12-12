@@ -20,16 +20,19 @@
  * warning in its confirm; the archives list's rows + delete confirm + the
  * automatic-backup toggle's PATCH; the trace cleanup's preview-then-confirm
  * with the usage refetch; the restart wait (the staged notice polls /health
- * like the loading placeholder: 503 keeps asking, a 200 reloads once) and
- * the recorded outcome notice the section shows after the reload.
+ * by the loading placeholder's rules plus the RV-0b record distinction: a
+ * network error, a plain 503 and a 200 with the unchanged record keep
+ * waiting, a 200 with a changed record, a 503 carrying `recovery` and a 500
+ * reload once, unmount stops) and the recorded outcome notice the section
+ * shows after the reload.
  */
 
-import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { useDomEnv } from "../../../../test/dom-env.js";
 
 useDomEnv({ failOnNetwork: true });
 
-const { render, fireEvent, waitFor } = await import("@testing-library/react");
+const { render, fireEvent, waitFor, act } = await import("@testing-library/react");
 const { DataSettingsSection, registerDataSettingsSection } = await import("./data-settings-section.js");
 const { SettingsModal } = await import("../../modals/SettingsModal.js");
 const { TooltipProvider } = await import("../../shared/Tooltip.js");
@@ -134,10 +137,24 @@ let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; a
 let archivesDirectLocal = true;
 /** The validate route's answer — flipped to a remote or zero-conflict preview per test. */
 let validateAnswer: Record<string, unknown> = PREVIEW;
-/** The restore-status route's answer — the recorded outcome after a restart. */
+/** The restore-status route's answer — the recorded outcome after a restart
+ *  (the standing default; the restart-wait tests re-point this per read). */
 let restoreStatusAnswer: unknown = null;
-/** GET /health's status while the staged notice polls it (503 = still starting). */
-let healthStatus = 503;
+/** The restart-wait tests' status answer (RV-0b): ONE factory the mock calls
+ *  per read — mount read, post-staging baseline read, and every poll's
+ *  serving read — so a test flips it when the NEXT read must differ. The
+ *  default answers the standing `restoreStatusAnswer`, exactly what the
+ *  tests outside this describe have always seen. */
+type StatusReply = () => Response;
+let restoreStatusReply: StatusReply = () => reply(restoreStatusAnswer);
+/** The restart-wait poll's /health answers (RV-0b): factories pop per poll
+ *  — every poll gets a fresh Response — and an exhausted script PARKS the
+ *  poll's fetch until the test releases it, which is the unmount race's
+ *  in-flight answer. A factory may throw: that is the network error of a
+ *  process that is down. */
+type HealthReply = () => Response;
+let healthScript: HealthReply[] = [];
+let releaseHealth: ((reply: HealthReply) => void) | null = null;
 let healthCalls = 0;
 /** The bodies the section actually PUT on the wire — the router records them. */
 let backupBodies: unknown[] = [];
@@ -151,6 +168,95 @@ function reply(payload: unknown): Response {
   return Response.json(payload);
 }
 
+/** The recorded outcome right after the staging (the PREVIOUS swap's record,
+ *  what the route answers until the swap applies) and the record the swap's
+ *  own restart writes (nonce and finishedAt differ) — the two snapshots the
+ *  wait's comparison distinguishes. */
+const RECORD_SWAPPED = { ...RESTORE_OUTCOME, nonce: "nonce-returned", finishedAt: "2026-12-13T00:20:00.000Z" };
+
+function statusRecord(record: unknown): StatusReply {
+  return () => reply(record);
+}
+
+/** A failed status read — `fetchRestoreStatus` answers null for it, which is
+ *  never a change. */
+function statusFailed(): StatusReply {
+  return () => new Response("status route down", { status: 500 });
+}
+
+function healthJson(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+/** A Vibe Tavern process answers 200 — in the exit grace this is the OLD
+ *  server, with the record unchanged. */
+function okHealth(): HealthReply {
+  return () => healthJson(200, { ok: true, service: "vibe-tavern-api", time: "2026-12-13T00:00:00.000Z" });
+}
+
+/** The placeholder's plain starting 503 — no recovery object. */
+function startingHealth(): HealthReply {
+  return () => healthJson(503, { ok: false, service: "vibe-tavern-api", error: "Server is still starting up" });
+}
+
+/** The recovery screen is served — a 503 whose body carries the recovery
+ *  object (`services/api/src/server/recovery-app.ts`). */
+function recoveryHealth(): HealthReply {
+  return () =>
+    healthJson(503, {
+      ok: false,
+      service: "vibe-tavern-api",
+      error: "Server could not start — recovery mode",
+      recovery: { stage: "database", storageUpdate: null, storeOpened: false },
+    });
+}
+
+/** SU-12/A2: the recovery app itself failed to build — every path answers
+ *  the static error page as a 500. */
+function errorPageHealth(): HealthReply {
+  return () => new Response("<html>recover by hand</html>", { status: 500 });
+}
+
+/** The process is down — the fetch itself rejects. */
+function downHealth(): HealthReply {
+  return () => {
+    throw new TypeError("the process is down");
+  };
+}
+
+/** The restart wait's poll delay — the section's own constant (1 s), the
+ *  loading placeholder's interval; the tests advance the fake clock by it. */
+const RESTART_POLL_DELAY_MS = 1_000;
+
+/** Drain the pending promise chain (fetch → seam → state) without any
+ *  timer: each turn runs one queued microtask, and the chains here are
+ *  linear and shallower than the budget — a too-short drain fails the sync
+ *  query after it loudly, never as a flake. */
+async function drainMicrotasks(): Promise<void> {
+  for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+}
+
+/** The staged flow's real-timer half: pick → upload → preview → replace →
+ *  the armed confirm. The caller switches to fake timers BEFORE clicking
+ *  the returned confirm — THAT click is what arms the restart poll, so the
+ *  poll's timer must be scheduled under the fake clock. */
+async function stageRestoreToConfirm(view: ReturnType<typeof render>): Promise<HTMLButtonElement> {
+  fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [pickedFile()] } });
+  await view.findByText("settings_data_restore_preview_title_versioned");
+  fireEvent.click(view.getByText("import_replace"));
+  fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+  // The open dialog aria-hides the background: the modal's confirm is the
+  // one button with this label left.
+  const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+  expect(confirm.length).toBe(1);
+  return confirm[0] as HTMLButtonElement;
+}
+
 beforeEach(() => {
   globalThis.fetch = originalFetch;
   useModalStore.setState(initialStore, true);
@@ -161,7 +267,9 @@ beforeEach(() => {
   archivesDirectLocal = true;
   validateAnswer = PREVIEW;
   restoreStatusAnswer = null;
-  healthStatus = 503;
+  restoreStatusReply = () => reply(restoreStatusAnswer);
+  healthScript = [];
+  releaseHealth = null;
   healthCalls = 0;
   backupBodies = [];
   restoreBodies = [];
@@ -202,12 +310,18 @@ beforeEach(() => {
     }
     if (method === "POST" && url === "/api/backup/archives/restore") return reply(restoreStagedAnswer);
     if (method === "GET" && url === "/api/backup/archives") return reply({ archives: archivesAnswer, directLocal: archivesDirectLocal });
-    if (method === "GET" && url === "/api/backup/restore/status") return reply(restoreStatusAnswer);
+    if (method === "GET" && url === "/api/backup/restore/status") return restoreStatusReply();
     if (method === "GET" && url === "/health") {
       healthCalls += 1;
-      return new Response(JSON.stringify({ ok: healthStatus === 200, service: "vibe-tavern-api" }), {
-        status: healthStatus,
-        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      const next = healthScript.shift();
+      if (next !== undefined) return next();
+      // The script is dry: park the poll's fetch — the unmount race's
+      // in-flight answer, released only by the test that parked it.
+      return new Promise<Response>((resolve) => {
+        releaseHealth = (answer) => {
+          releaseHealth = null;
+          resolve(answer());
+        };
       });
     }
     if (method === "DELETE" && url.startsWith("/api/backup/archives/")) return reply({ deleted: true });
@@ -628,32 +742,290 @@ describe("automatic backups", () => {
 });
 
 describe("the restart wait and the recorded outcome", () => {
-  // RV-0: while the staged notice is up the open page asks /health exactly the
-  // way the loading placeholder does — every second; a network error and the
-  // start's 503 both mean "not back yet"; a 200 means Vibe Tavern is serving
-  // again and the page reloads ONCE into it.
-  test("the staged notice polls /health: a 503 keeps asking, a 200 reloads once", async () => {
+  // RV-0 + RV-0b: while the staged notice is up the open page asks /health
+  // exactly the way the loading placeholder does — every second — plus the
+  // one distinction the placeholder can never have: the OLD server answers
+  // ok through its whole exit grace (1.5 s after the restore answer), so a
+  // 200 counts only when the recorded outcome it carries differs from the
+  // one the page read right after staging. A network error, a plain 503 and
+  // an unchanged record keep waiting; a changed record, a 503 carrying
+  // `recovery` and a 500 reload ONCE; unmount stops the wait.
+
+  /** Arms the poll under fake timers: click the armed confirm and drain the
+   *  staging chain — the notice up, the post-staging record read, the first
+   *  poll scheduled under the fake clock. */
+  async function armRestartPoll(view: ReturnType<typeof render>, confirm: HTMLButtonElement): Promise<void> {
+    fireEvent.click(confirm);
+    await act(async () => {
+      await drainMicrotasks();
+    });
+    expect(view.getByText("settings_data_restore_staged_title")).toBeTruthy();
+  }
+
+  /** One poll step on the fake clock: advance past the delay and drain the
+   *  answer's chain before the next assertion reads the state. */
+  async function pollOnce(): Promise<void> {
+    await act(async () => {
+      jest.advanceTimersByTime(RESTART_POLL_DELAY_MS);
+      await drainMicrotasks();
+    });
+  }
+
+  // The RV-0 pin, rewritten to the RV-0b rule — the SAME boundary (the
+  // staged notice polls /health like the loading placeholder and reloads
+  // once when Vibe Tavern is back), the new answer set.
+  test("the staged notice polls /health: a 503 keeps asking; the first ok with the unchanged record does not reload", async () => {
     const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
     try {
+      healthScript = [startingHealth(), okHealth(), okHealth()];
+      restoreStatusReply = statusRecord(RESTORE_OUTCOME);
       const view = render(<DataSettingsSection />);
-      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
-      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-      fireEvent.change(input, { target: { files: [pickedFile()] } });
-      await view.findByText("settings_data_restore_preview_title_versioned");
-      fireEvent.click(view.getByText("import_replace"));
-      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
-      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
-      expect(confirm.length).toBe(1);
-      fireEvent.click(confirm[0] as HTMLButtonElement);
-      expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
 
-      // The server is gone (the start's 503): the page keeps asking.
-      await waitFor(() => expect(healthCalls).toBeGreaterThanOrEqual(2), { timeout: 5000 });
-      expect(reloadSpy).not.toHaveBeenCalled();
+        // Poll 1 — the start's plain 503: waiting, no reload.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
 
-      // The server answers: exactly one reload.
-      healthStatus = 200;
-      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+        // Poll 2 — the OLD server's ok (the exit grace) with the record
+        // unchanged: still no reload.
+        await pollOnce();
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // Poll 3 still runs — the page keeps waiting.
+        await pollOnce();
+        expect(healthCalls).toBe(3);
+        expect(reloadSpy).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("an ok answer with a changed record reloads exactly once; a later answer does not reload again", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [okHealth(), okHealth()];
+      restoreStatusReply = statusRecord(RESTORE_OUTCOME);
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+
+        // Poll 1 — the exit grace's ok, record unchanged: no reload.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // The route now answers the swap's record (nonce and finishedAt
+        // differ) — what a restart that applied THIS restore serves.
+        restoreStatusReply = statusRecord(RECORD_SWAPPED);
+
+        // Poll 2 — the changed record: reload.
+        await pollOnce();
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+        // The reload owns the page from here: no further answer is asked
+        // and no second reload fires.
+        await act(async () => {
+          jest.advanceTimersByTime(60_000);
+        });
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("a record absent after staging and present later is a change — one reload", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [okHealth()];
+      restoreStatusReply = statusRecord(null);
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+        // The route starts answering the swap's record.
+        restoreStatusReply = statusRecord(RECORD_SWAPPED);
+
+        // The post-staging read found no record; the poll's read finds the
+        // swap's — the reload fires on the FIRST poll, exactly once.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          jest.advanceTimersByTime(60_000);
+        });
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("a failed status read on an ok answer is not a change — the page keeps waiting", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [okHealth(), okHealth()];
+      restoreStatusReply = statusRecord(RESTORE_OUTCOME);
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+        // The route goes down for the status read: every poll's record read
+        // fails (null).
+        restoreStatusReply = statusFailed();
+
+        // Both polls' record reads fail (null): never a change, never a
+        // reload, and the poll keeps running.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
+        await pollOnce();
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("a 503 whose body carries recovery reloads", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [startingHealth(), recoveryHealth()];
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+
+        // The plain starting 503 keeps waiting; the recovery screen's 503
+        // (the start is over, 503 forever) is the return — reload.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
+        await pollOnce();
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("a 500 of any content type reloads — the error page tells the person what to do", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [errorPageHealth()];
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("a network error and a plain starting 503 keep the page waiting — no reload, polling continues", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      healthScript = [downHealth(), startingHealth()];
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+
+        // Poll 1 — the process is down (the fetch rejects): waiting.
+        await pollOnce();
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // Poll 2 — the start's plain 503: waiting.
+        await pollOnce();
+        expect(healthCalls).toBe(2);
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // Poll 3 still runs (the script is dry — the fetch parks, the
+        // in-flight answer never resolving is exactly the down state).
+        await pollOnce();
+        expect(healthCalls).toBe(3);
+        expect(reloadSpy).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("unmount stops the wait: an answer that resolves after unmount never reloads, and no further poll is scheduled", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      // The poll's fetch parks; the released answer carries a PRESENT record
+      // over a null post-staging read — a change that WOULD reload a page
+      // still mounted.
+      healthScript = [];
+      restoreStatusReply = statusRecord(null);
+      const view = render(<DataSettingsSection />);
+      const confirm = await stageRestoreToConfirm(view);
+      jest.useFakeTimers();
+      try {
+        await armRestartPoll(view, confirm);
+        await act(async () => {
+          jest.advanceTimersByTime(RESTART_POLL_DELAY_MS);
+        });
+        expect(healthCalls).toBe(1);
+        expect(releaseHealth).not.toBeNull();
+
+        // The user leaves the section while the answer is in flight.
+        view.unmount();
+        // The route now answers the swap's record — what the in-flight
+        // answer's read would find.
+        restoreStatusReply = statusRecord(RECORD_SWAPPED);
+        await act(async () => {
+          releaseHealth?.(okHealth());
+          await drainMicrotasks();
+        });
+        expect(reloadSpy).not.toHaveBeenCalled();
+
+        // No further poll was scheduled: the clock can run out entirely.
+        await act(async () => {
+          jest.advanceTimersByTime(60_000);
+        });
+        expect(healthCalls).toBe(1);
+        expect(reloadSpy).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
     } finally {
       reloadSpy.mockRestore();
     }
