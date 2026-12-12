@@ -3,7 +3,8 @@
  * call the section makes — the create-backup download, the chunked restore
  * upload (start → slices → complete, resumable), the validation preview, the
  * restore staging of an uploaded archive AND of one already in `backups/`,
- * the per-archive delete, the storage usage report and the trace-cleanup
+ * the per-archive delete, the restart wait's /health ask, the recorded
+ * restore outcome, the storage usage report and the trace-cleanup
  * pair — through THE api seam (client.ts's apiFetch — never a bare fetch).
  *
  * Conventions, per surface:
@@ -32,6 +33,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { recoveryRestoreRequestSchema, type StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
 import type {
+  BackupRestoreStatus,
   BackupValidateWireResponse,
   RecoveryRestoreResponse,
   RestorableArchive,
@@ -336,7 +338,14 @@ export async function restoreBackupUpload(
 // ─── Archives already in backups/ ────────────────────────────────────────────
 
 export type BackupArchivesOutcome =
-  | { readonly kind: "list"; readonly archives: readonly RestorableArchive[] }
+  | {
+      readonly kind: "list";
+      readonly archives: readonly RestorableArchive[];
+      /** The server's ONE direct-local derivation, answered for THIS request
+       *  (RV-0): the section's archive-restore confirm warns from it when the
+       *  restore was confirmed from another device. */
+      readonly directLocal: boolean;
+    }
   | { readonly kind: "refused" };
 
 /** `GET /api/backup/archives` — the list, newest first, not validated here. */
@@ -354,7 +363,11 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
   } catch {
     return { kind: "refused" };
   }
-  const archives = (parsed as { archives?: unknown } | null)?.archives;
+  const body = parsed as { archives?: unknown; directLocal?: unknown } | null;
+  const archives = body?.archives;
+  // The direct-local fact rides every list answer (RV-0) — a body without it
+  // is one this build cannot trust: the warning would silently never show.
+  if (typeof body?.directLocal !== "boolean") return { kind: "refused" };
   if (!Array.isArray(archives)) return { kind: "refused" };
   for (const item of archives) {
     // Field-by-field over exactly the fields the rows read — a list this
@@ -371,7 +384,7 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
       return { kind: "refused" };
     }
   }
-  return { kind: "list", archives: archives as RestorableArchive[] };
+  return { kind: "list", archives: archives as RestorableArchive[], directLocal: body.directLocal };
 }
 
 /**
@@ -386,9 +399,11 @@ export type BackupArchiveRestoreOutcome =
   | { readonly kind: "refused"; readonly facts: RefusalFacts };
 
 /** `POST /api/backup/archives/restore` — stage one archive already in
- *  `backups/`. LOCAL ONLY on the wire (a remote viewer is the named 403 —
- *  the refusal's facts carry it). No abort: the action is quick, and the
- *  staging's outcome is exactly what the restart notice is about. */
+ *  `backups/`. Every authorized device may confirm it since RV-0 (the
+ *  direct-local gate is gone; the section's confirm warns, from the list's
+ *  `directLocal` fact, that a remote confirmation closes Vibe Tavern on the
+ *  device it runs on). No abort: the action is quick, and the staging's
+ *  outcome is exactly what the restart notice is about. */
 export async function restoreBackupArchive(name: string): Promise<BackupArchiveRestoreOutcome> {
   // A name the schema refuses never leaves the client (the recovery seam's
   // order); a listed archive's name always passes it.
@@ -432,7 +447,7 @@ export type BackupArchiveDeleteOutcome =
   | { readonly kind: "deleted" }
   | { readonly kind: "refused"; readonly facts: RefusalFacts };
 
-/** `DELETE /api/backup/archives/:name` — LOCAL ONLY on the wire. */
+/** `DELETE /api/backup/archives/:name` — every authorized device since RV-0. */
 export async function deleteBackupArchive(name: string): Promise<BackupArchiveDeleteOutcome> {
   const parsed = recoveryRestoreRequestSchema.safeParse({ name });
   if (!parsed.success) {
@@ -448,6 +463,55 @@ export async function deleteBackupArchive(name: string): Promise<BackupArchiveDe
   }
   if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
   return { kind: "deleted" };
+}
+
+// ─── The restart wait + the recorded outcome (RV-0) ──────────────────────────
+
+/**
+ * One `GET /health` ask — the loading placeholder's poll, reused verbatim
+ * (`services/api/src/server/loading-placeholder.ts`): while the staged-restore
+ * notice is up, the open page asks this every second. A network error (the
+ * process is down) and a non-ok answer (the start's 503) both mean "not back
+ * yet"; ok means the server is serving again and the page may reload into it.
+ */
+export async function askServerHealth(): Promise<boolean> {
+  try {
+    const response = await apiFetch("/health", { cache: "no-store" });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `GET /api/backup/restore/status` — the last swap's recorded outcome
+ * (`backups/restore-result.json`, parsed server-side), or null when none is
+ * recorded. The section reads it on mount: after the restart's reload this is
+ * how the swap went — applied, rolled back, or failed with its reason. Any
+ * failure or foreign body answers null — a status display, never an error
+ * surface (the swap's own facts live in the server's log and on the record).
+ */
+export async function fetchRestoreStatus(): Promise<BackupRestoreStatus> {
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/restore/status");
+  } catch {
+    return null;
+  }
+  if (!response.ok) return null;
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const status = record["status"];
+  // The one structural pin over the display's fields: the status literal the
+  // notice keys on. Everything else rides the server's own parse.
+  if (status !== "applied" && status !== "rolled-back" && status !== "failed") return null;
+  return parsed as BackupRestoreStatus;
 }
 
 // ─── Storage usage + trace cleanup ───────────────────────────────────────────

@@ -7,15 +7,19 @@
  * and the shared error mapping (the backup-restore-api.test.ts construction:
  * real stores, one Hono app with the backup routes, `app.request(...)`).
  *
- * Wire contract pinned here: the list answers `{ archives }` newest first
- * with the list's own classification; the restore staging demands the DIRECT
- * LOCAL peer (the one `isDirectLocalRequest` derivation — a remote viewer is
- * the named 403 and never an exit), validates its body `{ name }` through the
- * ONE recovery name schema, and ONLY after a completed staging exits through
- * the updater's path exactly once (the injected exit pair records it; a
- * refusal records nothing, watched over the WHOLE grace window); the delete
- * removes exactly the named archive behind the same local gate. Every
- * response carries `Cache-Control: no-store`.
+ * Wire contract pinned here: the list answers `{ archives, directLocal }`
+ * newest first with the list's own classification, `directLocal` being the
+ * ONE `isDirectLocalRequest` derivation answered per request (RV-0) — true
+ * for a loopback peer, false for a remote one. Since the owner's
+ * remote-boundary decision of 2026-12-12 (RV-0) BOTH actions answer EVERY
+ * device the owner authorized: the BR-10 direct-local gate is gone, and a
+ * REMOTE peer holding the valid mobile token stages the restore and deletes
+ * through the REAL auth middleware (the zz-review-g probe's construction).
+ * The restore validates its body `{ name }` through the ONE recovery name
+ * schema and ONLY after a completed staging exits through the updater's path
+ * exactly once (the injected exit pair records it; a refusal records
+ * nothing, watched over the WHOLE grace window); the delete removes exactly
+ * the named archive. Every response carries `Cache-Control: no-store`.
  */
 import { describe, it, expect, beforeAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, stat, readdir, utimes } from "node:fs/promises";
@@ -26,10 +30,17 @@ import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
 import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
+import { createMobileAuthMiddleware } from "../src/domain/mobile-access/mobile-auth.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
 const ARCHIVES_URL = "/api/backup/archives";
 const RESTORE_ARCHIVE_URL = "/api/backup/archives/restore";
+
+/** TEST-NET-2: never loopback, never an RFC 1918 trusted subnet — remote
+ *  under every configuration of the trusted-client rule (the probe's
+ *  address). */
+const REMOTE_IP = "192.0.2.111";
+const TOKEN = "archives-api-mobile-token";
 
 interface ErrorEnvelope {
 	error: { kind: string; message: string; resource?: string; details?: Record<string, unknown> };
@@ -48,9 +59,13 @@ let dataRoot = "";
 let dataDir = "";
 let backupsDir = "";
 let stores: StoreContainer;
-/** Mutable per test: "unknown" (the no-server default — never local) or a loopback address. */
+/** Mutable per test: "unknown" (the no-server default — never local), a
+ *  loopback address, or the TEST-NET-2 remote one. */
 let peerAddress: () => string = () => "unknown";
+/** The plain app and the remote-token app — the latter behind the REAL auth
+ *  middleware, exactly the saved zz-review-g probe's construction. */
 let app: Hono;
+let remoteApp: Hono;
 let stops = 0;
 let exits: number[] = [];
 
@@ -66,10 +81,13 @@ const fakeExit: RestoreExitDeps = {
 };
 
 /** Wait for the route's exit grace to elapse on a bounded terminal-state poll
- *  (never a bare sleep). */
-async function waitForExit(): Promise<void> {
+ *  (never a bare sleep). Takes the TARGET exit count — the counters
+ *  accumulate across this file's stagings, so a bare `length > 0` poll would
+ *  return on a PREVIOUS test's recorded exit (the probe's
+ *  `waitForExit(expectedCount)` idiom). */
+async function waitForExit(expectedCount: number): Promise<void> {
 	for (let turn = 0; turn < 200; turn++) {
-		if (exits.length > 0) return;
+		if (exits.length >= expectedCount) return;
 		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
 	throw new Error("the route never recorded an exit after a completed staging");
@@ -104,15 +122,23 @@ beforeAll(async () => {
 	});
 
 	const adapter = new BackupAdapter({ stores, dataDir });
+	const sharedOnError = (error: Error, c: { json: (data: unknown, status?: unknown) => Response }): Response => {
+		// The shared DomainError → JSON mapping, exactly as production.
+		if (isDomainError(error)) {
+			return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+		}
+		return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+	};
 	app = new Hono()
 		.use(createRemoteAddressMiddleware((_request, _server) => peerAddress()))
-		.onError((error, c) => {
-			// The shared DomainError → JSON mapping, exactly as production.
-			if (isDomainError(error)) {
-				return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
-			}
-			return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
-		})
+		.onError(sharedOnError)
+		.route("/", createBackupRoutes(adapter, fakeExit));
+	// The remote-token app: the real auth middleware in front of the same
+	// routes (the probe's construction) — a phone's token ADMITS every action.
+	remoteApp = new Hono()
+		.use(createRemoteAddressMiddleware((_request, _server) => peerAddress()))
+		.use("*", createMobileAuthMiddleware({ token: () => TOKEN, enforceWhenTokenMissing: true }))
+		.onError(sharedOnError)
 		.route("/", createBackupRoutes(adapter, fakeExit));
 });
 
@@ -137,6 +163,19 @@ async function seedArchive(name: string): Promise<Uint8Array> {
 }
 
 describe("GET /api/backup/archives — the Data section's list", () => {
+	it("carries the ONE direct-local derivation on the wire: true for a loopback peer, false for a remote one", async () => {
+		peerAddress = () => "127.0.0.1";
+		const local = await app.request(ARCHIVES_URL);
+		expect(local.status).toBe(200);
+		expect(((await local.json()) as { directLocal: boolean }).directLocal).toBe(true);
+
+		// A phone's token admits the read; the fact flips with the peer.
+		peerAddress = () => REMOTE_IP;
+		const remote = await remoteApp.request(ARCHIVES_URL, { headers: { Authorization: `Bearer ${TOKEN}` } });
+		expect(remote.status).toBe(200);
+		expect(((await remote.json()) as { directLocal: boolean }).directLocal).toBe(false);
+	});
+
 	it("answers the archives directly in backups/ through the landed list, newest first", async () => {
 		const old = new Date("2026-01-01T00:00:00.000Z");
 		const newer = new Date("2026-01-02T00:00:00.000Z");
@@ -192,31 +231,54 @@ describe("GET /api/backup/archives — the Data section's list", () => {
 			.route("/", createBackupRoutes(new BackupAdapter({ stores: freshStores, dataDir: emptyDir }), fakeExit));
 		const res = await freshApp.request(ARCHIVES_URL);
 		expect(res.status).toBe(200);
-		expect((await res.json()) as { archives: WireArchive[] }).toEqual({ archives: [] });
+		// The wire fact rides every list answer; this test app has no
+		// remote-address middleware, so the conservative not-local answer stands.
+		expect((await res.json()) as { archives: WireArchive[]; directLocal: boolean }).toEqual({
+			archives: [],
+			directLocal: false,
+		});
 	});
 });
 
 describe("POST /api/backup/archives/restore — stage an archive already in backups/", () => {
-	it("refuses a remote peer with the named 403 and never schedules the exit", async () => {
-		peerAddress = () => "unknown";
-		const name = "remote-refusal-archive.vtbackup";
-		await seedArchive(name);
+	it("stages a REMOTE token holder's archive in full and exits exactly once (RV-0: the gate is gone)", async () => {
+		// The owner's remote-boundary decision of 2026-12-12: every backup
+		// operation is available from any device the owner authorized. The
+		// request goes through the REAL auth middleware (the probe's
+		// construction) from a TEST-NET-2 peer — the BR-10 direct-local gate
+		// would have answered it the named 403.
+		peerAddress = () => REMOTE_IP;
+		const name = "auto-2026-03-02T00-00-00-000Z.vtbackup";
+		const bytes = await seedArchive(name);
 		const stopsBefore = stops;
 		const exitsBefore = exits.length;
 
-		const res = await app.request(RESTORE_ARCHIVE_URL, {
+		const res = await remoteApp.request(RESTORE_ARCHIVE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+			body: JSON.stringify({ name }),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		const body = (await res.json()) as { restartRequired: boolean; name: string; kind: string };
+		expect(body.restartRequired).toBe(true);
+		expect(body.name).toBe(name);
+		await waitForExit(exitsBefore + 1);
+		expect(stops).toBe(stopsBefore + 1);
+		expect(exits.slice(exitsBefore)).toEqual([0]);
+		// The staging ran for real: the original archive untouched, the marker written.
+		expect((await stat(join(backupsDir, name))).size).toBe(bytes.byteLength);
+		const markerNames = await readdir(backupsDir);
+		expect(markerNames).toContain("pending-restore.json");
+
+		// And without any token the middleware itself still answers the 401 —
+		// authorization stays, only the device gate is gone.
+		const noTokenRes = await remoteApp.request(RESTORE_ARCHIVE_URL, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ name }),
 		});
-		expect(res.status).toBe(403);
-		const body = (await res.json()) as ErrorEnvelope;
-		expect(body.error.kind).toBe("Forbidden");
-		expect(res.headers.get("Cache-Control")).toBe("no-store");
-		// The whole grace window is watched: no exit may land in it.
-		await assertNoExitLandsWithinGrace(stopsBefore, exitsBefore);
-		// The archive and the empty marker state survive untouched.
-		expect(await stat(join(backupsDir, name)).then(() => true, () => false)).toBe(true);
+		expect(noTokenRes.status).toBe(401);
 	});
 
 	it("stages a local peer's archive in full, answers the staged facts, and exits exactly once", async () => {
@@ -224,6 +286,8 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 		const name = "auto-2026-03-01T00-00-00-000Z.vtbackup";
 		const bytes = await seedArchive(name);
 		expect(bytes.byteLength).toBeGreaterThan(0);
+		const stopsBefore = stops;
+		const exitsBefore = exits.length;
 
 		const res = await app.request(RESTORE_ARCHIVE_URL, {
 			method: "POST",
@@ -237,9 +301,11 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 		expect(body.name).toBe(name);
 		expect(body.kind).toBe("full");
 		expect(typeof body.createdAt).toBe("string");
-		await waitForExit();
-		expect(stops).toBe(1);
-		expect(exits).toEqual([0]);
+		await waitForExit(exitsBefore + 1);
+		// Delta counts: the remote peer's staging above already recorded its own
+		// exit — this local staging adds exactly one of each.
+		expect(stops).toBe(stopsBefore + 1);
+		expect(exits.slice(exitsBefore)).toEqual([0]);
 		// The original archive is never moved or written by the staging.
 		expect((await stat(join(backupsDir, name))).size).toBe(bytes.byteLength);
 		// The pending marker exists — the swap is the NEXT start's hook.
@@ -286,14 +352,21 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 });
 
 describe("DELETE /api/backup/archives/:name — the per-row delete", () => {
-	it("refuses a remote peer with the named 403 and deletes nothing", async () => {
-		peerAddress = () => "unknown";
-		const name = "remote-delete-refusal.vtbackup";
+	it("deletes for a REMOTE token holder too (RV-0: the gate is gone)", async () => {
+		peerAddress = () => REMOTE_IP;
+		const name = "auto-2026-04-03T00-00-00-000Z.vtbackup";
+		const sibling = "auto-2026-04-04T00-00-00-000Z.vtbackup";
 		await seedArchive(name);
-		const res = await app.request(`${ARCHIVES_URL}/${encodeURIComponent(name)}`, { method: "DELETE" });
-		expect(res.status).toBe(403);
-		expect(((await res.json()) as ErrorEnvelope).error.kind).toBe("Forbidden");
-		expect(await stat(join(backupsDir, name)).then(() => true, () => false)).toBe(true);
+		await seedArchive(sibling);
+
+		const res = await remoteApp.request(`${ARCHIVES_URL}/${encodeURIComponent(name)}`, {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${TOKEN}` },
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await stat(join(backupsDir, name)).then(() => true, () => false)).toBe(false);
+		expect(await stat(join(backupsDir, sibling)).then(() => true, () => false)).toBe(true);
 	});
 
 	it("deletes exactly the named archive and leaves the siblings", async () => {

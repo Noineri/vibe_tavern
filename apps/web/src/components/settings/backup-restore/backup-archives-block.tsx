@@ -7,8 +7,10 @@
  * identity lines are the recovery dialog's rules (lib/archive-identity.ts —
  * one source; the update-point name does not exist here, so null). Restoring
  * an archive from the list reuses the recovery staging (`stageRecoveryRestore`
- * via the new route — LOCAL ONLY on the wire; the mapped 403 sentence names
- * the restriction); both actions confirm through the destructive canon.
+ * via the new route — every authorized device since RV-0; the list's
+ * `directLocal` fact decides whether the confirm carries the restart
+ * warning for a remote confirmation); both actions confirm through the
+ * destructive canon.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
@@ -48,6 +50,10 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
   const uiSettings = useBootstrapStore((s) => s.data?.uiSettings ?? null);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [archives, setArchives] = useState<readonly RestorableArchive[]>([]);
+  // The list's per-request direct-local fact (RV-0): the restore confirm's
+  // restart warning reads it. Direct-local until a list says otherwise — a
+  // failed list leaves the historical (no-warning) confirm standing.
+  const [directLocal, setDirectLocal] = useState(true);
   const [pending, setPending] = useState<null | { readonly kind: "restore" | "delete"; readonly archive: RestorableArchive }>(null);
   const [busyName, setBusyName] = useState<string | null>(null);
   const loadSeq = useRef(0);
@@ -62,6 +68,7 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
       return;
     }
     setArchives(result.archives);
+    setDirectLocal(result.directLocal);
     setPhase({ kind: result.archives.length === 0 ? "empty" : "list" });
   }, []);
 
@@ -212,9 +219,17 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
         <DestructiveConfirmModal
           title={pendingTitle}
           body={
-            pending.kind === "delete"
-              ? t("settings_data_archives_delete_confirm_body")
-              : t("settings_data_archives_restore_confirm_body")
+            <>
+              {pending.kind === "delete"
+                ? t("settings_data_archives_delete_confirm_body")
+                : t("settings_data_archives_restore_confirm_body")}
+              {/* RV-0: a restore confirmed from another device closes Vibe
+                  Tavern on the device it runs on — the owner's warning, the
+                  upload flow's sentence (one copy). */}
+              {pending.kind === "restore" && !directLocal && (
+                <span className="mt-2 block">{t("settings_data_restore_confirm_remote_body")}</span>
+              )}
+            </>
           }
           confirmLabel={pending.kind === "delete" ? t("delete") : t("recovery_restore_choose")}
           onConfirm={() => void onConfirm()}

@@ -224,9 +224,14 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		expect(res.status).toBe(200);
 		expectNoStore(res);
 		const preview = (await res.json()) as Record<string, unknown>;
+		// RV-0: the per-request direct-local fact rides the preview — the
+		// section's confirm warns from it when the restore was confirmed from
+		// another device. This test app carries no remote-address middleware,
+		// so the ONE predicate's conservative not-local answer stands.
 		expect(Object.keys(preview).sort()).toEqual(
-			["createdAt", "droppedEntries", "entityCounts", "mergeAnalysis", "secretsIncluded", "tracesIncluded", "vtVersion"],
+			["createdAt", "directLocal", "droppedEntries", "entityCounts", "mergeAnalysis", "secretsIncluded", "tracesIncluded", "vtVersion"],
 		);
+		expect(preview.directLocal).toBe(false);
 		expect(preview.vtVersion).toBe(getCurrentVersion());
 		expect(typeof preview.createdAt).toBe("string");
 		expect(preview.secretsIncluded).toBe(false);

@@ -141,18 +141,26 @@ export interface BackupValidateWireResponse {
   readonly tracesIncluded: boolean;
   /** Every extracted entry the exclusion list removed, with its reason. */
   readonly droppedEntries: readonly DroppedArchiveEntry[];
+  /** Whether THIS request reaches the server directly from the machine it
+   *  runs on — the ONE `isDirectLocalRequest` derivation, answered per
+   *  request (RV-0). The section's confirm warns from it: a restore
+   *  confirmed from ANOTHER device closes Vibe Tavern and it must be started
+   *  again on the device it runs on. */
+  readonly directLocal: boolean;
 }
 
 /**
  * The Data section's archive surface (BR-10): the list of what lies in
  * `backups/`, the staging of one of those archives for the restore swap, and
  * the per-row delete — the recovery mode's machinery reused, not rebuilt.
- * The list and the delete are ordinary authenticated reads/writes of
- * metadata the user can already see on disk; the RESTORE staging carries the
- * recovery app's local-peer law (the route answers a remote viewer its 403
- * before the body is read) because a staged restore ENDS THE PROCESS: only
- * the machine the server runs on may trigger that. Refusals are the
- * staging's named `DomainError`s (`invalid_archive_name`,
+ * Since RV-0 (the owner's remote-boundary decision of 2026-12-12: Vibe
+ * Tavern is single-user) every one of the three answers EVERY device the
+ * owner authorized — the BR-10 direct-local gate is gone; a staged restore
+ * ends the process whoever confirmed it, and the LIST carries the per-request
+ * `directLocal` fact (the ONE `isDirectLocalRequest` derivation) so a
+ * restore confirmed from another device warns, in its confirm, that Vibe
+ * Tavern will close and must be started again on the device it runs on.
+ * Refusals are the staging's named `DomainError`s (`invalid_archive_name`,
  * `archive_not_found`, `staging_in_progress`) and the validator's stable
  * reasons, through the shared error mapping.
  */

@@ -184,7 +184,13 @@ describe("POST /api/backup/restore — stage, then exit once", () => {
 		await assertNoExitLandsWithinGrace(stopsBefore, exitsBefore);
 	});
 
-	it("refuses a body beyond the schema as a named 400 and does not exit", async () => {
+	it("refuses a merge without its conflict choice as the named 400 and does not exit", async () => {
+		// The schema carries the policy as optional (for the wire's sake), so
+		// this body PASSES the schema and the adapter's domain re-gate names
+		// the refusal — the two-layer precedent. Since RV-0 the interface
+		// always sends its keep-current default for every merge, so this body
+		// is a hostile or stale client's input, never the ordinary path; the
+		// refusal and the kept-exit behavior stay exactly as they were.
 		const stopsBefore = stops;
 		const exitsBefore = exits.length;
 		const res = await app.request(RESTORE_URL, {
@@ -195,6 +201,7 @@ describe("POST /api/backup/restore — stage, then exit once", () => {
 		expect(res.status).toBe(400);
 		const envelope = (await res.json()) as ErrorEnvelope;
 		expect(envelope.error.kind).toBe("Validation");
+		expect(envelope.error.details?.reason).toBe("missing_conflict_policy");
 		// Same whole-window observation, same delta rule: the green test's
 		// recorded exit stays in the array by design — this route must add
 		// nothing to it.

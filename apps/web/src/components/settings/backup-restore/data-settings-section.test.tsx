@@ -14,9 +14,14 @@
  * upload (start/chunk/complete) → preview (version, date, keys warning,
  * counts, conflict legend) → the mode control defaulting to merge → replace
  * + confirm → the non-dismissable restart notice (the leave guard refuses
- * the modal close); the archives list's rows + delete confirm + the
+ * the modal close); the RV-0 pins — a zero-conflict merge still sends the
+ * keep-current default, the captured body validated against the REAL wire
+ * schema, and a restore confirmed from another device carries the restart
+ * warning in its confirm; the archives list's rows + delete confirm + the
  * automatic-backup toggle's PATCH; the trace cleanup's preview-then-confirm
- * with the usage refetch.
+ * with the usage refetch; the restart wait (the staged notice polls /health
+ * like the loading placeholder: 503 keeps asking, a 200 reloads once) and
+ * the recorded outcome notice the section shows after the reload.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -68,6 +73,39 @@ const PREVIEW = {
   secretsIncluded: true,
   tracesIncluded: false,
   droppedEntries: [{ path: "logs/send-debug.log", reason: "install-local logs" }],
+  directLocal: true,
+};
+
+/** A zero-conflict preview — RV-0's ordinary path: nothing in conflict, so
+ *  the block shows no policy radios, and the merge still carries the
+ *  keep-current default on the wire. */
+const PREVIEW_NO_CONFLICTS = {
+  vtVersion: "1.5.1",
+  createdAt: "2026-12-01T00:00:00.000Z",
+  entityCounts: { characters: 2, chats: 1 },
+  mergeAnalysis: {
+    characters: { new: 1, identical: 1, conflict: 0 },
+    chats: { new: 1, identical: 0, conflict: 0 },
+  },
+  secretsIncluded: false,
+  tracesIncluded: false,
+  droppedEntries: [],
+  directLocal: true,
+};
+
+/** The recorded outcome the status route answers after a restart (the shape
+ *  the server parses out of `restore-result.json`). */
+const RESTORE_OUTCOME = {
+  resultVersion: 1,
+  status: "applied",
+  mode: "replace",
+  nonce: "nonce-section-test",
+  restorePoint: "pre-restore-2026-12-02T00-00-00-000Z.vtbackup",
+  reason: null,
+  detail: null,
+  movedAsideDir: "replaced-2026-12-02T00-00-00-000Z",
+  appliedCount: 4,
+  finishedAt: "2026-12-02T00:10:00.000Z",
 };
 
 const ARCHIVES = [
@@ -92,6 +130,15 @@ const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 3
 let requests: string[];
 let usageCalls: number;
 let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string }[] = [];
+/** The list's per-request direct-local fact (RV-0) — flipped by the remote tests. */
+let archivesDirectLocal = true;
+/** The validate route's answer — flipped to a remote or zero-conflict preview per test. */
+let validateAnswer: Record<string, unknown> = PREVIEW;
+/** The restore-status route's answer — the recorded outcome after a restart. */
+let restoreStatusAnswer: unknown = null;
+/** GET /health's status while the staged notice polls it (503 = still starting). */
+let healthStatus = 503;
+let healthCalls = 0;
 /** The bodies the section actually PUT on the wire — the router records them. */
 let backupBodies: unknown[] = [];
 let restoreBodies: unknown[] = [];
@@ -111,6 +158,11 @@ beforeEach(() => {
   requests = [];
   usageCalls = 0;
   archivesAnswer = [];
+  archivesDirectLocal = true;
+  validateAnswer = PREVIEW;
+  restoreStatusAnswer = null;
+  healthStatus = 503;
+  healthCalls = 0;
   backupBodies = [];
   restoreBodies = [];
   parkNextChunk = false;
@@ -143,13 +195,21 @@ beforeEach(() => {
     if (method === "POST" && url.includes("/api/backup/upload/upload-1/complete")) {
       return reply({ uploadId: "upload-1", size: 1024, sha256: "a".repeat(64) });
     }
-    if (method === "POST" && url.includes("/api/backup/upload/validate")) return reply(PREVIEW);
+    if (method === "POST" && url.includes("/api/backup/upload/validate")) return reply(validateAnswer);
     if (method === "POST" && url === "/api/backup/restore") {
       restoreBodies.push(init?.body);
       return reply({ restartRequired: true });
     }
     if (method === "POST" && url === "/api/backup/archives/restore") return reply(restoreStagedAnswer);
-    if (method === "GET" && url === "/api/backup/archives") return reply({ archives: archivesAnswer });
+    if (method === "GET" && url === "/api/backup/archives") return reply({ archives: archivesAnswer, directLocal: archivesDirectLocal });
+    if (method === "GET" && url === "/api/backup/restore/status") return reply(restoreStatusAnswer);
+    if (method === "GET" && url === "/health") {
+      healthCalls += 1;
+      return new Response(JSON.stringify({ ok: healthStatus === 200, service: "vibe-tavern-api" }), {
+        status: healthStatus,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
     if (method === "DELETE" && url.startsWith("/api/backup/archives/")) return reply({ deleted: true });
     if (method === "PATCH" && url.includes("/api/settings/ui")) {
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
@@ -385,6 +445,68 @@ describe("restore flow", () => {
     expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
   });
 
+  // RV-0 (the closing review's finding F): with a zero-conflict preview the
+  // block used to omit `conflictPolicy` — and the real adapter refused that
+  // merge with `missing_conflict_policy` before staging. The defect was
+  // invisible to a component test's echo of the translation function: it
+  // lived in what reached the API seam. So this pin drives the component with
+  // a conflict-free preview, captures the body that reaches the seam, and
+  // validates THAT body against the REAL wire schema of api-contracts — the
+  // same boundary the server re-gates behind.
+  test("a merge with no conflicts still sends the keep-current default, valid against the real wire schema", async () => {
+    validateAnswer = PREVIEW_NO_CONFLICTS;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    // Nothing is in conflict: no legend row, and NO policy radios — the user
+    // is never asked a question that cannot change the result.
+    expect(view.queryByText("settings_data_merge_legend_conflict", { exact: false })).toBeNull();
+    expect(view.queryByRole("radio", { name: "settings_data_restore_conflict_keep_current" })).toBeNull();
+
+    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+    const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+
+    // THE pin: the default rides the wire even with no conflicts on screen.
+    expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
+    const { backupRestoreRequestSchema } = await import("@vibe-tavern/api-contracts");
+    const parsed = backupRestoreRequestSchema.safeParse(JSON.parse(String(restoreBodies[0])));
+    expect(parsed.success).toBe(true);
+  });
+
+  // RV-0: a restore confirmed from another device warns, in the confirm,
+  // that Vibe Tavern will close and must be started again on the device it
+  // runs on (the owner's remote-boundary decision of 2026-12-12).
+  test("a restore confirmed from another device carries the restart warning in the confirm", async () => {
+    validateAnswer = { ...PREVIEW, directLocal: false };
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+    expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_confirm_remote_body")).toBeTruthy();
+  });
+
+  test("a direct-local restore's confirm carries no restart warning", async () => {
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+    expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
+  });
+
   test("the staged restart notice is non-dismissable in the settings modal", async () => {
     const dispose = registerDataSettingsSection();
     try {
@@ -486,6 +608,79 @@ describe("automatic backups", () => {
     fireEvent.click(confirm[0] as HTMLButtonElement);
     expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
     expect(requests.some((entry) => entry === "POST /api/backup/archives/restore")).toBe(true);
+  });
+
+  test("an archive restore confirmed from another device carries the warning; a local one does not", async () => {
+    archivesAnswer = ARCHIVES;
+    archivesDirectLocal = false;
+    const view = render(<DataSettingsSection />);
+    const restoreButtons = await view.findAllByRole("button", { name: "recovery_restore_choose" });
+    fireEvent.click(restoreButtons[0] as HTMLButtonElement);
+    expect(view.getByText("settings_data_archives_restore_confirm_body")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_confirm_remote_body")).toBeTruthy();
+
+    // The delete confirm — the other archive action — needs no restart warning.
+    fireEvent.click(view.getByRole("button", { name: "cancel" }));
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    expect(view.getByText("settings_data_archives_delete_confirm_body")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
+  });
+});
+
+describe("the restart wait and the recorded outcome", () => {
+  // RV-0: while the staged notice is up the open page asks /health exactly the
+  // way the loading placeholder does — every second; a network error and the
+  // start's 503 both mean "not back yet"; a 200 means Vibe Tavern is serving
+  // again and the page reloads ONCE into it.
+  test("the staged notice polls /health: a 503 keeps asking, a 200 reloads once", async () => {
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      const view = render(<DataSettingsSection />);
+      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [pickedFile()] } });
+      await view.findByText("settings_data_restore_preview_title_versioned");
+      fireEvent.click(view.getByText("import_replace"));
+      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      expect(confirm.length).toBe(1);
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+      expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+
+      // The server is gone (the start's 503): the page keeps asking.
+      await waitFor(() => expect(healthCalls).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // The server answers: exactly one reload.
+      healthStatus = 200;
+      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    } finally {
+      reloadSpy.mockRestore();
+    }
+  });
+
+  test("the Data section shows the outcome the restart recorded, with its detail line", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "recovery_incomplete", detail: "a data file was held by another program" };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_failed")).toBeTruthy();
+    // The server's own technical line rides under the sentence — the section's
+    // refusal idiom (the mapped sentence, the technical line under it).
+    expect(view.getByText("a data file was held by another program")).toBeTruthy();
+
+    // An applied outcome gets its own sentence.
+    view.unmount();
+    restoreStatusAnswer = RESTORE_OUTCOME;
+    const applied = render(<DataSettingsSection />);
+    expect(await applied.findByText("settings_data_restore_outcome_applied")).toBeTruthy();
+
+    // No record — no notice at all (a fresh install or a never-restored one).
+    applied.unmount();
+    restoreStatusAnswer = null;
+    const empty = render(<DataSettingsSection />);
+    expect(await empty.findByText("settings_data_usage_database")).toBeTruthy();
+    expect(empty.queryByText("settings_data_restore_outcome_applied")).toBeNull();
+    expect(empty.queryByText("settings_data_restore_outcome_failed")).toBeNull();
+    expect(empty.queryByText("settings_data_restore_outcome_rolled_back")).toBeNull();
   });
 });
 

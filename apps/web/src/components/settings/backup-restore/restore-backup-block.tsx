@@ -3,13 +3,19 @@
  * → chunked upload with progress (cancellable; the abandoned staging dies in
  * the start-up sweep) → the validation preview (date, version, counts, the
  * merge analysis's per-root counts, the keys/traces flags, the dropped
- * entries) → Replace all / Merge with current — the lorebook
- * import's pair and wording (`import_merge` / `import_replace`, the plan's
- * named source) — then, for a merge with conflicts, ONE choice for all of
- * them → the destructive confirm → the section's non-dismissable restart
- * notice (`onStaged`). A refusal draws ONE mapped sentence
- * (`backup-refusal-key.ts`) with the server's technical line under it — the
- * recovery dialog's failed-state idiom.
+ * entries, the per-request `directLocal` fact) → Replace all / Merge with
+ * current — the lorebook import's pair and wording (`import_merge` /
+ * `import_replace`, the plan's named source) — then, for a merge with
+ * conflicts, ONE choice for all of them → the destructive confirm — which
+ * carries the restart warning when the restore was confirmed from ANOTHER
+ * device (RV-0: Vibe Tavern will close and must be started again on the
+ * device it runs on) — → the section's non-dismissable restart
+ * notice (`onStaged`). A merge ALWAYS sends its policy: the keep-current
+ * default when the preview had no conflicts (a conflict-free merge has
+ * nothing to resolve), the chosen one otherwise; a replace sends none. A
+ * refusal draws ONE mapped sentence (`backup-refusal-key.ts`) with the
+ * server's technical line under it — the recovery dialog's failed-state
+ * idiom.
  *
  * Segmented controls carry `wrap mobileFill mobileSelect` (the scope/depth
  * idiom): Russian runs 20–30% longer than EN, so nothing here has a fixed
@@ -123,12 +129,17 @@ export function RestoreBackupBlock({ onStaged }: { onStaged: () => void }) {
 
   const onConfirm = async (): Promise<void> => {
     if (phase.kind !== "preview") return;
-    const { uploadId, mode, conflictPolicy, preview } = phase;
+    const { uploadId, mode, conflictPolicy } = phase;
     setPhase({ kind: "staging" });
     const staged = await restoreBackupUpload({
       uploadId,
       mode,
-      conflictPolicy: mode === "merge" && hasConflicts(preview) ? conflictPolicy : undefined,
+      // RV-0: EVERY merge carries its policy — when the preview had no
+      // conflicts the radios never rendered and this is the block's
+      // keep-current default (a conflict-free merge has nothing to resolve,
+      // so the choice cannot matter, but the adapter names a merge without
+      // a policy `missing_conflict_policy`). A replace sends none.
+      conflictPolicy: mode === "merge" ? conflictPolicy : undefined,
     });
     if (staged.kind === "staged") {
       onStaged();
@@ -370,9 +381,16 @@ function PreviewBody({ phase, onMode, onPolicy, onConfirm }: {
         <DestructiveConfirmModal
           title={t("recovery_confirm_title", { date: confirmDate })}
           body={
-            phase.mode === "replace"
-              ? t("settings_data_restore_confirm_replace_body")
-              : t("settings_data_restore_confirm_merge_body")
+            <>
+              {phase.mode === "replace"
+                ? t("settings_data_restore_confirm_replace_body")
+                : t("settings_data_restore_confirm_merge_body")}
+              {/* RV-0: a restore confirmed from another device closes Vibe
+                  Tavern there — the owner's warning, in the plan's wording. */}
+              {!preview.directLocal && (
+                <span className="mt-2 block">{t("settings_data_restore_confirm_remote_body")}</span>
+              )}
+            </>
           }
           confirmLabel={t("recovery_restore_choose")}
           onConfirm={() => {

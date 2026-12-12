@@ -401,6 +401,34 @@ describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 		expect(caught.details?.reason).toBe("unknown_upload");
 	});
 
+	it("stages a zero-conflict merge with the interface's keep-current body (RV-0)", async () => {
+		// The closing review's finding F, at the real boundary: the ordinary
+		// interface path — a merge whose preview has NO conflicts — used to be
+		// refused with `missing_conflict_policy` before staging, because the
+		// block omitted the field and the adapter demanded it. Since RV-0 the
+		// block ALWAYS sends its keep-current default for a merge (a
+		// conflict-free merge has nothing to resolve, so the choice cannot
+		// matter); the REAL adapter must stage that exact body. This fixture IS
+		// a zero-conflict merge: the archive was created from THIS install, so
+		// the analysis finds only identical rows.
+		const created = await adapter.createBackup({ secretsIncluded: false, tracesIncluded: false });
+		await extractDownload(created.archive, "merge-zero-conflict");
+		const archiveBytes = new Uint8Array(await readFile(join(dataRoot, "artifacts", "merge-zero-conflict.zip")));
+		const uploadId = await stageBytesThroughAdapter(archiveBytes);
+
+		const staged = await adapter.restoreBackup({ uploadId, mode: "merge", conflictPolicy: "keep-current" });
+		expect(staged.restartRequired).toBe(true);
+		expect(staged.mode).toBe("merge");
+		// The choice rides through unchanged — keep-current over an
+		// all-identical analysis changes nothing, and the staging says so.
+		if (!("conflictPolicy" in staged)) throw new Error("the merge staging answered without its conflict policy");
+		expect(staged.conflictPolicy).toBe("keep-current");
+		// The merge staging wrote the same marker contract a replace does.
+		const marker = JSON.parse(await Bun.file(pendingRestoreMarkerPath(dataDir)).text()) as PendingRestoreMarker;
+		expect(marker.mode).toBe("merge");
+		expect(marker.conflictPolicy).toBe("keep-current");
+	});
+
 	it("stages a validated upload for the restart swap and answers restartRequired", async () => {
 		const created = await adapter.createBackup({ secretsIncluded: true, tracesIncluded: true });
 		const extractDir = await extractDownload(created.archive, "restore-stage");

@@ -8,9 +8,11 @@
  * contract slice's operations). Where the recovery screen's owner-approved
  * sentence already says the right thing (a damaged archive, a newer VT, a
  * busy staging, a vanished archive), its KEY is reused — one copy of the
- * sentence; the settings-specific cases (a failed upload, a local-only
- * action) carry their own. Anything this build does not know falls back to
- * the generic technical-error sentence.
+ * sentence; the settings-specific case (a failed upload) carries its own.
+ * Since RV-0 no STATUS is special: the BR-10 direct-local gate is gone
+ * (every backup operation answers every authorized device), so a 403 falls
+ * to the fallback like any unknown refusal. Anything this build does not
+ * know falls back to the generic technical-error sentence.
  *
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
@@ -67,7 +69,6 @@ const CODE_KEYS = {
   newer: "recovery_restore_fail_newer",
   gone: "recovery_restore_fail_gone",
   busy: "recovery_restore_fail_busy",
-  localOnly: "settings_data_restore_fail_local_only",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -77,13 +78,13 @@ export type BackupRefusalKey =
   | typeof FALLBACK_KEY;
 
 /**
- * Maps a refused call to the ONE key the section renders. Order: the 403
- * local gate first (the gate answers no code by design), then the named
+ * Maps a refused call to the ONE key the section renders. Order: the named
  * codes — upload family before the damaged family (`checksum_mismatch`
- * names a failed upload verification on BR-4's seam), then the fallback.
+ * names a failed upload verification on BR-4's seam) — then the fallback.
+ * No status is special: the direct-local gate's 403 mapping is gone with
+ * the gate itself (RV-0).
  */
 export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
-  if (refusal.status === 403) return CODE_KEYS.localOnly;
   if (refusal.code !== null) {
     if ((UPLOAD_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.upload;
     if ((DAMAGED_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.damaged;

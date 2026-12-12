@@ -258,6 +258,7 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 			secretsIncluded: false,
 			tracesIncluded: false,
 			droppedEntries: [],
+			directLocal: true,
 		};
 		globalThis.fetch = mockFetch(async (input, init) => {
 			record(String(input), init?.method ?? "GET", init?.body);
@@ -305,16 +306,23 @@ describe("the archives already in backups/", () => {
 	it("lists a valid body and refuses a hostile item", async () => {
 		globalThis.fetch = mockFetch(async (input) => {
 			record(String(input), "GET", null);
-			return jsonOk({ archives: [ARCHIVE] });
+			return jsonOk({ archives: [ARCHIVE], directLocal: true });
 		});
 		const listed = await backupApi.listBackupArchives();
-		expect(listed).toEqual({ kind: "list", archives: [ARCHIVE] });
+		// RV-0: the list carries the server's ONE direct-local derivation —
+		// the section's remote-restore warning reads it.
+		expect(listed).toEqual({ kind: "list", archives: [ARCHIVE], directLocal: true });
 		expect(calls[0]?.url).toBe("/api/backup/archives");
 
-		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, kind: "mysterious" }] }));
+		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, kind: "mysterious" }], directLocal: true }));
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
 
-		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, size: "12" }] }));
+		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, size: "12" }], directLocal: true }));
+		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
+
+		// A list without the direct-local fact is a body this build cannot
+		// trust — the warning would silently never show.
+		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [ARCHIVE] }));
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
 	});
 
@@ -323,12 +331,12 @@ describe("the archives already in backups/", () => {
 	// cannot trust: the failed line, never rows dated by a copy's mtime.
 	it("refuses a row missing archivedAt", async () => {
 		globalThis.fetch = mockFetch(async () =>
-			jsonOk({ archives: [{ name: "auto-1.vtbackup", size: 12, modifiedAt: "2026-12-01T00:00:00.000Z", kind: "auto-backup" }] }),
+			jsonOk({ archives: [{ name: "auto-1.vtbackup", size: 12, modifiedAt: "2026-12-01T00:00:00.000Z", kind: "auto-backup" }], directLocal: false }),
 		);
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
 	});
 
-	it("stages one archive; a 403 answers the local-only facts", async () => {
+	it("stages one archive; a refusal carries its facts", async () => {
 		globalThis.fetch = mockFetch(async (input, init) => {
 			record(String(input), init?.method ?? "GET", init?.body);
 			return jsonOk({ restartRequired: true, name: "auto-1.vtbackup", kind: "db-only", createdAt: null });
@@ -420,7 +428,7 @@ describe("storage usage + trace cleanup", () => {
 });
 
 describe("backupRefusalKey", () => {
-	it("maps the local gate before any code", () => {
-		expect(refusalKey.backupRefusalKey({ status: 403, code: null })).toBe("settings_data_restore_fail_local_only");
+	it("a 403 is no special sentence any more — the local gate is gone (RV-0)", () => {
+		expect(refusalKey.backupRefusalKey({ status: 403, code: null })).toBe("settings_data_restore_fail_generic");
 	});
 });
