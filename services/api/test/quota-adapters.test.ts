@@ -315,12 +315,18 @@ describe("deepseek adapter", () => {
 describe("openrouter adapter", () => {
 	const KEY_SPEC = () => openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk")[0]!;
 
-	test("polls only /key so regular inference keys never require /credits", () => {
+	test("builds an independent fixed-origin /credits read using the saved key", () => {
 		const specs = openrouterQuotaAdapter.buildRequests("https://openrouter.ai/api/v1", "sk-test");
 		expect(specs.map((spec) => spec.url)).toEqual([
 			"https://openrouter.ai/api/v1/key",
 		]);
 		expect(openrouterQuotaAdapter.version).toBe(2);
+		expect(openrouterQuotaAdapter.accountBalance.buildRequest("https://openrouter.ai/api/v1/", "sk-test")).toEqual({
+			id: "credits", url: "https://openrouter.ai/api/v1/credits", method: "GET", redirect: "error", headers: specs[0]!.headers,
+		});
+		for (const endpoint of ["https://proxy.example/api/v1", "https://openrouter.ai/other", "http://openrouter.ai/api/v1"]) {
+			expect(openrouterQuotaAdapter.accountBalance.buildRequest(endpoint, "sk-test")).toBeNull();
+		}
 	});
 
 	test("normalizes the /key fixture into spend-limit window and key remainder without inventing balances or free counts", async () => {
@@ -336,22 +342,15 @@ describe("openrouter adapter", () => {
 		expect(reading.balances).toBeUndefined();
 	});
 
-	test("keeps an independently provided /credits balance distinctly labelled alongside /key facts", async () => {
-		const keySpec = KEY_SPEC();
-		const reading = openrouterQuotaAdapter.normalize([
-			{ spec: keySpec, json: await fixture("openrouter-key") },
-			{
-				spec: { id: "credits", url: "https://openrouter.ai/api/v1/credits", method: "GET", headers: keySpec.headers },
-				json: await fixture("openrouter-credits"),
-			},
-		]);
-		expect(reading.openRouterKey).toEqual({
-			spendLimit: { state: "limited", remainingUsd: "35", limitUsd: "50", reset: null },
-		});
-		// 25.1 - 24.8 is 0.29999999999999716 in IEEE-754; the adapter must not ship that.
-		expect(reading.balances).toEqual([
-			{ kind: "credits", unit: "credits", amount: "0.3", primary: true },
-		]);
+	test("normalizes /credits independently and subtracts the original decimal lexemes", async () => {
+		const { read } = openrouterQuotaAdapter.accountBalance;
+		expect(await read(new Response(await Bun.file(join(FIXTURES, "openrouter-credits.json")).text()))).toBe("0.3");
+		expect(await read(new Response('{"data":{"total_credits":100.5,"total_usage":25.75}}'))).toBe("74.75");
+		expect(await read(new Response('{"data":{"total_credits":1.000000000000000001,"total_usage":1}}'))).toBe("0.000000000000000001");
+		expect(await read(new Response('{"data":{"total_credits":1.1e-8,"total_usage":1e-8}}'))).toBe("0.000000001");
+		for (const data of [{}, { total_credits: "wrong", total_usage: 1 }, { total_credits: 1, total_usage: null }]) {
+			await expect(read(Response.json({ data }))).rejects.toThrow();
+		}
 	});
 
 	test("captures high-precision limit_remaining and free_model_daily_requests cleanly", () => {
@@ -527,17 +526,10 @@ describe("openrouter adapter", () => {
 		});
 	});
 
-	test("an overspent independently authorized account reports zero credits, never a negative balance", () => {
-		const keySpec = KEY_SPEC();
-		const reading = openrouterQuotaAdapter.normalize([
-			{ spec: keySpec, json: { data: { limit: null, limit_remaining: null } } },
-			{
-				spec: { id: "credits", url: "https://openrouter.ai/api/v1/credits", method: "GET", headers: keySpec.headers },
-				json: { data: { total_credits: 10, total_usage: 14.5 } },
-			},
-		]);
-		expect(reading.balances).toEqual([{ kind: "credits", unit: "credits", amount: "0", primary: true }]);
-		expect(reading.openRouterKey?.spendLimit.state).toBe("unlimited");
+	test("a valid overspent account reports zero available credits, never a negative balance", async () => {
+		expect(await openrouterQuotaAdapter.accountBalance.read(
+			Response.json({ data: { total_credits: 10, total_usage: 14.5 } }),
+		)).toBe("0");
 	});
 });
 

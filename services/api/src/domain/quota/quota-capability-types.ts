@@ -62,6 +62,7 @@ export interface QuotaRequestSpec {
 	readonly method: "GET" | "POST";
 	readonly headers: Readonly<Record<string, string>>;
 	readonly body?: string;
+	readonly redirect?: "error";
 }
 
 export interface QuotaRequestResult {
@@ -78,6 +79,12 @@ export interface QuotaNormalizedReading {
 	readonly windows?: readonly ProviderQuotaWindow[];
 	readonly balances?: readonly ProviderBalanceAmount[];
 	readonly openRouterKey?: OpenRouterKeyQuota;
+}
+
+/** A supplemental account read: failure does not invalidate the adapter's main quota response. */
+export interface QuotaAccountBalanceReader {
+	buildRequest(baseUrl: string, apiKey: string): QuotaRequestSpec | null;
+	read(response: Response): Promise<string>;
 }
 
 /** The kinds an adapter can have. `none` is data, not an adapter. */
@@ -103,6 +110,7 @@ export interface QuotaCapabilityAdapter {
 	readonly allowedRequestOrigins: readonly string[];
 	readonly pollIntervalMs: number;
 	readonly requestTimeoutMs: number;
+	readonly accountBalance?: QuotaAccountBalanceReader;
 	buildRequests(baseUrl: string, apiKey: string): QuotaRequestSpec[];
 	normalize(results: readonly QuotaRequestResult[]): QuotaNormalizedReading;
 }
