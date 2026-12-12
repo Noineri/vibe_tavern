@@ -52,10 +52,12 @@ import {
 	agentReviewRounds,
 	builtinExperienceDismissals,
 	experienceCopilotThreads,
+	experienceChatConfigs,
 	createStoreContainer,
 	type StoreContainer,
 } from "@vibe-tavern/db";
-import { applyMergePolicies, type AssetFileFact, type MergeApplyResult, type MergeConflictPolicy } from "../src/domain/backup/backup-merge-apply.js";
+import { MERGE_CONFLICT_POLICIES, applyMergePolicies, type AssetFileFact, type MergeApplyResult, type MergeConflictPolicy } from "../src/domain/backup/backup-merge-apply.js";
+import { DomainError } from "../src/shared/errors.js";
 
 const NOW = "2026-12-11T00:00:00.000Z";
 
@@ -567,5 +569,317 @@ describe("merge engine — keep both", () => {
 		} finally {
 			merged.close();
 		}
+	});
+});
+
+// ─── RV-7: mutually dependent arrivals merge together; every skip counts ─────
+
+/**
+ * RV-7 fixtures: an ISOLATED install pair (fresh roots, exact assertions —
+ * immune to the shared fixture's cross-test mutations above), built on the
+ * real mutual-dependency site: `experience_chat_configs.context_source_chat_id`
+ * is a FOREIGN KEY to `chats.id` (the chats root's sibling site) on a table
+ * the chats root OWNS — two chats new to the current install, each owning a
+ * config row whose source points at the OTHER chat, are a genuine dependency
+ * cycle across two arriving entities.
+ *
+ * The backup-side client is CLOSED before the engine runs (the WAL
+ * discipline the shared fixtures use); every variant runs on its own scratch
+ * COPY of the backup file (`vacuumIntoWithRetry` + a raw connection), so
+ * these tests never mutate the fixture either side — and neither side's
+ * shared fixtures above bleed in.
+ */
+describe("merge engine — mutually dependent arrivals (RV-7)", () => {
+	const CYCLES_CHAR = "char-rv7";
+	const CHAT_RV7_A = "chat-rv7-a";
+	const CHAT_RV7_B = "chat-rv7-b";
+	const BRANCH_RV7_A = "branch-rv7-a";
+	const BRANCH_RV7_B = "branch-rv7-b";
+	const CONFIG_RV7_A = "cfg-rv7-a";
+	const CONFIG_RV7_B = "cfg-rv7-b";
+	/** A persona row existing in NEITHER install — the genuine missing dependency. */
+	const PERSONA_NOWHERE = "persona-rv7-nowhere";
+
+	let cyclesRootA = "";
+	let cyclesDbPathA = "";
+	let cyclesDbPathB = "";
+
+	async function makeCycleInstall(prefix: string): Promise<{ root: string; dbPath: string }> {
+		const root = await mkdtemp(join(tmpdir(), prefix));
+		const dbPath = join(root, "data", "vibe-tavern.db");
+		await mkdir(join(root, "data"), { recursive: true });
+		return { root, dbPath };
+	}
+
+	function seedCycleChat(db: StoreContainer["db"], chatId: string, branchId: string): void {
+		db.insert(chats)
+			.values({ id: chatId, characterId: CYCLES_CHAR, personaId: null, activeBranchId: branchId, promptPresetId: null, title: chatId, createdAt: NOW, updatedAt: NOW })
+			.run();
+		db.insert(chatBranches)
+			.values({ id: branchId, chatId, parentBranchId: null, label: branchId, createdAt: NOW })
+			.run();
+	}
+
+	function seedCycleConfig(db: StoreContainer["db"], configId: string, chatId: string, sourceChatId: string | null): void {
+		db.insert(experienceChatConfigs)
+			.values({ id: configId, chatId, enabled: false, contextSourceChatId: sourceChatId, createdAt: NOW, updatedAt: NOW })
+			.run();
+	}
+
+	beforeAll(async () => {
+		const current = await makeCycleInstall("vt-merge-rv7-a-");
+		const backup = await makeCycleInstall("vt-merge-rv7-b-");
+		cyclesRootA = current.root;
+		cyclesDbPathA = current.dbPath;
+		cyclesDbPathB = backup.dbPath;
+		const storesCurrent = await createStoreContainer(cyclesDbPathA, join(cyclesRootA, "data"));
+		const storesBackup = await createStoreContainer(cyclesDbPathB, join(backup.root, "data"));
+		// The current install is EMPTY: every backup entity is new, so the
+		// per-policy arrival counts are exact.
+		storesBackup.db
+			.insert(characters)
+			.values({ id: CYCLES_CHAR, name: "Cycle Host", description: "cycle host", createdAt: NOW, updatedAt: NOW })
+			.run();
+		// The mutual pair: chat A's config names chat B as its RP-context
+		// source, chat B's config names chat A. (Both chat shells go in before
+		// the configs — the source FK is immediate, the pair's edges point at
+		// each other.)
+		seedCycleChat(storesBackup.db, CHAT_RV7_A, BRANCH_RV7_A);
+		seedCycleChat(storesBackup.db, CHAT_RV7_B, BRANCH_RV7_B);
+		seedCycleConfig(storesBackup.db, CONFIG_RV7_A, CHAT_RV7_A, CHAT_RV7_B);
+		seedCycleConfig(storesBackup.db, CONFIG_RV7_B, CHAT_RV7_B, CHAT_RV7_A);
+		storesCurrent.db.$client.close();
+		storesBackup.db.$client.close();
+	});
+
+	/** A scratch COPY of the cycles backup file, for one test's variant rows. */
+	async function cyclesBackupScratch(name: string): Promise<string> {
+		const scratch = join(cyclesRootA, `.tmp-rv7-${name}-${crypto.randomUUID()}.db`);
+		await vacuumIntoWithRetry(cyclesDbPathB, scratch);
+		return scratch;
+	}
+
+	async function runCyclesMerge(policy: MergeConflictPolicy, backupDbPath: string): Promise<{ result: MergeApplyResult; merged: Database }> {
+		const destination = join(cyclesRootA, `.tmp-merged-rv7-${policy}-${crypto.randomUUID()}.db`);
+		const result = await applyMergePolicies({
+			currentDbPath: cyclesDbPathA,
+			backupDbCopyPath: backupDbPath,
+			destinationPath: destination,
+			conflictPolicy: policy,
+			secretsIncluded: true,
+			assetFileFacts: {},
+		});
+		const merged = new Database(destination, { readonly: true });
+		return { result, merged };
+	}
+
+	it("merges a mutual pair together under every policy, counted, FK-clean", async () => {
+		for (const policy of MERGE_CONFLICT_POLICIES) {
+			const { result, merged } = await runCyclesMerge(policy, cyclesDbPathB);
+			try {
+				// Both chats arrived with their config rows; the mutual pointers
+				// survived the rewrite (no collision, so the ids kept their names).
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id IN (?, ?)", CHAT_RV7_A, CHAT_RV7_B)).toBe(2);
+				expect(scalar(merged, "SELECT context_source_chat_id FROM experience_chat_configs WHERE id = ?", CONFIG_RV7_A)).toBe(CHAT_RV7_B);
+				expect(scalar(merged, "SELECT context_source_chat_id FROM experience_chat_configs WHERE id = ?", CONFIG_RV7_B)).toBe(CHAT_RV7_A);
+				// The pair is counted as inserted (the host character + both chats) —
+				// never lost, never skipped, under every policy.
+				expect(result.applied.inserted).toBe(3);
+				expect(result.skippedEntities).toEqual({});
+				expect(fkViolations(merged)).toEqual([]);
+			} finally {
+				merged.close();
+			}
+		}
+	});
+
+	it("skips and counts a mutual pair when one member also references a row of neither install", async () => {
+		// Chat A's config keeps its mutual edge (context_source_chat_id → chat B)
+		// AND references a persona that exists in NEITHER install
+		// (context_source_persona_id → personas.id). The pair is mutually
+		// dependent, so the missing dependency must not hang the pair's decision:
+		// A skips, the skip travels the cycle edge into B, both are counted under
+		// their root, and the merge is never refused.
+		const scratch = await cyclesBackupScratch("missing-dep");
+		try {
+			const raw = new Database(scratch);
+			raw.query("UPDATE experience_chat_configs SET context_source_persona_id = ? WHERE id = ?").run(PERSONA_NOWHERE, CONFIG_RV7_A);
+			raw.close();
+			const { result, merged } = await runCyclesMerge("keep-current", scratch);
+			try {
+				// The merge completed — not refused; neither chat arrived.
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id IN (?, ?)", CHAT_RV7_A, CHAT_RV7_B)).toBe(0);
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM experience_chat_configs WHERE id IN (?, ?)", CONFIG_RV7_A, CONFIG_RV7_B)).toBe(0);
+				// Both skipped, counted under their root — no silent loss.
+				expect(result.skippedEntities).toEqual({ chats: 2 });
+				// The host character still arrived.
+				expect(result.applied.inserted).toBe(1);
+				expect(fkViolations(merged)).toEqual([]);
+			} finally {
+				merged.close();
+			}
+		} finally {
+			await rm(scratch, { force: true });
+		}
+	});
+
+	it("carries the skip through the cycle into a third dependent arrival", async () => {
+		const scratch = await cyclesBackupScratch("dependent");
+		try {
+			const raw = new Database(scratch);
+			raw.query("UPDATE experience_chat_configs SET context_source_persona_id = ? WHERE id = ?").run(PERSONA_NOWHERE, CONFIG_RV7_A);
+			// A third new chat whose config's RP-context source points at the
+			// pair member B: it is not in the cycle, but it depends on it.
+			raw.query("INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat-rv7-c', ?, 'branch-rv7-c', 'chat-rv7-c', ?, ?)").run(CYCLES_CHAR, NOW, NOW);
+			raw.query("INSERT INTO chat_branches (id, chat_id, parent_branch_id, label, created_at) VALUES ('branch-rv7-c', 'chat-rv7-c', NULL, 'branch-rv7-c', ?)").run(NOW);
+			raw.query("INSERT INTO experience_chat_configs (id, chat_id, context_source_chat_id, created_at, updated_at) VALUES ('cfg-rv7-c', 'chat-rv7-c', ?, ?, ?)").run(CHAT_RV7_B, NOW, NOW);
+			raw.close();
+			const { result, merged } = await runCyclesMerge("keep-current", scratch);
+			try {
+				// A skips (missing persona) → B skips (cycle edge) → C skips with
+				// the pair member it depends on. All three counted, none written.
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id = ?", CHAT_RV7_A)).toBe(0);
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id = ?", CHAT_RV7_B)).toBe(0);
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id = 'chat-rv7-c'")).toBe(0);
+				expect(result.skippedEntities).toEqual({ chats: 3 });
+				expect(result.applied.inserted).toBe(1);
+				expect(fkViolations(merged)).toEqual([]);
+			} finally {
+				merged.close();
+			}
+		} finally {
+			await rm(scratch, { force: true });
+		}
+	});
+
+	it("leaves no arrival undecided on a mixed fixture: written or counted, through the result", async () => {
+		const scratch = await cyclesBackupScratch("mixed");
+		try {
+			const raw = new Database(scratch);
+			raw.query("UPDATE experience_chat_configs SET context_source_persona_id = ? WHERE id = ?").run(PERSONA_NOWHERE, CONFIG_RV7_A);
+			// The dirty pair gains its dependent third chat C, a second CLEAN
+			// mutual pair (X ↔ Y), and a clean standalone chat W.
+			raw.query("INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat-rv7-c', ?, 'branch-rv7-c', 'chat-rv7-c', ?, ?)").run(CYCLES_CHAR, NOW, NOW);
+			raw.query("INSERT INTO chat_branches (id, chat_id, parent_branch_id, label, created_at) VALUES ('branch-rv7-c', 'chat-rv7-c', NULL, 'branch-rv7-c', ?)").run(NOW);
+			raw.query("INSERT INTO experience_chat_configs (id, chat_id, context_source_chat_id, created_at, updated_at) VALUES ('cfg-rv7-c', 'chat-rv7-c', ?, ?, ?)").run(CHAT_RV7_B, NOW, NOW);
+			for (const [chatId, sourceChatId] of [
+				["chat-rv7-x", "chat-rv7-y"],
+				["chat-rv7-y", "chat-rv7-x"],
+				["chat-rv7-w", null],
+			] as const) {
+				raw.query("INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)").run(chatId, CYCLES_CHAR, `branch-${chatId}`, chatId, NOW, NOW);
+				raw.query("INSERT INTO chat_branches (id, chat_id, parent_branch_id, label, created_at) VALUES (?, ?, NULL, ?, ?)").run(`branch-${chatId}`, chatId, `branch-${chatId}`, NOW);
+				raw.query("INSERT INTO experience_chat_configs (id, chat_id, context_source_chat_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(`cfg-${chatId}`, chatId, sourceChatId, NOW, NOW);
+			}
+			raw.close();
+			const { result, merged } = await runCyclesMerge("keep-current", scratch);
+			try {
+				// The clean pair and the standalone arrived; the dirty pair and its
+				// dependent skipped and were counted.
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id IN (?, ?)", "chat-rv7-x", "chat-rv7-y")).toBe(2);
+				expect(scalar(merged, "SELECT COUNT(*) AS n FROM chats WHERE id = 'chat-rv7-w'")).toBe(1);
+				expect(result.applied.inserted).toBe(4);
+				expect(result.skippedEntities).toEqual({ chats: 3 });
+				// Every arrival is either written or counted — the result itself
+				// accounts for all 7 planted entities (the host character + 6 chats).
+				const countedSkips = Object.values(result.skippedEntities).reduce((sum, n) => sum + n, 0);
+				expect(result.applied.inserted + result.applied.overwritten + result.applied.keptBoth + countedSkips).toBe(7);
+				expect(fkViolations(merged)).toEqual([]);
+			} finally {
+				merged.close();
+			}
+		} finally {
+			await rm(scratch, { force: true });
+		}
+	});
+
+	it("removes the exact destination copy when a commit-time failure refuses the merge", async () => {
+		// Own install pair: the current install holds chat X; the backup holds
+		// the same chat with different content (a «take from backup» conflict —
+		// B1 replaces it before the skip pass) plus X's config pointing at a
+		// chat that exists in neither install. Take-backup conflicts never
+		// skip (a half-applied overwrite is impossible by construction), so the
+		// dangling FK rides to COMMIT and the deferred check refuses the merge.
+		// The engine must then remove ITS copy — the exact path, sidecars
+		// included — and never touch the current install's file.
+		const current = await makeCycleInstall("vt-merge-rv7-rba-");
+		const backup = await makeCycleInstall("vt-merge-rv7-rbb-");
+		const storesCurrent = await createStoreContainer(current.dbPath, join(current.root, "data"));
+		const storesBackup = await createStoreContainer(backup.dbPath, join(backup.root, "data"));
+		const ROLLBACK_CHAR = "char-rv7-rb";
+		const ROLLBACK_CHAT = "chat-rv7-rb";
+		const ROLLBACK_BRANCH = "branch-rv7-rb";
+		storesCurrent.db
+			.insert(characters)
+			.values({ id: ROLLBACK_CHAR, name: "Rollback Host", description: "current", createdAt: NOW, updatedAt: NOW })
+			.run();
+		storesCurrent.db
+			.insert(chats)
+			.values({ id: ROLLBACK_CHAT, characterId: ROLLBACK_CHAR, activeBranchId: ROLLBACK_BRANCH, title: "current X", createdAt: NOW, updatedAt: NOW })
+			.run();
+		storesCurrent.db
+			.insert(chatBranches)
+			.values({ id: ROLLBACK_BRANCH, chatId: ROLLBACK_CHAT, parentBranchId: null, label: ROLLBACK_BRANCH, createdAt: NOW })
+			.run();
+		storesBackup.db
+			.insert(characters)
+			.values({ id: ROLLBACK_CHAR, name: "Rollback Host", description: "current", createdAt: NOW, updatedAt: NOW })
+			.run();
+		storesBackup.db
+			.insert(chats)
+			.values({ id: ROLLBACK_CHAT, characterId: ROLLBACK_CHAR, activeBranchId: ROLLBACK_BRANCH, title: "backup X", createdAt: NOW, updatedAt: NOW })
+			.run();
+		storesBackup.db
+			.insert(chatBranches)
+			.values({ id: ROLLBACK_BRANCH, chatId: ROLLBACK_CHAT, parentBranchId: null, label: ROLLBACK_BRANCH, createdAt: NOW })
+			.run();
+		// Both clients closed: the engine reads the current file through
+		// VACUUM INTO and ATTACHes the backup file — the WAL discipline, and
+		// the byte-stable state the "unchanged" assertion pins.
+		storesCurrent.db.$client.close();
+		storesBackup.db.$client.close();
+		// The poison: X's config row names a chat that exists in NEITHER
+		// install. A validated backup is FK-consistent, so no container can
+		// insert this row — it is exactly the genuinely-broken backup the
+		// module doc names, the one whose missed reference surfaces as a
+		// COMMIT failure instead of a skip. A raw connection writes it with
+		// FK enforcement off.
+		const rawBackup = new Database(backup.dbPath);
+		rawBackup.exec("PRAGMA foreign_keys = OFF");
+		rawBackup
+			.query("INSERT INTO experience_chat_configs (id, chat_id, context_source_chat_id, created_at, updated_at) VALUES ('cfg-rv7-rb', ?, 'chat-rv7-nowhere', ?, ?)")
+			.run(ROLLBACK_CHAT, NOW, NOW);
+		rawBackup.close();
+
+		const currentBytes = new Uint8Array(await Bun.file(current.dbPath).arrayBuffer());
+		const destination = join(cyclesRootA, `.tmp-merged-rv7-rollback-${crypto.randomUUID()}.db`);
+		let failure: unknown = null;
+		try {
+			await applyMergePolicies({
+				currentDbPath: current.dbPath,
+				backupDbCopyPath: backup.dbPath,
+				destinationPath: destination,
+				conflictPolicy: "take-backup",
+				secretsIncluded: true,
+				assetFileFacts: {},
+			});
+		} catch (error) {
+			failure = error;
+		}
+		// The merge was refused for the commit-time FK violation...
+		expect(failure).toBeInstanceOf(DomainError);
+		expect((failure as DomainError).kind).toBe("Unprocessable");
+		expect((failure as DomainError).details?.reason).toBe("merge_apply_failed");
+		// ...the engine's exact destination copy is gone, no sidecars beside it...
+		expect(await Bun.file(destination).exists()).toBe(false);
+		expect(await Bun.file(`${destination}-wal`).exists()).toBe(false);
+		expect(await Bun.file(`${destination}-shm`).exists()).toBe(false);
+		// ...and the current install's file is byte-identical, its chat X row
+		// still carrying the current title.
+		const afterBytes = new Uint8Array(await Bun.file(current.dbPath).arrayBuffer());
+		expect(Buffer.from(afterBytes).equals(Buffer.from(currentBytes))).toBe(true);
+		const raw = new Database(current.dbPath, { readonly: true });
+		expect(scalar(raw, "SELECT title FROM chats WHERE id = ?", ROLLBACK_CHAT)).toBe("current X");
+		raw.close();
 	});
 });

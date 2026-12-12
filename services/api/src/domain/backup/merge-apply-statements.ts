@@ -191,6 +191,17 @@ export function identityColumns(tableFacts: MergeSchemaFacts, rule: RootEntityRu
 	throw new Error(`The merge engine cannot identify rows of ${tableFacts.table}.`);
 }
 
+/** Decode an encoded entity key back to its column values (the analysis's
+ *  `keyOf` encoding is a JSON array in fixed key order). Moved here from the
+ *  engine with the skip pass (RV-7): the engine's write phases and the skip
+ *  pass both decode the same encoding, and this module owns the key
+ *  vocabulary (the value type, the key predicates). */
+export function decodeKey(encodedKey: string): readonly MergeKeyValue[] {
+	const parsed: unknown = JSON.parse(encodedKey);
+	if (!Array.isArray(parsed)) throw new Error(`The merge engine cannot decode the entity key ${encodedKey}.`);
+	return parsed.map((value) => (value === null ? null : String(value)));
+}
+
 // ─── «Take from backup» write phases ─────────────────────────────────────────
 // Moved here from the engine when the JSON fix-up pass pushed it over its
 // arch-gate cap (the same recorded-extraction remedy as the skip pass before

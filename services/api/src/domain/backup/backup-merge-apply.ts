@@ -69,7 +69,12 @@
  * install does not have (under keep-current a conflicting chat does not
  * arrive, so a copilot thread bound to a branch only the backup's version
  * has would otherwise refuse the WHOLE merge at COMMIT), and losing it
- * without a trace is not acceptable. Both skip kinds — these entity skips
+ * without a trace is not acceptable. Arrivals that depend only on EACH OTHER
+ * — a dependency cycle (two new chats whose experience configs name each
+ * other as the RP-context source) — are not stuck undecided: they import
+ * together (RV-7), and a genuine missing dependency still skips THROUGH a
+ * cycle, counted. Every arrival carries a final verdict — written or
+ * counted, never lost between the two. Both skip kinds — these entity skips
  * and the insert's own per-row identity skips — ride the result per table
  * (`skippedEntities`, `skippedRows`) for the stager's log line.
  *
@@ -101,6 +106,7 @@ import {
 } from "./backup-merge-analysis.js";
 import {
 	buildSiteIndex,
+	decodeKey,
 	deleteFamilyRows,
 	ID_MAP_TABLE,
 	identityColumns,
@@ -112,6 +118,7 @@ import {
 	type DeclaredSite,
 	type MergeKeyValue,
 } from "./merge-apply-statements.js";
+import { resolveArrivalDecisions } from "./merge-apply-skip-pass.js";
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -230,7 +237,9 @@ interface RootWork {
 // delete and the root update) — live in merge-apply-statements.ts
 // (extracted when the skip pass pushed this file over the arch-gate cap;
 // the write statements moved with the BR-8b JSON pass). The JSON rewrite
-// lives in merge-json-rewrite.ts (the same remedy, BR-8b).
+// lives in merge-json-rewrite.ts (the same remedy, BR-8b), and the skip
+// decisions themselves — the fixpoint and the per-arrival verdict — live in
+// merge-apply-skip-pass.ts (the same remedy again, RV-7's cycle fix).
 
 
 // ─── The engine ──────────────────────────────────────────────────────────────
@@ -424,50 +433,21 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// skips WHOLE (root row and family together) — the row describes
 			// something the merged install does not have, and letting it arrive
 			// would refuse the whole merge at COMMIT (`merge_apply_failed`).
-			// Resolution of one FK value: an arriving row (the owners index) →
-			// its entity's decision; anything else must already sit in main —
-			// and B1's deletions have executed, so main IS the post-deletion
-			// state the COMMIT checks against. The fixpoint lets a skip cascade
-			// (a review round bound to a skipped thread skips with it) and an
-			// entity with undecided targets wait for them; whatever stays
-			// undecided at convergence is mutually dependent and inserts — the
-			// deferred FKs at COMMIT still refuse a genuinely broken case.
+			// The pass (merge-apply-skip-pass.ts) cascades skips forward and —
+			// RV-7 — resolves mutually dependent arrivals together instead of
+			// leaving them pending: every arrival below carries a final verdict
+			// (written or counted), and every skip is counted per root table.
 			// «Take from backup» conflicts never skip: their family was deleted
 			// and their root updated in B1 before this pass, and every FK value
 			// of a backup row resolves to a backup row (the backup is
 			// FK-consistent) whose entity arrives under this policy or sits
 			// identical in main — so a half-applied overwrite is impossible by
-			// construction, not by hope.
-			const decisions = new Map<number, "insert" | "skip" | "pending">();
+			// construction, not by hope. They are pre-decided «insert» here.
+			const initialDecisions = new Map<number, "insert" | "skip" | "pending">();
 			entities.forEach((entity, index) => {
-				decisions.set(index, input.conflictPolicy === "take-backup" && entity.arrival.classification === "conflict" ? "insert" : "pending");
+				initialDecisions.set(index, input.conflictPolicy === "take-backup" && entity.arrival.classification === "conflict" ? "insert" : "pending");
 			});
-			const mainRowExists = (table: string, id: string): boolean => {
-				const pk = byTable.get(table)?.primaryKeys ?? [];
-				if (pk.length !== 1) {
-					throw new Error(`The merge engine cannot resolve an FK target of ${table}: expected a single-column primary key.`);
-				}
-				return db.query(`SELECT 1 FROM main.${q(table)} WHERE ${q(pk[0])} = ? LIMIT 1`).get(id) !== null;
-			};
-			let progressed = true;
-			while (progressed) {
-				progressed = false;
-				for (const [index, entity] of entities.entries()) {
-					if (decisions.get(index) !== "pending") continue;
-					const verdict = decideArrival(db, entity, byTable, owners, decisions, index, mainRowExists);
-					if (verdict !== "defer") {
-						decisions.set(index, verdict);
-						progressed = true;
-					}
-				}
-			}
-			const skippedEntities: Record<string, number> = {};
-			for (const [index, verdict] of decisions) {
-				if (verdict === "skip") {
-					const root = entities[index]!.work.rule.root;
-					skippedEntities[root] = (skippedEntities[root] ?? 0) + 1;
-				}
-			}
+			const { decisions, skippedEntities } = resolveArrivalDecisions({ db, entities, byTable, owners, initialDecisions });
 
 			// ── B3. Flat-asset pointers: the probed file facts decide relocate
 			// (fresh id, pointer rewritten through the map) or copy (same id).
@@ -588,63 +568,11 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 }
 
 /** One arriving entity of the flat write-phase list: its root rule and its
- *  classification + encoded key. */
+ *  classification + encoded key. The skip pass (merge-apply-skip-pass.ts)
+ *  consumes this list by the same shape. */
 interface ArrivingEntity {
 	readonly work: RootWork;
 	readonly arrival: { readonly classification: "new" | "conflict"; readonly encodedKey: string };
-}
-
-/**
- * One arriving entity's skip verdict (the B2c fixpoint step): "insert" when
- * every family FK value resolves in the merged database, "skip" when one
- * dangles, "defer" while a target's owning entity is still undecided.
- * Resolution of one value: an arriving row (the owners index) follows its
- * entity's decision — the entity's own rows arrive with it; anything else
- * must already sit in main, whose state is post-deletion (B1 executed).
- * FK-less pointers are deliberately not resolved here: they are
- * dangling-tolerant by design and never refuse a COMMIT.
- */
-function decideArrival(
-	db: Database,
-	entity: ArrivingEntity,
-	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	owners: ReadonlyMap<string, ReadonlyMap<string, number>>,
-	decisions: ReadonlyMap<number, "insert" | "skip" | "pending">,
-	selfIndex: number,
-	mainRowExists: (table: string, id: string) => boolean,
-): "insert" | "skip" | "defer" {
-	const keyValues = decodeKey(entity.arrival.encodedKey);
-	for (const table of [entity.work.rule.root, ...entity.work.rule.owns]) {
-		const tableFacts = byTable.get(table);
-		if (tableFacts === undefined) continue;
-		const fkTargets = new Map(tableFacts.foreignKeys.map((fk) => [fk.column, fk.targetTable]));
-		if (fkTargets.size === 0) continue;
-		const filter = table === entity.work.rule.root
-			? { sql: keyPredicate(entity.work.keyColumns, "meS"), params: [...keyValues] }
-			: ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, "meS");
-		const fkColumns = [...fkTargets.keys()];
-		const rows = db
-			.query(`SELECT ${fkColumns.map(q).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)
-			.all(...filter.params) as Record<string, unknown>[];
-		for (const row of rows) {
-			for (const column of fkColumns) {
-				const value = row[column];
-				if (value === null || value === undefined) continue;
-				const targetTable = fkTargets.get(column)!;
-				const owner = owners.get(targetTable)?.get(String(value));
-				if (owner !== undefined) {
-					if (owner === selfIndex) continue; // the entity's own family arrives with it
-					const ownerDecision = decisions.get(owner);
-					if (ownerDecision === "insert") continue;
-					if (ownerDecision === "skip") return "skip";
-					return "defer";
-				}
-				if (mainRowExists(targetTable, String(value))) continue;
-				return "skip";
-			}
-		}
-	}
-	return "insert";
 }
 
 /** The arriving root row's display name, for the stager's directory-name
@@ -665,14 +593,6 @@ function readDisplayName(
 /** An entity key for diagnostics: the values, comma-joined. */
 function arrivalKeyLabel(keyValues: readonly MergeKeyValue[]): string {
 	return keyValues.map((value) => (value === null ? "NULL" : value)).join(",");
-}
-
-/** Decode an encoded entity key back to its column values (the analysis's
- *  `keyOf` encoding is a JSON array in fixed key order). */
-function decodeKey(encodedKey: string): readonly MergeKeyValue[] {
-	const parsed: unknown = JSON.parse(encodedKey);
-	if (!Array.isArray(parsed)) throw new Error(`The merge engine cannot decode the entity key ${encodedKey}.`);
-	return parsed.map((value) => (value === null ? null : String(value)));
 }
 
 /**

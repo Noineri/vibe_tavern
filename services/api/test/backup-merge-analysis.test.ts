@@ -75,11 +75,16 @@ import { extractArchive } from "../src/server/archive-extract.js";
 const VT_VERSION = "1.5.2-test";
 /**
  * SU-12/A2 (Item 10) discipline, applied to this file: the analysis's whole
- * run — the temp copy's createDb upgrade plus the two storage passes, and
- * under load the OS releasing the closed sqlite file handle (measured well
- * past bun's 5s per-test default while the suite runs beside it) — needs
- * explicit generous headroom. A loaded runner must not turn any of these
- * tests red. No assertion changes: the constant rides on every case.
+ * run — the backup creation, staging and validation, the temp copy's
+ * createDb upgrade plus the two storage passes, the comparison itself —
+ * needs explicit generous headroom, measured well past bun's 5s per-test
+ * default while the suite runs beside it. A loaded runner must not turn any
+ * of these tests red. No assertion changes: the constant rides on every
+ * case. (The closed-handle release wait that used to sit on top of this —
+ * bun:sqlite letting go of the temp copy only at GC time, a 15–31 s
+ * removeTempCopyPaths lottery per case, red past 30 s under load — is gone
+ * from these cases since the forced-GC removal seams below; the headroom
+ * now covers the analysis's own work.)
  */
 const SLOW_TEST_TIMEOUT_MS = 30_000;
 
@@ -252,8 +257,35 @@ async function analyseArchive(bytes: Uint8Array, secretsIncluded: boolean): Prom
 		rootPrefix: validated.rootPrefix,
 		currentDbPath: dbPath,
 		secretsIncluded,
+		...analysisTestRemovalSeams(),
 	});
 	return { validated, analysis, staged };
+}
+
+/**
+ * The analysis cases' removal seams. bun:sqlite releases a closed file
+ * handle at GC time, not at close() — the analyser closes every handle of
+ * the temp copy in its finally, but the file stays locked until the GC
+ * happens to run, so the production-default removal pays the real backoff
+ * lottery per case: measured solo, the schedule's 0+1+2+4+8 s waits put a
+ * case at ~15.2 s whenever the GC runs late, and a case that loses the race
+ * past the whole 31 s budget times out at 30 s AND leaves its copy in the
+ * staging root (which then cascade-fails the FIX-V1 order test's
+ * leftovers assertion). None of the analysis cases asserts the removal —
+ * the FIX-V1 order test below owns that boundary, real removal included,
+ * with the same technique: a forced synchronous GC makes the closed handle
+ * release on the first rm attempt, so the SAME assertions run without the
+ * lottery. The capped delay only ever pays if a rm still fails (the real
+ * schedule's shape, bounded).
+ */
+function analysisTestRemovalSeams(): { rm: (path: string) => Promise<void>; delay: (ms: number) => Promise<void> } {
+	return {
+		rm: async (path) => {
+			Bun.gc(true);
+			await rm(path, { force: true });
+		},
+		delay: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 250))),
+	};
 }
 
 /** The analysis covers the ONE entity list, and a backup entity is always in
@@ -380,6 +412,7 @@ describe("disjoint installs", () => {
 			rootPrefix: validated.rootPrefix,
 			currentDbPath: dbPath,
 			secretsIncluded: false,
+			...analysisTestRemovalSeams(),
 		});
 
 		expectAnalysisCoversEntityList(analysis, validated);
