@@ -7,6 +7,7 @@ export type DomainErrorKind =
   | "Cancelled"
   | "Unauthorized"
   | "Storage"
+  | "Unavailable"
   | "Internal";
 
 export interface DomainErrorPayload {
@@ -66,6 +67,14 @@ export function unauthorized(message: string): DomainError {
   return new DomainError({ kind: "Unauthorized", message });
 }
 
+/** Temporarily not serving this request — HTTP 503. Used by the restore
+ *  hold's grace window (RV-6): a staged restore is about to end the
+ *  process, so data-changing requests are refused for that window with the
+ *  stable reason `restore_staged_awaiting_restart`, never silently lost. */
+export function unavailable(message: string, details?: Record<string, unknown>): DomainError {
+  return new DomainError({ kind: "Unavailable", message, details });
+}
+
 export function internal(message: string, cause?: unknown): DomainError {
   return new DomainError({
     kind: "Internal",
@@ -82,7 +91,9 @@ export function isDomainError(value: unknown): value is DomainError {
  *  it, never hand-kept beside it (SU-12/A2: a hand-kept list omitted 499).
  *  `Storage` → 507 (RFC 4918's Insufficient Storage): the request was fine
  *  and the archive was fine — the volume could not hold the work (RV-5b; the
- *  classifier lives in domain/backup/storage-errors.ts). */
+ *  classifier lives in domain/backup/storage-errors.ts). `Unavailable` →
+ *  503 (RV-6): a staged restore is about to end the process; the request
+ *  must be retried after the restart. */
 const STATUS_BY_KIND = {
   NotFound: 404,
   Validation: 400,
@@ -92,6 +103,7 @@ const STATUS_BY_KIND = {
   Cancelled: 499,
   Unauthorized: 401,
   Storage: 507,
+  Unavailable: 503,
   Internal: 500,
 } as const;
 

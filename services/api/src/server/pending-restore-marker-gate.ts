@@ -208,6 +208,16 @@ export function gateMarker(
 	if (swapCompleted === true && swapRolledBack === true) {
 		return { refusal: { reason: "corrupt_marker", detail: "both swapCompleted and swapRolledBack", removeMarker: false } };
 	}
+	// The changed-after-copy record (RV-6): the staging writes it only when
+	// the live database changed even after its retaken copy, so — like every
+	// record above — it is absent on markers written before the field
+	// existed and must be exactly the boolean `true` when present. Any other
+	// type is a marker this build does not understand — corrupt, never
+	// removed (the same policy as an unknown origin).
+	const libraryChangedAfterCopy = record["libraryChangedAfterCopy"];
+	if (libraryChangedAfterCopy !== undefined && libraryChangedAfterCopy !== true) {
+		return { refusal: { reason: "corrupt_marker", detail: `libraryChangedAfterCopy ${String(libraryChangedAfterCopy)}`, removeMarker: false } };
+	}
 	// The staged-from archive (RV-4): both LISTED stagings record the
 	// `backups/` archive they staged from; an uploaded marker never carries
 	// it, and neither do markers written before the field existed. It is a
@@ -356,6 +366,10 @@ export function gateMarker(
 		...(swapCompleted === true ? { swapCompleted: true as const } : {}),
 		// The rollback record travels the same way (SU-12/A1 R5).
 		...(swapRolledBack === true ? { swapRolledBack: true as const } : {}),
+		// The changed-after-copy record travels the same way (RV-6) — the
+		// recorded outcome must still name the fact after every progress
+		// save.
+		...(libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 		// The merge fields travel the same way (BR-8) — a merge marker must
 		// still be one after every progress save below.
 		...(conflictPolicy !== undefined ? { conflictPolicy } : {}),

@@ -29,9 +29,9 @@
  * boot before any connection exists; an open handle would block the renames
  * on Windows) and reopened for the re-staging that follows a rollback.
  */
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readdir, rm, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -55,6 +55,8 @@ import {
 import { createVtBackup, SNAPSHOT_ARCHIVE_NAME } from "../src/domain/backup/backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, writeMarker } from "../src/domain/backup/restore-service.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
@@ -157,7 +159,7 @@ interface StagedMerge {
  *  TARGET install under the given conflict choice. `logMessages`, when
  *  given, captures the staging's log lines for assertions. `statFree`, when
  *  given, is the volume probe seam (RV-5b) — a test answers "not enough". */
-async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both", logMessages?: string[], statFree?: StatFreeBytes): Promise<StagedMerge> {
+async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both", logMessages?: string[], statFree?: StatFreeBytes, readLiveDbStamp?: (dbPath: string) => Promise<LiveDbStamp>): Promise<StagedMerge> {
 	const uploadId = randomUUID();
 	const uploadDir = join(backupStagingRoot(dataDirTarget), uploadId);
 	await mkdir(uploadDir, { recursive: true });
@@ -173,6 +175,7 @@ async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both
 		resolveCharacterDirectory: (characterId) => storesTarget.characterDirectory.resolve(characterId),
 		listCharacterDirectories: async () => storesTarget.content.listSubdirs("characters"),
 		statFree,
+		readLiveDbStamp,
 		log: (message, error) => {
 			if (logMessages !== undefined) logMessages.push(message);
 			if (error !== undefined) console.error(message, error);
@@ -250,6 +253,19 @@ beforeAll(async () => {
 	// must stay open until the last staging; the tests close it explicitly
 	// before the hook runs and reopen afterwards.
 }, 60_000);
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 describe("merge staging", () => {
 	it("stages the merged database, the media ops and the restore point", async () => {
@@ -430,6 +446,78 @@ describe("merge staging", () => {
 		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(false);
 		expect((await readdir(uploadDir)).sort()).toEqual([STAGED_ARCHIVE_NAME, "extracted"]);
 	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a write that overtakes the merge's copy re-runs the merge from a fresh copy — never refuses (RV-6)", async () => {
+		// The stamp seam drives a REAL application write — the store call a
+		// finished generation makes — after the FIRST reading, which the merge
+		// staging takes BEFORE the engine's copy begins (the baseline
+		// predates the copy point, the audit's finding). The write lands in
+		// the window the copy can miss.
+		let reads = 0;
+		const messageNote = "the generation finished during the merge staging";
+		const seam = async (dbPath: string): Promise<LiveDbStamp> => {
+			const stamp = await readLiveDbStamp(dbPath);
+			reads += 1;
+			if (reads === 1) {
+				await storesTarget.messages.addMessage({
+					chatId: CHAT_STAGE,
+					branchId: BRANCH_STAGE,
+					role: "assistant",
+					authorType: "character",
+					content: messageNote,
+				});
+			}
+			return stamp;
+		};
+
+		const staged = await stage("keep-both", undefined, undefined, seam);
+
+		// Three readings: after the engine's copy (the FIRST snapshot), before
+		// the marker, and the fact's last reading after the retakes. The
+		// staged DB — the extraction's snapshot IS the merged database —
+		// carries the overtaking write: the merge ran again from a fresh copy
+		// of the current database.
+		expect(reads).toBe(3);
+		const extractionDir = staged.marker["extractionDir"] as string;
+		const stagedDbPath = join(dataDirTarget, ...extractionDir.split("/"), SNAPSHOT_ARCHIVE_NAME);
+		const inspectPath = join(rootTarget, ".tmp-rv6-merged-inspect.db");
+		await copyFile(stagedDbPath, inspectPath);
+		const db = new Database(inspectPath);
+		try {
+			const row = db.query("SELECT content FROM messages WHERE content = ?").get(messageNote);
+			expect(row).toBeDefined();
+		} finally {
+			db.close();
+		}
+		// The retaken restore point is the one the marker names.
+		expect(staged.marker["restorePoint"]).toBe(staged.answer.restorePointName);
+		// The final copies were taken clean — no fact on the marker.
+		expect(staged.marker["libraryChangedAfterCopy"]).toBeUndefined();
+	});
+
+	it("a write landing even after the retake records libraryChangedAfterCopy on the merge marker (RV-6)", async () => {
+		let reads = 0;
+		const seam = async (dbPath: string): Promise<LiveDbStamp> => {
+			const stamp = await readLiveDbStamp(dbPath);
+			reads += 1;
+			if (reads === 1 || reads === 2) {
+				await storesTarget.messages.addMessage({
+					chatId: CHAT_STAGE,
+					branchId: BRANCH_STAGE,
+					role: "assistant",
+					authorType: "character",
+					content: `written after reading ${reads}`,
+				});
+			}
+			return stamp;
+		};
+
+		const staged = await stage("keep-both", undefined, undefined, seam);
+
+		// The staging goes on and the marker names the fact — never a refusal.
+		expect(reads).toBe(3);
+		expect(staged.marker["libraryChangedAfterCopy"]).toBe(true);
+	});
 });
 
 describe("merge hook — rollback", () => {

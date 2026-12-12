@@ -29,7 +29,7 @@
  * v2-chunked trace, included data files, and one entry of every exclusion
  * class; the pristine byte hashes are captured before any staging runs.
  */
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, afterAll } from "bun:test";
 import { closeSync, openSync } from "node:fs";
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -60,6 +60,8 @@ import {
 	type StagedReplaceRestore,
 } from "../src/domain/backup/restore-service.js";
 import { DomainError } from "../src/shared/errors.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -273,7 +275,7 @@ async function stageIncomingBackup(fixture: RestoreStageFixture): Promise<string
 async function runStage(
 	fixture: RestoreStageFixture,
 	uploadId: string,
-	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal" | "statFree" | "writeArchive">> = {},
+	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal" | "statFree" | "writeArchive" | "readLiveDbStamp">> = {},
 ): Promise<StagedReplaceRestore> {
 	return stageReplaceRestore({
 		uploadId,
@@ -285,6 +287,7 @@ async function runStage(
 		now: overrides.now,
 		statFree: overrides.statFree,
 		writeArchive: overrides.writeArchive,
+		readLiveDbStamp: overrides.readLiveDbStamp,
 		log: () => {},
 	});
 }
@@ -378,7 +381,7 @@ async function stagingChildCount(fixture: RestoreStageFixture): Promise<number> 
 async function runHealthyStage(
 	fixture: RestoreStageFixture,
 	archiveName: string,
-	overrides: Partial<Pick<StageHealthyArchiveRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "dbPath" | "statFree" | "writeArchive">> = {},
+	overrides: Partial<Pick<StageHealthyArchiveRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "dbPath" | "statFree" | "writeArchive" | "readLiveDbStamp">> = {},
 ): Promise<StagedHealthyArchiveRestore> {
 	return stageHealthyArchiveRestore({
 		archiveName,
@@ -392,6 +395,7 @@ async function runHealthyStage(
 		rm: overrides.rm,
 		statFree: overrides.statFree,
 		writeArchive: overrides.writeArchive,
+		readLiveDbStamp: overrides.readLiveDbStamp,
 		log: overrides.log ?? (() => {}),
 	});
 }
@@ -401,6 +405,37 @@ async function runHealthyStage(
  *  does; the tests lean on that. */
 async function writeRawMarker(dataDir: string, fields: Record<string, unknown>): Promise<void> {
 	await writeFile(pendingRestoreMarkerPath(dataDir), `${JSON.stringify({ markerVersion: 1, mode: "replace", ...fields })}\n`, "utf-8");
+}
+
+/**
+ * The RV-6 stamp seam that drives a REAL application write — the store call
+ * a finished generation makes (`stores.messages.addMessage`) — after the
+ * Nth reading, so the write lands exactly between two readings and the
+ * stamps stay the ONE real reader's honest answer (the seam decides WHEN,
+ * never WHAT the stamp says). Returns the seam for the staging input and
+ * the reads counter to assert on.
+ */
+function writeAfterReading(
+	fixture: RestoreStageFixture,
+	content: string,
+	afterReads: readonly number[],
+): { seam: (dbPath: string) => Promise<LiveDbStamp>; reads: () => number } {
+	let reads = 0;
+	const seam = async (dbPath: string): Promise<LiveDbStamp> => {
+		const stamp = await readLiveDbStamp(dbPath);
+		reads += 1;
+		if (afterReads.includes(reads)) {
+			await fixture.stores.messages.addMessage({
+				chatId: "chat-restore-stage",
+				branchId: "branch-restore-stage",
+				role: "assistant",
+				authorType: "character",
+				content,
+			});
+		}
+		return stamp;
+	};
+	return { seam, reads: () => reads };
 }
 
 /** Probe whether THIS fixture's filesystem supports hard links (the staged
@@ -419,6 +454,20 @@ async function probeHardLinks(dir: string): Promise<boolean> {
 		await rm(destination, { force: true });
 	}
 }
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and every file ends clean — without it a later file in the
+// shared api-suite process would find the hold still staged.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 	it("stages a complete verified restore point, then writes the pending marker", async () => {
@@ -746,6 +795,10 @@ describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 		const fixture = await makeFixture();
 		const firstUploadId = await stageIncomingBackup(fixture);
 		const first = await runStage(fixture, firstUploadId);
+		// RV-6: the completed staging holds the process `staged` for the exit
+		// grace — the reset stands in for the exit, after which the marker on
+		// disk is what the next staging supersedes.
+		__resetRestoreHoldForTests();
 		const secondUploadId = await stageIncomingBackup(fixture);
 		const second = await runStage(fixture, secondUploadId);
 
@@ -790,6 +843,140 @@ describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 		// The live install (custom-named DB included) is untouched by its own
 		// restore-point build.
 		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	it("a write that overtakes the snapshot retakes the copy once — never refuses (RV-6)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const messageNote = "the generation finished during the staging";
+		// A REAL write after the first reading: the restore point's snapshot
+		// misses it, the pre-marker reading sees it, the staging retakes.
+		const { seam, reads } = writeAfterReading(fixture, messageNote, [1]);
+
+		const outcome = await runStage(fixture, uploadId, { readLiveDbStamp: seam });
+
+		// Three readings: after the first snapshot, before the marker, after
+		// the retake. The retake answered with a NEW restore point — the
+		// first attempt's is gone (this staging's own leftover) and exactly
+		// one remains.
+		expect(reads()).toBe(3);
+		expect(await restorePointNames(fixture)).toEqual([outcome.restorePointName]);
+		// The retaken copy carries the overtaking write — the whole point.
+		const dbCopy = join(fixture.dataRoot, ".tmp-rv6-retake-inspect.db");
+		await validateRestorePoint(fixture, outcome.restorePointName, async (validated) => {
+			await copyFile(validated.dbFile, dbCopy);
+			const snapshot = new Database(dbCopy, { readonly: true });
+			try {
+				const row = snapshot.query("SELECT content FROM messages WHERE content = ?").get(messageNote);
+				expect(row).toBeDefined();
+			} finally {
+				snapshot.close();
+			}
+		});
+		// The final copy was taken clean — the marker records no fact.
+		const marker = await readMarker(fixture);
+		expect(marker.libraryChangedAfterCopy).toBeUndefined();
+	});
+
+	it("a write landing even after the retake records libraryChangedAfterCopy on the marker (RV-6)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		// Writes after the first AND the second reading: the retaken copy is
+		// overtaken too — the staging goes on and the marker names the fact,
+		// never a refusal.
+		const { seam, reads } = writeAfterReading(fixture, "written after the retake began", [1, 2]);
+
+		const outcome = await runStage(fixture, uploadId, { readLiveDbStamp: seam });
+
+		expect(reads()).toBe(3);
+		expect(await restorePointNames(fixture)).toEqual([outcome.restorePointName]);
+		const marker = await readMarker(fixture);
+		expect(marker.libraryChangedAfterCopy).toBe(true);
+		expect(marker.restorePoint).toBe(outcome.restorePointName);
+	});
+
+	it("a write landing during the snapshot — after the copy point — is caught by the baseline read before the copy (RV-6 audit)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const messageNote = "written while the snapshot copy already existed";
+		// The restore-point writer calls the archive-write seam AFTER
+		// createVtBackup returned — the snapshot copy exists AS OF ITS START —
+		// so a write committed HERE is absent from that copy while sitting
+		// inside any stamp reading taken after it. A post-snapshot baseline
+		// would be blind to this write (the audit's P3); the pre-copy
+		// baseline sees the pre-marker reading move and retakes.
+		let restorePointWrites = 0;
+		const writeDuringSnapshotWindow = async (archive: ReadableStream<Uint8Array>, destination: string): Promise<void> => {
+			restorePointWrites += 1;
+			if (restorePointWrites === 1) {
+				await fixture.stores.messages.addMessage({
+					chatId: "chat-restore-stage",
+					branchId: "branch-restore-stage",
+					role: "assistant",
+					authorType: "character",
+					content: messageNote,
+				});
+			}
+			await writeArchiveToFile(archive, destination);
+		};
+
+		const outcome = await runStage(fixture, uploadId, { writeArchive: writeDuringSnapshotWindow });
+
+		// The retake answered with a NEW restore point — the copy that missed
+		// the write was replaced; exactly one remains. The writer called the
+		// seam twice: the first attempt AND the retake.
+		expect(restorePointWrites).toBe(2);
+		expect(await restorePointNames(fixture)).toEqual([outcome.restorePointName]);
+		// The retaken copy carries the write — the whole point.
+		const dbCopy = join(fixture.dataRoot, ".tmp-rv6-audit-window-inspect.db");
+		await validateRestorePoint(fixture, outcome.restorePointName, async (validated) => {
+			await copyFile(validated.dbFile, dbCopy);
+			const snapshot = new Database(dbCopy, { readonly: true });
+			try {
+				const row = snapshot.query("SELECT content FROM messages WHERE content = ?").get(messageNote);
+				expect(row).toBeDefined();
+			} finally {
+				snapshot.close();
+			}
+		});
+		// The final copy was taken clean — the marker records no fact.
+		const marker = await readMarker(fixture);
+		expect(marker.libraryChangedAfterCopy).toBeUndefined();
+	});
+
+	it("a retake whose write fails keeps the first verified restore point — the restore is never refused (RV-6)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const { seam, reads } = writeAfterReading(fixture, "written while the staging ran", [1]);
+		// The retake's archive write fails (the second call of the writer
+		// seam) — the owner's rule bounds the retake too: the first, verified
+		// copy stands and the staging goes on.
+		let writes = 0;
+		const failingRetakeWrite = async (archive: ReadableStream<Uint8Array>, destination: string): Promise<void> => {
+			writes += 1;
+			if (writes === 2) {
+				// The file's own convention (the RV-5b no-space pin): an
+				// unconsumed stream is cancelled exactly like the real writer's
+				// error path — the pump's documented cancel cleanup releases
+				// the temp snapshot.
+				await archive.cancel();
+				throw new Error("SIMULATED_NO_SPACE: the retake's write failed");
+			}
+			await writeArchiveToFile(archive, destination);
+		};
+
+		const outcome = await runStage(fixture, uploadId, { readLiveDbStamp: seam, writeArchive: failingRetakeWrite });
+
+		expect(reads()).toBe(3);
+		// The FIRST restore point stands — the answer's and the marker's name.
+		expect(writes).toBe(2);
+		expect(await restorePointNames(fixture)).toEqual([outcome.restorePointName]);
+		const marker = await readMarker(fixture);
+		expect(marker.restorePoint).toBe(outcome.restorePointName);
+		// And the overtaking write is still named: the copy the marker
+		// carries was taken before it, so the fact's baseline is the FIRST
+		// snapshot.
+		expect(marker.libraryChangedAfterCopy).toBe(true);
 	});
 });
 
@@ -1167,6 +1354,10 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 		await putBackupArchive(fixture, "auto-2026-12-01T00-00-00-000Z.vtbackup");
 		await putBackupArchive(fixture, "auto-2026-12-02T00-00-00-000Z.vtbackup");
 		const first = await runRecoveryStage(fixture, "auto-2026-12-01T00-00-00-000Z.vtbackup");
+		// RV-6: the first staging's completion holds the process `staged` for
+		// the exit grace — the reset stands in for the exit, after which the
+		// marker on disk is what the next staging supersedes.
+		__resetRestoreHoldForTests();
 		const second = await runRecoveryStage(fixture, "auto-2026-12-02T00-00-00-000Z.vtbackup");
 
 		const marker = await readMarker(fixture);
@@ -1193,6 +1384,9 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 		const copiedArchiveAbs = join(fixture.dataDir, ...copiedMarker.extractionDir.split("/").slice(0, -1), STAGED_ARCHIVE_NAME);
 		expect(Buffer.from(new Uint8Array(await readFile(copiedArchiveAbs))).equals(Buffer.from(sourceBytes))).toBe(true);
 
+		// RV-6: the copy staging completed — release the hold before the
+		// second staging of this test.
+		__resetRestoreHoldForTests();
 		// The default link path on a filesystem whose hard links the probe
 		// proved: the staged file shares the original's content — and its
 		// link count shows the hard link (asserted only when proven).
@@ -1482,6 +1676,62 @@ describe("stageHealthyArchiveRestore — the healthy listed restore (RV-4)", () 
 		expect((notFound as DomainError).details?.reason).toBe("archive_not_found");
 		// The file gate refuses before the staging directory is created.
 		expect(await stagingChildCount(fixture)).toBe(0);
+	});
+
+	it("a write that overtakes the snapshot retakes the restore point once — never refuses (RV-6)", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME, { now: () => FIXED_NOW });
+		const messageNote = "the generation finished while the listed restore staged";
+		const { seam, reads } = writeAfterReading(fixture, messageNote, [1]);
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME, { readLiveDbStamp: seam });
+
+		// The retake answered with a NEW restore point; the first attempt's
+		// is gone and exactly one remains.
+		expect(reads()).toBe(3);
+		if (outcome.restorePointName === null) throw new Error("the healthy staging answered without its restore point");
+		expect(await restorePointNames(fixture)).toEqual([outcome.restorePointName]);
+		const marker = await readMarker(fixture);
+		expect(marker.restorePoint).toBe(outcome.restorePointName);
+		// The final copy was taken clean — no fact on the marker.
+		expect(marker.libraryChangedAfterCopy).toBeUndefined();
+		// And the retaken copy carries the overtaking write.
+		const dbCopy = join(fixture.dataRoot, ".tmp-rv6-healthy-retake-inspect.db");
+		await validateRestorePoint(fixture, outcome.restorePointName, async (validated) => {
+			await copyFile(validated.dbFile, dbCopy);
+			const snapshot = new Database(dbCopy, { readonly: true });
+			try {
+				const row = snapshot.query("SELECT content FROM messages WHERE content = ?").get(messageNote);
+				expect(row).toBeDefined();
+			} finally {
+				snapshot.close();
+			}
+		});
+	});
+
+	it("a staging while the hold is staged answers the named conflict restore_already_staged (RV-6)", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const first = await runRecoveryStage(fixture, ARCHIVE_NAME);
+		expect(first.kind).toBe("full");
+
+		// The completed staging holds the process `staged` for the exit grace;
+		// a staging attempted then is refused with a reason of its own — the
+		// pending marker on disk is the first restore's intent, never
+		// silently superseded inside the window.
+		let refusal: unknown = null;
+		try {
+			await runRecoveryStage(fixture, ARCHIVE_NAME);
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		expect((refusal as DomainError).kind).toBe("Conflict");
+		expect((refusal as DomainError).details?.reason).toBe("restore_already_staged");
+
+		// The marker on disk is still the FIRST staging's intent.
+		const marker = await readMarker(fixture);
+		expect(marker.nonce).toBe(first.nonce);
 	});
 });
 

@@ -22,7 +22,7 @@
  * exit (the updater's finishAndExit idiom) means the green test waits for the
  * recorded exit on a bounded terminal-state poll, never a bare sleep.
  */
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +31,7 @@ import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
 import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
 const RESTORE_URL = "/api/backup/restore";
@@ -59,10 +60,12 @@ const fakeExit: RestoreExitDeps = {
 };
 
 /** Wait for the route's exit grace to elapse on a bounded terminal-state poll
- *  (the waitUntilGone idiom — never a bare sleep). */
-async function waitForExit(): Promise<void> {
+ *  (the waitUntilGone idiom — never a bare sleep). Takes the TARGET exit
+ *  count — the counters accumulate across this file's stagings, so a bare
+ *  `length > 0` poll would return on a PREVIOUS test's recorded exit. */
+async function waitForExit(expectedCount: number): Promise<void> {
 	for (let turn = 0; turn < 200; turn++) {
-		if (exits.length > 0) return;
+		if (exits.length >= expectedCount) return;
 		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
 	throw new Error("the route never recorded an exit after a completed staging");
@@ -145,6 +148,21 @@ async function stageThroughRoutes(bytes: Uint8Array): Promise<string> {
 	return uploadId;
 }
 
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean — without it a later file in the shared
+// api-suite process would find the hold still staged.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
+
 describe("POST /api/backup/restore — stage, then exit once", () => {
 	it("stages a validated upload, answers restartRequired, and exits exactly once", async () => {
 		const archiveBytes = await createBackupBytes();
@@ -159,11 +177,87 @@ describe("POST /api/backup/restore — stage, then exit once", () => {
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
 		expect(await res.json()).toEqual({ restartRequired: true });
 
+		// RV-6: the completed staging holds the process `staged` inside the
+		// exit grace — a second restore attempted NOW is the domain's own
+		// named refusal (the staging route passes the app's grace middleware
+		// and reaches this gate), never a superseding marker and never the
+		// generic 503. The scheduled exit has not fired yet.
+		const conflictRes = await app.request(RESTORE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId, mode: "replace" }),
+		});
+		expect(conflictRes.status).toBe(409);
+		const conflictEnvelope = (await conflictRes.json()) as ErrorEnvelope;
+		expect(conflictEnvelope.error.kind).toBe("Conflict");
+		expect(conflictEnvelope.error.details?.reason).toBe("restore_already_staged");
+		expect(exits.length).toBe(0);
+
 		// Only a completed staging exits: exactly one stop, exactly one exit,
-		// code 0 — the updater's ending, never a relaunch.
-		await waitForExit();
+		// code 0 — the updater's ending, never a relaunch. (This is the
+		// file's FIRST staging: the target exit count is 1.)
+		await waitForExit(1);
 		expect(stops).toBe(1);
 		expect(exits).toEqual([0]);
+	});
+
+	it("a second restore while one is in flight answers the named 409 staging_in_progress through this route", async () => {
+		// A staging parked at its volume probe (the adapter's statFree seam);
+		// the second request meets the hold's `preparing` gate — the
+		// route-level pin of the two-at-once refusal (the recovery route pins
+		// it through recovery-app.test.ts, the domain seam through
+		// restore-hold.test.ts).
+		const archiveBytes = await createBackupBytes();
+		const uploadId = await stageThroughRoutes(archiveBytes);
+		let probes = 0;
+		let release: () => void = () => {};
+		const parked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const parkingAdapter = new BackupAdapter({
+			stores,
+			dataDir,
+			statFree: async () => {
+				probes += 1;
+				if (probes === 1) await parked;
+				return Number.MAX_SAFE_INTEGER;
+			},
+		});
+		const parkingApp = new Hono()
+			.onError((error, c) => {
+				// The shared DomainError mapping, exactly as production.
+				if (isDomainError(error)) {
+					return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+				}
+				return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+			})
+			.route("/", createBackupRoutes(parkingAdapter, fakeExit));
+		const init = {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId, mode: "replace" }),
+		};
+		const held = parkingApp.request(RESTORE_URL, init);
+		// The hold gate is set before the staging's first await; the parked
+		// probe proves the staging ENTERED — a bounded poll, never a sleep.
+		for (let turn = 0; turn < 200 && probes === 0; turn++) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		expect(probes).toBeGreaterThanOrEqual(1);
+
+		const conflict = await parkingApp.request(RESTORE_URL, init);
+		expect(conflict.status).toBe(409);
+		const envelope = (await conflict.json()) as ErrorEnvelope;
+		expect(envelope.error.kind).toBe("Conflict");
+		expect(envelope.error.details?.reason).toBe("staging_in_progress");
+
+		// The parked staging completes once released — exactly one exit, this
+		// file's counters.
+		release();
+		const heldResponse = await held;
+		expect(heldResponse.status).toBe(200);
+		expect(await heldResponse.json()).toEqual({ restartRequired: true });
+		await waitForExit(exits.length + 1);
 	});
 
 	it("never exits when staging fails: the refusal surfaces as its named error", async () => {

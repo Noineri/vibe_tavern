@@ -42,8 +42,14 @@ const PRODUCTION_EXIT: RestoreExitDeps = {
  * after "swapping" as completed; BR-10's UI gets the same courtesy).
  * Exported: the route tests observe exactly this window when pinning that a
  * REFUSED staging never exits (one derivation of the window).
+ *
+ * RV-6 moved the constant's HOME to the domain's hold module
+ * (domain/backup/restore-hold.ts — the staged hold's lift window is derived
+ * from it, and the domain cannot import from the api layer); it is
+ * re-exported here so every importer keeps its path.
  */
-export const RESTORE_EXIT_GRACE_MS = 1_500;
+export { RESTORE_EXIT_GRACE_MS } from "../../domain/backup/restore-hold.js";
+import { RESTORE_EXIT_GRACE_MS } from "../../domain/backup/restore-hold.js";
 
 /**
  * The ONE direct-local derivation, ANSWERED per request — never a gate
@@ -141,6 +147,13 @@ function requestIsDirectLocal(c: Context): boolean {
  * grace so the `{ restartRequired: true }` answer reaches the client first
  * (the non-dismissable restart notice is BR-10's). A staging refusal never
  * exits: the server keeps serving so the user can pick another archive.
+ * RV-6: the completed staging holds the process for the grace — the app's
+ * restore-hold middleware refuses data-changing requests with the named 503
+ * `restore_staged_awaiting_restart` while it lasts, a further staging is the
+ * named Conflict `restore_already_staged`, and a write that overtook the
+ * staging's snapshot is answered by taking the copy again (the marker's
+ * `libraryChangedAfterCopy` names it when even the retaken copy was
+ * overtaken) — never by refusing the restore.
  *
  * GET /api/backup/restore/status: the last swap's recorded outcome — the JSON
  * body is the result the start-up hook wrote (ok, or failed with its stable

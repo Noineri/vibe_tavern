@@ -52,13 +52,31 @@
  *      would sweep the media of entities the merge never touched).
  *
  * One staging at a time, whichever stager runs: the shared single-flight
- * (`runStagingExclusive`) covers merge and replace together. Failure
- * contract: validator refusals propagate as their named `DomainError`s; a
+ * (`runStagingExclusive`, through the ONE hold — restore-hold.ts) covers
+ * merge and replace together, and a completed staging leaves the hold
+ * `staged` through the exit grace. The copy is taken again, never refused
+ * (RV-6): the stamp of the live database (live-db-stamp.ts) is read right
+ * after the FIRST snapshot — the engine's copy of the current database,
+ * step 2 — and again right before the marker; a changed stamp means a
+ * write overtook the merge's copy (a generation finishing while the merge
+ * was being prepared is exactly such a write), and the staging runs its
+ * merge again from a fresh copy of the current database, replaces the
+ * staged DB, re-derives the media ops (identity-safe: every folder's
+ * identity file names the id the rows carry, so re-derivation finds it),
+ * retakes the restore point the same way replace does and goes on — once.
+ * A write landing even after the retake is recorded on the marker
+ * (`libraryChangedAfterCopy`) and rides the recorded outcome; the restore
+ * is never refused for it (the owner's rule of 2026-12-12).
+ *
+ * Failure contract: validator refusals propagate as their named `DomainError`s; a
  * merge-engine failure refuses with `merge_apply_failed`; any staging-phase
  * failure after step 2 removes the module's own leftovers (the merge result
  * file and the kept analysis copy are `.tmp-`-named inside the staging
  * tree, whose start-up sweep removes them — the explicit removals are
- * best-effort politeness, never a second error). RV-5b: every heavy copy
+ * best-effort politeness, never a second error). A RETAKE-phase failure is
+ * the owner's rule instead: the first attempt's merged database and
+ * restore point are complete, verified copies and are kept — the staging
+ * goes on with them and says what failed. RV-5b: every heavy copy
  * asks the volume for its room before its first byte (the merged copy holds
  * the current database at most; the analysis copy inside the validation is
  * asked the same way), and a raw volume failure on any path leaves as the
@@ -87,7 +105,9 @@ import {
 	type PendingRestoreMarker,
 	type ReplaceRestoreMode,
 } from "./restore-service.js";
+import { retakeRestorePointOnce } from "./restore-point-writer.js";
 import { retainRestorePoints } from "./restore-point-retention.js";
+import { liveDbStampEquals, readLiveDbStamp, type LiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { unprocessable } from "../../shared/errors.js";
@@ -133,6 +153,11 @@ export interface StageMergeRestoreInput {
 	/** RV-5b test seam at the restore-point write's real boundary — see
 	 *  {@link RestorePointDeps}. */
 	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
+	/** RV-6: the live-database stamp reading — after the engine's first copy
+	 *  of the current database and again before the marker. Defaults to the
+	 *  ONE real reader; a test injects its own, the way it injects `now`,
+	 *  and drives the application's real writes around it. */
+	readonly readLiveDbStamp?: ReadLiveDbStamp;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
 	/** Injected logger — the route's wiring owns the console. */
@@ -309,36 +334,70 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	const scopeRoot = join(validated.extractionDir, validated.rootPrefix);
 	const secretsIncluded = validated.preview.secretsIncluded;
 
-	// 2. The merge — into a copy of the CURRENT database; the live database
-	// is read at most (the consistent copy inside the engine). RV-5b: the
-	// merged copy holds the current database at most — its room is asked
-	// from the volume BEFORE the copy's first byte, inside the guarded scope
-	// so a refusal cleans the kept analysis copy like every staging failure.
-	const mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
-	try {
+	// 2, buildable: the merge — into a copy of the CURRENT database; the
+	// live database is read at most (the consistent copy inside the engine).
+	// RV-5b: the merged copy holds the current database at most — its room
+	// is asked from the volume BEFORE the copy's first byte, inside the
+	// guarded scope so a refusal cleans the kept analysis copy like every
+	// staging failure. RV-6 made the block REUSABLE: the retake runs it a
+	// second time (see the freshness pass below), and the copy build is kept
+	// SEPARATE from the swap phase — nothing is touched while a fresh result
+	// builds, so its failure can keep the first merge.
+	const buildFreshMergeResult = async (): Promise<{
+		planResult: Awaited<ReturnType<typeof applyMergePolicies>>;
+		resultPath: string;
+	}> => {
+		const resultPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
 		const currentDbStat = await stat(dbPath);
 		await assertStagingRoom({ path: uploadDir, requiredBytes: currentDbStat.size + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
 		const planResult = await applyMergePolicies({
 			currentDbPath: dbPath,
 			backupDbCopyPath: mergeCopyPath,
-			destinationPath: mergedPath,
+			destinationPath: resultPath,
 			conflictPolicy: input.conflictPolicy,
 			secretsIncluded,
 			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
 		});
+		return { planResult, resultPath };
+	};
 
+	// Steps 3–4 as their own phase (RV-6): the retake builds a FRESH result
+	// first — nothing touched while it works, so its failure can keep the
+	// first merge — and only then swaps the extraction's staged DB and
+	// re-derives the media ops. A failure THERE has already consumed the
+	// first result (the staged DB was removed before the rename), so it
+	// propagates and refuses the staging: no marker is written over a
+	// staged set that is not whole (the user retries; the extraction is
+	// swept).
+	const swapAndDerive = async (
+		planResult: Awaited<ReturnType<typeof applyMergePolicies>>,
+		resultPath: string,
+	): Promise<readonly PendingMergeMediaOp[]> => {
 		// 3. The merged database becomes the staged DB item.
 		const stagedDbPath = join(scopeRoot, SNAPSHOT_ARCHIVE_NAME);
 		await rm(stagedDbPath, { force: true });
-		await renameWithRetry(mergedPath, stagedDbPath);
-
+		await renameWithRetry(resultPath, stagedDbPath);
 		// 4. The media ops — derived against the STAGED tree, never the live
 		// one; the hook applies them as pure renames (see the header).
-		const mediaOps = await deriveMediaOps(input, scopeRoot, planResult.mediaPlan);
+		return await deriveMediaOps(input, scopeRoot, planResult.mediaPlan);
+	};
+
+	let mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
+	try {
+		// RV-6: the baseline stamp is read BEFORE the engine's copy begins.
+		// The engine's `VACUUM INTO` reflects the database as of its start,
+		// so a write committed during the copy would sit inside any reading
+		// taken after it — a post-copy baseline would be blind to exactly
+		// that write (the audit's finding). The baseline predates the copy
+		// point instead.
+		const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+		const first = await buildFreshMergeResult();
+		mergedPath = first.resultPath;
+		const firstMediaOps = await swapAndDerive(first.planResult, first.resultPath);
 
 		// 5–6. The restore point (the rollback) and its retention — the SAME
 		// writer and rule the replace staging uses.
-		const restorePointName = await writeRestorePoint({
+		const firstRestorePointName = await writeRestorePoint({
 			dataDir,
 			dbPath,
 			backupsDir,
@@ -351,6 +410,74 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			now,
 		});
 		const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
+
+		// 6b. The freshness pass (RV-6): the pre-copy baseline against a
+		// fresh reading right before the marker. A write overtook the merge's
+		// copy — the merge runs again ONCE from a fresh copy of the current
+		// database, the staged DB and the media ops are replaced, and the
+		// restore point is retaken through the ONE retake mechanics. Never a
+		// refusal (the owner's rule).
+		const stampBeforeMarker = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+		let planResult = first.planResult;
+		let mediaOps = firstMediaOps;
+		let restorePointName = firstRestorePointName;
+		let removedByRetentionAll = removedByRetention;
+		let libraryChangedAfterCopy = false;
+		if (!liveDbStampEquals(stampBaseline, stampBeforeMarker)) {
+			input.log("[backup] the live database changed while the merge was being staged — the merge runs again from a fresh copy of the current database");
+			let retakenBuild: Awaited<ReturnType<typeof buildFreshMergeResult>> | null = null;
+			try {
+				retakenBuild = await buildFreshMergeResult();
+			} catch (error) {
+				// The owner's rule bounds the retake too: the first merged
+				// database is a complete, verified result (of the pre-write
+				// state) — the staging goes on with it and says what failed.
+				// (A failure of the SWAP phase below propagates instead: it has
+				// already consumed the first result, so the staging refuses
+				// rather than write a marker over a staged set that is not
+				// whole.)
+				input.log(
+					`[backup] the retaken merge could not be built — the staging goes on with the first merge result: ${error instanceof Error ? error.message : String(error)}`,
+					error,
+				);
+			}
+			if (retakenBuild !== null) {
+				planResult = retakenBuild.planResult;
+				mergedPath = retakenBuild.resultPath;
+				mediaOps = await swapAndDerive(retakenBuild.planResult, retakenBuild.resultPath);
+			}
+			// The restore point is retaken with the merge — unconditionally on
+			// this path (the retake decision is already made, against this
+			// staging's own readings, so the freshness WRAPPER's comparison
+			// would never see the change) — through the ONE retake mechanics.
+			const retakenRestorePoint = await retakeRestorePointOnce({
+				backupsDir,
+				writer: {
+					dataDir,
+					dbPath,
+					backupsDir,
+					stagingRoot,
+					vtVersion: input.vtVersion,
+					readRunningMigrationJournal: input.readRunningMigrationJournal,
+					statFree: input.statFree,
+					writeArchive: input.writeArchive,
+					now,
+				},
+				firstRestorePointName,
+				log: input.log,
+			});
+			restorePointName = retakenRestorePoint.restorePointName;
+			removedByRetentionAll = [...removedByRetention, ...retakenRestorePoint.removedByRetention];
+			// The fact's last reading, against the moment the copy the marker
+			// CARRIES was taken at: the pre-retake reading when the retakes
+			// succeeded, the pre-copy baseline when the restore point's retake
+			// failed and the first copies ride (the earliest reading — a fact
+			// over-reported names a write that is in fact carried;
+			// under-reported would lose one without a word).
+			const stampAfterRetake = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+			const factBaseline = retakenRestorePoint.retaken ? stampBeforeMarker : stampBaseline;
+			libraryChangedAfterCopy = !liveDbStampEquals(factBaseline, stampAfterRetake);
+		}
 
 		// 7. The marker, written LAST — with the staged list the gate
 		// requires (the merged DB is the merge's ONLY staged item).
@@ -365,6 +492,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
 			rootPrefix: validated.rootPrefix,
 			restorePoint: restorePointName,
+			...(libraryChangedAfterCopy ? { libraryChangedAfterCopy: true as const } : {}),
 			nonce,
 			stagedAt: createdAt.toISOString(),
 			staged: [SNAPSHOT_ARCHIVE_NAME],
@@ -386,7 +514,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		}
 
 		input.log(
-			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetention.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)})`,
+			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)})`,
 		);
 		return {
 			restartRequired: true,
@@ -394,7 +522,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			conflictPolicy: input.conflictPolicy,
 			restorePointName,
 			nonce,
-			removedByRetention,
+			removedByRetention: removedByRetentionAll,
 			mediaOpCount: mediaOps.length,
 		};
 	} finally {
@@ -458,7 +586,13 @@ async function deriveMediaOps(
 
 	for (const entry of mediaPlan.entities) {
 		if (entry.kind === "character") {
-			const stagedDir = stagedCharacterDirs.get(entry.backupId);
+			// The folder is keyed by its identity file's id. On the FIRST
+			// derivation that is the backup id; on a RETAKE re-derivation
+			// (RV-6) the first pass already rewrote it to the applied id — so
+			// the fallback finds the same folder. The two ids never collide
+			// across folders (ids are unique; an applied id exists on exactly
+			// one folder after the first pass).
+			const stagedDir = stagedCharacterDirs.get(entry.backupId) ?? stagedCharacterDirs.get(entry.appliedId);
 			if (stagedDir === undefined) continue; // no staged media for this entity
 			const charactersRoot = join(scopeRoot, "characters");
 			let toName: string;

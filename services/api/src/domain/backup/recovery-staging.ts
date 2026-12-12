@@ -3,7 +3,10 @@
  * VERBATIM from restore-service.ts (SU-12/A1: the failed-marker-write
  * cleanup, the journal fallback and the list's vanished-file skip pushed that
  * file over its 800-line arch-gate cap; the recovery concern is one cohesive
- * part). The single-flight staging flag stays SHARED: both stagers run
+ * part; RV-6 moved the list itself one file further, to
+ * restorable-archive-list.ts, when the healthy staging's freshness pass
+ * pushed THIS file over the same cap — re-exported here, so every path
+ * keeps). The single-flight staging flag stays SHARED: both stagers run
  * through `runStagingExclusive`, imported from restore-service.ts where the
  * one module-level flag lives — one staging at a time, whichever stager runs.
  * The public names keep their path: restore-service.ts re-exports them, so
@@ -28,8 +31,7 @@
  * an archive a live pending-restore marker still names.
  */
 
-import { copyFile, link, mkdir, readdir, rm, stat } from "node:fs/promises";
-import type { Stats } from "node:fs";
+import { copyFile, link, mkdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import {
@@ -39,7 +41,7 @@ import {
 	type ValidatedBackup,
 } from "./backup-validator.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
-import { backupTimestamp, isAutoBackupName, parseAutoBackupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
+import { backupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { DomainError, conflict, unprocessable, validation } from "../../shared/errors.js";
@@ -52,28 +54,23 @@ import {
 	writeRestorePoint,
 	type PendingRestoreMarker,
 } from "./restore-service.js";
-import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, parseRestorePointTimestamp, retainRestorePoints } from "./restore-point-retention.js";
+import { ensureRestorePointCopyFresh } from "./restore-point-writer.js";
+import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-retention.js";
+import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
+// The recovery screen's list (the types + listRestorableArchives) moved
+// VERBATIM to restorable-archive-list.ts (RV-6: the healthy staging's
+// freshness pass pushed this file over its 800-line arch-gate cap; the
+// read-only list is one cohesive part) — re-exported so the routes, the
+// adapters and the tests keep their path.
+export {
+	listRestorableArchives,
+	type RestorableArchive,
+	type RestorableArchiveKind,
+} from "./restorable-archive-list.js";
+
 // ─── The recovery staging (SU-11/B) ──────────────────────────────────────────
-
-/** One restorable archive's kind on the recovery screen's list. */
-export type RestorableArchiveKind = "auto-backup" | "pre-restore" | "other";
-
-export interface RestorableArchive {
-	readonly name: string;
-	readonly size: number;
-	/** The file's modification time, ISO UTC. */
-	readonly modifiedAt: string;
-	/** When the archive was TAKEN, ISO UTC (FIX-V1): the stamp encoded in the
-	 *  archive name when the name carries one (`auto-<stamp>` / `pre-restore-
-	 *  <stamp>`), else the file's modification time. The screens render THIS
-	 *  field — a copied install's mtime is the copy time and used to show the
-	 *  copy's hour instead of the archive's. Derived HERE, once, on the
-	 *  server; the components never re-derive it. */
-	readonly archivedAt: string;
-	readonly kind: RestorableArchiveKind;
-}
 
 export interface StageRecoveryRestoreInput {
 	/** The archive's file NAME, directly in `<dataDir>/backups/` — it comes
@@ -440,6 +437,11 @@ export interface StageHealthyArchiveRestoreInput {
 	 *  to the ONE archive writer; a test throws the system's no-space error
 	 *  here to pin the named-refusal skip through the real staging. */
 	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
+	/** RV-6: the live-database stamp reading — after the restore point's
+	 *  first snapshot and again before the marker. Defaults to the ONE real
+	 *  reader; a test injects its own, the way it injects `now`, and drives
+	 *  the application's real writes around it. */
+	readonly readLiveDbStamp?: ReadLiveDbStamp;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
 	/** Injected logger — the caller's wiring owns the console. */
@@ -485,6 +487,12 @@ export interface StagedHealthyArchiveRestore {
  *      writer (`writeRestorePoint` — complete, keys and traces included,
  *      verified readable, renamed into place only when verified),
  *   3. its retention through the ONE rule (`retainRestorePoints`),
+ *   3b. the copy's freshness pass (RV-6): the live-database stamp read
+ *      after the restore point's snapshot against a fresh reading before
+ *      the marker; a write that overtook the snapshot makes the staging
+ *      take the copy again ONCE — never a refusal (the owner's rule) — and
+ *      a write landing even after the retake rides the marker
+ *      (`libraryChangedAfterCopy`) into the recorded outcome,
  *   4. the marker LAST — naming the restore point and the archive it was
  *      staged from, with no `origin`.
  *
@@ -535,6 +543,11 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	// every exit; nothing of a failed attempt lingers outside `backups/`.
 	// A volume failure arrives as RV-5b's NAMED `Storage` DomainError (the
 	// writer classifies it) and skips exactly the same way.
+	// 2. The baseline stamp — read BEFORE the snapshot begins (RV-6, the
+	// audit's finding): the copy reflects the database as of its start, so a
+	// write committed during the snapshot would sit inside any reading taken
+	// after it; the baseline predates the copy point instead.
+	const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 	let restorePointName: string | null = null;
 	try {
 		restorePointName = await writeRestorePoint({
@@ -570,6 +583,41 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 		}
 	}
 
+	// 3b. The freshness pass (RV-6) — the copy is taken again, never
+	// refused, when a write overtook the copy the baseline predates; a write
+	// landing even after the retake rides the marker
+	// (`libraryChangedAfterCopy`) and the recorded outcome. Without a
+	// written restore point there is no copy to refresh (the write survives
+	// in the replaced folder — the swap moves the live install aside, never
+	// deletes).
+	let libraryChangedAfterCopy = false;
+	if (restorePointName !== null) {
+		const stampBeforeMarker = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+		const freshness = await ensureRestorePointCopyFresh({
+			dbPath,
+			backupsDir,
+			writer: {
+				dataDir,
+				dbPath,
+				backupsDir,
+				stagingRoot,
+				vtVersion: input.vtVersion,
+				readRunningMigrationJournal: journalReader,
+				statFree: input.statFree,
+				writeArchive: input.writeArchive,
+				now,
+			},
+			firstRestorePointName: restorePointName,
+			stampBaseline,
+			stampBeforeMarker,
+			readLiveDbStamp: input.readLiveDbStamp ?? readLiveDbStamp,
+			log: input.log,
+		});
+		restorePointName = freshness.restorePointName;
+		removedByRetention = [...removedByRetention, ...freshness.removedByRetention];
+		libraryChangedAfterCopy = freshness.libraryChangedAfterCopy;
+	}
+
 	// 4. The marker, written LAST — the healthy form (restore point named,
 	// no origin) when there is one; the recovery variant's own form when
 	// there is not, because that form means exactly this. Both listed
@@ -585,6 +633,7 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 		rootPrefix: validated.rootPrefix,
 		restorePoint: restorePointName,
 		...(restorePointName === null ? { origin: "recovery" as const } : {}),
+		...(libraryChangedAfterCopy ? { libraryChangedAfterCopy: true as const } : {}),
 		sourceArchive: input.archiveName,
 		nonce,
 		stagedAt: createdAt.toISOString(),
@@ -613,91 +662,6 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 		restorePointName,
 		removedByRetention,
 	};
-}
-
-// ─── The recovery screen's list (SU-11/B) ────────────────────────────────────
-
-/**
- * Every `.vtbackup` FILE directly in `<dataDir>/backups/`, newest TAKEN
- * first — the list sorts on `archivedAt`, the field the screens render
- * (FIX-V2), then by name — NOT validated here (that streams the whole
- * archive); the chosen one is validated in full when it is staged
- * ({@link stageRecoveryRestore}). An absent backups folder is an empty list.
- * A directory named `x.vtbackup` is not a backup, a `.tmp-` temp file is
- * never a restore source, and nothing but a `.vtbackup` name is listed.
- *
- * A file that vanishes between the `readdir` and its `stat` (a concurrent
- * sweep, a delete behind the list) is SKIPPED with one log line — the rest
- * of the list is answered (SU-12/A1); it never rejects the whole list. The
- * log tells the truth about WHY: `ENOENT` is a vanish; any other error (a
- * refused permission, a held file) is skipped and named with its code and
- * message, never called vanished. The `statEntry` seam exists so a test can
- * deterministic-force each window — its type is what the loop actually
- * calls (a string path), not node's whole `stat` overload set; the injected
- * `log` is the caller's wiring idiom.
- */
-export async function listRestorableArchives(
-	dataDir: string,
-	options: { readonly log?: AutoBackupLog; readonly statEntry?: (path: string) => Promise<Stats> } = {},
-): Promise<RestorableArchive[]> {
-	const backupsDir = join(resolve(dataDir), "backups");
-	const rootStat = await stat(backupsDir).catch(() => null);
-	if (rootStat === null || !rootStat.isDirectory()) return [];
-	const dirents = await readdir(backupsDir, { withFileTypes: true });
-	const archives: RestorableArchive[] = [];
-	for (const dirent of dirents) {
-		if (!dirent.isFile()) continue;
-		if (!dirent.name.endsWith(".vtbackup")) continue;
-		if (dirent.name.startsWith(".tmp-")) continue;
-		let entryStat: Stats | null = null;
-		let statErrorCode: string | null = null;
-		let statErrorMessage = "";
-		try {
-			entryStat = await (options.statEntry ?? stat)(join(backupsDir, dirent.name));
-		} catch (error) {
-			statErrorCode = (error as NodeJS.ErrnoException)?.code ?? null;
-			statErrorMessage = error instanceof Error ? error.message : String(error);
-		}
-		if (entryStat === null) {
-			if (statErrorCode === "ENOENT") {
-				(options.log ?? (() => {}))(`[backup] the archive ${dirent.name} vanished while the list was being read — skipped`);
-			} else {
-				(options.log ?? (() => {}))(
-					`[backup] the archive ${dirent.name} could not be read while the list was being read — skipped (${statErrorCode ?? "unknown error"}: ${statErrorMessage})`,
-				);
-			}
-			continue;
-		}
-		archives.push({
-			name: dirent.name,
-			size: entryStat.size,
-			modifiedAt: entryStat.mtime.toISOString(),
-			// FIX-V1: the row's date is the moment the archive was TAKEN — the
-			// stamp encoded in its name when the name carries one, else the
-			// modification time. The stamp comes from the ONE parser of each
-			// owning module's pattern (never a restated regex here); the
-			// consumers render this field and never re-derive it.
-			archivedAt: new Date(
-				(parseAutoBackupTimestamp(dirent.name) ?? parseRestorePointTimestamp(dirent.name)) ?? entryStat.mtime.getTime(),
-			).toISOString(),
-			// The kind is read from the name — through the ONE pattern in each
-			// owning module, never a restated regex. Anything else (the storage
-			// update's own restore point included) is `other`: which archive is
-			// THE restore point of this failure is the recovery status's
-			// knowledge (an earlier unit carries the path), not a name rule.
-			kind: isAutoBackupName(dirent.name) ? "auto-backup" : isRestorePointName(dirent.name) ? "pre-restore" : "other",
-		});
-	}
-	// Newest first BY THE TAKEN MOMENT (FIX-V2): the list orders on
-	// `archivedAt` — the field the screens render — then by name. The old
-	// mtime order and the rendered dates disagreed after a copy of the data
-	// folder (the copy's mtime is the copy time): one list, two dates. The
-	// order stays total and filesystem-independent.
-	archives.sort((a, b) => {
-		if (a.archivedAt !== b.archivedAt) return a.archivedAt < b.archivedAt ? 1 : -1;
-		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-	});
-	return archives;
 }
 
 // ─── The Data section's archive delete (BR-10) ─────────────────────────────

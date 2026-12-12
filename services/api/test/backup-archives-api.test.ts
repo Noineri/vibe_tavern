@@ -21,7 +21,7 @@
  * nothing, watched over the WHOLE grace window); the delete removes exactly
  * the named archive. Every response carries `Cache-Control: no-store`.
  */
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,7 @@ import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from 
 import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
 import { createMobileAuthMiddleware } from "../src/domain/mobile-access/mobile-auth.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 
 const ARCHIVES_URL = "/api/backup/archives";
 const RESTORE_ARCHIVE_URL = "/api/backup/archives/restore";
@@ -161,6 +162,21 @@ async function seedArchive(name: string): Promise<Uint8Array> {
 	await writeFile(join(backupsDir, name), bytes);
 	return bytes;
 }
+
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean — without it a later file in the shared
+// api-suite process would find the hold still staged.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 describe("GET /api/backup/archives — the Data section's list", () => {
 	it("carries the ONE direct-local derivation on the wire: true for a loopback peer, false for a remote one", async () => {

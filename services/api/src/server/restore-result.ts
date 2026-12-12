@@ -38,6 +38,14 @@ export interface PendingRestoreResult {
 	readonly movedAsideDir: string | null;
 	readonly appliedCount: number;
 	readonly finishedAt: string;
+	/** Recorded by the staging (RV-6): the live database changed even AFTER
+	 *  the copy this restore carries, so what the restore put in place may
+	 *  be missing that write — it survives in the prior-install folder this
+	 *  record names beside it (the swap moves the old install aside, it
+	 *  never deletes). Present exactly when the marker carried the fact;
+	 *  absent on results written before the field existed and on every
+	 *  restore whose final copy was taken clean. */
+	readonly libraryChangedAfterCopy?: true;
 }
 
 /** What the hook returns: the no-op, or exactly what it recorded on disk. */
@@ -82,6 +90,10 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 		movedAsideDir: typeof record["movedAsideDir"] === "string" ? record["movedAsideDir"] : null,
 		appliedCount: typeof record["appliedCount"] === "number" ? record["appliedCount"] : 0,
 		finishedAt: typeof record["finishedAt"] === "string" ? record["finishedAt"] : "",
+		// The changed-after-copy fact (RV-6) travels the same way as the
+		// marker's: present exactly as `true`, absent otherwise — a result
+		// file written before the field existed reads without it.
+		...(record["libraryChangedAfterCopy"] === true ? { libraryChangedAfterCopy: true as const } : {}),
 	};
 	return result;
 }

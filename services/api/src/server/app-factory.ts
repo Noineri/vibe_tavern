@@ -18,6 +18,7 @@ import { KokoroMirrorService } from "../domain/tts/kokoro-mirror.js";
 import { createSttWhisperMirrorRoutes } from "../api/routes/stt-whisper-mirror.js";
 import { WhisperMirrorService } from "../domain/stt/whisper-mirror.js";
 import { createMobileAuthMiddleware, type MobileAccessTokenSource } from "../domain/mobile-access/mobile-auth.js";
+import { createRestoreHoldMiddleware } from "./restore-hold-middleware.js";
 import { createConfiguredOriginGuardMiddleware } from "./request-origin-guard.js";
 import { createRemoteAddressMiddleware } from "./remote-address.js";
 import { mountStaticFrontend } from "./static-frontend.js";
@@ -92,6 +93,16 @@ export async function createApp(deps: AppDeps): Promise<Hono> {
 	});
 	app.use("*", authMiddleware);
 
+	// ─── Restore hold's grace window (RV-6) ─────────────────────────────
+	// While a restore is STAGED and the process is within its exit grace,
+	// every data-changing request answers the named 503
+	// `restore_staged_awaiting_restart` — a write accepted in that window
+	// would land in no library at all (the swap replaces or re-copies the
+	// live database at the next start). Reads, the health check and the
+	// backup staging/upload routes pass (see restore-hold-middleware.ts).
+	// During `preparing` this middleware does nothing.
+	app.use("*", createRestoreHoldMiddleware());
+
 	app.onError((err, c) => {
 		if (err instanceof AgentRunActiveError) return c.json({ error: err.message, code: err.code }, 409);
 		const url = c.req.url;
@@ -164,7 +175,7 @@ export async function createApp(deps: AppDeps): Promise<Hono> {
 		}
 		if (isDomainError(err)) {
 			const json = domainErrorToJson(err);
-			return c.json({ ...json, error: { ...json.error, ...userMessageSavedFlag(err) } }, httpStatusForDomainError(err) as 400 | 401 | 404 | 409 | 422 | 500 | 502 | 507);
+			return c.json({ ...json, error: { ...json.error, ...userMessageSavedFlag(err) } }, httpStatusForDomainError(err) as 400 | 401 | 404 | 409 | 422 | 500 | 502 | 503 | 507);
 		}
 		if (err instanceof HTTPException) {
 			// Framework-raised client errors (e.g. the json validator's

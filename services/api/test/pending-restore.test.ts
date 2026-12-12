@@ -27,7 +27,7 @@
  * the row — backup → stage → swap into a second install → identical rows
  * and files — is the success case itself.
  */
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, afterAll } from "bun:test";
 import { closeSync, openSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,6 +41,7 @@ import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/back
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, stageRecoveryRestore, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { applyPendingRestore, buildCompletedMarker, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
@@ -388,6 +389,20 @@ async function assertFilesAt(install: InstallFixture, expected: ReadonlyMap<stri
 		expect(Buffer.from(actual).equals(Buffer.from(bytes))).toBe(true);
 	}
 }
+
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 	it("round-trip success: backup → stage → swap into a second install — identical rows and files, extras aside, excluded untouched", async () => {
@@ -1147,6 +1162,9 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		const sourceA = await makeInstall("A");
 		const targetA = await makeInstall("B");
 		const markerA = await stageRecoveryInto(sourceA, targetA, RECOVERY_ARCHIVE);
+		// RV-6: the first staging's completion holds the process `staged` —
+		// the reset stands in for the exit before this test's second staging.
+		__resetRestoreHoldForTests();
 		const stripped: Record<string, unknown> = { ...markerA };
 		delete stripped["origin"];
 		stripped["restorePoint"] = null;
@@ -1872,5 +1890,65 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		// Nothing moved.
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("the changed-after-copy record (RV-6)", () => {
+	const RECOVERY_ARCHIVE = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+
+	it("a non-boolean libraryChangedAfterCopy is a corrupt marker: refused and kept, nothing moves", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		const crafted: Record<string, unknown> = { ...marker, libraryChangedAfterCopy: "yes" };
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(crafted, null, 2)}
+`, "utf-8");
+		const filesBefore = await fileHashes(target, [...target.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// Kept — a marker this build does not understand may name a
+		// half-finished swap (the gate's record policy, identical to the
+		// completion/rollback records).
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Nothing moved.
+		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a staged marker carrying the fact records it on the applied outcome beside the prior-install folder", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		// The staging recorded the fact (its final snapshot was overtaken);
+		// the marker on disk is rewritten exactly as the staging would have
+		// written it.
+		const crafted: Record<string, unknown> = { ...marker, libraryChangedAfterCopy: true };
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(crafted, null, 2)}
+`, "utf-8");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+		// The fact rides BESIDE the prior-install folder the record already
+		// names — the write the copy may be missing survives exactly there.
+		expect(outcome.libraryChangedAfterCopy).toBe(true);
+		expect(outcome.movedAsideDir).not.toBeNull();
+		expect(outcome.restorePoint).toBe(marker.restorePoint);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("an ordinary staging's applied outcome carries no fact", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await stageInstallInto(source, target);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "applied");
+		// Present exactly when true — absent on every clean copy (the field
+		// policy of every optional-true record).
+		expect(outcome.libraryChangedAfterCopy).toBeUndefined();
 	}, SLOW_TEST_TIMEOUT_MS);
 });

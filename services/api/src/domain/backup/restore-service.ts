@@ -82,37 +82,55 @@
  * restore point AND the source archive — is spared by the retentions and
  * refused by the Data section's delete.
  *
- * One staging at a time, whichever stager runs: a second concurrent call (a
- * double-click on the replace action, or a second recovery staging) is a
- * named Conflict refusal, never two stagings writing markers past each
- * other (the `runAutomaticBackup` single-flight idiom, in its request-path
- * form: the refusal reaches the client).
+ * One staging at a time, whichever stager runs, and the last word through
+ * the exit (RV-6): the ONE hold (restore-hold.ts — idle, preparing,
+ * staged) replaced the bare module flag. `preparing` answers a second
+ * concurrent call (a double-click on the replace action, or a second
+ * recovery staging) with the named Conflict `staging_in_progress`, never
+ * two stagings writing markers past each other (the `runAutomaticBackup`
+ * single-flight idiom, in its request-path form: the refusal reaches the
+ * client). A COMPLETED staging leaves the hold `staged` until the process
+ * ends — no longer than the exit grace plus a short margin, the hold's
+ * lift timer — and `staged` answers a further staging with the named
+ * Conflict `restore_already_staged`: the pending marker on disk is this
+ * restore's intent, and the app's grace-window middleware
+ * (restore-hold-middleware.ts) refuses data-changing requests for the same
+ * window, so no accepted write lands in no library at all.
+ *
+ * The copy is taken again, never refused (RV-6): the staging stamps the
+ * live database (live-db-stamp.ts) right after its first snapshot and
+ * again right before its marker; a stamp that changed makes it take its
+ * copy again ONCE (a fresh restore point; the first attempt's restore
+ * point is removed as this staging's own leftover) and go on — a write
+ * that overtook the snapshot is answered by taking the snapshot again,
+ * never by refusing the restore (the owner's rule of 2026-12-12). When a
+ * write lands even after the retake, the marker records it
+ * (`libraryChangedAfterCopy`), and the recorded outcome carries the fact
+ * beside the prior-install folder it already names.
  *
  * Failure contract: the validator's refusals propagate as their named
  * `DomainError`s (the route maps them); any staging-phase failure removes
- * the module's own verify directory and propagates — nothing half-written
- * survives outside `backups/staging/`, and no marker is written. A raw
- * volume failure on any staging path leaves as RV-5b's NAMED `Storage`
- * DomainError (the ONE classifier, storage-errors.ts) — a full disk says
- * so, never a 500 and never the archive's fault.
+ * the module's own verify directory, releases the hold to `idle`, and
+ * propagates — nothing half-written survives outside `backups/staging/`,
+ * and no marker is written. A raw volume failure on any staging path
+ * leaves as RV-5b's NAMED `Storage` DomainError (the ONE classifier,
+ * storage-errors.ts) — a full disk says so, never a 500 and never the
+ * archive's fault. A RETAKE-phase volume failure is the owner's rule
+ * instead: the staging keeps the first, verified restore point and goes on
+ * (a restore-point failure never stops a restore; RV-4's contract).
  */
 
-import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
-import type { Stats } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { writeFileAtomic } from "@vibe-tavern/db";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
-import { createVtBackup } from "./backup-service.js";
-import {
-	validateStagedBackup,
-	type ReadRunningMigrationJournal,
-	type RunningMigrationJournal,
-	type ValidatedBackup,
-} from "./backup-validator.js";
-import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
-import { backupTimestamp, isAutoBackupName, writeArchiveToFile, type AutoBackupLog } from "./auto-backup-service.js";
+import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
+import { abandonRestoreStaging, beginRestorePreparation, completeRestoreStaging, getRestoreHold } from "./restore-hold.js";
+import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
+import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
+import type { AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
-import { DomainError, conflict, internal, unprocessable, validation } from "../../shared/errors.js";
+import { DomainError, conflict, internal, validation } from "../../shared/errors.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -125,12 +143,13 @@ import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, retainRestorePoints } fro
 // The RECOVERY staging and the recovery screen's list moved VERBATIM to
 // recovery-staging.ts (SU-12/A1: the same additions pushed this file over its
 // 800-line cap; the recovery concern is one cohesive part) — re-exported so
-// the recovery route and the tests keep their path. The single-flight
-// staging flag stays HERE, shared by both stagers through the exported
-// runStagingExclusive. RV-4 made that file the home of EVERYTHING that acts
-// on an archive already in backups/: the healthy listed staging
-// (stageHealthyArchiveRestore) and the ONE archive-name rule both stagings
-// and the marker gate share (isRestorableArchiveName) live there beside it.
+// the recovery route and the tests keep their path. The single-flight gate
+// (runStagingExclusive, through the ONE hold of restore-hold.ts since RV-6)
+// stays HERE, shared by every stager. RV-4 made that file the home of
+// EVERYTHING that acts on an archive already in backups/: the healthy listed
+// staging (stageHealthyArchiveRestore) and the ONE archive-name rule both
+// stagings and the marker gate share (isRestorableArchiveName) live there
+// beside it.
 export {
 	deleteRestorableArchive,
 	isRestorableArchiveName,
@@ -277,6 +296,14 @@ export interface PendingRestoreMarker {
 	 *  facts. Absent on every marker written before this field existed.
 	 *  A marker claiming BOTH records is a contradiction no hook writes. */
 	readonly swapRolledBack?: boolean;
+	/** Recorded by the staging (RV-6): the live database changed even AFTER
+	 *  the copy this staging carries — the retake's own snapshot may be
+	 *  missing that write, so the outcome names the fact beside the
+	 *  prior-install folder (the write itself survives there: the swap moves
+	 *  the live install aside, it never deletes). Absent on every marker
+	 *  written before the field existed and on every staging whose final
+	 *  snapshot was taken clean. */
+	readonly libraryChangedAfterCopy?: true;
 }
 
 /**
@@ -348,6 +375,11 @@ export interface StageReplaceRestoreInput {
 	 *  to the ONE archive writer; a test throws the system's no-space error
 	 *  here to pin the classification through the real staging. */
 	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
+	/** RV-6: the live-database stamp reading — after the first snapshot and
+	 *  again before the marker. Defaults to the ONE real reader (the db file
+	 *  and its `-wal`, sizes and mtimes); a test injects its own, the way it
+	 *  injects `now`, and drives the application's real writes around it. */
+	readonly readLiveDbStamp?: ReadLiveDbStamp;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
 	/** Injected logger — the route's wiring owns the console. */
@@ -373,26 +405,41 @@ export interface StagedReplaceRestore {
 // pendingRestoreMarkerPath moved to pending-restore-marker-live.ts (imported
 // and re-exported above with the marker's file name).
 
-/** The single-flight marker — see the module doc. Module-scoped on purpose:
- *  the install has exactly one stager caller per process (the restore route,
- *  and in recovery the restart screen's endpoint), and the check-and-set
- *  must run before the first await so a second call in the same tick
- *  deterministically sees it. */
-let stagingInFlight = false;
+/** The stable Conflict reason of a staging refused while another is in
+ *  flight — kept verbatim from the module flag it replaced (RV-6 kept it
+ *  as the answer to two stagings at once). */
+const STAGING_IN_PROGRESS = "staging_in_progress";
 
-/** One staging at a time, whichever stager the caller used: the
- *  check-and-set runs before the first await (see the flag's doc) and a
- *  second concurrent call is the named Conflict refusal, never two stagings
- *  writing markers past each other. */
+/** The stable Conflict reason of a staging refused while a COMPLETED
+ *  staging awaits the restart (RV-6) — a reason of its own, never the
+ *  in-flight one: on disk the first restore's marker and its material are
+ *  live, and the process is inside the exit grace. */
+const RESTORE_ALREADY_STAGED = "restore_already_staged";
+
+/** One staging at a time, whichever stager the caller used, through the
+ *  ONE hold (restore-hold.ts): `preparing` refuses a second concurrent
+ *  call with `staging_in_progress` (the check runs before the first await,
+ *  so a second call in the same tick deterministically sees it);
+ *  `staged` — a completed staging awaiting the process's exit — refuses
+ *  with `restore_already_staged`. A staging that succeeds leaves the hold
+ *  `staged` (the lift timer bounds it); one that fails releases it to
+ *  `idle` at once. */
 export async function runStagingExclusive<T>(staging: () => Promise<T>): Promise<T> {
-	if (stagingInFlight) {
-		throw conflict("A replace-restore staging is already in progress.", { reason: "staging_in_progress" });
+	const current = getRestoreHold();
+	if (current === "preparing") {
+		throw conflict("A replace-restore staging is already in progress.", { reason: STAGING_IN_PROGRESS });
 	}
-	stagingInFlight = true;
+	if (current === "staged") {
+		throw conflict("A restore is already staged and awaiting the restart that applies it.", { reason: RESTORE_ALREADY_STAGED });
+	}
+	beginRestorePreparation();
 	try {
-		return await staging();
-	} finally {
-		stagingInFlight = false;
+		const result = await staging();
+		completeRestoreStaging();
+		return result;
+	} catch (error) {
+		abandonRestoreStaging();
+		throw error;
 	}
 }
 
@@ -434,8 +481,17 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		statFree: input.statFree,
 	});
 
+	// 2. The baseline stamp — read BEFORE the snapshot begins. The restore
+	// point's copy (`VACUUM INTO`) reflects the database as of its start, so
+	// a write committed during the snapshot is absent from the copy yet sits
+	// inside any reading taken after it — a post-snapshot baseline would be
+	// blind to exactly that write. The baseline predates the copy point, so
+	// every write the copy can miss moves the pre-marker reading away from
+	// it (RV-6; the audit's finding).
+	const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+
 	// 2–3. The restore point: complete, verified readable, renamed into place.
-	const restorePointName = await writeRestorePoint({
+	const firstRestorePointName = await writeRestorePoint({
 		dataDir,
 		dbPath,
 		backupsDir,
@@ -451,6 +507,33 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	// 4. Retention — only after the complete, verified write.
 	const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
 
+	// 4b. The freshness pass (RV-6): the stamp is read again right before
+	// the marker; a changed stamp means a write overtook the copy, and the
+	// copy is taken again ONCE — never refused.
+	const stampBeforeMarker = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+	const freshness = await ensureRestorePointCopyFresh({
+		dbPath,
+		backupsDir,
+		writer: {
+			dataDir,
+			dbPath,
+			backupsDir,
+			stagingRoot,
+			vtVersion: input.vtVersion,
+			readRunningMigrationJournal: input.readRunningMigrationJournal,
+			statFree: input.statFree,
+			writeArchive: input.writeArchive,
+			now,
+		},
+		firstRestorePointName,
+		stampBaseline,
+		stampBeforeMarker,
+		readLiveDbStamp: input.readLiveDbStamp ?? readLiveDbStamp,
+		log: input.log,
+	});
+	const restorePointName = freshness.restorePointName;
+	const removedByRetentionAll = [...removedByRetention, ...freshness.removedByRetention];
+
 	// 5. The marker, written LAST.
 	const nonce = crypto.randomUUID();
 	const marker: PendingRestoreMarker = {
@@ -465,6 +548,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
 		rootPrefix: validated.rootPrefix,
 		restorePoint: restorePointName,
+		...(freshness.libraryChangedAfterCopy ? { libraryChangedAfterCopy: true as const } : {}),
 		nonce,
 		stagedAt: createdAt.toISOString(),
 	};
@@ -482,108 +566,24 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	}
 
 	input.log(
-		`[backup] replace-restore staged: incoming upload ${input.uploadId}, restore point ${restorePointName} (retention removed ${removedByRetention.length})`,
+		`[backup] replace-restore staged: incoming upload ${input.uploadId}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length})`,
 	);
-	return { restartRequired: true, mode: input.mode, restorePointName, nonce, removedByRetention };
+	return { restartRequired: true, mode: input.mode, restorePointName, nonce, removedByRetention: removedByRetentionAll };
 }
 
 // ─── The restore point ───────────────────────────────────────────────────────
 
-/** The restore point writer's inputs — exported for the merge staging
- *  (merge-restore-staging.ts), which stages the SAME complete restore point
- *  (it is the rollback) before its marker. `statFree` and `writeArchive`
- *  are RV-5b's seams (the probe the verify pass asks through; the write
- *  boundary a test throws the system's no-space error at). */
-export interface RestorePointDeps {
-	readonly dataDir: string;
-	readonly dbPath: string;
-	readonly backupsDir: string;
-	readonly stagingRoot: string;
-	readonly createdAt: Date;
-	readonly vtVersion: string;
-	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
-	readonly statFree?: StatFreeBytes;
-	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
-	readonly now: () => Date;
-}
-
-/**
- * Write the COMPLETE restore point of the current state: snapshot → no
- * scrubbing (keys and traces included) → data-dir walk → pack pump, through
- * the landed create pipeline; verified readable by BR-5's validator in the
- * staging tree; renamed to `pre-restore-<timestamp>.vtbackup` only when
- * verified. Any failure removes the verify directory and propagates — the
- * pump's own exit paths remove its temp snapshot.
- */
-/**
- * Write the COMPLETE restore point of the current state (see the header):
- * snapshot → no scrubbing → data-dir walk → pack pump, through the landed
- * create pipeline; verified readable by BR-5's validator in the staging
- * tree; renamed to `pre-restore-<timestamp>.vtbackup` only when verified.
- * Exported for the merge staging (BR-8) — ONE restore-point writer.
- */
-export async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
-	const stamp = backupTimestamp(deps.createdAt);
-	const restorePointName = `pre-restore-${stamp}.vtbackup`;
-	const finalPath = join(deps.backupsDir, restorePointName);
-	if (await stat(finalPath).then(
-		() => true,
-		() => false,
-	)) {
-		// An existing file is never overwritten (the stamps are unique per
-		// millisecond, so a collision means two stagings raced the same tick —
-		// the single-flight lock above makes that unreachable in production).
-		throw new Error(`a restore point named ${restorePointName} already exists`);
-	}
-	// The verify directory is a server-generated UUID staging dir, so the
-	// archive sits exactly where BR-5's validator accepts archives (its layout
-	// guard only ever extracts inside BR-4's sweep reach).
-	const verifyDir = join(deps.stagingRoot, crypto.randomUUID());
-	await mkdir(verifyDir, { recursive: true });
-	const verifyArchivePath = join(verifyDir, STAGED_ARCHIVE_NAME);
-	try {
-		const created = await createVtBackup({
-			dataDir: deps.dataDir,
-			dbPath: deps.dbPath,
-			// COMPLETE: the restore point exists to lose nothing.
-			secretsIncluded: true,
-			tracesIncluded: true,
-			vtVersion: deps.vtVersion,
-			now: deps.now,
-		});
-		await (deps.writeArchive ?? writeArchiveToFile)(created.archive, verifyArchivePath);
-		await validateStagedBackup({
-			archivePath: verifyArchivePath,
-			stagingRoot: deps.stagingRoot,
-			dataDir: deps.dataDir,
-			readRunningMigrationJournal: deps.readRunningMigrationJournal,
-			statFree: deps.statFree,
-		});
-		// The validator leaves the extraction on success — it was only the
-		// read-back proof. Remove it, then the archive earns its real name.
-		await rm(join(verifyDir, "extracted"), { recursive: true, force: true });
-		await rename(verifyArchivePath, finalPath);
-		return restorePointName;
-	} catch (error) {
-		// RV-5b: a raw volume failure anywhere on this path (the snapshot
-		// copy, the pump sink, the rename) leaves as the NAMED storage
-		// refusal — never an unnamed 500. The RV-4 skip consumes it exactly
-		// like every other restore-point failure; a replace staging answers
-		// it named. Everything that is not a volume failure stays itself.
-		throw storageErrorOrOriginal(error, verifyArchivePath);
-	} finally {
-		// Success or failure: nothing of the verify run may linger (best-effort
-		// — a failed removal here must not mask the original outcome; BR-4's
-		// start-up sweep is the safety net).
-		try {
-			await rm(verifyDir, { recursive: true, force: true });
-		} catch {
-			// The start-up sweep removes the directory later.
-		}
-	}
-}
-
-// ─── Retention ───────────────────────────────────────────────────────────────
+// The ONE restore-point writer (RestorePointDeps + writeRestorePoint) and
+// RV-6's freshness pass (RestorePointFreshness, ensureRestorePointCopyFresh
+// and its retake mechanics retakeRestorePointOnce) moved VERBATIM to
+// restore-point-writer.ts (the freshness pass pushed this file over its
+// 800-line arch-gate cap; the writer and its retake are one cohesive part) —
+// re-exported so the merge staging, the healthy staging and every importer
+// keep their path. ensureRestorePointCopyFresh is imported (stageChecked
+// below is one of its two callers; the merge staging retakes through
+// retakeRestorePointOnce against its own readings).
+export { writeRestorePoint, type RestorePointDeps } from "./restore-point-writer.js";
+import { ensureRestorePointCopyFresh, writeRestorePoint } from "./restore-point-writer.js";
 
 // ─── The marker ──────────────────────────────────────────────────────────────
 

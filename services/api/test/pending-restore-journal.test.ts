@@ -40,7 +40,7 @@
  * `vt-review-c-` roots. Injections only ever REPRODUCE the crash states;
  * every swap/rollback/reconcile decision is the production code's.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +59,7 @@ import {
 	type PendingRestoreMarker,
 } from "../src/domain/backup/restore-service.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
 const VT_VERSION = "1.5.2-review-c";
@@ -292,6 +293,21 @@ async function assertOldInstall(target: InstallFixture): Promise<void> {
 		await assertFileBytes(target.dataDir, relativePath, bytes);
 	}
 }
+
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean — without it a later file in the shared
+// api-suite process would find the hold still staged.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 describe("RV-2 — the swap's durable journal", () => {
 	// The area-C probe's first state, inverted: a boot that keeps a

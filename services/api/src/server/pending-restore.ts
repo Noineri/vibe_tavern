@@ -557,6 +557,10 @@ async function recordAppliedAndCleanup(
 		movedAsideDir: facts.replacedDirName,
 		appliedCount: facts.journal.filter((entry) => entry.kind === "swapped" || entry.kind === "media-swapped").length,
 		finishedAt: now().toISOString(),
+		// RV-6: the changed-after-copy fact rides beside the prior-install
+		// folder the record already names — the write the restore's copy may
+		// be missing survives exactly there.
+		...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 	};
 	// A re-run over an already-recorded applied outcome leaves the record
 	// exactly as it is and answers it (SU-12/A1 R-B).
@@ -602,6 +606,9 @@ async function recordRolledBackAgain(
 		movedAsideDir: null,
 		appliedCount: 0,
 		finishedAt: now().toISOString(),
+		// RV-6: the fact is the STAGING's, not the swap's — a rolled-back
+		// restore still says when its copy was overtaken.
+		...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 	};
 	// A re-run over an already-recorded rolled-back outcome leaves the record
 	// exactly as it is — its detail and finishedAt are the ORIGINAL failure's
@@ -646,6 +653,9 @@ async function recordRefusal(
 		movedAsideDir: null,
 		appliedCount: 0,
 		finishedAt: now().toISOString(),
+		// RV-6: the fact is the STAGING's — a refused marker still says when
+		// its copy was overtaken.
+		...(marker?.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 	};
 	await writeResultBestEffort(input.log, dataDir, result);
 	if (refusal.removeMarker) {

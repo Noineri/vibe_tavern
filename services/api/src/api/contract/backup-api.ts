@@ -264,6 +264,30 @@ export interface BackupRuntimeApi {
    * `missing_conflict_policy`, `merge_apply_failed` and `staging_in_progress`
    * (BR-10's i18n keys).
    */
+  /**
+   * Stage one validated upload for the restore swap: validate the staged
+   * archive IN FULL again (a refused archive never costs the user a restore
+   * point), write and verify the COMPLETE restore point of the current state
+   * (secrets and traces included — it exists to lose nothing), apply its
+   * retention (the newest `RESTORE_POINT_KEEP_COUNT`), and write the
+   * pending-restore marker LAST. Nothing live is written; the live DB is
+   * opened read-only at most. `mode: "replace"` runs BR-6's replace staging;
+   * `mode: "merge"` (BR-8) runs the merge staging: validate with the kept
+   * upgraded snapshot copy, merge into a `VACUUM INTO` copy of the current
+   * database under the ONE conflict choice, turn the media plan into staged
+   * folder/file operations (a re-id'd character's media lands under a folder
+   * carrying its NEW identity), then restore point, retention, marker — as
+   * replace does. Refusals carry the stable reasons documented on
+   * `validateBackupUpload` plus `unsupported_restore_mode`,
+   * `missing_conflict_policy`, `merge_apply_failed` and `staging_in_progress`
+   * (BR-10's i18n keys). RV-6: a staging refused because a COMPLETED staging
+   * still holds the process for its exit grace carries
+   * `restore_already_staged` — a reason of its own, never the in-flight
+   * one; and a write that overtook the staging's snapshot is answered by
+   * taking the copy again (the marker's `libraryChangedAfterCopy` names a
+   * write that overtook even the retaken copy), never by refusing the
+   * restore (the owner's rule of 2026-12-12).
+   */
   restoreBackup: (input: BackupRestoreInput) => Promise<BackupRestoreStaged>;
   /** Read the last swap's recorded outcome (see {@link BackupRestoreStatus}). */
   readRestoreStatus: () => Promise<BackupRestoreStatus>;

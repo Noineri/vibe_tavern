@@ -180,6 +180,9 @@ export async function rollBackAndRecord(
 				movedAsideDir: facts.replacedDirName,
 				appliedCount: facts.journal.filter((entry) => entry.kind === "swapped").length,
 				finishedAt: now().toISOString(),
+				// RV-6: the fact is the STAGING's — every recorded outcome of this
+				// marker names when its copy was overtaken.
+				...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 			};
 			await writeResultBestEffort(input.log, dataDir, result);
 			input.log(`[restore] pending replace restore FAILED — the replaced folder keeps unaccounted copies: ${detail}`);
@@ -208,6 +211,9 @@ export async function rollBackAndRecord(
 			movedAsideDir: null,
 			appliedCount: 0,
 			finishedAt: now().toISOString(),
+			// RV-6: the fact is the STAGING's — a rolled-back restore still says
+			// when its copy was overtaken.
+			...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 		};
 		await writeResultBestEffort(input.log, dataDir, result);
 		// Clean rollback: nothing of the attempt lingers. The staged content
@@ -258,6 +264,9 @@ export async function rollBackAndRecord(
 		movedAsideDir: facts.replacedDirName,
 		appliedCount: facts.journal.filter((entry) => entry.kind === "swapped").length,
 		finishedAt: now().toISOString(),
+		// RV-6: the fact is the STAGING's — every recorded outcome of this
+		// marker names when its copy was overtaken.
+		...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
 	};
 	await writeResultBestEffort(input.log, dataDir, result);
 	input.log(`[restore] pending replace restore FAILED with incomplete recovery: ${result.detail}`);

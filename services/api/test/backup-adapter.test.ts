@@ -18,7 +18,7 @@
  * the closeAllDbs sweep own cleanup), env mutation captured and restored in
  * afterAll (R9).
  */
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +31,7 @@ import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
 import { pendingRestoreMarkerPath, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 import type { StoreContainer } from "@vibe-tavern/db";
@@ -128,6 +129,19 @@ afterAll(async () => {
 	}
 	// No manual rm — the wrapper's TEMP sweep and the preload's closeAllDbs
 	// sweep own the `vt-` root.
+});
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin, so every test starts
+// from idle and the file ends clean.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
 });
 
 describe("backup adapter slice", () => {

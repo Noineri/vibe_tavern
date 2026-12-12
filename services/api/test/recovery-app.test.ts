@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,7 @@ import type { StartupFailure } from "../src/server/startup-failure.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 import { pendingRestoreResultPath } from "../src/server/pending-restore.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { cancelled, unauthorized, type DomainErrorStatus } from "../src/shared/errors.js";
@@ -42,6 +43,17 @@ const failure: StartupFailure = {
 const bootDeps = { appVersion: "1.5.2-test" as string | null, bootStartedAt: "2026-12-07T09:00:00.000Z" };
 
 const temporaryDirectories: string[] = [];
+
+// The restore hold (RV-6) is process-global: a completed staging leaves it
+// `staged` for the exit grace plus the lift margin (the recovery route's own
+// `exit_scheduled` gate answers first, but a staging that completed in this
+// file must not refuse a later file's staging in the shared suite process).
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
 
 afterEach(async () => {
 	await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
