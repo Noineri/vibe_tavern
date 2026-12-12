@@ -213,8 +213,13 @@ export interface PendingRestoreMarker {
 	 *  copies are consumed, so the item and extras walks of a resumed run
 	 *  must read the ORIGINAL set from here, never the current extraction. */
 	readonly staged?: readonly string[];
-	/** The swap journal — present once the swap has begun: each item recorded
-	 *  as it completes, so the next start resumes or rolls back from here. */
+	/** The swap journal — present once the swap has begun. ONE entry per
+	 *  item path, carrying the item's CURRENT state: the intent (`pending`)
+	 *  written before the item's first rename, the completed moves as they
+	 *  land (`moved-aside`, `swapped`, `media-swapped`), and the undo as the
+	 *  rollback completes it (`rolled-back`). The next start reconciles these
+	 *  states against the files that are actually there before it moves or
+	 *  removes anything, so a stale entry can never report success. */
 	readonly journal?: readonly PendingRestoreJournalEntry[];
 	/** Recorded by the hook's FINAL marker save once the swap loop AND the
 	 *  extras walk have completed (SU-12/A1): a marker that outlives its own
@@ -232,19 +237,45 @@ export interface PendingRestoreMarker {
 	readonly swapRolledBack?: boolean;
 }
 
-/** One completed item of a running swap, as the journal records it. */
+/**
+ * One item's state in a running swap's journal. The entry is the item's
+ * DURABLE INTENT as much as its record: `pending` is written to the marker
+ * BEFORE the item's first rename, so a kill inside the item's first move
+ * still leaves a marker that names the move and its copies — the resumed
+ * run reconciles the intent against the files that are actually there
+ * instead of trusting whichever entry happens to be last.
+ */
 export interface PendingRestoreJournalEntry {
-	/** Data-dir-relative path with forward slashes. */
+	/** Data-dir-relative path with forward slashes. The database travels
+	 *  under its snapshot name; a moved-aside DB sidecar is journaled under
+	 *  the snapshot name plus the sidecar suffix. */
 	readonly path: string;
-	/** `swapped` — the staged content is in place, the old content aside;
-	 *  `moved-aside` — a local extra moved aside (nothing moved into its
-	 *  place); `media-swapped` — a merge's media op applied: the staged
-	 *  folder/file `from` (extraction-relative) is in place at `path`, the
-	 *  old content aside. */
-	readonly kind: "swapped" | "moved-aside" | "media-swapped";
-	/** `media-swapped` only: where the staged copy came from (may differ
-	 *  from `path` — a re-id'd folder lands under a new name). */
+	/** `pending` — the swap's INTENT for this item, written before its first
+	 *  rename (no completed move is known yet; a merge media intent carries
+	 *  `from`); `moved-aside` — the old content is aside, nothing in place
+	 *  (a local extra's whole move, or a swap item's aside phase);
+	 *  `swapped` — the staged content is in place, the old content aside;
+	 *  `rolled-back` — the item's undo COMPLETED: the old content is back in
+	 *  place (recorded by the rollback as it goes, so an interrupted rollback
+	 *  is visible per item at the next start); `media-swapped` — a merge's
+	 *  media op applied: the staged folder/file `from` (extraction-relative)
+	 *  is in place at `path`, the old content aside. */
+	readonly kind: "pending" | "moved-aside" | "swapped" | "rolled-back" | "media-swapped";
+	/** Where the staged copy came from when it differs from `path` — a
+	 *  re-id'd merge folder lands under a new name. Carried by
+	 *  `media-swapped` and by a media op's `pending` intent (the undo's
+	 *  rename-back needs it even before the op completes). */
 	readonly from?: string;
+	/** The staged content's fingerprint at the moment the item moved into
+	 *  place (RV-2's completion verification): the byte size and the SHA-256
+	 *  digest — of the file itself, or of a folder's sorted file manifest.
+	 *  Carried by `swapped`/`media-swapped` entries the hook wrote; the
+	 *  completion compares these numbers against the target's actual bytes,
+	 *  so a resumed run verifies against the ORIGINAL staged copy even
+	 *  though the extraction copy was consumed. Absent on entries written
+	 *  before the field existed (those verify by presence). */
+	readonly size?: number;
+	readonly sha256?: string;
 }
 
 export interface StageReplaceRestoreInput {
@@ -543,9 +574,10 @@ export function dataDirRelativePath(dataDir: string, absolutePath: string): stri
  * Write the pending marker through the ONE atomic write (`writeFileAtomic`:
  * the `.tmp-` name, then the bounded-retry rename) — a crash mid-write can
  * never leave a plausible marker, and the retry absorbs the measured
- * Windows linger (SU-12/A3): the hook saves this marker about seven times
- * within a few milliseconds, each save REPLACING the marker the previous
- * save just wrote, whose own handle may still be open.
+ * Windows linger (SU-12/A3): the hook saves this marker many times within a
+ * few milliseconds (each item's intent and each completed move and undo is
+ * its own save, RV-2), each save REPLACING the marker the previous save
+ * just wrote, whose own handle may still be open.
  *
  * Exported for the startup hook (BR-6/B), which rewrites the marker as the
  * swap progresses (the journal entries) through the same atomic write —

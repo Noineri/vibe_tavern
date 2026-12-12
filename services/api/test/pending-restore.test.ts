@@ -660,9 +660,22 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.detail).toContain("characters/mira.json");
 
 		// Mira is still swapped IN PLACE — the staged source bytes — and the
-		// marker STAYS, its journal reduced to exactly the items still swapped.
+		// marker STAYS with the journal's per-item truth (RV-2): every undone
+		// item named `rolled-back`, every untouched one `rolled-back` from its
+		// synthetic undo, ONLY the failed-recovery item still `swapped`
+		// (carrying its staged content's fingerprint). The old reduction to
+		// only-swapped entries is what let a next start read a rolled-back
+		// item as "already in place" once its staged copy was gone — the
+		// journal now names every item's state instead.
 		const markerAfter = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
-		expect(markerAfter.journal).toEqual([{ path: "characters/mira.json", kind: "swapped" }]);
+		const stagedMiraSha = new Bun.CryptoHasher("sha256").update(stagedMiraBytes).digest("hex");
+		expect(markerAfter.journal).toEqual([
+			{ path: "assets/avatar.png", kind: "rolled-back" },
+			{ path: "characters/deep/note.json", kind: "rolled-back" },
+			{ path: "characters/mira.json", kind: "swapped", size: stagedMiraBytes.byteLength, sha256: stagedMiraSha },
+			{ path: "summaries/late.json", kind: "rolled-back" },
+			{ path: SNAPSHOT_ARCHIVE_NAME, kind: "rolled-back" },
+		]);
 		expect(Buffer.from(new Uint8Array(await readFile(miraTargetAbs))).equals(Buffer.from(stagedMiraBytes))).toBe(true);
 		// The recovery sources the next call needs: the replaced folder and the
 		// restore point stay.
@@ -1174,12 +1187,22 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		// fallback refuses before any extraction root is made.
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith(".tmp-restore-item-"))).toEqual([]);
 
-		// The marker STAYS — the origin survives the rewrite, the journal is
-		// reduced to exactly the item still swapped in place.
+		// The marker STAYS — the origin survives the rewrite, and the journal
+		// carries the per-item truth (RV-2): only the failed-recovery item is
+		// still `swapped` (with its staged content's fingerprint); every
+		// other item names its undone or untouched state, so the next start's
+		// reconcile reads states, not guesses.
 		const markerAfter = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+		const stagedMiraSha = new Bun.CryptoHasher("sha256").update(stagedMiraBytes).digest("hex");
 		expect(markerAfter.origin).toBe("recovery");
 		expect(markerAfter.restorePoint).toBeNull();
-		expect(markerAfter.journal).toEqual([{ path: "characters/mira.json", kind: "swapped" }]);
+		expect(markerAfter.journal).toEqual([
+			{ path: "assets/avatar.png", kind: "rolled-back" },
+			{ path: "characters/deep/note.json", kind: "rolled-back" },
+			{ path: "characters/mira.json", kind: "swapped", size: stagedMiraBytes.byteLength, sha256: stagedMiraSha },
+			{ path: "summaries/late.json", kind: "rolled-back" },
+			{ path: SNAPSHOT_ARCHIVE_NAME, kind: "rolled-back" },
+		]);
 
 		// The next start resumes FORWARD to the restored install.
 		releaseClosedDbHandles();

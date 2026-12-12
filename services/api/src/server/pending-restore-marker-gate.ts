@@ -92,6 +92,23 @@ function isSafeRelativeEntrySegment(segment: string): boolean {
 }
 
 /**
+ * The entry's content fingerprint (RV-2's completion verification), carried
+ * through the gate so a resumed run can compare its target's bytes against
+ * the digest the ORIGINAL run recorded. A wrongly-typed pair is damage, not
+ * a crafted path — it degrades (the fields are dropped, the entry verifies
+ * by presence) exactly as the progress fields' policy runs; nothing of it
+ * can reach a mover.
+ */
+function contentFingerprintOf(candidate: Record<string, unknown>): { size: number; sha256: string } | { size?: undefined; sha256?: undefined } {
+	const size = candidate["size"];
+	const sha256 = candidate["sha256"];
+	if (typeof size === "number" && Number.isFinite(size) && size >= 0 && typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256)) {
+		return { size, sha256 };
+	}
+	return {};
+}
+
+/**
  * Gate the parsed marker into typed facts — no side effects; every refusal
  * comes back as a descriptor for the caller to record. See the module doc
  * for the removal policy.
@@ -224,18 +241,21 @@ export function gateMarker(
 		return { refusal: { reason: "unsafe_marker_path", detail: `restorePoint ${restorePoint}`, removeMarker: false } };
 	}
 
-	// Progress fields — advisory (see the hook's module doc): a damaged
-	// journal degrades to empty, a damaged folder name to a fresh one; the
-	// per-item existence logic re-derives the truth either way. A path the
-	// marker names as a STRING is different: it is about to be joined into a
-	// move target, so every one of them must pass the ONE entry-path shape
-	// rule before the first move (BR-6b/B) — a traversal, backslash, NUL,
-	// drive-qualified or absolute spelling is a crafted marker and refuses as
-	// unsafe_marker_path, under that reason's existing keep policy. A
-	// non-string path stays damage (it degrades as documented and can never
-	// reach a mover). The replaced folder must match the whole name this
-	// module itself writes — never anything else that merely starts with
-	// `replaced-`.
+	// Progress fields (RV-2): the journal's per-item states are no longer
+	// advisory — a journaled `rolled-back` with a swept staged copy makes the
+	// swap unresolvable, and the reconcile reads every state against the
+	// files before it moves — but their DAMAGE policy is unchanged: a
+	// non-array journal degrades to empty, a damaged folder name to a fresh
+	// one, and the reconcile re-derives what the files prove either way. A
+	// path the marker names as a STRING is different: it is about to be
+	// joined into a move target, so every one of them must pass the ONE
+	// entry-path shape rule before the first move (BR-6b/B) — a traversal,
+	// backslash, NUL, drive-qualified or absolute spelling is a crafted
+	// marker and refuses as unsafe_marker_path, under that reason's existing
+	// keep policy. A non-string path stays damage (it degrades as documented
+	// and can never reach a mover). The replaced folder must match the whole
+	// name this module itself writes — never anything else that merely
+	// starts with `replaced-`.
 	const rawReplacedDir = record["replacedDir"];
 	if (typeof rawReplacedDir === "string" && !isReplacedDirName(rawReplacedDir)) {
 		return { refusal: { reason: "unsafe_marker_path", detail: `replacedDir ${rawReplacedDir}`, removeMarker: false } };
@@ -259,11 +279,27 @@ export function gateMarker(
 				if (typeof candidate["from"] !== "string" || !isSafeRelativeEntryPath(candidate["from"])) {
 					return { refusal: { reason: "unsafe_marker_path", detail: `journal from ${String(candidate["from"])}`, removeMarker: false } };
 				}
-				journal.push({ path: candidate["path"], kind: candidate["kind"], from: candidate["from"] });
+				journal.push({ path: candidate["path"], kind: candidate["kind"], from: candidate["from"], ...contentFingerprintOf(candidate) });
 				continue;
 			}
-			if (candidate["kind"] !== "swapped" && candidate["kind"] !== "moved-aside") continue;
-			journal.push({ path: candidate["path"], kind: candidate["kind"] });
+			// The journal's kinds (RV-2): `swapped`/`moved-aside` are the moves
+			// the first release journaled; `pending` is the item's INTENT
+			// written before its first rename and `rolled-back` the undo the
+			// rollback recorded — markers written before those kinds existed
+			// simply never carry them, so accepting them here keeps every old
+			// marker passing and swapping. Unknown kinds still degrade (skip).
+			if (candidate["kind"] !== "swapped" && candidate["kind"] !== "moved-aside" && candidate["kind"] !== "pending" && candidate["kind"] !== "rolled-back") continue;
+			// `from` rides on a media intent like it rides on `media-swapped`:
+			// validated by the same entry-path rule whenever present, so a
+			// crafted one refuses exactly as before.
+			if (candidate["from"] !== undefined) {
+				if (typeof candidate["from"] !== "string" || !isSafeRelativeEntryPath(candidate["from"])) {
+					return { refusal: { reason: "unsafe_marker_path", detail: `journal from ${String(candidate["from"])}`, removeMarker: false } };
+				}
+				journal.push({ path: candidate["path"], kind: candidate["kind"], from: candidate["from"], ...contentFingerprintOf(candidate) });
+				continue;
+			}
+			journal.push({ path: candidate["path"], kind: candidate["kind"], ...contentFingerprintOf(candidate) });
 		}
 	}
 	const swapStarted = record["replacedDir"] !== undefined || record["journal"] !== undefined;

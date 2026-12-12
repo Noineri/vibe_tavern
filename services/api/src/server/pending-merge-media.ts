@@ -15,21 +15,24 @@
  * entity's folder lands under its NEW name with the identity file already
  * rewritten in the staged tree by the staging (`merge-restore-staging.ts`),
  * so the apply is a pure rename. Journal discipline — the rollback contract
- * rides on it: the aside is journaled as `moved-aside` THE MOMENT it
- * completes (before the into-place rename can fail — a failure then rolls
- * the live content back from the replaced folder instead of the clean
- * rollback tail deleting the folder with the only live copy in it), and the
- * completed op is journaled as `media-swapped` (with its extraction-relative
- * `from`); a resume that finds the op complete but unjournaled reconciles
- * the journal first. The marker is saved through the hook's own writer seam
- * around each journal write — the crash contract is the hook's: each op's
- * state derives from file existence, so a crash anywhere before the journal
- * write is recovered by running the same logic again.
+ * rides on it: the op's INTENT (`pending`, carrying its extraction-relative
+ * `from`) is journaled BEFORE its first rename, the aside is journaled as
+ * `moved-aside` THE MOMENT it completes (before the into-place rename can
+ * fail — a failure then rolls the live content back from the replaced folder
+ * instead of the clean rollback tail deleting the folder with the only live
+ * copy in it), and the completed op is journaled as `media-swapped` (with
+ * its extraction-relative `from`); a resume that finds the op complete but
+ * unjournaled reconciles the journal first. The marker is saved through the
+ * hook's own writer seam around each journal write — the crash contract is
+ * the hook's: each op's state derives from file existence, so a crash
+ * anywhere before the journal write is recovered by running the same logic
+ * again.
  */
 
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { PendingMergeMediaOp, PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
+import { contentDigestOf, journalStateOf, setJournalState, type StagedContentDigest } from "./pending-restore-reconcile.js";
 
 /** The facts the ops move between — the hook's gated MarkerFacts, narrowed
  *  to the paths this module touches (structural: the hook passes its own). */
@@ -45,20 +48,30 @@ export interface MergeMediaFacts {
 
 /**
  * Apply every merge media op, idempotently, journaling as each completes
- * (`saveMarker` is the hook's marker-writer seam). Throws on a damaged
- * staged set — the caller's rollback covers it exactly as an item swap's
- * failure does.
+ * (`saveMarker` is the hook's marker-writer seam; `stagedDigests` collects
+ * each op's staged-content fingerprint captured before its into-place move,
+ * the completion verification's reference). Throws on a damaged staged set
+ * — the caller's rollback covers it exactly as an item swap's failure does.
  */
 export async function applyMergeMediaOps(
 	facts: MergeMediaFacts,
 	move: (from: string, to: string) => Promise<void>,
 	saveMarker: () => Promise<void>,
 	exists: (path: string) => Promise<boolean>,
+	stagedDigests: Map<string, StagedContentDigest>,
 ): Promise<void> {
 	for (const op of facts.mediaOps) {
 		const targetRel = `${op.folder}/${op.toName}`;
 		const fromRel = `${op.folder}/${op.fromName}`;
-		if (facts.journal.some((entry) => entry.path === targetRel && entry.kind === "media-swapped")) continue;
+		if (journalStateOf(facts.journal, targetRel)?.kind === "media-swapped") continue;
+		// The op's INTENT, before its first rename — the same durable-intent
+		// rule the item swap runs on (RV-2): the intent carries `from`, so a
+		// crash inside the op's first move still tells the rollback where the
+		// staged copy lives.
+		if (journalStateOf(facts.journal, targetRel) === undefined) {
+			setJournalState(facts.journal, { path: targetRel, kind: "pending", from: fromRel });
+			await saveMarker();
+		}
 		const stagedAbs = join(facts.scopeRoot, ...fromRel.split("/"));
 		const targetAbs = join(facts.dataDirAbs, ...targetRel.split("/"));
 		const asideAbs = join(facts.replacedDirAbs, ...targetRel.split("/"));
@@ -74,7 +87,7 @@ export async function applyMergeMediaOps(
 			if (!(await exists(targetAbs))) {
 				throw new Error(`the merge staged set is damaged: ${fromRel} is missing`);
 			}
-			facts.journal.push({ path: targetRel, kind: "media-swapped", from: fromRel });
+			setJournalState(facts.journal, { path: targetRel, kind: "media-swapped", from: fromRel });
 			await saveMarker();
 		} else {
 			if (await exists(targetAbs)) {
@@ -86,12 +99,16 @@ export async function applyMergeMediaOps(
 				// only copy with it.
 				await mkdir(dirname(asideAbs), { recursive: true });
 				await move(targetAbs, asideAbs);
-				facts.journal.push({ path: targetRel, kind: "moved-aside" });
+				setJournalState(facts.journal, { path: targetRel, kind: "moved-aside" });
 				await saveMarker();
 			}
 			await mkdir(dirname(targetAbs), { recursive: true });
+			// The staged content's fingerprint, captured BEFORE the move — the
+			// completion verifies whatever lands at the target against it.
+			const stagedDigest = await contentDigestOf(stagedAbs);
+			stagedDigests.set(targetRel, stagedDigest);
 			await move(stagedAbs, targetAbs);
-			facts.journal.push({ path: targetRel, kind: "media-swapped", from: fromRel });
+			setJournalState(facts.journal, { path: targetRel, kind: "media-swapped", from: fromRel, size: stagedDigest.size, sha256: stagedDigest.sha256 });
 			await saveMarker();
 		}
 	}

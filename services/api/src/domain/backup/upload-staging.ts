@@ -279,8 +279,11 @@ async function removeStagedDir(stagingDir: string): Promise<void> {
 }
 
 /** SHA-256 of a file, read in bounded slices — never the whole archive in
- *  memory (staged backups are sized in the hundreds of megabytes). */
-async function sha256OfFile(path: string): Promise<string> {
+ *  memory (staged backups are sized in the hundreds of megabytes). Exported
+ *  for the swap's completion verification (RV-2), which compares an item's
+ *  target bytes against its staged copy's digest — the ONE file-hash
+ *  derivation, never a second one. */
+export async function sha256OfFile(path: string): Promise<string> {
 	const handle = await open(path, "r");
 	try {
 		const hasher = new Bun.CryptoHasher("sha256");

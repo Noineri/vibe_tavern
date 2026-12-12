@@ -18,13 +18,15 @@
  *   1. every current item is first moved aside into
  *      `<dataDir>/backups/replaced-<timestamp>/` (same volume — a rename,
  *      never a copy), then the staged item moves into place;
- *   2. the journal in the marker file records each COMPLETED MOVE — an aside
- *      as `moved-aside` the moment it lands (a failure of the into-place
+ *   2. the journal in the marker file is written as INTENT, not as hope
+ *      (RV-2): each item's `pending` entry is saved to the marker BEFORE its
+ *      first rename, each COMPLETED MOVE is journaled and saved the moment
+ *      it lands — an aside as `moved-aside` (a failure of the into-place
  *      rename, or of anything later, rolls the moved content back from the
  *      replaced folder instead of the clean rollback tail deleting the
  *      folder with the only copy in it), the whole item as `swapped` when it
- *      is in place — the marker rewritten through the staging commit's
- *      atomic write after EVERY item;
+ *      is in place — and the rollback journals its undo the same way
+ *      (`rolled-back` per item as the undo completes);
  *   3. the database's `-wal`/`-shm` travel with the DB file, and a resumed
  *      run moves any sidecar the crashed pass left behind aside BEFORE the
  *      staged snapshot lands — a stale WAL can never survive next to the new
@@ -37,15 +39,27 @@
  *      exclusion-aware list, and the staged set never carries an excluded
  *      entry (the validator dropped them).
  *
- * Crash safety: the journal is rewritten atomically, but the crash window
- * between a rename and its journal write cannot be closed — so the per-item
- * logic does not trust the journal alone. Each item's state is derived from
- * file existence (aside copy present? target present?), which makes every
- * step idempotent: a crash at ANY point leaves a state the next call brings
- * to exactly one whole state — resumed forward to the new install. The
- * journal is advisory for this reason: a marker with a damaged journal still
- * recovers (its journal degrades to empty and the existence logic re-derives
- * everything).
+ * Crash safety: the atomic marker write cannot close the window between a
+ * rename and its journal write — so the INTENT precedes the move it
+ * describes (a kill inside the item's first move still leaves a marker that
+ * names the item and where its copies may sit), and the beginning of EVERY
+ * run RECONCILES the journal with the files that are actually there — which
+ * of the target, the aside copy and the staged copy holds each item — before
+ * it moves or removes anything (pending-restore-reconcile.ts, RV-2). A
+ * reconciled item whose staged copy is gone and whose journal state proves
+ * the target holds the OLD bytes makes the swap UNRESOLVABLE: the run rolls
+ * back to the old install instead of ever recording `applied` over a mixed
+ * one, and `applied` is recorded only after every staged item (and every
+ * media op) is VERIFIED at its target AGAINST ITS STAGED CONTENT — byte
+ * size and SHA-256 digest (a folder's: its sorted file manifest), captured
+ * before each into-place move and, for resumed runs, carried on the
+ * journaled entry; an item with no comparable reference (its staged copy
+ * was consumed before this run, by pre-digest code or a consumed-staged
+ * resume) verifies by PRESENCE alone, its truth owned by the reconcile's
+ * journal states. The rollback itself undoes
+ * each item from its FILES — the mirror of the forward swap's existence
+ * logic — never from the journal's word alone; the clean rollback tail
+ * refuses to remove anything the journal cannot account for.
  *
  * Records that outlive their own swap (SU-12/A1): the marker removals are
  * best-effort, so both finished outcomes put their record ON the marker
@@ -64,8 +78,8 @@
  * is nothing to fall back to, and no recovery root is even created), the
  * item is recorded as a recovery failure, and the outcome is the existing
  * partial-recovery path — `failed`, reason `recovery_incomplete`, the
- * marker kept with the reduced journal, the next start resuming forward to
- * the restored install.
+ * marker kept with the journal's per-item truth, the next start reconciling
+ * it and resuming forward to the restored install.
  *
  * The merge variant (BR-8): a marker with `mode: "merge"` swaps the MERGED
  * database the merge staging built, then applies the marker's media ops (its
@@ -73,28 +87,33 @@
  * merge touches only its own items, never the files it did not bring. The
  * rollback is a replace's, media entries included.
  *
- * On failure: roll back through the journal in reverse — the staged content
- * moves back into the extraction, the old content (plus DB sidecars) moves
- * back into place, moved-aside extras return; where a rename-back fails, the
- * item is restored from the restore point (the contract's fallback: the
- * restore point is this unit's own complete archive, extracted through the
- * ONE extractor). A clean rollback removes the marker, the staged extraction
- * and the emptied replaced folder, and records `rolled-back`. If even the
- * fallback fails for an item, the outcome is `failed`, the marker STAYS (its
- * journal reduced to the items still swapped in place) so the next start
- * resumes to one whole state, and the result file says so. The outcome — ok,
- * or failed with its reason — is always recorded in
- * `<dataDir>/backups/restore-result.json` (the status route reads it), and
- * the hook NEVER throws into the boot sequence: every path returns a value.
+ * On failure: roll back (its own module, pending-restore-rollback.ts,
+ * extracted when the durable intent pushed this file over the arch-gate
+ * cap) through the journal in reverse, each item's undo derived from its
+ * files (pending-restore-reconcile.ts) and journaled as it completes — the
+ * staged content moves back into the extraction, the old
+ * content (plus DB sidecars) moves back into place, moved-aside extras
+ * return; where the undo cannot, the item is restored from the restore
+ * point (the contract's fallback: the restore point is this unit's own
+ * complete archive, extracted through the ONE extractor). A clean rollback
+ * removes the marker, the staged extraction and the emptied replaced folder
+ * — but only files the journal accounts for; an aside copy no entry names
+ * keeps the folder and the marker (it may be the only viable copy) — and
+ * records `rolled-back`. If even the fallback fails for an item, the
+ * outcome is `failed`, the marker STAYS with its per-item journal so the
+ * next start reconciles it and resumes to one whole state, and the result
+ * file says so. The outcome — ok, or failed with its reason — is always
+ * recorded in `<dataDir>/backups/restore-result.json` (the status route
+ * reads it), and the hook NEVER throws into the boot sequence: every path
+ * returns a value.
  */
 
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { renameWithRetry } from "@vibe-tavern/db";
-import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
-import { DB_SIDECAR_SUFFIXES, exists, isFile, swapItem } from "./pending-restore-swap-item.js";
+import { exists, isFile, swapItem } from "./pending-restore-swap-item.js";
 import {
 	pendingRestoreMarkerPath,
 	writeMarker,
@@ -103,6 +122,8 @@ import {
 	type ReplaceRestoreMode,
 } from "../domain/backup/restore-service.js";
 import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restore-marker-gate.js";
+import { contentDigestOf, journalFingerprint, journalStateOf, reconcileJournal, setJournalState, type StagedContentDigest } from "./pending-restore-reconcile.js";
+import { rollBackAndRecord } from "./pending-restore-rollback.js";
 import { applyMergeMediaOps } from "./pending-merge-media.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 // The recorded outcome — moved VERBATIM to restore-result.ts (SU-12/A1: the
@@ -313,24 +334,64 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 			journal: facts.journal,
 		});
 	};
-	await saveMarker();
 
-	// ── 5. The swap, item by item (sorted, journaled as each completes).
+	// ── 4b. The reconcile (RV-2): the journal meets the files that are
+	// actually there — which of the target, the aside copy and the staged
+	// copy holds each item — BEFORE any move or removal of this run, and the
+	// rewritten states are persisted at once. An item the reconcile proves
+	// unresolvable (its staged copy is gone while its journal state says the
+	// target holds the old bytes, or a copy set no move sequence produces)
+	// turns the whole run into a rollback: the old install is restored
+	// whole instead of ever recording `applied` over a mixed install.
+	const reconciled = await reconcileJournal({
+		journal: facts.journal,
+		stagedItems,
+		mediaOps: facts.mediaOps,
+		dbPath,
+		scopeRoot: facts.scopeRoot,
+		dataDirAbs: facts.dataDirAbs,
+		replacedDirAbs: facts.replacedDirAbs,
+		restorePointPath: facts.restorePointPath,
+		log: input.log,
+		exists,
+		isFile,
+	});
+	await saveMarker();
+	if (reconciled.unresolvable.length > 0) {
+		return await rollBackAndRecord(
+			{ log: input.log, writeMarker: input.writeMarker },
+			facts,
+			dataDir,
+			dbPath,
+			stagedDbAbs,
+			move,
+			now,
+			new Error(`the swap cannot resume forward: the staged copy of ${reconciled.unresolvable.join(", ")} is gone (the staged set is damaged mid-swap)`),
+		);
+	}
+
+	// ── 5. The swap, item by item (sorted). The primitive journals the
+	// intent before the item's first rename and every completed move as it
+	// lands, saving the marker each time; an item whose reconciled state is
+	// `swapped` is already fully in place and skipped. Each item's staged
+	// content is fingerprinted BEFORE its into-place move — the completion's
+	// verification reference (and the resumed runs', through the journaled
+	// copy of the same numbers).
+	const stagedDigests = new Map<string, StagedContentDigest>();
 	try {
 		for (const item of stagedItems) {
-			if (facts.journal.some((entry) => entry.path === item && entry.kind === "swapped")) continue;
-			await swapItem(dbPath, facts, item, stagedDbAbs, move);
-			facts.journal.push({ path: item, kind: "swapped" });
-			await saveMarker();
+			if (journalStateOf(facts.journal, item)?.kind === "swapped") continue;
+			await swapItem(dbPath, facts, item, stagedDbAbs, move, saveMarker, stagedDigests);
 		}
 
 		// ── 5b. The merge's media ops (BR-8): the merged database swapped
 		// above; now each staged folder/file moves into place under the SAME
-		// move-aside-then-in primitive, journaled per op — the ops live in
-		// their own module (pending-merge-media.ts, extracted when the merge
-		// mode pushed this file over the arch-gate cap); this call hands it
-		// the hook's gated facts, its move seam and its marker-writer seam.
-		await applyMergeMediaOps(facts, move, saveMarker, exists);
+		// move-aside-then-in primitive, intent- and move-journaled per op —
+		// the ops live in their own module (pending-merge-media.ts, extracted
+		// when the merge mode pushed this file over the arch-gate cap); this
+		// call hands it the hook's gated facts, its move seam and its
+		// marker-writer seam.
+		await applyMergeMediaOps(facts, move, saveMarker, exists, stagedDigests);
 
 		// ── 6. The extras walk — locals not in the archive move aside, never
 		// deleted; a db-only archive skips it entirely (the DB alone swaps);
@@ -347,15 +408,68 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 			const incoming = new Set(stagedItems);
 			const extras = walked.files.filter((path) => !incoming.has(path)).sort();
 			for (const extra of extras) {
-				if (facts.journal.some((entry) => entry.path === extra && entry.kind === "moved-aside")) continue;
+				const extraEntry = journalStateOf(facts.journal, extra);
+				if (extraEntry?.kind === "moved-aside") continue; // old-marker state: already aside
 				const targetAbs = join(dataDir, ...extra.split("/"));
 				if (!(await exists(targetAbs))) continue; // resumed: already aside
+				// The extra's INTENT, before its move — the same durable-intent
+				// rule every other item runs on: a crash between the move and
+				// its journal write leaves the aside copy named by the marker.
+				if (extraEntry === undefined) {
+					setJournalState(facts.journal, { path: extra, kind: "pending" });
+					await saveMarker();
+				}
 				const asideAbs = join(facts.replacedDirAbs, ...extra.split("/"));
 				await mkdir(dirname(asideAbs), { recursive: true });
 				await move(targetAbs, asideAbs);
-				facts.journal.push({ path: extra, kind: "moved-aside" });
+				setJournalState(facts.journal, { path: extra, kind: "moved-aside" });
 				await saveMarker();
 			}
+		}
+
+		// ── 6a. The completion verification (RV-2): `applied` is recorded only
+		// after every staged item AND every media op is verified at its
+		// target AGAINST ITS STAGED CONTENT — byte size and SHA-256 digest
+		// (a folder's: its sorted file manifest's), captured before the move
+		// and, for resumed runs, carried on the journaled entry. A target
+		// that holds other content than the staged copy — the mid-swap
+		// interference class — rolls the swap back instead of ever reaching
+		// the completion record. Only an item whose staged copy was consumed
+		// BEFORE this run began (a resume of an entry the pre-digest code
+		// wrote, or the consumed-staged resume state) has no reference to
+		// compare: those verify by presence, their truth owned by the
+		// reconcile's journal states.
+		const incompleteAtTarget: string[] = [];
+		for (const item of stagedItems) {
+			const targetAbs = item === SNAPSHOT_ARCHIVE_NAME ? dbPath : join(facts.dataDirAbs, ...item.split("/"));
+			const expected = stagedDigests.get(item) ?? journalFingerprint(journalStateOf(facts.journal, item));
+			if (expected !== undefined) {
+				const actual = await contentDigestOf(targetAbs).catch(() => null);
+				if (actual === null || actual.size !== expected.size || actual.sha256 !== expected.sha256) {
+					incompleteAtTarget.push(`${item} (content does not match the staged copy: ${expected.size} bytes, sha256 ${expected.sha256})`);
+				}
+			} else if (!(await isFile(targetAbs))) {
+				incompleteAtTarget.push(`${item} (missing at its target)`);
+			}
+		}
+		for (const op of facts.mediaOps) {
+			const targetRel = `${op.folder}/${op.toName}`;
+			const targetAbs = join(facts.dataDirAbs, ...targetRel.split("/"));
+			const expected = stagedDigests.get(targetRel) ?? journalFingerprint(journalStateOf(facts.journal, targetRel));
+			// Presence, not file-ness, for the presence branch: an
+			// entity-folder op's target is a folder; the digest branch reads
+			// the folder's manifest either way.
+			if (expected !== undefined) {
+				const actual = await contentDigestOf(targetAbs).catch(() => null);
+				if (actual === null || actual.size !== expected.size || actual.sha256 !== expected.sha256) {
+					incompleteAtTarget.push(`${targetRel} (content does not match the staged copy: ${expected.size} bytes, sha256 ${expected.sha256})`);
+				}
+			} else if (!(await exists(targetAbs))) {
+				incompleteAtTarget.push(`${targetRel} (missing at its target)`);
+			}
+		}
+		if (incompleteAtTarget.length > 0) {
+			throw new Error(`the swap did not complete: ${incompleteAtTarget.join(", ")}`);
 		}
 
 		// ── 6b. The completion record (SU-12/A1): the swap loop AND the extras
@@ -368,7 +482,7 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		// walk over the files created since the restore.
 		await saveMarkerImpl(dataDir, join(dataDir, "backups"), buildCompletedMarker(facts.marker, stagedItems, facts.replacedDirName, facts.journal));
 	} catch (error) {
-		return await rollBackAndRecord(input, facts, dataDir, dbPath, stagedDbAbs, move, now, error);
+		return await rollBackAndRecord({ log: input.log, writeMarker: input.writeMarker }, facts, dataDir, dbPath, stagedDbAbs, move, now, error);
 	}
 
 	// ── 7. Success: the marker goes, the restore point stays, the staged
@@ -404,28 +518,10 @@ export function buildCompletedMarker(
 	};
 }
 
-/**
- * The cleanly rolled-back swap's exact marker shape (SU-12/A1 R5): the
- * marker the swap began with, plus the persisted item list, the replaced
- * folder and the journal — and `swapRolledBack: true`, the field that makes
- * the NEXT start move nothing (the old install is live). The sibling of
- * {@link buildCompletedMarker}; a marker claiming both records is refused by
- * the gate as corrupt.
- */
-export function buildRolledBackMarker(
-	marker: PendingRestoreMarker,
-	stagedItems: readonly string[],
-	replacedDirName: string,
-	journal: readonly PendingRestoreJournalEntry[],
-): PendingRestoreMarker {
-	return {
-		...marker,
-		staged: [...stagedItems],
-		replacedDir: replacedDirName,
-		journal,
-		swapRolledBack: true,
-	};
-}
+// The rolled-back record's builder lives with the rollback
+// (pending-restore-rollback.ts) — re-exported so every importer keeps its
+// path, the same convention restore-result.ts's extraction set.
+export { buildRolledBackMarker } from "./pending-restore-rollback.js";
 
 // ─── Recording a re-run's outcome ───────────────────────────────────────────
 
@@ -518,187 +614,6 @@ async function recordRolledBackAgain(
 	});
 	input.log("[restore] pending replace restore was already rolled back — nothing moved, the old install is live");
 	return answered;
-}
-
-// The item swap lives in its own module (pending-restore-swap-item.ts) —
-// extracted when the aside-move journaling pushed this file over the
-// arch-gate cap; the rollback below walks the journal that module writes.
-
-// ─── Rollback ────────────────────────────────────────────────────────────────
-
-/**
- * Roll the swap back through the journal in reverse, restore what
- * rename-back cannot from the restore point, and record the outcome. A clean
- * rollback removes everything the attempt added; a partial one keeps the
- * marker (with the journal reduced to the items still swapped in place) so
- * the next start resumes to one whole state.
- */
-async function rollBackAndRecord(
-	input: ApplyPendingRestoreInput,
-	facts: MarkerFacts,
-	dataDir: string,
-	dbPath: string,
-	stagedDbAbs: string,
-	move: (from: string, to: string) => Promise<void>,
-	now: () => Date,
-	originalError: unknown,
-): Promise<PendingRestoreResult> {
-	const failures: string[] = [];
-	const failedPaths = new Set<string>();
-	for (const entry of [...facts.journal].reverse()) {
-		const isDb = entry.path === SNAPSHOT_ARCHIVE_NAME;
-		const targetAbs = isDb ? dbPath : join(facts.dataDirAbs, ...entry.path.split("/"));
-		const stagedAbs = isDb ? stagedDbAbs : join(facts.scopeRoot, ...entry.path.split("/"));
-		const asideAbs = isDb ? join(facts.replacedDirAbs, SNAPSHOT_ARCHIVE_NAME) : join(facts.replacedDirAbs, ...entry.path.split("/"));
-		try {
-			if (entry.kind === "swapped" || entry.kind === "media-swapped") {
-				// The staged content returns to the extraction — for a media op,
-				// to its EXTRACTION-RELATIVE source (`from` may differ from the
-				// live path when a re-id'd folder landed under a new name).
-				const stagedSource = entry.kind === "media-swapped" && entry.from !== undefined
-					? join(facts.scopeRoot, ...entry.from.split("/"))
-					: stagedAbs;
-				if (await exists(targetAbs)) await move(targetAbs, stagedSource);
-				// ...and the old content returns to place (sidecars included).
-				if (await exists(asideAbs)) {
-					await move(asideAbs, targetAbs);
-					if (isDb) {
-						for (const suffix of DB_SIDECAR_SUFFIXES) {
-							const asideSidecar = asideAbs + suffix;
-							if (await exists(asideSidecar)) await move(asideSidecar, targetAbs + suffix);
-						}
-					}
-				}
-				// (aside absent ⇒ the install never had this file: the old state
-				// is the file's ABSENCE, already restored by the move above.)
-			} else {
-				// A moved-aside extra returns to place.
-				if (!(await exists(targetAbs)) && (await exists(asideAbs))) await move(asideAbs, targetAbs);
-			}
-		} catch {
-			// The rename-back failed — the restore point is the contract's
-			// fallback for exactly this.
-			try {
-				await restoreItemFromRestorePoint(input, facts, entry, targetAbs, move);
-			} catch (fallbackError) {
-				failedPaths.add(entry.path);
-				failures.push(`${entry.path}: ${messageOf(fallbackError)}`);
-			}
-		}
-	}
-
-	if (failures.length === 0) {
-		// (the same marker-writer seam applyChecked binds — the record save
-		// rides it so a test can fail exactly this save)
-		const saveMarkerImpl = input.writeMarker ?? writeMarker;
-		// The rollback is DONE — record it on the marker BEFORE the result
-		// write and the best-effort removals (SU-12/A1 R5): the marker
-		// removal below is best-effort, and a marker that outlives the
-		// rollback must be known-rolled-back so the next start moves nothing
-		// and never reports "applied" over the old install. When the record's
-		// own save fails, the hook LOGS it and goes on with today's tail —
-		// never a throw, never a second rollback attempt: the rollback is
-		// done, the only thing lost is the record, and the tail's removals
-		// usually succeed anyway.
-		await saveMarkerImpl(dataDir, join(dataDir, "backups"), buildRolledBackMarker(facts.marker, facts.stagedItems, facts.replacedDirName, facts.journal)).catch((error) => {
-			input.log("[restore] the rollback record could not be saved onto the pending-restore marker", error);
-		});
-		const result: PendingRestoreResult = {
-			resultVersion: RESULT_VERSION,
-			status: "rolled-back",
-			mode: facts.marker.mode,
-			nonce: facts.marker.nonce,
-			restorePoint: facts.marker.restorePoint,
-			reason: "swap_failed",
-			detail: messageOf(originalError),
-			movedAsideDir: null,
-			appliedCount: 0,
-			finishedAt: now().toISOString(),
-		};
-		await writeResultBestEffort(input.log, dataDir, result);
-		// Clean rollback: nothing of the attempt lingers. The staged content
-		// went back into the extraction, so removing it loses nothing (the
-		// staged archive file is BR-4's); the replaced folder is empty.
-		await rm(facts.extractionAbs, { recursive: true, force: true }).catch(() => {
-			input.log("[restore] the staged extraction could not be removed after a rolled-back swap");
-		});
-		await rm(facts.replacedDirAbs, { recursive: true, force: true }).catch(() => {
-			input.log("[restore] the replaced folder could not be removed after a rolled-back swap");
-		});
-		await rm(pendingRestoreMarkerPath(dataDir), { force: true }).catch(() => {
-			input.log("[restore] the pending-restore marker could not be removed after a rolled-back swap");
-		});
-		input.log(`[restore] pending replace restore FAILED and rolled back: ${messageOf(originalError)}`);
-		return result;
-	}
-
-	// Partial recovery: keep the marker with the journal reduced to the items
-	// still swapped in place — the next start resumes to one whole state (the
-	// new one) through the ordinary idempotent path. The result says failed
-	// until then. The staged item list is persisted here too: it was written
-	// before the first move, and a resumed run must read the ORIGINAL set
-	// from the marker — never re-derive it from the consumed extraction, or
-	// an item still swapped in place (its extraction copy gone) would be
-	// misread as a local extra and moved aside (BR-6b/B pin).
-	const remainingJournal = facts.journal.filter((entry) => entry.kind === "swapped" && failedPaths.has(entry.path));
-	await writeMarker(dataDir, join(dataDir, "backups"), {
-		...facts.marker,
-		staged: [...facts.stagedItems],
-		replacedDir: facts.replacedDirName,
-		journal: remainingJournal,
-	}).catch((error) => {
-		input.log("[restore] the marker could not be rewound after a partially recovered swap", error);
-	});
-	const result: PendingRestoreResult = {
-		resultVersion: RESULT_VERSION,
-		status: "failed",
-		mode: facts.marker.mode,
-		nonce: facts.marker.nonce,
-		restorePoint: facts.marker.restorePoint,
-		reason: "recovery_incomplete",
-		detail: `${messageOf(originalError)}; recovery failures: ${failures.join("; ")}`,
-		movedAsideDir: facts.replacedDirName,
-		appliedCount: remainingJournal.length,
-		finishedAt: now().toISOString(),
-	};
-	await writeResultBestEffort(input.log, dataDir, result);
-	input.log(`[restore] pending replace restore FAILED with incomplete recovery: ${result.detail}`);
-	return result;
-}
-
-/**
- * Restore one item from the restore point — the contract's fallback when the
- * journal's rename-back cannot. The restore point is this unit's own archive
- * (BR-3's layout: every item at the archive root, forward slashes), extracted
- * through the ONE extractor into a `.tmp-` folder under `backups/`, then the
- * item renamed into place. A recovery marker (restorePoint null) has no
- * fallback: this throws at once, BEFORE any recovery root is created — the
- * caller records the item as a recovery failure.
- */
-async function restoreItemFromRestorePoint(
-	_input: ApplyPendingRestoreInput,
-	facts: MarkerFacts,
-	entry: PendingRestoreJournalEntry,
-	targetAbs: string,
-	move: (from: string, to: string) => Promise<void>,
-): Promise<void> {
-	const restorePointPath = facts.restorePointPath;
-	if (restorePointPath === null) {
-		throw new Error(`the recovery restore has no restore point to fall back to for ${entry.path}`);
-	}
-	const tempRoot = join(facts.dataDirAbs, "backups", `.tmp-restore-item-${crypto.randomUUID()}`);
-	try {
-		await mkdir(tempRoot, { recursive: true });
-		await extractArchive(restorePointPath, tempRoot);
-		const source = join(tempRoot, ...entry.path.split("/"));
-		if (!(await isFile(source))) {
-			throw new Error(`the restore point does not carry ${entry.path}`);
-		}
-		await mkdir(dirname(targetAbs), { recursive: true });
-		await move(source, targetAbs);
-	} finally {
-		await rm(tempRoot, { recursive: true, force: true });
-	}
 }
 
 // ─── Recording ───────────────────────────────────────────────────────────────
