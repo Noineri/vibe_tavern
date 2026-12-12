@@ -11,8 +11,10 @@
  * expectations INVERTED to the desired outcome, and the contract's own
  * cases are added alongside:
  *
- *   1. a kept recovery_incomplete marker whose staged extraction the real
- *      readiness sweep deleted — the next start rolls back to the whole old
+ *   1. a kept recovery_incomplete marker whose staged extraction is GONE
+ *      (removed directly — RV-3 spared marker-referenced staging from the
+ *      readiness sweep, and a boot that finds this marker refuses before
+ *      readiness ever runs it) — the next start rolls back to the whole old
  *      install instead of recording `applied` over a mixed one;
  *   2. a kill during the rollback — the next start resumes FORWARD, the
  *      re-journaled undo making the half-rolled-back item re-swappable, and
@@ -47,7 +49,7 @@ import { Database } from "bun:sqlite";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
-import { stagedUploadArchivePath, sweepStagedUploads } from "../src/domain/backup/upload-staging.js";
+import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { walkFiles } from "../src/domain/backup/backup-validator.js";
 import {
 	pendingRestoreMarkerPath,
@@ -293,13 +295,15 @@ async function assertOldInstall(target: InstallFixture): Promise<void> {
 
 describe("RV-2 — the swap's durable journal", () => {
 	// The area-C probe's first state, inverted: a boot that keeps a
-	// recovery_incomplete marker CONTINUES to readiness, the real readiness
-	// sweep deletes the staged extraction, and the next start must NOT read
-	// the old bytes standing at the target as "already in place" — the kept
-	// journal names each item's state, the swept items prove unresolvable,
-	// and the run rolls back to the whole old install instead of recording
+	// recovery_incomplete marker is REFUSED by the wrapper (RV-3) before
+	// readiness — the staged extraction survives the boot and the sweep —
+	// so the state exercised here (the extraction gone under a kept marker)
+	// is produced directly, and the next start must NOT read the old bytes
+	// standing at the target as "already in place" — the kept journal names
+	// each item's state, the missing staged items prove unresolvable, and
+	// the run rolls back to the whole old install instead of recording
 	// `applied` over a mixed one.
-	it("a kept recovery_incomplete marker resumes after the real staging sweep deleted the extraction: rolled back over the whole old install, never applied", async () => {
+	it("a kept recovery_incomplete marker resumes with its staged extraction gone: rolled back over the whole old install, never applied", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");
 		const marker = await stageInstallInto(source, target);
@@ -342,11 +346,12 @@ describe("RV-2 — the swap's durable journal", () => {
 		]);
 		expect(await isFile(join(target.backupsDir, marker.restorePoint))).toBe(true);
 
-		// The boot that recorded the failure CONTINUES to readiness, and the
-		// readiness-gated staging sweep removes every child of backups/staging/
-		// — the REAL production function, exactly as scheduleStagingSweep calls it.
-		const swept = await sweepStagedUploads(target.dataDir);
-		expect(swept.removedUploadIds.length).toBeGreaterThan(0);
+		// The staged copies must be GONE for the next start — a state that only
+		// arises OUTSIDE the sweep now (RV-3: the sweep spares what the kept
+		// marker names, and the boot that found this marker refused before
+		// readiness ever ran the sweep): the extraction is removed directly,
+		// the same filesystem state the pre-RV-3 sweep produced.
+		await rm(extractionDir, { recursive: true, force: true });
 		expect(await exists(extractionDir)).toBe(false);
 
 		// Run 2 — the next start: the rolled-back items' staged copies are
@@ -762,13 +767,13 @@ describe("RV-2 — the swap's durable journal", () => {
 		const reduced: PendingRestoreMarker = { ...(await readMarkerFile(target)), journal: [{ path: "characters/deep/note.json", kind: "swapped" }] };
 		await writeMarker(target.dataDir, target.backupsDir, reduced);
 
-		// The sweep takes the extraction; the next start finds avatar, mira
+		// The extraction must be GONE (removed directly — RV-3 spared it from
+		// the sweep, see the first case); the next start finds avatar, mira
 		// and the database unjournaled, staged-gone, target-present — and
 		// reads their target bytes against the restore point: they ARE the
 		// pre-restore bytes, so they were rolled back and can never be
 		// "already in place".
-		const swept = await sweepStagedUploads(target.dataDir);
-		expect(swept.removedUploadIds.length).toBeGreaterThan(0);
+		await rm(extractionDir, { recursive: true, force: true });
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const second = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "rolled-back");

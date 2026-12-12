@@ -23,7 +23,7 @@
 
 // fork #2 of services/api/test/backup-create.test.ts (sha256Hex)
 import { describe, it, expect } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile, readdir, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -36,6 +36,7 @@ import {
 	startStagedUpload,
 	stagedUploadArchivePath,
 } from "../src/domain/backup/upload-staging.js";
+import { pendingRestoreMarkerPath } from "../src/domain/backup/pending-restore-marker-live.js";
 import { isExcludedDataDirPath } from "../src/domain/backup/backup-service.js";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 
@@ -371,6 +372,14 @@ describe("a > 128 MB total stream in chunks", () => {
 	}, 120_000);
 });
 
+/** A pending-restore marker file written directly (raw JSON — the sweep's
+ *  reader trusts nothing beyond the shape), naming `extractionDir` under the
+ *  staging root as a live swap's referenced material. */
+async function writeSweepMarker(dataDir: string, fields: Record<string, unknown>): Promise<void> {
+	await mkdir(join(dataDir, "backups"), { recursive: true });
+	await writeFile(pendingRestoreMarkerPath(dataDir), `${JSON.stringify({ markerVersion: 1, mode: "replace", ...fields })}\n`, "utf-8");
+}
+
 describe("sweepStagedUploads", () => {
 	it("removes every direct child of staging/ and nothing else", async () => {
 		const dataDir = await makeDataDir();
@@ -396,6 +405,82 @@ describe("sweepStagedUploads", () => {
 		expect(await sortedDirents(join(dataDir, "backups"))).toEqual(
 			["auto-2026-01-01T00-00-00-000Z.vtbackup", "pre-update-1.5.1.db", ".tmp-vtbackup-2026-01-01T00-00-00-000Z-abc12345.db", "loose-file.txt", "staging"].sort(),
 		);
+	});
+
+	it("RV-3: a live marker's referenced upload dir survives — only the unreferenced children are removed", async () => {
+		const dataDir = await makeDataDir();
+		const keptId = crypto.randomUUID();
+		const abandonedId = crypto.randomUUID();
+		await mkdir(join(backupStagingRoot(dataDir), keptId), { recursive: true });
+		await writeFile(stagedUploadArchivePath(dataDir, keptId), makeChunkBytes(151, 128));
+		await mkdir(join(backupStagingRoot(dataDir), keptId, "extracted", "characters"), { recursive: true });
+		await writeFile(join(backupStagingRoot(dataDir), keptId, "extracted", "characters", "mira.json"), makeChunkBytes(152, 64));
+		await mkdir(join(backupStagingRoot(dataDir), abandonedId), { recursive: true });
+		await writeFile(stagedUploadArchivePath(dataDir, abandonedId), makeChunkBytes(153, 32));
+		// The live swap's extraction lives INSIDE the kept upload dir — the
+		// marker's extractionDir is the validator's `extracted/` layout, three
+		// segments under backups/.
+		await writeSweepMarker(dataDir, {
+			extractionDir: `backups/staging/${keptId}/extracted`,
+			restorePoint: "pre-restore-2026-12-04T12-00-00-000Z.vtbackup",
+			nonce: "nonce-sweep-live",
+		});
+		// The bytes the spared dir must still carry after the sweep (read back
+		// before it — read-to-read compares, the file's own idiom).
+		const keptArchiveBytes = await readFile(stagedUploadArchivePath(dataDir, keptId));
+		const keptExtractionBytes = await readFile(join(backupStagingRoot(dataDir), keptId, "extracted", "characters", "mira.json"));
+
+		const swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([abandonedId]);
+		// The referenced dir survives WHOLE — the staged archive and the
+		// extraction the next start's swap consumes, byte-identical.
+		expect(await readFile(stagedUploadArchivePath(dataDir, keptId))).toEqual(keptArchiveBytes);
+		expect(await readFile(join(backupStagingRoot(dataDir), keptId, "extracted", "characters", "mira.json"))).toEqual(keptExtractionBytes);
+	});
+
+	it("RV-3: the spared child is derived from any depth under the upload dir, never from a foreign prefix", async () => {
+		const dataDir = await makeDataDir();
+		const keptId = crypto.randomUUID();
+		const foreignId = crypto.randomUUID();
+		await mkdir(join(backupStagingRoot(dataDir), keptId, "a", "b", "c"), { recursive: true });
+		await mkdir(join(backupStagingRoot(dataDir), foreignId), { recursive: true });
+		// A deep extraction under the kept dir is still that dir's reference…
+		await writeSweepMarker(dataDir, { extractionDir: `backups/staging/${keptId}/a/b/c/leaf` });
+		let swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([foreignId]);
+		expect(await readdir(backupStagingRoot(dataDir))).toEqual([keptId]);
+
+		// …while a marker naming material OUTSIDE staging/ references nothing
+		// in it — everything is abandoned, exactly as with no marker.
+		await rm(pendingRestoreMarkerPath(dataDir));
+		await writeSweepMarker(dataDir, { extractionDir: "characters/mira" });
+		swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([keptId]);
+		expect(await readdir(backupStagingRoot(dataDir))).toEqual([]);
+	});
+
+	it("RV-3: a resolved marker (a finished-outcome record) spares nothing — the sweep is its cleanup", async () => {
+		const dataDir = await makeDataDir();
+		const id = crypto.randomUUID();
+		await mkdir(join(backupStagingRoot(dataDir), id, "extracted"), { recursive: true });
+		await writeSweepMarker(dataDir, { extractionDir: `backups/staging/${id}/extracted`, swapCompleted: true });
+
+		const swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([id]);
+		expect(await readdir(backupStagingRoot(dataDir))).toEqual([]);
+	});
+
+	it("RV-3: a live but unreadable marker sweeps NOTHING — the need is unknown, never proven absent", async () => {
+		const dataDir = await makeDataDir();
+		const id = crypto.randomUUID();
+		await mkdir(join(backupStagingRoot(dataDir), id), { recursive: true });
+		await writeFile(stagedUploadArchivePath(dataDir, id), makeChunkBytes(154, 32));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		await writeFile(pendingRestoreMarkerPath(dataDir), "{ this is not json", "utf-8");
+
+		const swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([]);
+		expect(await readdir(backupStagingRoot(dataDir))).toEqual([id]);
 	});
 
 	it("is a no-op when staging/ does not exist and creates nothing", async () => {

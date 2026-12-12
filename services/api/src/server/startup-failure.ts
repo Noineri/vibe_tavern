@@ -53,16 +53,24 @@ export type StartupProgress = (event: StartupProgressEvent) => void;
 /** Why a start failed, in the terms the recovery screen speaks: a stable code
  *  the screen translates (its locale data holds the sentences); `unknown`
  *  keeps the technical reason as the only explanation. */
-export type StartupCause = "disk_full" | "access_denied" | "file_locked" | "database_damaged" | "unknown";
+export type StartupCause = "restore_unresolved" | "disk_full" | "access_denied" | "file_locked" | "database_damaged" | "unknown";
 
 /**
  * The cause checks in THEIR order — the order of the checks is the answer's
  * precedence: a message can carry two codes, and a lock or damage is the more
- * specific fact than a refused permission (SU-11/B3). `disk_full` leads
- * because nothing else matters when the disk cannot take a byte. Patterns are
- * matched case-insensitively against the reason text.
+ * specific fact than a refused permission (SU-11/B3). `restore_unresolved`
+ * leads (RV-3): an interrupted restore swap's situation-defining fact and its
+ * fix — retry, so the hook finishes or undoes the swap — differ from every
+ * OS-cause fix, and the OS detail inside the refusal's reason still reaches
+ * the user through the copied report and the details disclosure. `disk_full`
+ * next, because nothing else matters when the disk cannot take a byte.
+ * Patterns are matched case-insensitively against the reason text.
  */
 const STARTUP_CAUSE_CHECKS: readonly { readonly cause: StartupCause; readonly patterns: readonly string[] }[] = [
+	// RV-3: the swap refusal's own sentence — the ONE writer of the phrase is
+	// the wrapper's refusal (startup-maintenance.ts), so the pattern cannot
+	// misfire on an OS message.
+	{ cause: "restore_unresolved", patterns: ["restore swap is unresolved"] },
 	// SQLite's own full-disk surface: SQLITE_FULL's message — on a truly full
 	// disk it is the first error the store open or the gate's snapshot hits
 	// (SU-12/A1); answering `unknown` there told the screen "press Retry".

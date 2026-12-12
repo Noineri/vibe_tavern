@@ -9,7 +9,9 @@
  */
 
 import type { AutoBackupLog, AutoBackupOutcome } from "../domain/backup/auto-backup-service.js";
+import { readLiveRestoreMarker, type LiveRestoreMarker } from "../domain/backup/pending-restore-marker-live.js";
 import type { ApplyPendingRestoreInput, PendingRestoreOutcome } from "./pending-restore.js";
+import { StartupRefusedError, type StartupProgressEvent } from "./startup-failure.js";
 
 /**
  * Fire-and-forget wrapper for the boot-time orphan-chunk sweep (called from
@@ -91,16 +93,19 @@ export function scheduleAutomaticStartupBackup(deps: {
 /**
  * The staging sweep's boot wiring (DATA_BACKUP_RESTORE_PLAN BR-4): abandoned
  * restore uploads never survive a restart — every direct child of
- * `<dataDir>/backups/staging/` is removed once per boot. Like the automatic
- * backup above, it starts only AFTER the passed conversion promise resolves
- * (no backup-area work while the trace-storage converter is running), is
- * fire-and-forget with the never-fail-boot contract — a rejection is caught
- * and logged with the stable prefix, never surfaced into startup — and is
- * silent on success (boot maintenance, like the boot chunk sweep). The
- * sweep's deletion contract itself (every direct child of staging/, nothing
- * else) lives in the staging module and is pinned in upload-staging.test.ts.
- * Structural deps on purpose: the real caller passes the domain function,
- * the wiring test passes fakes.
+ * `<dataDir>/backups/staging/` that no live pending-restore marker
+ * references is removed once per boot (RV-3: the sweep spares what a kept
+ * marker names; and a boot that finds such a marker is refused before
+ * readiness, so this pass only ever runs on a resolved install). Like the
+ * automatic backup above, it starts only AFTER the passed conversion promise
+ * resolves (no backup-area work while the trace-storage converter is
+ * running), is fire-and-forget with the never-fail-boot contract — a
+ * rejection is caught and logged with the stable prefix, never surfaced into
+ * startup — and is silent on success (boot maintenance, like the boot chunk
+ * sweep). The sweep's deletion contract itself (every unreferenced child of
+ * staging/, nothing else) lives in the staging module and is pinned in
+ * upload-staging.test.ts. Structural deps on purpose: the real caller passes
+ * the domain function, the wiring test passes fakes.
  */
 export function scheduleStagingSweep(deps: {
 	/** The trace-storage conversion's completion — the sweep waits for it. */
@@ -122,21 +127,44 @@ export function scheduleStagingSweep(deps: {
  * fire-and-forget — the swap must run to completion BEFORE
  * `createRuntimeStore` opens any connection to the old database (a
  * fire-and-forget swap would race the store open onto a half-replaced
- * install), and before the readiness-gated staging sweep could delete the
- * staged extraction. The hook itself never throws (every outcome — applied,
- * rolled back, refused, no marker — is a value it records); the try/catch
- * here is the belt under that contract, exactly like the automatic-backup
- * wrapper's: a rejecting hook (or a test-injected one) is caught and logged
- * with the stable prefix, and the boot continues.
+ * install), and before the readiness-gated staging sweep — which no longer
+ * touches what a live marker names (RV-3) — runs after readiness. The hook
+ * itself never throws (every outcome — applied, rolled back, refused, no
+ * marker — is a value it records); the try/catch here is the belt under that
+ * contract, exactly like the automatic-backup wrapper's: a rejecting hook
+ * (or a test-injected one) is caught and logged with the stable prefix — and
+ * then the same liveness check below runs over the disk, so a crash that
+ * leaves the marker live refuses the start too.
  *
- * The outcome travels (SU-12/A1): the wrapper RESOLVES WITH the hook's
- * outcome so the start can report it as the `pending-restore` progress
- * event — the recovery screen's "a restore of this start" fact. A
- * `no-marker` outcome resolves as itself (the caller reports nothing); the
- * belt's crash path resolves `undefined` (nothing is known — no event).
+ * RV-3, the unresolved swap's refusal: after the hook ran, the DISK decides
+ * (the hook's marker removals are best-effort, so its outcome's word alone
+ * is not the truth) — a marker still on disk without a finished-outcome
+ * record (SU-12/A1's `swapCompleted`/`swapRolledBack`, the reader's
+ * liveness rule) means the install stands between two whole states of a
+ * restore, and the start is REFUSED through the existing typed refusal
+ * before the reconcile gate writes a restore point or any store opens
+ * (owner decision AD-033 of 2026-12-07: a refused start serves recovery
+ * mode — the reason on screen, a retry where the same-process restart is
+ * safe — never a dead end). The retry re-runs the start, the hook resumes
+ * under RV-2's journal reconciliation, and a start that reaches one whole
+ * state proceeds exactly as before. A resolved install — the marker gone,
+ * or one carrying a finished-outcome record — resolves with the hook's
+ * outcome as always.
+ *
+ * The outcome travels (SU-12/A1) — reported HERE, by this wrapper, through
+ * the injected reporter: the boot never gets past a refusal (the throw
+ * below IS the refusal), so the `pending-restore` progress event — the
+ * recovery screen's "a restore of this start" fact, the difference between
+ * "your restore did not go through" and the false "your data was not
+ * touched" on a mixed install — must go out BEFORE the throw. Every
+ * recorded outcome is reported as it lands; on the refusal path the
+ * recorded outcome is reported one last time, and an outcome-less refusal
+ * (the belt caught the hook, or a recorded no-marker contradicts the live
+ * disk marker) reports `failed` with the recorded crash vocabulary
+ * (`hook_crashed`, `unresolved_swap`) — never silence, never "untouched".
  * The hook's injected log carries the outcome lines; the wrapper adds only
  * the crash line. Structural deps on purpose: the real caller passes the
- * domain function, the wiring test passes fakes.
+ * domain functions, the wiring test passes fakes.
  */
 export async function swapPendingRestoreBeforeStore(deps: {
 	readonly dataDir: string;
@@ -144,9 +172,17 @@ export async function swapPendingRestoreBeforeStore(deps: {
 	readonly dbPath: string;
 	/** The hook function — injectable so the wiring test can record or reject. */
 	readonly applyPendingRestore: (input: ApplyPendingRestoreInput) => Promise<PendingRestoreOutcome>;
+	/** The marker liveness reader — injectable so the wiring test answers for
+	 *  the disk. The real caller passes the ONE leaf reader. */
+	readonly readLiveRestoreMarker: (dataDir: string) => Promise<LiveRestoreMarker | null>;
+	/** The boot's progress reporter — the wrapper reports the pass's OWN
+	 *  `pending-restore` event (SU-12/A1): every recorded outcome as it
+	 *  lands, and one last time on the refusal path, before the throw. */
+	readonly reportProgress: (event: StartupProgressEvent) => void;
 }): Promise<PendingRestoreOutcome | undefined> {
+	let outcome: PendingRestoreOutcome | undefined;
 	try {
-		return await deps.applyPendingRestore({
+		outcome = await deps.applyPendingRestore({
 			dataDir: deps.dataDir,
 			dbPath: deps.dbPath,
 			log: (message, error) => {
@@ -156,6 +192,49 @@ export async function swapPendingRestoreBeforeStore(deps: {
 		});
 	} catch (error) {
 		console.error("[restore] pending-restore swap crashed:", error);
-		return undefined;
 	}
+	// The disk's truth about the install, whatever the hook reported: a live
+	// marker means the swap never reached one whole state, and no store may
+	// open on it.
+	const live = await deps.readLiveRestoreMarker(deps.dataDir);
+	if (live !== null) {
+		// The refusal's event FIRST — the throw ends the boot, and this event
+		// is the screen's only record that a restore ran at this start.
+		deps.reportProgress({ type: "pending-restore", status: "failed", ...outcomelessEventReason(outcome) });
+		throw new StartupRefusedError(unresolvedSwapReason(outcome, live));
+	}
+	if (outcome !== undefined && outcome.status !== "no-marker") {
+		deps.reportProgress({ type: "pending-restore", status: outcome.status, reason: outcome.reason });
+	}
+	return outcome;
+}
+
+/**
+ * The refusal event's reason when the hook recorded nothing quotable: the
+ * belt caught the hook (`hook_crashed`, the crash code the hook's own belt
+ * records) or a recorded no-marker contradicts the live disk marker
+ * (`unresolved_swap`). A recorded outcome spreads as itself — the spread of
+ * a defined `reason` overrides the fallback below.
+ */
+function outcomelessEventReason(outcome: PendingRestoreOutcome | undefined): { readonly reason: string | null } {
+	if (outcome !== undefined && outcome.status !== "no-marker") return { reason: outcome.reason };
+	return { reason: outcome === undefined ? "hook_crashed" : "unresolved_swap" };
+}
+
+/**
+ * The refusal's reason: the plain-words fact first (the recovery screen's
+ * `restore_unresolved` classifier pattern lives in the leading phrase),
+ * then the hook's own recorded code and human detail — both null-safe,
+ * because a belt-caught crash leaves no outcome to quote.
+ */
+function unresolvedSwapReason(outcome: PendingRestoreOutcome | undefined, live: LiveRestoreMarker): string {
+	const recorded =
+		outcome === undefined || outcome.status === "no-marker"
+			? "the hook recorded no outcome"
+			: `${outcome.status}: ${outcome.reason ?? "no reason code"}`;
+	const detail =
+		outcome !== undefined && outcome.status !== "no-marker" && outcome.detail !== null
+			? outcome.detail
+			: `the marker on disk names the material the next start must reconcile (extraction: ${live.extractionDir ?? "unreadable"}, restore point: ${live.restorePoint ?? (live.extractionDir === null ? "unreadable" : "none")})`;
+	return `the pending restore swap is unresolved (${recorded}): the install stands between two whole states of a restore — ${detail}`;
 }

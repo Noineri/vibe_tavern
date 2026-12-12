@@ -121,9 +121,13 @@ export {
 	type StageRecoveryRestoreInput,
 	type StagedRecoveryRestore,
 } from "./recovery-staging.js";
-
-/** The pending marker's file name, directly in `<dataDir>/backups/`. */
-export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
+// The marker's file name and path derivation moved to
+// pending-restore-marker-live.ts (RV-3: the liveness reader is a LEAF — the
+// sweep and retention consume it, and this file imports both, so the
+// derivation cannot stay here without a cycle) — re-exported so every
+// importer keeps its path.
+export { PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pending-restore-marker-live.js";
+import { PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pending-restore-marker-live.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -320,10 +324,8 @@ export interface StagedReplaceRestore {
 
 // ─── Paths ───────────────────────────────────────────────────────────────────
 
-/** The pending marker's absolute path for this install. */
-export function pendingRestoreMarkerPath(dataDir: string): string {
-	return join(dataDir, "backups", PENDING_RESTORE_MARKER_NAME);
-}
+// pendingRestoreMarkerPath moved to pending-restore-marker-live.ts (imported
+// and re-exported above with the marker's file name).
 
 /** The single-flight marker — see the module doc. Module-scoped on purpose:
  *  the install has exactly one stager caller per process (the restore route,

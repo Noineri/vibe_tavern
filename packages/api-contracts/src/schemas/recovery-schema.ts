@@ -71,7 +71,7 @@ export const recoveryStartupFailureSchema = z
       .nullable(),
     reason: z.string(),
     errorName: z.string(),
-    cause: z.enum(["disk_full", "access_denied", "file_locked", "database_damaged", "unknown"]),
+    cause: z.enum(["restore_unresolved", "disk_full", "access_denied", "file_locked", "database_damaged", "unknown"]),
   })
   .strict();
 

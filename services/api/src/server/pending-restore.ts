@@ -5,8 +5,10 @@
  * Boot contract: the runtime calls {@link applyPendingRestore} immediately
  * before `createRuntimeStore` — before ANY connection to the old database
  * exists (so the renames below never meet an open handle) and before BR-4's
- * start-up staging sweep runs (the sweep is readiness-gated and deletes
- * every staging child; the hook consumes the staged extraction first). The
+ * start-up staging sweep runs (the sweep is readiness-gated and spares the
+ * staging child a live marker references — RV-3; on an unresolved swap this
+ * boot is refused before readiness, so the sweep never runs against the
+ * staged extraction at all). The
  * hook itself never opens the database: the swap is renames, and the
  * incoming snapshot is one self-contained file (the create side forces
  * journal-mode DELETE on every snapshot it packs).

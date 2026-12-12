@@ -39,6 +39,9 @@ installI18nContextSeam({
 		"recovery_cause_file_locked",
 		"recovery_cause_database_damaged",
 		"recovery_cause_unknown",
+		// RV-3: the interrupted restore's own cause sentence and retry step.
+		"recovery_cause_restore_unresolved",
+		"recovery_step_retry_restore_unresolved",
 		"recovery_data_untouched",
 		"recovery_data_update_interrupted",
 		"recovery_data_opened",
@@ -211,6 +214,8 @@ const COPY = {
 		file_locked: "a data file is held by another program",
 		database_damaged: "the database file is damaged",
 		unknown: "a technical error occurred",
+		// RV-3: the interrupted restore's cause sentence (the bundled EN copy).
+		restore_unresolved: "a data restore was interrupted midway",
 	},
 	whatRefused: "Before it updates your data, the app makes a backup. This time that did not work:",
 	whatUpdateFailed: "The update began but stopped with an error:",
@@ -230,6 +235,9 @@ const COPY = {
 	stepRetryAccessDenied: "Let the app access its data folder (check your antivirus) and press Retry.",
 	stepRetryFileLocked: "Close the program that holds the data file and press Retry.",
 	stepRetryUnknown: "Press Retry — if the failure was a random one, it will not happen again.",
+	// RV-3: the interrupted restore's step 1 — the retry re-runs the start and
+	// the hook finishes or undoes the swap under the journal reconciliation.
+	stepRetryRestoreUnresolved: "Press Retry — the app will try to finish or undo the interrupted restore.",
 	stepRestart: "Start the app again — if the failure was a random one, it will not happen again.",
 	stepRestore: "The database file is damaged — restore your data from a backup",
 	stepReport: "If that does not help, write to the developer and attach the error description",
@@ -294,7 +302,7 @@ describe("RecoveryScreen titles and what-happened", () => {
 // ── Cause codes ──────────────────────────────────────────────────────────────
 
 describe("RecoveryScreen cause codes", () => {
-	for (const cause of ["disk_full", "access_denied", "file_locked", "database_damaged", "unknown"] as const) {
+	for (const cause of ["disk_full", "access_denied", "file_locked", "database_damaged", "unknown", "restore_unresolved"] as const) {
 		test(`${cause} lands in the what-happened sentence`, () => {
 			const view = renderLocal(makeRecovery({ failure: makeFailure({ cause }) }));
 			expect(textOf(view)).toContain(`${COPY.whatRefused} ${COPY.cause[cause]}.`);
@@ -456,6 +464,17 @@ describe("RecoveryScreen steps", () => {
 		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "unknown" }) }));
 		expect(textOf(view)).toContain(COPY.stepRetryUnknown);
 		expect(textOf(view)).toContain(COPY.stepReport);
+	});
+
+	// RV-3: the interrupted restore's own step pair — the retry re-runs the
+	// start (the hook finishes or undoes the swap), then the report step. The
+	// restore button stays available beside the retry for this cause too.
+	test("restore_unresolved: finish-or-undo retry, then the report step", () => {
+		const view = renderLocal(makeRecovery({ failure: makeFailure({ cause: "restore_unresolved" }) }));
+		expect(textOf(view)).toContain(COPY.stepRetryRestoreUnresolved);
+		expect(textOf(view)).toContain(COPY.stepReport);
+		expect(textOf(view)).not.toContain(COPY.stepRetryUnknown);
+		expect(view.getByRole("button", { name: "Retry" })).toBeTruthy();
 	});
 
 	test("database_damaged: the restore is step 1, with the after-restore report step", () => {

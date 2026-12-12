@@ -20,7 +20,8 @@
  *              assembled file; ANY verification failure removes the staged
  *              upload and is a named rejection, never a silent leftover;
  *   sweep    — start-up maintenance (stage C wires it): delete every DIRECT
- *              child of `backups/staging/` — abandoned uploads, whatever they
+ *              child of `backups/staging/` that no live pending-restore
+ *              marker references (RV-3) — abandoned uploads, whatever they
  *              are — and nothing else; never `backups/` itself, never a file
  *              directly in `backups/`, never anything outside.
  *
@@ -53,6 +54,7 @@
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError, conflict, unprocessable, validation } from "../../shared/errors.js";
+import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -307,23 +309,54 @@ export interface SweptStaging {
 }
 
 /**
- * Delete every DIRECT child of `backups/staging/` — abandoned staging
- * directories and any stray file that ended up there — and NOTHING else:
- * never `backups/` itself, never a file directly in `backups/` (the
+ * What a live marker spares from the sweep, derived ONCE from the liveness
+ * reader's answer (the ONE reading of the marker file — never a second one
+ * here): `spareAll` for a live marker whose references cannot be read (the
+ * need is unknown, never proven absent), `childName` for a marker whose
+ * extraction lies under this staging root (the FIRST segment after
+ * `backups/staging/` — the upload dir the marker's extraction lives inside;
+ * a deeper path still names that dir), and nothing for a resolved marker or
+ * one that references no staging child. Comparison is by exact dirent name:
+ * a path segment that spells traversal or the empty string matches no
+ * readdir entry, so a crafted marker spares nothing it does not truly name.
+ */
+async function sparedStagingChild(dataDir: string): Promise<{ readonly spareAll: boolean; readonly childName: string | null }> {
+	const live = await readLiveRestoreMarker(dataDir);
+	if (live === null) return { spareAll: false, childName: null };
+	if (live.extractionDir === null) return { spareAll: true, childName: null };
+	const segments = live.extractionDir.split("/");
+	if (segments.length < 3 || segments[0] !== "backups" || segments[1] !== "staging") {
+		return { spareAll: false, childName: null };
+	}
+	return { spareAll: false, childName: segments[2] ?? null };
+}
+
+/**
+ * Delete every DIRECT child of `backups/staging/` that no live
+ * pending-restore marker references (RV-3: the next start's swap consumes
+ * the staged extraction a kept marker names, so the sweep that once deleted
+ * "every child, whatever it is" now spares the referenced upload dir — and
+ * a live marker this reader cannot read spares EVERYTHING) — abandoned
+ * staging directories and any stray file that ended up there — and NOTHING
+ * else: never `backups/` itself, never a file directly in `backups/` (the
  * updater's `pre-update-*.db`, the automatic `auto-*.vtbackup`, `.tmp-*`
- * snapshots), never anything outside. An absent staging root is a no-op that
- * creates nothing (only a first upload start creates it). Removal failures
- * propagate: the start-up wiring's never-fail-boot contract (stage C) catches
- * and logs them.
+ * snapshots), never anything outside. A RESOLVED marker (carrying a
+ * finished-outcome record) spares nothing — the swap it recorded can never
+ * run again, and the sweep is the cleanup tail of exactly that record. An
+ * absent staging root is a no-op that creates nothing (only a first upload
+ * start creates it). Removal failures propagate: the start-up wiring's
+ * never-fail-boot contract (stage C) catches and logs them.
  */
 export async function sweepStagedUploads(dataDir: string): Promise<SweptStaging> {
 	const stagingRoot = backupStagingRoot(dataDir);
 	const rootStat = await stat(stagingRoot).catch(() => null);
 	if (rootStat === null || !rootStat.isDirectory()) return { removedUploadIds: [] };
+	const spare = await sparedStagingChild(dataDir);
 	const dirents = await readdir(stagingRoot, { withFileTypes: true });
 	const children = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	const removed: string[] = [];
 	for (const child of children) {
+		if (spare.spareAll || child.name === spare.childName) continue;
 		await rm(join(stagingRoot, child.name), { recursive: true, force: true });
 		removed.push(child.name);
 	}

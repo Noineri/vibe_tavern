@@ -245,6 +245,29 @@ describe("classifyStartupCause (SU-11/B3)", () => {
 	test("a message with no known code is unknown", () => {
 		expect(classifyStartupCause({ reason: "tokenizer warmup failed", errorName: "Error" })).toBe("unknown");
 	});
+
+	// RV-3: the unresolved swap's refusal — the wrapper's own sentence. The
+	// situation-defining fact LEADS the checks: an interrupted restore's fix
+	// (retry, so the hook finishes or undoes the swap) is different from every
+	// OS-cause fix, and the OS detail inside the reason still reaches the user
+	// through the copied report and the details disclosure.
+	test("restore_unresolved: the swap refusal's own sentence", () => {
+		expect(classifyStartupCause({
+			reason: "the pending restore swap is unresolved (swap_failed): the install stands between two whole states of a restore — the rename into place failed",
+			errorName: "StartupRefusedError",
+		})).toBe("restore_unresolved");
+	});
+
+	test("restore_unresolved outranks an OS code inside the refusal's detail", () => {
+		expect(classifyStartupCause({
+			reason: "the pending restore swap is unresolved (swap_failed): the install stands between two whole states of a restore — ENOSPC: no space left on device, write",
+			errorName: "StartupRefusedError",
+		})).toBe("restore_unresolved");
+	});
+
+	test("a lookalike message without the swap sentence is not restore_unresolved", () => {
+		expect(classifyStartupCause({ reason: "the swap is unresolved somehow", errorName: "Error" })).toBe("unknown");
+	});
 });
 
 // SU-12/A1: SQLite reports a full disk as `database or disk is full`
@@ -304,6 +327,23 @@ describe("describeStartupFailure fills the cause (SU-11/B3)", () => {
 	test("an ordinary failure reads as unknown", () => {
 		expect(describeStartupFailure(new Error("tokenizer warmup failed"), []).cause).toBe("unknown");
 	});
+
+	// RV-3: the unresolved swap's refusal arrives WITH the hook's outcome
+	// event (the wrapper reports it before throwing) — the screen's inputs
+	// name the interrupted restore twice: the cause code in plain words, the
+	// hook's own code on the restore line of the copied report.
+	test("the swap refusal reads as restore_unresolved and carries the hook's failed outcome", () => {
+		const refused = new StartupRefusedError(
+			"the pending restore swap is unresolved (swap_failed): the install stands between two whole states of a restore — the rename into place failed: EACCES",
+		);
+		const failure = describeStartupFailure(refused, events(
+			{ type: "pending-restore", status: "failed", reason: "swap_failed" },
+		));
+		expect(failure.stage).toBe("restore-point");
+		expect(failure.cause).toBe("restore_unresolved");
+		expect(failure.storeOpened).toBe(false);
+		expect(failure.restoreAtThisStart).toEqual({ status: "failed", reason: "swap_failed" });
+	});
 });
 
 describe("server-runtime wiring — recovery mode on failure (the source is the guarantee)", () => {
@@ -346,10 +386,13 @@ describe("server-runtime wiring — recovery mode on failure (the source is the 
 		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
 		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
 		expect(swapCall).toBeGreaterThanOrEqual(0);
-		const after = code.slice(swapCall, swapCall + 700);
-		// A marker's outcome is carried into the failure the screen reads — no
-		// marker reports nothing.
-		expect(after).toContain('"pending-restore"');
-		expect(after).toContain('restoreOutcome.status !== "no-marker"');
+		const callSite = code.slice(swapCall, swapCall + 400);
+		// A marker's outcome is carried into the failure the screen reads —
+		// RV-3 moved the reporting INTO the wrapper (the boot never gets past
+		// a refusal, so the event must go out before the throw): the call
+		// wires the collector through `reportProgress`, and the wrapper's own
+		// wiring tests pin the event's content, refusal path included.
+		expect(callSite).toContain("reportProgress:");
+		expect(callSite).toContain("config.onStartupProgress");
 	});
 });

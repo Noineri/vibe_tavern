@@ -99,6 +99,7 @@ import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
 import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
 import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
+import { readLiveRestoreMarker } from "../domain/backup/pending-restore-marker-live.js";
 import { getCurrentVersion } from "./updater.js";
 // Port pre-check cluster — extracted when TC-6's wiring pushed this file over
 // the 800-line arch-gate cap (extraction, never compression — see server-port.ts).
@@ -204,28 +205,24 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 
 	// DATA_BACKUP_RESTORE_PLAN BR-6: a pending replace restore swaps the DB and
 	// the included data paths BEFORE any connection to the old database exists
-	// — and before the readiness-gated staging sweep could delete the staged
-	// extraction. Unlike the fire-and-forget passes after readiness, this call
+	// — and before the readiness-gated staging sweep, which spares what a live
+	// marker names (RV-3), runs after readiness. Unlike the fire-and-forget
+	// passes after readiness, this call
 	// is AWAITED: the swap must complete (or roll back to the restore point)
 	// before the store opens, or the boot could open the old database mid-swap.
 	// The hook never throws into the boot sequence — every outcome is recorded
-	// and logged inside it; the wrapper's belt catches whatever could remain.
-	// SU-12/A1: a marker's outcome is REPORTED — the `pending-restore` progress
-	// event carries it into the failure the recovery screen reads (a refusal
-	// right after an applied swap must never say the data was untouched). No
-	// marker → no event; a belt-caught crash → no outcome to report.
-	const restoreOutcome = await swapPendingRestoreBeforeStore({
+	// and logged inside it; the wrapper's belt catches whatever could remain, and an outcome leaving a LIVE marker refuses the start (RV-3, AD-033).
+	// SU-12/A1: the WRAPPER reports the `pending-restore` progress event (the
+	// `pending-restore` event reaches the recovery screen through the
+	// collected events) — including on the refusal path, before the throw,
+	// so a refusal after a failed swap never says the data was untouched.
+	await swapPendingRestoreBeforeStore({
 		dataDir: config.dataDir,
 		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
 		applyPendingRestore,
+		readLiveRestoreMarker,
+		reportProgress: (event) => config.onStartupProgress?.(event),
 	});
-	if (restoreOutcome !== undefined && restoreOutcome.status !== "no-marker") {
-		config.onStartupProgress?.({
-			type: "pending-restore",
-			status: restoreOutcome.status,
-			reason: restoreOutcome.reason,
-		});
-	}
 
 	// STORAGE_UNIFICATION_PLAN Wave 2, the "restore point first" constraint
 	// (owner ruling 2026-12-04, approved): before the store opens — before the

@@ -9,8 +9,9 @@
  */
 
 import { readdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { backupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
+import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
 /**
  * How many restore points retention keeps. The plan's own agent proposal
@@ -78,8 +79,26 @@ export function parseRestorePointTimestamp(name: string): number | null {
  * anything outside backups/. A per-file delete failure is logged and the
  * walk continues — retention is best-effort after a complete, verified
  * write.
+ *
+ * RV-3: the restore point a LIVE pending-restore marker names is rollback
+ * material — the swap's per-item fallback reads it (and the pre-RV-3 boot
+ * could reach this retention while such a marker was kept, deleting exactly
+ * that file). The named point is spared (it still counts toward the keep
+ * count — the excess falls on the oldest unnamed) and the spare is logged.
+ * A live marker whose record cannot be read (no extraction field) suspends
+ * the whole run — the need is unknown, never proven absent; a marker whose
+ * restore point is legitimately null (the recovery variant) names no file
+ * and spares nothing; a resolved marker (a finished-outcome record) is not
+ * live and protects nothing.
  */
 export async function retainRestorePoints(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
+	// The ONE reading of the marker file (the liveness reader — the sweep and
+	// the boot refusal consume the same one). The marker sits in backups/'
+	// parent, the layout every caller hands over as `<dataDir>/backups`.
+	const live = await readLiveRestoreMarker(dirname(backupsDir));
+	const unreadableMarker = live !== null && live.extractionDir === null;
+	const sparedName =
+		live !== null && live.restorePoint !== null && isRestorePointName(live.restorePoint) ? live.restorePoint : null;
 	const dirents = await readdir(backupsDir, { withFileTypes: true });
 	const restorePoints: Array<{ name: string; timestamp: number }> = [];
 	for (const dirent of dirents) {
@@ -92,9 +111,18 @@ export async function retainRestorePoints(backupsDir: string, keepCount: number,
 	// order the chronological one.
 	restorePoints.sort((a, b) => a.timestamp - b.timestamp);
 	const removed: string[] = [];
+	// A live marker whose record cannot be read suspends the whole run — the
+	// need is unknown, never proven absent.
+	if (unreadableMarker) return removed;
 	let excess = restorePoints.length - keepCount;
 	for (const restorePoint of restorePoints) {
 		if (excess <= 0) break;
+		// The spared point keeps its keep-count slot: skip it without
+		// decrementing, so the excess falls on the next oldest unnamed point.
+		if (restorePoint.name === sparedName) {
+			log(`[backup] restore-point retention spares ${restorePoint.name} — the live pending-restore marker names it`);
+			continue;
+		}
 		excess -= 1;
 		try {
 			await rm(join(backupsDir, restorePoint.name), { force: true });

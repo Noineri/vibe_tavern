@@ -13,8 +13,22 @@
  *     old database mid-swap; the data dir and the seam-derived DB path are
  *     handed through untouched;
  *   - a REJECTING hook is caught and logged with the stable crash prefix —
- *     the wrapper resolves, the boot continues (the belt under the hook's own
- *     never-throw contract, exactly like the automatic-backup wrapper's).
+ *     the belt resolves (the hook's own never-throw contract makes this a
+ *     test-only path), and then the same liveness check runs over the disk;
+ *   - RV-3: an outcome that LEAVES A LIVE MARKER refuses the start through
+ *     the existing typed refusal (`StartupRefusedError`) — the install is
+ *     unresolved, no store may open; the retry re-runs the start, the hook
+ *     resumes under RV-2's reconciliation. A marker the hook removed (or one
+ *     carrying a finished-outcome record) is resolved — the boot proceeds
+ *     exactly as before. The disk is the truth: the liveness answer comes
+ *     from the injected reader, never from the outcome's word.
+ *   - SU-12/A1, the WRAPPER reports the `pending-restore` progress event
+ *     itself, through the injected reporter — including on the refusal path,
+ *     BEFORE the throw (the throw ends the boot, so there the event is the
+ *     screen's only record that a restore ran at this start; without it the
+ *     screen would read `restoreAtThisStart` as null and say "your data was
+ *     not touched" over a mixed install). The real chain — collected events
+ *     into `describeStartupFailure` — is pinned here end to end.
  *
  * The placement pin follows the update-shutdown.test.ts source-read idiom:
  * server-runtime.ts must CALL the wrapper AWAITED, textually before the
@@ -24,10 +38,27 @@ import { describe, it, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { swapPendingRestoreBeforeStore } from "../src/server/startup-maintenance.js";
+import { describeStartupFailure, StartupRefusedError, type StartupProgressEvent } from "../src/server/startup-failure.js";
 import type { PendingRestoreOutcome } from "../src/server/pending-restore.js";
 
 const DATA_DIR = join("vt", "wiring", "data");
 const DB_PATH = join("vt", "wiring", "data", "vibe-tavern.db");
+
+/** The marker a failed swap leaves — live, referencing its staged extraction
+ *  and its restore point (the sweep's and retention's spare inputs). */
+const LIVE_MARKER_FACTS = {
+	extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+	restorePoint: "pre-restore-2026-12-04T12-00-00-000Z.vtbackup",
+};
+
+/** A fake liveness reader: the given facts for calls recording the data dir,
+ *  null (no live marker) otherwise. */
+function fakeLiveness(facts: typeof LIVE_MARKER_FACTS | null, calls: string[]): (dataDir: string) => Promise<typeof LIVE_MARKER_FACTS | null> {
+	return async (dataDir) => {
+		calls.push(`liveness:${dataDir}`);
+		return facts;
+	};
+}
 
 /** A fake hook recording its invocation and returning the given outcome —
  *  logging through the INJECTED log for an applied outcome, exactly the real
@@ -38,6 +69,12 @@ function fakeHook(outcome: PendingRestoreOutcome, calls: string[]): (input: { re
 		if (outcome.status === "applied") input.log("[restore] pending replace restore applied (fake hook)");
 		return outcome;
 	};
+}
+
+/** The boot's progress collector — the wiring's reporter fake; the events it
+ *  records are exactly what the recovery state is built from. */
+function progressCollector(events: StartupProgressEvent[]): (event: StartupProgressEvent) => void {
+	return (event) => events.push(event);
 }
 
 /** A fake store factory recording its invocation (the boot's next step). */
@@ -68,6 +105,7 @@ function captureConsole(): { lines: string[]; restore: () => void } {
 describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 	it("runs the swap to completion before the wrapper resolves, handing the data dir and DB path through", async () => {
 		const calls: string[] = [];
+		const events: StartupProgressEvent[] = [];
 		const console_ = captureConsole();
 		try {
 			const outcome = await swapPendingRestoreBeforeStore({
@@ -88,8 +126,10 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 					},
 					calls,
 				),
+				readLiveRestoreMarker: fakeLiveness(null, calls),
+				reportProgress: progressCollector(events),
 			});
-			// SU-12/A1: the outcome TRAVELS — the start reports it as the
+			// SU-12/A1: the outcome TRAVELS — the wrapper reports it as the
 			// `pending-restore` progress event for the recovery screen.
 			expect(outcome).toEqual({
 				resultVersion: 1,
@@ -103,12 +143,15 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 				appliedCount: 4,
 				finishedAt: "2026-12-04T12:05:00.000Z",
 			});
-			// The wrapper resolved AFTER the swap recorded its completion and
-			// BEFORE any store could open — the boot awaits it.
+			expect(events).toEqual([{ type: "pending-restore", status: "applied", reason: null }]);
+			// The wrapper resolved AFTER the swap recorded its completion and the
+			// disk's liveness answer, and BEFORE any store could open — the boot
+			// awaits it.
 			const storeFactory = fakeOpenStore(calls);
 			await storeFactory();
 			expect(calls).toEqual([
 				`swap:${DATA_DIR}:${DB_PATH}`,
+				`liveness:${DATA_DIR}`,
 				"store",
 			]);
 			// The applied outcome is logged through the hook's injected log —
@@ -121,22 +164,28 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 
 	it("logs the no-op outcome, resolves before the store opens, and carries the no-marker outcome through", async () => {
 		const calls: string[] = [];
+		const events: StartupProgressEvent[] = [];
 		const console_ = captureConsole();
 		try {
 			const outcome = await swapPendingRestoreBeforeStore({
 				dataDir: DATA_DIR,
 				dbPath: DB_PATH,
 				applyPendingRestore: fakeHook({ status: "no-marker" }, calls),
+				readLiveRestoreMarker: fakeLiveness(null, calls),
+				reportProgress: progressCollector(events),
 			});
 			expect(outcome).toEqual({ status: "no-marker" });
-			expect(calls).toEqual([`swap:${DATA_DIR}:${DB_PATH}`]);
+			expect(calls).toEqual([`swap:${DATA_DIR}:${DB_PATH}`, `liveness:${DATA_DIR}`]);
+			// No marker — no event (SU-12/A1's contract).
+			expect(events).toEqual([]);
 			expect(console_.lines.join("\n")).not.toContain("crashed");
 		} finally {
 			console_.restore();
 		}
 	});
 
-	it("a rejecting hook is caught and logged with the stable prefix — the wrapper resolves undefined (nothing to report)", async () => {
+	it("a rejecting hook is caught and logged with the stable prefix — the belt resolves undefined (nothing to report), and a resolved install proceeds", async () => {
+		const events: StartupProgressEvent[] = [];
 		const console_ = captureConsole();
 		try {
 			await expect(
@@ -146,10 +195,151 @@ describe("swapPendingRestoreBeforeStore — the boot wiring", () => {
 					applyPendingRestore: async () => {
 						throw new Error("injected swap crash");
 					},
+					readLiveRestoreMarker: async () => null,
+					reportProgress: progressCollector(events),
 				}),
 			).resolves.toBeUndefined();
 			expect(console_.lines.join("\n")).toContain("[restore] pending-restore swap crashed:");
 			expect(console_.lines.join("\n")).toContain("injected swap crash");
+			// A belt-caught crash on a RESOLVED install reports nothing — no
+			// outcome exists and the install is one whole state.
+			expect(events).toEqual([]);
+		} finally {
+			console_.restore();
+		}
+	});
+
+	// RV-3: the unresolved swap's refusal — the outcome left a live marker,
+	// the install stands between two whole states, no store may open.
+	it("a failed outcome that leaves a live marker refuses the start through the typed refusal", async () => {
+		const calls: string[] = [];
+		const events: StartupProgressEvent[] = [];
+		const console_ = captureConsole();
+		try {
+			const refused = await swapPendingRestoreBeforeStore({
+				dataDir: DATA_DIR,
+				dbPath: DB_PATH,
+				applyPendingRestore: fakeHook(
+					{
+						resultVersion: 1,
+						status: "failed",
+						mode: "replace",
+						nonce: "nonce-unresolved",
+						restorePoint: LIVE_MARKER_FACTS.restorePoint,
+						reason: "swap_failed",
+						detail: "the rename into place failed: EACCES",
+						movedAsideDir: null,
+						appliedCount: 0,
+						finishedAt: "2026-12-12T08:00:00.000Z",
+					},
+					calls,
+				),
+				readLiveRestoreMarker: fakeLiveness(LIVE_MARKER_FACTS, calls),
+				reportProgress: progressCollector(events),
+			}).then(
+				() => null,
+				(error: unknown) => error,
+			);
+			expect(refused).toBeInstanceOf(StartupRefusedError);
+			const reason = refused instanceof StartupRefusedError ? refused.reason : "";
+			// The plain-words fact (the classifier's pattern lives in it), the
+			// hook's own code and the human detail all travel in the reason.
+			expect(reason).toContain("restore swap is unresolved");
+			expect(reason).toContain("swap_failed");
+			expect(reason).toContain("EACCES");
+			// The hook ran to completion first — its contract is untouched; the
+			// liveness answer came from the DISK for this data dir.
+			expect(calls).toEqual([`swap:${DATA_DIR}:${DB_PATH}`, `liveness:${DATA_DIR}`]);
+			// The refusal's event goes out BEFORE the throw — the boot ends
+			// here, so this event is the screen's only record that a restore
+			// ran at this start (without it the screen would say "your data
+			// was not touched" over a mixed install).
+			expect(events).toEqual([{ type: "pending-restore", status: "failed", reason: "swap_failed" }]);
+			// The REAL chain the recovery screen reads: the collected events
+			// name the restore of this start — never a null "untouched" fact.
+			const failure = describeStartupFailure(refused, events);
+			expect(failure.stage).toBe("restore-point");
+			expect(failure.cause).toBe("restore_unresolved");
+			expect(failure.restoreAtThisStart).toEqual({ status: "failed", reason: "swap_failed" });
+		} finally {
+			console_.restore();
+		}
+	});
+
+	it("a failed outcome whose marker the hook removed proceeds — the install is one whole state", async () => {
+		const calls: string[] = [];
+		const events: StartupProgressEvent[] = [];
+		const console_ = captureConsole();
+		try {
+			const outcome = await swapPendingRestoreBeforeStore({
+				dataDir: DATA_DIR,
+				dbPath: DB_PATH,
+				applyPendingRestore: fakeHook(
+					{
+						resultVersion: 1,
+						status: "failed",
+						mode: "replace",
+						nonce: "nonce-removed",
+						restorePoint: LIVE_MARKER_FACTS.restorePoint,
+						reason: "restore_point_missing",
+						detail: "the restore point was removed by retention",
+						movedAsideDir: null,
+						appliedCount: 0,
+						finishedAt: "2026-12-12T08:00:00.000Z",
+					},
+					calls,
+				),
+				readLiveRestoreMarker: fakeLiveness(null, calls),
+				reportProgress: progressCollector(events),
+			});
+			expect(outcome).toEqual({
+				resultVersion: 1,
+				status: "failed",
+				mode: "replace",
+				nonce: "nonce-removed",
+				restorePoint: LIVE_MARKER_FACTS.restorePoint,
+				reason: "restore_point_missing",
+				detail: "the restore point was removed by retention",
+				movedAsideDir: null,
+				appliedCount: 0,
+				finishedAt: "2026-12-12T08:00:00.000Z",
+			});
+			// The recorded outcome is reported on the proceed path too — the
+			// boot's own record of what happened to the install.
+			expect(events).toEqual([{ type: "pending-restore", status: "failed", reason: "restore_point_missing" }]);
+			expect(console_.lines.join("\n")).not.toContain("Start refused");
+		} finally {
+			console_.restore();
+		}
+	});
+
+	it("a belt-caught crash with a live marker refuses too — the disk's truth outranks the missing outcome", async () => {
+		const events: StartupProgressEvent[] = [];
+		const console_ = captureConsole();
+		try {
+			const refused = await swapPendingRestoreBeforeStore({
+				dataDir: DATA_DIR,
+				dbPath: DB_PATH,
+				applyPendingRestore: async () => {
+					throw new Error("injected swap crash");
+				},
+				readLiveRestoreMarker: async () => LIVE_MARKER_FACTS,
+				reportProgress: progressCollector(events),
+			}).then(
+				() => null,
+				(error: unknown) => error,
+			);
+			expect(refused).toBeInstanceOf(StartupRefusedError);
+			// The crash line still stands — the belt's log is the developer's
+			// trace; the refusal is the boot's answer.
+			expect(console_.lines.join("\n")).toContain("[restore] pending-restore swap crashed:");
+			const reason = refused instanceof StartupRefusedError ? refused.reason : "";
+			expect(reason).toContain("restore swap is unresolved");
+			// Even the outcome-less refusal reports the restore — `hook_crashed`
+			// is the crash code the hook's own belt records — so the screen
+			// never reads this boot as "untouched".
+			expect(events).toEqual([{ type: "pending-restore", status: "failed", reason: "hook_crashed" }]);
+			expect(describeStartupFailure(refused, events).restoreAtThisStart).toEqual({ status: "failed", reason: "hook_crashed" });
 		} finally {
 			console_.restore();
 		}

@@ -70,6 +70,7 @@ export type RecoveryScreenProps =
 
 /** The cause code's plain-words key — static literals, never a dynamic key (i18n extraction). */
 const CAUSE_KEYS = {
+	restore_unresolved: "recovery_cause_restore_unresolved",
 	disk_full: "recovery_cause_disk_full",
 	access_denied: "recovery_cause_access_denied",
 	file_locked: "recovery_cause_file_locked",
@@ -91,6 +92,7 @@ const UPDATE_KEYS = {
 
 /** Step 1 per cause while the retry button exists (the store was not opened). */
 const RETRY_STEP_KEYS = {
+	restore_unresolved: "recovery_step_retry_restore_unresolved",
 	disk_full: "recovery_step_retry_disk_full",
 	access_denied: "recovery_step_retry_access_denied",
 	file_locked: "recovery_step_retry_file_locked",

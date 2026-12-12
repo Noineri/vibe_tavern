@@ -1028,7 +1028,7 @@ The guard — `findBackupInventoryViolations` and `findDataDirExclusionViolation
 - a chunk's `offset` must equal the staged file's current size — a mismatch is a `409` carrying the current size, which is the client's resume point — and one chunk may be at most 16 MiB (`MAX_UPLOAD_CHUNK_BYTES`);
 - `complete` verifies the declared size and the SHA-256 of the whole file, hashed in one streaming pass; a mismatch removes the staged upload.
 
-Abandoned uploads never survive a restart: `sweepStagedUploads` removes every direct child of `backups/staging/` once per boot.
+Abandoned uploads never survive a restart: `sweepStagedUploads` removes every direct child of `backups/staging/` that no live pending-restore marker references once per boot (RV-3) — a kept marker's staged extraction is the next start's swap material, and a boot that finds such a marker refuses before readiness, so the sweep only ever runs on a resolved install.
 
 **2. Validation.** `validateStagedBackup` (`backup-validator.ts`) treats an uploaded archive as untrusted and checks it in full before anything else happens to it: a safe unzip through the one extractor; the shape (a manifest archive, or a legacy zip); the exclusion drop, every dropped entry reported with its reason; the checksums (every manifest entry's size and SHA-256, and every remaining file must be listed); the database; the schema version; the merge analysis.
 The database is inspected on a byte-identical temp copy: opening the extracted file itself — even read-only — would make SQLite create `-wal`/`-shm` sidecars inside the extracted set.
@@ -1043,7 +1043,7 @@ Roots that are never merged — the traces family, the `assets` pseudo-root — 
 **4. Staging.** `stageReplaceRestore` (`restore-service.ts`) and `stageMergeRestore` (`merge-restore-staging.ts`) write nothing live while the server runs — only inside the excluded `backups/` tree:
 1. The archive is validated in full again: a refused archive must never cost a restore point.
 2. The restore point — `backups/pre-restore-<timestamp>.vtbackup`, the complete current state with secrets and traces included, because it exists to lose nothing — is written inside the staging tree, verified by the same validator in place, and only then renamed to its final name.
-3. Retention keeps the newest `RESTORE_POINT_KEEP_COUNT` (3) restore points; the only files it deletes are files directly in `backups/` matching the restore-point pattern.
+3. Retention keeps the newest `RESTORE_POINT_KEEP_COUNT` (3) restore points; the only files it deletes are files directly in `backups/` matching the restore-point pattern, and never the one a live pending-restore marker names (RV-3: that file is the swap's rollback fallback).
 4. The marker `backups/pending-restore.json` is written last, under a `.tmp-` name and then renamed — a marker without a verified restore point would send the next start into a swap it could not roll back.
 
 A merge builds two more things before the restore point: the merged database (below), which becomes the marker's only staged item, and the list of media operations the next start applies.
@@ -1052,7 +1052,7 @@ One staging runs at a time — a second concurrent staging is a `409` `staging_i
 **5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first; the app closes and does not relaunch.
 A refused staging never exits — the server keeps serving so another archive can be picked.
 
-**6. The swap at the next start.** `applyPendingRestore` (`services/api/src/server/pending-restore.ts`) is step 7 of the boot (see [Entry Points](#entry-points)): awaited before any connection to the old database exists and before the staging sweep could delete the staged extraction.
+**6. The swap at the next start.** `applyPendingRestore` (`services/api/src/server/pending-restore.ts`) is step 7 of the boot (see [Entry Points](#entry-points)): awaited before any connection to the old database exists and before the staging sweep — which spares what a live marker names (RV-3) — runs after readiness.
 With no marker it is a no-op.
 - `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
 - Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
@@ -1063,6 +1063,8 @@ With no marker it is a no-op.
 - The journal in the marker records each completed move, but each item's state is derived from file existence, so a crash at any point leaves a state the next start brings to exactly one whole state — resumed forward, or rolled back.
 - On a failure the journal is replayed in reverse; where a rename back fails, the item is restored from the restore point.
   A clean rollback removes the marker, the staged extraction and the emptied replaced folder and records `rolled-back`; a rollback that fails for an item leaves the marker in place so the next start resumes, and records `failed`.
+- A start that finds the marker still live after the hook ran — the install stands between two whole states of a restore — refuses before the restore-point gate or any store opens and serves recovery mode with the reason and a retry (RV-3); the retry re-runs the start, the hook resumes under the journal reconciliation, and a start that reaches one whole state boots as usual.
+  The refused start reports the hook's outcome as its `pending-restore` event before the throw, so the recovery screen says the restore of this start did not go through — never that the data was untouched.
 
 The outcome is always written to `<dataDir>/backups/restore-result.json` (`services/api/src/server/restore-result.ts`) — `applied`, `rolled-back` or `failed`, with its reason — which `GET /api/backup/restore/status` and the recovery status serve; the hook never throws into the boot sequence.
 After a successful swap the `replaced-<timestamp>/` folder stays where it is.
