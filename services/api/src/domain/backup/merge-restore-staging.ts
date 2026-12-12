@@ -333,6 +333,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	}
 	const scopeRoot = join(validated.extractionDir, validated.rootPrefix);
 	const secretsIncluded = validated.preview.secretsIncluded;
+	const tracesIncluded = validated.preview.tracesIncluded;
 
 	// 2, buildable: the merge — into a copy of the CURRENT database; the
 	// live database is read at most (the consistent copy inside the engine).
@@ -356,6 +357,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			destinationPath: resultPath,
 			conflictPolicy: input.conflictPolicy,
 			secretsIncluded,
+			tracesIncluded,
 			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
 		});
 		return { planResult, resultPath };
@@ -514,7 +516,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		}
 
 		input.log(
-			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)})`,
+			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)})`,
 		);
 		return {
 			restartRequired: true,

@@ -78,6 +78,24 @@
  * and the insert's own per-row identity skips — ride the result per table
  * (`skippedEntities`, `skippedRows`) for the stager's log line.
  *
+ * Dependent rows (RV-8, wave 9 item 8): classification precedes the
+ * replacement, and an identical entity never arrives — so replacing a chat
+ * cascade-deletes its identical traces, its chat-owned threads and the
+ * review rounds bound to them, and under «keep both» those rows would stay
+ * attached only to the original. Before identical rows are excluded, an
+ * identical entity that hangs (through a family FOREIGN KEY) on a parent
+ * arriving by replacement or by fresh identity is PROMOTED to arrive for the
+ * apply only, transitively, and takes the normal path (same ids after a
+ * replacement, fresh ids with mapped references under «keep both», the
+ * existing skip verdicts when a reference cannot be resolved) — the passes
+ * live in merge-apply-dependents.ts. With traces omitted, the replaced
+ * chats' CURRENT traces whose owner rows survive are written back, and every
+ * removed dependent row that neither arrived again nor was written back is
+ * counted per table — a merge is a repair attempt: unresolved dependents are
+ * counted, never a reason to refuse (the owner's rule of 2026-12-12). The
+ * three counts ride the result (`promotedDependents`, `restoredTraceRows`,
+ * `lostDependentRows`).
+ *
  * Media plan: the engine knows which entities carry on-disk media
  * (`characters/` folders keyed by identity file, `personas/` folders keyed
  * by id) and returns a plan of arriving entities + relocated/copied flat
@@ -119,6 +137,7 @@ import {
 	type MergeKeyValue,
 } from "./merge-apply-statements.js";
 import { resolveArrivalDecisions } from "./merge-apply-skip-pass.js";
+import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, restoreReplacedTraces, type ClassifiedRootWork } from "./merge-apply-dependents.js";
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -149,6 +168,11 @@ export interface ApplyMergePoliciesInput {
 	 *  «take from backup» root update preserves the CURRENT secret values
 	 *  (a keys-off backup does not claim to carry the key). */
 	readonly secretsIncluded: boolean;
+	/** Whether the backup claims to carry the trace family (the manifest's
+	 *  flag; a legacy zip reports the may-contain direction, true). False →
+	 *  the traces-omitted keep runs: the replaced chats' current traces whose
+	 *  owner rows survive the replacement are written back (RV-8). */
+	readonly tracesIncluded: boolean;
 	/** Per flat-asset id, how the two sides' files compare. */
 	readonly assetFileFacts: Readonly<Record<string, AssetFileFact>>;
 }
@@ -198,6 +222,19 @@ export interface MergeApplyResult {
 	 *  exactly as they came (BR-8b's no-silent-skip rule) — counted per
 	 *  `<table>.<column>`. */
 	readonly skippedJsonDocuments: Readonly<Record<string, number>>;
+	/** Identical dependent entities promoted to arrive because they hang on a
+	 *  parent arriving by replacement or fresh identity, and that actually
+	 *  arrived (skip-decided ones count under `skippedEntities`) — per ROOT
+	 *  table (RV-8; see the module doc). */
+	readonly promotedDependents: Readonly<Record<string, number>>;
+	/** Current-install trace rows written back after a traces-omitted
+	 *  replacement — the resolvable local associations preserved (RV-8) —
+	 *  per table. */
+	readonly restoredTraceRows: Readonly<Record<string, number>>;
+	/** Rows of OTHER entities that a «take from backup» replacement removed
+	 *  and that neither arrived again nor were written back — per table, the
+	 *  replacement's named cost (RV-8's no-silent-loss rule). */
+	readonly lostDependentRows: Readonly<Record<string, number>>;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -227,8 +264,10 @@ function arrivalsFor(policy: MergeConflictPolicy): readonly ("new" | "conflict")
 interface RootWork {
 	readonly rule: RootEntityRule;
 	readonly keyColumns: readonly string[];
-	/** The arriving entities: classification + encoded key. */
-	readonly arrivals: readonly { readonly classification: "new" | "conflict"; readonly encodedKey: string }[];
+	/** The arriving entities: classification + encoded key. "promoted" marks
+	 *  an identical dependent entity the dependent plan (Phase A2) turned into
+	 *  an arrival — see the module doc and merge-apply-dependents.ts. */
+	readonly arrivals: readonly { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[];
 }
 
 // The statement builders this module's phases are written with — the key
@@ -267,25 +306,47 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 
 		// ── Phase A (read-only): classify every root's backup entities. The
 		// traces family participates through the same sets — a backup taken
-		// without traces carries no trace rows, so nothing arrives.
-		const roots: RootWork[] = [];
+		// without traces carries no trace rows, so nothing arrives. ALL THREE
+		// classifications are kept here: the dependent plan (A2) must see the
+		// identical entities before they are excluded, because some of them
+		// have to arrive after all.
+		const classifiedRoots: ClassifiedRootWork[] = [];
 		for (const rule of ROOT_ENTITIES) {
 			if (rule.class !== "content" && rule.class !== "traces") continue;
 			if (rule.root === "assets") continue;
 			const rootFacts = byTable.get(rule.root);
 			if (rootFacts === undefined) continue;
 			const sets = collectRootEntitySets(db, rule, byTable, input.secretsIncluded);
-			const wanted = new Set(arrivalsFor(input.conflictPolicy));
-			const arrivals = [];
+			const classified = [];
 			for (const encodedKey of sets.backupIds) {
 				const inCurrent = sets.currentIds.has(encodedKey);
 				const classification = !inCurrent ? ("new" as const) : sets.flaggedIds.has(encodedKey) ? ("conflict" as const) : ("identical" as const);
-				if (classification !== "identical" && wanted.has(classification)) {
-					arrivals.push({ classification, encodedKey });
+				classified.push({ classification, encodedKey });
+			}
+			classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
+		}
+
+		// ── Phase A2 (read-only, RV-8): the dependent plan — BEFORE identical
+		// rows are excluded. An identical entity hanging (through a family
+		// FOREIGN KEY) on a parent arriving by replacement («take from
+		// backup») or fresh identity («keep both») is promoted to arrive FOR
+		// THE APPLY ONLY, transitively; for «take from backup» the same
+		// simulation captures the rows the replacement will cascade-remove
+		// (the traces-omitted write-back's capture and the lost count).
+		const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots });
+		const roots: RootWork[] = classifiedRoots.map((work) => {
+			const wanted = new Set<string>(arrivalsFor(input.conflictPolicy));
+			const arrivals: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[] = [];
+			for (const item of work.classified) {
+				if (item.classification !== "identical" && wanted.has(item.classification)) {
+					arrivals.push({ classification: item.classification, encodedKey: item.encodedKey });
 				}
 			}
-			roots.push({ rule, keyColumns: [...sets.keyColumns], arrivals });
-		}
+			for (const encodedKey of dependentPlan.promotedByRoot.get(work.rule.root) ?? []) {
+				arrivals.push({ classification: "promoted", encodedKey });
+			}
+			return { rule: work.rule, keyColumns: work.keyColumns, arrivals };
+		});
 
 		// ── Phase B (writes): one transaction, deferred FKs — arriving rows
 		// may reference entities inserted later in the pass, and any missed
@@ -343,9 +404,12 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// fresh id. Content-addressed tables are skipped (see module doc).
 			// The ROOT table joins the walk only where its id may actually be
 			// re-id'd: a kept-both conflict (always), a new entity (cannot
-			// collide — nothing to seed); a «take from backup» conflict NEVER
-			// (its root id is updated in place, and a seeded map would insert a
-			// duplicate copy next to the updated row).
+			// collide — nothing to seed), a promoted identical dependent (RV-8 —
+			// its cascade-deleted rows are absent from main, so nothing seeds
+			// unless a row SURVIVED the replacement, in which case the fresh id
+			// is the copy's); a «take from backup» conflict NEVER (its root id
+			// is updated in place, and a seeded map would insert a duplicate
+			// copy next to the updated row).
 			for (const entity of entities) {
 				const work = entity.work;
 				const arrival = entity.arrival;
@@ -401,32 +465,17 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// the raw backup identity ids of its family rows. A skip candidate's
 			// FK value resolves through THIS index to the entity its target row
 			// belongs to — the entity whose own decision then decides the value.
-			// Raw ids on purpose: the id map only renames ARRIVING rows, so a
-			// mapped id is always an arriving row's id and the raw value finds
-			// the same owner either way — while a main-side row keeps its id
-			// untouched (only current content is never rewritten).
-			const owners = new Map<string, Map<string, number>>();
-			entities.forEach((entity, index) => {
-				const keyValues = decodeKey(entity.arrival.encodedKey);
-				for (const table of [entity.work.rule.root, ...entity.work.rule.owns]) {
-					const tableFacts = byTable.get(table);
-					if (tableFacts === undefined) continue;
-					const identity = identityColumns(tableFacts, entity.work.rule, entity.work.keyColumns);
-					if (identity.length !== 1) continue; // junction pks are never FK targets
-					const filter = table === entity.work.rule.root
-						? { sql: keyPredicate(entity.work.keyColumns, table), params: [...keyValues] }
-						: ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, table);
-					const rows = db
-						.query(`SELECT ${q(identity[0])} FROM ${q(BACKUP_SCHEMA)}.${q(table)} WHERE ${filter.sql}`)
-						.all(...filter.params) as Record<string, unknown>[];
-					let perTable = owners.get(table);
-					if (perTable === undefined) {
-						perTable = new Map();
-						owners.set(table, perTable);
-					}
-					for (const row of rows) perTable.set(String(row[identity[0]]), index);
-				}
-			});
+			// (Built by the ONE collector the dependent plan's promotion also
+			// uses — merge-apply-dependents.ts; raw ids on purpose: the id map
+			// only renames ARRIVING rows, so a mapped id is always an arriving
+			// row's id and the raw value finds the same owner either way — while
+			// a main-side row keeps its id untouched (only current content is
+			// never rewritten).)
+			const owners = collectArrivingOwnersIndex(
+				db,
+				entities.map((entity) => ({ rule: entity.work.rule, keyColumns: entity.work.keyColumns, encodedKey: entity.arrival.encodedKey })),
+				byTable,
+			);
 
 			// ── B2c. The skip decisions: an arriving entity whose family FOREIGN
 			// KEY points at a row that will not exist in the merged database
@@ -484,6 +533,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// skip-decided entities (B2c) never reach this loop; the per-row
 			// skips of the ones that do are counted per table — no silent skip.
 			const skippedRows: Record<string, number> = {};
+			const promotedDependents: Record<string, number> = {};
 			for (const [index, entity] of entities.entries()) {
 				if (decisions.get(index) !== "insert") continue;
 				const work = entity.work;
@@ -501,7 +551,8 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 						jsonSkips[key] = (jsonSkips[key] ?? 0) + count;
 					}
 				}
-				if (arrival.classification === "new") applied.inserted += 1;
+				if (arrival.classification === "promoted") promotedDependents[work.rule.root] = (promotedDependents[work.rule.root] ?? 0) + 1;
+				else if (arrival.classification === "new") applied.inserted += 1;
 				else if (input.conflictPolicy === "keep-both") applied.keptBoth += 1;
 				// (a take-backup conflict was counted at its update, above)
 
@@ -513,11 +564,25 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 						kind: mediaKind,
 						backupId,
 						appliedId: reidTo ?? backupId,
-						action: reidTo !== undefined ? "reid" : arrival.classification === "new" ? "insert" : "overwrite",
+						// A promoted identical media entity is not an overwrite (its
+						// parent is) — it arrives as its own insert/re-id copy.
+						action: reidTo !== undefined ? "reid" : arrival.classification === "conflict" ? "overwrite" : "insert",
 						displayName: readDisplayName(byTable.get(work.rule.root), db, work, keyValues),
 					});
 				}
 			}
+
+			// ── B5 (RV-8, still inside the transaction): the dependent rows'
+			// write-side companions. With traces omitted the replaced chats'
+			// current traces whose owner rows exist are written back (the
+			// capture rode the dependent plan); afterwards every removed
+			// dependent row that neither arrived again nor was written back is
+			// counted per table — the replacement's named cost, never a silent
+			// loss, never a refusal.
+			const restoredTraceRows = input.tracesIncluded
+				? {}
+				: restoreReplacedTraces(db, dependentPlan.removed.traceRows, byTable.get("prompt_traces")!, byTable);
+			const lostDependentRows = countLostDependentRows(db, dependentPlan.removed);
 
 			db.exec("COMMIT");
 			succeeded = true;
@@ -528,6 +593,9 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				skippedEntities,
 				skippedRows,
 				skippedJsonDocuments: jsonSkips,
+				promotedDependents,
+				restoredTraceRows,
+				lostDependentRows,
 			};
 		} catch (error) {
 			try {
@@ -568,11 +636,12 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 }
 
 /** One arriving entity of the flat write-phase list: its root rule and its
- *  classification + encoded key. The skip pass (merge-apply-skip-pass.ts)
- *  consumes this list by the same shape. */
+ *  classification + encoded key. "promoted" marks an identical dependent the
+ *  dependent plan turned into an arrival (RV-8). The skip pass
+ *  (merge-apply-skip-pass.ts) consumes this list by the same shape. */
 interface ArrivingEntity {
 	readonly work: RootWork;
-	readonly arrival: { readonly classification: "new" | "conflict"; readonly encodedKey: string };
+	readonly arrival: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string };
 }
 
 /** The arriving root row's display name, for the stager's directory-name

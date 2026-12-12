@@ -209,6 +209,7 @@ async function runMerge(
 		destinationPath: destination,
 		conflictPolicy: policy,
 		secretsIncluded,
+		tracesIncluded: true,
 		assetFileFacts,
 	});
 	const merged = new Database(destination, { readonly: true });
@@ -661,14 +662,15 @@ describe("merge engine — mutually dependent arrivals (RV-7)", () => {
 
 	async function runCyclesMerge(policy: MergeConflictPolicy, backupDbPath: string): Promise<{ result: MergeApplyResult; merged: Database }> {
 		const destination = join(cyclesRootA, `.tmp-merged-rv7-${policy}-${crypto.randomUUID()}.db`);
-		const result = await applyMergePolicies({
-			currentDbPath: cyclesDbPathA,
-			backupDbCopyPath: backupDbPath,
-			destinationPath: destination,
-			conflictPolicy: policy,
-			secretsIncluded: true,
-			assetFileFacts: {},
-		});
+	const result = await applyMergePolicies({
+		currentDbPath: cyclesDbPathA,
+		backupDbCopyPath: backupDbPath,
+		destinationPath: destination,
+		conflictPolicy: policy,
+		secretsIncluded: true,
+		tracesIncluded: true,
+		assetFileFacts: {},
+	});
 		const merged = new Database(destination, { readonly: true });
 		return { result, merged };
 	}
@@ -861,6 +863,7 @@ describe("merge engine — mutually dependent arrivals (RV-7)", () => {
 				destinationPath: destination,
 				conflictPolicy: "take-backup",
 				secretsIncluded: true,
+				tracesIncluded: true,
 				assetFileFacts: {},
 			});
 		} catch (error) {

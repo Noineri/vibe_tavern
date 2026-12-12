@@ -51,11 +51,14 @@ export type PendingVerdict = ArrivalVerdict | "pending";
 
 /** One arriving entity the pass decides, structurally: the engine's flat
  *  write-phase entry (its root rule + key columns, its classification +
- *  encoded key). Declared by shape here so the import graph stays one-way
- *  (the engine imports this pass; this pass never imports the engine). */
+ *  encoded key). "promoted" (RV-8) marks an identical dependent entity the
+ *  dependent plan turned into an arrival — it takes its skip verdict here
+ *  like any other arrival. Declared by shape here so the import graph stays
+ *  one-way (the engine imports this pass; this pass never imports the
+ *  engine). */
 export interface SkipPassEntity {
 	readonly work: { readonly rule: RootEntityRule; readonly keyColumns: readonly string[] };
-	readonly arrival: { readonly classification: "new" | "conflict"; readonly encodedKey: string };
+	readonly arrival: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string };
 }
 
 export interface ResolveArrivalDecisionsInput {

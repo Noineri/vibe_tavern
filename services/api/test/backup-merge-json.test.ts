@@ -365,6 +365,7 @@ async function runKeepBoth(): Promise<{ result: MergeApplyResult; merged: Databa
 		destinationPath: destination,
 		conflictPolicy: "keep-both",
 		secretsIncluded: true,
+		tracesIncluded: true,
 		assetFileFacts: ASSET_FACTS,
 	});
 	const merged = new Database(destination, { readonly: true });
@@ -537,6 +538,7 @@ describe("merge engine — JSON references under keep both", () => {
 			destinationPath: destination,
 			conflictPolicy: "take-backup",
 			secretsIncluded: true,
+			tracesIncluded: true,
 			assetFileFacts: ASSET_FACTS,
 		});
 		const merged = new Database(destination, { readonly: true });
