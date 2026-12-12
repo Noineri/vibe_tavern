@@ -58,7 +58,7 @@ describe("QuotaSummaryRows", () => {
     }
   });
 
-  it("renders OpenRouter limited/unlimited/unknown key states cleanly and distinguishes zero or overspend from unlimited", () => {
+  it("puts the account amount before a configured key cap and does not render a duplicate meter", () => {
     const limitedView = render(
       <QuotaSummaryRows
         snapshot={{
@@ -68,6 +68,7 @@ describe("QuotaSummaryRows", () => {
           capabilityVersion: 2,
           observedAt: "2026-12-08T12:00:00.000Z",
           windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "Key", usedPercent: 36, resetsAt: null }],
+          openRouterAccountBalance: { state: "fresh", availableUsd: "10.6343", observedAt: "2026-12-08T12:00:00.000Z" },
           openRouterKey: {
             spendLimit: { state: "limited", remainingUsd: "6.4", limitUsd: "10", reset: "daily" },
             freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
@@ -78,6 +79,11 @@ describe("QuotaSummaryRows", () => {
       />,
     );
     expect(limitedView.getByText("quota_openrouter_key_remaining")).toBeTruthy();
+    expect(limitedView.getByText("$10.6343")).toBeTruthy();
+    expect(limitedView.container.textContent?.indexOf("quota_openrouter_balance")).toBeLessThan(
+      limitedView.container.textContent!.indexOf("quota_openrouter_key_remaining"),
+    );
+    expect(limitedView.queryByText("Localized session")).toBeNull();
     expect(limitedView.getByText("$6.4")).toBeTruthy();
     expect(limitedView.getByText('quota_openrouter_key_cap:{"amount":"$10"} · quota_openrouter_reset_daily')).toBeTruthy();
     expect(limitedView.getByText("quota_openrouter_free_source_server")).toBeTruthy();
@@ -116,6 +122,7 @@ describe("QuotaSummaryRows", () => {
           capabilityVersion: 2,
           observedAt: "2026-12-08T12:00:00.000Z",
           windows: [],
+          openRouterAccountBalance: { state: "fresh", availableUsd: "0", observedAt: "2026-12-08T12:00:00.000Z" },
           openRouterKey: {
             spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
           },
@@ -125,8 +132,9 @@ describe("QuotaSummaryRows", () => {
         openRouterFreeAttempts={{ utcDay: "2026-12-09", sentCount: 7 }}
       />,
     );
-    expect(unlimitedView.getByText("quota_openrouter_key_unlimited")).toBeTruthy();
-    expect(unlimitedView.queryByText("$0")).toBeNull();
+    expect(unlimitedView.queryByText("quota_openrouter_key_unlimited")).toBeNull();
+    expect(unlimitedView.queryByText("quota_openrouter_key_remaining")).toBeNull();
+    expect(unlimitedView.getByText("$0")).toBeTruthy();
     expect(unlimitedView.getByText('quota_openrouter_free_local_value:{"sent":7}')).toBeTruthy();
     expect(unlimitedView.getByText('quota_openrouter_free_source_local:{"day":"2026-12-09"}')).toBeTruthy();
     expect(unlimitedView.queryByText("quota_no_data")).toBeNull();
@@ -151,11 +159,32 @@ describe("QuotaSummaryRows", () => {
         openRouterFreeAttempts={{ utcDay: "2026-12-09", sentCount: 99 }}
       />,
     );
-    expect(unknownView.getByText("quota_openrouter_key_unknown")).toBeTruthy();
+    expect(unknownView.queryByText("quota_openrouter_key_remaining")).toBeNull();
     expect(unknownView.getByText('quota_openrouter_key_cap:{"amount":"$25"} · quota_openrouter_reset_monthly')).toBeTruthy();
     // Authoritative server counter overrides fallback local count; never merges or displays fallback.
     expect(unknownView.getByText('quota_openrouter_free_server_value:{"used":65,"limit":50}')).toBeTruthy();
     expect(unknownView.queryByText('quota_openrouter_free_local_value:{"sent":99}')).toBeNull();
     unknownView.unmount();
+  });
+
+  it("distinguishes a stale tiny balance from an unavailable balance, without zero or a key cap placeholder", () => {
+    const base = { ...snapshot, capabilityId: "openrouter", windows: [] };
+    const stale = render(<QuotaSummaryRows
+      snapshot={{ ...base, openRouterAccountBalance: { state: "stale", availableUsd: "0.000000001", observedAt: snapshot.observedAt } }}
+      lastError="auth"
+      now={0}
+    />);
+    expect(stale.getByText("$0.000000001")).toBeTruthy();
+    expect(stale.getByText(/^quota_openrouter_balance_stale:/)).toBeTruthy();
+    expect(stale.getByText("quota_error_auth")).toBeTruthy();
+    stale.unmount();
+
+    const unavailable = render(<QuotaSummaryRows
+      snapshot={{ ...base, openRouterAccountBalance: { state: "unavailable" } }}
+      lastError={null}
+      now={0}
+    />);
+    expect(unavailable.getByText("quota_openrouter_balance_unavailable")).toBeTruthy();
+    expect(unavailable.queryByText("$0")).toBeNull();
   });
 });

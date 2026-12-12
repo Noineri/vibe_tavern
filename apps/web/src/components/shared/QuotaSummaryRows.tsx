@@ -1,7 +1,10 @@
 import type { OpenRouterLocalFreeAttempts } from "@vibe-tavern/api-contracts";
 import {
   OPENROUTER_KEY_LIMIT_STATE,
+  PROVIDER_BALANCE_KIND,
   PROVIDER_QUOTA_KIND,
+  PROVIDER_QUOTA_WINDOW_KIND,
+  type OpenRouterAccountBalance,
   type OpenRouterKeyQuota,
   type ProviderBalanceAmount,
   type ProviderQuotaErrorKind,
@@ -56,6 +59,27 @@ function formatOpenRouterResetLabel(reset: string | null, t: TFunc): string | nu
   return reset;
 }
 
+function OpenRouterBalanceRow({ balance }: { balance: OpenRouterAccountBalance }) {
+  const { t, locale } = useT();
+  return (
+    <div className="mb-2 text-[calc(var(--ui-fs)-2px)] leading-4">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+        <span className="text-t2">{t("quota_openrouter_balance")}</span>
+        <span className={cn("min-w-0 break-all tabular-nums", balance.state === "unavailable" ? "text-t3" : "font-medium text-t1")}>
+          {balance.state === "unavailable" ? t("quota_openrouter_balance_unavailable") : formatOpenRouterUsd(balance.availableUsd)}
+        </span>
+      </div>
+      {balance.state === "stale" && (
+        <div className="mt-0.5 text-[calc(var(--ui-fs)-4px)] leading-snug text-t4">
+          {t("quota_openrouter_balance_stale", {
+            checkedAt: new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }).format(new Date(balance.observedAt)),
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function OpenRouterQuotaRows({
   openRouterKey,
   openRouterFreeAttempts,
@@ -66,6 +90,7 @@ function OpenRouterQuotaRows({
   t: TFunc;
 }) {
   const spendLimit = openRouterKey?.spendLimit;
+  const hasRemaining = spendLimit?.state === OPENROUTER_KEY_LIMIT_STATE.limited && spendLimit.limitUsd !== null;
   const serverFree = openRouterKey?.freeModelDailyRequests;
 
   const limitDetail = spendLimit
@@ -85,29 +110,16 @@ function OpenRouterQuotaRows({
 
   return (
     <div className="space-y-1.5">
-      {spendLimit && (
+      {spendLimit?.limitUsd != null && (
         <div className="text-[calc(var(--ui-fs)-2px)] leading-4">
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="min-w-0 break-words text-t2">{t("quota_openrouter_key_remaining")}</span>
-            <span
-              className={cn(
-                "shrink-0 tabular-nums",
-                spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.limited
-                  ? isDepleted
-                    ? "font-medium text-danger-text"
-                    : "font-medium text-t1"
-                  : spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.unlimited
-                    ? "font-medium text-t2"
-                    : "text-t3",
-              )}
-            >
-              {spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.limited
-                ? formatOpenRouterUsd(spendLimit.remainingUsd)
-                : spendLimit.state === OPENROUTER_KEY_LIMIT_STATE.unlimited
-                  ? t("quota_openrouter_key_unlimited")
-                  : t("quota_openrouter_key_unknown")}
-            </span>
-          </div>
+          {hasRemaining && (
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+              <span className="min-w-0 break-words text-t2">{t("quota_openrouter_key_remaining")}</span>
+              <span className={cn("min-w-0 break-all font-medium tabular-nums", isDepleted ? "text-danger-text" : "text-t1")}>
+                {formatOpenRouterUsd(spendLimit.remainingUsd)}
+              </span>
+            </div>
+          )}
           {limitDetail && (
             <div className="mt-0.5 text-[calc(var(--ui-fs)-4px)] leading-snug text-t4 tabular-nums">
               {limitDetail}
@@ -161,12 +173,16 @@ export function QuotaSummaryRows({
 
   const rows = snapshot ? snapshotRows(snapshot) : null;
   const openRouterKey = snapshot?.kind === PROVIDER_QUOTA_KIND.windowed ? snapshot.openRouterKey : undefined;
-  const hasWindows = Boolean(rows && rows.windows.length > 0);
-  const hasOpenRouterSection = Boolean(openRouterKey || openRouterFreeAttempts);
+  const accountBalance = snapshot?.kind === PROVIDER_QUOTA_KIND.windowed ? snapshot.openRouterAccountBalance : undefined;
+  const windows = openRouterKey ? rows?.windows.filter((row) => row.kind !== PROVIDER_QUOTA_WINDOW_KIND.spendLimit) : rows?.windows;
+  const balances = accountBalance ? rows?.balances.filter((row) => row.kind !== PROVIDER_BALANCE_KIND.credits) : rows?.balances;
+  const hasWindows = Boolean(windows?.length);
+  const hasOpenRouterSection = Boolean(openRouterKey?.spendLimit.limitUsd || openRouterKey?.freeModelDailyRequests || openRouterFreeAttempts);
   const showWaitingForSnapshot = !rows && (!openRouterFreeAttempts || !lastError);
 
   return (
     <>
+      {accountBalance && <OpenRouterBalanceRow balance={accountBalance} />}
       {lastError && (
         <div className="mb-1.5 text-[calc(var(--ui-fs)-2px)] leading-4 text-danger-text">
           {t(lastError === "auth" ? "quota_error_auth" : "quota_error_poll")}
@@ -177,7 +193,7 @@ export function QuotaSummaryRows({
         <div className="py-1 text-[calc(var(--ui-fs)-2px)] leading-4 text-t3">{t("quota_no_data")}</div>
       )}
 
-      {rows?.windows.map((window) => {
+      {windows?.map((window) => {
         const state = quotaUsageState(window.usedPercent);
         const countdown = quotaCountdown(window.resetsAt, now);
         return (
@@ -211,7 +227,7 @@ export function QuotaSummaryRows({
       })}
 
       {hasOpenRouterSection && (
-        <div className={cn((hasWindows || showWaitingForSnapshot) && "mt-2 border-t border-border pt-1.5")}>
+        <div className={cn((hasWindows || showWaitingForSnapshot || accountBalance) && "mt-2 border-t border-border pt-1.5")}>
           <OpenRouterQuotaRows
             openRouterKey={openRouterKey}
             openRouterFreeAttempts={openRouterFreeAttempts}
@@ -220,9 +236,9 @@ export function QuotaSummaryRows({
         </div>
       )}
 
-      {rows && rows.balances.length > 0 && (
+      {balances && balances.length > 0 && (
         <div className={cn((hasWindows || hasOpenRouterSection) && "mt-2 border-t border-border pt-1.5")}>
-          {rows.balances.map((balance) => {
+          {balances.map((balance) => {
             const formatted = formatBalance(balance);
             return (
               <div key={balance.kind} className="mb-1 flex justify-between gap-2 text-[calc(var(--ui-fs)-2px)] leading-4 last:mb-0">

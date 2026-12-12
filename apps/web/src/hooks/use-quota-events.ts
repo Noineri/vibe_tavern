@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { toast } from "sonner";
 import {
   PROVIDER_QUOTA_EVENT_NAME,
+  PROVIDER_QUOTA_KIND,
   type ProviderQuotaLowRemainingEvent,
   type ProviderQuotaWindowResetEvent,
 } from "@vibe-tavern/domain";
@@ -73,11 +74,23 @@ export function useQuotaEvents(): void {
       }));
     };
 
+    const onAccountBalanceUpdated = (message: MessageEvent) => {
+      const event = parseEvent<{ providerProfileId: string }>(message);
+      if (typeof event?.providerProfileId !== "string") return;
+      const { entries, fetchQuota } = useQuotaStore.getState();
+      const config = entries[event.providerProfileId]?.config;
+      if (config?.kind === PROVIDER_QUOTA_KIND.windowed && config.displayEnabled) {
+        // Refresh the persisted projection, not the upstream provider.
+        void fetchQuota(event.providerProfileId);
+      }
+    };
+
     eventSource.addEventListener("open", onOpen);
     eventSource.addEventListener("error", onError);
     eventSource.addEventListener("ready", onReady as EventListener);
     eventSource.addEventListener(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, onLowRemaining as EventListener);
     eventSource.addEventListener(PROVIDER_QUOTA_EVENT_NAME.windowReset, onWindowReset as EventListener);
+    eventSource.addEventListener(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, onAccountBalanceUpdated as EventListener);
 
     return () => {
       eventSource.close();

@@ -9,11 +9,12 @@
  * Toast wording is deliberately NOT asserted — only the i18n key and the
  * interpolation values, so translating a string never breaks a test.
  */
-import { afterAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 
 import {
 	PROVIDER_QUOTA_EVENT_KIND,
 	PROVIDER_QUOTA_EVENT_NAME,
+	PROVIDER_QUOTA_KIND,
 	PROVIDER_QUOTA_WINDOW_KIND,
 	QUOTA_LOW_REMAINING_CROSSING,
 	QUOTA_RESET_DETECTION,
@@ -112,7 +113,7 @@ afterAll(() => {
 });
 
 describe("useQuotaEvents", () => {
-	it("opens ONE global stream and registers both quota event listeners", () => {
+	it("opens ONE global stream for quota notifications and account balance updates", () => {
 		const { unmount } = renderHook(() => useQuotaEvents());
 
 		expect(MockEventSource.instances).toHaveLength(1);
@@ -120,10 +121,31 @@ describe("useQuotaEvents", () => {
 		expect(source.url).toContain("/api/quota/events");
 		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.lowRemaining)).toBe(true);
 		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.windowReset)).toBe(true);
+		expect(source.listeners.has(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated)).toBe(true);
 
 		unmount();
 		expect(source.closed).toBe(true);
 		expect(useQuotaStore.getState().streamState).toBe("closed");
+	});
+
+	it("refreshes a loaded profile's local projection on a balance update without a toast", () => {
+		const store = useQuotaStore.getState();
+		const fetchLocal = spyOn(store, "fetchQuota").mockResolvedValue();
+		try {
+			useQuotaStore.setState({ entries: { [PROFILE]: {
+				status: "success", capability: null, snapshot: null, lastError: null, loadError: null, updatedAt: null,
+				config: { kind: PROVIDER_QUOTA_KIND.windowed, displayEnabled: true, lowQuotaEnabled: false, lowQuotaRemainingPercent: 10, resetNotifyEnabled: false, pollIntervalMinutes: 5 },
+			} } });
+			renderHook(() => useQuotaEvents());
+			const source = MockEventSource.instances[0]!;
+			source.emit(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: "unloaded" });
+			source.emit(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: PROFILE });
+			expect(fetchLocal.mock.calls).toEqual([[PROFILE]]);
+			expect(toastCalls).toEqual([]);
+		} finally {
+			fetchLocal.mockRestore();
+			useQuotaStore.setState({ fetchQuota: store.fetchQuota });
+		}
 	});
 
 	it("tracks the stream lifecycle: connecting → open → error", () => {
