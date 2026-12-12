@@ -113,9 +113,9 @@ describe("quota resync on provider profile lifecycle", () => {
 		jest.useRealTimers();
 	});
 
-	/** Let the event handler's awaits run — the bus is fire-and-forget. */
+	/** Drain the fire-and-forget lifecycle handler and both observation writes. */
 	async function settle(): Promise<void> {
-		for (let i = 0; i < 30; i++) await Promise.resolve();
+		for (let i = 0; i < 80; i++) await Promise.resolve();
 	}
 
 	test("a cosmetic rename keeps the snapshot and the notification history", async () => {
@@ -245,7 +245,7 @@ describe("quota resync on provider profile lifecycle", () => {
 		return orProfile.id;
 	}
 
-	test("OpenRouter regular key polls only /key, preserves transitions, and never leaks keyRevision to HTTP", async () => {
+	test("an OpenRouter credits refusal preserves key transitions and never leaks keyRevision to HTTP", async () => {
 		jest.setSystemTime(Date.parse("2026-12-08T10:00:00.000Z"));
 		const orProfileId = await setupIsolatedOpenRouterProfile("OpenRouter", "sk-or-v1-first");
 
@@ -280,7 +280,7 @@ describe("quota resync on provider profile lifecycle", () => {
 			jest.advanceTimersByTime(0);
 			await settle();
 
-			expect(seenUrls).toEqual(["https://openrouter.ai/api/v1/key"]);
+			expect(seenUrls.toSorted()).toEqual(["https://openrouter.ai/api/v1/credits", "https://openrouter.ai/api/v1/key"]);
 
 			const stored = await quota.getSnapshot(orProfileId);
 			const storedProfile = await providers.getById(orProfileId);
@@ -292,6 +292,7 @@ describe("quota resync on provider profile lifecycle", () => {
 				capabilityVersion: 2,
 				observedAt: "2026-12-08T10:00:00.000Z",
 				windows: [{ kind: PROVIDER_QUOTA_WINDOW_KIND.spendLimit, label: "sk-or-v1-fir...rst", usedPercent: 90, resetsAt: null }],
+				openRouterAccountBalance: { state: "unavailable" },
 				openRouterKey: {
 					spendLimit: { state: "limited", remainingUsd: "5", limitUsd: "50", reset: "monthly" },
 					freeModelDailyRequests: { limit: 50, used: 12, remaining: 38 },
@@ -318,6 +319,8 @@ describe("quota resync on provider profile lifecycle", () => {
 
 		let clock = Date.parse("2026-12-08T10:00:00.000Z");
 		let releaseFirstPoll!: () => void;
+		let releaseAlphaCredits!: () => void;
+		const alphaCredits = new Promise<void>((resolve) => { releaseAlphaCredits = resolve; });
 		let parkFirstPoll = true;
 		const seenAuth: string[] = [];
 
@@ -325,10 +328,16 @@ describe("quota resync on provider profile lifecycle", () => {
 			quota,
 			profiles: profileService,
 			events,
-			resolveFetch: async () => testFetch(async (_input, init) => {
+			resolveFetch: async () => testFetch(async (input, init) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 				const headers = new Headers(init?.headers);
 				const auth = headers.get("Authorization") ?? "";
 				seenAuth.push(auth);
+				if (url.endsWith("/credits")) {
+					expect(init?.redirect).toBe("error");
+					if (auth.includes("alpha")) await alphaCredits;
+					return Response.json({ data: { total_credits: auth.includes("alpha") ? 999 : 12, total_usage: 2 } });
+				}
 				if (auth.includes("alpha") && parkFirstPoll) {
 					parkFirstPoll = false;
 					await new Promise<void>((resolve) => { releaseFirstPoll = resolve; });
@@ -358,13 +367,14 @@ describe("quota resync on provider profile lifecycle", () => {
 			await orService.start();
 			jest.advanceTimersByTime(0);
 			await settle();
-			expect(seenAuth).toEqual(["Bearer sk-or-v1-alpha"]);
+			expect(seenAuth).toEqual(["Bearer sk-or-v1-alpha", "Bearer sk-or-v1-alpha"]);
 
 			// Rotate the API key while the first poll for `alpha` is still in flight.
 			clock += 1_000;
 			await profileService.updateProviderProfile(orProfileId, { apiKey: "sk-or-v1-beta" });
 			await settle();
-			// Resolve the superseded `alpha` response AFTER `beta` already rotated the profile.
+			// Resolve the superseded key response AFTER the profile rotates. Hold
+			// its balance until the new credential has a persisted result.
 			releaseFirstPoll();
 			await settle();
 			expect(await quota.getSnapshot(orProfileId)).toBeNull();
@@ -375,12 +385,16 @@ describe("quota resync on provider profile lifecycle", () => {
 			const storedBeta = await quota.getSnapshot(orProfileId);
 			const betaRow = await providers.getById(orProfileId);
 			expect(storedBeta?.snapshot).toMatchObject({
-				openRouterKey: {
+				openRouterAccountBalance: { state: "fresh", availableUsd: "10" },
+					openRouterKey: {
 					spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
 					freeModelDailyRequests: { limit: 1000, used: 1004, remaining: 0 },
 				},
 			});
 			expect(storedBeta?.transitionState?.keyRevision).toBe(betaRow?.keyRevision);
+			releaseAlphaCredits();
+			await settle();
+			expect((await quota.getSnapshot(orProfileId))?.snapshot).toEqual(storedBeta!.snapshot);
 
 			// Unrelated OpenRouter preference edit keeps keyRevision, snapshot, and latches intact.
 			clock += 1_000;
@@ -411,6 +425,7 @@ describe("quota resync on provider profile lifecycle", () => {
 			expect(await quota.getSnapshot(orProfileId)).toBeNull();
 			expect(await quota.listEvents(orProfileId)).toHaveLength(0);
 		} finally {
+			releaseAlphaCredits();
 			orService.stop();
 		}
 	});
