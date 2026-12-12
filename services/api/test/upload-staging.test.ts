@@ -38,6 +38,7 @@ import {
 } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/pending-restore-marker-live.js";
 import { isExcludedDataDirPath } from "../src/domain/backup/backup-service.js";
+import { STAGING_SPACE_MARGIN_BYTES } from "../src/domain/backup/storage-errors.js";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -527,5 +528,58 @@ describe("data-safety envelope", () => {
 		const uploadId = crypto.randomUUID();
 		expect(isExcludedDataDirPath(`backups/staging/${uploadId}/${STAGED_ARCHIVE_NAME}`)).toBe(true);
 		expect(isExcludedDataDirPath("backups/staging")).toBe(true);
+	});
+});
+
+// RV-5b (wave 9 item 5, second half): the upload's own storage boundary. The
+// numbers are the tests' to inject — the probe seam answers "not enough",
+// the write seam throws the system's no-space error at the real append
+// boundary, and the REAL module function above the seams is what runs.
+describe("appendStagedUploadChunk — the storage boundary (RV-5b)", () => {
+	it("asks the volume for the chunk's room before the write; not enough is the named refusal, nothing written", async () => {
+		const dataDir = await makeDataDir();
+		const started = await startStagedUpload(dataDir);
+		const chunk = makeChunkBytes(201, 64);
+		let writes = 0;
+		const caught = await caughtRejection(() =>
+			appendStagedUploadChunk(dataDir, started.uploadId, 0, chunk, {
+				statFree: async () => 0,
+				write: async () => {
+					writes += 1;
+				},
+			}),
+		);
+		const error = expectDomainError(caught);
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.requiredBytes).toBe(chunk.byteLength + STAGING_SPACE_MARGIN_BYTES);
+		expect(error.details?.freeBytes).toBe(0);
+		// The refusal fired BEFORE the append — the write seam was never called.
+		expect(writes).toBe(0);
+		expect(
+			await stat(join(backupStagingRoot(dataDir), started.uploadId, STAGED_ARCHIVE_NAME)).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+	});
+
+	it("a no-space failure of the write itself is the named storage error carrying the system code", async () => {
+		const dataDir = await makeDataDir();
+		const started = await startStagedUpload(dataDir);
+		const caught = await caughtRejection(() =>
+			appendStagedUploadChunk(dataDir, started.uploadId, 0, makeChunkBytes(202, 64), {
+				// No statFree override: the real probe answers this machine's
+				// volume, the chunk fits, and the WRITE is what fails — the
+				// system's own ENOSPC, thrown at the append boundary.
+				write: async () => {
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				},
+			}),
+		);
+		const error = expectDomainError(caught);
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.code).toBe("ENOSPC");
 	});
 });

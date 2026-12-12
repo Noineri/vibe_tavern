@@ -31,6 +31,7 @@ import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes } from "../src/api/routes/backup.js";
 import { createApp } from "../src/server/app-factory.js";
 import { MAX_UPLOAD_CHUNK_BYTES } from "../src/domain/backup/upload-staging.js";
+import { STAGING_SPACE_MARGIN_BYTES } from "../src/domain/backup/storage-errors.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
 
@@ -290,6 +291,37 @@ describe("POST /api/backup/upload/:id/chunk", () => {
 		expect(payload.error.kind).toBe("NotFound");
 		expect(payload.error.resource).toBe("Backup upload");
 		expect(payload.error.details?.reason).toBe("unknown_upload");
+	});
+
+	// RV-5b (wave 9 item 5, second half): the chunk append asks the volume
+	// for its room before the write; not enough is the named refusal at the
+	// wire — never a raw 500, never an offset lie.
+	it("a chunk on a volume without room is the named Storage refusal (507) — nothing staged", async () => {
+		const refusingAdapter = new BackupAdapter({ stores, dataDir, statFree: async () => 0 });
+		const refusingApp = new Hono()
+			.onError((error, c) => {
+				if (isDomainError(error)) {
+					return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+				}
+				return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+			})
+			.route("/", createBackupRoutes(refusingAdapter));
+		const startRes = await refusingApp.request("/api/backup/upload", { method: "POST" });
+		expect(startRes.status).toBe(200);
+		const { uploadId } = (await startRes.json()) as { uploadId: string };
+		const bytes = makeChunkBytes(71, 64);
+
+		const res = await refusingApp.request(`/api/backup/upload/${uploadId}/chunk?index=0&offset=0`, {
+			method: "POST",
+			body: bytes,
+		});
+		expect(res.status).toBe(507);
+		const payload = await errorEnvelope(res);
+		expect(payload.error.kind).toBe("Storage");
+		expect(payload.error.details?.reason).toBe("insufficient_space");
+		expect(payload.error.details?.requiredBytes).toBe(bytes.byteLength + STAGING_SPACE_MARGIN_BYTES);
+		expect(payload.error.details?.freeBytes).toBe(0);
+		expect(await exists(archiveOf(uploadId))).toBe(false);
 	});
 });
 

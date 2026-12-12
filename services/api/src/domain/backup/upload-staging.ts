@@ -40,7 +40,14 @@
  * Named rejections carry a stable `reason` in `details` (BR-10's i18n key):
  * `invalid_upload_id`, `invalid_offset`, `empty_chunk`, `chunk_too_large`,
  * `invalid_declared_size`, `invalid_checksum`, `unknown_upload`,
- * `offset_mismatch`, `size_mismatch`, `checksum_mismatch`.
+ * `offset_mismatch`, `size_mismatch`, `checksum_mismatch`. RV-5b adds the
+ * STORAGE family, a different KIND (`Storage` → 507 — the volume failed,
+ * never the request and never a 500): `insufficient_space` — the volume
+ * cannot hold the chunk (the per-append room ask, or a write that failed
+ * with a no-space code); `storage_failure` — the volume failed otherwise.
+ * The ONE classifier and the ONE probe live in storage-errors.ts; the
+ * append's write is injectable so a test throws the system's no-space error
+ * at the real boundary without filling a disk.
  *
  * The verification hash is computed ONCE at completion, streaming the
  * assembled file in bounded slices: no per-chunk hash state has to persist
@@ -54,6 +61,7 @@
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError, conflict, unprocessable, validation } from "../../shared/errors.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -161,19 +169,45 @@ export interface StagedUploadProgress {
 	readonly stagedBytes: number;
 }
 
+/** The append write's shape — the real boundary the default below owns and a
+ *  test's no-space error rides (RV-5b). */
+export type UploadChunkWrite = (archivePath: string, data: Uint8Array) => Promise<void>;
+
+/** RV-5b's test seams for one append: the write (defaults to the real
+ *  append) and the free-space probe (defaults to the ONE real probe). */
+export interface AppendUploadChunkIo {
+	readonly write?: UploadChunkWrite;
+	readonly statFree?: StatFreeBytes;
+}
+
+/** The real append: opened in append mode, one write, always closed. */
+const appendChunkBytes: UploadChunkWrite = async (archivePath, data) => {
+	const handle = await open(archivePath, "a");
+	try {
+		await handle.writeFile(data);
+	} finally {
+		await handle.close();
+	}
+};
+
 /**
  * Append one chunk at the declared offset. The offset is accepted only when
  * it equals the staged file's current size; a mismatch is a Conflict that
  * CARRIES the current size — the client resumes from there (a retry of an
  * already-received chunk is the normal recovery path, not an error to
  * escalate). Every gate runs before the append: id shape, offset shape,
- * non-empty payload, per-chunk ceiling, then the offset-equality check.
+ * non-empty payload, per-chunk ceiling, then the offset-equality check —
+ * and (RV-5b) the volume is asked for the chunk's room plus the margin
+ * BEFORE the write: not enough is the named `insufficient_space` refusal,
+ * and a write that fails with a volume code (the disk filled mid-chunk)
+ * leaves as the named storage refusal, never a raw error.
  */
 export async function appendStagedUploadChunk(
 	dataDir: string,
 	uploadId: string,
 	offset: number,
 	data: Uint8Array,
+	io: AppendUploadChunkIo = {},
 ): Promise<StagedUploadProgress> {
 	assertUploadId(uploadId);
 	if (!Number.isSafeInteger(offset) || offset < 0) {
@@ -190,7 +224,8 @@ export async function appendStagedUploadChunk(
 		});
 	}
 	const archivePath = stagedUploadArchivePath(dataDir, uploadId);
-	const dirStat = await stat(stagedUploadDir(dataDir, uploadId)).catch(() => null);
+	const stagingDir = stagedUploadDir(dataDir, uploadId);
+	const dirStat = await stat(stagingDir).catch(() => null);
 	if (dirStat === null || !dirStat.isDirectory()) throw unknownUpload();
 	const archiveStat = await stat(archivePath).catch(() => null);
 	const currentSize = archiveStat !== null && archiveStat.isFile() ? archiveStat.size : 0;
@@ -201,13 +236,15 @@ export async function appendStagedUploadChunk(
 			currentSize,
 		});
 	}
+	// RV-5b: room before the write — a full disk answers the named refusal
+	// while the staged file still ends exactly where it did.
+	await assertStagingRoom({ path: stagingDir, requiredBytes: data.byteLength + STAGING_SPACE_MARGIN_BYTES, statFree: io.statFree });
 	// Append mode: the offset check above IS the position guarantee (offset
 	// equals the file's current size), so the bytes land exactly there.
-	const handle = await open(archivePath, "a");
 	try {
-		await handle.writeFile(data);
-	} finally {
-		await handle.close();
+		await (io.write ?? appendChunkBytes)(archivePath, data);
+	} catch (error) {
+		throw storageErrorOrOriginal(error, archivePath);
 	}
 	return { stagedBytes: currentSize + data.byteLength };
 }
@@ -258,7 +295,17 @@ export async function completeStagedUpload(
 			declaredSize: expectedSize,
 		});
 	}
-	const actualSha256 = await sha256OfFile(archivePath);
+	let actualSha256: string;
+	try {
+		actualSha256 = await sha256OfFile(archivePath);
+	} catch (error) {
+		// RV-5b: the verification read failing at the volume (an I/O error, a
+		// refused permission) is the named storage refusal — never a raw 500.
+		// The staged upload is left for the sweep: the mismatch removals
+		// below are for VERIFIED-wrong bytes, not for a volume that would not
+		// let us read them.
+		throw storageErrorOrOriginal(error, archivePath);
+	}
 	if (actualSha256 !== expectedSha256) {
 		await removeStagedDir(stagingDir);
 		throw unprocessable("Staged upload SHA-256 does not match the declared checksum.", {

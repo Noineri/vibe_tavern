@@ -1176,3 +1176,85 @@ describe("the migration journal of the staged snapshot (BR-6b/C)", () => {
 		expect(await readdir(refusalStaged.uploadDir)).toEqual([STAGED_ARCHIVE_NAME]);
 	});
 });
+
+// RV-5b (wave 9 item 5, second half): the validator's storage boundary. The
+// extraction catch must tell a volume failure apart from a malformed archive
+// (a full disk is never corrupt_archive), and the extraction itself asks the
+// volume for the archive's declared room before the first entry is written.
+// The numbers are the tests' to inject: the probe seam answers "not enough",
+// the extractor seam throws the system's no-space error at the real
+// boundary, and the REAL validator above the seams is what runs.
+describe("the validator's storage boundary (RV-5b)", () => {
+	it("a no-space failure during extraction is the named storage refusal — never corrupt_archive", async () => {
+		const staged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] }) }));
+		let caught: unknown = null;
+		try {
+			await validateStagedBackup({
+				archivePath: staged.archivePath,
+				stagingRoot,
+				dataDir,
+				readRunningMigrationJournal,
+				extract: async () => {
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(DomainError);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.code).toBe("ENOSPC");
+		// The refusal's cleanup still holds: nothing of the archive lingers.
+		expect(await exists(staged.extractedDir)).toBe(false);
+		expect(await exists(staged.archivePath)).toBe(true);
+	});
+
+	it("a volume without room refuses BEFORE the first entry is written — the extractor is never called", async () => {
+		const staged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] }) }));
+		let extractCalls = 0;
+		let caught: unknown = null;
+		try {
+			await validateStagedBackup({
+				archivePath: staged.archivePath,
+				stagingRoot,
+				dataDir,
+				readRunningMigrationJournal,
+				statFree: async () => 0,
+				extract: async () => {
+					extractCalls += 1;
+					return await extractArchive(staged.archivePath, staged.extractedDir);
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(DomainError);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.requiredBytes).toBeGreaterThan(0);
+		expect(error.details?.freeBytes).toBe(0);
+		// The ask ran before the extraction — the archive's own bytes were
+		// never written, and the staged upload itself is untouched (BR-4's,
+		// never this module's to delete).
+		expect(extractCalls).toBe(0);
+		expect(await exists(staged.extractedDir)).toBe(false);
+		expect(await exists(staged.archivePath)).toBe(true);
+	});
+
+	it("the room ask names the archive's declared bytes plus the margin — an archive that fits is not refused", async () => {
+		// The positive control: the same green archive with the real probe
+		// (this machine's volume) validates exactly as without the ask.
+		const staged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] }) }));
+		const result = await validateStagedBackup({
+			archivePath: staged.archivePath,
+			stagingRoot,
+			dataDir,
+			readRunningMigrationJournal,
+		});
+		expectSeededCounts(result.preview.entityCounts);
+		expect(await exists(staged.extractedDir)).toBe(true);
+	});
+});

@@ -6,6 +6,7 @@ export type DomainErrorKind =
   | "Provider"
   | "Cancelled"
   | "Unauthorized"
+  | "Storage"
   | "Internal";
 
 export interface DomainErrorPayload {
@@ -78,7 +79,10 @@ export function isDomainError(value: unknown): value is DomainError {
 }
 
 /** The ONE kind→status table — `as const` so the status union is DERIVED from
- *  it, never hand-kept beside it (SU-12/A2: a hand-kept list omitted 499). */
+ *  it, never hand-kept beside it (SU-12/A2: a hand-kept list omitted 499).
+ *  `Storage` → 507 (RFC 4918's Insufficient Storage): the request was fine
+ *  and the archive was fine — the volume could not hold the work (RV-5b; the
+ *  classifier lives in domain/backup/storage-errors.ts). */
 const STATUS_BY_KIND = {
   NotFound: 404,
   Validation: 400,
@@ -87,6 +91,7 @@ const STATUS_BY_KIND = {
   Provider: 502,
   Cancelled: 499,
   Unauthorized: 401,
+  Storage: 507,
   Internal: 500,
 } as const;
 

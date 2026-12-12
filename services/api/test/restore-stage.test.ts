@@ -268,11 +268,12 @@ async function stageIncomingBackup(fixture: RestoreStageFixture): Promise<string
 }
 
 /** Run the staging under test with the fixture's seams; the overrides let a
- *  test inject its own clock or journal reader for a failure-side pin. */
+ *  test inject its own clock, journal reader, volume probe or restore-point
+ *  writer for a failure-side pin. */
 async function runStage(
 	fixture: RestoreStageFixture,
 	uploadId: string,
-	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal">> = {},
+	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal" | "statFree" | "writeArchive">> = {},
 ): Promise<StagedReplaceRestore> {
 	return stageReplaceRestore({
 		uploadId,
@@ -282,6 +283,8 @@ async function runStage(
 		vtVersion: VT_VERSION,
 		readRunningMigrationJournal: overrides.readRunningMigrationJournal ?? fixture.readRunningMigrationJournal,
 		now: overrides.now,
+		statFree: overrides.statFree,
+		writeArchive: overrides.writeArchive,
 		log: () => {},
 	});
 }
@@ -375,7 +378,7 @@ async function stagingChildCount(fixture: RestoreStageFixture): Promise<number> 
 async function runHealthyStage(
 	fixture: RestoreStageFixture,
 	archiveName: string,
-	overrides: Partial<Pick<StageHealthyArchiveRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "dbPath">> = {},
+	overrides: Partial<Pick<StageHealthyArchiveRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "dbPath" | "statFree" | "writeArchive">> = {},
 ): Promise<StagedHealthyArchiveRestore> {
 	return stageHealthyArchiveRestore({
 		archiveName,
@@ -387,6 +390,8 @@ async function runHealthyStage(
 		now: overrides.now,
 		link: overrides.link,
 		rm: overrides.rm,
+		statFree: overrides.statFree,
+		writeArchive: overrides.writeArchive,
 		log: overrides.log ?? (() => {}),
 	});
 }
@@ -637,6 +642,68 @@ describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
 		expect(await restorePointNames(fixture)).toEqual([]);
 		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
 		expect((await readdir(fixture.backupsDir)).sort()).toEqual(["pre-existing.txt", "staging"]);
+		expect((await readdir(fixture.stagingRoot)).sort()).toEqual([uploadId]);
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	// RV-5b (wave 9 item 5, second half): the staging's storage boundary. The
+	// numbers are the tests' to inject — the probe seam answers "not enough",
+	// the restore-point writer seam throws the system's no-space error at the
+	// real boundary, and the REAL staging above the seams is what runs.
+	it("a volume without room for the extraction refuses with the named storage error before anything is written (RV-5b)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const before = await fixture.liveFileHashes();
+
+		let refusal: unknown = null;
+		try {
+			await runStage(fixture, uploadId, { statFree: async () => 0 });
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		const error = refusal as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.requiredBytes).toBeGreaterThan(0);
+		expect(error.details?.freeBytes).toBe(0);
+		// Nothing was written: the archive was never extracted, no restore
+		// point, no marker — and nothing live was touched.
+		expect(await exists(join(fixture.stagingRoot, uploadId, "extracted"))).toBe(false);
+		expect(await restorePointNames(fixture)).toEqual([]);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	it("a no-space failure during the restore-point write propagates as the named storage error — no marker, no leftovers (RV-5b)", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const before = await fixture.liveFileHashes();
+
+		let refusal: unknown = null;
+		try {
+			await runStage(fixture, uploadId, {
+				writeArchive: async (archive) => {
+					// The write refuses before a byte is consumed — the stream is
+					// cancelled exactly like the real writer's error path (the
+					// pump's documented cancel cleanup releases the temp snapshot).
+					await archive.cancel();
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				},
+			});
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		const error = refusal as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.code).toBe("ENOSPC");
+		// The replace staging refuses where every restore-point failure
+		// refuses — after validation, before the marker — and leaves nothing
+		// of the attempt behind.
+		expect(await restorePointNames(fixture)).toEqual([]);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
 		expect((await readdir(fixture.stagingRoot)).sort()).toEqual([uploadId]);
 		expect(await fixture.liveFileHashes()).toEqual(before);
 	});
@@ -1295,6 +1362,43 @@ describe("stageHealthyArchiveRestore — the healthy listed restore (RV-4)", () 
 		expect(await readFile(join(fixture.backupsDir, occupied), "utf-8")).toBe("seeded collision");
 		expect((await readdir(fixture.stagingRoot)).length).toBe(1);
 	});
+
+	// RV-5b: the failure that surfaces from the restore-point write is the
+	// NAMED storage error — and the owner's rule of 2026-12-12 bounds it
+	// exactly like every other restore-point failure: the restore goes on
+	// without one, the marker takes the recovery form, and the log names the
+	// system code.
+	it("a no-space failure while the restore point writes is the named storage error — the restore still goes on without one (RV-5b)", async () => {
+		const fixture = await makeFixture();
+		const before = await fixture.liveFileHashes();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const lines: string[] = [];
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME, {
+			writeArchive: async (archive) => {
+				// The write refuses before a byte is consumed — the stream is
+				// cancelled exactly like the real writer's error path (the
+				// pump's documented cancel cleanup releases the temp snapshot).
+				await archive.cancel();
+				throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+			},
+			log: (message) => lines.push(message),
+		});
+
+		expect(outcome.restorePointName).toBeNull();
+		const marker = await readMarker(fixture);
+		expect(marker.origin).toBe("recovery");
+		expect(marker.restorePoint).toBeNull();
+		expect(marker.sourceArchive).toBe(ARCHIVE_NAME);
+		// The failure is logged with its system code named — never in silence.
+		expect(lines.join("\n")).toContain("ENOSPC");
+		expect(await restorePointNames(fixture)).toEqual([]);
+		// The verify directory is gone: staging holds exactly the staged
+		// upload this call created.
+		expect((await readdir(fixture.stagingRoot)).length).toBe(1);
+		// Nothing live was touched.
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	// SU-12/A1's contract, at the healthy staging's own marker write: the
 	// staging directory THIS call created (the link or copy, the extraction)

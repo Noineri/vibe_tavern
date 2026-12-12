@@ -82,6 +82,46 @@ export async function extractArchive(archivePath: string, destDir: string): Prom
 	throw new ArchiveExtractError(`Unsupported archive format: ${archivePath}`);
 }
 
+/**
+ * The total uncompressed size the archive's OWN records declare — every
+ * file entry's `uncompressedSize` from the central directory, the same
+ * records (and the ONE reader) extraction is driven by, answered WITHOUT
+ * extracting (RV-5b: the staging's room ask sums this before the first
+ * entry is written). Answers null when it cannot know without extracting —
+ * a non-zip (`.tar.gz` streams its headers; the total is not knowable up
+ * front), an unreadable file, or a malformed archive. Null is the caller's
+ * signal to skip the room ask: extraction then proceeds as before, and its
+ * failures are classified downstream. This is never a second zip reader —
+ * it is `readZipDirectory` answering a question the extractor already reads.
+ */
+export async function declaredUncompressedSize(archivePath: string): Promise<number | null> {
+	const lower = archivePath.toLowerCase();
+	if (!lower.endsWith(".zip") && !lower.endsWith(".vtbackup")) return null;
+	let handle: FileHandle;
+	try {
+		handle = await open(archivePath, "r");
+	} catch {
+		return null;
+	}
+	try {
+		const { entries } = await readZipDirectory(handle, (await handle.stat()).size);
+		let total = 0;
+		for (const entry of entries) {
+			// Directory entries carry no data — the extractor's own shape rule
+			// (a name ending in a separator) is what says so.
+			if (entry.name.endsWith("/") || entry.name.endsWith("\\")) continue;
+			total += entry.uncompressedSize;
+		}
+		return total;
+	} catch {
+		// A malformed or unreadable archive answers null: the room ask is
+		// advisory, and the archive's fault stays extraction's to name.
+		return null;
+	} finally {
+		await handle.close();
+	}
+}
+
 // ─── Path safety ────────────────────────────────────────────────────────────
 
 /**

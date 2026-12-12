@@ -22,7 +22,7 @@
  * (backup-validator.test.ts) with fork headers on both sides.
  */
 import { describe, it, expect, beforeAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -212,6 +212,18 @@ beforeAll(async () => {
 });
 
 describe("POST /api/backup/upload/validate — green path", () => {
+	/**
+	 * SU-12/A3's measured class, at these two green-path cases: each creates
+	 * a FULL backup through the route, extracts it, and validates it IN
+	 * FULL — the BR-7 merge analysis included (real migrations plus the two
+	 * storage passes over a copy). Measured 1.3 s idle, 3.9 s under a
+	 * parallel load; crossing bun's 5 s per-test default is load timing,
+	 * not a hang (measured while the RV-5b pins landed beside them). The
+	 * explicit generous timeout is the same remedy restore-stage.test.ts
+	 * applies — no assertion changes.
+	 */
+	const SLOW_TEST_TIMEOUT_MS = 30_000;
+
 	it("validates a staged manifest archive and returns exactly the preview, no staging facts", async () => {
 		const archiveBytes = await createBackupBytes();
 		const uploadId = await stageThroughRoutes(archiveBytes);
@@ -246,7 +258,7 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		expect(merge.characters).toEqual({ new: 0, identical: 0, conflict: 0 });
 		const dropped = preview.droppedEntries as ReadonlyArray<{ path: string; reason: string }>;
 		expect(dropped.map((entry) => entry.path)).toContain("manifest.json");
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("validates a staged legacy data-dir zip: unknown version and date, may-contain flags", async () => {
 		// Real snapshot bytes: create → extract, then repack as a bare legacy
@@ -276,7 +288,7 @@ describe("POST /api/backup/upload/validate — green path", () => {
 		expect(merge.provider_profiles).toEqual({ new: 0, identical: 0, conflict: 1 });
 		const dropped = preview.droppedEntries as unknown[];
 		expect(dropped).toEqual([]);
-	});
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("POST /api/backup/upload/validate — malformed bodies", () => {
@@ -540,5 +552,43 @@ describe("POST /api/backup/upload/validate — every refusal reason", () => {
 		const payload = await expectRefusal(bytes, 422, "schema_newer");
 		expect(payload.error.details?.backupLastMigrationCreatedAt).toBe(fabricatedAt);
 		expect(payload.error.details?.runningLastMigrationCreatedAt).toBe(runningLast);
+	});
+});
+
+// RV-5b (wave 9 item 5, second half): the storage refusal at the wire. The
+// probe seam rides the adapter's deps, so the route boundary stays the real
+// one — staging through BR-4's routes, validation through the real
+// validator — and only the volume's answer is the test's to inject.
+describe("POST /api/backup/upload/validate — the storage refusal (RV-5b)", () => {
+	it("a volume without room answers the named Storage envelope (507) with the reason and the comparison", async () => {
+		const archiveBytes = await createBackupBytes();
+		const uploadId = await stageThroughRoutes(archiveBytes);
+
+		const refusingAdapter = new BackupAdapter({ stores, dataDir, statFree: async () => 0 });
+		const refusingApp = new Hono()
+			.onError((error, c) => {
+				// The shared DomainError → JSON mapping, exactly as production.
+				if (isDomainError(error)) {
+					return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+				}
+				return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+			})
+			.route("/", createBackupRoutes(refusingAdapter));
+
+		const res = await refusingApp.request(VALIDATE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId }),
+		});
+		expect(res.status).toBe(507);
+		const payload = await errorEnvelope(res);
+		expect(payload.error.kind).toBe("Storage");
+		expect(payload.error.details?.reason).toBe("insufficient_space");
+		expect(typeof payload.error.details?.requiredBytes).toBe("number");
+		expect(payload.error.details?.freeBytes).toBe(0);
+		// The refused archive's extraction is gone — the upload dir holds only
+		// BR-4's staged archive.
+		const uploadDir = join(dataDir, "backups", "staging", uploadId);
+		expect((await readdir(uploadDir)).sort()).toEqual(["archive.vtbackup"]);
 	});
 });

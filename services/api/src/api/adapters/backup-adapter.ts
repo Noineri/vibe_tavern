@@ -33,6 +33,7 @@ import {
   stageReplaceRestore,
 } from "../../domain/backup/restore-service.js";
 import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js";
+import type { StatFreeBytes } from "../../domain/backup/storage-errors.js";
 import { readApplicationMigrationJournal } from "../../server/migration-journal-file.js";
 import { readPendingRestoreResult } from "../../server/pending-restore.js";
 import { internal, validation } from "../../shared/errors.js";
@@ -63,11 +64,16 @@ import { getCurrentVersion } from "../../server/updater.js";
  * with their stable reasons (`offset_mismatch`, `checksum_mismatch`,
  * `schema_newer`, `unsupported_restore_mode`, `staging_in_progress`, …) and
  * they propagate to the shared error mapping unchanged; the one adapter-side
- * failure mode (the running journal read) maps to `internal`.
+ * failure mode (the running journal read) maps to `internal`. RV-5b: the
+ * storage refusals ride the same propagation — the `Storage` kind (507) the
+ * staging modules name volume failures with — and the free-space probe
+ * behind them is this deps object's OPTIONAL `statFree` seam (defaults to
+ * the ONE real probe; a test answers "not enough"; production wiring never
+ * passes it).
  */
 export class BackupAdapter implements BackupRuntimeApi {
     constructor(
-        private readonly deps: { stores: StoreContainer; dataDir: string },
+        private readonly deps: { stores: StoreContainer; dataDir: string; statFree?: StatFreeBytes },
     ) {}
 
     /** The injected-logger idiom of the callers' wiring — the console owned here. */
@@ -117,6 +123,7 @@ export class BackupAdapter implements BackupRuntimeApi {
             vtVersion: getCurrentVersion(),
             readRunningMigrationJournal: () => Promise.resolve(this.readRunningMigrationJournal()),
             readApplicationMigrationJournal: readApplicationMigrationJournal(),
+            statFree: this.deps.statFree,
             log: this.log,
         });
         return { restartRequired: true, name: staged.archiveName, kind: staged.kind, createdAt: staged.createdAt };
@@ -135,7 +142,7 @@ export class BackupAdapter implements BackupRuntimeApi {
         // decision): the staged position is keyed on the declared offset
         // alone, which is what makes a stale index harmless and a stale
         // offset the client's resume point.
-        return await appendStagedUploadChunk(this.deps.dataDir, input.uploadId, input.offset, input.data);
+        return await appendStagedUploadChunk(this.deps.dataDir, input.uploadId, input.offset, input.data, { statFree: this.deps.statFree });
     };
 
     completeBackupUpload = async (input: BackupUploadCompleteInput): Promise<BackupUploadCompleted> => {
@@ -154,6 +161,9 @@ export class BackupAdapter implements BackupRuntimeApi {
             // default (the validator itself still never opens the live DB; the
             // analysis module opens it read-only).
             currentDbPath: dbPath,
+            // RV-5b: the room asks (extraction, inspection copy, analysis copy)
+            // probe through the deps' optional seam.
+            statFree: this.deps.statFree,
         });
     };
 
@@ -178,6 +188,7 @@ export class BackupAdapter implements BackupRuntimeApi {
                 readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
                 resolveCharacterDirectory: (characterId) => this.deps.stores.characterDirectory.resolve(characterId),
                 listCharacterDirectories: async () => this.deps.stores.content.listSubdirs("characters"),
+                statFree: this.deps.statFree,
                 log,
             });
         }
@@ -197,6 +208,7 @@ export class BackupAdapter implements BackupRuntimeApi {
             mode: input.mode,
             vtVersion: getCurrentVersion(),
             readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+            statFree: this.deps.statFree,
             log,
         });
     };

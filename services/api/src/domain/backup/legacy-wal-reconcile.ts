@@ -63,10 +63,11 @@
  */
 
 import { Database } from "bun:sqlite";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { FILESYSTEM_IS_CASE_INSENSITIVE } from "./backup-service.js";
 import { removeTempCopyPaths } from "./backup-merge-analysis.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, type StatFreeBytes } from "./storage-errors.js";
 
 // ─── Public vocabulary ───────────────────────────────────────────────────────
 
@@ -243,6 +244,10 @@ export async function reconcileLegacyWalSidecars(input: {
 	readonly scopeRoot: string;
 	readonly dbRelativePath: string;
 	readonly uploadDir: string;
+	/** RV-5b: the free-space probe seam the fold copy's room ask goes
+	 *  through. Defaults to the ONE real probe; a test answers "not
+	 *  enough". */
+	readonly statFree?: StatFreeBytes;
 }): Promise<LegacyWalReconcileResult> {
 	const dbPath = join(input.scopeRoot, ...input.dbRelativePath.split("/"));
 	const sidecarName = `${input.dbRelativePath}-wal`;
@@ -280,6 +285,17 @@ export async function reconcileLegacyWalSidecars(input: {
 	const tmpDbPath = join(input.uploadDir, `.tmp-wal-fold-${crypto.randomUUID()}.db`);
 	let db: Database | null = null;
 	try {
+		// RV-5b: the fold copy costs the database's AND the log's own bytes —
+		// asked before its first byte, like every heavy staging step. The
+		// ask's named `insufficient_space` refusal lands in the catch below
+		// with every other fold failure: the fold NEVER refuses (the owner's
+		// rule of 2026-12-12) — a volume without the room answers the same
+		// may-be-missing disposition a fold that failed mid-copy gets.
+		await assertStagingRoom({
+			path: input.uploadDir,
+			requiredBytes: (await stat(dbPath)).size + walBytes.byteLength + STAGING_SPACE_MARGIN_BYTES,
+			statFree: input.statFree,
+		});
 		await Bun.write(tmpDbPath, Bun.file(dbPath));
 		await Bun.write(`${tmpDbPath}-wal`, walBytes);
 		db = new Database(tmpDbPath);
@@ -323,10 +339,12 @@ export async function reconcileLegacyWalSidecars(input: {
 		await Bun.write(dbPath, Bun.file(tmpDbPath));
 		return { disposition: "folded", sidecarPath, committedFrames: scan.committedFrames, logFrames, foldedFrames };
 	} catch {
-		// Any failure of the copy, the open or the pragmas keeps the archive's
-		// own database — never a refusal (the owner's rule of 2026-12-12). The
-		// failure itself needs no details beyond the disposition: the restore
-		// goes on, and the report's may-be-missing warning carries the meaning.
+		// Any failure of the copy, the open, the pragmas — or the room ask
+		// above (RV-5b: a volume without the room for the fold copy) — keeps
+		// the archive's own database, never a refusal (the owner's rule of
+		// 2026-12-12). The failure itself needs no details beyond the
+		// disposition: the restore goes on, and the report's may-be-missing
+		// warning carries the meaning.
 		return {
 			disposition: scan.committedFrames > 0 ? "lost" : "nothing-to-fold",
 			sidecarPath,

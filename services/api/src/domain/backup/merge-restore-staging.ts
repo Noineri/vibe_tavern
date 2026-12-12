@@ -58,7 +58,12 @@
  * failure after step 2 removes the module's own leftovers (the merge result
  * file and the kept analysis copy are `.tmp-`-named inside the staging
  * tree, whose start-up sweep removes them — the explicit removals are
- * best-effort politeness, never a second error).
+ * best-effort politeness, never a second error). RV-5b: every heavy copy
+ * asks the volume for its room before its first byte (the merged copy holds
+ * the current database at most; the analysis copy inside the validation is
+ * asked the same way), and a raw volume failure on any path leaves as the
+ * NAMED `Storage` DomainError (the ONE classifier, storage-errors.ts) — a
+ * full disk says so, never a 500 and never the archive's fault.
  */
 
 import { Database } from "bun:sqlite";
@@ -73,6 +78,7 @@ import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js"
 import {
 	RESTORE_POINT_KEEP_COUNT,
 	dataDirRelativePath,
+	pendingRestoreMarkerPath,
 	runStagingExclusive,
 	writeMarker,
 	writeRestorePoint,
@@ -83,6 +89,7 @@ import {
 } from "./restore-service.js";
 import { retainRestorePoints } from "./restore-point-retention.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { unprocessable } from "../../shared/errors.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -119,6 +126,13 @@ export interface StageMergeRestoreInput {
 	 * media ops' directory-name derivation. Structural, same discipline.
 	 */
 	readonly listCharacterDirectories: () => Promise<readonly string[]>;
+	/** RV-5b: the free-space probe seam the validation, the analysis copy
+	 *  and the merged copy's room ask go through. Defaults to the ONE real
+	 *  probe; a test answers "not enough". */
+	readonly statFree?: StatFreeBytes;
+	/** RV-5b test seam at the restore-point write's real boundary — see
+	 *  {@link RestorePointDeps}. */
+	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
 	/** Injected logger — the route's wiring owns the console. */
@@ -284,6 +298,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		readRunningMigrationJournal: input.readRunningMigrationJournal,
 		currentDbPath: dbPath,
 		keepMergeCopy: true,
+		statFree: input.statFree,
 	});
 	const mergeCopyPath = validated.mergeCopyPath;
 	if (mergeCopyPath === undefined) {
@@ -295,18 +310,23 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	const secretsIncluded = validated.preview.secretsIncluded;
 
 	// 2. The merge — into a copy of the CURRENT database; the live database
-	// is read at most (the consistent copy inside the engine).
+	// is read at most (the consistent copy inside the engine). RV-5b: the
+	// merged copy holds the current database at most — its room is asked
+	// from the volume BEFORE the copy's first byte, inside the guarded scope
+	// so a refusal cleans the kept analysis copy like every staging failure.
 	const mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
-	const planResult = await applyMergePolicies({
-		currentDbPath: dbPath,
-		backupDbCopyPath: mergeCopyPath,
-		destinationPath: mergedPath,
-		conflictPolicy: input.conflictPolicy,
-		secretsIncluded,
-		assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
-	});
-
 	try {
+		const currentDbStat = await stat(dbPath);
+		await assertStagingRoom({ path: uploadDir, requiredBytes: currentDbStat.size + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
+		const planResult = await applyMergePolicies({
+			currentDbPath: dbPath,
+			backupDbCopyPath: mergeCopyPath,
+			destinationPath: mergedPath,
+			conflictPolicy: input.conflictPolicy,
+			secretsIncluded,
+			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
+		});
+
 		// 3. The merged database becomes the staged DB item.
 		const stagedDbPath = join(scopeRoot, SNAPSHOT_ARCHIVE_NAME);
 		await rm(stagedDbPath, { force: true });
@@ -326,6 +346,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			createdAt,
 			vtVersion: input.vtVersion,
 			readRunningMigrationJournal: input.readRunningMigrationJournal,
+			statFree: input.statFree,
+			writeArchive: input.writeArchive,
 			now,
 		});
 		const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
@@ -352,14 +374,15 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		} catch (error) {
 			// The replace staging's failed-marker-write cleanup (SU-12/A1): the
 			// marker sits outside every other cleanup, so its failure removes
-			// what this call created and rethrows the ORIGINAL error. The merge
+			// what this call created and rethrows the ORIGINAL error (a volume
+			// failure leaves as RV-5b's NAMED storage refusal). The merge
 			// result file was renamed away (step 3); the kept analysis copy and
 			// any extraction leftovers are `.tmp-`-named in the staging tree —
 			// the sweep owns them; the extraction removal mirrors replace's.
 			await rm(validated.extractionDir, { recursive: true, force: true }).catch(() => {
 				input.log("[backup] the failed marker write's cleanup could not remove the merge extraction");
 			});
-			throw error;
+			throw storageErrorOrOriginal(error, pendingRestoreMarkerPath(dataDir));
 		}
 
 		input.log(

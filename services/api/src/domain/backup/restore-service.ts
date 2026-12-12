@@ -91,13 +91,17 @@
  * Failure contract: the validator's refusals propagate as their named
  * `DomainError`s (the route maps them); any staging-phase failure removes
  * the module's own verify directory and propagates — nothing half-written
- * survives outside `backups/staging/`, and no marker is written.
+ * survives outside `backups/staging/`, and no marker is written. A raw
+ * volume failure on any staging path leaves as RV-5b's NAMED `Storage`
+ * DomainError (the ONE classifier, storage-errors.ts) — a full disk says
+ * so, never a 500 and never the archive's fault.
  */
 
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { writeFileAtomic } from "@vibe-tavern/db";
+import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { createVtBackup } from "./backup-service.js";
 import {
 	validateStagedBackup,
@@ -336,6 +340,14 @@ export interface StageReplaceRestoreInput {
 	readonly vtVersion: string;
 	/** The running install's journal reader (the adapter's seam, as in BR-5). */
 	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	/** RV-5b: the free-space probe seam the validation and the restore
+	 *  point's verify pass ask the volume through. Defaults to the ONE real
+	 *  probe; a test answers "not enough". */
+	readonly statFree?: StatFreeBytes;
+	/** RV-5b test seam at the restore-point write's real boundary: defaults
+	 *  to the ONE archive writer; a test throws the system's no-space error
+	 *  here to pin the classification through the real staging. */
+	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
 	/** Injected logger — the route's wiring owns the console. */
@@ -419,6 +431,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		stagingRoot,
 		dataDir,
 		readRunningMigrationJournal: input.readRunningMigrationJournal,
+		statFree: input.statFree,
 	});
 
 	// 2–3. The restore point: complete, verified readable, renamed into place.
@@ -430,6 +443,8 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		createdAt,
 		vtVersion: input.vtVersion,
 		readRunningMigrationJournal: input.readRunningMigrationJournal,
+		statFree: input.statFree,
+		writeArchive: input.writeArchive,
 		now,
 	});
 
@@ -459,10 +474,11 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		// SU-12/A1: the marker write sits outside every other cleanup, so its
 		// failure removes what this call created — the validated extraction
 		// (the swap will never consume it) and the `.tmp-` leftover — and
-		// rethrows the ORIGINAL error. On success nothing changes: the
-		// extraction stays, the swap needs it.
+		// rethrows the ORIGINAL error (a volume failure leaves as RV-5b's
+		// NAMED storage refusal, never a raw 500). On success nothing
+		// changes: the extraction stays, the swap needs it.
 		await removeFailedMarkerLeftovers(validated.extractionDir, backupsDir, input.log);
-		throw error;
+		throw storageErrorOrOriginal(error, pendingRestoreMarkerPath(dataDir));
 	}
 
 	input.log(
@@ -475,7 +491,9 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 
 /** The restore point writer's inputs — exported for the merge staging
  *  (merge-restore-staging.ts), which stages the SAME complete restore point
- *  (it is the rollback) before its marker. */
+ *  (it is the rollback) before its marker. `statFree` and `writeArchive`
+ *  are RV-5b's seams (the probe the verify pass asks through; the write
+ *  boundary a test throws the system's no-space error at). */
 export interface RestorePointDeps {
 	readonly dataDir: string;
 	readonly dbPath: string;
@@ -484,6 +502,8 @@ export interface RestorePointDeps {
 	readonly createdAt: Date;
 	readonly vtVersion: string;
 	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	readonly statFree?: StatFreeBytes;
+	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
 	readonly now: () => Date;
 }
 
@@ -531,18 +551,26 @@ export async function writeRestorePoint(deps: RestorePointDeps): Promise<string>
 			vtVersion: deps.vtVersion,
 			now: deps.now,
 		});
-		await writeArchiveToFile(created.archive, verifyArchivePath);
+		await (deps.writeArchive ?? writeArchiveToFile)(created.archive, verifyArchivePath);
 		await validateStagedBackup({
 			archivePath: verifyArchivePath,
 			stagingRoot: deps.stagingRoot,
 			dataDir: deps.dataDir,
 			readRunningMigrationJournal: deps.readRunningMigrationJournal,
+			statFree: deps.statFree,
 		});
 		// The validator leaves the extraction on success — it was only the
 		// read-back proof. Remove it, then the archive earns its real name.
 		await rm(join(verifyDir, "extracted"), { recursive: true, force: true });
 		await rename(verifyArchivePath, finalPath);
 		return restorePointName;
+	} catch (error) {
+		// RV-5b: a raw volume failure anywhere on this path (the snapshot
+		// copy, the pump sink, the rename) leaves as the NAMED storage
+		// refusal — never an unnamed 500. The RV-4 skip consumes it exactly
+		// like every other restore-point failure; a replace staging answers
+		// it named. Everything that is not a volume failure stays itself.
+		throw storageErrorOrOriginal(error, verifyArchivePath);
 	} finally {
 		// Success or failure: nothing of the verify run may linger (best-effort
 		// — a failed removal here must not mask the original outcome; BR-4's

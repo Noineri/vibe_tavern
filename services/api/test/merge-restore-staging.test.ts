@@ -31,9 +31,9 @@
  */
 import { describe, it, expect, beforeAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
 	CHARACTER_IDENTITY_FILE,
@@ -58,6 +58,8 @@ import { pendingRestoreMarkerPath, writeMarker } from "../src/domain/backup/rest
 import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
+import type { StatFreeBytes } from "../src/domain/backup/storage-errors.js";
+import { DomainError, isDomainError } from "../src/shared/errors.js";
 
 const VT_VERSION = "1.5.2-test";
 const SLOW_TEST_TIMEOUT_MS = 30_000;
@@ -153,8 +155,9 @@ interface StagedMerge {
 
 /** Produce the source archive once and stage one merge of it into the
  *  TARGET install under the given conflict choice. `logMessages`, when
- *  given, captures the staging's log lines for assertions. */
-async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both", logMessages?: string[]): Promise<StagedMerge> {
+ *  given, captures the staging's log lines for assertions. `statFree`, when
+ *  given, is the volume probe seam (RV-5b) — a test answers "not enough". */
+async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both", logMessages?: string[], statFree?: StatFreeBytes): Promise<StagedMerge> {
 	const uploadId = randomUUID();
 	const uploadDir = join(backupStagingRoot(dataDirTarget), uploadId);
 	await mkdir(uploadDir, { recursive: true });
@@ -169,6 +172,7 @@ async function stage(conflictPolicy: "keep-current" | "take-backup" | "keep-both
 		readRunningMigrationJournal: readJournal,
 		resolveCharacterDirectory: (characterId) => storesTarget.characterDirectory.resolve(characterId),
 		listCharacterDirectories: async () => storesTarget.content.listSubdirs("characters"),
+		statFree,
 		log: (message, error) => {
 			if (logMessages !== undefined) logMessages.push(message);
 			if (error !== undefined) console.error(message, error);
@@ -345,6 +349,86 @@ describe("merge staging", () => {
 		} finally {
 			merged.close();
 		}
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	// RV-5b (wave 9 item 5, second half): the merge staging's storage
+	// boundary — every heavy step asks the volume for its room before it
+	// writes, and a volume without room answers the named storage refusal.
+	// The numbers are the tests' to inject; no disk is ever filled.
+	it("a volume without room refuses the merge staging before the archive extracts (RV-5b)", async () => {
+		await rm(pendingRestoreMarkerPath(dataDirTarget), { force: true });
+
+		let caught: unknown = null;
+		try {
+			await stage("keep-current", undefined, async () => 0);
+		} catch (error) {
+			caught = error;
+		}
+		expect(isDomainError(caught)).toBe(true);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.requiredBytes).toBeGreaterThan(0);
+		expect(error.details?.freeBytes).toBe(0);
+		// The refusal fired before the archive's first entry was written and
+		// before the merge ran: no marker exists.
+		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("the merge asks its copies' volume before the merged copy's first byte — no room there refuses named, before the engine runs (RV-5b)", async () => {
+		await rm(pendingRestoreMarkerPath(dataDirTarget), { force: true });
+		const uploadId = randomUUID();
+		const uploadDir = join(backupStagingRoot(dataDirTarget), uploadId);
+		await mkdir(uploadDir, { recursive: true });
+		const created = await createVtBackup({ dataDir: dataDirSource, dbPath: dbPathSource, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
+		await writeFile(join(uploadDir, STAGED_ARCHIVE_NAME), new Uint8Array(await new Response(created.archive).arrayBuffer()));
+
+		// The volume answers plenty everywhere except at the MERGED COPY's
+		// ask — the SECOND probe of the upload dir (the first is the
+		// validation's inspection copy; the extraction asks its own
+		// `extracted/` path, the analysis copy asks the staging root). The
+		// probes arrive RESOLVED (the staging resolves its dirs), so the fake
+		// keys on the resolved form too.
+		const probesByPath = new Map<string, number>();
+		// Exponentiation, never a shift: JS bitwise ops are 32-bit — `1 << 40`
+		// overflows into 256 bytes and the extraction ask would refuse first.
+		const PLENTY = 2 ** 40;
+		const uploadDirResolved = resolve(uploadDir);
+		const statFree: StatFreeBytes = async (path) => {
+			const key = resolve(path);
+			const seen = (probesByPath.get(key) ?? 0) + 1;
+			probesByPath.set(key, seen);
+			return key === uploadDirResolved && seen >= 2 ? 0 : PLENTY;
+		};
+
+		let caught: unknown = null;
+		try {
+			await stageMergeRestore({
+				uploadId,
+				dataDir: dataDirTarget,
+				dbPath: dbPathTarget,
+				conflictPolicy: "keep-current",
+				vtVersion: VT_VERSION,
+				readRunningMigrationJournal: readJournal,
+				resolveCharacterDirectory: (characterId) => storesTarget.characterDirectory.resolve(characterId),
+				listCharacterDirectories: async () => storesTarget.content.listSubdirs("characters"),
+				statFree,
+				log: () => {},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		expect(isDomainError(caught)).toBe(true);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		// The ask DID fire for the merged copy: the upload dir was probed
+		// twice, and the refusal is its answer.
+		expect(probesByPath.get(uploadDirResolved)).toBe(2);
+		// No marker exists, and the upload dir holds only BR-4's archive and
+		// the validated extraction — the merged result was never created.
+		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(false);
+		expect((await readdir(uploadDir)).sort()).toEqual([STAGED_ARCHIVE_NAME, "extracted"]);
 	}, SLOW_TEST_TIMEOUT_MS);
 });
 

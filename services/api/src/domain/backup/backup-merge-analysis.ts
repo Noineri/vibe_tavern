@@ -77,10 +77,11 @@
 
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createDb, openedDatabases, type AppDb } from "@vibe-tavern/db";
 import { unprocessable } from "../../shared/errors.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { ROOT_ENTITIES, SECRET_COLUMNS, type RootEntityRule } from "./backup-inventory.js";
 import type { InventoryViolation } from "./backup-inventory-guard.js";
 
@@ -178,6 +179,9 @@ export interface AnalyseStagedBackupForMergeInput {
 	 *  `setTimeout` — production never passes these. */
 	readonly rm?: (path: string) => Promise<void>;
 	readonly delay?: (ms: number) => Promise<void>;
+	/** RV-5b: the free-space probe seam the copy's room ask goes through.
+	 *  Defaults to the ONE real probe; a test answers "not enough". */
+	readonly statFree?: StatFreeBytes;
 }
 
 /** What the analyser answers: the per-root counts, plus the kept upgraded
@@ -601,8 +605,17 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 		// (1) The temp copy — byte-identical, never the extracted file itself
 		// (the validator's rule: opening a WAL-mode DB makes `-wal`/`-shm`
 		// sidecars NEXT TO it, and the extracted set must stay exactly the
-		// archive's own files).
-		await Bun.write(copyPath, Bun.file(input.dbFile));
+		// archive's own files). RV-5b: the copy costs the staged DB's own
+		// size on this volume — asked before its first byte; not enough room
+		// is the named storage refusal, and a copy that fails at the volume
+		// (the disk filled mid-copy) leaves as the same named refusal, never
+		// a raw error and never db_upgrade_failed.
+		await assertStagingRoom({ path: stagingRoot, requiredBytes: (await stat(input.dbFile)).size + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
+		try {
+			await Bun.write(copyPath, Bun.file(input.dbFile));
+		} catch (error) {
+			throw storageErrorOrOriginal(error, copyPath);
+		}
 
 		// (2) Bring the copy to the current shape: migrations plus the two
 		// storage passes with the STAGED data root as their dataDir — the same

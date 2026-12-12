@@ -164,7 +164,7 @@ export async function createApp(deps: AppDeps): Promise<Hono> {
 		}
 		if (isDomainError(err)) {
 			const json = domainErrorToJson(err);
-			return c.json({ ...json, error: { ...json.error, ...userMessageSavedFlag(err) } }, httpStatusForDomainError(err) as 400 | 401 | 404 | 409 | 422 | 500 | 502);
+			return c.json({ ...json, error: { ...json.error, ...userMessageSavedFlag(err) } }, httpStatusForDomainError(err) as 400 | 401 | 404 | 409 | 422 | 500 | 502 | 507);
 		}
 		if (err instanceof HTTPException) {
 			// Framework-raised client errors (e.g. the json validator's

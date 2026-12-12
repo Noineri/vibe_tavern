@@ -112,20 +112,27 @@
  * `newer_format_version`, `not_a_backup`, `unlisted_entry`, `missing_entry`,
  * `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`,
  * `db_upgrade_failed` (BR-7: the merge analysis's copy could not be brought
- * to this VT's shape).
+ * to this VT's shape). RV-5b adds the STORAGE family, a different kind
+ * (`Storage` → 507, a volume failure is never the archive's fault and never
+ * a 500): `insufficient_space` — the room ask before the extraction or the
+ * DB inspection copy found the volume short (and a write that fails with a
+ * no-space code answers the same reason); `storage_failure` — the volume
+ * failed otherwise (a denied permission, an I/O error). The ONE classifier
+ * and the ONE probe live in storage-errors.ts.
  */
 
 import { Database } from "bun:sqlite";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../../server/archive-extract.js";
+import { ArchiveExtractError, declaredUncompressedSize, extractArchive, resolveEntryPath } from "../../server/archive-extract.js";
 import { DomainError, unprocessable, validation } from "../../shared/errors.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, classifyStorageFailure, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { ROOT_ENTITIES } from "./backup-inventory.js";
 import { analyseStagedBackupForMerge, type MergeAnalysis } from "./backup-merge-analysis.js";
 import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalSidecars, type LegacyWalReconcileResult } from "./legacy-wal-reconcile.js";
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
-import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestSkippedEntry } from "./backup-manifest.js";
+import { type BackupManifest, type BackupManifestEntry } from "./backup-manifest.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -164,6 +171,22 @@ export interface ValidateStagedBackupInput {
 	 * Requires `currentDbPath` (the analysis is what produces the copy).
 	 */
 	readonly keepMergeCopy?: boolean;
+	/**
+	 * RV-5b: the free-space probe seam — the room asks below (extraction,
+	 * the DB inspection copy, and the copy steps of the analysis and the
+	 * legacy fold it hands the seam on to) use it to answer "not enough"
+	 * before their first byte. Defaults to the ONE real probe
+	 * (`statFreeBytes`); a test injects its own answer. A probe that cannot
+	 * answer never refuses (the ask's own contract).
+	 */
+	readonly statFree?: StatFreeBytes;
+	/**
+	 * RV-5b test seam at the real extraction boundary: defaults to the ONE
+	 * extractor (`extractArchive`); a test throws the system's no-space
+	 * error here to pin the mid-extraction classification through the real
+	 * validator.
+	 */
+	readonly extract?: (archivePath: string, destDir: string) => Promise<void>;
 }
 
 /** What the restore flow shows the user before any restore happens. */
@@ -291,126 +314,15 @@ async function dropExcludedEntries(scopeRoot: string, prefix: string, dbRelative
 	}
 }
 
-// ─── The entry-path shape rule (shared with the marker gate) ────────────────
+// ─── The entry-path shape rule and manifest parsing (RV-5b move) ────────────
 
-/**
- * Is this a safe data-dir-relative forward-slash ENTRY path — the ONE shape
- * rule for every relative path an archive entry or a pending-restore marker
- * names? Non-empty; no backslash; no NUL byte; no absolute or drive-qualified
- * prefix; no empty, `.`, or `..` segment.
- *
- * The manifest shape parser refuses a hostile entry with it before any file
- * is touched, and the startup hook's marker gate refuses a crafted marker
- * path with it before anything is moved (BR-6b/B) — one derivation, two
- * consumers, one refusal family. The DB's own entry name
- * (`vibe-tavern.db`) is a legal value.
- */
-export function isSafeRelativeEntryPath(path: string): boolean {
-	if (path.length === 0 || path.includes("\\") || path.includes("\0")) return false;
-	if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) return false;
-	const segments = path.split("/");
-	return !segments.some((segment) => segment.length === 0 || segment === "." || segment === "..");
-}
-
-// ─── Manifest parsing (untrusted JSON → the landed type) ─────────────────────
-
-const SHA256_PATTERN = /^[0-9a-f]{64}$/; // the same shape the upload staging gate enforces on declared checksums
-
-function invalidManifest(detail: string): DomainError {
-	return unprocessable("The archive's manifest is not a backup manifest.", { reason: "invalid_manifest", detail });
-}
-
-function parseManifestEntry(raw: unknown): BackupManifestEntry {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("entry is not an object");
-	const record = raw as Record<string, unknown>;
-	const path = record["path"];
-	// Shape-level path safety, before any file is ever touched — the ONE rule
-	// in isSafeRelativeEntryPath: an entry path with `.`/`..`/empty segments
-	// is not a path the create side ever writes, and a traversal, absolute,
-	// drive-qualified, backslash or NUL spelling would make the checksum step
-	// read OUTSIDE the extraction dir (leaking outside files' sizes and
-	// hashes in the error details). The checksum step re-derives every target
-	// through resolveEntryPath besides — this is the cheap early refusal.
-	if (typeof path !== "string" || !isSafeRelativeEntryPath(path)) {
-		throw invalidManifest("entry path must be a relative forward-slash path without backslash, NUL, drive-qualified or absolute prefixes, or empty/'.'/..' segments");
-	}
-	const size = record["size"];
-	if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0) throw invalidManifest(`entry size for ${path} must be a non-negative integer`);
-	const sha256 = record["sha256"];
-	if (typeof sha256 !== "string" || !SHA256_PATTERN.test(sha256)) throw invalidManifest(`entry sha256 for ${path} must be 64 lowercase hex characters`);
-	return { path, size, sha256 };
-}
-
-function parseManifestSkippedEntry(raw: unknown): BackupManifestSkippedEntry {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("skipped entry is not an object");
-	const record = raw as Record<string, unknown>;
-	const path = record["path"];
-	if (typeof path !== "string" || path.length === 0) throw invalidManifest("skipped entry path must be a non-empty string");
-	const reason = record["reason"];
-	if (typeof reason !== "string" || reason.length === 0) throw invalidManifest(`skipped entry reason for ${path} must be a non-empty string`);
-	return { path, reason };
-}
-
-/**
- * Validate untrusted manifest JSON into the landed type. A `formatVersion`
- * newer than supported is refused as needing a newer VT before anything
- * else in the shape is judged.
- */
-function parseManifest(raw: unknown): BackupManifest {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw invalidManifest("manifest is not an object");
-	const record = raw as Record<string, unknown>;
-
-	const formatVersion = record["formatVersion"];
-	if (typeof formatVersion !== "number" || !Number.isInteger(formatVersion)) throw invalidManifest("formatVersion must be an integer");
-	if (formatVersion > BACKUP_FORMAT_VERSION) {
-		throw unprocessable("This backup was made by a newer Vibe Tavern — update Vibe Tavern to restore it.", {
-			reason: "newer_format_version",
-			manifestFormatVersion: formatVersion,
-			supportedFormatVersion: BACKUP_FORMAT_VERSION,
-		});
-	}
-	if (formatVersion !== BACKUP_FORMAT_VERSION) throw invalidManifest(`unsupported formatVersion ${formatVersion}`);
-
-	const kind = record["kind"];
-	if (kind !== "full" && kind !== "db-only") throw invalidManifest("kind must be \"full\" or \"db-only\"");
-	const vtVersion = record["vtVersion"];
-	if (typeof vtVersion !== "string" || vtVersion.length === 0) throw invalidManifest("vtVersion must be a non-empty string");
-	const lastMigrationCreatedAt = record["lastMigrationCreatedAt"];
-	if (lastMigrationCreatedAt !== null && (typeof lastMigrationCreatedAt !== "number" || !Number.isInteger(lastMigrationCreatedAt))) {
-		throw invalidManifest("lastMigrationCreatedAt must be an integer or null");
-	}
-	const appliedMigrationCount = record["appliedMigrationCount"];
-	if (typeof appliedMigrationCount !== "number" || !Number.isInteger(appliedMigrationCount) || appliedMigrationCount < 0) {
-		throw invalidManifest("appliedMigrationCount must be a non-negative integer");
-	}
-	const createdAt = record["createdAt"];
-	if (typeof createdAt !== "string" || createdAt.length === 0) throw invalidManifest("createdAt must be a non-empty string");
-	const sourcePlatform = record["sourcePlatform"];
-	if (typeof sourcePlatform !== "string") throw invalidManifest("sourcePlatform must be a string");
-	const secretsIncluded = record["secretsIncluded"];
-	if (typeof secretsIncluded !== "boolean") throw invalidManifest("secretsIncluded must be a boolean");
-	const tracesIncluded = record["tracesIncluded"];
-	if (typeof tracesIncluded !== "boolean") throw invalidManifest("tracesIncluded must be a boolean");
-	const entries = record["entries"];
-	if (!Array.isArray(entries)) throw invalidManifest("entries must be an array");
-	const skippedEntries = record["skippedEntries"];
-	if (!Array.isArray(skippedEntries)) throw invalidManifest("skippedEntries must be an array");
-
-	const parsed: BackupManifest = {
-		formatVersion: BACKUP_FORMAT_VERSION,
-		kind,
-		vtVersion,
-		lastMigrationCreatedAt,
-		appliedMigrationCount,
-		createdAt,
-		sourcePlatform,
-		secretsIncluded,
-		tracesIncluded,
-		entries: entries.map(parseManifestEntry),
-		skippedEntries: skippedEntries.map(parseManifestSkippedEntry),
-	};
-	return parsed;
-}
+// The entry-path shape rule and the untrusted-manifest parser moved VERBATIM
+// to backup-manifest-parse.ts (the storage-boundary additions pushed this
+// file over its 800-line arch-gate cap; the parsing block is one cohesive
+// concern). Re-exported so every importer — the marker gate and the tests —
+// keeps its path.
+export { isSafeRelativeEntryPath } from "./backup-manifest-parse.js";
+import { invalidManifest, parseManifest } from "./backup-manifest-parse.js";
 
 // ─── Shape detection ─────────────────────────────────────────────────────────
 
@@ -490,20 +402,40 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 		// upload, and BR-7's analysis runs the storage passes against the
 		// staged tree) can never read residue the archive does not carry as
 		// an unlisted entry. A refusal below removes the dir again anyway.
+		// (The removal also FREES the space an earlier extraction held — the
+		// room ask below must see the volume as the extraction will find it.)
 		await rm(extractionDir, { recursive: true, force: true });
 		await mkdir(extractionDir, { recursive: true });
+		// RV-5b: room before extraction. The archive's own records name every
+		// entry's uncompressed size (the ONE zip reader answers without
+		// extracting); the staging's volume is asked for that total plus the
+		// margin BEFORE the first entry is written — a volume that cannot
+		// hold the work refuses here, named, while nothing of the archive has
+		// been written. An archive whose records cannot answer (not a zip the
+		// reader accepts) skips the ask: extraction proceeds as before, and
+		// its failures keep their own mapping.
+		const declaredBytes = await declaredUncompressedSize(archiveResolved);
+		if (declaredBytes !== null) {
+			await assertStagingRoom({ path: extractionDir, requiredBytes: declaredBytes + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
+		}
 		try {
-			await extractArchive(archiveResolved, extractionDir);
+			await (input.extract ?? extractArchive)(archiveResolved, extractionDir);
 		} catch (error) {
-			// EVERY extraction failure is the archive's fault, whatever shape it
-			// surfaces in: ArchiveExtractError carries the coded refusals (path
-			// safety, duplicates, not_an_archive) and, without a code, every
-			// malformed record the reader names; an inflater's mid-stream error —
-			// a truncated or corrupted entry — surfaces as a RAW error, not that
-			// class. A hostile archive must never become a 500: a file that is
-			// not a zip at all is "not a backup" (not_a_backup), a zip that
-			// fails to extract is the named corrupt_archive refusal (the coded
-			// one when known).
+			// RV-5b: a VOLUME failure (the disk filled mid-entry, a refused
+			// permission, an I/O error) is the named storage refusal — never
+			// the archive's fault, never a 500. The classifier answers null
+			// for everything that is not one.
+			const storage = classifyStorageFailure(error, extractionDir);
+			if (storage !== null) throw storage;
+			// EVERY OTHER extraction failure is the archive's fault, whatever
+			// shape it surfaces in: ArchiveExtractError carries the coded
+			// refusals (path safety, duplicates, not_an_archive) and, without
+			// a code, every malformed record the reader names; an inflater's
+			// mid-stream error — a truncated or corrupted entry — surfaces as
+			// a RAW error, not that class. A hostile archive must never become
+			// a 500: a file that is not a zip at all is "not a backup"
+			// (not_a_backup), a zip that fails to extract is the named
+			// corrupt_archive refusal (the coded one when known).
 			if (error instanceof ArchiveExtractError) {
 				throw unprocessable("The uploaded archive could not be extracted safely.", {
 					reason: error.code === "not_an_archive" ? "not_a_backup" : (error.code ?? "corrupt_archive"),
@@ -515,7 +447,7 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 				detail: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.keepMergeCopy === true);
+		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.keepMergeCopy === true, input.statFree);
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
@@ -529,13 +461,15 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
  *  `.tmp-` siblings of the extraction dir, never members of the extracted
  *  set. With `currentDbPath` the merge analysis (BR-7) runs after every
  *  check and its counts ride the preview; its refusals clean the extraction
- *  dir like every other refusal. */
+ *  dir like every other refusal. `statFree` is RV-5b's probe seam, handed to
+ *  every copy step below (the fold, the inspection, the analysis). */
 async function checkExtractedArchive(
 	extractionDir: string,
 	uploadDir: string,
 	readRunningMigrationJournal: ReadRunningMigrationJournal,
 	currentDbPath: string | undefined,
 	keepMergeCopy: boolean,
+	statFree?: StatFreeBytes,
 ): Promise<ValidatedBackup> {
 	// (2) shape — manifest or legacy data-dir zip.
 	const files = await walkFiles(extractionDir);
@@ -573,7 +507,7 @@ async function checkExtractedArchive(
 	// and the sidecar's report below says what happened to the log.
 	let walReconcile: LegacyWalReconcileResult | null = null;
 	if (manifest === null) {
-		walReconcile = await reconcileLegacyWalSidecars({ scopeRoot, dbRelativePath, uploadDir });
+		walReconcile = await reconcileLegacyWalSidecars({ scopeRoot, dbRelativePath, uploadDir, statFree });
 	}
 
 	// (4) exclusion drop — the read side of the vault rule.
@@ -634,6 +568,11 @@ async function checkExtractedArchive(
 	let entityCounts: Record<string, number>;
 	let backupLastMigrationCreatedAt: number | null = null;
 	try {
+		// RV-5b: the inspection copy costs the snapshot's own size on this
+		// volume — asked before its first byte, like every heavy staging
+		// step. Not enough room is the named storage refusal (the caller's
+		// catch removes the extraction dir as for every refusal).
+		await assertStagingRoom({ path: uploadDir, requiredBytes: dbStat.size + STAGING_SPACE_MARGIN_BYTES, statFree });
 		await Bun.write(inspectionDbPath, Bun.file(dbFile));
 		let db: Database;
 		try {
@@ -742,6 +681,7 @@ async function checkExtractedArchive(
 			currentDbPath,
 			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
 			keepCopy: keepMergeCopy === true,
+			statFree,
 		});
 		mergeAnalysis = analysed.analysis;
 		mergeCopyPath = analysed.copyPath ?? undefined;
