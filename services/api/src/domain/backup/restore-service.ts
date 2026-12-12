@@ -69,6 +69,19 @@
  * current item is renamed aside first); see the pending-restore module
  * header for what its rollback loses without the archive.
  *
+ * RV-4 (plan item 4, the owner's decisions of 2026-12-12): on the HEALTHY
+ * running server the Data section's archive-list restore is staged the way
+ * an uploaded replace is — validate in full, a fresh VERIFIED restore point
+ * of the current state, retention, the marker last — through
+ * `stageHealthyArchiveRestore` (recovery-staging.ts, beside the emergency
+ * variant). The owner's rule bounds it: a restore point that cannot be
+ * written or verified NEVER stops the restore — the marker then takes the
+ * recovery variant's own form above, because that form means exactly this.
+ * Both listed stagings name their source archive in the marker
+ * (`sourceArchive`), and while a marker is live its named material — the
+ * restore point AND the source archive — is spared by the retentions and
+ * refused by the Data section's delete.
+ *
  * One staging at a time, whichever stager runs: a second concurrent call (a
  * double-click on the replace action, or a second recovery staging) is a
  * named Conflict refusal, never two stagings writing markers past each
@@ -110,15 +123,22 @@ import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, retainRestorePoints } fro
 // 800-line cap; the recovery concern is one cohesive part) — re-exported so
 // the recovery route and the tests keep their path. The single-flight
 // staging flag stays HERE, shared by both stagers through the exported
-// runStagingExclusive.
+// runStagingExclusive. RV-4 made that file the home of EVERYTHING that acts
+// on an archive already in backups/: the healthy listed staging
+// (stageHealthyArchiveRestore) and the ONE archive-name rule both stagings
+// and the marker gate share (isRestorableArchiveName) live there beside it.
 export {
 	deleteRestorableArchive,
+	isRestorableArchiveName,
 	listRestorableArchives,
+	stageHealthyArchiveRestore,
 	stageRecoveryRestore,
 	type DeleteRestorableArchiveInput,
 	type RestorableArchive,
 	type RestorableArchiveKind,
+	type StageHealthyArchiveRestoreInput,
 	type StageRecoveryRestoreInput,
+	type StagedHealthyArchiveRestore,
 	type StagedRecoveryRestore,
 } from "./recovery-staging.js";
 // The marker's file name and path derivation moved to
@@ -186,14 +206,28 @@ export interface PendingRestoreMarker {
 	 *  the single top-level folder for a legacy data-dir zip. */
 	readonly rootPrefix: string;
 	/** The restore point's file NAME, directly in `<dataDir>/backups/` — the
-	 *  rollback source when the swap fails. `null` ONLY on a recovery marker
-	 *  (`origin: "recovery"`): that restore is staged exactly because the
-	 *  current state could not be archived. */
+	 *  rollback source when the swap fails. `null` ONLY together with
+	 *  `origin: "recovery"`: that restore is staged exactly because the
+	 *  current state could not be archived (the emergency recovery staging
+	 *  always; a healthy listed restore since RV-4, when its restore-point
+	 *  write failed). */
 	readonly restorePoint: string | null;
 	/** `recovery` — staged from an archive already in `backups/` while the
-	 *  app could not start (SU-11/B). Absent on every marker the restore
-	 *  route writes. */
+	 *  current state could not be archived: the emergency recovery staging
+	 *  (SU-11/B, where the refused start is exactly the state that could not
+	 *  be archived) and, since RV-4, a healthy listed restore whose
+	 *  restore-point write failed (the owner's rule of 2026-12-12 — the
+	 *  restore goes on without one and says so). Absent on every marker that
+	 *  names a restore point. */
 	readonly origin?: "recovery";
+	/** The archive file NAME directly in `<dataDir>/backups/` this staging
+	 *  was staged FROM (RV-4) — both listed stagings (the healthy one and
+	 *  the recovery one) record it. Absent on an uploaded restore's marker
+	 *  and on every marker written before this field existed. While the
+	 *  marker is live the archive is protected material: retention spares it
+	 *  and the Data section's delete refuses it (the user can re-stage it
+	 *  when the swap fails). */
+	readonly sourceArchive?: string;
 	/** Merge only (BR-8): the ONE conflict choice this merge applies to every
 	 *  conflict. Required on a merge marker (a merge without it is corrupt);
 	 *  its presence on a replace marker is corrupt too. */

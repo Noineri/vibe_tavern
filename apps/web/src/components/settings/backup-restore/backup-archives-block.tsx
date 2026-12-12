@@ -6,8 +6,10 @@
  * new list route — with Restore and Delete per row. The rows'
  * identity lines are the recovery dialog's rules (lib/archive-identity.ts —
  * one source; the update-point name does not exist here, so null). Restoring
- * an archive from the list reuses the recovery staging (`stageRecoveryRestore`
- * via the new route — every authorized device since RV-0; the list's
+ * an archive from the list stages it like an uploaded replace since RV-4
+ * (`stageHealthyArchiveRestore` via the adapter — a fresh verified restore
+ * point of the current state, and the recovery form only when that state
+ * could not be archived; every authorized device since RV-0; the list's
  * `directLocal` fact decides whether the confirm carries the restart
  * warning for a remote confirmation); both actions confirm through the
  * destructive canon.

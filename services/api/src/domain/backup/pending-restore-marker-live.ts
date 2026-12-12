@@ -40,15 +40,22 @@ export function pendingRestoreMarkerPath(dataDir: string): string {
 
 /**
  * The material a LIVE marker names, as far as it can be read: the staged
- * extraction's data-dir-relative path (`backups/staging/<uploadId>/…`) and
- * the restore-point file's name in `backups/`. A field the marker does not
- * carry in a readable shape is null — including the whole record for a
- * marker this reader cannot parse (still live: the consumers spare
- * everything they cannot rule out).
+ * extraction's data-dir-relative path (`backups/staging/<uploadId>/…`), the
+ * restore-point file's name in `backups/`, and — RV-4 — the archive file's
+ * name in `backups/` the pending restore was staged FROM. A field the
+ * marker does not carry in a readable shape is null — including the whole
+ * record for a marker this reader cannot parse (still live: the consumers
+ * spare everything they cannot rule out).
  */
 export interface LiveRestoreMarker {
 	readonly extractionDir: string | null;
 	readonly restorePoint: string | null;
+	/** The archive file name directly in `backups/` this pending restore was
+	 *  staged FROM (RV-4: both listed stagings — the healthy one and the
+	 *  recovery one — record it in the marker). Null when absent (an
+	 *  uploaded marker, or one written before the field existed) or wrongly
+	 *  typed. */
+	readonly sourceArchive: string | null;
 }
 
 /**
@@ -66,10 +73,10 @@ export async function readLiveRestoreMarker(dataDir: string): Promise<LiveRestor
 		parsed = JSON.parse(raw);
 	} catch {
 		// Unparseable: live, nothing readable about what it needs.
-		return { extractionDir: null, restorePoint: null };
+		return { extractionDir: null, restorePoint: null, sourceArchive: null };
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		return { extractionDir: null, restorePoint: null };
+		return { extractionDir: null, restorePoint: null, sourceArchive: null };
 	}
 	const record = parsed as Record<string, unknown>;
 	const completed = record["swapCompleted"] === true;
@@ -77,10 +84,18 @@ export async function readLiveRestoreMarker(dataDir: string): Promise<LiveRestor
 	if (completed && rolledBack) {
 		// The contradiction no hook can write (a swap is finished or rolled
 		// back, never both — the gate refuses it as corrupt): live.
-		return { extractionDir: extractionDirOf(record), restorePoint: restorePointOf(record) };
+		return liveFactsOf(record);
 	}
 	if (completed || rolledBack) return null;
-	return { extractionDir: extractionDirOf(record), restorePoint: restorePointOf(record) };
+	return liveFactsOf(record);
+}
+
+function liveFactsOf(record: Record<string, unknown>): LiveRestoreMarker {
+	return {
+		extractionDir: extractionDirOf(record),
+		restorePoint: restorePointOf(record),
+		sourceArchive: sourceArchiveOf(record),
+	};
 }
 
 function extractionDirOf(record: Record<string, unknown>): string | null {
@@ -89,4 +104,8 @@ function extractionDirOf(record: Record<string, unknown>): string | null {
 
 function restorePointOf(record: Record<string, unknown>): string | null {
 	return typeof record["restorePoint"] === "string" ? record["restorePoint"] : null;
+}
+
+function sourceArchiveOf(record: Record<string, unknown>): string | null {
+	return typeof record["sourceArchive"] === "string" ? record["sourceArchive"] : null;
 }

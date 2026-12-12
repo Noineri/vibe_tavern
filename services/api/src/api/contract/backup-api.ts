@@ -161,7 +161,8 @@ export interface BackupValidateWireResponse {
  * restore confirmed from another device warns, in its confirm, that Vibe
  * Tavern will close and must be started again on the device it runs on.
  * Refusals are the staging's named `DomainError`s (`invalid_archive_name`,
- * `archive_not_found`, `staging_in_progress`) and the validator's stable
+ * `archive_not_found`, `staging_in_progress`, and — RV-4, the delete's
+ * protection — `protected_by_pending_restore`) and the validator's stable
  * reasons, through the shared error mapping.
  */
 /** The body of the archive restore and the archive delete: the ONE wire name
@@ -184,16 +185,34 @@ export interface BackupRuntimeApi {
   listBackupArchives: () => Promise<readonly RestorableArchive[]>;
   /**
    * Stage ONE archive already in `backups/` for the replace-restore swap —
-   * `stageRecoveryRestore` reused: hard-linked into the validator's layout,
-   * validated IN FULL, the marker written LAST. No restore-point archive is
-   * written (the recovery staging's own contract: the swap never deletes —
-   * every current item moves aside into `backups/replaced-<timestamp>/`).
-   * The marker's `kind` travels (`full` / `db-only` — a db-only archive
-   * swaps the DB alone and leaves every file as it is). The caller schedules
-   * the updater-path exit ONLY after a completed staging.
+   * since RV-4 (plan item 4, the owner's decisions of 2026-12-12) through
+   * `stageHealthyArchiveRestore`: the way an uploaded replace is staged —
+   * the archive hard-linked into the validator's layout and validated IN
+   * FULL first (a refused archive never costs a restore point), then a
+   * fresh, verified restore point of the current state, then its retention,
+   * then the marker LAST — naming the restore point and the source archive,
+   * with no `origin`. The owner's rule bounds it: a restore point that
+   * cannot be written or verified NEVER refuses the restore — the staging
+   * goes on without one and the marker takes the recovery variant's own
+   * form (`origin: "recovery"`, `restorePoint: null` — that form means
+   * exactly this, a current state that could not be archived); the fact
+   * rides the recorded outcome's null `restorePoint` after the restart. The
+   * swap never deletes — every current item moves aside into
+   * `backups/replaced-<timestamp>/`. The marker's `kind` travels (`full` /
+   * `db-only` — a db-only archive swaps the DB alone and leaves every file
+   * as it is). The caller schedules the updater-path exit ONLY after a
+   * completed staging. The RECOVERY screen's restore keeps
+   * `stageRecoveryRestore` — no restore point by definition.
    */
   restoreBackupArchive: (input: BackupArchiveNameRequest) => Promise<RecoveryRestoreResponse>;
-  /** Delete ONE named archive directly in `backups/`; a vanished archive is the named NotFound. */
+  /**
+   * Delete ONE named archive directly in `backups/`; a vanished archive is
+   * the named NotFound. Since RV-4 an archive a LIVE pending-restore marker
+   * still names — its restore point or its staged-from source archive — is
+   * the named Conflict with the stable reason `protected_by_pending_restore`
+   * (the sentence the interface shows for it is RV-12's), as is any archive
+   * while a live marker cannot be read at all.
+   */
   deleteBackupArchive: (input: BackupArchiveNameRequest) => Promise<void>;
   /** Begin one staged upload; the id is generated server-side. */
   startBackupUpload: () => Promise<BackupUploadStarted>;

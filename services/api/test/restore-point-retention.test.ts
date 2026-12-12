@@ -15,9 +15,11 @@
  *
  * The no-marker case pins the ORIGINAL contract (newest N kept, oldest
  * first) on the same boundary, so the spare is provably an addition, not a
- * rewrite. Every marker file is written directly (raw JSON) — retention
- * reads the disk's truth, exactly as the sweep does. mkdtemp
- * `vt-restore-retention-` roots; no manual rm.
+ * rewrite. RV-4 extends the spare to the marker's `sourceArchive` — the
+ * selected archive is protected during retention too (plan item 4). Every
+ * marker file is written directly (raw JSON) — retention reads the disk's
+ * truth, exactly as the sweep does. mkdtemp `vt-restore-retention-` roots;
+ * no manual rm.
  */
 import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
@@ -131,6 +133,51 @@ describe("retainRestorePoints — RV-3: a live marker's restore point survives",
 		await writeMarker(backupsDir, {
 			extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
 			restorePoint: NAMES[3],
+		});
+		const removed = await retainRestorePoints(backupsDir, 3, QUIET_LOG);
+		expect(removed).toEqual([NAMES[0]]);
+	});
+
+	// RV-4: the marker's SOURCE archive is protected material too — the
+	// selected archive is spared during retention (plan item 4), and the
+	// excess falls on the next oldest unnamed point so the count still holds.
+	it("RV-4: the marker's source archive is spared the same way — the excess falls on the next oldest unnamed", async () => {
+		const backupsDir = await makeBackupsDir();
+		await seedRestorePoints(backupsDir);
+		// The pending restore was staged FROM the oldest point (an old restore
+		// point re-staged from the list) while its rollback fallback is the
+		// newest: BOTH names are protected.
+		await writeMarker(backupsDir, {
+			extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+			restorePoint: NAMES[3],
+			sourceArchive: NAMES[0],
+		});
+		const lines: string[] = [];
+		const removed = await retainRestorePoints(backupsDir, 3, (message) => lines.push(message));
+
+		// Four points, keep 3, one excess — taken from the SECOND oldest, never
+		// from the named source.
+		expect(removed).toEqual([NAMES[1]]);
+		for (const name of NAMES) {
+			if (name !== NAMES[1]) {
+				await expect(Bun.file(join(backupsDir, name)).exists()).resolves.toBe(true);
+			}
+		}
+		// The spare is a logged decision, never a silent skip.
+		expect(lines.join("\n")).toContain(NAMES[0]);
+	});
+
+	// A source archive whose name is not a restore-point name (the common
+	// listed restore's auto backup) is never in this retention's delete set,
+	// so it protects nothing here.
+	it("RV-4: a source archive that is not a restore-point name spares nothing here — retention proceeds", async () => {
+		const backupsDir = await makeBackupsDir();
+		await seedRestorePoints(backupsDir);
+		await writeMarker(backupsDir, {
+			origin: "recovery",
+			extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+			restorePoint: null,
+			sourceArchive: "auto-2026-12-01T00-00-00-000Z.vtbackup",
 		});
 		const removed = await retainRestorePoints(backupsDir, 3, QUIET_LOG);
 		expect(removed).toEqual([NAMES[0]]);

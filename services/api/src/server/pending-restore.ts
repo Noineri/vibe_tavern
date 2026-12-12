@@ -72,10 +72,14 @@
  * marker's facts and cleans up. A marker claiming both records is corrupt.
  *
  * The recovery variant (SU-11/B): a marker with `origin: "recovery"` and
- * `restorePoint: null` was staged by `stageRecoveryRestore` from an archive
- * already in `backups/` while the app could not start — no restore-point
- * archive exists BY DEFINITION, and the replaced folder is the only copy of
- * the replaced state. The swap itself is unchanged; what is weaker is the
+ * `restorePoint: null` was staged from an archive already in `backups/`
+ * while the current state could not be archived — by `stageRecoveryRestore`
+ * (the app could not start: no restore-point archive exists BY DEFINITION)
+ * and, since RV-4, by `stageHealthyArchiveRestore` when its restore-point
+ * write failed on the healthy server (the owner's rule of 2026-12-12: the
+ * restore is never refused for want of a copy). In both cases the replaced
+ * folder is the only copy of the replaced state. The swap itself is
+ * unchanged; what is weaker is the
  * rollback's fallback: `restoreItemFromRestorePoint` refuses at once (there
  * is nothing to fall back to, and no recovery root is even created), the
  * item is recorded as a recovery failure, and the outcome is the existing

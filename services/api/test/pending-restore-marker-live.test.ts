@@ -20,8 +20,10 @@
  * Every test writes the marker file directly (raw JSON at
  * `<dataDir>/backups/pending-restore.json`) — the reader must trust nothing
  * beyond the shape, exactly as the hook's gate reads back its marker as
- * data. mkdtemp `vt-marker-live-` roots; no manual rm (the test:file
- * wrapper's private TEMP root is swept on exit).
+ * data. RV-4 widens the echoed facts with the marker's `sourceArchive`
+ * (the archive a listed staging was staged from; null when absent or
+ * wrongly typed). mkdtemp `vt-marker-live-` roots; no manual rm (the
+ * test:file wrapper's private TEMP root is swept on exit).
  */
 import { describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
@@ -65,13 +67,32 @@ describe("readLiveRestoreMarker — the disk's truth about a pending swap", () =
 	it("a fresh marker is live and its referenced material is echoed", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, `${JSON.stringify(FRESH_MARKER)}\n`);
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: EXTRACTION_DIR, restorePoint: RESTORE_POINT });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({
+			extractionDir: EXTRACTION_DIR,
+			restorePoint: RESTORE_POINT,
+			sourceArchive: null,
+		});
+	});
+
+	it("a marker naming its source archive echoes it — the archive this pending restore was staged from (RV-4)", async () => {
+		const dataDir = await makeDataDir();
+		const sourceArchive = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, sourceArchive })}\n`);
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({
+			extractionDir: EXTRACTION_DIR,
+			restorePoint: RESTORE_POINT,
+			sourceArchive,
+		});
 	});
 
 	it("a recovery marker (null restore point) is live with a null restore point", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, origin: "recovery", restorePoint: null })}\n`);
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: EXTRACTION_DIR, restorePoint: null });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({
+			extractionDir: EXTRACTION_DIR,
+			restorePoint: null,
+			sourceArchive: null,
+		});
 	});
 
 	it("a completed swap's marker is resolved — the next start moves nothing, so nothing is live", async () => {
@@ -89,30 +110,44 @@ describe("readLiveRestoreMarker — the disk's truth about a pending swap", () =
 	it("a marker claiming BOTH records is live — the contradiction the gate calls corrupt is never read as resolved", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, swapCompleted: true, swapRolledBack: true })}\n`);
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: EXTRACTION_DIR, restorePoint: RESTORE_POINT });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({
+			extractionDir: EXTRACTION_DIR,
+			restorePoint: RESTORE_POINT,
+			sourceArchive: null,
+		});
 	});
 
 	it("a non-boolean record value is live — a marker this build cannot interpret is never resolved", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, swapCompleted: "yes" })}\n`);
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: EXTRACTION_DIR, restorePoint: RESTORE_POINT });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({
+			extractionDir: EXTRACTION_DIR,
+			restorePoint: RESTORE_POINT,
+			sourceArchive: null,
+		});
 	});
 
 	it("an unparseable marker file is live with no usable facts — the need is unknown, never proven absent", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, "{ this is not json");
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null, sourceArchive: null });
 	});
 
 	it("a parsed non-object (array, string, number) is live with no usable facts", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, "[1,2,3]");
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null, sourceArchive: null });
 	});
 
 	it("wrongly-typed reference fields degrade to null, the rest still travels", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, extractionDir: 42 })}\n`);
-		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: RESTORE_POINT });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: RESTORE_POINT, sourceArchive: null });
+	});
+
+	it("a wrongly-typed sourceArchive degrades to null, the rest still travels (RV-4)", async () => {
+		const dataDir = await makeDataDir();
+		await writeMarkerFile(dataDir, `${JSON.stringify({ ...FRESH_MARKER, sourceArchive: 42 })}\n`);
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: EXTRACTION_DIR, restorePoint: RESTORE_POINT, sourceArchive: null });
 	});
 });

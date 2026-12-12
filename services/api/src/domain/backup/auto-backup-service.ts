@@ -36,7 +36,9 @@
  * one is deterministic under the single-flight lock). Retention also never
  * touches a `.tmp-` file, the updater's `pre-update-*.db` snapshots, a
  * future `pre-restore-*` archive (BR-6's), a subdirectory, or anything
- * outside `backups/`.
+ * outside `backups/` — and since RV-4 it spares, for as long as a
+ * pending-restore marker is live, every archive that marker names (its
+ * staged-from source archive above all).
  *
  * forks: 1 — services/api/src/domain/backup/restore-service.ts
  * (retainRestorePoints: the same whole-name-pattern retention, this unit's
@@ -44,7 +46,7 @@
  */
 
 import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
 	BackupArchivePump,
 	SNAPSHOT_ARCHIVE_NAME,
@@ -54,6 +56,7 @@ import {
 	type PackedEntry,
 } from "./backup-service.js";
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
+import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
 /** One automatic backup per this interval: newer than this means skip. */
 const AUTO_BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -308,8 +311,25 @@ async function newestAutomaticBackupTimestamp(backupsDir: string): Promise<numbe
  * (BR-6's), never anything outside backups/. A per-file delete failure is
  * logged and the walk continues — retention is best-effort after a complete
  * write.
+ *
+ * RV-4: an archive a LIVE pending-restore marker names is never removed —
+ * the marker's `sourceArchive` (the archive a listed restore was staged
+ * from) and, defensively, its `restorePoint` are spared, the excess falls on
+ * the next oldest unprotected and the keep count still holds (the
+ * restore-point retention's RV-3 spare idiom). The marker is read through
+ * the ONE liveness reader (`readLiveRestoreMarker` — never a second reading
+ * of the file): a resolved marker protects nothing, and a live marker the
+ * reader cannot parse suspends the whole run — the need is unknown, never
+ * proven absent.
  */
 async function retainAutomaticBackups(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
+	const live = await readLiveRestoreMarker(dirname(backupsDir));
+	if (live !== null && live.extractionDir === null) return [];
+	const sparedNames = new Set(
+		live === null
+			? []
+			: [live.restorePoint, live.sourceArchive].filter((name): name is string => name !== null && isAutoBackupName(name)),
+	);
 	const dirents = await readdir(backupsDir, { withFileTypes: true });
 	const backups: Array<{ name: string; timestamp: number }> = [];
 	for (const dirent of dirents) {
@@ -325,6 +345,12 @@ async function retainAutomaticBackups(backupsDir: string, keepCount: number, log
 	let excess = backups.length - keepCount;
 	for (const backup of backups) {
 		if (excess <= 0) break;
+		// A spared archive keeps its keep-count slot: skip it without
+		// decrementing, so the excess falls on the next oldest unprotected.
+		if (sparedNames.has(backup.name)) {
+			log(`[backup] automatic backup retention spares ${backup.name} — the live pending-restore marker names it`);
+			continue;
+		}
 		excess -= 1;
 		try {
 			await rm(join(backupsDir, backup.name), { force: true });

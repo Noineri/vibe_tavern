@@ -456,6 +456,48 @@ describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 		)).toBe(true);
 	});
 
+	it("stages a listed archive with a verified restore point built from the runtime-seam DB (RV-4)", async () => {
+		// A REAL archive of THIS install (the override DB — the decoy at the
+		// data-dir default path would fail this pin if the adapter recomputed
+		// the DB path instead of resolveRuntimeStorePaths), placed directly in
+		// backups/ — the archives-list source.
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		const created = await adapter.createBackup({ secretsIncluded: true, tracesIncluded: true });
+		await extractDownload(created.archive, "listed-restore-source");
+		const archiveBytes = new Uint8Array(await readFile(join(dataRoot, "artifacts", "listed-restore-source.zip")));
+		const archiveName = "auto-2026-05-01T00-00-00-000Z.vtbackup";
+		await writeFile(join(dataDir, "backups", archiveName), archiveBytes);
+
+		const staged = await adapter.restoreBackupArchive({ name: archiveName });
+		expect(staged.restartRequired).toBe(true);
+		expect(staged.name).toBe(archiveName);
+		expect(staged.kind).toBe("full");
+		expect(typeof staged.createdAt).toBe("string");
+
+		// The marker: the healthy form — the restore point named, NO origin —
+		// naming the archive it was staged from; the staged extraction
+		// survives for the swap hook.
+		const marker = JSON.parse(await Bun.file(pendingRestoreMarkerPath(dataDir)).text()) as PendingRestoreMarker;
+		expect(marker.mode).toBe("replace");
+		expect(marker.uploadId.length).toBeGreaterThan(0);
+		expect(marker.sourceArchive).toBe(archiveName);
+		expect(marker.origin).toBeUndefined();
+		expect(marker.restorePoint).toMatch(/^pre-restore-.+\.vtbackup$/);
+		const restorePointName = marker.restorePoint;
+		if (restorePointName === null) throw new Error("the healthy staging's marker carries no restore point");
+		expect(await stat(join(dataDir, ...marker.extractionDir.split("/"))).then((s) => s.isDirectory(), () => false)).toBe(true);
+
+		// The restore point was verified from the REAL seam DB: its snapshot
+		// carries the override DB's seeded key (the decoy would fail here).
+		const restorePointPath = join(dataDir, "backups", restorePointName);
+		expect(await stat(restorePointPath).then(() => true, () => false)).toBe(true);
+		const zipPath = join(dataRoot, "artifacts", "listed-restore-point.zip");
+		const restorePointDir = join(dataRoot, "artifacts", "listed-restore-point");
+		await writeFile(zipPath, new Uint8Array(await readFile(restorePointPath)));
+		await extractArchive(zipPath, restorePointDir);
+		expect(snapshotKey(restorePointDir)).toBe(API_KEY);
+	});
+
 	it("reads the last swap's outcome: null before any swap, verbatim once recorded, null when unreadable", async () => {
 		// Staging alone never writes a result file — only the start-up swap
 		// does (this fixture has staged, but no swap has ever run).

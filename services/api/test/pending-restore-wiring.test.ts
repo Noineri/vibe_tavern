@@ -45,10 +45,13 @@ const DATA_DIR = join("vt", "wiring", "data");
 const DB_PATH = join("vt", "wiring", "data", "vibe-tavern.db");
 
 /** The marker a failed swap leaves — live, referencing its staged extraction
- *  and its restore point (the sweep's and retention's spare inputs). */
+ *  and its restore point (the sweep's and retention's spare inputs). RV-4
+ *  widened the reader's echoed facts with the staged-from archive (null when
+ *  the marker does not carry one). */
 const LIVE_MARKER_FACTS = {
 	extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
 	restorePoint: "pre-restore-2026-12-04T12-00-00-000Z.vtbackup",
+	sourceArchive: null,
 };
 
 /** A fake liveness reader: the given facts for calls recording the data dir,

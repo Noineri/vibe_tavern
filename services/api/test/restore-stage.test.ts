@@ -46,13 +46,16 @@ import {
 	deleteRestorableArchive,
 	listRestorableArchives,
 	pendingRestoreMarkerPath,
+	stageHealthyArchiveRestore,
 	stageRecoveryRestore,
 	stageReplaceRestore,
 	writeMarker,
 	RESTORE_POINT_KEEP_COUNT,
 	type PendingRestoreMarker,
+	type StageHealthyArchiveRestoreInput,
 	type StageRecoveryRestoreInput,
 	type StageReplaceRestoreInput,
+	type StagedHealthyArchiveRestore,
 	type StagedRecoveryRestore,
 	type StagedReplaceRestore,
 } from "../src/domain/backup/restore-service.js";
@@ -363,6 +366,36 @@ async function runRecoveryStage(
 async function stagingChildCount(fixture: RestoreStageFixture): Promise<number> {
 	if (!(await exists(fixture.stagingRoot))) return 0;
 	return (await readdir(fixture.stagingRoot)).length;
+}
+
+/** Run the HEALTHY listed staging under test with the fixture's seams; the
+ *  overrides let a test inject its own clock, journal readers, link/rm
+ *  seams, log or DB path for a failure-side pin. The dbPath override IS the
+ *  archive-creation seam: the restore point is built FROM that file. */
+async function runHealthyStage(
+	fixture: RestoreStageFixture,
+	archiveName: string,
+	overrides: Partial<Pick<StageHealthyArchiveRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "dbPath">> = {},
+): Promise<StagedHealthyArchiveRestore> {
+	return stageHealthyArchiveRestore({
+		archiveName,
+		dataDir: fixture.dataDir,
+		dbPath: overrides.dbPath ?? fixture.dbPath,
+		vtVersion: VT_VERSION,
+		readRunningMigrationJournal: overrides.readRunningMigrationJournal ?? fixture.readRunningMigrationJournal,
+		readApplicationMigrationJournal: overrides.readApplicationMigrationJournal ?? fixture.readRunningMigrationJournal,
+		now: overrides.now,
+		link: overrides.link,
+		rm: overrides.rm,
+		log: overrides.log ?? (() => {}),
+	});
+}
+
+/** Write the pending marker file directly (raw JSON) — the delete's
+ *  protection and retention read the disk's truth, exactly as the sweep
+ *  does; the tests lean on that. */
+async function writeRawMarker(dataDir: string, fields: Record<string, unknown>): Promise<void> {
+	await writeFile(pendingRestoreMarkerPath(dataDir), `${JSON.stringify({ markerVersion: 1, mode: "replace", ...fields })}\n`, "utf-8");
 }
 
 /** Probe whether THIS fixture's filesystem supports hard links (the staged
@@ -711,10 +744,12 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 		expect(outcome.nonce.length).toBeGreaterThan(0);
 
 		// The marker: the recovery variant — mode replace, no restore point,
-		// the staged extraction under backups/staging/.
+		// the staged extraction under backups/staging/. RV-4: it names the
+		// archive it was staged from.
 		const marker = await readMarker(fixture);
 		expect(marker.origin).toBe("recovery");
 		expect(marker.restorePoint).toBeNull();
+		expect(marker.sourceArchive).toBe(ARCHIVE_NAME);
 		expect(marker.mode).toBe("replace");
 		expect(marker.kind).toBe("full");
 		expect(marker.nonce).toBe(outcome.nonce);
@@ -1109,6 +1144,243 @@ describe("stageRecoveryRestore — the recovery staging (SU-11/B)", () => {
 	}, SLOW_TEST_TIMEOUT_MS);
 });
 
+describe("stageHealthyArchiveRestore — the healthy listed restore (RV-4)", () => {
+	const ARCHIVE_NAME = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+
+	it("stages a listed archive the way an uploaded replace is staged: a COMPLETE verified restore point, then the marker", async () => {
+		const fixture = await makeFixture();
+		const before = await fixture.liveFileHashes();
+		await putBackupArchive(fixture, ARCHIVE_NAME, { now: () => FIXED_NOW });
+		const archiveBefore = sha(new Uint8Array(await readFile(join(fixture.backupsDir, ARCHIVE_NAME))));
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME);
+
+		// The answer names the restore point the staging made.
+		expect(outcome.archiveName).toBe(ARCHIVE_NAME);
+		expect(outcome.kind).toBe("full");
+		expect(outcome.createdAt).toBe(FIXED_NOW.toISOString());
+		expect(outcome.nonce.length).toBeGreaterThan(0);
+		expect(outcome.restorePointName).toMatch(RESTORE_POINT_NAME_PATTERN);
+		expect(outcome.removedByRetention).toEqual([]);
+		const restorePointName = outcome.restorePointName;
+		if (restorePointName === null) throw new Error("the healthy staging answered without its restore point");
+
+		// The restore point is COMPLETE (keys and traces included) and passes
+		// BR-5's validator — the same boundary the replace staging's pin reads.
+		await validateRestorePoint(fixture, restorePointName, async (validated) => {
+			expect(validated.manifest?.kind).toBe("full");
+			expect(validated.manifest?.secretsIncluded).toBe(true);
+			expect(validated.manifest?.tracesIncluded).toBe(true);
+			const dbCopy = join(fixture.dataRoot, ".tmp-healthy-restore-point-inspect.db");
+			await copyFile(validated.dbFile, dbCopy);
+			const snapshot = new Database(dbCopy, { readonly: true });
+			try {
+				const key = snapshot.query("SELECT api_key FROM provider_profiles").get() as { api_key: string };
+				expect(key.api_key).toBe(API_KEY);
+				const traces = snapshot.query("SELECT COUNT(*) AS count FROM prompt_traces").get() as { count: number };
+				expect(Number(traces.count)).toBe(1);
+			} finally {
+				snapshot.close();
+			}
+		});
+
+		// The marker: the healthy form — the restore point named, NO origin —
+		// and it names the archive it was staged from.
+		const marker = await readMarker(fixture);
+		expect(marker.mode).toBe("replace");
+		expect(marker.kind).toBe("full");
+		expect(marker.restorePoint).toBe(outcome.restorePointName);
+		expect(marker.origin).toBeUndefined();
+		expect(marker.sourceArchive).toBe(ARCHIVE_NAME);
+		expect(marker.nonce).toBe(outcome.nonce);
+		const extractionStat = await stat(join(fixture.dataDir, ...marker.extractionDir.split("/")));
+		expect(extractionStat.isDirectory()).toBe(true);
+
+		// The original archive is never moved, renamed or written.
+		expect(await exists(join(fixture.backupsDir, ARCHIVE_NAME))).toBe(true);
+		expect(sha(new Uint8Array(await readFile(join(fixture.backupsDir, ARCHIVE_NAME))))).toBe(archiveBefore);
+		// Nothing of the run lingers: the verify directory is gone, staging
+		// holds exactly the staged upload, no `.tmp-` marker remains.
+		expect((await readdir(fixture.stagingRoot)).length).toBe(1);
+		expect((await readdir(fixture.backupsDir)).sort()).not.toContain(".tmp-pending-restore.json");
+		// Nothing live was touched.
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	it("retention runs after the verified restore point and keeps the newest three", async () => {
+		const fixture = await makeFixture();
+		// Three seeded restore points older than the run's own (the wall clock
+		// is 2026-12): the oldest must go, the other two stay.
+		for (const stamp of ["2026-01-01T00-00-00-000Z", "2026-01-02T00-00-00-000Z", "2026-01-03T00-00-00-000Z"]) {
+			await writeFile(join(fixture.backupsDir, `pre-restore-${stamp}.vtbackup`), `junk restore point ${stamp}`, "utf-8");
+		}
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME);
+		const restorePointName = outcome.restorePointName;
+		if (restorePointName === null) throw new Error("the healthy staging answered without its restore point");
+
+		expect(await restorePointNames(fixture)).toEqual([
+			"pre-restore-2026-01-02T00-00-00-000Z.vtbackup",
+			"pre-restore-2026-01-03T00-00-00-000Z.vtbackup",
+			restorePointName,
+		]);
+		expect(outcome.removedByRetention).toEqual(["pre-restore-2026-01-01T00-00-00-000Z.vtbackup"]);
+	});
+
+	// THE owner's rule of 2026-12-12 (her words: the user is never blocked
+	// from launching Vibe Tavern or from trying to repair an install): a
+	// restore point that cannot be WRITTEN never stops the restore — it goes
+	// on without one and says so. The forced failure is REAL, on the path:
+	// the DB path the staging builds the restore point FROM holds bytes that
+	// are not a database, so the landed create pipeline itself fails there.
+	it("THE owner's rule: a restore point that cannot be created never stops the restore — the marker takes the recovery form", async () => {
+		const fixture = await makeFixture();
+		const before = await fixture.liveFileHashes();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const brokenDbPath = join(fixture.dataRoot, "broken", "not-a-database.db");
+		await mkdir(join(brokenDbPath, ".."), { recursive: true });
+		await writeFile(brokenDbPath, "these bytes are not a sqlite database", "utf-8");
+		// Excess restore points seeded BEFORE the run: the fail-open run must
+		// not cost the user any of them (no retention without a written point).
+		for (const stamp of ["2026-01-01T00-00-00-000Z", "2026-01-02T00-00-00-000Z", "2026-01-03T00-00-00-000Z", "2026-01-04T00-00-00-000Z"]) {
+			await writeFile(join(fixture.backupsDir, `pre-restore-${stamp}.vtbackup`), `junk ${stamp}`, "utf-8");
+		}
+		const lines: string[] = [];
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME, { dbPath: brokenDbPath, log: (message) => lines.push(message) });
+
+		// The restore went ON: the staging completed and SAYS it made no copy.
+		expect(outcome.archiveName).toBe(ARCHIVE_NAME);
+		expect(outcome.restorePointName).toBeNull();
+		expect(outcome.removedByRetention).toEqual([]);
+		// The marker takes the recovery variant's own form — origin
+		// "recovery", restorePoint null — because that form means exactly
+		// this: a current state that could not be archived. The source
+		// archive still travels.
+		const marker = await readMarker(fixture);
+		expect(marker.origin).toBe("recovery");
+		expect(marker.restorePoint).toBeNull();
+		expect(marker.sourceArchive).toBe(ARCHIVE_NAME);
+		// The failure is logged with its cause, never in silence.
+		expect(lines.join("\n")).toContain("could not be written");
+		// No restore point was written and no retention ran — all four seeded
+		// points survive.
+		expect(await restorePointNames(fixture)).toHaveLength(4);
+		// The verify directory is gone: staging holds exactly the staged
+		// upload this call created.
+		expect((await readdir(fixture.stagingRoot)).length).toBe(1);
+		// Nothing live was touched.
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	// A second REAL failure on the path: the restore point's final name is
+	// occupied, and the writer's never-overwrite rule refuses — the same
+	// fail-open outcome, never a refusal of the restore.
+	it("a restore point whose final name is occupied fails the same way — the restore goes on without one", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const stamp = FIXED_NOW.toISOString().replace(/[:.]/g, "-");
+		const occupied = `pre-restore-${stamp}.vtbackup`;
+		await writeFile(join(fixture.backupsDir, occupied), "seeded collision", "utf-8");
+
+		const outcome = await runHealthyStage(fixture, ARCHIVE_NAME, { now: () => FIXED_NOW });
+
+		expect(outcome.restorePointName).toBeNull();
+		const marker = await readMarker(fixture);
+		expect(marker.origin).toBe("recovery");
+		expect(marker.restorePoint).toBeNull();
+		expect(marker.sourceArchive).toBe(ARCHIVE_NAME);
+		// The occupied file is untouched, and the staging completed.
+		expect(await readFile(join(fixture.backupsDir, occupied), "utf-8")).toBe("seeded collision");
+		expect((await readdir(fixture.stagingRoot)).length).toBe(1);
+	});
+
+	// SU-12/A1's contract, at the healthy staging's own marker write: the
+	// staging directory THIS call created (the link or copy, the extraction)
+	// and the `.tmp-` leftover are removed; the ORIGINAL error is rethrown.
+	it("a failed marker write removes the staging directory this call created and rethrows the original error", async () => {
+		const fixture = await makeFixture();
+		await putBackupArchive(fixture, ARCHIVE_NAME);
+		const tmpMarkerPath = join(fixture.backupsDir, ".tmp-pending-restore.json");
+		await mkdir(tmpMarkerPath, { recursive: true });
+
+		let error: unknown = null;
+		try {
+			await runHealthyStage(fixture, ARCHIVE_NAME);
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).not.toBeNull();
+		expect(error).not.toBeInstanceOf(DomainError);
+		expect((error as Error).message).toMatch(/EISDIR|illegal operation on a directory/i);
+		expect(await stagingChildCount(fixture)).toBe(0);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+		expect(await exists(tmpMarkerPath)).toBe(false);
+		// The original archive stays untouched in backups/.
+		expect(await exists(join(fixture.backupsDir, ARCHIVE_NAME))).toBe(true);
+	});
+
+	// The order IS the safety, at the healthy staging's own seam: the
+	// incoming archive is validated BEFORE the restore point phase — a
+	// refused archive never costs the user one.
+	it("a refused archive never costs a restore point: the validation refusal answers before the restore-point phase", async () => {
+		const fixture = await makeFixture();
+		// A zip that is neither a manifest archive nor a legacy data-dir zip.
+		await writeFile(join(fixture.backupsDir, "broken.vtbackup"), zipSync({ "readme.txt": encode("not a vibe tavern backup") }));
+		for (const stamp of ["2026-01-01T00-00-00-000Z", "2026-01-02T00-00-00-000Z", "2026-01-03T00-00-00-000Z"]) {
+			await writeFile(join(fixture.backupsDir, `pre-restore-${stamp}.vtbackup`), `junk ${stamp}`, "utf-8");
+		}
+		const before = await fixture.liveFileHashes();
+
+		let refusal: unknown = null;
+		try {
+			await runHealthyStage(fixture, "broken.vtbackup");
+		} catch (error) {
+			refusal = error;
+		}
+		expect(refusal).toBeInstanceOf(DomainError);
+		expect((refusal as DomainError).details?.reason).toBe("not_a_backup");
+
+		// No marker, the staging directory this call created is gone, and
+		// every seeded restore point survives.
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+		expect(await stagingChildCount(fixture)).toBe(0);
+		expect(await restorePointNames(fixture)).toHaveLength(3);
+		expect(await fixture.liveFileHashes()).toEqual(before);
+	});
+
+	it("refuses a hostile name before anything is written, and a missing archive with the named NotFound", async () => {
+		const fixture = await makeFixture();
+		for (const archiveName of ["../x.vtbackup", "sub/x.vtbackup", "x.zip", ".tmp-auto-x.vtbackup", ".", ""]) {
+			let refusal: unknown = null;
+			try {
+				await runHealthyStage(fixture, archiveName);
+			} catch (error) {
+				refusal = error;
+			}
+			expect(refusal).toBeInstanceOf(DomainError);
+			expect((refusal as DomainError).details?.reason).toBe("invalid_archive_name");
+		}
+		// The name gate refuses before anything is written: no staging child,
+		// no marker.
+		expect(await stagingChildCount(fixture)).toBe(0);
+		expect(await exists(pendingRestoreMarkerPath(fixture.dataDir))).toBe(false);
+
+		let notFound: unknown = null;
+		try {
+			await runHealthyStage(fixture, "absent-2026-01-01T00-00-00-000Z.vtbackup");
+		} catch (error) {
+			notFound = error;
+		}
+		expect(notFound).toBeInstanceOf(DomainError);
+		expect((notFound as DomainError).kind).toBe("NotFound");
+		expect((notFound as DomainError).details?.reason).toBe("archive_not_found");
+		// The file gate refuses before the staging directory is created.
+		expect(await stagingChildCount(fixture)).toBe(0);
+	});
+});
+
 describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () => {
 	// SU-12/A1: a file that vanishes between the readdir and its stat (a
 	// concurrent sweep, a delete behind the list) must not reject the WHOLE
@@ -1347,6 +1619,79 @@ describe("deleteRestorableArchive — the Data section's archive delete (BR-10)"
 		expect(refusal?.details?.["reason"]).toBe("archive_not_found");
 		// The directory and its content survive.
 		expect(await exists(join(fixture.backupsDir, "folder.vtbackup", "inside.bin"))).toBe(true);
+	});
+
+	// RV-4: what a LIVE pending-restore marker names is never deletable — the
+	// marker's restore point (the swap's rollback fallback) and its source
+	// archive (the archive this pending restore was staged from, which the
+	// user can re-stage when the swap fails) are the pending restore's own
+	// material. The refusal is the named Conflict with the stable
+	// `protected_by_pending_restore` reason.
+	it("refuses an archive a live marker names (its source archive or its restore point) with the named Conflict", async () => {
+		const fixture = await makeFixture();
+		const sourceName = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		const restorePointName = "pre-restore-2026-12-02T10-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, sourceName);
+		await writeFile(join(fixture.backupsDir, restorePointName), "restore point bytes", "utf-8");
+		const sibling = "auto-2026-12-05T00-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, sibling);
+		await writeRawMarker(fixture.dataDir, {
+			extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+			restorePoint: restorePointName,
+			sourceArchive: sourceName,
+		});
+
+		for (const protectedName of [sourceName, restorePointName]) {
+			let refusal: DomainError | null = null;
+			try {
+				await deleteRestorableArchive({ archiveName: protectedName, dataDir: fixture.dataDir });
+			} catch (error) {
+				refusal = error as DomainError;
+			}
+			expect(refusal?.kind, protectedName).toBe("Conflict");
+			expect(refusal?.details?.["reason"], protectedName).toBe("protected_by_pending_restore");
+			// The protected file survives.
+			expect(await exists(join(fixture.backupsDir, protectedName))).toBe(true);
+		}
+
+		// An archive the marker does not name deletes as today.
+		await deleteRestorableArchive({ archiveName: sibling, dataDir: fixture.dataDir });
+		expect(await exists(join(fixture.backupsDir, sibling))).toBe(false);
+	});
+
+	// RV-3's rule, at the delete: a live marker the reader cannot parse
+	// suspends the protection decision the conservative way — every archive
+	// is refused, because the need is unknown, never proven absent.
+	it("a live marker the reader cannot parse refuses every delete — the need is unknown, never proven absent", async () => {
+		const fixture = await makeFixture();
+		const name = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, name);
+		await writeFile(pendingRestoreMarkerPath(fixture.dataDir), "{ this is not json", "utf-8");
+
+		let refusal: DomainError | null = null;
+		try {
+			await deleteRestorableArchive({ archiveName: name, dataDir: fixture.dataDir });
+		} catch (error) {
+			refusal = error as DomainError;
+		}
+		expect(refusal?.kind).toBe("Conflict");
+		expect(refusal?.details?.["reason"]).toBe("protected_by_pending_restore");
+		expect(await exists(join(fixture.backupsDir, name))).toBe(true);
+	});
+
+	it("a resolved marker (a finished-outcome record) protects nothing — the delete proceeds", async () => {
+		const fixture = await makeFixture();
+		const name = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, name);
+		await writeRawMarker(fixture.dataDir, {
+			extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+			restorePoint: "pre-restore-2026-12-02T10-00-00-000Z.vtbackup",
+			sourceArchive: name,
+			swapCompleted: true,
+		});
+
+		await deleteRestorableArchive({ archiveName: name, dataDir: fixture.dataDir });
+		expect(await exists(join(fixture.backupsDir, name))).toBe(false);
 	});
 });
 

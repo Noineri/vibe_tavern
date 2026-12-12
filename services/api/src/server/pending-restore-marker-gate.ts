@@ -22,6 +22,7 @@ import { isSafeRelativeEntryPath } from "../domain/backup/backup-validator.js";
 import { backupTimestamp } from "../domain/backup/auto-backup-service.js";
 import {
 	isReplacedDirName,
+	isRestorableArchiveName,
 	isRestorePointName,
 	type MarkerMergeConflictPolicy,
 	type PendingMergeMediaOp,
@@ -207,6 +208,17 @@ export function gateMarker(
 	if (swapCompleted === true && swapRolledBack === true) {
 		return { refusal: { reason: "corrupt_marker", detail: "both swapCompleted and swapRolledBack", removeMarker: false } };
 	}
+	// The staged-from archive (RV-4): both LISTED stagings record the
+	// `backups/` archive they staged from; an uploaded marker never carries
+	// it, and neither do markers written before the field existed. It is a
+	// string a consumer joins into a `backups/` path (the delete's
+	// protection), so when present it must pass the ONE restorable-archive
+	// name rule — anything else is a crafted marker, refused under the same
+	// unsafe_marker_path policy as a crafted restorePoint or replacedDir.
+	const rawSourceArchive: unknown = record["sourceArchive"];
+	if (rawSourceArchive !== undefined && (typeof rawSourceArchive !== "string" || !isRestorableArchiveName(rawSourceArchive))) {
+		return { refusal: { reason: "unsafe_marker_path", detail: `sourceArchive ${String(rawSourceArchive)}`, removeMarker: false } };
+	}
 
 	const rawRestorePoint: unknown = record["restorePoint"];
 	// The restore point is a string — OR null together with the recovery
@@ -334,6 +346,11 @@ export function gateMarker(
 		// marker is rewritten as the swap progresses) — a recovery marker
 		// must still be one after its journal was saved.
 		...(origin === "recovery" ? { origin: "recovery" as const } : {}),
+		// The staged-from archive travels the same way (RV-4) — the delete's
+		// protection must still see it after every progress save. It reached
+		// this point only as a string passing the ONE name rule (anything
+		// else refused above).
+		...(typeof rawSourceArchive === "string" ? { sourceArchive: rawSourceArchive } : {}),
 		// The completion record travels the same way (SU-12/A1) — the final
 		// save of a completed swap must still carry it.
 		...(swapCompleted === true ? { swapCompleted: true as const } : {}),

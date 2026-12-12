@@ -32,6 +32,7 @@ import { Database } from "bun:sqlite";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { runAutomaticBackup, type AutoBackupOutcome } from "../src/domain/backup/auto-backup-service.js";
+import { pendingRestoreMarkerPath } from "../src/domain/backup/pending-restore-marker-live.js";
 import type { BackupManifest } from "../src/domain/backup/backup-manifest.js";
 
 const NOW = new Date("2026-12-04T12:00:00.000Z");
@@ -402,6 +403,68 @@ describe("runAutomaticBackup — the unit contract (BR-3b)", () => {
 		expect(listing.dirs).toEqual([dirNamedLikeBackup]);
 		// …and nothing outside backups/ was deleted.
 		expect(await readFile(outsideBackups, "utf-8")).toBe("outside the backups folder — never deleted");
+	});
+
+	// RV-4: an archive a LIVE pending-restore marker names is never removed —
+	// the marker's source archive (the archive a listed restore was staged
+	// from) is spared, the excess falls on the next oldest unprotected, and
+	// the keep count still holds.
+	it("RV-4: retention spares the archive a live marker names — the excess falls on the next oldest", async () => {
+		const fixture = await makeFixture();
+		await mkdir(fixture.backupsDir, { recursive: true });
+		const keep8 = staleAuto("2026-12-03T08:00:00.000Z");
+		const keep9 = staleAuto("2026-12-03T09:00:00.000Z");
+		const keep10 = staleAuto("2026-12-03T10:00:00.000Z"); // 26 h old — the run is due
+		for (const name of [keep8, keep9, keep10]) {
+			await writeFile(join(fixture.backupsDir, name), `seeded ${name}`, "utf-8");
+		}
+		// The pending restore was staged FROM the oldest automatic backup — a
+		// live recovery-form marker (no restore point) naming it.
+		await writeFile(
+			pendingRestoreMarkerPath(fixture.dataDir),
+			`${JSON.stringify({
+				markerVersion: 1,
+				mode: "replace",
+				origin: "recovery",
+				extractionDir: "backups/staging/11111111-2222-3333-4444-555555555555/extracted",
+				restorePoint: null,
+				sourceArchive: keep8,
+			})}\n`,
+			"utf-8",
+		);
+
+		const { outcome, logs } = await runAuto(fixture, { keepCount: 2 });
+		const written = expectStatus(outcome, "written");
+		// Four automatic backups, keep 2 — two excess; the protected oldest is
+		// skipped (and logged), the excess falls on the next two.
+		expect(written.removedByRetention).toEqual([keep9, keep10].sort());
+		expect(logs.map((line) => line.message).join("\n")).toContain(keep8);
+		const listing = await listBackups(fixture.backupsDir);
+		// The listing includes the live marker file itself (it sits directly
+		// in backups/): the fresh archive, the spared oldest — and nothing else.
+		expect(listing.files).toEqual([autoName(NOW), keep8, "pending-restore.json"].sort());
+	});
+
+	// RV-3's rule, at the automatic retention: a live marker the reader
+	// cannot parse suspends the whole run — the need is unknown, never
+	// proven absent.
+	it("RV-4: a live marker the reader cannot parse suspends automatic retention — nothing is removed", async () => {
+		const fixture = await makeFixture();
+		await mkdir(fixture.backupsDir, { recursive: true });
+		const keep8 = staleAuto("2026-12-03T08:00:00.000Z");
+		const keep10 = staleAuto("2026-12-03T10:00:00.000Z"); // 26 h old — the run is due
+		for (const name of [keep8, keep10]) {
+			await writeFile(join(fixture.backupsDir, name), `seeded ${name}`, "utf-8");
+		}
+		await writeFile(pendingRestoreMarkerPath(fixture.dataDir), "{ this is not json", "utf-8");
+
+		const { outcome } = await runAuto(fixture, { keepCount: 1 });
+		const written = expectStatus(outcome, "written");
+		expect(written.removedByRetention).toEqual([]);
+		const listing = await listBackups(fixture.backupsDir);
+		// The unreadable marker file itself is in the listing too — nothing of
+		// the retention's delete set moved.
+		expect(listing.files).toEqual([autoName(NOW), keep8, keep10, "pending-restore.json"].sort());
 	});
 
 	it("a write forced to fail mid-way leaves no automatic backup and no temp file, and is logged", async () => {

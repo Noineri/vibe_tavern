@@ -22,7 +22,7 @@
  * the named archive. Every response carries `Cache-Control: no-store`.
  */
 import { describe, it, expect, beforeAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile, stat, readdir, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -313,6 +313,50 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 		expect(markerNames).toContain("pending-restore.json");
 	});
 
+	it("the healthy staging makes a verified restore point of the current state and the marker names its source (RV-4)", async () => {
+		peerAddress = () => "127.0.0.1";
+		const name = "auto-2026-03-03T00-00-00-000Z.vtbackup";
+		await seedArchive(name);
+		const stopsBefore = stops;
+		const exitsBefore = exits.length;
+
+		const res = await app.request(RESTORE_ARCHIVE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ name }),
+		});
+		expect(res.status).toBe(200);
+		expect(((await res.json()) as { restartRequired: boolean }).restartRequired).toBe(true);
+		await waitForExit(exitsBefore + 1);
+		expect(stops).toBe(stopsBefore + 1);
+
+		// The restore point of the CURRENT state, directly in backups/ — the
+		// healthy staging's fresh, verified copy the uploaded replace also
+		// makes. This file's earlier RV-0 stagings each wrote their own (the
+		// healthy staging serves them all now), so the COUNT on disk is not
+		// this test's pin: the marker names the one THIS staging made, and
+		// that file exists.
+		const markerNames = await readdir(backupsDir);
+		const restorePointNames = markerNames.filter((entry) =>
+			/^pre-restore-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.vtbackup$/.test(entry),
+		);
+		expect(restorePointNames.length).toBeGreaterThan(0);
+		// The marker: the healthy form — restore point named, NO origin —
+		// naming the archive it was staged from. The swap is still the next
+		// start's hook.
+		const marker = JSON.parse(await readFile(join(backupsDir, "pending-restore.json"), "utf-8")) as {
+			restorePoint: string | null;
+			origin?: string;
+			sourceArchive?: string;
+		};
+		expect(marker.restorePoint).not.toBeNull();
+		const markerRestorePoint = marker.restorePoint;
+		if (markerRestorePoint === null) throw new Error("the healthy staging's marker carries no restore point");
+		expect(restorePointNames).toContain(markerRestorePoint);
+		expect(marker.origin).toBeUndefined();
+		expect(marker.sourceArchive).toBe(name);
+	});
+
 	it("refuses an unknown name with the named 404 and never exits", async () => {
 		peerAddress = () => "127.0.0.1";
 		const stopsBefore = stops;
@@ -397,5 +441,27 @@ describe("DELETE /api/backup/archives/:name — the per-row delete", () => {
 		const res = await app.request(`${ARCHIVES_URL}/${encodeURIComponent("../escape.vtbackup")}`, { method: "DELETE" });
 		expect(res.status).toBe(400);
 		expect(((await res.json()) as ErrorEnvelope).error.details?.["reason"]).toBe("invalid_archive_name");
+	});
+
+	// RV-4: what the LIVE pending marker still needs is never deletable —
+	// its source archive and its restore point answer the named 409; the
+	// stable reason is the contract's own (`protected_by_pending_restore`).
+	it("refuses to delete an archive the pending marker still needs, with the stable reason (RV-4)", async () => {
+		peerAddress = () => "127.0.0.1";
+		// The live marker the restore tests above staged — still unresolved
+		// (no swap has ever run in this fixture install).
+		const marker = JSON.parse(await readFile(join(backupsDir, "pending-restore.json"), "utf-8")) as {
+			restorePoint: string | null;
+			sourceArchive?: string;
+		};
+		expect(marker.sourceArchive).toBeDefined();
+		expect(marker.restorePoint).not.toBeNull();
+		for (const protectedName of [marker.sourceArchive as string, marker.restorePoint as string]) {
+			const res = await app.request(`${ARCHIVES_URL}/${encodeURIComponent(protectedName)}`, { method: "DELETE" });
+			expect(res.status, protectedName).toBe(409);
+			expect(((await res.json()) as ErrorEnvelope).error.details?.["reason"], protectedName).toBe("protected_by_pending_restore");
+			// The protected archive survives the refused delete.
+			expect(await stat(join(backupsDir, protectedName)).then(() => true, () => false)).toBe(true);
+		}
 	});
 });

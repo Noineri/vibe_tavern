@@ -29,7 +29,7 @@ import { validateStagedBackup, type RunningMigrationJournal } from "../../domain
 import {
   deleteRestorableArchive,
   listRestorableArchives,
-  stageRecoveryRestore,
+  stageHealthyArchiveRestore,
   stageReplaceRestore,
 } from "../../domain/backup/restore-service.js";
 import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js";
@@ -92,16 +92,29 @@ export class BackupAdapter implements BackupRuntimeApi {
     };
 
     restoreBackupArchive = async (input: BackupArchiveNameRequest): Promise<RecoveryRestoreResponse> => {
-        // The SU-11/A1 journal fallback (the owner's decision) rides along: in
-        // the running app the live store's journal is the first reader, and a
-        // live read that fails falls back to the application's own migrations
-        // — the same two readers the recovery route wires. The domain's
-        // staging result maps onto the ONE wire declaration (the recovery
-        // contract's RecoveryRestoreResponse) here, so the route answers
-        // exactly what the recovery route answers.
-        const staged = await stageRecoveryRestore({
+        // RV-4 (plan item 4, the owner's decisions of 2026-12-12): a restore
+        // from the archives list on the HEALTHY running server is staged the
+        // way an uploaded replace is — validate in full, a fresh VERIFIED
+        // restore point of the current state (the same runtime-seam dbPath
+        // and updater-seam version `restoreBackup` hands its stager), its
+        // retention, the marker LAST naming the restore point and the source
+        // archive. The owner's rule bounds it: a restore point that cannot
+        // be made never refuses the restore — the staging goes on without
+        // one and the marker takes the recovery form, so the emergency
+        // semantics live on exactly where the install cannot be archived.
+        // The SU-11/A1 journal fallback (the owner's decision) rides along
+        // as before: the live store's journal is the first reader, and a
+        // live read that fails falls back to the application's own
+        // migrations — the same two readers the recovery route wires. The
+        // domain's staging result maps onto the ONE wire declaration (the
+        // recovery contract's RecoveryRestoreResponse) here, so the route
+        // answers exactly what the recovery route answers.
+        const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
+        const staged = await stageHealthyArchiveRestore({
             archiveName: input.name,
             dataDir: this.deps.dataDir,
+            dbPath,
+            vtVersion: getCurrentVersion(),
             readRunningMigrationJournal: () => Promise.resolve(this.readRunningMigrationJournal()),
             readApplicationMigrationJournal: readApplicationMigrationJournal(),
             log: this.log,

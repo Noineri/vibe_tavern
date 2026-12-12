@@ -569,6 +569,34 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
 
+	// RV-4: the marker's `sourceArchive` is a file name the delete's
+	// protection joins into a backups/ path, so a crafted one refuses before
+	// any move, under the same unsafe_marker_path policy, exactly as a
+	// crafted restorePoint or replacedDir does.
+	it("refuses a marker whose sourceArchive is not a plain backups/ archive name (RV-4)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const marker = await stageInstallInto(source, target);
+		const canaryPath = join(target.dataRoot, "outside-source-canary.json");
+		await writeFile(canaryPath, '{"canary":"source-archive-probe"}', "utf-8");
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			sourceArchive: "../../escape.vtbackup",
+		});
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = expectStatus(await runHook(target), "failed");
+		expect(outcome.reason).toBe("unsafe_marker_path");
+		expect(outcome.detail).toContain("../../escape.vtbackup");
+		// Refused BEFORE any move: the canary untouched, the staged extraction
+		// still waits, no replaced folder, the marker stays.
+		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"source-archive-probe"}');
+		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
+
 	it("a failed rename-BACK recovers the item from the restore point and rolls back clean (BR-6b/B)", async () => {
 		const source = await makeInstall("A", new Map([["summaries/late.json", utf8('{"late":"source"}')]]));
 		const target = await makeInstall("B");
@@ -1080,6 +1108,10 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
 		expect(marker.origin).toBe("recovery");
 		expect(marker.restorePoint).toBeNull();
+		// RV-4: the marker names the archive the staging was staged from —
+		// the gate passes it (the ONE archive-name rule) and the swap below
+		// applies exactly as before with the field present.
+		expect(marker.sourceArchive).toBe(RECOVERY_ARCHIVE);
 
 		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
 		const incomingHashes = await fileHashes({ ...target, dataDir: extractionDir } as InstallFixture, INCOMING_ITEMS);

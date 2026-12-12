@@ -149,17 +149,18 @@ function requestIsDirectLocal(c: Context): boolean {
  *
  * GET /api/backup/archives + POST /api/backup/archives/restore + DELETE
  * /api/backup/archives/:name (BR-10): the Data section's archive surface —
- * the recovery machinery reused, not rebuilt (`listRestorableArchives`,
- * `stageRecoveryRestore`). Since RV-0 (the owner's remote-boundary decision
- * of 2026-12-12) EVERY one of the three answers every device the owner
- * authorized — the single-user product has no local-only backup action, and
- * the BR-10 direct-local gate is gone; the list carries the ONE
- * `isDirectLocalRequest` derivation as `directLocal` (see
- * `requestIsDirectLocal` above) so a restore confirmed from another device
- * can warn, in its confirm, that Vibe Tavern will close and must be started
- * again on the device it runs on. The staging reuses the recovery request
- * schema (`{ name }`), validates the archive IN FULL, writes the marker (no
- * restore-point archive — the recovery staging's own contract), and exits
+ * the archives-list machinery reused, not rebuilt (`listRestorableArchives`,
+ * and since RV-4 `stageHealthyArchiveRestore` — validate in full, a fresh
+ * VERIFIED restore point of the current state, retention, the marker last;
+ * the emergency recovery screen keeps `stageRecoveryRestore`). Since RV-0
+ * (the owner's remote-boundary decision of 2026-12-12) EVERY one of the
+ * three answers every device the owner authorized — the single-user product
+ * has no local-only backup action, and the BR-10 direct-local gate is gone;
+ * the list carries the ONE `isDirectLocalRequest` derivation as `directLocal`
+ * (see `requestIsDirectLocal` above) so a restore confirmed from another
+ * device can warn, in its confirm, that Vibe Tavern will close and must be
+ * started again on the device it runs on. The staging reuses the recovery
+ * request schema (`{ name }`), validates the archive IN FULL, and exits
  * through the updater's path exactly as the upload flow's restore route
  * does, after the same grace — whoever's device confirmed it.
  */
@@ -337,8 +338,9 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       const parsed = recoveryRestoreRequestSchema.safeParse(json);
       if (!parsed.success) throw validation("Invalid backup archive restore request.", { issues: parsed.error.issues });
       const staged = await runtime.restoreBackupArchive({ name: parsed.data.name });
-      // The staging completed — the marker is in place (no restore-point
-      // archive: the staging's own contract, the recovery screen's law).
+      // The staging completed — the marker is in place (RV-4: a fresh
+      // VERIFIED restore point too, unless the current state could not be
+      // archived — then the marker takes the recovery form).
       // ONLY NOW does the process end, through the updater's path, after the
       // same grace — the restart notice is BR-10's, identical to the upload
       // flow's. A refused staging never exits. `outcome: "restore"` (FIX-V1).

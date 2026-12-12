@@ -85,11 +85,16 @@ export function parseRestorePointTimestamp(name: string): number | null {
  * could reach this retention while such a marker was kept, deleting exactly
  * that file). The named point is spared (it still counts toward the keep
  * count — the excess falls on the oldest unnamed) and the spare is logged.
+ * RV-4 extends the spare to the marker's `sourceArchive` — the archive the
+ * pending restore was staged FROM is protected material too (plan item 4:
+ * the selected archive is protected during retention and removal); names
+ * that do not match THIS unit's pattern can never be in this retention's
+ * delete set and spare nothing here.
  * A live marker whose record cannot be read (no extraction field) suspends
  * the whole run — the need is unknown, never proven absent; a marker whose
  * restore point is legitimately null (the recovery variant) names no file
- * and spares nothing; a resolved marker (a finished-outcome record) is not
- * live and protects nothing.
+ * and spares nothing by that field; a resolved marker (a finished-outcome
+ * record) is not live and protects nothing.
  */
 export async function retainRestorePoints(backupsDir: string, keepCount: number, log: AutoBackupLog): Promise<string[]> {
 	// The ONE reading of the marker file (the liveness reader — the sweep and
@@ -97,8 +102,13 @@ export async function retainRestorePoints(backupsDir: string, keepCount: number,
 	// parent, the layout every caller hands over as `<dataDir>/backups`.
 	const live = await readLiveRestoreMarker(dirname(backupsDir));
 	const unreadableMarker = live !== null && live.extractionDir === null;
-	const sparedName =
-		live !== null && live.restorePoint !== null && isRestorePointName(live.restorePoint) ? live.restorePoint : null;
+	// Every archive name the live marker needs, filtered to the pattern THIS
+	// retention may delete — the only names a spare can matter for.
+	const sparedNames = new Set(
+		live === null
+			? []
+			: [live.restorePoint, live.sourceArchive].filter((name): name is string => name !== null && isRestorePointName(name)),
+	);
 	const dirents = await readdir(backupsDir, { withFileTypes: true });
 	const restorePoints: Array<{ name: string; timestamp: number }> = [];
 	for (const dirent of dirents) {
@@ -117,9 +127,9 @@ export async function retainRestorePoints(backupsDir: string, keepCount: number,
 	let excess = restorePoints.length - keepCount;
 	for (const restorePoint of restorePoints) {
 		if (excess <= 0) break;
-		// The spared point keeps its keep-count slot: skip it without
+		// A spared point keeps its keep-count slot: skip it without
 		// decrementing, so the excess falls on the next oldest unnamed point.
-		if (restorePoint.name === sparedName) {
+		if (sparedNames.has(restorePoint.name)) {
 			log(`[backup] restore-point retention spares ${restorePoint.name} — the live pending-restore marker names it`);
 			continue;
 		}
