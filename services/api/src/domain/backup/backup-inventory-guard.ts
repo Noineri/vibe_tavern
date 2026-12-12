@@ -4,8 +4,9 @@
  * JSON verdict table of backup-json-columns.ts. Extracted from
  * backup-inventory.ts when the JSON-verdict rules pushed that file past its
  * arch-gate cap (the extraction remedy, never trimming); the registries stay
- * there and every existing import path keeps working through that module's
- * re-exports.
+ * there, and that module deliberately has NO re-export of this guard — its
+ * own closing comment says so (one direction, no import cycle): consumers of
+ * the guard import it from THIS module directly.
  *
  * Every rule turns schema growth into a red test: a new table without a
  * class, a new `*_id` column without a site or a non-entity reason, a new

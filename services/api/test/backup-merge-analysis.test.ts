@@ -39,7 +39,7 @@
  */
 import { describe, it, expect, beforeAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readdir, writeFile, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -65,6 +65,8 @@ import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import {
 	analyseStagedBackupForMerge,
 	findMergeAnalysisChainViolations,
+	removeTempCopyPaths,
+	TEMP_COPY_REMOVAL_DELAYS_MS,
 	type MergeAnalysis,
 	type MergeSchemaFacts,
 } from "../src/domain/backup/backup-merge-analysis.js";
@@ -605,5 +607,105 @@ describe("merge-analysis chain guard", () => {
 			),
 		};
 		expect(findMergeAnalysisChainViolations(facts.map((f) => (f.table === target.table ? severed : f)))).toHaveLength(0);
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+// ─── FIX-V1: the temp copy's removal — the closed-handle budget ──────────────
+//
+// The live defect: on this Windows machine the FIRST validation logged "the
+// temp copy could not be removed and is left for the staging sweep" — the old
+// 3.5 s window (0/0.5/1/2 s) lost the race against bun:sqlite's ASYNCHRONOUS
+// handle release, and a database-sized copy (~700 MB) lingered per validation
+// until the next start. After: every handle of the copy is closed before the
+// removal (the analysis's own finally), the copy's SIDECARS are attempted
+// before the copy itself, and the removal backs off over tens of seconds —
+// still non-fatal when it finally fails (the sweep owns the leftover).
+
+describe("removeTempCopyPaths — the removal's backoff budget (FIX-V1)", () => {
+	it("removes a held copy once the handle releases: retries with a backoff, no warning on success", async () => {
+		let failuresLeft = 2;
+		const removed: string[] = [];
+		const delays: number[] = [];
+		const warns: string[] = [];
+		await removeTempCopyPaths(["/staging/.tmp-merge-analysis-x.db"], {
+			rm: async (path) => {
+				if (failuresLeft > 0) {
+					failuresLeft -= 1;
+					throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+				}
+				removed.push(path);
+			},
+			delay: async (ms) => { delays.push(ms); },
+			warn: (message) => { warns.push(message); },
+		});
+		expect(removed).toEqual(["/staging/.tmp-merge-analysis-x.db"]);
+		// Only the LOCKED attempts pay the wait — 1 s then 2 s; a clean close
+		// removes on the first try (no delay at all).
+		expect(delays).toEqual([1000, 2000]);
+		expect(warns).toEqual([]);
+	});
+
+	it("a removal that survives the whole budget is a warning naming the path, never a failure", async () => {
+		const delays: number[] = [];
+		const warns: string[] = [];
+		await expect(
+			removeTempCopyPaths(["/staging/.tmp-merge-analysis-y.db"], {
+				rm: async () => {
+					throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+				},
+				delay: async (ms) => { delays.push(ms); },
+				warn: (message) => { warns.push(message); },
+			}),
+		).resolves.toBeUndefined();
+		// The schedule spans TENS OF SECONDS (0 + 1 + 2 + 4 + 8 + 16 = 31 s) —
+		// the constant is pinned directly so shrinking it back under the
+		// measured async-release window cannot pass silently.
+		expect(TEMP_COPY_REMOVAL_DELAYS_MS).toEqual([0, 1000, 2000, 4000, 8000, 16000]);
+		expect(delays).toEqual([1000, 2000, 4000, 8000, 16000]);
+		expect(delays.reduce((sum, ms) => sum + ms, 0)).toBeGreaterThanOrEqual(30_000);
+		expect(warns).toHaveLength(1);
+		expect(warns[0]).toContain("/staging/.tmp-merge-analysis-y.db");
+		expect(warns[0]).toContain("staging sweep");
+	});
+});
+
+describe("analyseStagedBackupForMerge — the temp copy's removal order (FIX-V1)", () => {
+	it("attempts the copy's sidecars before the copy itself and leaves nothing in the staging tree", async () => {
+		const bytes = await createBackupBytes(false, false);
+		const staged = await stageArchive(bytes);
+		const validated = await validate(staged.archivePath);
+		const removalOrder: string[] = [];
+		await analyseStagedBackupForMerge({
+			extractionDir: validated.extractionDir,
+			dbFile: validated.dbFile,
+			rootPrefix: validated.rootPrefix,
+			currentDbPath: dbPath,
+			secretsIncluded: false,
+			rm: async (path) => {
+				removalOrder.push(path);
+				// The closed sqlite handle's release: the pending-restore
+				// fixture's synchronous full GC first, and the backoff's REAL
+				// waits, capped — the schedule's shape (ascending waits, only
+				// the locked attempts pay) with bounded wall time. The unit
+				// tests above pin the exact schedule; this pin's job is the
+				// ORDER and the real removal, and a no-op delay loses that
+				// race against the OS's asynchronous unlock under load
+				// (measured: six no-op attempts inside ~200 ms all fail while
+				// the kernel still holds the lock).
+				Bun.gc(true);
+				await rm(path, { force: true });
+			},
+			delay: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 250))),
+		});
+		// The copy is gone from the staging root — a real removal, not a
+		// recorder's fiction.
+		const leftovers = (await readdir(stagingRoot)).filter((name) => name.startsWith(".tmp-merge-analysis-"));
+		expect(leftovers).toEqual([]);
+		// The sidecars were attempted BEFORE the copy itself: every sidecar
+		// path precedes the main copy's path in the recorded order.
+		const mainIndex = removalOrder.findIndex((path) => !path.endsWith("-wal") && !path.endsWith("-shm"));
+		expect(mainIndex).toBeGreaterThan(0);
+		expect(removalOrder.slice(0, mainIndex).every((path) => path.endsWith("-wal") || path.endsWith("-shm"))).toBe(true);
+		expect(removalOrder[mainIndex]).toContain(".tmp-merge-analysis-");
 	}, SLOW_TEST_TIMEOUT_MS);
 });

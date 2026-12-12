@@ -39,6 +39,8 @@ interface WireArchive {
 	name: string;
 	size: number;
 	modifiedAt: string;
+	/** The archive name's own stamp (FIX-V1) — the taken moment, not the copy time. */
+	archivedAt: string;
 	kind: "auto-backup" | "pre-restore" | "other";
 }
 
@@ -167,6 +169,9 @@ describe("GET /api/backup/archives — the Data section's list", () => {
 		expect(body.archives[0]?.kind).toBe("other");
 		expect(body.archives[0]?.size).toBeGreaterThan(0);
 		expect(new Date(body.archives[0]?.modifiedAt ?? "").getTime()).toBe(newer.getTime());
+		// FIX-V1: the row carries the name's own stamp as `archivedAt` — the
+		// auto backup's date is its NAME's moment, not this seed file's mtime.
+		expect(body.archives[1]?.archivedAt).toBe("2026-01-01T00:00:00.000Z");
 	});
 
 	it("an empty backups folder answers an empty list", async () => {

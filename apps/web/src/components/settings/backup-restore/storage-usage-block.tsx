@@ -59,7 +59,13 @@ export function StorageUsageBlock({ reloadKey }: { reloadKey: number }) {
   }
 
   const { database } = report;
-  const dbTotal = Math.max(1, database.groups.chats + database.groups.traces + database.groups.other);
+  // FIX-V1: the header is the SUM of the three groups — its parts must add up
+  // on screen (dbstat page bytes and the on-disk file trio legitimately
+  // differ; the live install read 1.9 MB in the header over 1.4 MB of bars).
+  // The raw sum (no max) so an all-zero report shows "0 Bytes", and the
+  // on-disk size — still the report's own fact — rides the muted line below.
+  const groupsBytes = database.groups.chats + database.groups.traces + database.groups.other;
+  const dbTotal = Math.max(1, groupsBytes);
   const folders = report.dataDir.folders;
   const largestFolder = Math.max(1, ...folders.map((folder) => folder.sizeBytes));
   const caches = report.dataDir.excludedCaches;
@@ -68,7 +74,7 @@ export function StorageUsageBlock({ reloadKey }: { reloadKey: number }) {
     <div className="flex flex-col gap-1">
       <div className="flex items-baseline justify-between gap-3 py-1">
         <span className="text-[calc(var(--ui-fs)-1px)] text-t1">{t("settings_data_usage_database")}</span>
-        <span className="text-[calc(var(--ui-fs)-2px)] text-t3 tabular-nums">{formatBytes(database.fileSizeBytes)}</span>
+        <span className="text-[calc(var(--ui-fs)-2px)] text-t3 tabular-nums">{formatBytes(groupsBytes)}</span>
       </div>
       {/* The report's three groups as one stacked bar — chats / traces / other. */}
       <div className="flex h-2 overflow-hidden rounded-full bg-s3" aria-hidden="true">
@@ -79,6 +85,9 @@ export function StorageUsageBlock({ reloadKey }: { reloadKey: number }) {
       {barRow(t("settings_data_usage_db_group_chats"), database.groups.chats, (database.groups.chats / dbTotal) * 100, "bg-accent")}
       {barRow(t("settings_data_usage_db_group_traces"), database.groups.traces, (database.groups.traces / dbTotal) * 100, "bg-warning")}
       {barRow(t("settings_data_usage_db_group_other"), database.groups.other, (database.groups.other / dbTotal) * 100, "bg-t3")}
+      {/* The on-disk file trio, shown ONCE as a secondary muted line — the
+          bars are page bytes, this is the file's own cost on disk. */}
+      <div className="text-[calc(var(--ui-fs)-3px)] text-t3">{t("settings_data_usage_db_file_on_disk", { size: formatBytes(database.fileSizeBytes) })}</div>
 
       <div className="mt-3 text-[calc(var(--ui-fs)-1px)] text-t1">{t("settings_data_usage_datadir")}</div>
       {folders.map((folder) => (

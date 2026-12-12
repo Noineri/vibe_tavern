@@ -327,7 +327,18 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
 		expect(await res.json()).toEqual({
-			backups: [{ name: ARCHIVE_NAME, size: "archive-bytes".length, modifiedAt: expect.any(String), kind: "auto-backup" }],
+			// FIX-V1: the row carries `archivedAt` too — the name-stamp date the
+			// screens render (here the file name carries no stamp, so it equals
+			// the mtime the server read).
+			backups: [
+				{
+					name: ARCHIVE_NAME,
+					size: "archive-bytes".length,
+					modifiedAt: expect.any(String),
+					archivedAt: expect.any(String),
+					kind: "auto-backup",
+				},
+			],
 		});
 	});
 

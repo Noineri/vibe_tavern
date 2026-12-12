@@ -2,7 +2,7 @@ import { describe, test, expect, beforeAll } from "bun:test";
 import { mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createStoreContainer, readDbstatTableSizes, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, readDbstatTableSizes, tableHasRows, type AppDb, type StoreContainer } from "@vibe-tavern/db";
 import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import { computeStorageUsage, type StorageUsageReport } from "../src/domain/storage/storage-usage.js";
 
@@ -39,6 +39,30 @@ function expectedGroups(sizes: Map<string, number>): { chats: number; traces: nu
   return { chats, traces, other };
 }
 
+/**
+ * The report's EMPTY-FAMILY rule (FIX-V2): an empty family reports 0 in ITS
+ * group — no rows is no content — while its tables and indexes still occupy
+ * their pages, which are attributed to `other`, the explicit bucket for what
+ * no content family owns. The three groups then cover the whole dbstat image
+ * again. Derived here independently so the expectation follows the rule, not
+ * the implementation.
+ */
+function expectedGroupsWithEmptyFamilies(sizes: Map<string, number>, db: AppDb): { chats: number; traces: number; other: number } {
+  const raw = expectedGroups(sizes);
+  const chatsEmpty = !tableHasRows(db, "chats");
+  const tracesEmpty = !tableHasRows(db, "prompt_traces");
+  return {
+    chats: chatsEmpty ? 0 : raw.chats,
+    traces: tracesEmpty ? 0 : raw.traces,
+    other: raw.other + (chatsEmpty ? raw.chats : 0) + (tracesEmpty ? raw.traces : 0),
+  };
+}
+
+/** The three groups' total, for the coverage pin. */
+function groupsTotal(groups: { chats: number; traces: number; other: number }): number {
+  return groups.chats + groups.traces + groups.other;
+}
+
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
 let dataRoot = "";
@@ -73,16 +97,31 @@ beforeAll(async () => {
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 describe("computeStorageUsage — database groups", () => {
-  test("groups the dbstat page sums through the inventory families", async () => {
+  test("groups the dbstat page sums through the inventory families; an empty family reports 0 and its pages ride other", async () => {
     const report: StorageUsageReport = await computeStorageUsage({ db: stores.db, dbPath, dataDir });
-    const expected = expectedGroups(readDbstatTableSizes(stores.db));
+    const sizes = readDbstatTableSizes(stores.db);
+    const raw = expectedGroups(sizes);
+    // The groups follow the empty-family rule, not the raw dbstat sums.
+    const expected = expectedGroupsWithEmptyFamilies(sizes, stores.db);
     expect(report.database.groups.chats).toBe(expected.chats);
     expect(report.database.groups.traces).toBe(expected.traces);
     expect(report.database.groups.other).toBe(expected.other);
+    // The fixture container holds no chats and no traces: both groups MUST be
+    // 0 here even though dbstat counts their empty tables' pages as content —
+    // the live defect read 268 KB of "chats" on an install with no chats.
+    expect(tableHasRows(stores.db, "chats")).toBe(false);
+    expect(tableHasRows(stores.db, "prompt_traces")).toBe(false);
+    expect(report.database.groups.chats).toBe(0);
+    expect(report.database.groups.traces).toBe(0);
+    expect(raw.chats).toBeGreaterThan(0);
+    expect(raw.traces).toBeGreaterThan(0);
+    // FIX-V2: the empty families' pages are attributed to `other` — the one
+    // explicit bucket for what no content family owns — so no byte vanishes.
+    expect(expected.other).toBe(raw.other + raw.chats + raw.traces);
     // Every known table landed in exactly one group: the three groups sum to
-    // the whole dbstat image.
-    const total = [...readDbstatTableSizes(stores.db).values()].reduce((sum, value) => sum + value, 0);
-    expect(expected.chats + expected.traces + expected.other).toBe(total);
+    // the whole dbstat image — the original coverage pin, restored (FIX-V2).
+    const total = [...sizes.values()].reduce((sum, value) => sum + value, 0);
+    expect(groupsTotal(expected)).toBe(total);
     // The chat family (root + owned) is non-trivial and counted as chats —
     // a mapping regression to "other" would zero this.
     expect(CHATS_FAMILY.length).toBeGreaterThan(5);
@@ -119,6 +158,52 @@ describe("computeStorageUsage — database groups", () => {
     }
     expect(report.database.fileSizeBytes).toBe(expected);
     expect(report.database.fileSizeBytes).toBeGreaterThan(0);
+  });
+
+  // FIX-V1 (finding 3, live defect): after the trace cleanup removed the last
+  // trace, the traces group still read 32 KB while the cleanup preview
+  // reported 0 freeable bytes — dbstat keeps counting the emptied tables'
+  // pages. After: no rows in the family's root table → the group is 0.
+  test("a family whose last rows were deleted reports 0 while its tables still occupy pages", async () => {
+    // Seed one chat family and one trace row (the parents the trace cascades
+    // from), confirm the group carries the trace's pages, then remove the
+    // whole family the way a cleanup does and pin the zero.
+    stores.db.$client.exec(
+      `INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_zero_probe', 'Probe', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');
+       INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_zero_probe', 'char_zero_probe', 'brnch_zero_probe', 'T', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');
+       INSERT INTO chat_branches (id, chat_id, label, created_at) VALUES ('brnch_zero_probe', 'chat_zero_probe', 'root', '2025-01-01T00:00:00.000Z');
+       INSERT INTO messages (id, chat_id, branch_id, role, author_type, position, content, state, created_at, updated_at)
+         VALUES ('msg_zero_probe', 'chat_zero_probe', 'brnch_zero_probe', 'user', 'user', 0, 'seed', 'active', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');`,
+    );
+    const fat = Buffer.alloc(10_000, 0x78);
+    stores.db.$client
+      .query(
+        `INSERT INTO prompt_traces (id, chat_id, branch_id, message_id, model, preset_name,
+        assembled_layers_json, token_accounting_json, activated_lore_entries_json,
+        retrieved_memories_json, script_injections_json, latency_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("trace_zero_probe", "chat_zero_probe", "brnch_zero_probe", "msg_zero_probe", "m", "p", fat, "{}", "[]", "[]", "[]", 1, "2025-01-01T00:00:00.000Z");
+    const withRows = await computeStorageUsage({ db: stores.db, dbPath, dataDir });
+    expect(withRows.database.groups.traces).toBeGreaterThan(0);
+
+    stores.db.$client.exec(
+      `DELETE FROM prompt_traces WHERE id = 'trace_zero_probe';
+       DELETE FROM messages WHERE id = 'msg_zero_probe';
+       DELETE FROM chat_branches WHERE id = 'brnch_zero_probe';
+       DELETE FROM chats WHERE id = 'chat_zero_probe';
+       DELETE FROM characters WHERE id = 'char_zero_probe';`,
+    );
+    const emptied = await computeStorageUsage({ db: stores.db, dbPath, dataDir });
+    expect(tableHasRows(stores.db, "prompt_traces")).toBe(false);
+    expect(readDbstatTableSizes(stores.db).get("prompt_traces")).toBeGreaterThan(0);
+    expect(emptied.database.groups.traces).toBe(0);
+    // FIX-V2: the emptied family's pages ride `other` — the three groups still
+    // cover the whole dbstat image, nothing disappears between the bars.
+    const emptiedSizes = readDbstatTableSizes(stores.db);
+    const total = [...emptiedSizes.values()].reduce((sum, value) => sum + value, 0);
+    expect(groupsTotal(emptied.database.groups)).toBe(total);
+    expect(groupsTotal(expectedGroupsWithEmptyFamilies(emptiedSizes, stores.db))).toBe(total);
   });
 });
 

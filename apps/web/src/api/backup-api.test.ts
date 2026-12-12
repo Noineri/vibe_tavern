@@ -294,7 +294,13 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 });
 
 describe("the archives already in backups/", () => {
-	const ARCHIVE: RestorableArchive = { name: "auto-1.vtbackup", size: 12, modifiedAt: "2026-12-01T00:00:00.000Z", kind: "auto-backup" };
+	const ARCHIVE: RestorableArchive = {
+		name: "auto-1.vtbackup",
+		size: 12,
+		modifiedAt: "2026-12-01T00:00:00.000Z",
+		archivedAt: "2026-12-01T00:00:00.000Z",
+		kind: "auto-backup",
+	};
 
 	it("lists a valid body and refuses a hostile item", async () => {
 		globalThis.fetch = mockFetch(async (input) => {
@@ -309,6 +315,16 @@ describe("the archives already in backups/", () => {
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
 
 		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, size: "12" }] }));
+		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
+	});
+
+	// FIX-V1 (finding 4): the section renders `archivedAt` — the name's own
+	// stamp the server derives — so a row without it is a list this build
+	// cannot trust: the failed line, never rows dated by a copy's mtime.
+	it("refuses a row missing archivedAt", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonOk({ archives: [{ name: "auto-1.vtbackup", size: 12, modifiedAt: "2026-12-01T00:00:00.000Z", kind: "auto-backup" }] }),
+		);
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
 	});
 

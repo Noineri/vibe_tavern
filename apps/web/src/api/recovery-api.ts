@@ -204,8 +204,9 @@ export async function retryRecovery(token: string): Promise<RecoveryRetryResult>
 
 /**
  * Runtime guard over the backups list contract: a `backups` array whose
- * items each carry the four fields the dialog reads — name, size,
- * modifiedAt, kind (one of the list's three). Field-by-field, never a blind
+ * items each carry the fields the dialog reads — name, size, modifiedAt,
+ * archivedAt (FIX-V1: the server-derived stamp-in-name date the rows
+ * render), kind (one of the list's three). Field-by-field, never a blind
  * cast — a list this build cannot trust must fall back to the failed-list
  * line, not paint half-usable rows.
  */
@@ -221,6 +222,7 @@ export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBack
 		if (typeof archive["name"] !== "string" || archive["name"] === "") return false;
 		if (typeof archive["size"] !== "number" || !Number.isFinite(archive["size"])) return false;
 		if (typeof archive["modifiedAt"] !== "string") return false;
+		if (typeof archive["archivedAt"] !== "string") return false;
 		if (typeof archive["kind"] !== "string" || !kinds.includes(archive["kind"])) return false;
 	}
 	return true;

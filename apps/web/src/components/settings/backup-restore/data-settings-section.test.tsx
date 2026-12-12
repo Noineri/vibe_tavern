@@ -43,7 +43,11 @@ const initialBootstrap = useBootstrapStore.getState();
 const initialSections = getSettingsSections();
 
 const USAGE = {
-  database: { fileSizeBytes: 1533, groups: { chats: 311, traces: 1000, other: 222 } },
+  // FIX-V1 (finding 2): the on-disk trio (4096) is deliberately NOT the
+  // groups' sum (311 + 1000 + 222 = 1533) — dbstat page bytes and disk bytes
+  // legitimately differ, which is exactly why the header must show the SUM
+  // (its parts add up on screen) and the disk size rides its own muted line.
+  database: { fileSizeBytes: 4096, groups: { chats: 311, traces: 1000, other: 222 } },
   dataDir: {
     folders: [
       { name: "characters", sizeBytes: 701 },
@@ -67,15 +71,27 @@ const PREVIEW = {
 };
 
 const ARCHIVES = [
-  { name: "auto-2026-12-01T00-00-00-000Z.vtbackup", size: 1234, modifiedAt: "2026-12-01T00:00:00.000Z", kind: "auto-backup" },
-  { name: "pre-restore-2026-12-02T00-00-00-000Z.vtbackup", size: 4567, modifiedAt: "2026-12-02T00:00:00.000Z", kind: "pre-restore" },
+  {
+    name: "auto-2026-12-01T00-00-00-000Z.vtbackup",
+    size: 1234,
+    modifiedAt: "2026-12-01T00:00:00.000Z",
+    archivedAt: "2026-12-01T00:00:00.000Z",
+    kind: "auto-backup",
+  },
+  {
+    name: "pre-restore-2026-12-02T00-00-00-000Z.vtbackup",
+    size: 4567,
+    modifiedAt: "2026-12-02T00:00:00.000Z",
+    archivedAt: "2026-12-02T00:00:00.000Z",
+    kind: "pre-restore",
+  },
 ];
 
 const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 30_000, deferredChunkBytes: 500 };
 
 let requests: string[];
 let usageCalls: number;
-let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; kind: string }[] = [];
+let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string }[] = [];
 /** The bodies the section actually PUT on the wire — the router records them. */
 let backupBodies: unknown[] = [];
 let restoreBodies: unknown[] = [];
@@ -203,6 +219,21 @@ describe("usage bars", () => {
     expect(view.getByText("settings_data_usage_caches_hint")).toBeTruthy();
     expect(view.getByText("kokoro-model-cache")).toBeTruthy();
     expect(usageCalls).toBe(1);
+  });
+
+  // FIX-V1 (finding 2, live defect): the header showed the on-disk file trio
+  // (1.9 MB) while the three bars below it summed to 1.4 MB — the parts did
+  // not add up to the header. After: the header IS the sum of the three
+  // groups, and the on-disk size rides its own muted line under the bars.
+  test("the database header shows the groups' sum; the on-disk size is the muted line under the bars", async () => {
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_usage_database")).toBeTruthy();
+    // The header number is the groups' sum (1533 → "1.5 KB"), not the
+    // fixture's 4096-byte on-disk trio ("4 KB" appears nowhere in the block).
+    expect(view.getByText("1.5 KB")).toBeTruthy();
+    expect(view.queryByText("4 KB")).toBeNull();
+    // The on-disk size rides its own sentence under the group bars.
+    expect(view.getByText("settings_data_usage_db_file_on_disk")).toBeTruthy();
   });
 });
 
@@ -486,5 +517,27 @@ describe("trace cleanup", () => {
     fireEvent.click(olderButtons[0] as HTMLButtonElement);
     expect(await view.findByText("settings_data_cleanup_confirm_older_title")).toBeTruthy();
     expect(requests.some((entry) => entry.includes("scope=olderThan&olderThanDays=30"))).toBe(true);
+  });
+
+  // FIX-V1 (finding 1, live defect): the days input rendered 14 px wide — the
+  // wrapper's `w-20` (80 px) is consumed by the NumberInput primitive's own
+  // chrome (two w-8 stepper buttons = 64 px + a 1 px border on each side),
+  // leaving 14 px for an input whose value "30" needs 20 px, so the user read
+  // "3". The pin is the COMPOSED class arithmetic, not a bare class name: the
+  // wrapper class parsed from the rendered DOM must leave the input at least
+  // four digits at the measured ~10 px/digit (tabular-nums) plus the input's
+  // own px-1 padding. If the primitive's chrome changes, this budget must be
+  // re-derived — that is the pin's job.
+  test("the days input's wrapper leaves room for the full four-digit value in the composed class budget", async () => {
+    const view = render(<DataSettingsSection />);
+    const input = (await view.findByLabelText("settings_data_cleanup_days")) as HTMLInputElement;
+    const wrapper = input.parentElement as HTMLElement;
+    const widthClass = /(?:^|\s)w-(\d+)(?:\s|$)/.exec(wrapper.className);
+    expect(widthClass).toBeTruthy();
+    const wrapperPx = Number(widthClass?.[1]) * 4;
+    // The primitive's fixed chrome: two w-8 stepper buttons + 1 px border per side.
+    const inputPx = wrapperPx - 2 * 32 - 2;
+    // "30" measured 20 px wide live (~10 px/digit); four digits + px-1 padding must fit.
+    expect(inputPx - 8).toBeGreaterThanOrEqual(4 * 10);
   });
 });

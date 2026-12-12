@@ -63,9 +63,12 @@
  * analysis (the pin's boundary), and a copy held open past the analysis by
  * the OS's asynchronous handle release — seconds under load, measured past
  * every in-process budget — must not be able to break that. It is removed
- * with its own `-wal`/`-shm` sidecars on every exit path, like the
- * validator's inspection copy; a removal that the held handle outlasts is
- * the sweep's documented leftover.
+ * with its own `-wal`/`-shm` sidecars on every exit path (FIX-V1: sidecars
+ * first, then the copy, after every handle of the copy is closed), through
+ * a backoff over tens of seconds ({@link TEMP_COPY_REMOVAL_DELAYS_MS} — the
+ * live install's first validation outlasted the old 3.5 s window and left a
+ * ~700 MB copy for the sweep); a removal that survives the whole budget is
+ * the sweep's documented leftover, still non-fatal.
  *
  * Stable refusal reason in `details.reason` (BR-10's i18n keys):
  * `db_upgrade_failed` — the copy's `createDb` (migrations and boot passes)
@@ -82,6 +85,58 @@ import { ROOT_ENTITIES, SECRET_COLUMNS, type RootEntityRule } from "./backup-inv
 import type { InventoryViolation } from "./backup-inventory-guard.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+
+/**
+ * The temp copy's removal budget (FIX-V1): bun:sqlite releases the file
+ * handles ASYNCHRONOUSLY after sqlite.close() — measured 400 ms idle, 0.7–1.5
+ * s under load, and BEYOND the old 0/0.5/1/2 s window on the live install's
+ * first validation (the ~700 MB copy then waited for BR-4's start-up sweep).
+ * The attempts back off over TENS OF SECONDS (0 + 1 + 2 + 4 + 8 + 16 = 31 s):
+ * a prompt removal when the handle releases, a window the release always
+ * fits — and only the locked attempts pay the wait, so a clean close still
+ * removes on the first try. A failure that survives the whole budget stays a
+ * warning, never a failed analysis: the copy is `.tmp-`-named inside BR-4's
+ * staging tree, whose start-up sweep removes leftovers.
+ */
+export const TEMP_COPY_REMOVAL_DELAYS_MS: readonly number[] = [0, 1000, 2000, 4000, 8000, 16000];
+
+/**
+ * Remove the analysis's temp-copy paths (the `-wal`/`-shm` sidecars first,
+ * then the copy itself — the caller owns the order), retrying each through
+ * {@link TEMP_COPY_REMOVAL_DELAYS_MS} for the OS's asynchronous handle
+ * release, and logging a warning when a path survives the whole budget.
+ * Non-fatal by contract. The io seams exist for the tests; production uses
+ * the defaults (node's `rm`, the wall clock, `console.warn`).
+ */
+export async function removeTempCopyPaths(
+	paths: readonly string[],
+	io: {
+		readonly rm?: (path: string) => Promise<void>;
+		readonly delay?: (ms: number) => Promise<void>;
+		readonly warn?: (message: string) => void;
+	} = {},
+): Promise<void> {
+	const doRemove = io.rm ?? ((path: string) => rm(path, { force: true }));
+	const delay = io.delay ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+	const warn = io.warn ?? ((message: string) => console.warn(message));
+	for (const path of paths) {
+		let removed = false;
+		let lastError: unknown = null;
+		for (const delayMs of TEMP_COPY_REMOVAL_DELAYS_MS) {
+			if (delayMs > 0) await delay(delayMs);
+			try {
+				await doRemove(path);
+				removed = true;
+				break;
+			} catch (error) {
+				lastError = error;
+			}
+		}
+		if (!removed) {
+			warn(`[backup] merge analysis: the temp copy could not be removed and is left for the staging sweep — ${path} (${lastError instanceof Error ? lastError.message : String(lastError)})`);
+		}
+	}
+}
 
 /** One root entity type's analysis: how many of its backup entities are new,
  *  identical and in conflict against the current install. */
@@ -118,6 +173,11 @@ export interface AnalyseStagedBackupForMergeInput {
 	 *  moved away and fill nothing). Default false — every preview analysis
 	 *  cleans up after itself exactly as before. */
 	readonly keepCopy?: boolean;
+	/** FIX-V1 test seams for the copy's own removal (the sidecars and the
+	 *  copy): the rm and the backoff's clock. Defaults are node's `rm` and
+	 *  `setTimeout` — production never passes these. */
+	readonly rm?: (path: string) => Promise<void>;
+	readonly delay?: (ms: number) => Promise<void>;
 }
 
 /** What the analyser answers: the per-root counts, plus the kept upgraded
@@ -600,34 +660,21 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 			current.close();
 		}
 		// The temp copy and any sidecars SQLite materialized next to it —
-		// never a member of the extracted set. Windows releases bun:sqlite's
-		// file handles ASYNCHRONOUSLY after sqlite.close() — measured 400 ms
-		// idle, 0.7–1.5 s under load, and BEYOND that while the whole test
-		// suite runs beside this analysis (the gate's loaded runs measured
-		// past renameWithRetry's ~1.5 s budget) — so the removal carries its
-		// own explicit handle budget: attempts at 0 / 0.5 / 1 / 2 s — a
-		// prompt clean-up when the handle releases, never a long in-band
-		// wait; the sweep owns whatever the held handle outlasts. Only the
-		// locked attempts pay the wait — a clean
-		// close removes on the first try. A failure that survives the budget
-		// is a warning, never a failed analysis: the copy is `.tmp-`-named
-		// inside BR-4's staging tree, whose start-up sweep removes leftovers.
-		for (const path of input.keepCopy === true ? [`${copyPath}-wal`, `${copyPath}-shm`] : [copyPath, `${copyPath}-wal`, `${copyPath}-shm`]) {
-			let removed = false;
-			let lastError: unknown = null;
-			for (const delayMs of [0, 500, 1000, 2000]) {
-				if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-				try {
-					await rm(path, { force: true });
-					removed = true;
-					break;
-				} catch (error) {
-					lastError = error;
-				}
-			}
-			if (!removed) {
-				console.warn(`[backup] merge analysis: the temp copy could not be removed and is left for the staging sweep — ${path} (${lastError instanceof Error ? lastError.message : String(lastError)})`);
-			}
-		}
+		// never a member of the extracted set. FIX-V1: every handle of the
+		// copy is already closed above (the upgraded copy in step 2, the
+		// read-only comparison connection here), the SIDECARS are attempted
+		// before the copy itself, and the removal retries through
+		// {@link TEMP_COPY_REMOVAL_DELAYS_MS} — a backoff over tens of
+		// seconds (the live install's first validation outlasted the old 3.5 s
+		// window and left a ~700 MB copy for the sweep). Only the locked
+		// attempts pay the wait — a clean close removes on the first try. A
+		// failure that survives the whole budget is a warning, never a failed
+		// analysis: the copy is `.tmp-`-named inside BR-4's staging tree,
+		// whose start-up sweep removes leftovers.
+		const removalPaths =
+			input.keepCopy === true
+				? [`${copyPath}-wal`, `${copyPath}-shm`]
+				: [`${copyPath}-wal`, `${copyPath}-shm`, copyPath];
+		await removeTempCopyPaths(removalPaths, { rm: input.rm, delay: input.delay });
 	}
 }

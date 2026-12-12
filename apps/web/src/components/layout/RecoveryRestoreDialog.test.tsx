@@ -138,8 +138,8 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 	};
 }
 
-function makeArchive(name: string, kind: Archive["kind"], modifiedAt: string, size: number): Archive {
-	return { name, size, modifiedAt, kind };
+function makeArchive(name: string, kind: Archive["kind"], modifiedAt: string, size: number, archivedAt: string = modifiedAt): Archive {
+	return { name, size, modifiedAt, archivedAt, kind };
 }
 
 const UPDATE_POINT = makeArchive(UPDATE_POINT_NAME, "other", "2026-12-07T09:00:00.000Z", FULL_SIZE);
@@ -153,9 +153,9 @@ const LATER_ARCHIVE = makeArchive("auto-backup-20261208-090000.vtbackup", "auto-
  * year is kept because archives can lie months apart). */
 const DATE_OPTIONS = { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" } as const;
 
-/** The row's date the way the dialog must show it — the same locale call and options the dialog makes (no timezone-dependent literal). */
+/** The row's date the way the dialog must show it — the same locale call and options the dialog makes (no timezone-dependent literal). Reads `archivedAt` (FIX-V1): the dialog renders the archive's TAKEN moment, not the file's mtime. */
 function dateOf(archive: Archive): string {
-	return new Date(archive.modifiedAt).toLocaleString("en", DATE_OPTIONS);
+	return new Date(archive.archivedAt).toLocaleString("en", DATE_OPTIONS);
 }
 
 // The bundled EN templates the seam renders (the owner-approved copy).
@@ -348,11 +348,27 @@ describe("RecoveryRestoreDialog the restore list", () => {
 		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [withSeconds]);
 
 		const row = radioRows(view)[0];
-		const minutePrecision = new Date(withSeconds.modifiedAt).toLocaleString("en", DATE_OPTIONS);
-		const withSecondsRendering = new Date(withSeconds.modifiedAt).toLocaleString("en");
+		const minutePrecision = new Date(withSeconds.archivedAt).toLocaleString("en", DATE_OPTIONS);
+		const withSecondsRendering = new Date(withSeconds.archivedAt).toLocaleString("en");
 		expect(minutePrecision).not.toBe(withSecondsRendering);
 		expect(row?.textContent).toContain(minutePrecision);
 		expect(row?.textContent).not.toContain(withSecondsRendering);
+	});
+
+	// FIX-V1 (finding 4, live defect): a copied install's list showed the COPY
+	// time (an automatic backup taken at 02:16 showed 02:36). The dialog
+	// renders the row's `archivedAt` — the name's own stamp the server
+	// derives — never the file's mtime.
+	it("a copied archive's row shows the taken moment (archivedAt), not the file's mtime", async () => {
+		const copied = makeArchive("auto-2026-01-01T00-00-00-000Z.vtbackup", "auto-backup", "2026-02-01T12:00:00.000Z", DB_SIZE, "2026-01-01T00:00:00.000Z");
+		const view = await openAtList(makeRecovery({ failure: makeFailure({ restorePointPath: null }) }), [copied]);
+
+		const row = radioRows(view)[0];
+		const takenDate = new Date("2026-01-01T00:00:00.000Z").toLocaleString("en", DATE_OPTIONS);
+		const copyDate = new Date("2026-02-01T12:00:00.000Z").toLocaleString("en", DATE_OPTIONS);
+		expect(takenDate).not.toBe(copyDate);
+		expect(row?.textContent).toContain(takenDate);
+		expect(row?.textContent).not.toContain(copyDate);
 	});
 
 	it("chooses the update's own copy by default", async () => {

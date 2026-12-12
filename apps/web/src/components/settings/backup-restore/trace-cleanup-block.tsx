@@ -91,12 +91,18 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_cleanup_older")}</span>
+        {/* FIX-V1: the wrapper width must cover the COMPOSED budget — cn is
+            join-only, so this class lands ON TOP of the primitive's own
+            chrome (two w-8 stepper buttons = 64 px + a 1 px border per side).
+            w-20 left the input 14 px wide while the value "30" needs 20 px,
+            so the user read "3"; w-32 leaves 128 - 66 = 62 px — the full
+            four-digit value on every viewport. */}
         <NumberInput
           value={days}
           onChange={setDays}
           min={1}
           ariaLabel={t("settings_data_cleanup_days", { count: days })}
-          className="w-20"
+          className="w-32"
           disabled={running}
         />
         <span className="text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_cleanup_days", { count: days })}</span>

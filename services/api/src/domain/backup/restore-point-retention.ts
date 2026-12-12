@@ -56,8 +56,10 @@ export function isReplacedDirName(name: string): boolean {
 	return REPLACED_DIR_NAME_PATTERN.test(name);
 }
 
-/** Parse THIS unit's own name pattern; null for anything else. */
-function parseRestorePointTimestamp(name: string): number | null {
+/** Parse THIS unit's own name pattern; null for anything else. Exported (not
+ *  restated) for the restorable-archive listing's `archivedAt` (FIX-V1): the
+ *  ONE parser of THIS pattern, consumed where the archive row is built. */
+export function parseRestorePointTimestamp(name: string): number | null {
 	const match = RESTORE_POINT_NAME_PATTERN.exec(name);
 	if (match === null) return null;
 	const [, year, month, day, hour, minute, second, ms] = match;

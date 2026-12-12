@@ -1,4 +1,5 @@
 import type { AppDb } from './db-connection.js';
+import { quoteSqlIdentifier } from './db-migration-repair.js';
 
 /**
  * BR-9 (DATA_BACKUP_RESTORE_PLAN wave 6) — the `dbstat` seam behind the
@@ -31,4 +32,23 @@ export function readDbstatTableSizes(db: AppDb): Map<string, number> {
     byTable.set(table, (byTable.get(table) ?? 0) + Number(row.bytes));
   }
   return byTable;
+}
+
+/**
+ * Whether the named table holds at least one row — read through the store's
+ * own connection, like {@link readDbstatTableSizes}. The storage usage
+ * report's EMPTY-FAMILY rule (FIX-V1) needs this fact because dbstat alone
+ * cannot tell it: dbstat counts the pages of EMPTY tables and their indexes
+ * as content, so a fresh install's `chats` read 268 KB with no chat in it.
+ * The table must EXIST — a missing table throws (schema drift is loud, never
+ * a silent "no rows"); the identifier is quoted through the ONE SQL quoting
+ * helper, so the callers' names (the inventory's root tables) are safe.
+ */
+export function tableHasRows(db: AppDb, table: string): boolean {
+  const row = db.$client
+    .query<unknown, []>(`SELECT 1 FROM ${quoteSqlIdentifier(table)} LIMIT 1`)
+    .get();
+  // bun:sqlite answers null (not undefined) for a missing row — the
+  // validator's lesson (backup-validator.ts's journal read).
+  return row !== null && row !== undefined;
 }

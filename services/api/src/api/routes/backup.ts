@@ -299,8 +299,10 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       // marker in place. ONLY NOW does the process end, through the updater's
       // path: stop serving, exit, never relaunch. The grace lets this very
       // answer reach the client first; a refused staging never reaches this.
+      // `outcome: "restore"` (FIX-V1): the exit's log line names the restore,
+      // not an update.
       setTimeout(() => {
-        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit);
+        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit, { outcome: "restore" });
       }, RESTORE_EXIT_GRACE_MS);
       return c.json({ restartRequired: staged.restartRequired }, 200, { "Cache-Control": "no-store" });
     })
@@ -333,9 +335,9 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       // archive: the staging's own contract, the recovery screen's law).
       // ONLY NOW does the process end, through the updater's path, after the
       // same grace — the restart notice is BR-10's, identical to the upload
-      // flow's. A refused staging never exits.
+      // flow's. A refused staging never exits. `outcome: "restore"` (FIX-V1).
       setTimeout(() => {
-        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit);
+        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit, { outcome: "restore" });
       }, RESTORE_EXIT_GRACE_MS);
       // `staged` is already the ONE declared wire answer
       // (`RecoveryRestoreResponse` — the recovery contract's shape, mapped in

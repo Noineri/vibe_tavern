@@ -329,7 +329,11 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// scheduling, synchronously — no second request can slip between
 			// the check and it.
 			exitScheduled = true;
-			(actions.scheduleShutdown ?? defaultScheduleShutdown)(() => shutdownAfterUpdate(actions.stopServer, actions.exit));
+			// `outcome: "restore"` (FIX-V1): the exit's log line names the staged
+			// restore, never an update.
+			(actions.scheduleShutdown ?? defaultScheduleShutdown)(() =>
+				shutdownAfterUpdate(actions.stopServer, actions.exit, { outcome: "restore" }),
+			);
 			return c.json(
 				{ restartRequired: true, name: staged.archiveName, kind: staged.kind, createdAt: staged.createdAt },
 				200,

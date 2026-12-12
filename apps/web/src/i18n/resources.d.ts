@@ -3824,6 +3824,7 @@ export default interface Resources {
     "settings_data_usage_caches_hint": "Re-downloadable — they are never included in backups.",
     "settings_data_usage_database": "Database",
     "settings_data_usage_datadir": "Data folder",
+    "settings_data_usage_db_file_on_disk": "File on disk: {size}",
     "settings_data_usage_db_group_chats": "Chats",
     "settings_data_usage_db_group_other": "Everything else",
     "settings_data_usage_db_group_traces": "Prompt traces",

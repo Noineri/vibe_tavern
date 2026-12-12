@@ -465,7 +465,9 @@ async function recordAppliedAndCleanup(
 	await rm(pendingRestoreMarkerPath(dataDir), { force: true }).catch(() => {
 		input.log("[restore] the pending-restore marker could not be removed after a successful swap");
 	});
-	input.log(`[restore] pending replace restore applied: ${answered.appliedCount} item(s) swapped, old install in ${facts.replacedDirName}`);
+	// FIX-V1: the line names the MODE that was applied — a merge completion
+	// is not logged as a replace (the live log said "replace" for both).
+	input.log(`[restore] pending ${facts.marker.mode} restore applied: ${answered.appliedCount} item(s) swapped, old install in ${facts.replacedDirName}`);
 	return answered;
 }
 

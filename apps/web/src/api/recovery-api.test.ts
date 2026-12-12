@@ -296,8 +296,20 @@ describe("retryRecovery", () => {
 /** Wire-shaped backups list exactly as recovery-app.ts serves it — typed against the REAL contract. */
 const VALID_BACKUPS: RecoveryBackupsResponse = {
 	backups: [
-		{ name: "pre-unification-restore-point.vtbackup", size: 314572800, modifiedAt: "2026-12-07T09:00:00.000Z", kind: "other" },
-		{ name: "auto-backup-20261206-090000.vtbackup", size: 1572864, modifiedAt: "2026-12-06T09:00:00.000Z", kind: "auto-backup" },
+		{
+			name: "pre-unification-restore-point.vtbackup",
+			size: 314572800,
+			modifiedAt: "2026-12-07T09:00:00.000Z",
+			archivedAt: "2026-12-07T09:00:00.000Z",
+			kind: "other",
+		},
+		{
+			name: "auto-backup-20261206-090000.vtbackup",
+			size: 1572864,
+			modifiedAt: "2026-12-06T09:00:00.000Z",
+			archivedAt: "2026-12-06T09:00:00.000Z",
+			kind: "auto-backup",
+		},
 	],
 };
 
@@ -375,10 +387,34 @@ describe("fetchRecoveryBackups", () => {
 		expect(await recoveryApi.fetchRecoveryBackups()).toEqual({ kind: "refused" });
 	});
 
+	// FIX-V1 (finding 4): the dialog renders `archivedAt` — the name's own
+	// stamp the server derives — so a list without it is one this build cannot
+	// trust: the failed-list line, never rows dated by a copy's mtime.
+	it("refuses an item missing archivedAt", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ backups: [{ name: "a.vtbackup", size: 1, modifiedAt: "2026-12-06T09:00:00.000Z", kind: "auto-backup" }] },
+				200,
+			),
+		);
+
+		expect(await recoveryApi.fetchRecoveryBackups()).toEqual({ kind: "refused" });
+	});
+
 	it("refuses an item with an unknown kind", async () => {
 		globalThis.fetch = mockFetch(async () =>
 			jsonResponse(
-				{ backups: [{ name: "a.vtbackup", size: 1, modifiedAt: "2026-12-06T09:00:00.000Z", kind: "mystery" }] },
+				{
+					backups: [
+						{
+							name: "a.vtbackup",
+							size: 1,
+							modifiedAt: "2026-12-06T09:00:00.000Z",
+							archivedAt: "2026-12-06T09:00:00.000Z",
+							kind: "mystery",
+						},
+					],
+				},
 				200,
 			),
 		);

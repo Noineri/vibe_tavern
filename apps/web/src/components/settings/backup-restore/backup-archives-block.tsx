@@ -113,7 +113,10 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
     pending?.kind === "delete"
       ? t("settings_data_archives_delete_confirm_title", { name: pending.archive.name })
       : pending?.archive !== undefined
-        ? t("recovery_confirm_title", { date: formatArchiveDate(pending.archive.modifiedAt) })
+        ? // FIX-V1: the taken moment (the name's own stamp the server
+          // derives), never the file's mtime — a copy must not show the copy
+          // time. One wire field, consumed here; no component-side derivation.
+          t("recovery_confirm_title", { date: formatArchiveDate(pending.archive.archivedAt) })
         : "";
 
   return (
@@ -172,7 +175,8 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
                     <div className="font-medium text-t1">{t(ARCHIVE_IDENTITY_KEYS[identity.identityKey])}</div>
                   )}
                   <div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
-                    {formatArchiveDate(archive.modifiedAt)}
+                    {/* FIX-V1: the taken moment (the name's own stamp), not the mtime. */}
+                    {formatArchiveDate(archive.archivedAt)}
                     {" · "}
                     {formatBytes(archive.size)}
                   </div>

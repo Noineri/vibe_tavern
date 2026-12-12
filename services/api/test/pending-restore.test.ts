@@ -1329,6 +1329,45 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 	}, SLOW_TEST_TIMEOUT_MS);
 
+	// FIX-V1 (finding 6, live defect): the applied line said "pending replace
+	// restore applied" for a MERGE too — the mode the marker names is the
+	// truth. After: the line interpolates the marker's own mode.
+	it("the applied line names the mode that was applied — a merge completion is not logged as a replace", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const first = expectStatus(await runHook(target, { now: () => FIXED_NOW }), "applied");
+		const replacedDirName = first.movedAsideDir;
+		if (replacedDirName === null) throw new Error("applied outcome carries no replaced folder");
+
+		// A MERGE restore's completion record (the gate requires the merge
+		// marker's conflict choice): the re-run moves nothing, only records —
+		// and its log line must name merge.
+		const mergeCompleted = {
+			...stagedMarker,
+			mode: "merge",
+			conflictPolicy: "keep-current",
+			staged: [...INCOMING_ITEMS],
+			replacedDir: replacedDirName,
+			journal: [...INCOMING_ITEMS.map((item) => ({ path: item, kind: "swapped" as const }))],
+			swapCompleted: true,
+		};
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(mergeCompleted, null, 2)}\n`, "utf-8");
+		const mergeLines: string[] = [];
+		await runHook(target, { now: () => FIXED_NOW, log: (message) => mergeLines.push(message) });
+		expect(mergeLines.some((line) => line.includes("pending merge restore applied"))).toBe(true);
+		expect(mergeLines.some((line) => line.includes("pending replace restore applied"))).toBe(false);
+
+		// A replace completion keeps the replace's own line.
+		const replaceCompleted = { ...mergeCompleted, mode: "replace", conflictPolicy: undefined };
+		await writeFile(pendingRestoreMarkerPath(target.dataDir), `${JSON.stringify(replaceCompleted, null, 2)}\n`, "utf-8");
+		const replaceLines: string[] = [];
+		await runHook(target, { now: () => FIXED_NOW, log: (message) => replaceLines.push(message) });
+		expect(replaceLines.some((line) => line.includes("pending replace restore applied"))).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
+
 	// SU-12/A1, the WRITE half: the hook's own final save must carry the
 	// completion — every other pin hand-builds the marker, so a hook that
 	// stopped writing the field would pass them all. The pure builder the

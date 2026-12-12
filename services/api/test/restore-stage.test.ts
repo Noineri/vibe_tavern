@@ -1206,6 +1206,76 @@ describe("listRestorableArchives — the recovery screen's list (SU-11/B)", () =
 		const fixture = await makeFixture();
 		expect(await listRestorableArchives(join(fixture.dataRoot, "install-without-backups"))).toEqual([]);
 	});
+
+	// FIX-V1 (finding 4, live defect): the list showed the file's modification
+	// time, so a copied install showed the COPY time (an automatic backup taken
+	// at 02:16 showed 02:36 on the copy). After: the row's date is the stamp
+	// encoded in the archive name when it carries one, else the mtime —
+	// derived on the server, once, as the row's own field.
+	it("a copied archive's date comes from the stamp in its name, not the file's mtime", async () => {
+		const fixture = await makeFixture();
+		// The mtime is the COPY time; the name carries the moment the archive
+		// was taken — one entry per name class.
+		const entries: Array<[string, Date]> = [
+			["auto-2026-01-01T00-00-00-000Z.vtbackup", new Date("2026-02-01T12:00:00.000Z")],
+			["pre-restore-2026-03-04T05-06-07-008Z.vtbackup", new Date("2026-02-01T12:00:00.000Z")],
+			["custom-collection.vtbackup", new Date("2026-01-02T00:00:00.000Z")],
+		];
+		for (const [name, mtime] of entries) {
+			const path = join(fixture.backupsDir, name);
+			await writeFile(path, `archive ${name}`, "utf-8");
+			await utimes(path, mtime, mtime);
+		}
+
+		const listed = await listRestorableArchives(fixture.dataDir);
+		const byName = new Map(listed.map((entry) => [entry.name, entry]));
+
+		// The stamped names answer their OWN moment, mtime untouched.
+		expect(byName.get("auto-2026-01-01T00-00-00-000Z.vtbackup")?.archivedAt).toBe("2026-01-01T00:00:00.000Z");
+		expect(byName.get("auto-2026-01-01T00-00-00-000Z.vtbackup")?.modifiedAt).toBe("2026-02-01T12:00:00.000Z");
+		expect(byName.get("pre-restore-2026-03-04T05-06-07-008Z.vtbackup")?.archivedAt).toBe("2026-03-04T05:06:07.008Z");
+		// A name without a stamp falls back to the modification time.
+		expect(byName.get("custom-collection.vtbackup")?.archivedAt).toBe("2026-01-02T00:00:00.000Z");
+	});
+
+	// FIX-V2: the list sorts by the field the screens render — `archivedAt`,
+	// the taken moment — not by the file's mtime. After a copy of the data
+	// folder the two orders disagree (a copy's mtime is the copy time), and
+	// sorting by mtime would show the person dates in no order. Equal stamps
+	// fall back to the name — the same total, filesystem-independent order as
+	// before, on the derived field.
+	it("sorts by archivedAt descending, name ascending — not by the mtime the copies changed", async () => {
+		const fixture = await makeFixture();
+		const entries: Array<[string, Date]> = [
+			// The copy case: this archive's stamp is the NEWEST moment but its
+			// mtime is the OLDEST (copied first and left alone since).
+			["auto-2026-03-01T00-00-00-000Z.vtbackup", new Date("2026-01-01T00:00:00.000Z")],
+			// No stamp: archivedAt = mtime, the middle moment.
+			["custom-collection.vtbackup", new Date("2026-01-20T00:00:00.000Z")],
+			// The reverse case: newest mtime, oldest stamp.
+			["auto-2026-01-15T00-00-00-000Z.vtbackup", new Date("2026-02-01T00:00:00.000Z")],
+			// An equal stamp, from an mtime that happens to land on the same
+			// moment — the tie must fall back to the name.
+			["b-echo.vtbackup", new Date("2026-03-01T00:00:00.000Z")],
+		];
+		for (const [name, mtime] of entries) {
+			const path = join(fixture.backupsDir, name);
+			await writeFile(path, `archive ${name}`, "utf-8");
+			await utimes(path, mtime, mtime);
+		}
+
+		const listed = await listRestorableArchives(fixture.dataDir);
+
+		// archivedAt order: 03-01 (stamped) ≥ 03-01 (mtime echo) > 01-20 > 01-15;
+		// the 03-01 tie breaks by name ("auto-…" < "b-echo"). The mtime order
+		// (02-01, 01-20, 01-01×2) would answer a different list entirely.
+		expect(listed.map((entry) => entry.name)).toEqual([
+			"auto-2026-03-01T00-00-00-000Z.vtbackup",
+			"b-echo.vtbackup",
+			"custom-collection.vtbackup",
+			"auto-2026-01-15T00-00-00-000Z.vtbackup",
+		]);
+	});
 });
 
 /**

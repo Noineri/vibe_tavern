@@ -359,11 +359,14 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
   for (const item of archives) {
     // Field-by-field over exactly the fields the rows read — a list this
     // build cannot trust is the failed-list line, never half-usable rows.
+    // `archivedAt` (FIX-V1) is the server-derived stamp-in-name date the
+    // rows render; a list without it would date rows by a copy's mtime.
     if (typeof item !== "object" || item === null) return { kind: "refused" };
     const archive = item as Record<string, unknown>;
     if (typeof archive["name"] !== "string" || archive["name"] === "") return { kind: "refused" };
     if (typeof archive["size"] !== "number" || !Number.isFinite(archive["size"])) return { kind: "refused" };
     if (typeof archive["modifiedAt"] !== "string") return { kind: "refused" };
+    if (typeof archive["archivedAt"] !== "string") return { kind: "refused" };
     if (archive["kind"] !== "auto-backup" && archive["kind"] !== "pre-restore" && archive["kind"] !== "other") {
       return { kind: "refused" };
     }

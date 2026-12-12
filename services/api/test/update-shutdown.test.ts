@@ -124,6 +124,39 @@ describe("shutdownAfterUpdate — the bounded stop (SU-12/A2)", () => {
 	});
 });
 
+// ─── FIX-V1 (finding 6): the final line names what ended ────────────────────
+//
+// The live defect: a staged restore's exit logged "update complete — start
+// Vibe Tavern again to run the new version" — a lie on the restore path.
+// After: the default stays the update's line; the restore exits pass
+// `outcome: "restore"` and the line says what happened.
+
+describe("shutdownAfterUpdate — the log names what ended (FIX-V1)", () => {
+	async function captureLog(run: () => Promise<void>): Promise<string[]> {
+		const logs: string[] = [];
+		const originalLog = console.log;
+		console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+		try {
+			await run();
+		} finally {
+			console.log = originalLog;
+		}
+		return logs;
+	}
+
+	it("a real update keeps its own line: update complete — start again to run the new version", async () => {
+		const logs = await captureLog(() => shutdownAfterUpdate(async () => true, () => {}));
+		expect(logs.join("\n")).toContain("update complete — start Vibe Tavern again to run the new version.");
+		expect(logs.join("\n")).not.toContain("restore");
+	});
+
+	it("a staged restore's exit says the restore is staged — start again to apply it", async () => {
+		const logs = await captureLog(() => shutdownAfterUpdate(async () => true, () => {}, { outcome: "restore" }));
+		expect(logs.join("\n")).toContain("restore staged — start Vibe Tavern again to apply it.");
+		expect(logs.join("\n")).not.toContain("update complete");
+	});
+});
+
 describe("update orchestrator process handling", () => {
 	it("never spawns a replacement process", async () => {
 		const source = await readFile(ORCHESTRATOR_SOURCE, "utf8");

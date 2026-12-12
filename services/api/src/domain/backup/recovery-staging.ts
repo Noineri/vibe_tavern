@@ -21,7 +21,7 @@ import {
 	type ValidatedBackup,
 } from "./backup-validator.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
-import { backupTimestamp, isAutoBackupName, type AutoBackupLog } from "./auto-backup-service.js";
+import { backupTimestamp, isAutoBackupName, parseAutoBackupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
 import { DomainError, unprocessable, validation } from "../../shared/errors.js";
 import {
@@ -32,7 +32,7 @@ import {
 	writeMarker,
 	type PendingRestoreMarker,
 } from "./restore-service.js";
-import { isRestorePointName } from "./restore-point-retention.js";
+import { isRestorePointName, parseRestorePointTimestamp } from "./restore-point-retention.js";
 
 // ─── The recovery staging (SU-11/B) ──────────────────────────────────────────
 
@@ -44,6 +44,13 @@ export interface RestorableArchive {
 	readonly size: number;
 	/** The file's modification time, ISO UTC. */
 	readonly modifiedAt: string;
+	/** When the archive was TAKEN, ISO UTC (FIX-V1): the stamp encoded in the
+	 *  archive name when the name carries one (`auto-<stamp>` / `pre-restore-
+	 *  <stamp>`), else the file's modification time. The screens render THIS
+	 *  field — a copied install's mtime is the copy time and used to show the
+	 *  copy's hour instead of the archive's. Derived HERE, once, on the
+	 *  server; the components never re-derive it. */
+	readonly archivedAt: string;
 	readonly kind: RestorableArchiveKind;
 }
 
@@ -330,12 +337,13 @@ async function readFallbackJournal(
 // ─── The recovery screen's list (SU-11/B) ────────────────────────────────────
 
 /**
- * Every `.vtbackup` FILE directly in `<dataDir>/backups/`, newest first —
- * NOT validated here (that streams the whole archive); the chosen one is
- * validated in full when it is staged ({@link stageRecoveryRestore}). An
- * absent backups folder is an empty list. A directory named `x.vtbackup` is
- * not a backup, a `.tmp-` temp file is never a restore source, and nothing
- * but a `.vtbackup` name is listed.
+ * Every `.vtbackup` FILE directly in `<dataDir>/backups/`, newest TAKEN
+ * first — the list sorts on `archivedAt`, the field the screens render
+ * (FIX-V2), then by name — NOT validated here (that streams the whole
+ * archive); the chosen one is validated in full when it is staged
+ * ({@link stageRecoveryRestore}). An absent backups folder is an empty list.
+ * A directory named `x.vtbackup` is not a backup, a `.tmp-` temp file is
+ * never a restore source, and nothing but a `.vtbackup` name is listed.
  *
  * A file that vanishes between the `readdir` and its `stat` (a concurrent
  * sweep, a delete behind the list) is SKIPPED with one log line — the rest
@@ -383,6 +391,14 @@ export async function listRestorableArchives(
 			name: dirent.name,
 			size: entryStat.size,
 			modifiedAt: entryStat.mtime.toISOString(),
+			// FIX-V1: the row's date is the moment the archive was TAKEN — the
+			// stamp encoded in its name when the name carries one, else the
+			// modification time. The stamp comes from the ONE parser of each
+			// owning module's pattern (never a restated regex here); the
+			// consumers render this field and never re-derive it.
+			archivedAt: new Date(
+				(parseAutoBackupTimestamp(dirent.name) ?? parseRestorePointTimestamp(dirent.name)) ?? entryStat.mtime.getTime(),
+			).toISOString(),
 			// The kind is read from the name — through the ONE pattern in each
 			// owning module, never a restated regex. Anything else (the storage
 			// update's own restore point included) is `other`: which archive is
@@ -391,9 +407,13 @@ export async function listRestorableArchives(
 			kind: isAutoBackupName(dirent.name) ? "auto-backup" : isRestorePointName(dirent.name) ? "pre-restore" : "other",
 		});
 	}
-	// Newest first, then by name — a total, filesystem-independent order.
+	// Newest first BY THE TAKEN MOMENT (FIX-V2): the list orders on
+	// `archivedAt` — the field the screens render — then by name. The old
+	// mtime order and the rendered dates disagreed after a copy of the data
+	// folder (the copy's mtime is the copy time): one list, two dates. The
+	// order stays total and filesystem-independent.
 	archives.sort((a, b) => {
-		if (a.modifiedAt !== b.modifiedAt) return a.modifiedAt < b.modifiedAt ? 1 : -1;
+		if (a.archivedAt !== b.archivedAt) return a.archivedAt < b.archivedAt ? 1 : -1;
 		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 	});
 	return archives;

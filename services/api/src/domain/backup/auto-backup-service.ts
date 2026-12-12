@@ -122,8 +122,10 @@ export function backupTimestamp(date: Date): string {
 	return date.toISOString().replace(/[:.]/g, "-");
 }
 
-/** Parse THIS unit's own name pattern; null for anything else. */
-function parseAutoBackupTimestamp(name: string): number | null {
+/** Parse THIS unit's own name pattern; null for anything else. Exported (not
+ *  restated) for the restorable-archive listing's `archivedAt` (FIX-V1): the
+ *  ONE parser of THIS pattern, consumed where the archive row is built. */
+export function parseAutoBackupTimestamp(name: string): number | null {
 	const match = AUTO_BACKUP_NAME_PATTERN.exec(name);
 	if (match === null) return null;
 	const [, year, month, day, hour, minute, second, ms] = match;

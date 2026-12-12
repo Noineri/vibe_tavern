@@ -32,7 +32,7 @@
 import { readdir, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { join } from "node:path";
-import { readDbstatTableSizes, type AppDb } from "@vibe-tavern/db";
+import { readDbstatTableSizes, tableHasRows, type AppDb } from "@vibe-tavern/db";
 import { ROOT_ENTITIES } from "../backup/backup-inventory.js";
 import { matchingDataDirExclusion } from "../backup/backup-service.js";
 
@@ -46,7 +46,11 @@ export interface DatabaseStorageUsage {
 	/** `dbstat` page sums per group. The chat and trace families come from
 	 *  ROOT_ENTITIES; "other" absorbs everything else (singletons,
 	 *  install-local tables, SQLite internals, indexes of each family's
-	 *  tables ride their table's entry). */
+	 *  tables ride their table's entry). An empty family reports 0 in its
+	 *  own group, and its pages are attributed to `other` (FIX-V2): dbstat
+	 *  counts empty tables' pages as content, no rows is no content for the
+	 *  family's bar, but the pages are real — the three groups always cover
+	 *  the whole dbstat image. See {@link groupDatabaseTables}. */
 	readonly groups: {
 		readonly chats: number;
 		readonly traces: number;
@@ -94,8 +98,13 @@ function inventoryFamilyTables(rootName: string): readonly string[] {
 	return [rule.root, ...rule.owns];
 }
 
-const CHATS_FAMILY = new Set(inventoryFamilyTables("chats"));
-const TRACES_FAMILY = new Set(inventoryFamilyTables("prompt_traces"));
+// The two content-family ROOT names, derived ONCE (FIX-V2): the family sets
+// below are built from them AND the emptiness check in
+// {@link groupDatabaseTables} reads them — never four separate literals.
+const CHATS_ROOT = "chats";
+const TRACES_ROOT = "prompt_traces";
+const CHATS_FAMILY = new Set(inventoryFamilyTables(CHATS_ROOT));
+const TRACES_FAMILY = new Set(inventoryFamilyTables(TRACES_ROOT));
 
 // ─── Report ──────────────────────────────────────────────────────────────────
 
@@ -112,15 +121,38 @@ export async function computeStorageUsage(input: StorageUsageInput): Promise<Sto
 
 /** The database groups: dbstat's per-table page sums split by the inventory
  *  families. "Other" is the explicit bucket — singletons, install-local
- *  tables, SQLite internals — never a silent remainder. */
+ *  tables, SQLite internals — never a silent remainder.
+ *
+ *  The EMPTY-FAMILY rule (FIX-V2, correcting FIX-V1): a family with no rows
+ *  reports 0 in ITS group, and its pages are attributed to `other`. dbstat
+ *  counts the pages of EMPTY tables and their indexes as content — the live
+ *  install read 268 KB of "chats" with no chats at all, and a cleaned-out
+ *  traces family kept 32 KB while the cleanup preview reported 0 freeable
+ *  bytes — but those pages are real: the tables and their indexes still
+ *  occupy them. So the empty family's raw bytes land in `other`, the bucket
+ *  for what no content family owns, and the three groups keep covering the
+ *  WHOLE dbstat image — no byte disappears between the header and the bars.
+ *  The family's ROOT table is the row-existence fact
+ *  ({@link tableHasRows}): its owned tables cannot hold a row without it
+ *  (CASCADE FK ownership — the inventory's own rule), so "no rows in the
+ *  root" empties the whole family. */
 function groupDatabaseTables(db: AppDb): StorageUsageReport["database"]["groups"] {
 	let chats = 0;
 	let traces = 0;
 	let other = 0;
+	// The emptiness facts, read once up front: each family's raw pages are
+	// then routed whole — to the family's group when it has rows, to `other`
+	// when it does not (the corrected FIX-V2 attribution).
+	const chatsEmpty = !tableHasRows(db, CHATS_ROOT);
+	const tracesEmpty = !tableHasRows(db, TRACES_ROOT);
 	for (const [table, bytes] of readDbstatTableSizes(db)) {
-		if (CHATS_FAMILY.has(table)) chats += bytes;
-		else if (TRACES_FAMILY.has(table)) traces += bytes;
-		else other += bytes;
+		if (CHATS_FAMILY.has(table)) {
+			if (chatsEmpty) other += bytes;
+			else chats += bytes;
+		} else if (TRACES_FAMILY.has(table)) {
+			if (tracesEmpty) other += bytes;
+			else traces += bytes;
+		} else other += bytes;
 	}
 	return { chats, traces, other };
 }

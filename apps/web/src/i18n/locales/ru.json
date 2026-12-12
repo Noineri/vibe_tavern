@@ -188,6 +188,7 @@
   "settings_data_usage_db_group_chats": "Чаты",
   "settings_data_usage_db_group_traces": "Трассировки промптов",
   "settings_data_usage_db_group_other": "Всё остальное",
+  "settings_data_usage_db_file_on_disk": "Файл на диске: {size}",
   "settings_data_usage_datadir": "Папка данных",
   "settings_data_usage_caches": "Кэши моделей",
   "settings_data_usage_caches_hint": "Скачиваются заново по мере надобности — в бэкапы не входят.",

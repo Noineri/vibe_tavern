@@ -95,6 +95,13 @@ export const STOP_SERVER_DEADLINE_MS = 10_000;
 export interface ShutdownAfterUpdateOptions {
 	/** Overrides {@link STOP_SERVER_DEADLINE_MS} — for the tests. */
 	readonly deadlineMs?: number;
+	/** What ended, for the final log line (FIX-V1 — the live defect: a staged
+	 *  restore's exit logged "update complete", a lie on that path). A real
+	 *  update keeps its own line; a restore exit (the backup route's staging
+	 *  answers, the recovery screen's staging) passes `"restore"` and the
+	 *  line says what happened: the restore is staged, start again to apply
+	 *  it. Default `"update"`. */
+	readonly outcome?: "update" | "restore";
 }
 
 /**
@@ -140,7 +147,13 @@ export async function shutdownAfterUpdate(
 			);
 		}
 	}
-	console.log("[update-orchestrator] update complete — start Vibe Tavern again to run the new version.");
+	// FIX-V1: the line names what ended — a real update's exit is not a
+	// restore's, and a restore's exit is not an update's.
+	if ((options.outcome ?? "update") === "restore") {
+		console.log("[update-orchestrator] restore staged — start Vibe Tavern again to apply it.");
+	} else {
+		console.log("[update-orchestrator] update complete — start Vibe Tavern again to run the new version.");
+	}
 	exit(0);
 }
 

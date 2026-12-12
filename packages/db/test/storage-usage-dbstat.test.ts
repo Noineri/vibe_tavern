@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { createDb } from "../src/db-connection.js";
-import { readDbstatTableSizes } from "../src/storage-usage.js";
+import { readDbstatTableSizes, tableHasRows } from "../src/storage-usage.js";
 
 /**
  * BR-9 (DATA_BACKUP_RESTORE_PLAN wave 6) — the `dbstat` seam the storage
@@ -123,6 +123,36 @@ describe("readDbstatTableSizes — dbstat through the store connection", () => {
       .run("trace_probe", "chat_probe", "brnch_probe", "msg_probe", "m", "p", fat, "{}", "[]", "[]", "[]", 1, "2025-01-01T00:00:00.000Z");
     const after = readDbstatTableSizes(db).get("prompt_traces")!;
     expect(after).toBeGreaterThan(before);
+    db.$client.close();
+  });
+});
+
+// ─── tableHasRows — the EMPTY-FAMILY fact dbstat alone cannot tell (FIX-V1) ──
+
+describe("tableHasRows — the row-existence seam behind the storage report's empty-family rule", () => {
+  test("a migrated but never-used table answers false; the same table answers true once a row lands", async () => {
+    const db = await createDb(":memory:");
+    // A fresh migrated schema: `chats` exists (dbstat even counts its empty
+    // pages) but no row has ever been written.
+    expect(readDbstatTableSizes(db).get("chats")).toBeGreaterThan(0);
+    expect(tableHasRows(db, "chats")).toBe(false);
+    db.$client.exec(
+      `INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_probe', 'Probe', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');
+       INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_probe', 'char_probe', 'brnch_probe', 'T', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');`,
+    );
+    expect(tableHasRows(db, "chats")).toBe(true);
+    db.$client.close();
+  });
+
+  test("deleting the last row flips it back to false (the cleaned-out family)", async () => {
+    const db = await createDb(":memory:");
+    db.$client.exec(
+      `INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char_probe', 'Probe', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');
+       INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat_probe', 'char_probe', 'brnch_probe', 'T', '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z');`,
+    );
+    expect(tableHasRows(db, "chats")).toBe(true);
+    db.$client.exec(`DELETE FROM chats WHERE id = 'chat_probe'`);
+    expect(tableHasRows(db, "chats")).toBe(false);
     db.$client.close();
   });
 });

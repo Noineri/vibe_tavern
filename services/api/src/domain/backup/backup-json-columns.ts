@@ -6,7 +6,8 @@
  * `traces`: either a declared reference site with its JSON shape (the merge
  * engine rewrites an arriving row's document through it), or a named reason
  * the column carries no root-entity id. The guard
- * (`findBackupInventoryViolations` in backup-inventory.ts) turns a new JSON
+ * (`findBackupInventoryViolations` in backup-inventory-guard.ts — the module
+ * backup-inventory.ts extracted its rules into) turns a new JSON
  * column without a verdict into a red test, so a reference hidden in JSON can
  * no longer be missed by a merge.
  *

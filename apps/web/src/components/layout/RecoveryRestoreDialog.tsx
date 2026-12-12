@@ -222,7 +222,10 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 						<span className="font-medium text-t1">{t(ARCHIVE_IDENTITY_KEYS[identity.identityKey])}</span>
 					)}
 					<span>
-						{formatArchiveDate(archive.modifiedAt)}
+						{/* FIX-V1: the taken moment (the archive name's own stamp the
+							server derives as `archivedAt`), never the file's mtime — a
+							copied install must not show the copy time. */}
+						{formatArchiveDate(archive.archivedAt)}
 						{" · "}
 						{formatBytes(archive.size)}
 					</span>
@@ -376,7 +379,7 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 			{shell}
 			{phase.kind === "confirm" && chosen !== undefined && (
 				<DestructiveConfirmModal
-					title={t("recovery_confirm_title", { date: formatArchiveDate(chosen.modifiedAt) })}
+					title={t("recovery_confirm_title", { date: formatArchiveDate(chosen.archivedAt) })}
 					body={t("recovery_confirm_body")}
 					confirmLabel={t("recovery_restore_choose")}
 					onConfirm={confirmRestore}
