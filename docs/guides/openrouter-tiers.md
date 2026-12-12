@@ -23,11 +23,13 @@ An absent price is not zero, and prices shown from the last successful lookup af
 ## Read spend and usage in Quota
 
 Turn on **Show quota indicator** for the profile in Provider Settings if it is hidden.
+The provider's **Quota** section shows your OpenRouter account balance using the key already saved in that profile.
 Open **Provider quota** by the desktop composer, or tap **Model** by the mobile composer to see the same chat details.
 
 | Row | What it means |
 | --- | --- |
-| Key limit remaining | The last reported monetary allowance for this API key, not the account balance or this chat's spend. An uncapped key is not a free key. |
+| OpenRouter balance | The account's available funds in USD, shown first even on an uncapped key. If a check fails, Quota distinguishes an unavailable balance from a last known amount and from a confirmed zero. |
+| Key limit remaining | The remaining spending allowance of a key with a configured cap, not the account balance or this chat's spend. Uncapped keys have no limit row. |
 | Free requests today | OpenRouter's current reported daily counter when available. Otherwise, **Sent by VT (local)** counts local dispatch attempts for the current key and UTC day, not successful replies or requests left. |
 | Known spend for this chat | The sum of observed USD charges Vibe Tavern has recorded across this chat's branches. Unknown charges are counted separately, not priced from the catalogue. |
 | Last reply charge, provider, tier | Evidence from the most recent foreground request with reported reply details in the selected branch. The provider and tier are what OpenRouter reported, not what the pin requested. An exact endpoint tag is not necessarily reported. |
