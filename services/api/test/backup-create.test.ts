@@ -34,7 +34,7 @@ import { mkdir, mkdtemp, stat, writeFile, readFile, readdir, rm, symlink } from 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
-import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, proxyProfiles, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, proxyProfiles, ttsProfiles, sttProfiles, imageGenProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive, resolveEntryPath } from "../src/server/archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME, createVtBackup, isExcludedDataDirPath } from "../src/domain/backup/backup-service.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
@@ -761,5 +761,219 @@ describe("the live database leaves the archive by its resolved path (BR-6b/A)", 
 		expect(names.has("characters/keep.db")).toBe(true);
 		// The outside live DB itself is untouched by the backup.
 		expect(sha256Hex(new Uint8Array(await readFile(outsideDbPath)))).toBe(outsideDbHashBefore);
+	});
+});
+
+// ─── Wave 9 RV-1: the exported BYTES carry no scrubbed secret ────────────────
+//
+// The closing review reproduced (plan log 2026-12-12, area A): with the keys
+// checkbox OFF and traces ON, the real archive declared `secretsIncluded:
+// false` while its SQLite bytes still held the fake keys — nulling a column
+// (an UPDATE) leaves the old cell bytes in the page's free space, and the
+// service rebuilt the file only when traces were dropped. The review also
+// found the leak needs MANY rows to reproduce: a single profile did not.
+//
+// Proof shape, per the plan's wording: 24 synthetic profiles in EVERY secret
+// table of SECRET_COLUMNS, each row AND column a distinct sentinel so a byte
+// hit names its source; both trace settings under keys-off; a keys-on control
+// proving the scan sees real secrets; and an unchanged source — the live DB
+// byte-identical and still holding every sentinel after the exports.
+describe("export bytes carry no scrubbed secret (Wave 9 RV-1)", () => {
+	const SENTINEL_ROWS = 24;
+
+	interface SecretSentinels {
+		readonly table: string;
+		readonly column: string;
+		readonly sentinels: readonly string[];
+	}
+
+	/**
+	 * A distinct sentinel per (table, row): the table names the source, a
+	 * deterministic LCG tag separates the rows (no Math.random — hygiene).
+	 */
+	function sentinelFor(short: string, index: number): string {
+		const tag = (Math.imul(index + 1, 2654435761) ^ Math.imul(short.length, 40503)) >>> 0;
+		const prefix = short === "proxy" ? "pw" : "sk";
+		return `${prefix}-vt-rv1-${short}-${String(index).padStart(2, "0")}-${tag.toString(16).padStart(8, "0")}`;
+	}
+
+	const sentinelTables: readonly SecretSentinels[] = [
+		{ table: "provider_profiles", column: "api_key", short: "provider" },
+		{ table: "tts_profiles", column: "api_key", short: "tts" },
+		{ table: "stt_profiles", column: "api_key", short: "stt" },
+		{ table: "image_gen_profiles", column: "api_key", short: "imagegen" },
+		{ table: "proxy_profiles", column: "password", short: "proxy" },
+	].map((entry) => ({
+		...entry,
+		sentinels: Array.from({ length: SENTINEL_ROWS }, (_, i) => sentinelFor(entry.short, i)),
+	}));
+	const allSentinels: readonly string[] = sentinelTables.flatMap((entry) => [...entry.sentinels]);
+
+	/**
+	 * The byte encodings a secret could travel in, as latin1-searchable
+	 * needles over the file's raw bytes (latin1 decoding is byte-preserving,
+	 * so a needle found in the decoded text is an exact byte match). The
+	 * sentinels are pure ASCII: UTF-8 is the plain sentinel, and UTF-16 is
+	 * each byte paired with a zero byte (LE trailing, BE leading). A hit in
+	 * ANY one encoding counts — the scan must not be sensitive to UTF-8 only
+	 * (audit RV-1), even though this product's SQLite TEXT is always UTF-8.
+	 */
+	function sentinelNeedles(sentinel: string): readonly string[] {
+		const zeroSpread = sentinel.split("").join("\x00");
+		return [sentinel, `${zeroSpread}\x00`, `\x00${zeroSpread}`];
+	}
+
+	/** Every decompressed entry whose bytes carry one of the sentinels in any
+	 *  supported encoding, named as "entry ← sentinel" so a hit points at its
+	 *  exact source row. */
+	async function sentinelHits(extractDir: string, sentinels: readonly string[]): Promise<string[]> {
+		const files = await readExtractedFiles(extractDir);
+		const hits: string[] = [];
+		for (const [path, bytes] of files) {
+			const text = Buffer.from(bytes).toString("latin1");
+			for (const sentinel of sentinels) {
+				if (sentinelNeedles(sentinel).some((needle) => text.includes(needle))) hits.push(`${path} ← ${sentinel}`);
+			}
+		}
+		return hits;
+	}
+
+	let runKeysOffTracesOn: BackupRun;
+	let runKeysOffTracesOff: BackupRun;
+	let runKeysOn: BackupRun;
+	let liveDbHashBefore = "";
+
+	beforeAll(async () => {
+		// 24 synthetic profiles per secret table — raw drizzle inserts (the
+		// file's chat-seed idiom): the subject is the snapshot bytes, not the
+		// store contracts. These rows ride AFTER the earlier describes' runs
+		// (declaration order), so their single-seed assertions stay exact.
+		const now = new Date().toISOString();
+		for (let i = 0; i < SENTINEL_ROWS; i++) {
+			stores.db.insert(providerProfiles).values({
+				id: `rv1-provider-${i}`,
+				name: `RV1 Provider ${i}`,
+				providerPreset: "openai-compatible",
+				endpoint: `https://rv1-provider-${i}.example.com/v1`,
+				apiKey: sentinelTables[0]?.sentinels[i],
+				createdAt: now,
+				updatedAt: now,
+			}).run();
+			stores.db.insert(ttsProfiles).values({
+				id: `rv1-tts-${i}`,
+				name: `RV1 TTS ${i}`,
+				backend: "openai-compatible",
+				apiKey: sentinelTables[1]?.sentinels[i],
+				createdAt: now,
+				updatedAt: now,
+			}).run();
+			stores.db.insert(sttProfiles).values({
+				id: `rv1-stt-${i}`,
+				name: `RV1 STT ${i}`,
+				backend: "openai-compat",
+				apiKey: sentinelTables[2]?.sentinels[i],
+				createdAt: now,
+				updatedAt: now,
+			}).run();
+			stores.db.insert(imageGenProfiles).values({
+				id: `rv1-imagegen-${i}`,
+				name: `RV1 ImageGen ${i}`,
+				backend: "openai-images-custom",
+				endpoint: `https://rv1-image-${i}.example.com/v1`,
+				apiKey: sentinelTables[3]?.sentinels[i],
+				createdAt: now,
+				updatedAt: now,
+			}).run();
+			stores.db.insert(proxyProfiles).values({
+				id: `rv1-proxy-${i}`,
+				name: `RV1 Proxy ${i}`,
+				url: `https://rv1-proxy-${i}.example.com:8080`,
+				username: `rv1-user-${i}`,
+				password: sentinelTables[4]?.sentinels[i],
+				createdAt: now,
+				updatedAt: now,
+			}).run();
+		}
+
+		// Unchanged source: the live DB's bytes before any of the three exports.
+		liveDbHashBefore = sha256Hex(new Uint8Array(await readFile(dbPath)));
+
+		// The leak case first (keys off, traces on — the review's reproduction),
+		// then the both-off control that never leaked, then the keys-on control.
+		runKeysOffTracesOn = await runBackup({ secretsIncluded: false, tracesIncluded: true });
+		runKeysOffTracesOff = await runBackup({ secretsIncluded: false, tracesIncluded: false });
+		runKeysOn = await runBackup({ secretsIncluded: true, tracesIncluded: true });
+	});
+
+	it("seeds a distinct sentinel into every secret row of the live source", () => {
+		// Fixture sanity: 120 sentinels, all distinct — a hit can only come
+		// from its own row.
+		expect(allSentinels).toHaveLength(SENTINEL_ROWS * sentinelTables.length);
+		expect(new Set(allSentinels).size).toBe(allSentinels.length);
+	});
+
+	it("the live source still holds every sentinel after the exports, read back per column", () => {
+		const sqlite = new Database(dbPath);
+		try {
+			for (const entry of sentinelTables) {
+				const expected = new Set(entry.sentinels);
+				const values = sqlite
+					.query(`SELECT "${entry.column}" AS value FROM "${entry.table}"`)
+					.all() as { value: string | null }[];
+				const found = values
+					.map((row) => row.value)
+					.filter((value): value is string => value !== null && expected.has(value));
+				// All 24 per table, none lost, none duplicated.
+				expect([...found].sort()).toEqual([...entry.sentinels].sort());
+			}
+		} finally {
+			sqlite.close();
+		}
+	});
+
+	it("keys on: the scan sees every sentinel in the packed snapshot bytes (presence control)", async () => {
+		expect(runKeysOn.manifest.secretsIncluded).toBe(true);
+		// Same scan the no-leak assertions use — every sentinel found, and all
+		// of them in the packed snapshot entry (the product's TEXT encoding is
+		// UTF-8, the plain needle), proving the encoding-complete scan is not
+		// vacuously blind.
+		const hits = await sentinelHits(runKeysOn.extractDir, allSentinels);
+		const foundSentinels = hits.map((hit) => hit.split(" ← ")[1]);
+		expect([...foundSentinels].sort()).toEqual([...allSentinels].sort());
+		const dbHits = hits.filter((hit) => hit.startsWith(`${SNAPSHOT_ARCHIVE_NAME} ←`));
+		expect(dbHits).toHaveLength(allSentinels.length);
+	});
+
+	it("keys off, traces on: no sentinel bytes in any decompressed entry — the review's leak", async () => {
+		expect(runKeysOffTracesOn.manifest.secretsIncluded).toBe(false);
+		expect(runKeysOffTracesOn.manifest.tracesIncluded).toBe(true);
+		const hits = await sentinelHits(runKeysOffTracesOn.extractDir, allSentinels);
+		expect(hits).toEqual([]);
+	});
+
+	it("keys off, traces on: the scrubbed snapshot's secret columns still read NULL — SQL and bytes agree", () => {
+		const snapshot = new Database(join(runKeysOffTracesOn.extractDir, SNAPSHOT_ARCHIVE_NAME));
+		try {
+			for (const entry of sentinelTables) {
+				const values = snapshot
+					.query(`SELECT "${entry.column}" AS value FROM "${entry.table}"`)
+					.all() as { value: string | null }[];
+				const nonNull = values.filter((row) => row.value !== null);
+				expect(nonNull).toEqual([]);
+			}
+		} finally {
+			snapshot.close();
+		}
+	});
+
+	it("keys off, traces off: no sentinel bytes in any decompressed entry (the never-leaked control)", async () => {
+		expect(runKeysOffTracesOff.manifest.secretsIncluded).toBe(false);
+		expect(runKeysOffTracesOff.manifest.tracesIncluded).toBe(false);
+		const hits = await sentinelHits(runKeysOffTracesOff.extractDir, allSentinels);
+		expect(hits).toEqual([]);
+	});
+
+	it("the live database is byte-identical after all three exports", async () => {
+		expect(sha256Hex(new Uint8Array(await readFile(dbPath)))).toBe(liveDbHashBefore);
 	});
 });

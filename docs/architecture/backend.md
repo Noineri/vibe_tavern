@@ -992,7 +992,8 @@ A symbolic link is never followed and never archived as a link; every skipped li
 
 **The two checkboxes, both off by default.** Both are applied to the snapshot copy only (`scrubSnapshotCopy`), never to the live database:
 - API keys off — the five `SECRET_COLUMNS` are nulled: `api_key` of `provider_profiles`, `tts_profiles`, `stt_profiles` and `image_gen_profiles`, and `password` of `proxy_profiles`.
-- Traces off — every table of class `traces` is emptied in the copy, and the copy is VACUUMed, which is what actually releases the pages.
+- Traces off — every table of class `traces` is emptied in the copy.
+- Either exclusion — after both, the copy is rebuilt once with VACUUM: nulling a column or emptying a table leaves the old cell bytes in the file's free space, and the rebuild is what physically removes them; a keys-off export carries no key bytes in either trace setting, matching its manifest's `secretsIncluded: false`.
 
 The copy is forced to `journal_mode = DELETE`, so the packed snapshot is one self-contained file and no consumer looks for a `-wal` sidecar next to it.
 An archive without a manifest is accepted on restore too: a `vibe-tavern.db` at the root or under exactly one top-level folder is a legacy data-dir zip from an install that predates the backup button; its version and date are unknown, and its two flags read as the may-contain direction.

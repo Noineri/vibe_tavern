@@ -12,9 +12,13 @@
  *      writes a consistent single-file copy of the live WAL database to a
  *      temp path the service reserved;
  *   2. secrets off → the five SECRET_COLUMNS are nulled IN THE COPY;
- *   3. traces off → the three `traces` tables are emptied in the copy and the
- *      copy is VACUUMed, which is what actually releases their pages;
- *   4. pack — walk the data dir (exclusions pruned, symlinks recorded), read
+ *   3. traces off → the three `traces` tables are emptied in the copy;
+ *   4. any exclusion → the copy is rebuilt ONCE (VACUUM), which physically
+ *      rewrites the file: neither the emptied traces' pages nor the nulled
+ *      keys' old bytes remain anywhere in the image (an UPDATE leaves the old
+ *      cell bytes in the page's free space — the rebuild is what removes
+ *      them, whatever the manifest's flags say);
+ *   5. pack — walk the data dir (exclusions pruned, symlinks recorded), read
  *      every entry once while hashing it into the zip, then write
  *      `manifest.json` last (it needs every other entry's checksum).
  *
@@ -287,19 +291,32 @@ export async function scrubSnapshotCopy(
 		// portable rollback-journal mode so no consumer ever looks for a -wal
 		// sidecar next to it, whatever `VACUUM INTO` produced.
 		db.run("PRAGMA journal_mode = DELETE");
+		let scrubbed = false;
 		if (!secretsIncluded) {
 			for (const secret of SECRET_COLUMNS) {
 				// Identifiers come from the one inventory module, never user input
 				// (the BR-2 guard proves each column exists in the schema).
 				db.run(`UPDATE "${secret.table}" SET "${secret.column}" = NULL`);
 			}
+			scrubbed = true;
 		}
 		if (!tracesIncluded) {
 			for (const [table, tableClass] of Object.entries(BACKUP_TABLE_CLASSES)) {
 				if (tableClass === "traces") db.run(`DELETE FROM "${table}"`);
 			}
-			// Emptying the trace tables leaves their pages behind; VACUUM is what
-			// actually releases them (the plan's order: empty, then vacuum).
+			scrubbed = true;
+		}
+		if (scrubbed) {
+			// One rebuild after EVERY requested exclusion (Wave 9 RV-1). A nulling
+			// UPDATE or a trace DELETE does not erase bytes: the old cell content
+			// survives in the page's free blocks, the unallocated area, and freed
+			// pages, so a keys-off copy with traces retained carried the keys as
+			// raw bytes while its manifest said secretsIncluded: false. VACUUM
+			// rebuilds the file from freshly inserted rows and overwrites the old
+			// image end to end (its docs: it "eliminates free pages") — the only
+			// mechanism here that guarantees no scrubbed byte remains, in either
+			// trace mode. With both checkboxes on nothing was excluded and the
+			// fresh `VACUUM INTO` copy is packed as-is.
 			db.run("VACUUM");
 		}
 		const hasJournal = db
@@ -560,9 +577,9 @@ export interface CreateBackupInput {
 	 * there) — never recomputed here.
 	 */
 	readonly dbPath: string;
-	/** The API-keys checkbox. Default false; off → the five SECRET_COLUMNS are nulled in the copy. */
+	/** The API-keys checkbox. Default false; off → the five SECRET_COLUMNS are nulled in the copy and the copy is rebuilt so the keys' old bytes leave the image. */
 	readonly secretsIncluded: boolean;
-	/** The prompt-traces checkbox. Default false; off → the traces tables are emptied and the copy vacuumed. */
+	/** The prompt-traces checkbox. Default false; off → the traces tables are emptied (the copy is rebuilt once for every requested exclusion). */
 	readonly tracesIncluded: boolean;
 	/** The running VT version (the adapter obtains it from the updater seam). */
 	readonly vtVersion: string;
