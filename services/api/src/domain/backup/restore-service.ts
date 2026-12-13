@@ -47,10 +47,12 @@
  *      reads it before any DB connection opens; with no marker the hook is a
  *      no-op.
  *
- * A marker that already exists is overwritten: the last staging intent wins.
- * The superseded intent's staged extraction dies in BR-4's start-up sweep,
- * and both intents' restore points are complete restore points of the same
- * live state, so nothing is lost — retention's job, not the marker's.
+ * A marker that already exists is never replaced (RV-6): a staging begun
+ * while another is still in flight is refused with the named Conflict
+ * `staging_in_progress`, and a staging repeated while a COMPLETED staging
+ * still awaits the process's exit is refused with `restore_already_staged`.
+ * No refused staging writes a marker, so the live pending restore's intent
+ * and its material are never overtaken by a second staging.
  *
  * The recovery variant (SU-11/B, owner decision 2026-12-07): when a start is
  * refused because the storage update cannot complete, the app's upload API

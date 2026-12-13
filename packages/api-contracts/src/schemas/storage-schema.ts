@@ -10,9 +10,9 @@ import { z } from "zod";
  * trace of the install; "olderThan" needs its `olderThanDays` (a whole
  * number of days ≥ 1 — the cutoff is computed server-side from the running
  * clock). RV-14 bounds the range: a day count must keep the cutoff inside
- * the representable instant range (`MAX_OLDER_THAN_DAYS` — 100 years of
- * days, far beyond any retention need), so an overflow like one billion
- * days is a validation refusal, never a silent `Invalid Date`.
+ * the representable instant range (`STORAGE_TRACE_CLEANUP_MAX_DAYS` — 100
+ * years of days, far beyond any retention need), so an overflow like one
+ * billion days is a validation refusal, never a silent `Invalid Date`.
  *
  * The RESULT of the preview is the freed-space accounting (`traceCount`,
  * `estimatedFreeableBytes`, `deferredChunkBytes` — actual compressed bytes;
