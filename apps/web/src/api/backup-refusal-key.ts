@@ -5,10 +5,15 @@
  * code, never the technical English line. Table-driven over the stable
  * refusal codes the landed layers name (BR-4's staging reasons, BR-5's
  * validator reasons, BR-6/BR-8's staging reasons — each documented on the
- * contract slice's operations). Where the recovery screen's owner-approved
- * sentence already says the right thing (a damaged archive, a newer VT, a
- * busy staging, a vanished archive), its KEY is reused — one copy of the
- * sentence; the settings-specific case (a failed upload) carries its own.
+ * contract slice's operations). Where the recovery
+ * screen's owner-approved sentence already says the right thing (a damaged
+ * archive, a newer VT, no room on the volume), its KEY is reused — one copy
+ * of the sentence. OF-5 (owner 2026-12-13: asked where the way-back button
+ * came from at all) moved the vanished-archive and busy-staging rows to the
+ * section's OWN sentences: the recovery screen's ones instruct pressing
+ * "Back", a button the Data section does not have — here the followable
+ * state is the list itself (a failed delete re-reads it; the Restore buttons
+ * stay beside the sentence).
  * Since RV-0 no STATUS is special: the BR-10 direct-local gate is gone
  * (every backup operation answers every authorized device), so a 403 falls
  * to the fallback like any unknown refusal. Since RV-12 every refusal of the
@@ -72,13 +77,23 @@ const DAMAGED_CODES = [
 const NEWER_CODES = ["newer_format_version", "schema_newer"] as const;
 
 /** One key per sentence of the section's copy; the recovery keys are the
- *  recovery screen's owner-approved sentences reused (one copy each). */
+ *  recovery screen's owner-approved sentences reused (one copy each) — since
+ *  OF-5 only where the sentence says the right thing on THIS surface (the
+ *  vanished-archive and busy-staging rows below moved to the section's own
+ *  sentences: the recovery ones instruct pressing "Back"). */
 const CODE_KEYS = {
   upload: "settings_data_restore_fail_upload",
   damaged: "recovery_restore_fail_damaged",
   newer: "recovery_restore_fail_newer",
-  gone: "recovery_restore_fail_gone",
-  busy: "recovery_restore_fail_busy",
+  /** OF-5 (owner 2026-12-13): the section's own sentence — the recovery
+   *  screen's one told the user to press "Back", a button this surface does
+   *  not have; here the followable state is the refreshed list itself (a
+   *  failed delete re-reads it). */
+  gone: "settings_data_restore_fail_gone",
+  /** OF-5 (owner 2026-12-13): the section's own sentence — "wait a moment and
+   *  try again", with the Restore buttons staying beside it, never the
+   *  recovery screen's press-"Back" instruction. */
+  busy: "settings_data_restore_fail_busy",
   /** RV-5b: the volume has no room — the recovery screen already owns this
    *  sentence, so the section reuses it verbatim. */
   diskFull: "recovery_restore_fail_disk_full",

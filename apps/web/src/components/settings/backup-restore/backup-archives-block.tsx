@@ -15,6 +15,16 @@
  * destructive canon. RV-13: the restore's staging request arms the section's
  * leave guard through `onStagingChange` until the operation ends — the
  * archive-list path guards departure exactly like the upload path.
+ *
+ * OF-5 (owner 2026-12-13): a refused or failed action keeps the list
+ * rendered and draws the refusal's sentence BESIDE it — the refusal must be
+ * followable on this surface (the vanished-archive and busy-staging
+ * sentences the section inherited from the recovery screen instructed
+ * pressing "Back", a button that does not exist here; the section words
+ * them itself now, and the followable state is the list itself). A failed
+ * DELETE additionally re-reads the list: the row's existence is exactly
+ * what the refusal questions (the answer may have been lost on the wire,
+ * the archive may already be gone).
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
@@ -43,8 +53,7 @@ type Phase =
   | { readonly kind: "loading" }
   | { readonly kind: "list" }
   | { readonly kind: "empty" }
-  | { readonly kind: "listFailed" }
-  | { readonly kind: "actionFailed"; readonly facts: RefusalFacts };
+  | { readonly kind: "listFailed" };
 
 export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChange }: {
   onStaged: () => void;
@@ -56,6 +65,11 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
   const { t } = useT();
   const uiSettings = useBootstrapStore((s) => s.data?.uiSettings ?? null);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+  // OF-5: a refused or failed action draws its sentence beside the KEPT list
+  // (never instead of it) — the sentence persists until the next action, so
+  // the failed-delete re-read below cannot wipe it: it explains the
+  // refreshed list.
+  const [actionFailed, setActionFailed] = useState<RefusalFacts | null>(null);
   const [archives, setArchives] = useState<readonly RestorableArchive[]>([]);
   // The list's per-request direct-local fact (RV-0): the restore confirm's
   // restart warning reads it. Direct-local until a list says otherwise — a
@@ -103,6 +117,7 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
     if (pending === null) return;
     const action = pending;
     setPending(null);
+    setActionFailed(null);
     setBusyName(action.archive.name);
     if (action.kind === "delete") {
       const deleted = await deleteBackupArchive(action.archive.name);
@@ -112,7 +127,13 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
         await loadList();
         return;
       }
-      setPhase({ kind: "actionFailed", facts: deleted.facts });
+      // OF-5: the sentence draws beside the list, and the list re-reads — a
+      // failed delete is exactly the case where the row on screen may no
+      // longer match the folder (the answer lost on the wire, the archive
+      // already gone). The usage bars are not re-read: nothing was confirmed
+      // to have changed.
+      setActionFailed(deleted.facts);
+      await loadList();
       return;
     }
     // RV-13: the staging request arms the section's leave guard until the
@@ -132,7 +153,10 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
       onStaged();
       return;
     }
-    setPhase({ kind: "actionFailed", facts: staged.facts });
+    // OF-5: the sentence draws beside the KEPT list (a staging refusal
+    // consumes nothing — the list is still accurate; the retry the busy
+    // sentence names is the row's own Restore button).
+    setActionFailed(staged.facts);
   };
 
   const onToggle = (enabled: boolean): void => {
@@ -195,8 +219,8 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
       {phase.kind === "listFailed" && (
         <div role="status" className="text-[calc(var(--ui-fs)-2px)] text-danger">{t("settings_data_archives_failed")}</div>
       )}
-      {phase.kind === "actionFailed" && (
-        <div className="break-words text-[calc(var(--ui-fs)-2px)] text-danger">{t(backupRefusalKey(phase.facts))}</div>
+      {actionFailed !== null && (
+        <div className="break-words text-[calc(var(--ui-fs)-2px)] text-danger">{t(backupRefusalKey(actionFailed))}</div>
       )}
       {busyName !== null && (
         <div role="status" className="flex items-center gap-2.5">

@@ -801,6 +801,7 @@ The `right` slot remains one atomic action row; move controls that cannot fit be
 | `onConfirm` | `() => void` | Destructive action |
 | `onCancel` | `() => void` | Cancel/close |
 | `secondaryLabel` + `onSecondary` | `string?` + `(() => void)?` | Optional secondary destructive action (lesser scope), rendered as outline-danger between Cancel and confirm. Both must be provided together. |
+| `confirmDisabled` | `boolean?` | Disables the primary confirm until the state the user is about to confirm has arrived (the trace cleanup's delete waits for its preview's numbers). Omitted stays enabled. |
 
 **Always use before delete/discard operations.** Cancel is the primary button; confirm is the destructive button with danger hover.
 

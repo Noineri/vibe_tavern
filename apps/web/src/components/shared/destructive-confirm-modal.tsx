@@ -79,6 +79,12 @@ interface DestructiveConfirmModalProps {
    * `calm` renders the accent primary + neutral secondary for non-dangerous
    * three-button confirms. Every existing caller omits it. */
   tone?: ConfirmDialogTone;
+  /** OF-5: the confirm waits — the primary button is disabled until the state
+   * the user is about to confirm has arrived (the trace cleanup's delete
+   * waits for its preview's numbers; without them a confirm did nothing
+   * silently). Omitted stays enabled: every existing caller keeps the old
+   * behavior. */
+  confirmDisabled?: boolean;
 }
 
 /** Generic destructive confirm — accepts explicit props for local use.
@@ -113,6 +119,7 @@ export function DestructiveConfirmModal(input: DestructiveConfirmModalProps) {
           )}
           <button type="button"
             className={primaryCls}
+            disabled={input.confirmDisabled ?? false}
             onClick={input.onConfirm}
           >
             {input.confirmLabel || t("confirm")}

@@ -10,7 +10,10 @@
  * (RV-6), the protected archive (RV-4), the storage pair (RV-5b, whose space
  * sentence reuses the recovery screen's own) and the failed merge (BR-8).
  * RV-16 adds the prior-install removal's pair and pins that the invalid-name
- * code — unreachable from a listed row — still falls back.
+ * code — unreachable from a listed row — still falls back. OF-5 (owner
+ * 2026-12-13) moves the vanished-archive and busy-staging rows to the
+ * section's own sentences: the recovery screen's ones instruct pressing
+ * "Back", a button the Data section does not have.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -34,9 +37,15 @@ describe("backupRefusalKey", () => {
 		expect(backupRefusalKey({ status: 422, code: "newer_format_version" })).toBe("recovery_restore_fail_newer");
 	});
 
-	test("a vanished archive and a busy staging reuse the recovery sentences", () => {
-		expect(backupRefusalKey({ status: 404, code: "archive_not_found" })).toBe("recovery_restore_fail_gone");
-		expect(backupRefusalKey({ status: 409, code: "staging_in_progress" })).toBe("recovery_restore_fail_busy");
+	// OF-5 (owner 2026-12-13): the Data section words these two itself — the
+	// recovery screen's sentences tell the user to press "Back", which does
+	// not exist on this surface.
+	test("a vanished archive draws the section's own gone sentence, not the recovery way-back one (OF-5)", () => {
+		expect(backupRefusalKey({ status: 404, code: "archive_not_found" })).toBe("settings_data_restore_fail_gone");
+	});
+
+	test("a busy staging draws the section's own busy sentence, not the recovery way-back one (OF-5)", () => {
+		expect(backupRefusalKey({ status: 409, code: "staging_in_progress" })).toBe("settings_data_restore_fail_busy");
 	});
 
 	// RV-12: every refusal of the wave carries its own sentence — the ones the

@@ -135,12 +135,16 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
             four-digit value on every viewport. The schema's own day ceiling
             (RV-14) is the input's max, so the clamped value is always a
             legal instant. */}
+        {/* OF-5: the input's accessible name is a STATIC descriptive sentence
+            — what the field is for — never the bare unit word the visible row
+            already carries ("days" / "30 days" named nothing); the value
+            itself is announced by the input. */}
         <NumberInput
           value={days}
           onChange={setDays}
           min={1}
           max={STORAGE_TRACE_CLEANUP_MAX_DAYS}
-          ariaLabel={t("settings_data_cleanup_days", { count: days })}
+          ariaLabel={t("settings_data_cleanup_days_aria")}
           className="w-32"
           disabled={running}
         />
@@ -156,6 +160,11 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
       </div>
 
       {pending !== null && (
+        // OF-5: the delete WAITS for the preview — the confirm is disabled
+        // while the dry run is in flight (a confirm without its numbers did
+        // nothing silently) and on a failed preview (nothing to confirm;
+        // cancel and reopen). Enabled exactly when the numbers stand in the
+        // body.
         <DestructiveConfirmModal
           title={pendingTitle}
           body={
@@ -174,6 +183,7 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
             )
           }
           confirmLabel={t("delete")}
+          confirmDisabled={pending.kind !== "ready"}
           onConfirm={() => void onRun()}
           onCancel={() => setPending(null)}
         />

@@ -34,6 +34,11 @@
  * nothing, confirm sends once), a refused or failed removal keeping the row
  * with its sentence, and the refresh — the list re-read and the usage bars
  * refetched after a removal — with the confirm's EN and RU sentences.
+ * The OF-5 pins: the section's OWN vanished-archive and busy-staging refusal
+ * sentences (no way-back instruction — the recovery screen's ones tell the
+ * user to press "Back", a button this surface does not have), a failed delete
+ * re-reading the archive list, the trace-cleanup days field's descriptive
+ * accessible name, and the cleanup confirm's delete waiting for the preview.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -197,6 +202,10 @@ let priorInstallsAnswer: unknown[] = [];
 /** When set, the next prior-install DELETE answers the named 404 refusal or
  *  rejects like a dead connection — the kept-row refusal frames (RV-16). */
 let priorInstallDeleteRefusal: "not_found" | "network" | null = null;
+/** When set, the next archive DELETE answers the named 404 (the vanished
+ *  archive, OF-5) — the failed-delete re-read pin's refusal: the row's
+ *  existence is exactly what this refusal questions. */
+let archiveDeleteRefusal: "not_found" | null = null;
 
 /** One removable completed copy, one copy a live pending-restore marker
  *  protects, and one foreign non-folder entry with a replaced name — the
@@ -256,6 +265,10 @@ let uploadCounter = 0;
 /** When set, the next upload-path staging POST parks until the test releases it — the in-flight staging frame the leave-guard assertions read (RV-13). */
 let parkNextRestore = false;
 let releaseRestore: (() => void) | null = null;
+/** When set, the next cleanup preview GET parks until the test releases it —
+ *  the loading frame the confirm's wait-for-preview pin reads (OF-5). */
+let parkNextCleanupPreview = false;
+let releaseCleanupPreview: (() => void) | null = null;
 /** When set, the upload-path staging POST answers a 409 refusal instead of staging — the guard's release-on-failure pin (RV-13). */
 let restoreRefusal: "busy" | null = null;
 /** The archives-list restore's park and refusal — the same two frames on the list path (RV-13). */
@@ -377,6 +390,9 @@ beforeEach(() => {
   archivesDirectLocal = true;
   priorInstallsAnswer = [];
   priorInstallDeleteRefusal = null;
+  archiveDeleteRefusal = null;
+  parkNextCleanupPreview = false;
+  releaseCleanupPreview = null;
   validateAnswer = PREVIEW;
   restoreStatusAnswer = null;
   restoreStatusReply = () => reply(restoreStatusAnswer);
@@ -401,7 +417,13 @@ beforeEach(() => {
     const method = init?.method ?? "GET";
     requests.push(`${method} ${url}`);
     if (method === "GET" && url.includes("/api/storage/usage")) { usageCalls += 1; return reply(usageReport); }
-    if (method === "GET" && url.includes("/api/storage/traces/cleanup/preview")) return reply(CLEANUP_PREVIEW);
+    if (method === "GET" && url.includes("/api/storage/traces/cleanup/preview")) {
+      if (parkNextCleanupPreview) {
+        parkNextCleanupPreview = false;
+        await new Promise<void>((resolve) => { releaseCleanupPreview = resolve; });
+      }
+      return reply(CLEANUP_PREVIEW);
+    }
     if (method === "POST" && url.includes("/api/storage/traces/cleanup")) {
       cleanupBodies.push(init?.body);
       if (cleanupStaleRunsLeft > 0) {
@@ -482,7 +504,15 @@ beforeEach(() => {
         };
       });
     }
-    if (method === "DELETE" && url.startsWith("/api/backup/archives/")) return reply({ deleted: true });
+    if (method === "DELETE" && url.startsWith("/api/backup/archives/")) {
+      if (archiveDeleteRefusal === "not_found") {
+        return Response.json(
+          { error: { kind: "Conflict", message: "the archive is gone", details: { reason: "archive_not_found" } } },
+          { status: 404 },
+        );
+      }
+      return reply({ deleted: true });
+    }
     if (method === "DELETE" && url.startsWith("/api/backup/prior-installs/")) {
       if (priorInstallDeleteRefusal === "not_found") {
         return Response.json(
@@ -1058,7 +1088,9 @@ describe("RV-13: the leave guard during the staging request", () => {
       const confirm = await stageRestoreToConfirm(view);
       restoreRefusal = "busy";
       fireEvent.click(confirm);
-      expect(await view.findByText("recovery_restore_fail_busy")).toBeTruthy();
+      // OF-5: the section's own sentence — never the recovery screen's way-back one.
+      expect(await view.findByText("settings_data_restore_fail_busy")).toBeTruthy();
+      expect(view.queryByText("recovery_restore_fail_busy")).toBeNull();
       fireEvent.click(view.getByRole("button", { name: "close" }));
       expect(useModalStore.getState().isSettingsOpen).toBe(false);
     } finally {
@@ -1101,7 +1133,9 @@ describe("RV-13: the leave guard during the staging request", () => {
       const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
       expect(confirm.length).toBe(1);
       fireEvent.click(confirm[0] as HTMLButtonElement);
-      expect(await view.findByText("recovery_restore_fail_busy")).toBeTruthy();
+      // OF-5: the section's own sentence — never the recovery screen's way-back one.
+      expect(await view.findByText("settings_data_restore_fail_busy")).toBeTruthy();
+      expect(view.queryByText("recovery_restore_fail_busy")).toBeNull();
       fireEvent.click(view.getByRole("button", { name: "close" }));
       expect(useModalStore.getState().isSettingsOpen).toBe(false);
     } finally {
@@ -1136,6 +1170,32 @@ describe("automatic backups", () => {
     });
     // The usage bars refresh after an archive change.
     await waitFor(() => expect(usageCalls).toBe(2));
+  });
+
+  // OF-5: a failed delete leaves the row's existence in question — the list
+  // re-reads (the answer may have been lost on the wire, the archive may
+  // already be gone) and the refusal's sentence draws BESIDE the refreshed
+  // list, never instead of it.
+  test("a failed delete re-reads the list and keeps the refusal sentence beside it", async () => {
+    archivesAnswer = ARCHIVES;
+    archiveDeleteRefusal = "not_found";
+    const view = render(<DataSettingsSection />);
+    await view.findByText("1.2 KB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "delete" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    // The section's own gone sentence — never the recovery screen's way-back one.
+    expect(await view.findByText("settings_data_restore_fail_gone")).toBeTruthy();
+    expect(view.queryByText("recovery_restore_fail_gone")).toBeNull();
+    // The list re-reads after the failed delete.
+    await waitFor(() => {
+      expect(requests.filter((entry) => entry === "GET /api/backup/archives").length).toBe(2);
+    });
+    // The refreshed list renders beside the sentence; the row's buttons are live again.
+    expect(view.getByText("1.2 KB", { exact: false })).toBeTruthy();
+    const rowButton = view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement;
+    expect(rowButton.disabled).toBe(false);
   });
 
   test("the toggle PATCHes the auto-backup setting; the keep-count offers the count list", async () => {
@@ -1337,6 +1397,81 @@ describe("the prior installs' confirm sentences, English and Russian (RV-16)", (
     expect(view.getByText("Копия прошлой установки удаляется безвозвратно — освободится около 7 MB.")).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Отмена" }));
     view.unmount();
+  });
+});
+
+// OF-5 (owner 2026-12-13): the Data section's own sentences for the vanished
+// archive and the busy staging — the recovery screen's ones instruct pressing
+// "Back", a button this surface does not have. The recovery sentences
+// themselves are unchanged; this surface pins their absence.
+describe("the followable refusal sentences, English and Russian (OF-5)", () => {
+  async function setLocale(locale: "en" | "ru"): Promise<void> {
+    await act(async () => {
+      await i18next.changeLanguage(locale);
+    });
+  }
+
+  test("EN: the vanished archive and the busy staging draw the section's sentences with no way-back instruction", async () => {
+    await setLocale("en");
+    archivesAnswer = ARCHIVES;
+    archiveDeleteRefusal = "not_found";
+    const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    await view.findByText("1.2 KB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "Delete" })[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "Delete" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    expect(await view.findByText("This archive is no longer in the backups folder.")).toBeTruthy();
+    // The recovery screen's sentence — way-back instruction included — never renders here.
+    expect(view.queryByText('This file is no longer in the backups folder. Press "Back" — the list of backups refreshes.')).toBeNull();
+
+    // The busy staging on the kept row: the section's followable sentence.
+    archiveRestoreRefusal = "busy";
+    fireEvent.click((await view.findAllByRole("button", { name: "Restore" }))[0] as HTMLButtonElement);
+    const restoreConfirm = view.getAllByRole("button", { name: "Restore" });
+    expect(restoreConfirm.length).toBe(1);
+    fireEvent.click(restoreConfirm[0] as HTMLButtonElement);
+    expect(await view.findByText("Another restore is already being prepared. Wait a moment and try again.")).toBeTruthy();
+    expect(view.queryByText('Another restore is already being prepared. Wait a moment and press "Back".')).toBeNull();
+    // The list stays under the sentence — the retry the sentence names is on it.
+    expect(view.getByText("1.2 KB", { exact: false })).toBeTruthy();
+    view.unmount();
+  });
+
+  test("RU: the vanished archive and the busy staging draw the section's sentences with no way-back instruction", async () => {
+    await setLocale("ru");
+    archivesAnswer = ARCHIVES;
+    archiveDeleteRefusal = "not_found";
+    const view = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    await view.findByText("1.2 KB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "Удалить" })[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "Удалить" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    expect(await view.findByText("Этого архива больше нет в папке бэкапов.")).toBeTruthy();
+    expect(view.queryByText("Этого файла больше нет в папке backups. Нажмите «Назад» — список копий обновится.")).toBeNull();
+
+    archiveRestoreRefusal = "busy";
+    fireEvent.click((await view.findAllByRole("button", { name: "Восстановить" }))[0] as HTMLButtonElement);
+    const restoreConfirm = view.getAllByRole("button", { name: "Восстановить" });
+    expect(restoreConfirm.length).toBe(1);
+    fireEvent.click(restoreConfirm[0] as HTMLButtonElement);
+    expect(await view.findByText("Другое восстановление уже готовится. Подождите немного и попробуйте снова.")).toBeTruthy();
+    expect(view.queryByText("Другое восстановление уже готовится. Подождите немного и нажмите «Назад».")).toBeNull();
+    expect(view.getByText("1.2 KB", { exact: false })).toBeTruthy();
+    view.unmount();
+  });
+
+  test("the days field's accessible name says what it is for, EN and RU", async () => {
+    await setLocale("en");
+    const en = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await en.findByRole("textbox", { name: "Delete prompt traces older than this many days" })).toBeTruthy();
+    en.unmount();
+
+    await setLocale("ru");
+    const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await ru.findByRole("textbox", { name: "Удалить трассировки промптов старше этого числа дней" })).toBeTruthy();
+    ru.unmount();
   });
 });
 
@@ -1964,7 +2099,7 @@ describe("trace cleanup", () => {
   // re-derived — that is the pin's job.
   test("the days input's wrapper leaves room for the full four-digit value in the composed class budget", async () => {
     const view = render(<DataSettingsSection />);
-    const input = (await view.findByLabelText("settings_data_cleanup_days")) as HTMLInputElement;
+    const input = (await view.findByLabelText("settings_data_cleanup_days_aria")) as HTMLInputElement;
     const wrapper = input.parentElement as HTMLElement;
     const widthClass = /(?:^|\s)w-(\d+)(?:\s|$)/.exec(wrapper.className);
     expect(widthClass).toBeTruthy();
@@ -1973,5 +2108,34 @@ describe("trace cleanup", () => {
     const inputPx = wrapperPx - 2 * 32 - 2;
     // "30" measured 20 px wide live (~10 px/digit); four digits + px-1 padding must fit.
     expect(inputPx - 8).toBeGreaterThanOrEqual(4 * 10);
+  });
+
+  // OF-5: the days input's accessible name says what the field is FOR — the
+  // old one was the bare unit word the visible row already carries
+  // ("days" / "30 days"), which names nothing on its own.
+  test("the days field carries the descriptive accessible name", async () => {
+    const view = render(<DataSettingsSection />);
+    const input = (await view.findByLabelText("settings_data_cleanup_days_aria")) as HTMLInputElement;
+    expect(input.tagName).toBe("INPUT");
+    // The old count-only name no longer names the input; the visible unit
+    // word stays as the row's text beside the field.
+    expect(view.queryByLabelText("settings_data_cleanup_days")).toBeNull();
+    expect(view.getByText("settings_data_cleanup_days")).toBeTruthy();
+  });
+
+  // OF-5: the confirm's delete WAITS for the preview — disabled while the dry
+  // run is in flight (a confirm without its numbers did nothing silently),
+  // enabled once the numbers arrive.
+  test("the confirm's delete waits for the preview: disabled while it loads, enabled when the numbers arrive", async () => {
+    parkNextCleanupPreview = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    // The confirm is open while the dry run is still parked in flight.
+    expect(await view.findByText("settings_data_usage_loading")).toBeTruthy();
+    const confirm = view.getByRole("button", { name: "delete" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    releaseCleanupPreview?.();
+    expect(await view.findByText("settings_data_cleanup_traces_count")).toBeTruthy();
+    expect((view.getByRole("button", { name: "delete" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

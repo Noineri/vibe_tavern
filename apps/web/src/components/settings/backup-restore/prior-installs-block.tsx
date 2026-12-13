@@ -14,11 +14,15 @@
  * Removal is the user's explicit, confirmed choice: the destructive canon
  * (`DestructiveConfirmModal`, the archives block's flow) names the folder and
  * the space its removal frees; cancel sends nothing; confirm sends the DELETE
- * once. A refused or failed removal KEEPS the row and draws the refusal's
- * sentence beside it (the ask's law — the archives block's idiom of swapping
- * the list for the failure line is deliberately not followed here), and the
- * button comes back for a retry. After a committed removal the list re-reads
- * (the fresh sizes) and `onChanged` re-reads the section's usage bars.
+ * once. A refused or failed removal KEEPS the rows and draws the refusal's
+ * sentence beside them (the archives block's idiom since OF-5 — the sentence
+ * must be followable on the surface, never a lone failure line), and the
+ * button comes back for a retry. The list is NOT re-read after a failed
+ * removal here: the archives block re-reads because a failed delete questions
+ * the row's very existence (the answer may have been lost, the archive may be
+ * gone), while a refused prior-install removal leaves every row exactly as
+ * the classifier listed it. After a committed removal the list re-reads (the
+ * fresh sizes) and `onChanged` re-reads the section's usage bars.
  *
  * The rows, the confirm and the refusal idiom follow the closest sibling, the
  * archives block (`backup-archives-block.tsx`); the removal-failure line is
@@ -46,8 +50,9 @@ export function PriorInstallsBlock({ onChanged }: { onChanged: () => void }) {
   const { t } = useT();
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [entries, setEntries] = useState<readonly PriorInstallEntry[]>([]);
-  // A refused or failed removal keeps the list rendered (the ask's law) — its
-  // sentence draws beside the rows until the next confirm or a fresh load.
+  // A refused or failed removal keeps the list rendered (the archives block's
+  // idiom since OF-5) — its sentence draws beside the rows until the next
+  // confirm or a fresh load.
   const [removeFailed, setRemoveFailed] = useState<RefusalFacts | null>(null);
   const [pending, setPending] = useState<PriorInstallEntry | null>(null);
   const [busyName, setBusyName] = useState<string | null>(null);

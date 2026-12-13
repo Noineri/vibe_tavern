@@ -238,6 +238,43 @@ describe("DestructiveConfirmModal calm tone (SC-21 fork confirm)", () => {
   });
 });
 
+// OF-5: a caller whose confirm must WAIT for the state the user is about to
+// confirm (the trace cleanup's preview still loading) disables the primary
+// button — a confirm without its numbers did nothing silently. Omitted stays
+// enabled: every existing caller keeps the old behavior.
+describe("DestructiveConfirmModal confirmDisabled (OF-5)", () => {
+  test("confirmDisabled disables only the primary confirm; the cancel stays live; omitted stays enabled", () => {
+    const view = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+        confirmDisabled
+      />,
+    );
+    const buttons = buttonsOf(panelOf(view.baseElement as HTMLElement, "t-title"));
+    expect(buttons).toHaveLength(2);
+    expect((buttons[0] as HTMLButtonElement).disabled).toBe(false);
+    expect((buttons[1] as HTMLButtonElement).disabled).toBe(true);
+    view.unmount();
+
+    const enabled = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    const enabledButtons = buttonsOf(panelOf(enabled.baseElement as HTMLElement, "t-title"));
+    expect((enabledButtons[1] as HTMLButtonElement).disabled).toBe(false);
+    enabled.unmount();
+  });
+});
+
 // SU-11/P item 1 — the phone-safe panel structure, pinned for BOTH renderers.
 // happy-dom cannot measure a layout, so these are structure and class pins:
 // what the DOM carries is the viewport clamp on the panel's width, the
