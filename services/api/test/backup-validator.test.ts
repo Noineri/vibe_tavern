@@ -158,6 +158,7 @@ interface FixtureEntry {
 function manifestJson(params: {
 	entries: readonly FixtureEntry[];
 	formatVersion?: number;
+	kind?: "full" | "db-only" | "db-and-files";
 	lastMigrationCreatedAt?: number | null;
 	secretsIncluded?: boolean;
 	tracesIncluded?: boolean;
@@ -166,7 +167,7 @@ function manifestJson(params: {
 }): Uint8Array {
 	const manifest = {
 		formatVersion: params.formatVersion ?? BACKUP_FORMAT_VERSION,
-		kind: "full",
+		kind: params.kind ?? "full",
 		vtVersion: VT_VERSION,
 		lastMigrationCreatedAt: params.lastMigrationCreatedAt === undefined ? null : params.lastMigrationCreatedAt,
 		appliedMigrationCount: 1,
@@ -403,7 +404,7 @@ describe("green path — a service-built manifest archive", () => {
 	});
 });
 
-describe("the db-only manifest kind", () => {
+describe("the db-and-files manifest kind (the automatic backup's)", () => {
 	it("validates an automatic backup with keys included and traces excluded", async () => {
 		const outcome = await runAutomaticBackup({
 			dataDir,
@@ -423,7 +424,64 @@ describe("the db-only manifest kind", () => {
 		expect(result.preview.tracesIncluded).toBe(false);
 		expect(result.preview.vtVersion).toBe(VT_VERSION);
 		expectSeededCounts(result.preview.entityCounts);
-		expect(result.manifest?.kind).toBe("db-only");
+		// The automatic copy's kind since OF-4 — this fixture seeds no theme
+		// or skill files, so the archive still carries the DB alone.
+		expect(result.manifest?.kind).toBe("db-and-files");
+	});
+
+	it("accepts a db-and-files manifest whose entries all sit under the file roots", async () => {
+		const manifest = manifestJson({
+			kind: "db-and-files",
+			entries: [
+				{ path: "vibe-tavern.db", bytes: realDbBytes },
+				{ path: "themes/sea.css", bytes: encode("/* sea */") },
+				{ path: "coauthor/skills/alpha/SKILL.md", bytes: encode("alpha") },
+			],
+		});
+		const staged = await stageArchive(
+			randomUUID(),
+			zipSync({
+				"manifest.json": manifest,
+				"vibe-tavern.db": realDbBytes,
+				"themes/sea.css": encode("/* sea */"),
+				"coauthor/skills/alpha/SKILL.md": encode("alpha"),
+			}),
+		);
+		const result = await validate(staged.archivePath);
+		expect(result.manifest?.kind).toBe("db-and-files");
+	});
+
+	it("refuses a db-and-files manifest carrying an entry outside the file roots", async () => {
+		// A crafted archive must not land a file the kind says nothing lives
+		// under (the swap would place it in the data dir): the manifest lies
+		// about its own shape — invalid_manifest.
+		const manifest = manifestJson({
+			kind: "db-and-files",
+			entries: [
+				{ path: "vibe-tavern.db", bytes: realDbBytes },
+				{ path: "characters/mira.json", bytes: encode('{"name":"Mira"}') },
+			],
+		});
+		const staged = await stageArchive(
+			randomUUID(),
+			zipSync({ "manifest.json": manifest, "vibe-tavern.db": realDbBytes, "characters/mira.json": encode('{"name":"Mira"}') }),
+		);
+		expect(await refuseReason(() => validate(staged.archivePath))).toBe("invalid_manifest");
+	});
+
+	it("refuses a db-only manifest carrying any entry beyond the snapshot", async () => {
+		const manifest = manifestJson({
+			kind: "db-only",
+			entries: [
+				{ path: "vibe-tavern.db", bytes: realDbBytes },
+				{ path: "themes/sea.css", bytes: encode("/* sea */") },
+			],
+		});
+		const staged = await stageArchive(
+			randomUUID(),
+			zipSync({ "manifest.json": manifest, "vibe-tavern.db": realDbBytes, "themes/sea.css": encode("/* sea */") }),
+		);
+		expect(await refuseReason(() => validate(staged.archivePath))).toBe("invalid_manifest");
 	});
 });
 

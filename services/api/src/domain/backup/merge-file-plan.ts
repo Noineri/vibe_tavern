@@ -104,6 +104,15 @@ export const MERGE_FILE_ROOTS: readonly MergeFileRoot[] = [
 	{ kind: "skill", path: SIDECHAT_SKILLS_ROOT },
 ];
 
+/**
+ * The roots' data-dir-relative paths, in the same canonical order — the ONE
+ * derived list every consumer that walks or gates by path reads (the
+ * automatic backup's pack walk, the restore hook's scoped extras walk, the
+ * `db-and-files` manifest kind's entry-scope rule); never a second mapping
+ * of `MERGE_FILE_ROOTS`.
+ */
+export const MERGE_FILE_ROOT_PATHS: readonly string[] = MERGE_FILE_ROOTS.map((root) => root.path);
+
 /** The kind of a supported root path, or undefined when unsupported. */
 export function mergeFileRootKind(path: string): "theme" | "skill" | undefined {
 	return MERGE_FILE_ROOTS.find((root) => root.path === path)?.kind;

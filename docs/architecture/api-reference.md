@@ -1983,10 +1983,10 @@ Any authorized device may call it, like every route of this section (RV-0): stag
 
 **Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"`.
 On a healthy server a fresh, verified restore point of the current state is written first (RV-4); it is skipped only when it cannot be made, and then the marker carries `restorePoint: null` — what keeps the data safe is the swap's own rule that nothing is deleted (every current item moves into `backups/replaced-<timestamp>/`).
-A `db-only` archive (an automatic backup) swaps the database alone.
+A `db-and-files` archive (an automatic backup since OF-4) swaps the database and the file roots' content, and a local file inside the roots the copy does not carry moves aside, never deleted; a `db-only` archive (an automatic backup written before OF-4) swaps the database alone.
 Only then does the process schedule its exit, after the same 1.5 s grace as the upload flow's restore.
 
-**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, `null` for a legacy zip.
+**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full`, `db-and-files` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, `null` for a legacy zip.
 
 **Non-2xx:** `400` (a body that is not JSON or fails the schema; `invalid_archive_name` — a schema-valid name that is not a plain `.vtbackup` file name); `404` `archive_not_found`; `409` `staging_in_progress` or `restore_already_staged`; `422` (the validator's named refusals, as for validate); a staging failure outside those named refusals (the disk filled, a refused permission, a held file) answers `500`.
 
@@ -2136,7 +2136,7 @@ The signal-driven shutdown (Ctrl+C, `gracefulShutdown`) bounds each of its two a
 An unreadable CURRENT database no longer refuses by itself (owner decision 2026-12-08): the schema comparison falls back to the application's own migrations — the newest entry's `when` and the entry count of the migrations folder's journal, read through `readApplicationMigrationJournal` (`services/api/src/server/migration-journal-file.ts`).
 A copy newer than the application still refuses with `schema_newer`; `running_journal_unreadable` remains only when the fallback fails too.
 
-**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
+**Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full`, `db-and-files` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, null for a legacy zip.
 
 **Non-2xx:** `403` (non-local peer — no `details`; local peer with a missing or wrong token — `details.reason` `token_mismatch`); `400` (body not JSON / schema refusal; a schema-valid name that is not a `.vtbackup` file directly in `backups/` — the staging layer's `invalid_archive_name` refusal); `404` (`archive_not_found`); `409` (`staging_in_progress` — one staging at a time; `exit_scheduled` — a staged restore awaits its exit, nothing is accepted in the window); `422` (the validator's named refusals — `running_journal_unreadable` now only when the fallback above fails too); a staging failure OUTSIDE those named refusals (the disk filled, a refused permission, a held file) answers the same 422 with `error.details.reason` `staging_failed` and `error.details.cause` classified by `classifyStartupCause` — one of `disk_full`, `file_locked`, `access_denied`, `unknown` (SU-11/P); `500`.
 

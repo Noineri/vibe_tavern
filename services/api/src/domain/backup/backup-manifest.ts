@@ -24,10 +24,14 @@ export const BACKUP_FORMAT_VERSION = 1;
 
 /**
  * What a backup carries. `"full"` is the whole-install backup the Data
- * settings section creates; `"db-only"` is the automatic startup backup
- * (BR-3b): the DB snapshot alone, written to a file instead of streamed.
+ * settings section creates; `"db-only"` is the older automatic startup
+ * backup (BR-3b) — the DB snapshot alone; `"db-and-files"` is the automatic
+ * startup backup since OF-4 (the owner's decision of 2026-12-13): the DB
+ * snapshot plus every file of the file-only content roots
+ * (`merge-file-plan.ts`'s `MERGE_FILE_ROOTS` — the user themes and the
+ * file-backed skill libraries), still without media and traces.
  */
-export type BackupManifestKind = "full" | "db-only";
+export type BackupManifestKind = "full" | "db-only" | "db-and-files";
 
 /** One packed archive entry, as described by the manifest. */
 export interface BackupManifestEntry {

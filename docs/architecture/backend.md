@@ -976,7 +976,9 @@ Its temp snapshot sits at `<dataDir>/backups/.tmp-vtbackup-<stamp>-<random>.db` 
 A download is named `vibe-tavern-<timestamp>.vtbackup` by default.
 
 The manifest is written last, because it carries every other entry's size and SHA-256: `formatVersion` (`BACKUP_FORMAT_VERSION = 1`), `kind`, `vtVersion`, `createdAt`, `sourcePlatform`, `secretsIncluded`, `tracesIncluded`, the snapshot's own migration fact (`lastMigrationCreatedAt`, `appliedMigrationCount`) and `skippedEntries`.
-Two kinds exist: `"full"` is the whole install the Create button downloads; `"db-only"` is the snapshot alone, written by the automatic startup backup.
+The manifest's `kind` says what the archive carries: `"full"` is the whole install the Create button downloads; `"db-only"` — the snapshot alone — is what the automatic startup backup wrote before OF-4.
+Since OF-4 (the owner's decision of 2026-12-13, automatic copies learn to carry the file-based content) the automatic startup backup's kind is `"db-and-files"` — the snapshot plus every file of the file-only content roots (`merge-file-plan.ts`'s `MERGE_FILE_ROOTS`: the user themes and the file-backed skill libraries), still without media and traces.
+The manifest parser enforces each partial kind's own scope (`backup-manifest-parse.ts`): a `db-only` archive carries the snapshot alone, a `db-and-files` archive carries the snapshot plus files under the roots — an archive claiming a kind while carrying entries outside it is refused as a manifest that lies about its own shape.
 
 Everything under the data dir is included by default except `DATA_DIR_EXCLUSIONS` — the one list, in `backup-inventory.ts`; `isExcludedDataDirPath` is the single matcher and folds letter case where the filesystem does:
 - `vibe-tavern.db` and its `-wal` / `-shm` sidecars — the snapshot replaces them.
@@ -1002,7 +1004,8 @@ A legacy database that arrives with a committed write-ahead log is reconciled on
 ### Automatic backups
 
 `runAutomaticBackup` (`auto-backup-service.ts`) runs by itself at every server start, after "Application ready", through `scheduleAutomaticStartupBackup` (`services/api/src/server/startup-maintenance.ts`) — fire-and-forget, and only after the trace-storage conversion has finished.
-When the newest automatic backup is older than 24 hours it writes `<dataDir>/backups/auto-<timestamp>.vtbackup`: `db-only`, with API keys **included** (the file sits on the same disk as the database that already holds them) and traces excluded.
+When the newest automatic backup is older than 24 hours it writes `<dataDir>/backups/auto-<timestamp>.vtbackup`: since OF-4 the kind is `db-and-files` — the snapshot with API keys **included** (the file sits on the same disk as the database that already holds them) and traces excluded, plus every file of the file-only content roots (the user themes and the file-backed skill libraries), walked with the one exclusion-aware walker scoped to those roots — an automatic copy is a whole install without media and traces (the owner's decision of 2026-12-13).
+Restoring such a copy swaps the database and the roots' content, and a local file inside the roots the copy does not carry moves aside, never deleted; archives written before OF-4 carry the `db-only` kind and restore as they always did, the database alone.
 Then count-based retention runs, oldest first, down to the keep count; the settings are `ui_settings.auto_backups_enabled` (default on) and `ui_settings.auto_backup_keep_count` (default 5).
 Three rules hold because this code runs unattended against the user's real data: the live database is opened read-only at most; the archive is written under a `.tmp-auto-` name and renamed only when complete, and retention runs only after that — a failed write never costs a backup; and the only files retention ever deletes are files directly in `backups/` whose whole name matches this module's own `auto-…` pattern.
 No failure is thrown: every outcome, a failure included, is logged.
@@ -1069,7 +1072,7 @@ With no marker it is a no-op.
   While the damaged file still stands under its own name, every sweep, retention and the prior-install removal treat the restore as live and spare its material; under the set-aside name no lister, sweep or retention rule matches it, and it stays there for inspection.
 - `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
 - Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
-- A replace also moves aside every local file the archive does not carry — moved, never deleted; a `db-only` archive swaps the database alone; excluded paths are never touched.
+- A replace also moves aside every local file the archive does not carry — moved, never deleted; the marker's kind scopes the walk: a `db-and-files` archive (the automatic copy) sweeps only the file roots' own extras, so media and every file outside the roots stay exactly as they are, and a `db-only` archive swaps the database alone; excluded paths are never touched.
 - A merge swaps the merged database and applies its media operations (`services/api/src/server/pending-merge-media.ts`): the character folders, persona folders and flat `assets/` files of the entities that arrived, a re-identified character's folder landing under its new name with its identity file (`.vt-storage-id`) already rewritten in the staged tree.
   A merge never moves aside the files it did not bring — it touches only its own items.
 - The database's `-wal`/`-shm` sidecars travel with the database file, and a stale sidecar left by a crashed pass is moved aside before the new database lands.

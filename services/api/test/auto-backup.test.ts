@@ -18,8 +18,10 @@
  *
  * Plus the contract itself: disabled does nothing at all, a newest backup
  * younger than 24 h skips without writing, a stale or missing one writes a
- * db-only archive (manifest.json + vibe-tavern.db, secrets included, traces
- * emptied, VACUUMed), and a second call while one runs is a logged no-op.
+ * db-and-files archive (manifest.json + vibe-tavern.db, secrets included,
+ * traces emptied, VACUUMed — this fixture seeds no theme or skill files, so
+ * the file roots contribute nothing; auto-backup-files.test.ts pins the
+ * packed file content), and a second call while one runs is a logged no-op.
  */
 
 // fork #1 of services/api/test/backup-create.test.ts (sha256Hex, hashDataDir,
@@ -282,7 +284,7 @@ describe("runAutomaticBackup — the unit contract (BR-3b)", () => {
 		expect(logs).toEqual([]); // the daily skip is silent
 	});
 
-	it("writes when no automatic backup exists — exactly manifest.json and vibe-tavern.db, db-only", async () => {
+	it("writes when no automatic backup exists — exactly manifest.json and vibe-tavern.db, db-and-files", async () => {
 		const fixture = await makeFixture();
 		const { outcome, logs } = await runAuto(fixture);
 		const written = expectStatus(outcome, "written");
@@ -298,13 +300,16 @@ describe("runAutomaticBackup — the unit contract (BR-3b)", () => {
 		await writeFile(zipPath, archiveBytes);
 		await extractArchive(zipPath, extractDir);
 		const manifest = JSON.parse(await readFile(join(extractDir, "manifest.json"), "utf-8")) as BackupManifest;
-		expect(manifest.kind).toBe("db-only");
+		// The automatic copy's kind since OF-4 (DB + the file roots; this
+		// fixture seeds no theme or skill files, so the archive carries none).
+		expect(manifest.kind).toBe("db-and-files");
 		// The automatic backup's fixed posture: keys stay (same disk as the DB
 		// that already holds them), traces are excluded.
 		expect(manifest.secretsIncluded).toBe(true);
 		expect(manifest.tracesIncluded).toBe(false);
 		expect(manifest.vtVersion).toBe(VT_VERSION);
-		// The manifest lists every entry except itself — for db-only, exactly the DB.
+		// The manifest lists every entry except itself — with no seeded root
+		// files, exactly the DB.
 		expect(manifest.entries.map((e) => e.path)).toEqual(["vibe-tavern.db"]);
 		const dbBytes = await readFile(join(extractDir, "vibe-tavern.db"));
 		expect(manifest.entries[0]?.size).toBe(dbBytes.byteLength);

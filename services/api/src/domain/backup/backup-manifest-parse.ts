@@ -8,7 +8,9 @@
  */
 
 import { DomainError, unprocessable } from "../../shared/errors.js";
-import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestSkippedEntry } from "./backup-manifest.js";
+import { BACKUP_FORMAT_VERSION, type BackupManifest, type BackupManifestEntry, type BackupManifestKind, type BackupManifestSkippedEntry } from "./backup-manifest.js";
+import { SNAPSHOT_ARCHIVE_NAME } from "./backup-service.js";
+import { MERGE_FILE_ROOTS } from "./merge-file-plan.js";
 
 // ─── The entry-path shape rule (shared with the marker gate) ────────────────
 
@@ -71,6 +73,23 @@ function parseManifestSkippedEntry(raw: unknown): BackupManifestSkippedEntry {
 }
 
 /**
+ * A partial kind's own entry scope — the shape contract the producing side
+ * packs by, refused here so an archive cannot claim a kind and carry files
+ * outside it (the swap would land them where the kind says nothing lives):
+ * `db-only` carries the snapshot alone; `db-and-files` carries the snapshot
+ * plus files under the file-only content roots (`merge-file-plan.ts`'s
+ * `MERGE_FILE_ROOTS`); `full` carries the whole data dir, unrestricted.
+ * The check runs on the manifest's own entry list, before any file is read.
+ */
+function entryInsideKindScope(kind: BackupManifestKind, path: string): boolean {
+	if (kind === "db-only") return path === SNAPSHOT_ARCHIVE_NAME;
+	if (kind === "db-and-files") {
+		return path === SNAPSHOT_ARCHIVE_NAME || MERGE_FILE_ROOTS.some((root) => path.startsWith(`${root.path}/`));
+	}
+	return true;
+}
+
+/**
  * Validate untrusted manifest JSON into the landed type. A `formatVersion`
  * newer than supported is refused as needing a newer VT before anything
  * else in the shape is judged.
@@ -91,7 +110,7 @@ export function parseManifest(raw: unknown): BackupManifest {
 	if (formatVersion !== BACKUP_FORMAT_VERSION) throw invalidManifest(`unsupported formatVersion ${formatVersion}`);
 
 	const kind = record["kind"];
-	if (kind !== "full" && kind !== "db-only") throw invalidManifest("kind must be \"full\" or \"db-only\"");
+	if (kind !== "full" && kind !== "db-only" && kind !== "db-and-files") throw invalidManifest("kind must be \"full\", \"db-only\" or \"db-and-files\"");
 	const vtVersion = record["vtVersion"];
 	if (typeof vtVersion !== "string" || vtVersion.length === 0) throw invalidManifest("vtVersion must be a non-empty string");
 	const lastMigrationCreatedAt = record["lastMigrationCreatedAt"];
@@ -115,6 +134,15 @@ export function parseManifest(raw: unknown): BackupManifest {
 	const skippedEntries = record["skippedEntries"];
 	if (!Array.isArray(skippedEntries)) throw invalidManifest("skippedEntries must be an array");
 
+	const parsedEntries = entries.map(parseManifestEntry);
+	// The partial kinds' entry scope (see entryInsideKindScope): an archive
+	// claiming a kind while carrying entries outside it is a manifest that
+	// lies about its own shape — refused here, before any file is read.
+	for (const entry of parsedEntries) {
+		if (!entryInsideKindScope(kind, entry.path)) {
+			throw invalidManifest(`entry ${entry.path} is outside what a "${kind}" backup carries`);
+		}
+	}
 	const parsed: BackupManifest = {
 		formatVersion: BACKUP_FORMAT_VERSION,
 		kind,
@@ -125,7 +153,7 @@ export function parseManifest(raw: unknown): BackupManifest {
 		sourcePlatform,
 		secretsIncluded,
 		tracesIncluded,
-		entries: entries.map(parseManifestEntry),
+		entries: parsedEntries,
 		skippedEntries: skippedEntries.map(parseManifestSkippedEntry),
 	};
 	return parsed;

@@ -37,7 +37,8 @@ import { Database } from "bun:sqlite";
 import { zipSync } from "fflate";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
-import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/backup-service.js";
+import { BackupArchivePump, SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
+import { vacuumIntoWithRetry } from "../src/domain/update/update-db-snapshot.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, stageRecoveryRestore, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
@@ -921,10 +922,95 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a db-only archive swaps the DB alone and leaves every data file as it is", async () => {
+	/** Stage a LEGACY db-only archive — the shape the automatic backup wrote
+	 *  before OF-4 (the shared pump's one-entry list under the old kind) —
+	 *  through the real create pieces, into the target's staged upload
+	 *  layout, and return the marker. Hand-built because `runAutomaticBackup`
+	 *  now writes the db-and-files kind: the OLD archives' restore contract
+	 *  must keep working unchanged. */
+	async function stageLegacyDbOnlyInto(source: InstallFixture, target: InstallFixture): Promise<PendingRestoreMarker> {
+		const uploadId = randomUUID();
+		const uploadDir = join(target.stagingRoot, uploadId);
+		await mkdir(uploadDir, { recursive: true });
+		const tempSnapshotPath = join(uploadDir, `.tmp-legacy-snapshot-${randomUUID()}.db`);
+		await vacuumIntoWithRetry(source.dbPath, tempSnapshotPath);
+		try {
+			const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
+			const pump = new BackupArchivePump(
+				[{ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false }],
+				[],
+				tempSnapshotPath,
+				{
+					kind: "db-only",
+					vtVersion: VT_VERSION,
+					createdAt: FIXED_NOW.toISOString(),
+					sourcePlatform: process.platform,
+					secretsIncluded: true,
+					tracesIncluded: false,
+					migration,
+				},
+			);
+			await writeArchiveToFile(pump.stream(), stagedUploadArchivePath(target.dataDir, uploadId));
+		} finally {
+			// The pump's own exit paths remove the temp snapshot; this is the
+			// belt for a failure before the stream ever pulled.
+			await rm(tempSnapshotPath, { force: true });
+		}
+		await stageReplaceRestore({
+			uploadId,
+			dataDir: target.dataDir,
+			dbPath: target.dbPath,
+			mode: "replace",
+			vtVersion: VT_VERSION,
+			readRunningMigrationJournal: target.readRunningMigrationJournal,
+			log: () => {},
+		});
+		return JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
+	}
+
+	it("a db-only archive swaps the DB alone and leaves every data file as it is (the pre-OF-4 automatic copies)", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
-		// The db-only archive is BR-3b's real product.
+		// A file INSIDE the file roots: a db-only restore must leave even these
+		// exactly as they are — the kind carries no files at all.
+		const localTheme = "/* target local theme */\n";
+		await mkdir(join(target.dataDir, "themes"), { recursive: true });
+		await writeFile(join(target.dataDir, "themes", "b-local.css"), localTheme, "utf-8");
+
+		const marker = await stageLegacyDbOnlyInto(source, target);
+		expect(marker.kind).toBe("db-only");
+		const filesBefore = await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys(), "themes/b-local.css"]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(target.dbPath);
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("applied");
+
+		// The DB is the auto backup's (keys included, traces excluded).
+		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
+		// Every data file — extras included, the root file too — untouched:
+		// db-only replaces the DB alone.
+		expect(await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys(), "themes/b-local.css"])).toEqual(filesBefore);
+		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
+		expect(await readResult(target).then((r) => r.status)).toBe("applied");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a db-and-files automatic archive restores the file roots and moves only their own extras aside (OF-4)", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B", new Map([["characters/b-only.json", utf8('{"only":"B"}')]]));
+		// The source's file content — the copy's payload.
+		const themeBytes = "/* source auto theme */\n";
+		await mkdir(join(source.dataDir, "themes"), { recursive: true });
+		await writeFile(join(source.dataDir, "themes", "auto-theme.css"), themeBytes, "utf-8");
+		// The target's own files inside the roots: a conflicting theme (same
+		// id, different bytes) and a local-only theme the copy does not carry.
+		const conflictTheme = "/* target auto theme */\n";
+		const localTheme = "/* target local theme */\n";
+		await mkdir(join(target.dataDir, "themes"), { recursive: true });
+		await writeFile(join(target.dataDir, "themes", "auto-theme.css"), conflictTheme, "utf-8");
+		await writeFile(join(target.dataDir, "themes", "b-local.css"), localTheme, "utf-8");
+
+		// The db-and-files archive is BR-3b's real product.
 		const auto = await runAutomaticBackup({
 			dataDir: source.dataDir,
 			dbPath: source.dbPath,
@@ -948,19 +1034,23 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			log: () => {},
 		});
 		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as PendingRestoreMarker;
-		expect(marker.kind).toBe("db-only");
-		const filesBefore = await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()]);
+		expect(marker.kind).toBe("db-and-files");
 
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
-		const outcome = await runHook(target);
-		expect(outcome.status).toBe("applied");
+		const applied = expectStatus(await runHook(target), "applied");
 
-		// The DB is the auto backup's (keys included, traces excluded).
+		// The copy's theme landed byte-identical.
+		await assertFilesAt(target, new Map([["themes/auto-theme.css", utf8(themeBytes)]]));
+		// The target's prior conflicting bytes are recoverable in the replaced
+		// folder, and the local-only theme moved aside — never deleted.
+		const asideRoot = join(target.backupsDir, applied.movedAsideDir ?? "");
+		expect(await readFile(join(asideRoot, "themes", "auto-theme.css"), "utf-8")).toBe(conflictTheme);
+		expect(await readFile(join(asideRoot, "themes", "b-local.css"), "utf-8")).toBe(localTheme);
+		// The database swapped with the files (the automatic copy's keys ride
+		// the snapshot).
 		expect(readRows(target.dbPath).apiKey).toBe(API_KEYS.A);
-		// Every data file — extras included — untouched: db-only replaces the
-		// DB alone.
-		expect(await fileHashes(target, [...target.files.keys(), ...target.extraFiles.keys()])).toEqual(filesBefore);
+		// Media outside the roots never moved: the target's own data files stay.
 		expect(await isFile(join(target.dataDir, "characters", "b-only.json"))).toBe(true);
 		expect(await readResult(target).then((r) => r.status)).toBe("applied");
 	}, SLOW_TEST_TIMEOUT_MS);

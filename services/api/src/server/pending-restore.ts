@@ -35,8 +35,12 @@
  *      database;
  *   4. files that exist locally but not in the archive are moved aside too,
  *      never deleted (the orchestrator's arrangement: a replace loses
- *      nothing the restore point would not hold); a `db-only` archive swaps
- *      the DB alone and leaves every data file as it is (the marker's kind);
+ *      nothing the restore point would not hold); the marker's kind scopes
+ *      the walk — a full archive sweeps every included path, a `db-and-
+ *      files` archive (the automatic copy, OF-4) sweeps only the file-only
+ *      content roots' own extras (media and every file outside the roots
+ *      stay), and a `db-only` archive swaps the DB alone and leaves every
+ *      data file as it is;
  *   5. excluded paths are never touched — the extras walk reads the ONE
  *      exclusion-aware list, and the staged set never carries an excluded
  *      entry (the validator dropped them).
@@ -130,7 +134,8 @@
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { renameWithRetry } from "@vibe-tavern/db";
-import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-service.js";
+import { SNAPSHOT_ARCHIVE_NAME, walkDataDir, walkDataDirRoots } from "../domain/backup/backup-service.js";
+import { MERGE_FILE_ROOT_PATHS } from "../domain/backup/merge-file-plan.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
 import { exists, isFile, swapItem } from "./pending-restore-swap-item.js";
 import {
@@ -438,19 +443,30 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		await applyMergeFileOps(facts, move, saveMarker, exists, stagedDigests);
 
 		// ── 6. The extras walk — locals not in the archive move aside, never
-		// deleted; a db-only archive skips it entirely (the DB alone swaps);
-		// a MERGE always skips it (BR-8: a merge touches only its own items —
-		// the media ops above — never the files it did not bring).
+		// deleted; a MERGE always skips it (BR-8: a merge touches only its own
+		// items — the media ops above — never the files it did not bring).
+		// The marker KIND scopes the walk (OF-4): a full archive sweeps every
+		// included path (the whole-install contract); a db-and-files archive —
+		// the automatic copy — sweeps only the file-only content roots' own
+		// extras (a local theme or skill the copy does not carry moves aside;
+		// media and every file outside the roots stay exactly as they are); a
+		// db-only archive swaps the DB alone and touches nothing else.
 		// The hook's OWN live DB (plus its sidecars) is never an extra: the
 		// walker excludes it by its RESOLVED path — the ONE derivation shared
 		// with the create side (`isLiveDbDataDirPath`) — because the documented
 		// `VIBE_TAVERN_DB_PATH` seam can put the live database INSIDE the data
 		// dir under another name, and the freshly swapped database sits exactly
 		// there after its item moved into place.
-		if (facts.marker.mode !== "merge" && (facts.marker.kind ?? "full") !== "db-only") {
-			const walked = await walkDataDir(dataDir, dbPath);
+		if (facts.marker.mode !== "merge") {
+			const markerKind = facts.marker.kind ?? "full";
+			const walked =
+				markerKind === "db-only"
+					? null
+					: markerKind === "db-and-files"
+						? await walkDataDirRoots(dataDir, MERGE_FILE_ROOT_PATHS, dbPath)
+						: await walkDataDir(dataDir, dbPath);
 			const incoming = new Set(stagedItems);
-			const extras = walked.files.filter((path) => !incoming.has(path)).sort();
+			const extras = (walked?.files ?? []).filter((path) => !incoming.has(path)).sort();
 			for (const extra of extras) {
 				const extraEntry = journalStateOf(facts.journal, extra);
 				if (extraEntry?.kind === "moved-aside") continue; // old-marker state: already aside

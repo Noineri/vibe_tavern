@@ -229,7 +229,7 @@ export function gateMarker(
 		}
 	}
 	const kind = record["kind"];
-	if (kind !== undefined && kind !== "full" && kind !== "db-only") {
+	if (kind !== undefined && kind !== "full" && kind !== "db-only" && kind !== "db-and-files") {
 		return { refusal: { reason: "unsupported_marker_kind", detail: String(kind), removeMarker: false } };
 	}
 	// The merge's accounting (RV-11), gated exactly like its sibling merge

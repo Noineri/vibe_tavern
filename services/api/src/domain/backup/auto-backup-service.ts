@@ -1,11 +1,15 @@
 /**
- * Automatic DB-only backup (DATA_BACKUP_RESTORE_PLAN BR-3b, wave 2).
+ * Automatic startup backup (DATA_BACKUP_RESTORE_PLAN BR-3b, wave 2; the
+ * file content added by OF-4 per the owner's decision of 2026-12-13).
  *
  * The plan's constraint, verbatim in behavior: at server start, when the
- * newest automatic backup is older than 24 hours, write a db-only snapshot
- * to `<dataDir>/backups/auto-<timestamp>.vtbackup` — the DB alone, with API
- * keys INCLUDED (the file sits on the same disk as the DB that already holds
- * them) and traces excluded — then run count-based retention. This code runs
+ * newest automatic backup is older than 24 hours, write
+ * `<dataDir>/backups/auto-<timestamp>.vtbackup` — the DB snapshot (API keys
+ * INCLUDED — the file sits on the same disk as the DB that already holds
+ * them; traces excluded) PLUS every file of the file-only content roots
+ * (`merge-file-plan.ts`'s `MERGE_FILE_ROOT_PATHS`: the user themes and the
+ * file-backed skill libraries) — an automatic copy is a whole install
+ * without media and traces — then run count-based retention. This code runs
  * BY ITSELF at every server start against the user's real data directory,
  * with nobody watching, so three properties are hard:
  *   1. the live DB is opened read-only at most; every modifying statement
@@ -25,10 +29,15 @@
  *
  * Reuse, never fork: the snapshot core (`vacuumIntoWithRetry`), the scrub
  * (`scrubSnapshotCopy` with the fixed automatic posture — secrets included,
- * traces emptied + VACUUMed), the pack pump (`BackupArchivePump`) and the
- * temp-snapshot discipline (`freeTempSnapshotPath`) all come from the BR-3
- * create-backup service. The db-only archive packs a ONE-entry list — the
- * snapshot as `vibe-tavern.db` — so it never walks the data dir.
+ * traces emptied + VACUUMed), the pack pump (`BackupArchivePump`), the
+ * packed-list builder (`buildPackedList`) and the temp-snapshot discipline
+ * (`freeTempSnapshotPath`) all come from the BR-3 create-backup service;
+ * the file walk is the ONE exclusion-aware walker scoped to the file roots
+ * (`walkDataDirRoots`). The manifest kind is `db-and-files` — restoring one
+ * swaps the database and the roots' own content, and moves a local root
+ * file the copy does not carry aside (pending-restore.ts's scoped extras
+ * walk); archives written before OF-4 carry the older `db-only` kind and
+ * restore as they always did, the database alone.
  *
  * One automatic backup at a time: a second call while one runs is a no-op
  * that is logged. It does not coordinate with a user-started full backup —
@@ -49,14 +58,15 @@ import { mkdir, open, readdir, rename, rm, stat, type FileHandle } from "node:fs
 import { dirname, join } from "node:path";
 import {
 	BackupArchivePump,
-	SNAPSHOT_ARCHIVE_NAME,
+	buildPackedList,
 	freeTempSnapshotPath,
 	scrubSnapshotCopy,
+	walkDataDirRoots,
 	type ManifestMeta,
-	type PackedEntry,
 } from "./backup-service.js";
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
+import { MERGE_FILE_ROOT_PATHS } from "./merge-file-plan.js";
 
 /** One automatic backup per this interval: newer than this means skip. */
 const AUTO_BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -154,14 +164,14 @@ export async function runAutomaticBackup(input: AutoBackupInput): Promise<AutoBa
 	if (!input.enabled) return { status: "disabled" };
 	// Check-and-set before the first await (see the marker's doc).
 	if (inFlight) {
-		input.log("[backup] automatic DB-only backup already in progress — skipped");
+		input.log("[backup] automatic DB-and-files backup already in progress — skipped");
 		return { status: "busy" };
 	}
 	inFlight = true;
 	try {
 		return await runChecked(input);
 	} catch (error) {
-		input.log("[backup] automatic DB-only backup failed", error);
+		input.log("[backup] automatic DB-and-files backup failed", error);
 		return { status: "failed", error };
 	} finally {
 		inFlight = false;
@@ -201,14 +211,18 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 		// 2. …scrub the COPY with the automatic posture: keys stay, traces go
 		// (and the copy is VACUUMed, which releases their pages).
 		const migration = await scrubSnapshotCopy(tempSnapshotPath, true, false);
-		// 3. …pack the one-entry archive through the shared pump, writing it
-		// to the temp file; the pump removes the temp snapshot on its own
-		// exit paths (complete, error, cancel).
-		const packed: readonly PackedEntry[] = [
-			{ path: SNAPSHOT_ARCHIVE_NAME, absolutePath: tempSnapshotPath, stored: false },
-		];
+		// 3. …pack through the shared pump: the snapshot plus every file of
+		// the file-only content roots (OF-4, the owner's decision of
+		// 2026-12-13 — the copy is a whole install without media and traces:
+		// the user themes and the file-backed skill libraries ride beside the
+		// database), walked with the ONE exclusion-aware walker scoped to
+		// MERGE_FILE_ROOT_PATHS, and written to the temp file; the pump
+		// removes the temp snapshot on its own exit paths (complete, error,
+		// cancel).
+		const walked = await walkDataDirRoots(input.dataDir, MERGE_FILE_ROOT_PATHS);
+		const packed = buildPackedList(input.dataDir, walked.files, tempSnapshotPath);
 		const meta: ManifestMeta = {
-			kind: "db-only",
+			kind: "db-and-files",
 			vtVersion: input.vtVersion,
 			createdAt: createdAt.toISOString(),
 			sourcePlatform: process.platform,
@@ -216,7 +230,7 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 			tracesIncluded: false,
 			migration,
 		};
-		const pump = new BackupArchivePump(packed, [], tempSnapshotPath, meta);
+		const pump = new BackupArchivePump(packed, walked.skippedEntries, tempSnapshotPath, meta);
 		await writeArchiveToFile(pump.stream(), tempArchivePath);
 		// The write is complete — only now does the archive get its real name.
 		await rename(tempArchivePath, finalPath);
@@ -246,7 +260,7 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 	} catch (error) {
 		input.log("[backup] automatic backup retention failed", error);
 	}
-	input.log(`[backup] automatic DB-only backup written: auto-${stamp}.vtbackup (retention removed ${removedByRetention.length})`);
+	input.log(`[backup] automatic DB-and-files backup written: auto-${stamp}.vtbackup (retention removed ${removedByRetention.length})`);
 	return { status: "written", archivePath: finalPath, createdAt: createdAt.toISOString(), removedByRetention };
 }
 

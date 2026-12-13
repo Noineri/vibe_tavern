@@ -20,11 +20,16 @@
  *      ONE top-level folder makes a legacy data-dir zip whose root is that
  *      folder (installs that predate the backup button). Anything else is
  *      not a backup. A manifest `formatVersion` newer than supported is
- *      refused as needing a newer VT. Manifest entry paths are checked
- *      twice for path safety: the shape parser rejects `.`/`..`/empty
- *      segments outright, and every checksum read re-derives the target
- *      through `resolveEntryPath` (the ONE path-safety check) — a crafted
- *      manifest can never point a read outside the extraction dir.
+ *      refused as needing a newer VT. A partial kind's manifest must also
+ *      keep its own entry scope (`backup-manifest-parse.ts`): a `db-only`
+ *      archive carries the snapshot alone, a `db-and-files` archive the
+ *      snapshot plus files under the file-only content roots — an archive
+ *      claiming a kind while carrying entries outside it is refused as a
+ *      manifest that lies about its own shape. Manifest entry paths are
+ *      checked twice for path safety: the shape parser rejects
+ *      `.`/`..`/empty segments outright, and every checksum read re-derives
+ *      the target through `resolveEntryPath` (the ONE path-safety check) —
+ *      a crafted manifest can never point a read outside the extraction dir.
  *   3. legacy WAL reconciliation (RV-5a, legacy zips only) — a legacy zip of
  *      a RUNNING install carries the database together with its `-wal`
  *      sidecar, and the install's last committed transactions may live only

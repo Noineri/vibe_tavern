@@ -4,9 +4,11 @@
  * store connection holds the DB file open on Windows, and the test:file
  * wrapper's private TEMP root is swept on exit).
  *
- * forks: 3 — services/api/test/auto-backup.test.ts (sha256Hex, hashDataDir,
+ * forks: 4 — services/api/test/auto-backup.test.ts (sha256Hex, hashDataDir,
  * readZipCentralDirectory, countRows), services/api/test/upload-staging.test.ts
- * (sha256Hex), services/api/test/backup-upload-sweep.test.ts (sha256Hex)
+ * (sha256Hex), services/api/test/backup-upload-sweep.test.ts (sha256Hex),
+ * services/api/test/auto-backup-files.test.ts (sha256Hex,
+ * readZipCentralDirectory, countRows)
  *
  * Fixture: a FILE-backed DB (a path that does not exist yet is
  * template-eligible; `:memory:` cannot be `VACUUM INTO`-snapshot) seeded with

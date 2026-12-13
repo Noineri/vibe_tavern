@@ -212,9 +212,39 @@ interface WalkedDataDir {
  * before; a live DB outside the data dir excludes nothing.
  */
 export async function walkDataDir(dataDir: string, liveDbPath?: string): Promise<WalkedDataDir> {
-	const liveDbRelative = liveDbDataDirRelative(dataDir, liveDbPath);
+	return walkDataDirTree(dataDir, liveDbDataDirRelative(dataDir, liveDbPath), null);
+}
+
+/**
+ * The same walk, scoped to the given data-dir-relative ROOT paths (the
+ * automatic backup's file-only content roots, `MERGE_FILE_ROOT_PATHS`):
+ * branches outside the roots are pruned before any other rule runs, so the
+ * exclusions, the live-database rule and the skipped-entry recording all
+ * keep their data-dir-rooted semantics and report only what this walk's
+ * scope covers. A root that does not exist simply scans as empty. Files sit
+ * strictly UNDER a root (a root names a folder; the roots list carries no
+ * file paths). Shared with {@link walkDataDir} — one walker, two scopes.
+ */
+export async function walkDataDirRoots(dataDir: string, rootPaths: readonly string[], liveDbPath?: string): Promise<WalkedDataDir> {
+	if (rootPaths.length === 0) return { files: [], skippedEntries: [] };
+	return walkDataDirTree(dataDir, liveDbDataDirRelative(dataDir, liveDbPath), rootPaths);
+}
+
+/** The one walk body behind both scopes: `null` root paths walk the whole
+ *  data dir; a roots list prunes every branch none of the roots reaches. */
+async function walkDataDirTree(dataDir: string, liveDbRelative: string | null, rootPaths: readonly string[] | null): Promise<WalkedDataDir> {
 	const files: string[] = [];
 	const skippedEntries: BackupManifestSkippedEntry[] = [];
+	// Toward a root: the path IS a root, sits under one, or sits above one
+	// (a prefix on the way down to it). Only this predicate decides whether
+	// a branch is walked at all.
+	const walksTowardRoot = (relativePath: string): boolean =>
+		rootPaths === null ||
+		rootPaths.some((root) => relativePath === root || relativePath.startsWith(`${root}/`) || root.startsWith(`${relativePath}/`));
+	// Strictly under a root — what an INCLUDED FILE must satisfy (a file may
+	// never sit AT a root path; the roots are folders by definition).
+	const underFileRoot = (relativePath: string): boolean =>
+		rootPaths === null || rootPaths.some((root) => relativePath.startsWith(`${root}/`));
 	async function walk(relativeSegments: readonly string[]): Promise<void> {
 		const dirents = await readdir(join(dataDir, ...relativeSegments), { withFileTypes: true });
 		// Per-directory sort: deterministic archive order on every platform
@@ -223,6 +253,10 @@ export async function walkDataDir(dataDir: string, liveDbPath?: string): Promise
 		for (const dirent of sorted) {
 			const childSegments = [...relativeSegments, dirent.name];
 			const relativePath = childSegments.join("/");
+			// The scope prune comes FIRST: an entry outside the walk's roots is
+			// not this walk's concern at all — never excluded, never recorded,
+			// never descended into.
+			if (!walksTowardRoot(relativePath)) continue;
 			if (isExcludedDataDirPath(relativePath)) {
 				// The reserved archive name is recorded like a skipped link: a user
 				// file called manifest.json at the DATA-DIR ROOT would otherwise
@@ -252,7 +286,7 @@ export async function walkDataDir(dataDir: string, liveDbPath?: string): Promise
 				continue;
 			}
 			if (dirent.isFile()) {
-				files.push(relativePath);
+				if (underFileRoot(relativePath)) files.push(relativePath);
 				continue;
 			}
 			skippedEntries.push({ path: relativePath, reason: "not a regular file — skipped" });
@@ -555,7 +589,12 @@ export class BackupArchivePump {
 	}
 }
 
-function buildPackedList(dataDir: string, walkedFiles: readonly string[], tempSnapshotPath: string): readonly PackedEntry[] {
+/**
+ * The packed list for a walked file set plus the snapshot entry, sorted by
+ * archive path. Exported for the automatic backup (OF-4), which packs the
+ * file-roots walk's files the same way — one list builder, never a fork.
+ */
+export function buildPackedList(dataDir: string, walkedFiles: readonly string[], tempSnapshotPath: string): readonly PackedEntry[] {
 	const packed: PackedEntry[] = walkedFiles.map((relativePath) => ({
 		path: relativePath,
 		absolutePath: join(dataDir, ...relativePath.split("/")),
