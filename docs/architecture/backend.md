@@ -997,7 +997,7 @@ A symbolic link is never followed and never archived as a link; every skipped li
 
 The copy is forced to `journal_mode = DELETE`, so the packed snapshot is one self-contained file and no consumer looks for a `-wal` sidecar next to it.
 An archive without a manifest is accepted on restore too: a `vibe-tavern.db` at the root or under exactly one top-level folder is a legacy data-dir zip from an install that predates the backup button; its version and date are unknown, and its two flags read as the may-contain direction.
-A legacy database that arrives with a committed write-ahead log is reconciled on an isolated copy before anything is excluded or validated (`legacy-wal-reconcile.ts`), so preview, merge and replace all see what the log committed; a pair whose consistency cannot be established is refused by name (RV-5a).
+A legacy database that arrives with a committed write-ahead log is reconciled on an isolated copy before anything is excluded or validated (`legacy-wal-reconcile.ts`), so preview, merge and replace all see what the log committed; a log that cannot be folded in never refuses the restore (RV-5a) — the database stands as the archive's own and the preview carries a warning that the last changes may be missing.
 
 ### Automatic backups
 
@@ -1063,7 +1063,7 @@ With no marker it is a no-op.
 - A marker the hook cannot act on — content that does not parse, a shape or path the gate refuses, or a file that exists but cannot be read — is decided by the disk, never by the damaged file's word (`services/api/src/server/pending-restore-damaged-marker.ts`, RV-3b): when the live database stands and every `replaced-<timestamp>/` folder in `backups/` is the one the recorded applied outcome names, no swap can have begun.
   Then the damaged file is renamed to `backups/pending-restore.json.set-aside-<timestamp>` (never deleted), the outcome is recorded `failed` with its reason and the set-aside file's name, and the start is an ordinary one — a user is not kept out of a whole install by a damaged instruction file.
   Anything else keeps the start refused exactly as before: a missing live database, a replaced folder no applied outcome names (a swap that began, or kept prior installs older than the recorded one), a listing that cannot be read, or a rename that fails.
-  While the damaged file stands under either name, every sweep, retention and the prior-install removal treat the restore as live and spare its material.
+  While the damaged file still stands under its own name, every sweep, retention and the prior-install removal treat the restore as live and spare its material; under the set-aside name no lister, sweep or retention rule matches it, and it stays there for inspection.
 - `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
 - Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
 - A replace also moves aside every local file the archive does not carry — moved, never deleted; a `db-only` archive swaps the database alone; excluded paths are never touched.
@@ -1075,7 +1075,7 @@ With no marker it is a no-op.
   A clean rollback removes the marker, the staged extraction and the emptied replaced folder and records `rolled-back`; a rollback that fails for an item leaves the marker in place so the next start resumes, and records `failed`.
 - A start that finds the marker still live after the hook ran — the install stands between two whole states of a restore — refuses before the restore-point gate or any store opens and serves recovery mode with the reason and a retry (RV-3); the retry re-runs the start, the hook resumes under the journal reconciliation, and a start that reaches one whole state boots as usual.
   The refused start reports the hook's outcome as its `pending-restore` event before the throw, so the recovery screen says the restore of this start did not go through — never that the data was untouched.
-- A staged set that no longer holds its database is refused with `staged_set_missing` before anything moves: the outcome is recorded `failed`, the marker goes, and the install starts as it is.
+- A staged set that cannot be read at all is refused with `staged_set_missing`, and one that no longer holds its database with `staged_db_missing`; both are refused before anything moves, and when no swap had started the outcome is recorded `failed`, the marker goes, and the install starts as it is.
 
 The outcome is always written to `<dataDir>/backups/restore-result.json` (`services/api/src/server/restore-result.ts`) — `applied`, `rolled-back` or `failed`, with its reason — which `GET /api/backup/restore/status` and the recovery status serve; the hook never throws into the boot sequence.
 After a successful swap the `replaced-<timestamp>/` folder stays where it is.
@@ -1108,7 +1108,8 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 
 ### Restore from the archives list
 
-`recovery-staging.ts` is the recovery screen's machinery, reused by the Data section's archive list: `listRestorableArchives` lists every `.vtbackup` file directly in `backups/`, newest first by the moment each was taken (`archivedAt` — the stamp in the file name when it carries one, else the file's modification time), and `stageRecoveryRestore` stages one — hard-linked into the validator's layout, validated in full, the marker written last with `origin: "recovery"` and `restorePoint: null`.
+`recovery-staging.ts` serves two stagings of an archive already on disk: `stageHealthyArchiveRestore` is the Data section's archive list on a healthy server, and `stageRecoveryRestore` is the recovery screen's emergency staging.
+`listRestorableArchives` lists every `.vtbackup` file directly in `backups/`, newest first by the moment each was taken (`archivedAt` — the stamp in the file name when it carries one, else the file's modification time); `stageRecoveryRestore` hard-links the chosen one into the validator's layout, validates it in full, and writes the marker last with `origin: "recovery"` and `restorePoint: null`.
 On a healthy server the same path makes a fresh, verified restore point first (RV-4): a restore from the list is an ordinary restore, only picked from a file already on disk, and its rollback has the same fallback.
 Emergency recovery — the start was refused and the current state could not be archived — goes on without one, by the owner's rule that a restore point which cannot be made never stops a repair: the marker carries `restorePoint: null`, nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
 The rollback's restore-point fallback is absent there: a rename back that fails is recorded as `failed` with the reason `recovery_incomplete`, the marker stays, and the next start resumes forward to the restored install.
@@ -1116,7 +1117,7 @@ The rollback's restore-point fallback is absent there: a rename back that fails 
 ### Prior installs
 
 Every completed restore leaves what it moved aside in `backups/replaced-<timestamp>/`: a replace the whole install, a merge its database and the items the merge brought.
-`prior-installs.ts` lists these folders for the Data section with their date, their size in bytes and whether they may be removed, and removes one on request (RV-15): only a copy that a recorded applied outcome names as its moved-aside install, whose path resolves inside `backups/` and is not a link.
+`prior-installs.ts` lists these folders for the Data section with their date, their size in bytes and whether they may be removed, and removes one on request (RV-15): every entry whose whole name is the app's own `replaced-<timestamp>` pattern is removable, unless a pending restore is live — then every copy is spared — or the entry is a link or a plain file; the name is checked before any path is built.
 The facts are read again right before the removal, so a restore staged between the list and the request makes it refuse.
 Refusals are named — an invalid name, a folder that is not there, an unsafe path, a copy a pending restore still needs — and a live or unreadable pending marker protects every copy.
 Nothing is removed automatically: the user frees the space by hand.

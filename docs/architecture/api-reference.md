@@ -1836,7 +1836,7 @@ Every response carries `Cache-Control: no-store` — an archive can hold API key
 Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
 These are ordinary authenticated routes of the real app: every authorized device gets the same answers on all of them, and none carries a direct-local gate (RV-0); `services/api/test/backup-storage-access.test.ts` pins each route for the app's own device and for a token-bearing remote device (RV-17a).
 A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — the app closes and does not relaunch, and the swap happens at the next start.
-While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6).
+While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6) — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status and the archives list still answer.
 A refused staging never exits: the server keeps serving so another archive can be picked.
 The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
 
@@ -1900,7 +1900,8 @@ After a success the extracted set stays staged for the restore; after a refusal 
   "mergeAnalysis": { "characters": { "new": 1, "identical": 10, "conflict": 1 } },
   "secretsIncluded": false,
   "tracesIncluded": false,
-  "droppedEntries": [{ "path": "logs/app.log", "reason": "install-local logs" }]
+  "droppedEntries": [{ "path": "logs/app.log", "reason": "install-local logs" }],
+  "directLocal": true
 }
 ```
 
@@ -1909,6 +1910,7 @@ After a success the extracted set stays staged for the restore; after a refusal 
 - `mergeAnalysis` — per root entity, against THIS install: `new` (only in the backup), `identical` (on both sides, no differing row), `conflict` (on both sides, at least one differing row); roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
 - `secretsIncluded`, `tracesIncluded` — the archive's two flags; both `true` for a legacy zip (it may carry anything).
 - `droppedEntries` — every extracted entry the exclusion list removed, with the exclusion's reason.
+- `directLocal` — `true` when the request came from the server's own device; the interface shows the restart warning only when it is `false` (RV-0).
 
 **Non-2xx:** `400` — a body that is not JSON or fails the schema, `invalid_staging_path`; `404` `unknown_upload`; `422` — the validator's named refusals: `unsafe_entry`, `duplicate_entry`, `corrupt_archive`, `invalid_manifest`, `newer_format_version` (made by a newer Vibe Tavern), `not_a_backup`, `unlisted_entry`, `missing_entry`, `checksum_mismatch`, `db_missing`, `corrupt_db`, `schema_newer`, `db_upgrade_failed`.
 
@@ -1965,11 +1967,13 @@ The recorded outcome of the last swap — what the start-up hook wrote to `backu
 Lists the archives the Data section shows: automatic backups and restore points.
 An ordinary authenticated read — a phone sees the list too.
 
-**Response:** `{ archives: [{ name, size, modifiedAt, archivedAt, kind }] }` — every `.vtbackup` file directly in `backups/`, newest first by `archivedAt` (then by name), NOT validated here (the chosen one is validated in full when it is staged); `kind` is `"auto-backup"` | `"pre-restore"` | `"other"`, read from the file name; `archivedAt` is when the archive was taken — the stamp in its name when it carries one, otherwise the file's modification time — and is the date both screens show; `modifiedAt` is the file's modification time, ISO UTC.
+**Response:** `{ archives: [{ name, size, modifiedAt, archivedAt, kind }], directLocal }` — every `.vtbackup` file directly in `backups/`, newest first by `archivedAt` (then by name), NOT validated here (the chosen one is validated in full when it is staged); `kind` is `"auto-backup"` | `"pre-restore"` | `"other"`, read from the file name; `archivedAt` is when the archive was taken — the stamp in its name when it carries one, otherwise the file's modification time — and is the date both screens show; `modifiedAt` is the file's modification time, ISO UTC.
+
+`directLocal` — the same per-request fact as on validate (RV-0): the interface decides by it whether the restore confirm shows the restart warning.
 
 ### `POST /api/backup/archives/restore`
 
-Stages one archive from that list for the restore swap at the NEXT start — the recovery screen's staging (`stageRecoveryRestore`), reused on the real app.
+Stages one archive from that list for the restore swap at the NEXT start — on a healthy server through `stageHealthyArchiveRestore` (RV-4); `stageRecoveryRestore` stays the recovery screen's emergency staging.
 Any authorized device may call it, like every route of this section (RV-0): staging a restore ends the process, and the confirm's warning says Vibe Tavern must be started again on the device it runs on.
 
 **Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (the recovery screen's request shape: non-empty, ≤ 255 characters, strict).
@@ -1991,7 +1995,7 @@ The name reaches the staging layer's own gate, which refuses anything that is no
 
 **Response:** `{ deleted: true }`.
 
-**Non-2xx:** `400` `invalid_archive_name`; `404` `archive_not_found`.
+**Non-2xx:** `400` `invalid_archive_name`; `404` `archive_not_found`; `409` `protected_by_pending_restore` — an archive a pending restore still needs is never deleted.
 
 ### `GET /api/backup/prior-installs`
 
