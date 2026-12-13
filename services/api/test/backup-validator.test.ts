@@ -1181,8 +1181,11 @@ describe("the migration journal of the staged snapshot (BR-6b/C)", () => {
 // extraction catch must tell a volume failure apart from a malformed archive
 // (a full disk is never corrupt_archive), and the extraction itself asks the
 // volume for the archive's declared room before the first entry is written.
-// The numbers are the tests' to inject: the probe seam answers "not enough",
-// the extractor seam throws the system's no-space error at the real
+// OF-1 (owner, 2026-12-13): the DB inspection copy's own write is the same
+// boundary — a volume failure there answers the named storage refusal, never
+// an unnamed 500. The numbers are the tests' to inject: the probe seam
+// answers "not enough", the extractor seam and the inspection-copy write
+// seam throw the system's no-space or access-denied error at the real
 // boundary, and the REAL validator above the seams is what runs.
 describe("the validator's storage boundary (RV-5b)", () => {
 	it("a no-space failure during extraction is the named storage refusal — never corrupt_archive", async () => {
@@ -1256,5 +1259,64 @@ describe("the validator's storage boundary (RV-5b)", () => {
 		});
 		expectSeededCounts(result.preview.entityCounts);
 		expect(await exists(staged.extractedDir)).toBe(true);
+	});
+
+	// OF-1 (owner, 2026-12-13): a volume failure AT the inspection copy's
+	// write is the named storage refusal, the same answer the extraction's
+	// volume failures get — never an unnamed 500 and never the archive's
+	// fault. The seam sits at the real copy step; everything above it (shape,
+	// checksums) runs real and passes first.
+	it("a no-space failure at the DB inspection copy's write is the named storage refusal — never an unnamed 500 (OF-1)", async () => {
+		const staged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] }) }));
+		let caught: unknown = null;
+		try {
+			await validateStagedBackup({
+				archivePath: staged.archivePath,
+				stagingRoot,
+				dataDir,
+				readRunningMigrationJournal,
+				writeInspectionCopy: async () => {
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(DomainError);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("insufficient_space");
+		expect(error.details?.code).toBe("ENOSPC");
+		// The named path is the `.tmp-` inspection copy inside the upload dir —
+		// never a member of the extracted set.
+		expect(String(error.details?.path)).toContain(".tmp-db-inspect-");
+		// The refusal's cleanup still holds: nothing of the archive lingers.
+		expect(await exists(staged.extractedDir)).toBe(false);
+		expect(await exists(staged.archivePath)).toBe(true);
+	});
+
+	it("an access-denied failure at the DB inspection copy's write is the named storage refusal too (OF-1)", async () => {
+		const staged = await stageArchive(randomUUID(), zipSync({ "vibe-tavern.db": realDbBytes, "manifest.json": manifestJson({ entries: [{ path: "vibe-tavern.db", bytes: realDbBytes }] }) }));
+		let caught: unknown = null;
+		try {
+			await validateStagedBackup({
+				archivePath: staged.archivePath,
+				stagingRoot,
+				dataDir,
+				readRunningMigrationJournal,
+				writeInspectionCopy: async () => {
+					throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(DomainError);
+		const error = caught as DomainError;
+		expect(error.kind).toBe("Storage");
+		expect(error.details?.reason).toBe("storage_failure");
+		expect(error.details?.code).toBe("EACCES");
+		expect(await exists(staged.extractedDir)).toBe(false);
+		expect(await exists(staged.archivePath)).toBe(true);
 	});
 });

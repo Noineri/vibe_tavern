@@ -36,10 +36,11 @@
  *      data over the one extracted file. The folding never refuses: a log
  *      that cannot be folded in (no committed frame, a pair whose page
  *      sizes disagree — the one detectable foreign-log signal, any fold
- *      failure) leaves the extracted DB exactly as the archive carried it,
- *      and the sidecar's dropped-entry report says folded, or warns that
- *      the last changes may be missing (owner, 2026-12-12: the user is
- *      never blocked from trying to repair an install). A manifest archive
+ *      failure, a log the process cannot read at all or only within its
+ *      read budget — OF-1) leaves the extracted DB exactly as the archive
+ *      carried it, and the sidecar's dropped-entry report says folded, or
+ *      warns that the last changes may be missing (owner, 2026-12-12: the
+ *      user is never blocked from trying to repair an install). A manifest archive
  *      carries no live sidecar — its `VACUUM INTO` snapshot supersedes any
  *      stray `-wal` — so reconciliation runs only for the legacy shape.
  *   4. exclusion drop — every extracted entry the ONE inventory list names
@@ -66,7 +67,10 @@
  *      `immutable` open and no URI filenames — probed). So the inspection
  *      runs on a byte-identical temp copy inside the upload directory
  *      (`.tmp-`-named, removed with its own sidecars after close); the
- *      extracted DB is never opened at all. `PRAGMA integrity_check` must
+ *      extracted DB is never opened at all. The copy's WRITE answers the
+ *      named storage refusal like every other staging write (OF-1, owner
+ *      2026-12-13: a volume failure at the copy is never an unnamed 500).
+ *      `PRAGMA integrity_check` must
  *      answer `ok`.
  *   7. schema version — the snapshot's highest `created_at` from its own
  *      `__drizzle_migrations` (the number Drizzle compares; read the way
@@ -121,29 +125,26 @@
  * and the ONE probe live in storage-errors.ts.
  */
 
-import { Database } from "bun:sqlite";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { ArchiveExtractError, declaredUncompressedSize, extractArchive, resolveEntryPath } from "../../server/archive-extract.js";
 import { DomainError, unprocessable, validation } from "../../shared/errors.js";
-import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, classifyStorageFailure, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
-import { ROOT_ENTITIES } from "./backup-inventory.js";
+import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, classifyStorageFailure, type StatFreeBytes } from "./storage-errors.js";
+import { inspectExtractedDb, type ReadRunningMigrationJournal, type WriteInspectionCopy } from "./backup-db-inspect.js";
 import { analyseStagedBackupForMerge, type MergeAnalysis } from "./backup-merge-analysis.js";
-import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalSidecars, type LegacyWalReconcileResult } from "./legacy-wal-reconcile.js";
+import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalSidecars, type LegacyWalReconcileResult, type ReadLegacyWalBytes } from "./legacy-wal-reconcile.js";
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { type BackupManifest, type BackupManifestEntry } from "./backup-manifest.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-/** The running install's own migration journal, supplied by the adapter. */
-export interface RunningMigrationJournal {
-	/** `created_at` of the last applied migration, ms epoch; null when absent. */
-	readonly lastCreatedAt: number | null;
-	readonly appliedMigrationCount: number;
-}
-
-export type ReadRunningMigrationJournal = () => Promise<RunningMigrationJournal>;
+// The running journal's seam types moved VERBATIM to backup-db-inspect.ts
+// (the DB inspection is their one consumer; the move happened when OF-1's
+// additions pushed this file over its 800-line arch-gate cap). Re-exported
+// so every importer — the adapter, the recovery wiring and the tests —
+// keeps its path.
+export type { ReadRunningMigrationJournal, RunningMigrationJournal } from "./backup-db-inspect.js";
 
 export interface ValidateStagedBackupInput {
 	/** The staged archive: `<stagingRoot>/<uploadId>/archive.vtbackup`. */
@@ -187,6 +188,24 @@ export interface ValidateStagedBackupInput {
 	 * validator.
 	 */
 	readonly extract?: (archivePath: string, destDir: string) => Promise<void>;
+	/**
+	 * OF-1 test seam at the real inspection-copy boundary (owner,
+	 * 2026-12-13: a volume failure at the copy answers the named storage
+	 * reason — a default that needs no question). Defaults to the ONE copy
+	 * write (`Bun.write` of the snapshot's bytes — backup-db-inspect.ts's
+	 * `defaultWriteInspectionCopy`); a test throws the system's volume error
+	 * here to pin the named refusal through the real validator.
+	 */
+	readonly writeInspectionCopy?: WriteInspectionCopy;
+	/**
+	 * OF-1 test seams for the legacy log's bounded read, forwarded to the
+	 * fold: the budget (defaults to the ONE constant
+	 * `LEGACY_WAL_READ_BUDGET_BYTES`) and the read itself (defaults to the
+	 * ONE bounded read). A test answers a read failure or a small budget to
+	 * pin the fold's warned disposition through the real validator.
+	 */
+	readonly logReadBudgetBytes?: number;
+	readonly readLog?: ReadLegacyWalBytes;
 }
 
 /** What the restore flow shows the user before any restore happens. */
@@ -350,16 +369,11 @@ async function detectLegacyRoot(extractionDir: string): Promise<string> {
 
 // ─── DB checks ───────────────────────────────────────────────────────────────
 
-function tableExists(db: Database, table: string): boolean {
-	return db.query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
-}
-
-function countRows(db: Database, table: string): number {
-	// Identifiers come from ROOT_ENTITIES — code-owned constants the BR-2
-	// guard proves to exist; parameterization does not apply to identifiers.
-	const row = db.query(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number };
-	return Number(row.count);
-}
+// The DB checks (integrity, schema version, entity counts) and their SQL
+// helpers moved VERBATIM to backup-db-inspect.ts (the OF-1 move — this file
+// was over its 800-line arch-gate cap; the inspection is one cohesive
+// concern). `checkExtractedArchive` calls `inspectExtractedDb` for checks
+// 6–7 below.
 
 // ─── The validator ───────────────────────────────────────────────────────────
 
@@ -447,7 +461,18 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 				detail: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.dataDir, input.keepMergeCopy === true, input.statFree);
+		return await checkExtractedArchive({
+			extractionDir,
+			uploadDir,
+			readRunningMigrationJournal: input.readRunningMigrationJournal,
+			currentDbPath: input.currentDbPath,
+			dataDir: input.dataDir,
+			keepMergeCopy: input.keepMergeCopy === true,
+			statFree: input.statFree,
+			...(input.writeInspectionCopy !== undefined ? { writeInspectionCopy: input.writeInspectionCopy } : {}),
+			...(input.logReadBudgetBytes !== undefined ? { logReadBudgetBytes: input.logReadBudgetBytes } : {}),
+			...(input.readLog !== undefined ? { readLog: input.readLog } : {}),
+		});
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
@@ -464,16 +489,22 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
  *  dir like every other refusal. `dataDir` is the analysis's live side of
  *  the file-only content comparison (RV-9). `statFree` is RV-5b's probe
  *  seam, handed to every copy step below (the fold, the inspection, the
- *  analysis). */
-async function checkExtractedArchive(
-	extractionDir: string,
-	uploadDir: string,
-	readRunningMigrationJournal: ReadRunningMigrationJournal,
-	currentDbPath: string | undefined,
-	dataDir: string,
-	keepMergeCopy: boolean,
-	statFree?: StatFreeBytes,
-): Promise<ValidatedBackup> {
+ *  analysis). `writeInspectionCopy`, `logReadBudgetBytes` and `readLog` are
+ *  OF-1's test seams at the inspection copy's write and the legacy log's
+ *  bounded read. */
+async function checkExtractedArchive(input: {
+	readonly extractionDir: string;
+	readonly uploadDir: string;
+	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
+	readonly currentDbPath: string | undefined;
+	readonly dataDir: string;
+	readonly keepMergeCopy: boolean;
+	readonly statFree?: StatFreeBytes;
+	readonly writeInspectionCopy?: WriteInspectionCopy;
+	readonly logReadBudgetBytes?: number;
+	readonly readLog?: ReadLegacyWalBytes;
+}): Promise<ValidatedBackup> {
+	const { extractionDir, uploadDir, readRunningMigrationJournal, currentDbPath, dataDir, keepMergeCopy, statFree } = input;
 	// (2) shape — manifest or legacy data-dir zip.
 	const files = await walkFiles(extractionDir);
 	let manifest: BackupManifest | null = null;
@@ -510,7 +541,14 @@ async function checkExtractedArchive(
 	// and the sidecar's report below says what happened to the log.
 	let walReconcile: LegacyWalReconcileResult | null = null;
 	if (manifest === null) {
-		walReconcile = await reconcileLegacyWalSidecars({ scopeRoot, dbRelativePath, uploadDir, statFree });
+		walReconcile = await reconcileLegacyWalSidecars({
+			scopeRoot,
+			dbRelativePath,
+			uploadDir,
+			statFree,
+			...(input.logReadBudgetBytes !== undefined ? { logReadBudgetBytes: input.logReadBudgetBytes } : {}),
+			...(input.readLog !== undefined ? { readLog: input.readLog } : {}),
+		});
 	}
 
 	// (4) exclusion drop — the read side of the vault rule.
@@ -554,119 +592,24 @@ async function checkExtractedArchive(
 		}
 	}
 
-	// (6) the DB — inspected read-only on a byte-identical temp copy INSIDE
-	// the upload dir, never on the extracted file itself: opening a WAL-mode
-	// DB, even with `readonly: true`, makes SQLite create `-wal`/`-shm`
-	// sidecars NEXT TO the file, and those excluded files would linger in the
-	// extracted set handed to BR-6 (Bun 1.4.4 exposes no `immutable` open and
-	// rejects URI filenames — probed on the installed runtime). The copy
-	// carries a `.tmp-` name, lives outside `extracted/`, and is removed with
-	// its own sidecars when the inspection ends; the extracted DB is never
-	// opened at all.
-	const dbStat = await stat(dbFile).catch(() => null);
-	if (dbStat === null || !dbStat.isFile()) {
-		throw unprocessable("The backup does not carry a database snapshot.", { reason: "db_missing", path: dbRelativePath });
-	}
-	const inspectionDbPath = join(uploadDir, `.tmp-db-inspect-${crypto.randomUUID()}.db`);
-	let entityCounts: Record<string, number>;
-	let backupLastMigrationCreatedAt: number | null = null;
-	try {
-		// RV-5b: the inspection copy costs the snapshot's own size on this
-		// volume — asked before its first byte, like every heavy staging
-		// step. Not enough room is the named storage refusal (the caller's
-		// catch removes the extraction dir as for every refusal).
-		await assertStagingRoom({ path: uploadDir, requiredBytes: dbStat.size + STAGING_SPACE_MARGIN_BYTES, statFree });
-		await Bun.write(inspectionDbPath, Bun.file(dbFile));
-		let db: Database;
-		try {
-			db = new Database(inspectionDbPath, { readonly: true });
-		} catch (error) {
-			throw unprocessable("The backup's database failed the integrity check.", {
-				reason: "corrupt_db",
-				detail: error instanceof Error ? error.message : String(error),
-			});
-		}
-		try {
-			let integrityRow: unknown;
-			try {
-				integrityRow = db.query("PRAGMA integrity_check").get();
-			} catch (error) {
-				throw unprocessable("The backup's database failed the integrity check.", {
-					reason: "corrupt_db",
-					detail: error instanceof Error ? error.message : String(error),
-				});
-			}
-			const integrity = integrityRow as Record<string, unknown> | undefined;
-			if (integrity === undefined || integrity["integrity_check"] !== "ok") {
-				throw unprocessable("The backup's database failed the integrity check.", {
-					reason: "corrupt_db",
-					detail: String(integrity === undefined ? "no result" : integrity["integrity_check"]),
-				});
-			}
-
-			// (7) schema version — the snapshot's own journal against the running
-			// install's (the number Drizzle compares). Older or equal is accepted:
-			// the normal migration run upgrades it at restore.
-			if (tableExists(db, "__drizzle_migrations")) {
-				// The journal's HIGHEST created_at, read the way the migration
-				// repair reads it (`ORDER BY created_at DESC LIMIT 1`) — not
-				// merely the last-inserted row. SQLite's type ordering puts text
-				// above numbers, so a junk text row IS the max and is caught by
-				// the numeric gate below; a Number() coercion would turn it into
-				// NaN, and NaN comparisons silently bypass this guard. The read
-				// has its own refusal: a journal table WITHOUT the created_at
-				// column makes the query throw a raw SQLiteError, and a broken
-				// journal is this validator's named corrupt_db refusal
-				// (BR-6b/C) — never an unnamed 500.
-				let row: unknown;
-				try {
-					row = db.query("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").get();
-				} catch (error) {
-					throw unprocessable("The backup's database migration journal is corrupt.", {
-						reason: "corrupt_db",
-						detail: error instanceof Error ? error.message : String(error),
-					});
-				}
-				// bun:sqlite answers null (not undefined) for a missing row: an
-				// EMPTY journal table carries no comparable version, exactly like
-				// an absent table, and is accepted the same way — the plan refuses
-				// only a NEWER schema.
-				const value = row !== null && typeof row === "object" ? (row as Record<string, unknown>)["created_at"] : undefined;
-				if (value !== undefined) {
-					if (typeof value !== "number" || !Number.isFinite(value)) {
-						throw unprocessable("The backup's database migration journal is corrupt.", {
-							reason: "corrupt_db",
-							detail: `non-numeric created_at in __drizzle_migrations: ${String(value)}`,
-						});
-					}
-					backupLastMigrationCreatedAt = value;
-				}
-			}
-			if (backupLastMigrationCreatedAt !== null) {
-				const running = await readRunningMigrationJournal();
-				if (running.lastCreatedAt === null || backupLastMigrationCreatedAt > running.lastCreatedAt) {
-					throw unprocessable("This backup's database schema is newer than this Vibe Tavern — update Vibe Tavern to restore it.", {
-						reason: "schema_newer",
-						backupLastMigrationCreatedAt,
-						runningLastMigrationCreatedAt: running.lastCreatedAt,
-					});
-				}
-			}
-
-			entityCounts = {};
-			for (const rule of ROOT_ENTITIES) {
-				entityCounts[rule.root] = tableExists(db, rule.root) ? countRows(db, rule.root) : 0;
-			}
-		} finally {
-			db.close();
-		}
-	} finally {
-		// The inspection copy and any sidecars SQLite materialized next to it —
-		// never a member of the extracted set.
-		await rm(inspectionDbPath, { force: true });
-		await rm(`${inspectionDbPath}-wal`, { force: true });
-		await rm(`${inspectionDbPath}-shm`, { force: true });
-	}
+	// (6) the DB + (7) schema version — the read-only inspection on a
+	// byte-identical temp copy inside the upload dir (never the extracted
+	// file: opening a WAL-mode DB, even read-only, makes SQLite create
+	// `-wal`/`-shm` sidecars NEXT TO it, and those excluded files would
+	// linger in the extracted set handed to BR-6), the integrity check, the
+	// snapshot's schema version against the running install's journal, and
+	// the per-root row counts — all in backup-db-inspect.ts. Every refusal
+	// there is named (corrupt_db, schema_newer, db_missing; the copy's
+	// volume failures the named STORAGE refusal — OF-1), and the copy is
+	// removed with its own sidecars when the inspection ends.
+	const { entityCounts } = await inspectExtractedDb({
+		dbFile,
+		uploadDir,
+		dbRelativePath,
+		readRunningMigrationJournal,
+		statFree,
+		...(input.writeInspectionCopy !== undefined ? { writeInspectionCopy: input.writeInspectionCopy } : {}),
+	});
 
 	// (8) BR-7: the merge analysis — the staged snapshot is brought to the
 	// current shape on its own temp copy (migrations + the two storage

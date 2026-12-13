@@ -25,6 +25,13 @@
  * itself cannot tell it from this database's own log, and neither can this
  * module; that limit is documented where the reconciliation lives.
  *
+ * OF-1 (owner decision 2026-12-13): the log's own read is BOUNDED and never
+ * refuses — a log that cannot be opened, one whose read fails mid-way, and
+ * one larger than the read's budget all keep the archive's own database and
+ * answer the may-be-missing report; the validation resolves normally (the
+ * route never sees a 500). The budget is a seam so a real-sized fixture
+ * exercises the bound; the production constant is pinned on its own.
+ *
  * forks: 2 — of services/api/test/backup-validator.test.ts (stageArchive,
  * the staged-layout helper and the validate-over-roots idiom); the first
  * fork is services/api/test/backup-validate-api.test.ts.
@@ -46,8 +53,11 @@ import {
 } from "../src/domain/backup/backup-validator.js";
 import {
 	FOLDED_WAL_SIDECAR_REASON,
+	LEGACY_WAL_READ_BUDGET_BYTES,
 	LOST_WAL_SIDECAR_REASON,
+	readLegacyWalBytes,
 	scanLegacyWal,
+	type ReadLegacyWalBytes,
 } from "../src/domain/backup/legacy-wal-reconcile.js";
 
 let dataRoot = "";
@@ -108,13 +118,15 @@ async function stageArchive(uploadId: string, bytes: Uint8Array): Promise<Staged
 	return { uploadDir, archivePath, extractedDir: join(uploadDir, "extracted") };
 }
 
-function validate(archivePath: string, currentDbPathOverride?: string): Promise<ValidatedBackup> {
+function validate(archivePath: string, currentDbPathOverride?: string, seams?: { logReadBudgetBytes?: number; readLog?: ReadLegacyWalBytes }): Promise<ValidatedBackup> {
 	return validateStagedBackup({
 		archivePath,
 		stagingRoot,
 		dataDir,
 		readRunningMigrationJournal,
 		...(currentDbPathOverride !== undefined ? { currentDbPath: currentDbPathOverride } : {}),
+		...(seams?.logReadBudgetBytes !== undefined ? { logReadBudgetBytes: seams.logReadBudgetBytes } : {}),
+		...(seams?.readLog !== undefined ? { readLog: seams.readLog } : {}),
 	});
 }
 
@@ -447,5 +459,86 @@ describe("a log with nothing to fold", () => {
 		const dropped = new Map(result.droppedEntries.map((entry) => [entry.path, entry.reason]));
 		expect(dropped.get("vibe-tavern.db-wal")).toBe(WAL_EXCLUSION_REASON);
 		expect(new Uint8Array(await readFile(result.dbFile))).toEqual(stalePairDbBytes);
+	});
+});
+
+// OF-1 (owner decision 2026-12-13): the log's own read is bounded and never
+// refuses. Every case below runs the REAL validator over a REAL legacy zip
+// whose log holds committed transactions; the injection rides the two test
+// seams the fold owns (the read itself, the read's budget). Each case must
+// RESOLVE — the awaited call itself proves no 500 ever leaves the route.
+describe("a log this process cannot read whole (OF-1)", () => {
+	it("a log that cannot be opened takes the may-be-missing report and the validation resolves", async () => {
+		const staged = await stageArchive(randomUUID(), new Uint8Array(zipSync(legacyZip({ db: committedDbBytes, wal: committedWalBytes, shm: null }))));
+
+		const result = await validate(staged.archivePath, undefined, {
+			readLog: async () => {
+				throw Object.assign(new Error("the log refused the open"), { code: "EACCES" });
+			},
+		});
+
+		// The archive's own database stands (all committed rows lived in ITS
+		// OWN log — the raw file carries the schema with zero rows), the
+		// sidecar is reported as may-be-missing, never a refusal.
+		expect(result.preview.entityCounts.chats).toBe(0);
+		const dropped = new Map(result.droppedEntries.map((entry) => [entry.path, entry.reason]));
+		expect(dropped.get("vibe-tavern.db-wal")).toBe(LOST_WAL_SIDECAR_REASON);
+		expect(new Uint8Array(await readFile(result.dbFile))).toEqual(committedDbBytes);
+	});
+
+	it("a read that fails mid-way takes the same warned report and the validation resolves", async () => {
+		const staged = await stageArchive(randomUUID(), new Uint8Array(zipSync(legacyZip({ db: committedDbBytes, wal: committedWalBytes, shm: null }))));
+
+		const result = await validate(staged.archivePath, undefined, {
+			// A real partial read first, then the volume fails under it.
+			readLog: async (path, byteCount) => {
+				await readLegacyWalBytes(path, Math.min(byteCount, 32));
+				throw Object.assign(new Error("the read failed mid-stream"), { code: "EIO" });
+			},
+		});
+
+		expect(result.preview.entityCounts.chats).toBe(0);
+		const dropped = new Map(result.droppedEntries.map((entry) => [entry.path, entry.reason]));
+		expect(dropped.get("vibe-tavern.db-wal")).toBe(LOST_WAL_SIDECAR_REASON);
+		expect(new Uint8Array(await readFile(result.dbFile))).toEqual(committedDbBytes);
+	});
+
+	it("a log larger than the read's budget is never folded — the read is bounded and the report says may-be-missing", async () => {
+		const staged = await stageArchive(randomUUID(), new Uint8Array(zipSync(legacyZip({ db: committedDbBytes, wal: committedWalBytes, shm: null }))));
+		const requestedByteCounts: number[] = [];
+
+		const result = await validate(staged.archivePath, undefined, {
+			logReadBudgetBytes: 8192,
+			// Observe the bound: the real bounded read, wrapped.
+			readLog: async (path, byteCount) => {
+				requestedByteCounts.push(byteCount);
+				return await readLegacyWalBytes(path, byteCount);
+			},
+		});
+
+		// The fold asked for exactly the budget's worth — never the log's
+		// full size (which holds far more than 8192 bytes).
+		expect(requestedByteCounts).toEqual([8192]);
+		// A partial log can never be proven complete, so a fold of the
+		// readable prefix is refused the "folded" lie: the may-be-missing
+		// report is the honest answer, and the archive's own database stands.
+		const dropped = new Map(result.droppedEntries.map((entry) => [entry.path, entry.reason]));
+		expect(dropped.get("vibe-tavern.db-wal")).toBe(LOST_WAL_SIDECAR_REASON);
+		expect(new Uint8Array(await readFile(result.dbFile))).toEqual(committedDbBytes);
+		expect(result.preview.entityCounts.chats).toBe(0);
+	});
+});
+
+describe("the log read's budget (OF-1)", () => {
+	it("the production budget is pinned at 256 MiB — the scale of the archive reader's own bound; a shrink takes real logs' folds away", () => {
+		expect(LEGACY_WAL_READ_BUDGET_BYTES).toBe(256 * 1024 * 1024);
+	});
+
+	it("the bounded read answers at most the asked byte count, whatever the file holds", async () => {
+		const path = join(dataRoot, `bounded-read-${randomUUID()}.bin`);
+		await writeFile(path, new Uint8Array(1000).fill(7));
+		expect((await readLegacyWalBytes(path, 100)).byteLength).toBe(100);
+		// An ask beyond the file's size is clamped to the file.
+		expect((await readLegacyWalBytes(path, 4096)).byteLength).toBe(1000);
 	});
 });

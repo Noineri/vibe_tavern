@@ -59,7 +59,14 @@
  * copy or pragma failure — keeps the extracted database exactly as the
  * archive carried it, and the disposition tells the validator which report
  * the sidecar's dropped entry carries: folded, or a warning that the last
- * changes before the backup may be missing.
+ * changes before the backup may be missing. OF-1 (owner decision
+ * 2026-12-13) adds the log's own READ to the same contract: a log the
+ * process cannot open or read at all takes the may-be-missing disposition
+ * instead of surfacing a raw error (an unnamed 500) above the fold, and the
+ * read is BOUNDED — a log larger than {@link LEGACY_WAL_READ_BUDGET_BYTES}
+ * is never folded (its chain cannot be proven complete, so a fold of the
+ * readable prefix could report "folded" while the unread tail's commits
+ * were dropped) and takes the same may-be-missing disposition.
  */
 
 import { Database } from "bun:sqlite";
@@ -101,7 +108,10 @@ export type LegacyWalDisposition =
 	 *  with no commit frame) — dropped with the ordinary exclusion report. */
 	| "nothing-to-fold"
 	/** The log carried committed frames and they did not land in the restored
-	 *  database — dropped with the may-be-missing report. */
+	 *  database — dropped with the may-be-missing report. Also the answer for
+	 *  a log the process could not read (at all, or only within the read's
+	 *  budget): what the log holds is unknown, so the warning is the honest
+	 *  report. */
 	| "lost";
 
 export interface LegacyWalReconcileResult {
@@ -114,6 +124,36 @@ export interface LegacyWalReconcileResult {
 	/** Frames the checkpoint reported folding (its PASSIVE answer). */
 	readonly logFrames?: number;
 	readonly foldedFrames?: number;
+}
+
+// ─── The log's bounded read (OF-1) ───────────────────────────────────────────
+
+/**
+ * The bound on the log's own read (OF-1, owner decision 2026-12-13): the
+ * fold reads AT MOST this many bytes of the sidecar, whatever the file
+ * holds — a log larger than the budget is never folded (its chain cannot be
+ * proven complete) and takes the may-be-missing disposition instead. Sized
+ * far above any plausible real log of a single-user install (SQLite
+ * auto-checkpoints; even the closing review's 695 MiB database is the
+ * ceiling of reality) and at the scale the archive reader already bounds
+ * its central directory to. Pinned by backup-validator-legacy-wal.test.ts
+ * so a "safer-feeling" change is a deliberate decision: a shrink takes real
+ * logs' folds away (their committed frames would be restored only as a
+ * warning), a growth un-bounds this process's memory.
+ */
+export const LEGACY_WAL_READ_BUDGET_BYTES = 256 * 1024 * 1024;
+
+/** The log read's shape: at most `byteCount` bytes of the file at `path`. */
+export type ReadLegacyWalBytes = (path: string, byteCount: number) => Promise<Uint8Array>;
+
+/**
+ * The ONE bounded log read: at most `byteCount` bytes, whatever the file
+ * holds (an ask beyond the file's size is clamped to the file). A read that
+ * fails throws raw — the fold catches it and answers the warned
+ * disposition, never a refusal (the owner's rule of 2026-12-12).
+ */
+export async function readLegacyWalBytes(path: string, byteCount: number): Promise<Uint8Array> {
+	return new Uint8Array(await Bun.file(path).slice(0, byteCount).arrayBuffer());
 }
 
 // ─── The log's own bytes: header + frame chain ───────────────────────────────
@@ -248,6 +288,15 @@ export async function reconcileLegacyWalSidecars(input: {
 	 *  through. Defaults to the ONE real probe; a test answers "not
 	 *  enough". */
 	readonly statFree?: StatFreeBytes;
+	/** OF-1: the bound on the log's own read. Defaults to the ONE constant
+	 *  ({@link LEGACY_WAL_READ_BUDGET_BYTES}); a test answers a small one to
+	 *  exercise the oversized disposition with a real-sized fixture. */
+	readonly logReadBudgetBytes?: number;
+	/** OF-1 test seam at the real read boundary: defaults to the ONE bounded
+	 *  read ({@link readLegacyWalBytes}); a test throws the system's error
+	 *  here to pin the warned disposition through the real validator — an
+	 *  unreadable log never refuses the restore. */
+	readonly readLog?: ReadLegacyWalBytes;
 }): Promise<LegacyWalReconcileResult> {
 	const dbPath = join(input.scopeRoot, ...input.dbRelativePath.split("/"));
 	const sidecarName = `${input.dbRelativePath}-wal`;
@@ -261,8 +310,44 @@ export async function reconcileLegacyWalSidecars(input: {
 	);
 	if (sidecarDirent === undefined) return { disposition: "no-sidecar" };
 	const sidecarPath = sidecarDirent.name;
-	const walBytes = new Uint8Array(await Bun.file(join(input.scopeRoot, sidecarDirent.name)).arrayBuffer());
+	// OF-1 (owner decision 2026-12-13): the log's own read is bounded and
+	// never refuses. An open or read failure and a log larger than the read's
+	// budget keep the archive's own database and answer the may-be-missing
+	// disposition — the restore is never blocked by the log, and an
+	// unclassifiable raw read error never reaches the route as an unnamed
+	// 500. The budget is enforced at the ask: the read itself is bounded by
+	// {@link readLegacyWalBytes}'s clamp.
+	const walPath = join(input.scopeRoot, sidecarDirent.name);
+	const budget = input.logReadBudgetBytes ?? LEGACY_WAL_READ_BUDGET_BYTES;
+	const sidecarStat = await stat(walPath).catch(() => null);
+	if (sidecarStat === null) {
+		// The log cannot even be sized — the same unreadable-log contract.
+		console.warn(`[backup] legacy WAL reconciliation: the log could not be sized (${walPath}) — the fold goes on with the may-be-missing report`);
+		return { disposition: "lost", sidecarPath };
+	}
+	let walBytes: Uint8Array = new Uint8Array(0);
+	let logUnreadable = false;
+	try {
+		walBytes = await (input.readLog ?? readLegacyWalBytes)(walPath, Math.min(sidecarStat.size, budget));
+	} catch (error) {
+		logUnreadable = true;
+		console.warn(`[backup] legacy WAL reconciliation: the log could not be read (${error instanceof Error ? error.message : String(error)}) — the fold goes on with the may-be-missing report`);
+	}
 	const scan = scanLegacyWal(walBytes);
+	if (logUnreadable) {
+		// What the log holds is unknown (it could carry committed frames), so
+		// the may-be-missing warning is the honest report — never
+		// "nothing-to-fold", which would tell the user nothing of a possible
+		// loss.
+		return { disposition: "lost", sidecarPath };
+	}
+	if (sidecarStat.size > budget && scan.validHeader) {
+		// A log larger than the process reads: its chain cannot be proven
+		// complete, so a fold of the readable prefix could report "folded"
+		// while the unread tail's commits were dropped. The may-be-missing
+		// disposition is the honest answer — never a fold of a partial log.
+		return { disposition: "lost", sidecarPath, committedFrames: scan.committedFrames };
+	}
 
 	// The pair guard (probed facts in the header comment): a log is folded
 	// only when the header parses, the database is a WAL-mode database, and
