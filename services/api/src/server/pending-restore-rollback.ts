@@ -20,6 +20,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "../domain/backup/backup-service.js";
+import { restoreItemTempRoot } from "../domain/backup/upload-staging.js";
 import {
 	mergeFileOpPaths,
 	pendingRestoreMarkerPath,
@@ -285,10 +286,13 @@ export async function rollBackAndRecord(
  * Restore one item from the restore point — the contract's fallback when the
  * journal's rename-back cannot. The restore point is this unit's own archive
  * (BR-3's layout: every item at the archive root, forward slashes), extracted
- * through the ONE extractor into a `.tmp-` folder under `backups/`, then the
- * item renamed into place. A recovery marker (restorePoint null) has no
- * fallback: this throws at once, BEFORE any recovery root is created — the
- * caller records the item as a recovery failure.
+ * through the ONE extractor into a `.tmp-` folder under `backups/` (the ONE
+ * builder — upload-staging.ts's, whose prefix the startup leftover sweep
+ * matches; a process death mid-extraction leaves the folder behind holding
+ * the unpacked restore point, and the sweep removes it at the next resolved
+ * start), then the item renamed into place. A recovery marker (restorePoint
+ * null) has no fallback: this throws at once, BEFORE any recovery root is
+ * created — the caller records the item as a recovery failure.
  */
 async function restoreItemFromRestorePoint(
 	facts: MarkerFacts,
@@ -300,7 +304,7 @@ async function restoreItemFromRestorePoint(
 	if (restorePointPath === null) {
 		throw new Error(`the recovery restore has no restore point to fall back to for ${entry.path}`);
 	}
-	const tempRoot = join(facts.dataDirAbs, "backups", `.tmp-restore-item-${crypto.randomUUID()}`);
+	const tempRoot = restoreItemTempRoot(facts.dataDirAbs);
 	try {
 		await mkdir(tempRoot, { recursive: true });
 		await extractArchive(restorePointPath, tempRoot);

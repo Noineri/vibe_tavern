@@ -39,7 +39,7 @@ import { join } from "node:path";
 import { walkFiles } from "../domain/backup/backup-validator.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "../domain/backup/backup-service.js";
 import { extractArchive } from "./archive-extract.js";
-import { sha256OfFile } from "../domain/backup/upload-staging.js";
+import { reconcileEvidenceTempRoot, sha256OfFile } from "../domain/backup/upload-staging.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 import { mergeFileOpPaths, type PendingMergeFileOp, type PendingMergeMediaOp, type PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
 
@@ -355,13 +355,16 @@ async function targetHoldsRestorePointBytes(
 	return sourceDigest.size === targetDigest.size && sourceDigest.sha256 === targetDigest.sha256;
 }
 
-/** Extract the restore point once (the fallback's own `.tmp-` idiom); null
- *  when there is nothing to extract or the extraction fails. The caller's
- *  `finally` removes the root. */
+/** Extract the restore point once (the fallback's own `.tmp-` idiom — the
+ *  ONE builder, upload-staging.ts's, whose prefix the startup leftover sweep
+ *  matches: a process death mid-extraction leaves the folder behind holding
+ *  the unpacked restore point, and the sweep removes it at the next resolved
+ *  start); null when there is nothing to extract or the extraction fails.
+ *  The caller's `finally` removes the root. */
 async function ensureRestorePointExtracted(input: ReconcileInput, evidence: { root: string | null }): Promise<string | null> {
 	if (evidence.root !== null) return evidence.root;
 	if (input.restorePointPath === null) return null;
-	const tempRoot = join(input.dataDirAbs, "backups", `.tmp-reconcile-${crypto.randomUUID()}`);
+	const tempRoot = reconcileEvidenceTempRoot(input.dataDirAbs);
 	try {
 		await mkdir(tempRoot, { recursive: true });
 		await extractArchive(input.restorePointPath, tempRoot);

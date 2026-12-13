@@ -32,7 +32,11 @@
  *
  * The placement pin follows the update-shutdown.test.ts source-read idiom:
  * server-runtime.ts must CALL the wrapper AWAITED, textually before the
- * `createRuntimeStore` call — the source IS the order guarantee.
+ * `createRuntimeStore` call — the source IS the order guarantee. CF-2 adds
+ * two more source pins: the restore-extraction leftover sweep is scheduled
+ * BETWEEN the swap hook and the store open (so it runs only on a resolved
+ * install, before any request-handling app exists), and the three leftover
+ * names are built through the ONE shared derivations the sweep matches.
  */
 import { describe, it, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
@@ -357,5 +361,40 @@ describe("server-runtime placement — the source IS the order guarantee", () =>
 		const storeCall = code.indexOf("createRuntimeStore(");
 		expect(swapCall).toBeGreaterThanOrEqual(0);
 		expect(storeCall).toBeGreaterThan(swapCall);
+	});
+
+	// CF-2: the restore-extraction leftovers' sweep is scheduled BETWEEN the
+	// swap hook and the store open. The placement is the safety proof: the
+	// hook above refuses the boot over a LIVE marker (everything a pending
+	// restore still needs is never reached by the sweep), and no
+	// request-handling app exists yet — it binds only after createRuntimeApp
+	// returns — so no staging of this process can be mid-marker-write; every
+	// entry the sweep sees was left by a dead process.
+	it("schedules the restore-extraction leftover sweep between the swap hook and the store open", async () => {
+		const source = await readFile(join(import.meta.dir, "..", "src", "server", "server-runtime.ts"), "utf8");
+		const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+		const swapCall = code.indexOf("await swapPendingRestoreBeforeStore(");
+		const sweepCall = code.indexOf("scheduleRestoreLeftoverSweep(");
+		const storeCall = code.indexOf("createRuntimeStore(");
+		expect(swapCall).toBeGreaterThanOrEqual(0);
+		expect(sweepCall).toBeGreaterThan(swapCall);
+		expect(storeCall).toBeGreaterThan(sweepCall);
+	});
+
+	// CF-2: the three leftover names have ONE derivation each — the builders
+	// (and the marker temp constant) the sweep matches are the exact ones the
+	// producers write with. A hand-built name literal here would let the
+	// producers and the sweep drift apart silently; the source must not
+	// carry one.
+	it("builds every extraction temp root and the marker temp through the ONE shared derivations", async () => {
+		const rollback = await readFile(join(import.meta.dir, "..", "src", "server", "pending-restore-rollback.ts"), "utf8");
+		expect(rollback).toContain("restoreItemTempRoot(");
+		expect(rollback).not.toContain("`.tmp-restore-item-${");
+		const reconcile = await readFile(join(import.meta.dir, "..", "src", "server", "pending-restore-reconcile.ts"), "utf8");
+		expect(reconcile).toContain("reconcileEvidenceTempRoot(");
+		expect(reconcile).not.toContain("`.tmp-reconcile-${");
+		const restoreService = await readFile(join(import.meta.dir, "..", "src", "domain", "backup", "restore-service.ts"), "utf8");
+		expect(restoreService).toContain("TEMP_PENDING_RESTORE_MARKER_NAME");
+		expect(restoreService).not.toContain("`.tmp-${PENDING_RESTORE_MARKER_NAME}`");
 	});
 });

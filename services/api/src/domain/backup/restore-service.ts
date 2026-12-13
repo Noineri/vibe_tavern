@@ -171,7 +171,7 @@ export {
 // derivation cannot stay here without a cycle) — re-exported so every
 // importer keeps its path.
 export { PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pending-restore-marker-live.js";
-import { PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pending-restore-marker-live.js";
+import { TEMP_PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pending-restore-marker-live.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -662,7 +662,7 @@ export async function removeFailedMarkerLeftovers(
 		log(`[backup] the failed marker write's cleanup could not remove ${extractionRoot}`, error);
 	}
 	try {
-		await remove(join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`), { recursive: true, force: true });
+		await remove(join(backupsDir, TEMP_PENDING_RESTORE_MARKER_NAME), { recursive: true, force: true });
 	} catch (error) {
 		log(`[backup] the failed marker write's cleanup could not remove the .tmp- marker leftover in ${backupsDir}`, error);
 	}
@@ -697,6 +697,6 @@ export function dataDirRelativePath(dataDir: string, absolutePath: string): stri
  * never a second marker writer.
  */
 export async function writeMarker(dataDir: string, backupsDir: string, marker: PendingRestoreMarker): Promise<void> {
-	const tempMarkerPath = join(backupsDir, `.tmp-${PENDING_RESTORE_MARKER_NAME}`);
+	const tempMarkerPath = join(backupsDir, TEMP_PENDING_RESTORE_MARKER_NAME);
 	await writeFileAtomic(tempMarkerPath, pendingRestoreMarkerPath(dataDir), `${JSON.stringify(marker, null, 2)}\n`);
 }

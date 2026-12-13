@@ -122,6 +122,47 @@ export function scheduleStagingSweep(deps: {
 }
 
 /**
+ * The restore extraction's leftover sweep's boot wiring (DATA_BACKUP_RESTORE_PLAN
+ * wave 9, CF-2): the temporary folders and file a process death during a
+ * restore-point extraction leaves directly in `backups/` — the rollback
+ * fallback's `.tmp-restore-item-<uuid>/` and the old-marker reconcile's
+ * `.tmp-reconcile-<uuid>/` extraction roots (both hold the unpacked restore
+ * point) and the marker write's `.tmp-pending-restore.json` — never survive
+ * past a start.
+ *
+ * Unlike the wrappers above, this one is scheduled from the AWAITED boot
+ * section — the caller (server-runtime.ts) calls it BETWEEN
+ * `swapPendingRestoreBeforeStore` and the store open — and the placement is
+ * the safety proof, not a convenience:
+ *  - the swap hook above has resolved the install by the time this runs — a
+ *    boot that finds a live marker is REFUSED inside the wrapper (RV-3), so
+ *    everything a pending restore still needs is never reached by this
+ *    sweep; and
+ *  - no request-handling app exists yet (it binds only after
+ *    createRuntimeApp returns), so no staging of this process can be
+ *    mid-marker-write — every entry the sweep's readdir sees was left by a
+ *    dead process.
+ * The sweep itself is bounded (one readdir of `backups/`, removals only of
+ * leftover-shaped names), but a large leftover extraction can take a while
+ * to delete, so the call stays fire-and-forget with the never-fail-boot
+ * contract: a rejection is caught and logged with the stable prefix, never
+ * surfaced into startup, and the next start's sweep is the safety net. It
+ * waits for no conversion promise: the trace-storage converter starts only
+ * after the stores open (strictly later), and this sweep touches nothing
+ * outside `backups/`. Structural deps on purpose: the real caller passes
+ * the domain function, the wiring test passes fakes.
+ */
+export function scheduleRestoreLeftoverSweep(deps: {
+	readonly dataDir: string;
+	/** The unit function — injectable so the wiring test can record or reject. */
+	readonly sweepRestoreExtractionLeftovers: (dataDir: string) => Promise<{ readonly removedNames: readonly string[] }>;
+}): void {
+	void deps.sweepRestoreExtractionLeftovers(deps.dataDir).catch((error: unknown) => {
+		console.error("[backup] startup restore-leftover sweep crashed:", error);
+	});
+}
+
+/**
  * The pending-restore swap's boot wiring (DATA_BACKUP_RESTORE_PLAN BR-6,
  * stage 4): unlike every wrapper above this one is AWAITED by the boot, not
  * fire-and-forget — the swap must run to completion BEFORE

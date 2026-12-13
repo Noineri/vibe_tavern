@@ -24,6 +24,13 @@
  *              marker references (RV-3) — abandoned uploads, whatever they
  *              are — and nothing else; never `backups/` itself, never a file
  *              directly in `backups/`, never anything outside.
+ *   leftover sweep — the sibling start-up pass (CF-2): delete the restore
+ *              extraction's OWN leftovers directly in `backups/` — the
+ *              rollback fallback's `.tmp-restore-item-<uuid>/` and the
+ *              old-marker reconcile's `.tmp-reconcile-<uuid>/` extraction
+ *              roots a process death leaves holding the unpacked restore
+ *              point, and the marker write's `.tmp-pending-restore.json` —
+ *              and nothing else (that sweep has its own contract below).
  *
  * Data safety:
  *   - Staging lives under `backups/`, an excluded entry of the ONE inventory
@@ -62,7 +69,7 @@ import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { DomainError, conflict, unprocessable, validation } from "../../shared/errors.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
-import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
+import { readLiveRestoreMarker, TEMP_PENDING_RESTORE_MARKER_NAME } from "./pending-restore-marker-live.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -408,4 +415,102 @@ export async function sweepStagedUploads(dataDir: string): Promise<SweptStaging>
 		removed.push(child.name);
 	}
 	return { removedUploadIds: removed };
+}
+
+// ─── The restore extraction's leftover sweep (CF-2) ──────────────────────────
+
+/**
+ * The rollback fallback's extraction temp-root prefix — the `.tmp-` folder
+ * directly in `backups/` that `restoreItemFromRestorePoint`
+ * (pending-restore-rollback.ts) extracts the restore point into before it
+ * renames the item into place. A process death mid-extraction leaves the
+ * folder behind holding an unpacked copy of the whole install; ONE
+ * derivation here, shared by the producer and the leftover sweep below, so
+ * the shapes can never drift apart.
+ */
+export const RESTORE_ITEM_TEMP_PREFIX = ".tmp-restore-item-";
+
+/**
+ * The old-marker reconcile's evidence temp-root prefix — the `.tmp-` folder
+ * directly in `backups/` that `ensureRestorePointExtracted`
+ * (pending-restore-reconcile.ts) lazily extracts the restore point into for
+ * the ambiguous unjournaled state's byte comparison. Same leftover class,
+ * same single derivation.
+ */
+export const RECONCILE_EVIDENCE_TEMP_PREFIX = ".tmp-reconcile-";
+
+/** The rollback fallback's extraction root for one run — a fresh UUID per
+ *  use, directly in `backups/` (the producers' former hand-built idiom). */
+export function restoreItemTempRoot(dataDir: string): string {
+	return join(dataDir, "backups", `${RESTORE_ITEM_TEMP_PREFIX}${crypto.randomUUID()}`);
+}
+
+/** The reconcile's evidence extraction root for one run — same idiom. */
+export function reconcileEvidenceTempRoot(dataDir: string): string {
+	return join(dataDir, "backups", `${RECONCILE_EVIDENCE_TEMP_PREFIX}${crypto.randomUUID()}`);
+}
+
+export interface SweptRestoreLeftovers {
+	/** The names removed, directly in `backups/` (sorted — readdir order is
+	 *  not deterministic). */
+	readonly removedNames: readonly string[];
+}
+
+/**
+ * Whether a dirent of `backups/` is one of the restore extraction's
+ * leftovers: the marker write's temp file (the exact `writeFileAtomic`
+ * source name — never anything derived from it), or an extraction temp root
+ * — EITHER prefix followed by EXACTLY a `crypto.randomUUID()`-shaped
+ * suffix. The UUID requirement is the over-reach guard: a user folder that
+ * merely carries the prefix (`.tmp-restore-item-not-a-uuid`) matches
+ * nothing, and a path segment that spells traversal can never match a
+ * readdir entry at all.
+ */
+function isRestoreExtractionLeftoverName(name: string): boolean {
+	if (name === TEMP_PENDING_RESTORE_MARKER_NAME) return true;
+	for (const prefix of [RESTORE_ITEM_TEMP_PREFIX, RECONCILE_EVIDENCE_TEMP_PREFIX]) {
+		if (name.startsWith(prefix) && UPLOAD_ID_PATTERN.test(name.slice(prefix.length))) return true;
+	}
+	return false;
+}
+
+/**
+ * Delete the restore extraction's OWN leftovers — the temporary folders and
+ * file a process death during a restore-point extraction leaves directly in
+ * `backups/` (CF-2; the archive they were extracted from always remains, so
+ * a leftover is never the only copy of anything) — and NOTHING else:
+ *  - `.tmp-restore-item-<uuid>/` — the rollback fallback's extraction
+ *    (pending-restore-rollback.ts);
+ *  - `.tmp-reconcile-<uuid>/` — the old-marker reconcile's evidence
+ *    extraction (pending-restore-reconcile.ts);
+ *  - `.tmp-pending-restore.json` — the marker write's atomic-write source
+ *    (restore-service.ts's writeMarker).
+ * Every other child survives untouched — the restore points, the
+ * `replaced-<stamp>` prior installs, the automatic and pre-update
+ * snapshots, the OTHER flow's `.tmp-vtbackup-*.db` temp snapshot, the live
+ * or set-aside marker, the recorded outcome, and the whole `backups/
+ * staging/` tree (the staging sweep's domain, above). No live-marker spare
+ * logic of its own: the wiring schedules this sweep in the awaited boot
+ * section BETWEEN the swap hook and the store open (server-runtime.ts) — a
+ * live marker's boot refuses before this pass exists (everything a pending
+ * restore still needs is never reached), and the marker gate refuses any
+ * restorePoint that is not a `pre-restore-*` name, so no live marker can
+ * reference a leftover-shaped name at all. A leftover-shaped entry that is
+ * a SYMLINK is removed as a link (rm never follows one) — a link at these
+ * names is planted, never produced. Removal failures propagate: the
+ * start-up wiring's never-fail-boot contract catches and logs them.
+ * An absent `backups/` is a no-op that creates nothing.
+ */
+export async function sweepRestoreExtractionLeftovers(dataDir: string): Promise<SweptRestoreLeftovers> {
+	const backupsDir = join(dataDir, "backups");
+	const dirents = await readdir(backupsDir, { withFileTypes: true }).catch(() => null);
+	if (dirents === null) return { removedNames: [] };
+	const children = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	const removed: string[] = [];
+	for (const child of children) {
+		if (!isRestoreExtractionLeftoverName(child.name)) continue;
+		await rm(join(backupsDir, child.name), { recursive: true, force: true });
+		removed.push(child.name);
+	}
+	return { removedNames: removed };
 }

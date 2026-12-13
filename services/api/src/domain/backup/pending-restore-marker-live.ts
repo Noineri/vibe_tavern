@@ -37,6 +37,17 @@ import { join } from "node:path";
 /** The pending marker's file name, directly in `<dataDir>/backups/`. */
 export const PENDING_RESTORE_MARKER_NAME = "pending-restore.json";
 
+/**
+ * The marker write's temporary name — the atomic write's `.tmp-` source
+ * path, directly in `<dataDir>/backups/` (restore-service.ts's writeMarker,
+ * through `writeFileAtomic`). A crash between the temp write and the rename
+ * leaves exactly this name behind; the startup leftover sweep
+ * (upload-staging.ts's `sweepRestoreExtractionLeftovers`) removes it. ONE
+ * derivation, shared by the writer and the sweep — never a second
+ * hand-built copy of the name.
+ */
+export const TEMP_PENDING_RESTORE_MARKER_NAME = `.tmp-${PENDING_RESTORE_MARKER_NAME}`;
+
 /** The pending marker's absolute path for this install — the ONE derivation,
  *  shared with restore-service.ts's writer (which re-exports this function;
  *  every importer keeps its path). */

@@ -49,17 +49,6 @@ import { createModelOracleFeature } from "../api/routes/model-oracle.js";
 import { SessionRuntime } from "../runtime/session/session-runtime.js";
 import { createAiAssistantFeature } from "../domain/ai-assistant/ai-assistant-feature.js";
 import { createRuntimeStore, resolveRuntimeStorePaths } from "../runtime/session/session-runtime-store.js";
-import { SkillLibraryService } from "../domain/coauthor/skills/skill-library.js";
-import { createCopilotSkillService } from "../domain/interactive/copilot/copilot-skill-service.js";
-import { resolveCopilotUserSkillsRoot, resolveExperienceCopilotSkillsRoot } from "../domain/interactive/copilot/experience-copilot-module.js";
-import {
-	resolveScriptAgentSkillsRoot,
-	resolveScriptAgentUserSkillsRoot,
-} from "../domain/agent/script-agent/script-agent-module.js";
-import {
-	resolveSidechatSkillsRoot,
-	resolveSidechatUserSkillsRoot,
-} from "../domain/agent/kinds/sidechat-ooc-kind.js";
 // agent-kind registration (AS-2a): experience registers itself at startup;
 // the script kind (AS-7) registers beside it — prompt/dice threads resolve;
 // the sidechat kind (SC-4a) is the first chat-owned kind — sidechat threads
@@ -67,6 +56,7 @@ import {
 import "../domain/agent/kinds/experience-kind.js";
 import "../domain/agent/kinds/script-kind.js";
 import "../domain/agent/kinds/sidechat-ooc-kind.js";
+import { createAgentSkillLibraries } from "./agent-skill-libraries.js";
 import { DiceService } from "../domain/dice/dice-service.js";
 import { ExperienceResourceService } from "../domain/interactive/experience-resource-service.js";
 import { ExperienceService } from "../domain/interactive/experience-service.js";
@@ -80,7 +70,6 @@ import { generateStructuredActionChoice } from "../domain/interactive/experience
 import { scheduleAvatarThumbnailBackfill } from "../domain/asset/avatar-thumbnail-backfill.js";
 import { scheduleTokenCountBackfill } from "../infrastructure/ai/token-count-backfill.js";
 import type { RandomSource } from "@vibe-tavern/domain";
-import { resolveBuiltinSkillsRoot, resolveUserSkillsRoot } from "../domain/coauthor/skills/skill-scanner.js";
 import { configureLogDir } from "../shared/send-debug-log.js";
 import { createApp } from "./app-factory.js";
 import { addRuntimeTeardown, runRuntimeTeardowns, setRuntimeShutdownHook } from "./runtime-shutdown.js";
@@ -92,13 +81,13 @@ import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
-import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
+import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestoreLeftoverSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
 import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
 import { applyPendingRestore } from "./pending-restore.js";
 import { runAutomaticBackup } from "../domain/backup/auto-backup-service.js";
-import { sweepStagedUploads } from "../domain/backup/upload-staging.js";
+import { sweepRestoreExtractionLeftovers, sweepStagedUploads } from "../domain/backup/upload-staging.js";
 import { readLiveRestoreMarker } from "../domain/backup/pending-restore-marker-live.js";
 import { getCurrentVersion } from "./updater.js";
 // Port pre-check cluster — extracted when TC-6's wiring pushed this file over
@@ -224,6 +213,24 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		reportProgress: (event) => config.onStartupProgress?.(event),
 	});
 
+	// DATA_BACKUP_RESTORE_PLAN CF-2: the restore extraction's leftovers — the
+	// rollback fallback's and the old-marker reconcile's `.tmp-*` extraction
+	// roots and the marker write's temp file a process death leaves directly
+	// in `backups/`, each holding an unpacked copy of the install — never
+	// survive past a start. Scheduled HERE, between the swap hook and the
+	// store open: the hook above has resolved the install (a live marker's
+	// boot refuses inside the wrapper, so everything a pending restore still
+	// needs is never reached) and no request-handling app exists yet (it
+	// binds only after createRuntimeApp returns), so every entry the sweep
+	// sees was left by a dead process. Fire-and-forget with the
+	// never-fail-boot contract; the deletion contract itself lives in the
+	// staging module (sweepRestoreExtractionLeftovers) and is pinned in
+	// restore-extraction-leftovers.test.ts.
+	scheduleRestoreLeftoverSweep({
+		dataDir: config.dataDir,
+		sweepRestoreExtractionLeftovers,
+	});
+
 	// STORAGE_UNIFICATION_PLAN Wave 2, the "restore point first" constraint
 	// (owner ruling 2026-12-04, approved): before the store opens — before the
 	// reconcile pass could write its first byte — the gate decides, AWAITED and
@@ -327,35 +334,12 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	replaceModelOracleRuntime(modelOracle);
 	const proxyService = createProxyService(stores.proxies);
 	const promptPresetService = new PromptPresetService(stores.presets, stores.chats);
-	// Skill library is constructed before SessionRuntime so the catalog can be
-	// injected (CTX-S4): the co-author prompt shows a metadata-only catalog
-	// and the model reads skill files on demand via read_skill_file.
-	const skillLibraryService = new SkillLibraryService(
-		resolveUserSkillsRoot(config.dataDir),
-		await resolveBuiltinSkillsRoot(),
-	);
-	// Copilot skill library (CP-5) — the SAME generic service over the copilot
-	// built-in + user roots (isolated from Co-Author character skills).
-	const copilotSkillService = createCopilotSkillService(
-		resolveCopilotUserSkillsRoot(config.dataDir),
-		await resolveExperienceCopilotSkillsRoot(),
-	);
-	// Script-agent skill library (AS-8d1) — the SAME generic service over the
-	// script-agent roots (<dataDir>/agent-script/skills + the built-in asset
-	// root), so each agent kind serves and reads its OWN skill library.
-	const scriptSkillService = new SkillLibraryService(
-		resolveScriptAgentUserSkillsRoot(config.dataDir),
-		await resolveScriptAgentSkillsRoot(),
-	);
-	// Sidechat skill library (SIDECHAT_PLAN SC-5) — the same generic service
-	// over the sidechat roots (<dataDir>/agent-sidechat/skills + the built-in
-	// asset root): the sidechat kind serves its own library, and
-	// a skill pinned in a sidechat thread resolves from it, never another
-	// kind's roots.
-	const sidechatSkillService = new SkillLibraryService(
-		resolveSidechatUserSkillsRoot(config.dataDir),
-		await resolveSidechatSkillsRoot(),
-	);
+	// Every agent kind's skill library, constructed in ONE place — the
+	// quartet moved VERBATIM to agent-skill-libraries.ts (the CF-2 sweep
+	// wiring pushed this file over its 800-line ratchet; the four libraries
+	// are one cohesive concern there, BEFORE-SessionRuntime order included).
+	const { skillLibraryService, copilotSkillService, scriptSkillService, sidechatSkillService } =
+		await createAgentSkillLibraries(config.dataDir);
 	const sessionRuntime = new SessionRuntime(stores, {
 		getActiveProviderProfile: () => providerProfileService.resolveActiveProviderProfile(),
 		dataDir: config.dataDir,
