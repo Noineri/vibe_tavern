@@ -2,8 +2,10 @@
  * Restore (BR-10, plan wave 7.1) — the upload restore flow: file pick
  * → chunked upload with progress (cancellable; the abandoned staging dies in
  * the start-up sweep) → the validation preview (date, version, counts, the
- * merge analysis's per-root counts, the keys/traces flags, the dropped
- * entries, the per-request `directLocal` fact) → Replace all / Merge with
+ * merge analysis's per-root counts — the file-only roots under their labels
+ * since RV-9/RV-12, the keys/traces flags, the dropped entries with the WAL
+ * sidecar's folded/missing report in interface words since RV-5a/RV-12, the
+ * per-request `directLocal` fact) → Replace all / Merge with
  * current — the lorebook import's pair and wording (`import_merge` /
  * `import_replace`, the plan's named source) — then, for a merge with
  * conflicts, ONE choice for all of them → the destructive confirm — which
@@ -25,6 +27,7 @@
 import { useRef, useState } from "react";
 import * as RadioGroup from "@radix-ui/react-radio-group";
 import { useT } from "../../../i18n/context.js";
+import type { TFunc } from "../../../i18n/context.js";
 import type { BackupValidateWireResponse } from "@vibe-tavern/api";
 import {
   uploadRestoreArchive,
@@ -70,6 +73,23 @@ const POLICY_OPTIONS = [
   { value: "take-backup", labelKey: "settings_data_restore_conflict_take_backup" },
   { value: "keep-both", labelKey: "settings_data_restore_conflict_keep_both" },
 ] as const;
+
+/** The WAL sidecar's two wire reason strings (RV-5a, `legacy-wal-reconcile.ts`'s
+ *  FOLDED/LOST constants — the validator's folded or may-be-missing report on a
+ *  legacy zip's `-wal`), mirrored here as the mapping's match keys, the
+ *  refusal-key idiom: stable wire facts the interface words. An unknown reason
+ *  keeps the entry's ordinary path line. */
+const WAL_SIDECAR_SENTENCE_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
+  "live DB WAL sidecar — its committed frames were folded into the restored database":
+    "settings_data_restore_wal_folded",
+  "live DB WAL sidecar — carried committed changes that could not be folded into the database; the restored install may be missing the last changes made before the backup":
+    "settings_data_restore_wal_lost",
+};
+
+/** The WAL reason whose report is a warning (the restore may be missing the
+ *  log's last changes) — it renders in the warning tone. */
+const WAL_LOST_REASON =
+  "live DB WAL sidecar — carried committed changes that could not be folded into the database; the restored install may be missing the last changes made before the backup";
 
 function hasConflicts(preview: BackupValidateWireResponse): boolean {
   for (const counts of Object.values(preview.mergeAnalysis)) {
@@ -317,11 +337,27 @@ function PreviewBody({ phase, onMode, onPolicy, onConfirm }: {
           <div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
             {t("settings_data_restore_dropped", { count: droppedCount })}
           </div>
-          {preview.droppedEntries.map((entry) => (
-            <div key={entry.path} className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
-              {entry.path}
-            </div>
-          ))}
+          {preview.droppedEntries.map((entry) => {
+            // RV-12: the WAL sidecar's folded/missing report is an interface
+            // sentence — the raw wire string never renders verbatim, and the
+            // possibly-missing warning keeps the warning tone.
+            const walKey = WAL_SIDECAR_SENTENCE_KEYS[entry.reason];
+            if (walKey !== undefined) {
+              return (
+                <div
+                  key={entry.path}
+                  className={`min-w-0 break-words text-[calc(var(--ui-fs)-3px)] ${entry.reason === WAL_LOST_REASON ? "text-warning-text" : "text-t3"}`}
+                >
+                  {t(walKey)}
+                </div>
+              );
+            }
+            return (
+              <div key={entry.path} className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+                {entry.path}
+              </div>
+            );
+          })}
         </div>
       )}
 

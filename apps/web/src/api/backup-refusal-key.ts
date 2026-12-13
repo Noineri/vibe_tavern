@@ -11,8 +11,10 @@
  * sentence; the settings-specific case (a failed upload) carries its own.
  * Since RV-0 no STATUS is special: the BR-10 direct-local gate is gone
  * (every backup operation answers every authorized device), so a 403 falls
- * to the fallback like any unknown refusal. Anything this build does not
- * know falls back to the generic technical-error sentence.
+ * to the fallback like any unknown refusal. Since RV-12 every refusal of the
+ * ninth wave has a sentence of its own (see {@link backupRefusalKey});
+ * anything this build still does not know falls back to the generic
+ * technical-error sentence.
  *
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
@@ -61,14 +63,27 @@ const DAMAGED_CODES = [
 /** The archive is fine but this build cannot restore it — a newer schema or format. */
 const NEWER_CODES = ["newer_format_version", "schema_newer"] as const;
 
-/** One key per sentence of the section's copy; the four recovery keys are
- *  the recovery screen's owner-approved sentences reused (one copy each). */
+/** One key per sentence of the section's copy; the recovery keys are the
+ *  recovery screen's owner-approved sentences reused (one copy each). */
 const CODE_KEYS = {
   upload: "settings_data_restore_fail_upload",
   damaged: "recovery_restore_fail_damaged",
   newer: "recovery_restore_fail_newer",
   gone: "recovery_restore_fail_gone",
   busy: "recovery_restore_fail_busy",
+  /** RV-5b: the volume has no room — the recovery screen already owns this
+   *  sentence, so the section reuses it verbatim. */
+  diskFull: "recovery_restore_fail_disk_full",
+  /** RV-6: a COMPLETED staging still holds the process for its exit grace. */
+  alreadyStaged: "settings_data_restore_fail_already_staged",
+  /** RV-6: every data-changing request inside the exit grace. */
+  awaitingRestart: "settings_data_restore_fail_awaiting_restart",
+  /** RV-4: the archive is named by a live pending-restore marker. */
+  protectedArchive: "settings_data_restore_fail_protected_archive",
+  /** RV-5b: the volume failed otherwise than for want of room. */
+  storage: "settings_data_restore_fail_storage",
+  /** BR-8: the merge engine refused — nothing live was written. */
+  merge: "settings_data_restore_fail_merge",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -82,7 +97,13 @@ export type BackupRefusalKey =
  * codes — upload family before the damaged family (`checksum_mismatch`
  * names a failed upload verification on BR-4's seam) — then the fallback.
  * No status is special: the direct-local gate's 403 mapping is gone with
- * the gate itself (RV-0).
+ * the gate itself (RV-0). Since RV-12 every refusal of the wave carries its
+ * own sentence: `restore_already_staged` / `restore_staged_awaiting_restart`
+ * (RV-6's holds), `protected_by_pending_restore` (RV-4's delete protection),
+ * the RV-5b storage pair (`insufficient_space` reuses the recovery screen's
+ * disk-full sentence — one copy of the owner-approved words), and BR-8's
+ * `merge_apply_failed`. A code this build does not know still falls back —
+ * the generic sentence never lies, it just says less.
  */
 export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
   if (refusal.code !== null) {
@@ -91,6 +112,12 @@ export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
     if ((NEWER_CODES as readonly string[]).includes(refusal.code)) return CODE_KEYS.newer;
     if (refusal.code === "archive_not_found") return CODE_KEYS.gone;
     if (refusal.code === "staging_in_progress") return CODE_KEYS.busy;
+    if (refusal.code === "insufficient_space") return CODE_KEYS.diskFull;
+    if (refusal.code === "restore_already_staged") return CODE_KEYS.alreadyStaged;
+    if (refusal.code === "restore_staged_awaiting_restart") return CODE_KEYS.awaitingRestart;
+    if (refusal.code === "protected_by_pending_restore") return CODE_KEYS.protectedArchive;
+    if (refusal.code === "storage_failure") return CODE_KEYS.storage;
+    if (refusal.code === "merge_apply_failed") return CODE_KEYS.merge;
   }
   return FALLBACK_KEY;
 }

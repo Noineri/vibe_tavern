@@ -5,7 +5,10 @@
  * the vanished archive, the busy staging, and the fallback for everything
  * this build does not know — a 403 among them since RV-0: the direct-local
  * gate is gone (every backup operation answers every authorized device), so
- * no status is a special sentence any more.
+ * no status is a special sentence any more. Since RV-12 the wave's own
+ * reasons carry sentences too: the already-staged and awaiting-restart holds
+ * (RV-6), the protected archive (RV-4), the storage pair (RV-5b, whose space
+ * sentence reuses the recovery screen's own) and the failed merge (BR-8).
  */
 
 import { describe, expect, test } from "bun:test";
@@ -34,11 +37,38 @@ describe("backupRefusalKey", () => {
 		expect(backupRefusalKey({ status: 409, code: "staging_in_progress" })).toBe("recovery_restore_fail_busy");
 	});
 
+	// RV-12: every refusal of the wave carries its own sentence — the ones the
+	// recovery screen already words right reuse their keys, the wave's own
+	// reasons carry the section's.
+	test("a completed staging holding the exit grace draws the already-staged sentence (RV-6)", () => {
+		expect(backupRefusalKey({ status: 409, code: "restore_already_staged" })).toBe("settings_data_restore_fail_already_staged");
+	});
+
+	test("a write refused inside the exit grace draws the awaiting-restart sentence (RV-6)", () => {
+		expect(backupRefusalKey({ status: 503, code: "restore_staged_awaiting_restart" })).toBe("settings_data_restore_fail_awaiting_restart");
+	});
+
+	test("an archive a pending restore still needs draws the protected-archive sentence (RV-4)", () => {
+		expect(backupRefusalKey({ status: 409, code: "protected_by_pending_restore" })).toBe("settings_data_restore_fail_protected_archive");
+	});
+
+	test("a volume without room reuses the recovery screen's disk-full sentence (RV-5b)", () => {
+		expect(backupRefusalKey({ status: 507, code: "insufficient_space" })).toBe("recovery_restore_fail_disk_full");
+	});
+
+	test("a raw volume failure draws the storage sentence (RV-5b)", () => {
+		expect(backupRefusalKey({ status: 507, code: "storage_failure" })).toBe("settings_data_restore_fail_storage");
+	});
+
+	test("a failed merge engine draws the merge sentence — nothing was changed (BR-8)", () => {
+		expect(backupRefusalKey({ status: 422, code: "merge_apply_failed" })).toBe("settings_data_restore_fail_merge");
+	});
+
 	test("no answer, no code, unknown codes — and a 403, whose local gate is gone (RV-0) — fall back", () => {
 		expect(backupRefusalKey({ status: null, code: null })).toBe("settings_data_restore_fail_generic");
 		expect(backupRefusalKey({ status: 500, code: null })).toBe("settings_data_restore_fail_generic");
 		expect(backupRefusalKey({ status: 422, code: "invalid_staging_path" })).toBe("settings_data_restore_fail_generic");
-		expect(backupRefusalKey({ status: 422, code: "merge_apply_failed" })).toBe("settings_data_restore_fail_generic");
+		expect(backupRefusalKey({ status: 422, code: "unsupported_restore_mode" })).toBe("settings_data_restore_fail_generic");
 		expect(backupRefusalKey({ status: 403, code: null })).toBe("settings_data_restore_fail_generic");
 	});
 });

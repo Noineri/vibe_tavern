@@ -24,7 +24,11 @@
  * network error, a plain 503 and a 200 with the unchanged record keep
  * waiting, a 200 with a changed record, a 503 carrying `recovery` and a 500
  * reload once, unmount stops) and the recorded outcome notice the section
- * shows after the reload.
+ * shows after the reload. The RV-12 pins: the notice's counts and drift
+ * sentences (which accounting parts render, and what the user reads for one
+ * and several counts in EN and RU through the real bundled resources), the
+ * preview's file-only root labels and the WAL sidecar's interface words, and
+ * an already-staged refusal drawing its own sentence.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -36,6 +40,12 @@ const { render, fireEvent, waitFor, act } = await import("@testing-library/react
 const { DataSettingsSection, registerDataSettingsSection } = await import("./data-settings-section.js");
 const { SettingsModal } = await import("../../modals/SettingsModal.js");
 const { TooltipProvider } = await import("../../shared/Tooltip.js");
+const { LocaleProvider } = await import("../../../i18n/context.js");
+const { i18next, initI18n } = await import("../../../i18n/i18n.js");
+// Deterministic language base for the EN/RU sentence tests (`initI18n` is
+// once-only; a locale switch goes through `i18next.changeLanguage`, the
+// image-description-settings-section pattern).
+initI18n("en");
 const { useModalStore } = await import("../../../stores/modal-store.js");
 const { useBootstrapStore } = await import("../../../stores/api-actions/bootstrap-actions.js");
 const { wireUiSettings } = await import("../../../../test/wire-fixtures.js");
@@ -127,6 +137,36 @@ const ARCHIVES = [
     kind: "pre-restore",
   },
 ];
+
+/** The WAL sidecar's wire reason strings (RV-5a, `legacy-wal-reconcile.ts`'s
+ *  FOLDED/LOST constants) — the exact facts the preview's dropped list can
+ *  carry for a legacy zip of a running install. */
+const FOLDED_WAL_REASON = "live DB WAL sidecar — its committed frames were folded into the restored database";
+const LOST_WAL_REASON =
+  "live DB WAL sidecar — carried committed changes that could not be folded into the database; the restored install may be missing the last changes made before the backup";
+
+/** A preview carrying the RV-9 file-only roots in the merge analysis and the
+ *  RV-5a WAL sidecar report among the dropped entries. */
+const PREVIEW_FILES = {
+  vtVersion: "1.5.1",
+  createdAt: "2026-12-01T00:00:00.000Z",
+  entityCounts: { characters: 2 },
+  mergeAnalysis: {
+    characters: { new: 1, identical: 1, conflict: 0 },
+    themes: { new: 2, identical: 0, conflict: 1 },
+    "coauthor/skills": { new: 1, identical: 0, conflict: 0 },
+    "experience-copilot/skills": { new: 0, identical: 3, conflict: 0 },
+    "agent-script/skills": { new: 1, identical: 0, conflict: 0 },
+    "agent-sidechat/skills": { new: 0, identical: 0, conflict: 0 },
+  },
+  secretsIncluded: false,
+  tracesIncluded: true,
+  droppedEntries: [
+    { path: "vibe-tavern.db-wal", reason: FOLDED_WAL_REASON },
+    { path: "vibe-tavern.db-shm", reason: "live DB sidecar files" },
+  ],
+  directLocal: true,
+};
 
 const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 30_000, deferredChunkBytes: 500 };
 
@@ -344,6 +384,10 @@ afterAll(() => {
   cleanupSections();
   useModalStore.setState(initialStore, true);
   useBootstrapStore.setState(initialBootstrap, true);
+  // R13: the EN/RU sentence tests switch the shared i18next's language —
+  // restore the app default so no sibling file inherits the last mount's
+  // language.
+  void i18next.changeLanguage("en");
 });
 
 function cleanupSections() {
@@ -619,6 +663,93 @@ describe("restore flow", () => {
     fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
     expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
     expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
+  });
+
+  // RV-9 + RV-12: the merge analysis carries the file-only roots (themes and
+  // the four skill libraries) — the preview renders them under their label
+  // keys like every entity root, zero roots under no row at all.
+  test("the preview shows the file-only roots under their interface labels", async () => {
+    validateAnswer = PREVIEW_FILES;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    expect(view.getByText("settings_data_entity_themes")).toBeTruthy();
+    expect(view.getByText("settings_data_entity_coauthor_skills")).toBeTruthy();
+    expect(view.getByText("settings_data_entity_copilot_skills")).toBeTruthy();
+    expect(view.getByText("settings_data_entity_script_skills")).toBeTruthy();
+    // The all-zero root says nothing (nothing to show — the legend skips it).
+    expect(view.queryByText("settings_data_entity_sidechat_skills")).toBeNull();
+    // The theme conflict rides the one conflict legend with the entity roots.
+    expect(view.getByText("settings_data_merge_legend_conflict", { exact: false })).toBeTruthy();
+  });
+
+  // RV-5a + RV-12: the WAL sidecar's folded/lost reports are interface
+  // sentences now — the raw wire strings never render verbatim.
+  test("the preview words a folded legacy log, not the raw wire reason", async () => {
+    validateAnswer = PREVIEW_FILES;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    expect(view.getByText("settings_data_restore_wal_folded")).toBeTruthy();
+    expect(view.queryByText(FOLDED_WAL_REASON)).toBeNull();
+    // The sidecar's raw path is the sentence's job now; the ordinary
+    // dropped entry keeps its path line.
+    expect(view.queryByText("vibe-tavern.db-wal")).toBeNull();
+    expect(view.getByText("vibe-tavern.db-shm")).toBeTruthy();
+  });
+
+  test("the preview words a possibly-missing legacy log as the warning it is", async () => {
+    validateAnswer = {
+      ...PREVIEW_FILES,
+      droppedEntries: [{ path: "vibe-tavern.db-wal", reason: LOST_WAL_REASON }],
+    };
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    await view.findByText("settings_data_restore_preview_title_versioned");
+
+    expect(view.getByText("settings_data_restore_wal_lost")).toBeTruthy();
+    expect(view.queryByText(LOST_WAL_REASON)).toBeNull();
+    expect(view.queryByText("settings_data_restore_wal_folded")).toBeNull();
+  });
+
+  // RV-6 + RV-12: a staging refused because a completed staging awaits the
+  // restart draws ITS sentence, never the generic fallback.
+  test("an already-staged refusal draws its own sentence, never the generic one", async () => {
+    const originalRestore = fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url === "/api/backup/restore") {
+        return Response.json(
+          { error: { message: "A completed staging is holding the process for its exit grace.", details: { reason: "restore_already_staged" } } },
+          { status: 409 },
+        );
+      }
+      return originalRestore(input, init);
+    }, { preconnect: () => {} });
+    try {
+      const view = render(<DataSettingsSection />);
+      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [pickedFile()] } });
+      await view.findByText("settings_data_restore_preview_title_versioned");
+      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+
+      expect(await view.findByText("settings_data_restore_fail_already_staged")).toBeTruthy();
+      expect(view.queryByText("settings_data_restore_fail_generic")).toBeNull();
+    } finally {
+      globalThis.fetch = originalRestore;
+    }
   });
 
   test("the staged restart notice is non-dismissable in the settings modal", async () => {
@@ -1032,9 +1163,13 @@ describe("the restart wait and the recorded outcome", () => {
   });
 
   test("the Data section shows the outcome the restart recorded, with its detail line", async () => {
+    // The fixture's reason is the incomplete-recovery one (RV-12 gave it its
+    // own "did not finish" sentence); the boundary is unchanged: the failed
+    // outcome renders ITS sentence with the server's detail line under it.
     restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "recovery_incomplete", detail: "a data file was held by another program" };
     const view = render(<DataSettingsSection />);
-    expect(await view.findByText("settings_data_restore_outcome_failed")).toBeTruthy();
+    expect(await view.findByText("settings_data_restore_outcome_incomplete")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_failed")).toBeNull();
     // The server's own technical line rides under the sentence — the section's
     // refusal idiom (the mapped sentence, the technical line under it).
     expect(view.getByText("a data file was held by another program")).toBeTruthy();
@@ -1053,6 +1188,245 @@ describe("the restart wait and the recorded outcome", () => {
     expect(empty.queryByText("settings_data_restore_outcome_applied")).toBeNull();
     expect(empty.queryByText("settings_data_restore_outcome_failed")).toBeNull();
     expect(empty.queryByText("settings_data_restore_outcome_rolled_back")).toBeNull();
+  });
+});
+
+describe("the outcome notice's counts and drift (RV-12)", () => {
+  // RV-11's accounting rides an APPLIED merge outcome; RV-12 renders it in
+  // plain words. Raw-key mode asserts WHICH part sentences render — every
+  // zero part is omitted, every non-zero one present; the real EN/RU
+  // sentences with their numbers are pinned in the describe below.
+  const ACCOUNTING_SEVERAL = {
+    conflictPolicy: "keep-both",
+    applied: { inserted: 3, overwritten: 1, keptBoth: 2 },
+    skippedEntities: { chats: 1 },
+    skippedRows: { lorebook_entries: 2 },
+    skippedJsonDocuments: { "experience_visuals.payload": 2 },
+    promotedDependents: { characters: 1 },
+    restoredTraceRows: {},
+    lostDependentRows: { prompt_traces: 4 },
+    missingFileItems: [{ root: "themes", id: "sunset" }],
+    fileItems: { inserted: 1, overwritten: 0, keptBoth: 1, total: 2 },
+  };
+
+  /** One count everywhere it is measured — the singular side of the pins. */
+  const ACCOUNTING_ONE = {
+    conflictPolicy: "keep-current",
+    applied: { inserted: 1, overwritten: 0, keptBoth: 1 },
+    skippedEntities: {},
+    skippedRows: { lorebook_entries: 1 },
+    skippedJsonDocuments: {},
+    promotedDependents: {},
+    restoredTraceRows: {},
+    lostDependentRows: {},
+    missingFileItems: [],
+    fileItems: { inserted: 1, overwritten: 0, keptBoth: 0, total: 1 },
+  };
+
+  test("an applied merge renders every non-zero accounting part", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_applied")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_added")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_replaced")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_kept_both")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_files")).toBeTruthy();
+    // The skip groups sum into one sentence (entities + rows).
+    expect(view.getByText("settings_data_restore_outcome_counts_skipped")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_kept_as_is")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_not_carried")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_missing_files")).toBeTruthy();
+    // The swap-mechanics line belongs to records WITHOUT an accounting.
+    expect(view.queryByText("settings_data_restore_outcome_counts_swapped")).toBeNull();
+  });
+
+  test("an applied merge with single counts renders the same parts; zero parts render none", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_ONE };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_counts_added")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_kept_both")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_files")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_skipped")).toBeTruthy();
+    // Zero: nothing replaced, nothing carried verbatim, nothing lost, no
+    // missing file references.
+    expect(view.queryByText("settings_data_restore_outcome_counts_replaced")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_counts_kept_as_is")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_counts_not_carried")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_counts_missing_files")).toBeNull();
+  });
+
+  test("an old applied record without an accounting shows the swap count only", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "replace", appliedCount: 4 };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_applied")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_swapped")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_counts_added")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_counts_files")).toBeNull();
+  });
+
+  test("rolled-back and failed records render no counts — their restores put nothing in place", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "rolled-back", reason: "swap_failed", appliedCount: 0 };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_rolled_back")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_counts_swapped")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_counts_added")).toBeNull();
+
+    view.unmount();
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "swap_failed", appliedCount: 0 };
+    const failed = render(<DataSettingsSection />);
+    expect(await failed.findByText("settings_data_restore_outcome_failed")).toBeTruthy();
+    expect(failed.queryByText("settings_data_restore_outcome_counts_swapped")).toBeNull();
+    expect(failed.queryByText("settings_data_restore_outcome_counts_added")).toBeNull();
+  });
+
+  test("the record's drift reasons render their sentences beside the counts", async () => {
+    restoreStatusAnswer = {
+      ...RESTORE_OUTCOME,
+      mode: "merge",
+      mergeAccounting: { ...ACCOUNTING_SEVERAL, previewDrift: ["library_changed_during_staging", "library_changed_after_copy"] },
+    };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_drift_during_staging")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_drift_after_copy")).toBeTruthy();
+    // The drift alone must not lose the counts.
+    expect(view.getByText("settings_data_restore_outcome_counts_added")).toBeTruthy();
+  });
+
+  test("a replace (or rolled-back) record with the changed-after-copy fact says so", async () => {
+    // The applied replace shows its swap count beside the drift sentence; a
+    // rolled-back record — nothing put in place — shows the drift alone.
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, libraryChangedAfterCopy: true as const };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_applied")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_drift_after_copy")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_outcome_counts_swapped")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_counts_added")).toBeNull();
+
+    view.unmount();
+    restoreStatusAnswer = {
+      ...RESTORE_OUTCOME,
+      status: "rolled-back",
+      reason: "swap_failed",
+      appliedCount: 0,
+      libraryChangedAfterCopy: true as const,
+    };
+    const rolled = render(<DataSettingsSection />);
+    expect(await rolled.findByText("settings_data_restore_outcome_rolled_back")).toBeTruthy();
+    expect(rolled.getByText("settings_data_restore_outcome_drift_after_copy")).toBeTruthy();
+    expect(rolled.queryByText("settings_data_restore_outcome_counts_swapped")).toBeNull();
+    expect(rolled.queryByText("settings_data_restore_outcome_counts_added")).toBeNull();
+  });
+
+  test("a failed restore with recovery_incomplete shows the incomplete sentence", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "recovery_incomplete", detail: null };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_incomplete")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_failed")).toBeNull();
+    // A failed restore for any other reason keeps the failed sentence.
+    view.unmount();
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "swap_failed", detail: null };
+    const other = render(<DataSettingsSection />);
+    expect(await other.findByText("settings_data_restore_outcome_failed")).toBeTruthy();
+    expect(other.queryByText("settings_data_restore_outcome_incomplete")).toBeNull();
+  });
+});
+
+describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
+  // The plural sentences with their true numbers, resolved through the REAL
+  // bundled resources — the raw-key tests above pin which parts render, these
+  // pin what the user actually reads for one and several counts, in both
+  // locales (R13: the file restores the i18n state in afterAll).
+  const ACCOUNTING_SEVERAL = {
+    conflictPolicy: "keep-both",
+    applied: { inserted: 3, overwritten: 1, keptBoth: 2 },
+    skippedEntities: { chats: 1 },
+    skippedRows: { lorebook_entries: 2 },
+    skippedJsonDocuments: {},
+    promotedDependents: {},
+    restoredTraceRows: {},
+    lostDependentRows: { prompt_traces: 4 },
+    missingFileItems: [{ root: "themes", id: "sunset" }],
+    fileItems: { inserted: 1, overwritten: 0, keptBoth: 1, total: 2 },
+  };
+
+  const ACCOUNTING_ONE = {
+    conflictPolicy: "keep-current",
+    applied: { inserted: 1, overwritten: 0, keptBoth: 1 },
+    skippedEntities: {},
+    skippedRows: {},
+    skippedJsonDocuments: {},
+    promotedDependents: {},
+    restoredTraceRows: {},
+    lostDependentRows: {},
+    missingFileItems: [],
+    fileItems: { inserted: 0, overwritten: 0, keptBoth: 0, total: 0 },
+  };
+
+  /** The shared i18next's language for the render (the once-only initI18n is
+   *  already done at module scope; a switch goes through changeLanguage). */
+  async function setLocale(locale: "en" | "ru"): Promise<void> {
+    await act(async () => {
+      await i18next.changeLanguage(locale);
+    });
+  }
+
+  test("EN renders the applied merge's counts for one and several", async () => {
+    await setLocale("en");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
+    const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await view.findByText("The restore was applied — Vibe Tavern started with the restored data.")).toBeTruthy();
+    expect(view.getByText("Added 3 from the backup.")).toBeTruthy();
+    expect(view.getByText("Replaced 1 with the backup's version.")).toBeTruthy();
+    expect(view.getByText("Kept both copies for 2.")).toBeTruthy();
+    expect(view.getByText("Themes and skills applied: 2.")).toBeTruthy();
+    expect(view.getByText("Skipped (could not be merged in): 3.")).toBeTruthy();
+    expect(view.getByText("Removed with the replaced data and not in the backup: 4.")).toBeTruthy();
+    expect(view.getByText("References to files missing from both copies: 1.")).toBeTruthy();
+
+    view.unmount();
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_ONE };
+    const one = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await one.findByText("Added 1 from the backup.")).toBeTruthy();
+    expect(one.getByText("Kept both copies for 1.")).toBeTruthy();
+    expect(one.queryByText("Replaced 1 with the backup's version.")).toBeNull();
+    // The file-only roots carried nothing — no file line.
+    expect(one.queryByText("Themes and skills applied: 1.")).toBeNull();
+  });
+
+  test("RU renders the applied merge's counts for one and several", async () => {
+    await setLocale("ru");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
+    const view = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await view.findByText("Восстановление применено — Vibe Tavern запустилась с восстановленными данными.")).toBeTruthy();
+    expect(view.getByText("Добавлено из копии: 3.")).toBeTruthy();
+    expect(view.getByText("Заменено версией из копии: 1.")).toBeTruthy();
+    expect(view.getByText("Сохранены обе версии: 2.")).toBeTruthy();
+    expect(view.getByText("Тем и навыков перенесено: 2.")).toBeTruthy();
+    expect(view.getByText("Пропущено (не удалось объединить): 3.")).toBeTruthy();
+    expect(view.getByText("Удалено вместе с заменённым, а в копии этого нет: 4.")).toBeTruthy();
+    expect(view.getByText("Ссылок на файлы, которых нет ни в одной копии: 1.")).toBeTruthy();
+
+    view.unmount();
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_ONE };
+    const one = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await one.findByText("Добавлено из копии: 1.")).toBeTruthy();
+    expect(one.getByText("Сохранены обе версии: 1.")).toBeTruthy();
+    expect(one.queryByText("Заменено версией из копии: 1.")).toBeNull();
+  });
+
+  test("rolled-back and failed say their sentences without any numbers, EN and RU", async () => {
+    await setLocale("en");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "rolled-back", reason: "swap_failed", appliedCount: 0 };
+    const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await view.findByText("The restore did not go through — your data was not touched.")).toBeTruthy();
+    expect(view.queryByText("Added 3 from the backup.")).toBeNull();
+    view.unmount();
+
+    await setLocale("ru");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "recovery_incomplete", appliedCount: 0 };
+    const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await ru.findByText("Восстановление не завершилось — при следующем запуске Vibe Tavern завершит его или отменит.")).toBeTruthy();
+    expect(ru.queryByText("Добавлено из копии: 3.")).toBeNull();
   });
 });
 

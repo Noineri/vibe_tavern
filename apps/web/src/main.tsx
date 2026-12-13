@@ -12,6 +12,7 @@ import { registerModelCatalogSettingsBlock } from "./components/settings/model-c
 import { registerImageDescriptionSettingsSection } from "./components/settings/image-description-settings-section.js";
 import { registerAboutSettingsSection } from "./components/settings/about-settings-section.js";
 import { registerDataSettingsSection } from "./components/settings/backup-restore/data-settings-section.js";
+import { consumeRestoreReturnToData } from "./components/settings/backup-restore/restore-return-mark.js";
 import { registerSoundAlertsSection } from "./components/settings/sound-alerts-section.js";
 import { ThemeTuner } from "./components/dev/ThemeTuner.js";
 import { VibeMdThemePreview } from "./components/build/editors/VibeMdThemePreview.js";
@@ -62,6 +63,13 @@ registerNetworkSettingsSection();
 registerModelCatalogSettingsBlock();
 registerImageDescriptionSettingsSection();
 registerAboutSettingsSection();
+
+// RV-12: a tab that staged a restore marks itself (sessionStorage); consume
+// the mark here, before React mounts, so the reload that follows the
+// restart opens the settings window directly on Data — where the recorded
+// outcome notice stands. Consumed once: a later reload without a staging
+// opens nothing.
+consumeRestoreReturnToData();
 
 /**
  * Top-level router. The app has no real router (single-page), but dev surfaces

@@ -21,19 +21,31 @@
  *
  * On mount the section also reads the recorded restore outcome
  * (`GET /api/backup/restore/status`) and shows it as one notice — applied,
- * rolled back or failed, with the server's technical line under it: what
- * the restart wrote, after the reload brought the user back here.
+ * rolled back or failed, in plain words with the restart's true numbers
+ * (RV-12): an applied merge renders the accounting RV-11 records (added /
+ * replaced / kept both, the themes and skills, the skips and the losses),
+ * a failed restore that recovery could not finish says the next start will
+ * finish or undo it, and any record carrying the changed-after-copy fact
+ * (RV-6) or drift reasons says the result may differ from the preview. The
+ * server's technical line rides under the sentence as before.
+ *
+ * The staged notice also marks this tab for the return: the boot consume
+ * (`restore-return-mark.ts`, called from main.tsx) reopens this section
+ * after the reload, so the outcome is seen without reopening Settings (the
+ * supervisor's S-4).
  *
  * Nothing here is a store: the section's state is component state,
  * and every fetch goes through the API seam (`api/backup-api.ts`).
  */
 import { useEffect, useState } from "react";
 import { useT } from "../../../i18n/context.js";
-import type { BackupRestoreStatus } from "@vibe-tavern/api";
+import type { TFunc } from "../../../i18n/context.js";
+import type { BackupRestoreStatus, MergeAccounting, MergePreviewDriftReason } from "@vibe-tavern/api";
 import { registerSettingsSection, SETTINGS_SECTION } from "../../../lib/settings-section-registry.js";
 import { Icons } from "../../shared/icons.js";
 import { useSettingsSectionLeaveGuard } from "../settings-section-lifecycle.js";
 import { askServerHealth, fetchRestoreStatus, restoreRecordChanged } from "../../../api/backup-api.js";
+import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
@@ -46,12 +58,62 @@ import { DataBlock } from "./section-chrome.js";
  *  `services/api/src/server/loading-placeholder.ts`. */
 const RESTART_POLL_INTERVAL_MS = 1_000;
 
-/** One sentence per recorded outcome status — the notice's title key. */
+/** One sentence per recorded outcome status — the notice's title key. A
+ *  failed restore whose recovery is incomplete (the rollback left pieces in
+ *  place, the next start resumes) gets its own "did not finish" title (RV-12:
+ *  the incomplete result is named, never shown as an ordinary failure). */
 const OUTCOME_TITLE_KEYS = {
   applied: "settings_data_restore_outcome_applied",
   "rolled-back": "settings_data_restore_outcome_rolled_back",
   failed: "settings_data_restore_outcome_failed",
 } as const;
+
+const INCOMPLETE_TITLE_KEY = "settings_data_restore_outcome_incomplete";
+
+/** The drift reasons' sentence keys — the wire's stable codes (RV-11's
+ *  `MERGE_PREVIEW_DRIFT_REASONS`), mapped like the refusal codes. */
+const DRIFT_REASON_KEYS: Readonly<Record<MergePreviewDriftReason, Parameters<TFunc>[0]>> = {
+  library_changed_during_staging: "settings_data_restore_outcome_drift_during_staging",
+  library_changed_after_copy: "settings_data_restore_outcome_drift_after_copy",
+};
+
+/** Sum of one per-table count record (units: the record's own — the notice's
+ *  sentence names no table, the numbers stay the accounting's sums). */
+function sumCounts(record: Readonly<Record<string, number>>): number {
+  return Object.values(record).reduce((sum, count) => sum + count, 0);
+}
+
+/** One plain-words count line of the applied notice, in render order. */
+interface OutcomeCountPart {
+  readonly key: Parameters<TFunc>[0];
+  readonly count: number;
+}
+
+/**
+ * The applied merge's count lines from the ONE accounting (RV-11) — every
+ * group only when non-zero, so an all-applied merge says exactly what it did
+ * and nothing else. The three policy branches first, then the file-only
+ * content, then the incomplete parts: the skips (entities + rows — pieces of
+ * the backup that could not get in), the JSON documents carried verbatim,
+ * the replaced data's rows that had no substitute, and the file references
+ * that resolve nowhere.
+ */
+function outcomeCountParts(accounting: MergeAccounting): OutcomeCountPart[] {
+  const parts: OutcomeCountPart[] = [
+    { key: "settings_data_restore_outcome_counts_added", count: accounting.applied.inserted },
+    { key: "settings_data_restore_outcome_counts_replaced", count: accounting.applied.overwritten },
+    { key: "settings_data_restore_outcome_counts_kept_both", count: accounting.applied.keptBoth },
+    { key: "settings_data_restore_outcome_counts_files", count: accounting.fileItems.total },
+    {
+      key: "settings_data_restore_outcome_counts_skipped",
+      count: sumCounts(accounting.skippedEntities) + sumCounts(accounting.skippedRows),
+    },
+    { key: "settings_data_restore_outcome_counts_kept_as_is", count: sumCounts(accounting.skippedJsonDocuments) },
+    { key: "settings_data_restore_outcome_counts_not_carried", count: sumCounts(accounting.lostDependentRows) },
+    { key: "settings_data_restore_outcome_counts_missing_files", count: accounting.missingFileItems.length },
+  ];
+  return parts.filter((part) => part.count > 0);
+}
 
 export function DataSettingsSection() {
   const { t } = useT();
@@ -74,6 +136,14 @@ export function DataSettingsSection() {
       cancelled = true;
     };
   }, []);
+
+  // The return mark (RV-12, the supervisor's S-4): while the staged notice is
+  // up, this tab is marked so the boot consume reopens THIS section after the
+  // reload — the outcome is seen without reopening Settings. Both staging
+  // paths funnel through the one notice flag, so one effect marks for both.
+  useEffect(() => {
+    if (restoreStaged) markRestoreReturn();
+  }, [restoreStaged]);
 
   // The restart wait (RV-0b): while the staged notice is up, ask /health
   // every second — the loading placeholder's rules plus the one distinction
@@ -179,22 +249,60 @@ export function DataSettingsSection() {
 /**
  * The recorded outcome as one notice — the staged notice's own markup, at
  * the top of the section: a check for an applied swap, the alert for a
- * rolled-back or failed one, and the server's technical line (the record's
- * `detail`, else its stable `reason`) under the sentence — the section's
- * refusal idiom. Counts and per-row skips are RV-12's; this notice carries
- * none.
+ * rolled-back or failed one. The title names the outcome (an incomplete
+ * recovery gets its own "did not finish" sentence); an APPLIED record
+ * renders the restart's true numbers under it — an applied merge's
+ * accounting parts (RV-11), else the swap's journaled item count — and any
+ * record that may differ from the preview (RV-11's drift reasons, RV-6's
+ * changed-after-copy fact) says so in its own sentence. The server's
+ * technical line (the record's `detail`, else its stable `reason`) rides
+ * under everything — the section's refusal idiom.
  */
 function RestoreOutcomeNotice({ outcome }: { outcome: NonNullable<BackupRestoreStatus> }) {
   const { t } = useT();
   const applied = outcome.status === "applied";
+  const incomplete = outcome.status === "failed" && outcome.reason === "recovery_incomplete";
   const technical = outcome.detail ?? outcome.reason;
+  // The merge accounting rides applied outcomes only (RV-11) — a
+  // rolled-back or failed restore put nothing in place, so its numbers are
+  // the swap's alone (the journaled item count, when any).
+  const swappedPart: OutcomeCountPart | null =
+    outcome.mergeAccounting === undefined && applied && outcome.appliedCount > 0
+      ? { key: "settings_data_restore_outcome_counts_swapped", count: outcome.appliedCount }
+      : null;
+  const countParts: OutcomeCountPart[] =
+    outcome.mergeAccounting !== undefined
+      ? outcomeCountParts(outcome.mergeAccounting)
+      : swappedPart !== null
+        ? [swappedPart]
+        : [];
+  // The drift sentences: the accounting's reasons, plus RV-6's top-level
+  // changed-after-copy fact (replace records carry it without an
+  // accounting) — one copy of each, present codes first.
+  const driftReasons: MergePreviewDriftReason[] = [
+    ...(outcome.mergeAccounting?.previewDrift ?? []),
+    ...(outcome.libraryChangedAfterCopy === true ? ["library_changed_after_copy" as const] : []),
+  ];
+  const driftKeys = [...new Set(driftReasons)].map((reason) => DRIFT_REASON_KEYS[reason]);
   return (
     <div className="flex items-start gap-2.5 rounded-md bg-s2 px-3 py-2.5">
       <span aria-hidden="true" className={`mt-0.5 ${applied ? "text-accent-t" : "text-t2"}`}>
         {applied ? <Icons.Check /> : <Icons.alert />}
       </span>
       <div className="min-w-0">
-        <div className="text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">{t(OUTCOME_TITLE_KEYS[outcome.status])}</div>
+        <div className="text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
+          {t(incomplete ? INCOMPLETE_TITLE_KEY : OUTCOME_TITLE_KEYS[outcome.status])}
+        </div>
+        {countParts.map((part) => (
+          <div key={part.key} className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
+            {t(part.key, { count: part.count })}
+          </div>
+        ))}
+        {driftKeys.map((key) => (
+          <div key={key} className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">
+            {t(key)}
+          </div>
+        ))}
         {technical !== null && (
           <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-3px)] text-t3">{technical}</div>
         )}

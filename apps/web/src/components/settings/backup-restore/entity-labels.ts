@@ -5,6 +5,11 @@
  * keys through this table; a root missing here renders no row (and a new
  * server root is a one-line addition), never a hand-made label. Static
  * literals only — never a built key (i18n extraction).
+ *
+ * Since RV-9 the merge analysis also carries the FILE-ONLY content roots
+ * (`merge-file-plan.ts`'s MERGE_FILE_ROOTS — the user themes and the four
+ * skill libraries, keys are data-dir paths, not tables); since RV-12 they
+ * have labels here like every other root.
  */
 export const BACKUP_ENTITY_LABEL_KEYS = {
   characters: "settings_data_entity_characters",
@@ -36,6 +41,13 @@ export const BACKUP_ENTITY_LABEL_KEYS = {
   agent_plans: "settings_data_entity_agent_plans",
   agent_review_rounds: "settings_data_entity_agent_review_rounds",
   prompt_traces: "settings_data_entity_prompt_traces",
+  // The file-only content roots (RV-9, MERGE_FILE_ROOTS) — keys are the
+  // roots' data-dir paths, exactly what the analysis carries on the wire.
+  themes: "settings_data_entity_themes",
+  "coauthor/skills": "settings_data_entity_coauthor_skills",
+  "experience-copilot/skills": "settings_data_entity_copilot_skills",
+  "agent-script/skills": "settings_data_entity_script_skills",
+  "agent-sidechat/skills": "settings_data_entity_sidechat_skills",
 } as const;
 
 export type BackupEntityRoot = keyof typeof BACKUP_ENTITY_LABEL_KEYS;
