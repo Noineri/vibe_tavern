@@ -192,6 +192,7 @@
   "settings_data_usage_datadir": "Папка данных",
   "settings_data_usage_caches": "Кэши моделей",
   "settings_data_usage_caches_hint": "Скачиваются заново по мере надобности — в бэкапы не входят.",
+  "settings_data_usage_unreadable": "Папки, которые не удалось прочитать, в подсчёт не вошли: {names}.",
   "settings_data_create_block": "Создать бэкап",
   "settings_data_create_include_keys": "Включить API-ключи",
   "settings_data_create_include_keys_hint": "Файл будет хранить API-ключи всех ваших провайдеров в открытом виде. Держите его в надёжном месте.",

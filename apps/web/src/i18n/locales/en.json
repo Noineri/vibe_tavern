@@ -190,6 +190,7 @@
   "settings_data_usage_datadir": "Data folder",
   "settings_data_usage_caches": "Model caches",
   "settings_data_usage_caches_hint": "Re-downloadable — they are never included in backups.",
+  "settings_data_usage_unreadable": "Folders that could not be read are not counted: {names}.",
   "settings_data_create_block": "Create a backup",
   "settings_data_create_include_keys": "Include API keys",
   "settings_data_create_include_keys_hint": "The file will hold the API keys of all your providers in plain text. Keep it in a safe place.",

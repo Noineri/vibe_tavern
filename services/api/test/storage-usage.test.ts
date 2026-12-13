@@ -1,10 +1,11 @@
 import { describe, test, expect, beforeAll } from "bun:test";
-import { mkdir, mkdtemp, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir as fsReaddir, stat, stat as fsStat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createStoreContainer, readDbstatTableSizes, tableHasRows, type AppDb, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, openedDatabases, readDbstatTableSizes, tableHasRows, type AppDb, type StoreContainer } from "@vibe-tavern/db";
 import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
-import { computeStorageUsage, type StorageUsageReport } from "../src/domain/storage/storage-usage.js";
+import { computeStorageUsage, type ReadDataDirEntries, type StatPathBytes, type StorageUsageReport } from "../src/domain/storage/storage-usage.js";
+import { DomainError, isDomainError } from "../src/shared/errors.js";
 
 /**
  * BR-9 (DATA_BACKUP_RESTORE_PLAN wave 6) — the storage usage report's domain
@@ -252,5 +253,125 @@ describe("computeStorageUsage — data-dir folders and caches", () => {
     expect(names).toEqual([...names].sort());
     const cacheNames = report.dataDir.excludedCaches.map((cache) => cache.name);
     expect(cacheNames).toEqual([...cacheNames].sort());
+  });
+});
+
+// ─── The partial report (OF-3, owner decision 2026-12-13) ────────────────────
+//
+// One folder of the data dir that cannot be read, or that vanishes while the
+// walk holds its listing, no longer loses the whole report: it is named in
+// `unreadableFolders`, its unknown bytes enter no bar, and everything else —
+// the rest of the walk AND the database section — answers. Only the database
+// that cannot be measured is a refusal (the report has no answer without its
+// core section), and it is a NAMED one, never an unnamed 500.
+
+/** A readdir double that fails exactly the named path with the named system
+ *  code and delegates every other path to the real probe — the fault seam a
+ *  denied or vanishing folder needs, without touching a real volume's
+ *  permissions (which Windows cannot grant a test deterministically). */
+function readdirFaultingAt(faultPath: string, code: string): ReadDataDirEntries {
+  return async (path) => {
+    if (path === faultPath) {
+      const error = new Error(`${code}: faulted scandir '${path}'`) as NodeJS.ErrnoException;
+      error.code = code;
+      throw error;
+    }
+    return fsReaddir(path, { withFileTypes: true });
+  };
+}
+
+/** A stat double failing exactly the named path with the named system code. */
+function statFaultingAt(faultPath: string, code: string): StatPathBytes {
+  return async (path) => {
+    if (path === faultPath) {
+      const error = new Error(`${code}: faulted stat '${path}'`) as NodeJS.ErrnoException;
+      error.code = code;
+      throw error;
+    }
+    return fsStat(path);
+  };
+}
+
+describe("computeStorageUsage — the partial report (OF-3)", () => {
+  test("a top-level folder that cannot be read is named; the rest of the walk and the database section answer", async () => {
+    // The same report without the fault pins what "intact" means.
+    const complete = await computeStorageUsage({ db: stores.db, dbPath, dataDir });
+    const report = await computeStorageUsage({
+      db: stores.db,
+      dbPath,
+      dataDir,
+      readdir: readdirFaultingAt(join(dataDir, "characters"), "EACCES"),
+    });
+    expect(report.dataDir.unreadableFolders).toEqual(["characters"]);
+    // Its unknown bytes enter no bar...
+    const byName = new Map(report.dataDir.folders.map((folder) => [folder.name, folder.sizeBytes]));
+    expect(byName.has("characters")).toBe(false);
+    // ...the rest of the walk continues...
+    expect(byName.get("backups")).toBe(300);
+    expect(byName.get("logs")).toBe(200);
+    expect(report.dataDir.excludedCaches.map((cache) => cache.name)).toEqual(["kokoro-model-cache", "whisper-model-cache"]);
+    // ...and the database section stays exactly what a complete walk reads.
+    expect(report.database.groups).toEqual(complete.database.groups);
+    expect(report.database.fileSizeBytes).toBe(complete.database.fileSizeBytes);
+  });
+
+  test("a folder that vanishes mid-walk is named, never a lost report", async () => {
+    // The vanish sits INSIDE the tree the walk is already descending —
+    // characters/ is readable, char_1/ is gone by the time the walk reaches
+    // it — exactly what a real deletion during the walk produces.
+    const report = await computeStorageUsage({
+      db: stores.db,
+      dbPath,
+      dataDir,
+      readdir: readdirFaultingAt(join(dataDir, "characters", "char_1"), "ENOENT"),
+    });
+    expect(report.dataDir.unreadableFolders).toEqual(["characters"]);
+    expect(report.dataDir.folders.map((folder) => folder.name)).toEqual(["backups", "logs"]);
+    expect(report.database.fileSizeBytes).toBeGreaterThan(0);
+  });
+
+  test("a vanished FILE still contributes 0 and names nothing — the snapshot rule stays", async () => {
+    const report = await computeStorageUsage({
+      db: stores.db,
+      dbPath,
+      dataDir,
+      stat: statFaultingAt(join(dataDir, "logs", "server.log"), "ENOENT"),
+    });
+    expect(report.dataDir.unreadableFolders).toEqual([]);
+    const byName = new Map(report.dataDir.folders.map((folder) => [folder.name, folder.sizeBytes]));
+    expect(byName.get("logs")).toBe(0);
+  });
+
+  test("an unreadable CACHE folder is named unreadable, never listed with false bytes", async () => {
+    const report = await computeStorageUsage({
+      db: stores.db,
+      dbPath,
+      dataDir,
+      readdir: readdirFaultingAt(join(dataDir, "kokoro-model-cache"), "EACCES"),
+    });
+    expect(report.dataDir.unreadableFolders).toEqual(["kokoro-model-cache"]);
+    expect(report.dataDir.excludedCaches.map((cache) => cache.name)).toEqual(["whisper-model-cache"]);
+    expect(report.dataDir.folders.map((folder) => folder.name)).toEqual(["backups", "characters", "logs"]);
+  });
+
+  test("a database that cannot be measured is a named Storage refusal, never an unnamed throw", async () => {
+    const probeDir = await mkdtemp(join(tmpdir(), "vt-storage-usage-db-"));
+    const probe = await createStoreContainer(join(probeDir, "probe.db"), probeDir);
+    // Close ONLY the probe's raw handle (and deregister it — the suite's
+    // sweep must never meet a closed handle): a closed store cannot answer
+    // tableHasRows or dbstat, which is exactly "the database cannot be
+    // measured".
+    probe.db.$client.close();
+    openedDatabases.delete(probe.db.$client);
+    let caught: unknown = null;
+    try {
+      await computeStorageUsage({ db: probe.db, dbPath: join(probeDir, "probe.db"), dataDir });
+    } catch (error) {
+      caught = error;
+    }
+    if (!isDomainError(caught)) throw new Error(`expected a named DomainError, got ${String(caught)}`);
+    expect(caught.kind).toBe("Storage");
+    expect(caught.details?.["reason"]).toBe("storage_failure");
+    expect(typeof caught.details?.["cause"]).toBe("string");
   });
 });

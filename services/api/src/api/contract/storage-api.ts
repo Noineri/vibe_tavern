@@ -31,7 +31,11 @@ export interface StorageRuntimeApi {
 	/** The install's storage: the database's page bytes grouped
 	 *  chats/traces/other through `dbstat`, the data dir's folders recursively
 	 *  sized (`backups/` like every other folder), and the re-downloadable
-	 *  model caches listed separately with the exclusion list's reasons. */
+	 *  model caches listed separately with the exclusion list's reasons.
+	 *  ONE folder that cannot be read answers a PARTIAL report naming it in
+	 *  `unreadableFolders`, with the database section intact (OF-3); only a
+	 *  database that cannot be measured refuses the whole report — by name,
+	 *  the `Storage` kind with the stable reason `storage_failure`. */
 	readStorageUsage: () => Promise<StorageUsageReport>;
 	/**
 	 * The dry run: resolve the retention scope ("all" / "olderThan" with

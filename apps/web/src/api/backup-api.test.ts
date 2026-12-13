@@ -707,7 +707,7 @@ describe("storage usage + trace cleanup", () => {
 	it("fetches the usage report and the preview, and POSTs the run bound to the preview's token", async () => {
 		const usage = {
 			database: { fileSizeBytes: 10, groups: { chats: 1, traces: 2, other: 3 } },
-			dataDir: { folders: [], excludedCaches: [] },
+			dataDir: { folders: [], excludedCaches: [], unreadableFolders: [] },
 		};
 		const preview = { scope: "all" as const, traceCount: 3, estimatedFreeableBytes: 30, deferredChunkBytes: 0, previewToken: "tok-1" };
 		const result = { ...preview, deletedTraceCount: 3, compaction: { status: "vacuumed" as const } };

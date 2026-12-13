@@ -1,7 +1,7 @@
 import type { StoreContainer } from "@vibe-tavern/db";
 import type { StorageTraceCleanupRunRequest, StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
 import type { StorageRuntimeApi, StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "../contract/storage-api.js";
-import { computeStorageUsage } from "../../domain/storage/storage-usage.js";
+import { computeStorageUsage, type StorageUsageFs } from "../../domain/storage/storage-usage.js";
 import { previewTraceCleanup, runTraceCleanup } from "../../domain/storage/trace-cleanup.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 
@@ -15,16 +15,19 @@ import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-
  * so the usage report stats (and skips) the SAME database file the server
  * runs on, and the trace cleanup's VACUUM compacts that same connection
  * through the stores seam. The adapter raises no errors of its own: the
- * domain modules' failures propagate to the shared error mapping unchanged.
+ * domain modules' failures propagate to the shared error mapping unchanged
+ * (a database that cannot be measured is the domain's named Storage
+ * refusal, OF-3). `usageFs` is the usage walk's probe seam, production
+ * always omits it — the domain module defaults to node:fs/promises.
  */
 export class StorageAdapter implements StorageRuntimeApi {
   constructor(
-    private readonly deps: { stores: StoreContainer; dataDir: string },
+    private readonly deps: { stores: StoreContainer; dataDir: string; usageFs?: StorageUsageFs },
   ) {}
 
   readStorageUsage = async (): Promise<StorageUsageReport> => {
     const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
-    return await computeStorageUsage({ db: this.deps.stores.db, dbPath, dataDir: this.deps.dataDir });
+    return await computeStorageUsage({ db: this.deps.stores.db, dbPath, dataDir: this.deps.dataDir, ...this.deps.usageFs });
   };
 
   previewTraceCleanup = async (input: StorageTraceCleanupScope): Promise<TraceCleanupPreview> => {

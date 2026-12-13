@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir as fsReaddir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
+import { createStoreContainer, openedDatabases, type StoreContainer } from "@vibe-tavern/db";
 import { StorageAdapter } from "../src/api/adapters/storage-adapter.js";
 import { createStorageRoutes } from "../src/api/routes/storage.js";
+import type { ReadDataDirEntries } from "../src/domain/storage/storage-usage.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
 /**
@@ -63,6 +64,21 @@ const DAY_MS = 86_400_000;
 const daysSinceOldTrace = (): number =>
   Math.max(1, Math.ceil((Date.now() - Date.parse("2025-01-01T00:00:00.000Z")) / DAY_MS) - 30);
 
+/** The storage app over ONE adapter — the shared error mapping (a named
+ *  DomainError keeps its kind's status; anything else stays the unnamed 500),
+ *  exactly what the real server's app factory does. The OF-3 tests build
+ *  their faulted adapters through this same builder. */
+function buildApp(adapter: StorageAdapter): Hono {
+  return new Hono()
+    .onError((error, c) => {
+      if (isDomainError(error)) {
+        return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+      }
+      return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+    })
+    .route("/", createStorageRoutes(adapter));
+}
+
 beforeAll(async () => {
   dataRoot = await mkdtemp(join(tmpdir(), "vt-storage-api-"));
   dataDir = join(dataRoot, "data");
@@ -75,15 +91,7 @@ beforeAll(async () => {
   await mkdir(join(dataDir, "kokoro-model-cache"), { recursive: true });
   await writeFile(join(dataDir, "kokoro-model-cache", "model.bin"), "k".repeat(256));
 
-  const adapter = new StorageAdapter({ stores, dataDir });
-  app = new Hono()
-    .onError((error, c) => {
-      if (isDomainError(error)) {
-        return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
-      }
-      return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
-    })
-    .route("/", createStorageRoutes(adapter));
+  app = buildApp(new StorageAdapter({ stores, dataDir }));
 });
 
 afterAll(async () => {
@@ -120,6 +128,70 @@ describe("GET /api/storage/usage", () => {
     expect(caches).toEqual(["kokoro-model-cache"]);
     expect(body.dataDir.excludedCaches[0]?.reason).toContain("re-downloadable");
     expect(body.dataDir.excludedCaches[0]?.sizeBytes).toBe(256);
+  });
+});
+
+// ─── The partial report (OF-3, owner decision 2026-12-13) ────────────────────
+//
+// One unreadable folder answers a PARTIAL report naming it (200, no-store),
+// with the database section intact — never an unnamed 500. Only a database
+// that cannot be measured refuses the whole report, and it refuses BY NAME:
+// the shared mapping's Storage status (507) with the stable reason.
+
+/** A readdir double failing exactly `faultPath` with the named system code —
+ *  the fault a denied or vanishing folder needs; Windows cannot grant a test
+ *  a real denied directory deterministically. */
+function readdirFaultingAt(faultPath: string, code: string): ReadDataDirEntries {
+  return async (path) => {
+    if (path === faultPath) {
+      const error = new Error(`${code}: faulted scandir '${path}'`) as NodeJS.ErrnoException;
+      error.code = code;
+      throw error;
+    }
+    return fsReaddir(path, { withFileTypes: true });
+  };
+}
+
+describe("GET /api/storage/usage — the partial report (OF-3)", () => {
+  it("answers 200 naming the unreadable folder, with the database section intact — never an unnamed 500", async () => {
+    const faulted = buildApp(
+      new StorageAdapter({
+        stores,
+        dataDir,
+        usageFs: { readdir: readdirFaultingAt(join(dataDir, "kokoro-model-cache"), "EACCES") },
+      }),
+    );
+    const res = await faulted.request("/api/storage/usage");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const body = (await res.json()) as {
+      database: { fileSizeBytes: number; groups: { chats: number; traces: number; other: number } };
+      dataDir: { folders: { name: string; sizeBytes: number }[]; excludedCaches: { name: string; reason: string; sizeBytes: number }[]; unreadableFolders: string[] };
+    };
+    expect(body.dataDir.unreadableFolders).toEqual(["kokoro-model-cache"]);
+    // The faulted cache is in NEITHER list with numbers; the rest answers.
+    expect(body.dataDir.folders.find((folder) => folder.name === "kokoro-model-cache")).toBeUndefined();
+    expect(body.dataDir.excludedCaches.map((cache) => cache.name)).toEqual([]);
+    expect(body.dataDir.folders.find((folder) => folder.name === "backups")?.sizeBytes).toBe(128);
+    // The database section stays — a folder fault never loses it.
+    expect(body.database.fileSizeBytes).toBeGreaterThan(0);
+    expect(body.database.groups.other).toBeGreaterThan(0);
+  });
+
+  it("answers the named Storage refusal (507) when the database cannot be measured — never an unnamed 500", async () => {
+    const probeDir = await mkdtemp(join(tmpdir(), "vt-storage-api-db-"));
+    const probe = await createStoreContainer(join(probeDir, "probe.db"), probeDir);
+    // A closed store cannot answer tableHasRows or dbstat — the measurable
+    // database's absence. The handle is deregistered so the suite's sweep
+    // never meets a closed one.
+    probe.db.$client.close();
+    openedDatabases.delete(probe.db.$client);
+    const dead = buildApp(new StorageAdapter({ stores: probe, dataDir }));
+    const res = await dead.request("/api/storage/usage");
+    expect(res.status).toBe(507);
+    const body = (await res.json()) as { error: { kind: string; details: Record<string, unknown> } };
+    expect(body.error.kind).toBe("Storage");
+    expect(body.error.details["reason"]).toBe("storage_failure");
   });
 });
 

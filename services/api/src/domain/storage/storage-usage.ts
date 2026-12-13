@@ -11,7 +11,10 @@
  *   ROOT_ENTITIES' `chats` and `prompt_traces` rules (root + owned tables);
  *   everything else, singletons and install-local tables included, is
  *   "other". Compressed trace payloads are measured as the pages they
- *   actually occupy — never inflated text lengths.
+ *   actually occupy — never inflated text lengths. A database that cannot
+ *   be measured is a NAMED refusal (OF-3): kind `Storage`, stable reason
+ *   `storage_failure` — a report without its core section is not an answer,
+ *   and an unnamed 500 says nothing.
  * - `dataDir` — the data dir's top-level folders, recursively sized, with
  *   `backups/` counted like every other folder (the plan's explicit rule:
  *   since the storage change it is the largest folder of an install that
@@ -23,10 +26,19 @@
  *   whatever name `VIBE_TAVERN_DB_PATH` chose — never enter the bars (the
  *   database section owns their bytes); other top-level loose files (mobile
  *   access tokens, temp files) are neither folder nor cache and are not
- *   listed.
+ *   listed. ONE folder that cannot be read — a denied permission, or one
+ *   that vanishes while the walk holds its listing — no longer loses the
+ *   report (OF-3, owner decision 2026-12-13): it is NAMED in
+ *   `unreadableFolders` and its unknown bytes enter no bar (0 would be a
+ *   false number), while the rest of the walk and the whole database
+ *   section answer; a vanished FILE still contributes 0 — the walk stays a
+ *   snapshot of a live dir, not a consistent archive.
  *
  * The module is pure domain: inputs arrive as arguments (the store
- * connection, the resolved DB path, the data dir); nothing is written.
+ * connection, the resolved DB path, the data dir, and the walk's file-system
+ * probes — production leaves the probes unset, node:fs/promises are the
+ * defaults, so a test can fault one folder without touching a real volume's
+ * permissions); nothing is written.
  */
 
 import { readdir, stat } from "node:fs/promises";
@@ -35,6 +47,7 @@ import { join } from "node:path";
 import { readDbstatTableSizes, tableHasRows, type AppDb } from "@vibe-tavern/db";
 import { ROOT_ENTITIES } from "../backup/backup-inventory.js";
 import { matchingDataDirExclusion } from "../backup/backup-service.js";
+import { DomainError } from "../../shared/errors.js";
 
 // ─── Wire shapes ─────────────────────────────────────────────────────────────
 
@@ -79,10 +92,33 @@ export interface StorageUsageReport {
 		/** The re-downloadable model caches, listed separately from the bars.
 		 *  Sorted by name. */
 		readonly excludedCaches: readonly DataDirCacheUsage[];
+		/** Top-level folders the walk could not read (OF-3): a denied
+		 *  permission, or one that vanished while the walk held its listing.
+		 *  Named here so the report says what it could not count; their
+		 *  unknown bytes enter no bar and no cache list. A complete walk
+		 *  leaves it empty. Sorted by name. */
+		readonly unreadableFolders: readonly string[];
 	};
 }
 
-export interface StorageUsageInput {
+// ─── The walk's file-system probes (the fault seam, OF-3) ────────────────────
+
+/** The walk's directory listing: the withFileTypes form, the only one the
+ *  walk uses. Production default: node:fs/promises' own `readdir`. */
+export type ReadDataDirEntries = (path: string) => Promise<Dirent[]>;
+
+/** The walk's file-size probe — only `size` is ever read. Production
+ *  default: node:fs/promises' own `stat`. */
+export type StatPathBytes = (path: string) => Promise<{ size: number }>;
+
+/** The walk's probes, overridable one at a time. The database side never
+ *  reads through them — only the data-dir walk does. */
+export interface StorageUsageFs {
+	readonly readdir?: ReadDataDirEntries;
+	readonly stat?: StatPathBytes;
+}
+
+export interface StorageUsageInput extends StorageUsageFs {
 	/** The store connection the runtime opened — `dbstat` reads through it. */
 	readonly db: AppDb;
 	/** The live database's resolved path (the runtime store seam). */
@@ -109,14 +145,41 @@ const TRACES_FAMILY = new Set(inventoryFamilyTables(TRACES_ROOT));
 // ─── Report ──────────────────────────────────────────────────────────────────
 
 export async function computeStorageUsage(input: StorageUsageInput): Promise<StorageUsageReport> {
-	const [fileSizeBytes, dataDirUsage] = await Promise.all([
-		databaseFileBytes(input.dbPath),
-		walkDataDirFolders(input.dataDir),
+	const readdirFn = input.readdir ?? defaultReadDirEntries;
+	const statFn = input.stat ?? defaultStatPathBytes;
+	const [database, dataDirUsage] = await Promise.all([
+		measureDatabase(input.db, input.dbPath),
+		walkDataDirFolders(input.dataDir, readdirFn, statFn),
 	]);
-	return {
-		database: { fileSizeBytes, groups: groupDatabaseTables(input.db) },
-		dataDir: dataDirUsage,
-	};
+	return { database, dataDir: dataDirUsage };
+}
+
+/** The database section, measured as one unit — and NAMED when it cannot be
+ *  (OF-3): a report without its core section is not a partial answer but no
+ *  answer, so unlike a folder fault this refusal loses the whole report —
+ *  by name. Kind `Storage` with the stable reason `storage_failure` (the
+ *  report is a read, never a room ask, so `insufficient_space` cannot arise
+ *  here); a raw volume code rides `details.code`. The staging boundary's
+ *  ONE classifier (domain/backup/storage-errors.ts) is deliberately not
+ *  reused: its contract is the staging boundary's — unknown codes stay
+ *  unnamed and its messages speak of staging steps — while this seam must
+ *  name EVERY measurement failure, including a store that cannot answer at
+ *  all (a closed connection has no system code to classify). */
+async function measureDatabase(db: AppDb, dbPath: string): Promise<DatabaseStorageUsage> {
+	try {
+		return { fileSizeBytes: await databaseFileBytes(dbPath), groups: groupDatabaseTables(db) };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | null)?.code;
+		throw new DomainError({
+			kind: "Storage",
+			message: "The database could not be measured for the storage report.",
+			details: {
+				reason: "storage_failure",
+				...(typeof code === "string" ? { code } : {}),
+				cause: error instanceof Error ? error.message : String(error),
+			},
+		});
+	}
 }
 
 /** The database groups: dbstat's per-table page sums split by the inventory
@@ -179,6 +242,9 @@ async function statFileBytes(path: string): Promise<number> {
 
 // ─── The data-dir walk ────────────────────────────────────────────────────────
 
+const defaultReadDirEntries: ReadDataDirEntries = (path) => readdir(path, { withFileTypes: true });
+const defaultStatPathBytes: StatPathBytes = (path) => stat(path);
+
 /** The data dir's top-level folders, recursively sized, split into content
  *  folders and the excluded caches. The walk counts DIRECTORIES only — the
  *  live database and its sidecars are files (whatever name
@@ -186,13 +252,31 @@ async function statFileBytes(path: string): Promise<number> {
  *  they never enter the folder bars: the database section owns their bytes.
  *  Symlinks are never followed (a usage report never leaves the data dir);
  *  a file that vanishes mid-walk contributes 0 — a snapshot of a live dir,
- *  not a consistent archive. */
-async function walkDataDirFolders(dataDir: string): Promise<{ folders: DataDirFolderUsage[]; excludedCaches: DataDirCacheUsage[] }> {
+ *  not a consistent archive.
+ *
+ *  The PARTIAL-REPORT rule (OF-3, owner decision 2026-12-13): one folder
+ *  that cannot be read — a denied permission, or one that vanishes while
+ *  the walk holds its listing (any read failure at any depth of its tree) —
+ *  is NAMED in `unreadableFolders` and its unknown bytes enter no bar and
+ *  no cache list (0 would be a false number), while the rest of the walk
+ *  continues and the whole database section answers. Only the data dir's
+ *  own listing failing still throws — the report has no walk to answer
+ *  without it. */
+async function walkDataDirFolders(dataDir: string, readdirFn: ReadDataDirEntries, statFn: StatPathBytes): Promise<{ folders: DataDirFolderUsage[]; excludedCaches: DataDirCacheUsage[]; unreadableFolders: string[] }> {
 	const folders: DataDirFolderUsage[] = [];
 	const excludedCaches: DataDirCacheUsage[] = [];
-	for (const dirent of await sortedReaddir(dataDir)) {
+	const unreadableFolders: string[] = [];
+	for (const dirent of await sortedReaddir(dataDir, readdirFn)) {
 		if (!dirent.isDirectory() || dirent.isSymbolicLink()) continue;
-		const sizeBytes = await measureTree(join(dataDir, dirent.name));
+		const path = join(dataDir, dirent.name);
+		let sizeBytes: number;
+		try {
+			sizeBytes = await measureTree(path, readdirFn, statFn);
+		} catch (error) {
+			console.warn(`[storage] the usage walk could not read ${path} — the report continues without it (${error instanceof Error ? error.message : String(error)})`);
+			unreadableFolders.push(dirent.name);
+			continue;
+		}
 		const exclusion = matchingDataDirExclusion(dirent.name);
 		if (exclusion?.usageKind === "cache") {
 			excludedCaches.push({ name: dirent.name, sizeBytes, reason: exclusion.reason });
@@ -202,32 +286,36 @@ async function walkDataDirFolders(dataDir: string): Promise<{ folders: DataDirFo
 	}
 	folders.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	excludedCaches.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-	return { folders, excludedCaches };
+	unreadableFolders.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	return { folders, excludedCaches, unreadableFolders };
 }
 
-async function sortedReaddir(path: string): Promise<Dirent[]> {
-	const dirents = await readdir(path, { withFileTypes: true });
+async function sortedReaddir(path: string, readdirFn: ReadDataDirEntries): Promise<Dirent[]> {
+	const dirents = await readdirFn(path);
 	return [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-/** Recursive byte sum of a folder tree (files only; symlinks never followed). */
-async function measureTree(path: string): Promise<number> {
+/** Recursive byte sum of a folder tree (files only; symlinks never followed).
+ *  A read failure at any depth propagates — the top-level caller names the
+ *  folder (OF-3) — except a vanished FILE, which contributes 0: the walk
+ *  stays a snapshot of a live dir. */
+async function measureTree(path: string, readdirFn: ReadDataDirEntries, statFn: StatPathBytes): Promise<number> {
 	let total = 0;
-	for (const dirent of await readdir(path, { withFileTypes: true })) {
+	for (const dirent of await readdirFn(path)) {
 		if (dirent.isSymbolicLink()) continue;
 		const child = join(path, dirent.name);
 		if (dirent.isDirectory()) {
-			total += await measureTree(child);
+			total += await measureTree(child, readdirFn, statFn);
 		} else if (dirent.isFile()) {
-			total += await statEntryBytes(child);
+			total += await statEntryBytes(child, statFn);
 		}
 	}
 	return total;
 }
 
-async function statEntryBytes(path: string): Promise<number> {
+async function statEntryBytes(path: string, statFn: StatPathBytes): Promise<number> {
 	try {
-		return (await stat(path)).size;
+		return (await statFn(path)).size;
 	} catch (error) {
 		if (isNotFoundError(error)) return 0; // vanished mid-walk — the snapshot skips it
 		throw error;

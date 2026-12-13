@@ -9,9 +9,12 @@ import { validation } from "../../shared/errors.js";
  * GET /api/storage/usage: the install's storage report — the database's
  * page bytes grouped chats/traces/other through `dbstat`, the data dir's
  * folders recursively sized (`backups/` counted like every other folder),
- * and the re-downloadable model caches listed separately. Every response
- * carries `Cache-Control: no-store` — the numbers are live install state,
- * not cache content.
+ * and the re-downloadable model caches listed separately. ONE folder that
+ * cannot be read answers a PARTIAL report naming it (`unreadableFolders`,
+ * OF-3), with the database section intact; only a database that cannot be
+ * measured refuses the whole report — the named Storage refusal, never an
+ * unnamed 500. Every response carries `Cache-Control: no-store` — the
+ * numbers are live install state, not cache content.
  *
  * GET /api/storage/traces/cleanup/preview: the dry run. The retention scope
  * rides the query string (`scope=all`, or `scope=olderThan&olderThanDays=N`)

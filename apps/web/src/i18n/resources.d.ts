@@ -3894,6 +3894,7 @@ export default interface Resources {
     "settings_data_usage_db_group_traces": "Prompt traces",
     "settings_data_usage_failed": "The storage report could not be read. Reopen the section to try again.",
     "settings_data_usage_loading": "Counting…",
+    "settings_data_usage_unreadable": "Folders that could not be read are not counted: {names}.",
     "settings_images_block": "Image descriptions",
     "settings_images_clear": "Clear model",
     "settings_images_mode_always": "Always",

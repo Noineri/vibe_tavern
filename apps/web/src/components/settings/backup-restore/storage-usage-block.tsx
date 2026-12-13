@@ -96,6 +96,16 @@ export function StorageUsageBlock({ reloadKey }: { reloadKey: number }) {
         </div>
       ))}
 
+      {/* OF-3: a folder the walk could not read is missing from the bars —
+          the note names it (the server's report carries the names; the
+          component renders what the server sent, never a second derivation).
+          A complete report carries an empty list and draws nothing. */}
+      {report.dataDir.unreadableFolders.length > 0 && (
+        <div className="text-[calc(var(--ui-fs)-3px)] text-warning">
+          {t("settings_data_usage_unreadable", { names: report.dataDir.unreadableFolders.join(", ") })}
+        </div>
+      )}
+
       {caches.length > 0 && (
         <>
           <div className="mt-3 text-[calc(var(--ui-fs)-1px)] text-t1">{t("settings_data_usage_caches")}</div>

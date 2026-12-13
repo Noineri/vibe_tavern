@@ -77,6 +77,9 @@ const USAGE = {
       { name: "backups", sizeBytes: 305 },
     ],
     excludedCaches: [{ name: "kokoro-model-cache", sizeBytes: 500, reason: "re-downloadable" }],
+    // OF-3: a complete walk names nothing; the partial-report test flips this
+    // to a named folder and pins the note.
+    unreadableFolders: [] as string[],
   },
 };
 
@@ -177,6 +180,9 @@ const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 3
 
 let requests: string[];
 let usageCalls: number;
+/** The usage report the mock answers — the standing complete fixture, re-set
+ *  per test; the partial-report test flips `unreadableFolders` (OF-3). */
+let usageReport: typeof USAGE = USAGE;
 /** The run bodies that reached the seam (RV-14: the scope AND the preview's token). */
 let cleanupBodies: unknown[] = [];
 /** How many of the NEXT cleanup runs answer the named `preview_stale` 409. */
@@ -364,6 +370,7 @@ beforeEach(() => {
   useBootstrapStore.setState(initialBootstrap, true);
   requests = [];
   usageCalls = 0;
+  usageReport = USAGE;
   cleanupBodies = [];
   cleanupStaleRunsLeft = 0;
   archivesAnswer = [];
@@ -393,7 +400,7 @@ beforeEach(() => {
     const url = String(input);
     const method = init?.method ?? "GET";
     requests.push(`${method} ${url}`);
-    if (method === "GET" && url.includes("/api/storage/usage")) { usageCalls += 1; return reply(USAGE); }
+    if (method === "GET" && url.includes("/api/storage/usage")) { usageCalls += 1; return reply(usageReport); }
     if (method === "GET" && url.includes("/api/storage/traces/cleanup/preview")) return reply(CLEANUP_PREVIEW);
     if (method === "POST" && url.includes("/api/storage/traces/cleanup")) {
       cleanupBodies.push(init?.body);
@@ -591,6 +598,39 @@ describe("usage bars", () => {
     expect(view.queryByText("4 KB")).toBeNull();
     // The on-disk size rides its own sentence under the group bars.
     expect(view.getByText("settings_data_usage_db_file_on_disk")).toBeTruthy();
+  });
+});
+
+// OF-3: one unreadable folder answers a PARTIAL report that names it — the
+// Data section says so with one note carrying the folder's name, and shows
+// nothing extra for a complete report.
+describe("the usage note for unreadable folders (OF-3)", () => {
+  test("a complete report shows no note; a partial one draws it", async () => {
+    const complete = render(<DataSettingsSection />);
+    expect(await complete.findByText("settings_data_usage_database")).toBeTruthy();
+    expect(complete.queryByText("settings_data_usage_unreadable")).toBeNull();
+    complete.unmount();
+
+    usageReport = { ...USAGE, dataDir: { ...USAGE.dataDir, unreadableFolders: ["locked-dir"] } };
+    const partial = render(<DataSettingsSection />);
+    expect(await partial.findByText("settings_data_usage_unreadable")).toBeTruthy();
+    partial.unmount();
+  });
+
+  test("the note names the folder, English and Russian (the real sentences)", async () => {
+    usageReport = { ...USAGE, dataDir: { ...USAGE.dataDir, unreadableFolders: ["locked-dir"] } };
+    await act(async () => {
+      await i18next.changeLanguage("en");
+    });
+    const en = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await en.findByText("Folders that could not be read are not counted: locked-dir.")).toBeTruthy();
+    en.unmount();
+    await act(async () => {
+      await i18next.changeLanguage("ru");
+    });
+    const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await ru.findByText("Папки, которые не удалось прочитать, в подсчёт не вошли: locked-dir.")).toBeTruthy();
+    ru.unmount();
   });
 });
 
