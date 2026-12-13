@@ -2019,10 +2019,10 @@ The database files and other loose root files are in neither list.
 
 The dry run of the trace cleanup: writes nothing.
 
-**Query:** `scope=all`, or `scope=olderThan&olderThanDays=<integer ≥ 1>` — parsed through the same schema as the run's body; a missing or malformed `olderThanDays` is a named `400`, never silently treated as `all`.
+**Query:** `scope=all`, or `scope=olderThan&olderThanDays=<integer 1…36500>` — parsed through the same schema the run's body nests; a missing, malformed, or out-of-range `olderThanDays` (beyond the representable date range) is a named `400`, never silently treated as `all` and never a silent `Invalid Date`.
 Unknown query parameters are ignored.
 
-**Response:** `TraceCleanupPreview` — `{ scope, traceCount, estimatedFreeableBytes, deferredChunkBytes }` (plus `olderThanDays` for `olderThan`): the number of traces the scope resolves to, the compressed bytes freed now, and the chunk space held back while the trace-storage v2 pass repairs legacy references (never claimed as freeable now).
+**Response:** `TraceCleanupPreview` — `{ scope, traceCount, estimatedFreeableBytes, deferredChunkBytes, previewToken }` (plus `olderThanDays` for `olderThan`): the number of traces the scope resolves to, the compressed bytes freed now, the chunk space held back while the trace-storage v2 pass repairs legacy references (never claimed as freeable now), and the digest of the resolved id set — the token that binds the run's confirmation to exactly this set.
 
 **Non-2xx:** `400` (a scope that fails the schema).
 
@@ -2032,11 +2032,12 @@ Deletes prompt traces on the user's explicit request — traces only: never a ch
 Nothing cleans up automatically.
 An empty scope runs nothing at all (no `VACUUM`) and answers zeros.
 
-**Body:** `{ "scope": "all" }` or `{ "scope": "olderThan", "olderThanDays": 30 }` (`storageTraceCleanupScopeSchema`, strict — unknown fields are refused).
+**Body:** `{ "scope": { "scope": "all" }, "previewToken": "<the preview's token>" }` or `{ "scope": { "scope": "olderThan", "olderThanDays": 30 }, "previewToken": "…" }` (`storageTraceCleanupRunSchema`, strict — unknown fields are refused).
+The server re-resolves the scope and refuses with `409` and the stable reason `preview_stale` unless its digest matches the token: exactly the set the user's preview showed is deleted (RV-14) — a trace saved between the preview and the confirmation is never silently swept in.
 
-**Response:** `TraceCleanupResult` — the preview's fields plus `deletedTraceCount` and `vacuumed` (false when nothing was deleted).
+**Response:** `TraceCleanupResult` — the preview's fields plus `deletedTraceCount` and `compaction`: `vacuumed` (the explicit `VACUUM` ran), `failed` (with `error` — the deletion is already committed, the space is not freed yet), or `skipped` (an empty scope ran nothing).
 
-**Non-2xx:** `400` (a body that is not JSON or fails the schema).
+**Non-2xx:** `400` (a body that is not JSON or fails the schema — including a missing or empty `previewToken` and an out-of-range `olderThanDays`); `409` with `error.details.reason: "preview_stale"` (the confirmed set no longer matches the current one).
 
 ---
 

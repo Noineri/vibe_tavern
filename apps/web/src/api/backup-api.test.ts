@@ -625,18 +625,19 @@ describe("the archives already in backups/", () => {
 });
 
 describe("storage usage + trace cleanup", () => {
-	it("fetches the usage report and the preview, and POSTs the run", async () => {
+	it("fetches the usage report and the preview, and POSTs the run bound to the preview's token", async () => {
 		const usage = {
 			database: { fileSizeBytes: 10, groups: { chats: 1, traces: 2, other: 3 } },
 			dataDir: { folders: [], excludedCaches: [] },
 		};
-		const preview = { scope: "all" as const, traceCount: 3, estimatedFreeableBytes: 30, deferredChunkBytes: 0 };
+		const preview = { scope: "all" as const, traceCount: 3, estimatedFreeableBytes: 30, deferredChunkBytes: 0, previewToken: "tok-1" };
+		const result = { ...preview, deletedTraceCount: 3, compaction: { status: "vacuumed" as const } };
 		globalThis.fetch = mockFetch(async (input, init) => {
 			const url = String(input);
 			record(url, init?.method ?? "GET", init?.body);
 			if (url.includes("/api/storage/usage")) return jsonOk(usage);
 			if (url.includes("/api/storage/traces/cleanup/preview")) return jsonOk(preview);
-			if (url === "/api/storage/traces/cleanup") return jsonOk({ ...preview, deletedTraceCount: 3, vacuumed: true });
+			if (url === "/api/storage/traces/cleanup") return jsonOk(result);
 			throw new Error(`unexpected ${url}`);
 		});
 		expect(await backupApi.fetchStorageUsage()).toEqual(usage);
@@ -646,9 +647,23 @@ describe("storage usage + trace cleanup", () => {
 		const older = await backupApi.previewTraceCleanup({ scope: "olderThan", olderThanDays: 30 });
 		expect(older).toEqual(preview);
 		expect(calls[2]?.url).toBe("/api/storage/traces/cleanup/preview?scope=olderThan&olderThanDays=30");
-		const run = await backupApi.runTraceCleanup({ scope: "all" });
-		expect(run.deletedTraceCount).toBe(3);
-		expect(calls[3]?.body).toBe(JSON.stringify({ scope: "all" }));
+		// RV-14: the run carries the scope AND the preview's token — the
+		// confirmation binds to the previewed set.
+		const run = await backupApi.runTraceCleanup({ scope: { scope: "all" }, previewToken: "tok-1" });
+		expect(run.kind).toBe("done");
+		if (run.kind !== "done") throw new Error("unreachable");
+		expect(run.result.deletedTraceCount).toBe(3);
+		expect(run.result.compaction).toEqual({ status: "vacuumed" });
+		expect(calls[3]?.body).toBe(JSON.stringify({ scope: { scope: "all" }, previewToken: "tok-1" }));
+	});
+
+	it("answers the run's named refusal as a refused state, never a throw (RV-14)", async () => {
+		globalThis.fetch = mockFetch(async () => errorBody(409, "preview_stale"));
+		const refused = await backupApi.runTraceCleanup({ scope: { scope: "all" }, previewToken: "stale" });
+		expect(refused).toEqual({
+			kind: "refused",
+			facts: { status: 409, code: "preview_stale", message: "boom preview_stale", detail: null },
+		});
 	});
 });
 

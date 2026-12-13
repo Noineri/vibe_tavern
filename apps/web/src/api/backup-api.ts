@@ -22,9 +22,12 @@
  *   answer `refused` with client-synthesized codes (the
  *   `invalid_archive_name` precedent) the i18n mapping words — never a
  *   throw escaping the result union, never the answer-less nulls.
- * - The REPORT surfaces (usage, cleanup preview/run) throw on failure like
+ * - The REPORT surfaces (usage, the cleanup PREVIEW) throw on failure like
  *   the diagnostics client — the section draws one failed line and the user
- *   retries by reopening.
+ *   retries by reopening. The cleanup RUN is the exception since RV-14: its
+ *   one named refusal (`preview_stale` — the traced set changed since the
+ *   preview) is recoverable by refreshing the preview, so the run answers
+ *   the same discriminated RESULT union as the restore flow, never a throw.
  *
  * The wire shapes are TYPE imports from `@vibe-tavern/api` (the ONE
  * declaration — `BackupValidateWireResponse`, `RestorableArchive`,
@@ -46,6 +49,7 @@ import type {
   StorageUsageReport,
   TraceCleanupPreview,
   TraceCleanupResult,
+  TraceCleanupRunRequest,
 } from "@vibe-tavern/api";
 import { apiFetch } from "./client.js";
 
@@ -632,13 +636,24 @@ export async function previewTraceCleanup(scope: StorageTraceCleanupScope): Prom
   return (await response.json()) as TraceCleanupPreview;
 }
 
-/** `POST /api/storage/traces/cleanup` — the real run (throws on failure). */
-export async function runTraceCleanup(scope: StorageTraceCleanupScope): Promise<TraceCleanupResult> {
+/**
+ * `POST /api/storage/traces/cleanup` — the real run (RV-14): the body
+ * carries the confirmed scope AND the preview's `previewToken`, so the
+ * server deletes exactly the set the user saw. The run has one named,
+ * recoverable refusal — `preview_stale`, the set changed since the preview
+ * — so unlike the preview it answers the restore flow's discriminated
+ * RESULT union (`{ kind: "done" } | { kind: "refused" }`, the RefusalFacts
+ * shape), never a throw: a refused run is a state the block acts on
+ * (refresh the preview), not an error line.
+ */
+export async function runTraceCleanup(
+  request: TraceCleanupRunRequest,
+): Promise<{ kind: "done"; result: TraceCleanupResult } | { kind: "refused"; facts: RefusalFacts }> {
   const response = await apiFetch("/api/storage/traces/cleanup", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(scope),
+    body: JSON.stringify(request),
   });
-  if (!response.ok) throw new Error(`trace cleanup: HTTP ${response.status}`);
-  return (await response.json()) as TraceCleanupResult;
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  return { kind: "done", result: (await response.json()) as TraceCleanupResult };
 }

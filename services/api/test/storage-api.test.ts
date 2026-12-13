@@ -128,11 +128,15 @@ describe("GET /api/storage/traces/cleanup/preview", () => {
     const res = await app.request("/api/storage/traces/cleanup/preview?scope=all");
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
-    const body = (await res.json()) as { scope: string; traceCount: number; estimatedFreeableBytes: number; deferredChunkBytes: number };
+    const body = (await res.json()) as { scope: string; traceCount: number; estimatedFreeableBytes: number; deferredChunkBytes: number; previewToken: string };
     expect(body.scope).toBe("all");
     expect(body.traceCount).toBe(0);
     expect(body.estimatedFreeableBytes).toBe(0);
     expect(body.deferredChunkBytes).toBe(0);
+    // RV-14: the preview carries the token that binds the run's confirmation
+    // to exactly this set.
+    expect(typeof body.previewToken).toBe("string");
+    expect(body.previewToken.length).toBeGreaterThan(0);
   });
 
   it("previews an olderThan scope with a seeded trace older than the cutoff", async () => {
@@ -148,7 +152,7 @@ describe("GET /api/storage/traces/cleanup/preview", () => {
     expect(id).toBeDefined();
   });
 
-  it("rejects olderThan without olderThanDays, and a garbage day count, with a named 400", async () => {
+  it("rejects olderThan without olderThanDays, a garbage day count, and an out-of-range day count, with a named 400", async () => {
     const missing = await app.request("/api/storage/traces/cleanup/preview?scope=olderThan");
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as { error: { kind: string } }).error.kind).toBe("Validation");
@@ -156,6 +160,11 @@ describe("GET /api/storage/traces/cleanup/preview", () => {
     expect(garbage.status).toBe(400);
     const fractional = await app.request("/api/storage/traces/cleanup/preview?scope=olderThan&olderThanDays=1.5");
     expect(fractional.status).toBe(400);
+    // RV-14: the review's one-billion-days overflow is a validation refusal,
+    // not a silent `Invalid Date`.
+    const billion = await app.request(`/api/storage/traces/cleanup/preview?scope=olderThan&olderThanDays=${1_000_000_000}`);
+    expect(billion.status).toBe(400);
+    expect(((await billion.json()) as { error: { kind: string } }).error.kind).toBe("Validation");
   });
 
   it("rejects an unknown scope with a named 400; unread query params are ignored on all", async () => {
@@ -170,6 +179,13 @@ describe("GET /api/storage/traces/cleanup/preview", () => {
 });
 
 describe("POST /api/storage/traces/cleanup", () => {
+  /** The preview call, parsed — the run's confirmation binds to its token. */
+  const previewToken = async (query: string): Promise<string> => {
+    const res = await app.request(`/api/storage/traces/cleanup/preview${query}`);
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { previewToken: string }).previewToken;
+  };
+
   it("runs the cleanup for the posted scope and deletes only traces", async () => {
     await seedChat("chat_r");
     await seedTrace("chat_r", "run-old", "2025-01-01T00:00:00.000Z");
@@ -183,10 +199,11 @@ describe("POST /api/storage/traces/cleanup", () => {
     const chatsBefore = (stores.db.$client.query("SELECT count(*) AS n FROM chats").get() as { n: number }).n;
     const messagesBefore = (stores.db.$client.query("SELECT count(*) AS n FROM messages").get() as { n: number }).n;
 
+    const token = await previewToken(`?scope=olderThan&olderThanDays=${daysSinceOldTrace()}`);
     const res = await app.request("/api/storage/traces/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "olderThan", olderThanDays: daysSinceOldTrace() }),
+      body: JSON.stringify({ scope: { scope: "olderThan", olderThanDays: daysSinceOldTrace() }, previewToken: token }),
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -196,12 +213,12 @@ describe("POST /api/storage/traces/cleanup", () => {
       deletedTraceCount: number;
       estimatedFreeableBytes: number;
       deferredChunkBytes: number;
-      vacuumed: boolean;
+      compaction: { status: string };
     };
     expect(body.scope).toBe("olderThan");
     expect(body.olderThanDays).toBe(daysSinceOldTrace());
     expect(body.deletedTraceCount).toBe(expectedOlder);
-    expect(body.vacuumed).toBe(true);
+    expect(body.compaction).toEqual({ status: "vacuumed" });
     // Only the fresh (future-dated) trace survives.
     expect(traceCount()).toBe(1);
     const survivors = stores.db.$client.query("SELECT id FROM prompt_traces").all() as { id: string }[];
@@ -215,10 +232,11 @@ describe("POST /api/storage/traces/cleanup", () => {
     await seedTrace("chat_w", "wide-scope", "2025-02-01T00:00:00.000Z");
     const before = traceCount();
     expect(before).toBeGreaterThanOrEqual(1);
+    const token = await previewToken("?scope=all");
     const res = await app.request("/api/storage/traces/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "all" }),
+      body: JSON.stringify({ scope: { scope: "all" }, previewToken: token }),
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { scope: string; deletedTraceCount: number };
@@ -227,25 +245,77 @@ describe("POST /api/storage/traces/cleanup", () => {
     expect(traceCount()).toBe(0);
   });
 
-  it("rejects a malformed body, a bad scope, and unknown fields with a named 400", async () => {
+  it("refuses a run whose token does not match the current set with a named 409 and deletes nothing (RV-14)", async () => {
+    await seedChat("chat_s");
+    await seedTrace("chat_s", "stale-previewed", "2025-01-01T00:00:00.000Z");
+    const staleToken = await previewToken("?scope=all");
+    // A second trace lands after the preview, before the confirmation —
+    // exactly the review's reproduction.
+    await seedTrace("chat_s", "stale-latecomer", "2025-01-02T00:00:00.000Z");
+    const before = traceCount();
+
+    const res = await app.request("/api/storage/traces/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: { scope: "all" }, previewToken: staleToken }),
+    });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: { kind: string; details: Record<string, unknown> } };
+    expect(body.error.kind).toBe("Conflict");
+    expect(body.error.details["reason"]).toBe("preview_stale");
+    expect(traceCount()).toBe(before);
+
+    // The refreshed preview re-binds: the reconfirmed run goes through.
+    const refreshedToken = await previewToken("?scope=all");
+    const refreshed = await app.request("/api/storage/traces/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: { scope: "all" }, previewToken: refreshedToken }),
+    });
+    expect(refreshed.status).toBe(200);
+    expect(((await refreshed.json()) as { deletedTraceCount: number }).deletedTraceCount).toBe(before);
+    expect(traceCount()).toBe(0);
+  });
+
+  it("rejects a missing token, an out-of-range day count, a malformed body, a bad scope, and unknown fields with a named 400", async () => {
+    // RV-14: the confirmation without a token is not a run.
+    const missingToken = await app.request("/api/storage/traces/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: { scope: "all" } }),
+    });
+    expect(missingToken.status).toBe(400);
+    const emptyToken = await app.request("/api/storage/traces/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: { scope: "all" }, previewToken: "" }),
+    });
+    expect(emptyToken.status).toBe(400);
+    // RV-14: the review's one-billion-days body is a validation refusal.
+    const billion = await app.request("/api/storage/traces/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: { scope: "olderThan", olderThanDays: 1_000_000_000 }, previewToken: "t" }),
+    });
+    expect(billion.status).toBe(400);
     const malformed = await app.request("/api/storage/traces/cleanup", { method: "POST", body: "not json" });
     expect(malformed.status).toBe(400);
     const badScope = await app.request("/api/storage/traces/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "everything" }),
+      body: JSON.stringify({ scope: { scope: "everything" }, previewToken: "t" }),
     });
     expect(badScope.status).toBe(400);
     const unknownField = await app.request("/api/storage/traces/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "all", dryRun: true }),
+      body: JSON.stringify({ scope: { scope: "all" }, previewToken: "t", dryRun: true }),
     });
     expect(unknownField.status).toBe(400);
     const missingDays = await app.request("/api/storage/traces/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "olderThan" }),
+      body: JSON.stringify({ scope: { scope: "olderThan" }, previewToken: "t" }),
     });
     expect(missingDays.status).toBe(400);
     // Nothing was deleted by the refusals.

@@ -26,6 +26,10 @@ export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/ba
 // client (type-only, like every wire shape above).
 export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/backup-api.js";
 export type { StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "./api/contract/storage-api.js";
+// RV-14: the run request (scope + preview token) and the three-way
+// compaction status — the client seam and the cleanup block read both.
+export type { TraceCleanupRunRequest } from "./api/contract/storage-api.js";
+export type { TraceCleanupCompaction, TraceCleanupToken } from "./domain/storage/trace-cleanup.js";
 // Image-gen static capability table: lives in the DOMAIN leaf
 // (packages/domain/src/imagegen-capabilities.ts) — NOT re-exported from this
 // barrel. apps/web imports it from @vibe-tavern/domain directly: this barrel

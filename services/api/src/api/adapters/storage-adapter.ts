@@ -1,5 +1,5 @@
 import type { StoreContainer } from "@vibe-tavern/db";
-import type { StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
+import type { StorageTraceCleanupRunRequest, StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
 import type { StorageRuntimeApi, StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "../contract/storage-api.js";
 import { computeStorageUsage } from "../../domain/storage/storage-usage.js";
 import { previewTraceCleanup, runTraceCleanup } from "../../domain/storage/trace-cleanup.js";
@@ -31,7 +31,7 @@ export class StorageAdapter implements StorageRuntimeApi {
     return await previewTraceCleanup(this.deps, input);
   };
 
-  runTraceCleanup = async (input: StorageTraceCleanupScope): Promise<TraceCleanupResult> => {
+  runTraceCleanup = async (input: StorageTraceCleanupRunRequest): Promise<TraceCleanupResult> => {
     return await runTraceCleanup(this.deps, input);
   };
 }

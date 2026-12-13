@@ -168,10 +168,14 @@ const PREVIEW_FILES = {
   directLocal: true,
 };
 
-const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 30_000, deferredChunkBytes: 500 };
+const CLEANUP_PREVIEW = { scope: "all", traceCount: 3, estimatedFreeableBytes: 30_000, deferredChunkBytes: 500, previewToken: "cleanup-token-1" };
 
 let requests: string[];
 let usageCalls: number;
+/** The run bodies that reached the seam (RV-14: the scope AND the preview's token). */
+let cleanupBodies: unknown[] = [];
+/** How many of the NEXT cleanup runs answer the named `preview_stale` 409. */
+let cleanupStaleRunsLeft = 0;
 let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string }[] = [];
 /** The list's per-request direct-local fact (RV-0) — flipped by the remote tests. */
 let archivesDirectLocal = true;
@@ -323,6 +327,8 @@ beforeEach(() => {
   useBootstrapStore.setState(initialBootstrap, true);
   requests = [];
   usageCalls = 0;
+  cleanupBodies = [];
+  cleanupStaleRunsLeft = 0;
   archivesAnswer = [];
   archivesDirectLocal = true;
   validateAnswer = PREVIEW;
@@ -351,7 +357,15 @@ beforeEach(() => {
     if (method === "GET" && url.includes("/api/storage/usage")) { usageCalls += 1; return reply(USAGE); }
     if (method === "GET" && url.includes("/api/storage/traces/cleanup/preview")) return reply(CLEANUP_PREVIEW);
     if (method === "POST" && url.includes("/api/storage/traces/cleanup")) {
-      return reply({ ...CLEANUP_PREVIEW, deletedTraceCount: 3, vacuumed: true });
+      cleanupBodies.push(init?.body);
+      if (cleanupStaleRunsLeft > 0) {
+        cleanupStaleRunsLeft -= 1;
+        return Response.json(
+          { error: { kind: "Conflict", message: "the confirmed set no longer matches the preview", details: { reason: "preview_stale" } } },
+          { status: 409 },
+        );
+      }
+      return reply({ ...CLEANUP_PREVIEW, deletedTraceCount: 3, compaction: { status: "vacuumed" } });
     }
     if (method === "POST" && url === "/api/backup") {
       backupBodies.push(init?.body);
@@ -1685,6 +1699,31 @@ describe("trace cleanup", () => {
     fireEvent.click(olderButtons[0] as HTMLButtonElement);
     expect(await view.findByText("settings_data_cleanup_confirm_older_title")).toBeTruthy();
     expect(requests.some((entry) => entry.includes("scope=olderThan&olderThanDays=30"))).toBe(true);
+  });
+
+  // RV-14: the run posts the confirmed scope WITH the preview's token; a set
+  // changed under the confirm comes back as the named `preview_stale` 409 —
+  // the block then opens a REFRESHED preview for a fresh confirmation, and
+  // the reconfirmed run goes through.
+  test("a set changed under the confirm is refused stale; the refreshed preview re-binds the run", async () => {
+    cleanupStaleRunsLeft = 1;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));
+    expect(await view.findByText("settings_data_cleanup_confirm_all_title")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "delete" }));
+    // The refused run's body carried the scope AND the preview's token.
+    await waitFor(() => expect(cleanupBodies.length).toBe(1));
+    expect(cleanupBodies[0]).toBe(JSON.stringify({ scope: { scope: "all" }, previewToken: "cleanup-token-1" }));
+    // The stale refusal re-opens a refreshed preview: a SECOND preview ask,
+    // and the confirm comes back with the numbers ready again.
+    await view.findByText("settings_data_cleanup_traces_count");
+    expect(requests.filter((entry) => entry.includes("/api/storage/traces/cleanup/preview?scope=all")).length).toBe(2);
+    // The reconfirmed run is bound to the refreshed token and goes through.
+    fireEvent.click(view.getByRole("button", { name: "delete" }));
+    await waitFor(() => expect(cleanupBodies.length).toBe(2));
+    expect(cleanupBodies[1]).toBe(JSON.stringify({ scope: { scope: "all" }, previewToken: "cleanup-token-1" }));
+    // The section's usage bars re-read the report after the completed run.
+    await waitFor(() => expect(usageCalls).toBe(2));
   });
 
   // FIX-V1 (finding 1, live defect): the days input rendered 14 px wide — the

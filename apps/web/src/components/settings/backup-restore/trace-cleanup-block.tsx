@@ -1,19 +1,27 @@
 /**
  * The trace cleanup (BR-10, plan wave 7.1 + wave 6): Delete all and
  * Delete older than [30] days — the plan's two scopes, the days count in a
- * NumberInput (default 30, the plan's own default). The space to be freed is
- * shown FIRST: each button opens the dry-run preview (`GET …/preview`) and
- * the destructive confirm carries its numbers — the traces count and the
- * freed bytes, plus the deferred chunk bytes when trace-storage v2 is still
- * repairing legacy refs (the preview never claims those as freeable now).
- * The run itself is the explicit user request behind the confirm; the result
- * toasts and the section's usage bars refresh (`onChanged`).
+ * NumberInput (default 30, the plan's own default; capped at the schema's
+ * own `STORAGE_TRACE_CLEANUP_MAX_DAYS`, so the input can never author the
+ * out-of-range day count the server refuses — RV-14). The space to be freed
+ * is shown FIRST: each button opens the dry-run preview (`GET …/preview`)
+ * and the destructive confirm carries its numbers — the traces count and
+ * the freed bytes, plus the deferred chunk bytes when trace-storage v2 is
+ * still repairing legacy refs (the preview never claims those as freeable
+ * now). The run posts the confirmed scope TOGETHER WITH the preview's
+ * `previewToken` (RV-14): the server deletes exactly the set the user saw,
+ * and a set changed under the confirm comes back as the named
+ * `preview_stale` refusal — the block toasts the stale sentence and opens a
+ * REFRESHED preview for a fresh confirmation. The run's answer distinguishes
+ * a committed deletion from a failed compaction (RV-14): a failed VACUUM is
+ * a warning toast that names both facts, never a silent success. Either way
+ * the section's usage bars refresh (`onChanged`).
  */
 import { useState } from "react";
 import { toast } from "sonner";
 import { useT } from "../../../i18n/context.js";
+import { STORAGE_TRACE_CLEANUP_MAX_DAYS, type StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
 import { previewTraceCleanup, runTraceCleanup } from "../../../api/backup-api.js";
-import type { StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { NumberInput } from "../../shared/NumberInput.js";
@@ -21,12 +29,14 @@ import { compactActionCls } from "./section-chrome.js";
 
 const DEFAULT_DAYS = 30;
 
-/** A pending confirm: the scope chosen, the dry run answering its numbers. */
+/** A pending confirm: the scope chosen, the dry run answering its numbers
+ *  and the token that binds the confirmation to exactly this set. */
 type Pending =
   | { readonly kind: "previewing"; readonly scope: StorageTraceCleanupScope }
   | {
       readonly kind: "ready";
       readonly scope: StorageTraceCleanupScope;
+      readonly previewToken: string;
       readonly traceCount: number;
       readonly freeableBytes: number;
       readonly deferredChunkBytes: number;
@@ -46,6 +56,7 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
         setPending({
           kind: "ready",
           scope,
+          previewToken: preview.previewToken,
           traceCount: preview.traceCount,
           freeableBytes: preview.estimatedFreeableBytes,
           deferredChunkBytes: preview.deferredChunkBytes,
@@ -58,13 +69,30 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
 
   const onRun = async (): Promise<void> => {
     if (pending?.kind !== "ready") return;
-    const scope = pending.scope;
+    const { scope, previewToken } = pending;
     setPending(null);
     setRunning(true);
     try {
-      const result = await runTraceCleanup(scope);
-      toast.success(`${t("settings_data_cleanup_done_count", { count: result.deletedTraceCount })} ${t("settings_data_cleanup_done_freed", { size: formatBytes(result.estimatedFreeableBytes) })}`);
-      onChanged();
+      const outcome = await runTraceCleanup({ scope, previewToken });
+      if (outcome.kind === "refused") {
+        if (outcome.facts.code === "preview_stale") {
+          // The traced set changed since the preview: require a refreshed
+          // preview — reopen the dry run so the user confirms the fresh
+          // numbers knowingly.
+          toast.warning(t("settings_data_cleanup_stale"));
+          openPreview(scope);
+        } else {
+          toast.error(t("settings_data_cleanup_failed"));
+        }
+      } else if (outcome.result.compaction.status === "failed") {
+        // The deletion committed, the compaction did not — name both facts
+        // (RV-14), never show the freed bytes as freed.
+        toast.warning(t("settings_data_cleanup_compaction_failed", { count: outcome.result.deletedTraceCount }));
+        onChanged();
+      } else {
+        toast.success(`${t("settings_data_cleanup_done_count", { count: outcome.result.deletedTraceCount })} ${t("settings_data_cleanup_done_freed", { size: formatBytes(outcome.result.estimatedFreeableBytes) })}`);
+        onChanged();
+      }
     } catch {
       toast.error(t("settings_data_cleanup_failed"));
     } finally {
@@ -96,11 +124,14 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
             chrome (two w-8 stepper buttons = 64 px + a 1 px border per side).
             w-20 left the input 14 px wide while the value "30" needs 20 px,
             so the user read "3"; w-32 leaves 128 - 66 = 62 px — the full
-            four-digit value on every viewport. */}
+            four-digit value on every viewport. The schema's own day ceiling
+            (RV-14) is the input's max, so the clamped value is always a
+            legal instant. */}
         <NumberInput
           value={days}
           onChange={setDays}
           min={1}
+          max={STORAGE_TRACE_CLEANUP_MAX_DAYS}
           ariaLabel={t("settings_data_cleanup_days", { count: days })}
           className="w-32"
           disabled={running}
