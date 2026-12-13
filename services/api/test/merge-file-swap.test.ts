@@ -34,7 +34,7 @@
  */
 import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -645,28 +645,42 @@ describe("the file-op gate", () => {
 		};
 	}
 
-	it("refuses a crafted file-op root and keeps the marker", async () => {
+	/** The RV-3b set-aside pin: the refused marker was RENAMED aside (never
+	 *  deleted) — exactly one set-aside file stands directly in backups/,
+	 *  carrying the refused marker's bytes. */
+	async function expectSetAsideMarker(dataDir: string): Promise<void> {
+		const names = (await readdir(join(dataDir, "backups"))).filter((name) => name.startsWith("pending-restore.json.set-aside-"));
+		expect(names).toHaveLength(1);
+		const asideBytes = await readFile(join(dataDir, "backups", names[0]), "utf-8");
+		expect(asideBytes).toContain("fixture-nonce");
+	}
+
+	it("refuses a crafted file-op root and sets the marker aside (RV-3b: no swap material stands on the disk)", async () => {
 		const target = await makeInstall("B");
 		await writeMarkerWithFileOps(target.dataDir, mergeMarker([{ kind: "theme", root: "../../etc", fromName: "x.css", toName: "x.css" }]));
 		const outcome = await runHook(target);
 		expect(outcome.status).toBe("failed");
 		expectRecorded(outcome);
 		expect(outcome.reason).toBe("corrupt_marker");
-		// A marker this build does not understand is never removed.
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// A marker this build does not understand is never removed — the
+		// damaged file is set aside by a rename, byte-preserved for
+		// inspection; the whole install starts ordinarily.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await expectSetAsideMarker(target.dataDir);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("refuses a file op naming a non-file root (a media folder) and keeps the marker", async () => {
+	it("refuses a file op naming a non-file root (a media folder) and sets the marker aside (RV-3b)", async () => {
 		const target = await makeInstall("B");
 		await writeMarkerWithFileOps(target.dataDir, mergeMarker([{ kind: "skill", root: "characters", fromName: "mira", toName: "mira" }]));
 		const outcome = await runHook(target);
 		expect(outcome.status).toBe("failed");
 		expectRecorded(outcome);
 		expect(outcome.reason).toBe("corrupt_marker");
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await expectSetAsideMarker(target.dataDir);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("refuses fileOps on a replace marker (merge fields on a replace) and keeps the marker", async () => {
+	it("refuses fileOps on a replace marker (merge fields on a replace) and sets the marker aside (RV-3b)", async () => {
 		const target = await makeInstall("B");
 		const base = mergeMarker([{ kind: "theme", root: "themes", fromName: "x.css", toName: "x.css" }]);
 		await writeMarkerWithFileOps(target.dataDir, { ...base, mode: "replace", conflictPolicy: undefined });
@@ -674,6 +688,7 @@ describe("the file-op gate", () => {
 		expect(outcome.status).toBe("failed");
 		expectRecorded(outcome);
 		expect(outcome.reason).toBe("corrupt_marker");
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await expectSetAsideMarker(target.dataDir);
 	}, SLOW_TEST_TIMEOUT_MS);
 });

@@ -14,7 +14,11 @@
  * comes back as a descriptor for the caller to record. Removal policy: a
  * marker whose swap has begun is never removed (the next start's recovery
  * needs it); a fresh marker that cannot drive a swap is removed (nothing
- * was ever moved); a marker this build does not understand is never removed.
+ * was ever moved); a marker this build does not understand is never
+ * removed — and since RV-3b the damaged-marker rule decides from the DISK
+ * whether it is set aside by a rename (no swap material stands unexplained)
+ * or kept at its path for the recovery screen
+ * (pending-restore-damaged-marker.ts).
  */
 
 import { join, resolve, sep } from "node:path";

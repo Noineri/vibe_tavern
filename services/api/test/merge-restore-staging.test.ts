@@ -23,7 +23,8 @@
  *   ordinary one (no marker) — the completed-marker re-run path is the
  *   SU-12/A1 pin in pending-restore.test.ts;
  * - a malformed merge marker is refused by the gate (`corrupt_marker`) and
- *   never removed.
+ *   set aside by a rename, never removed (RV-3b: no swap material stands
+ *   on the disk).
  *
  * The fixture stores are closed before every hook call (the hook runs at
  * boot before any connection exists; an open handle would block the renames
@@ -785,7 +786,7 @@ describe("merge hook — applied", () => {
 		expect(outcome.status).toBe("no-marker");
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a malformed merge marker is refused by the gate and never removed", async () => {
+	it("a malformed merge marker is refused by the gate and set aside, never removed (RV-3b)", async () => {
 		// Hand-write a merge marker the gate must refuse: mode merge without
 		// its conflict choice — a shape no stager of this build writes.
 		await writeMarker(dataDirTarget, join(dataDirTarget, "backups"), {
@@ -809,7 +810,12 @@ describe("merge hook — applied", () => {
 		expect(outcome.status).toBe("failed");
 		expectRecorded(outcome);
 		expect(outcome.reason).toBe("corrupt_marker");
-		// A marker this build does not understand is never removed.
-		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(true);
+		// A marker this build does not understand is never removed — the
+		// damaged file is renamed aside (RV-3b: no swap material stands on
+		// the disk), byte-preserved for inspection.
+		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(false);
+		const setAsideNames = (await readdir(join(dataDirTarget, "backups"))).filter((name) => name.startsWith("pending-restore.json.set-aside-"));
+		expect(setAsideNames).toHaveLength(1);
+		expect(await readFile(join(dataDirTarget, "backups", setAsideNames[0]), "utf-8")).toContain("fixture-nonce");
 	}, SLOW_TEST_TIMEOUT_MS);
 });

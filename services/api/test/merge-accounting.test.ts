@@ -28,13 +28,14 @@
  * marker onto the applied outcome — never a silent stale-preview apply.
  *
  * The gate: a marker whose accounting does not parse is corrupt, never
- * removed (the sibling policy of every other merge field); markers written
- * before the field existed pass untouched (every pre-RV-11 fixture in the
- * pending-restore suites pins that side).
+ * removed (the sibling policy of every other merge field) — since RV-3b the
+ * refused marker is set aside by a rename when the disk proves no swap
+ * began; markers written before the field existed pass untouched (every
+ * pre-RV-11 fixture in the pending-restore suites pins that side).
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -570,9 +571,10 @@ describe("merge accounting — a changed result is on the record with the reason
 });
 
 describe("merge accounting — the gate reads the record as data (RV-11)", () => {
-	it("a merge marker whose accounting does not parse is corrupt and never removed", async () => {
+	it("a merge marker whose accounting does not parse is corrupt and set aside, never removed (RV-3b)", async () => {
 		// A shape no stager of this build writes — the sibling policy of every
-		// other merge field: refuse as corrupt, keep the marker.
+		// other merge field: refuse as corrupt, set the file aside (the disk
+		// proves no swap began), never delete it.
 		const target = await makeInstall("vt-acc-gate-");
 		await mkdir(join(target.dataDir, "backups"), { recursive: true });
 		await writeMarker(target.dataDir, join(target.dataDir, "backups"), {
@@ -610,9 +612,14 @@ describe("merge accounting — the gate reads the record as data (RV-11)", () =>
 		expect(outcome.status).toBe("failed");
 		if (outcome.status === "no-marker") throw new Error("unexpected no-marker outcome");
 		expect(outcome.reason).toBe("corrupt_marker");
-		// A marker this build does not understand is never removed.
-		const markerLeft = await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8");
-		expect((JSON.parse(markerLeft) as Record<string, unknown>)["nonce"]).toBe("fixture-nonce");
+		// A marker this build does not understand is never removed — the
+		// damaged file is renamed aside (RV-3b: no swap material stands on
+		// the disk) and its bytes, nonce included, survive for inspection.
+		expect(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8").then(() => true, () => false)).toBe(false);
+		const setAsideNames = (await readdir(join(target.dataDir, "backups"))).filter((name) => name.startsWith("pending-restore.json.set-aside-"));
+		expect(setAsideNames).toHaveLength(1);
+		const markerAside = await readFile(join(target.dataDir, "backups", setAsideNames[0]), "utf8");
+		expect((JSON.parse(markerAside) as Record<string, unknown>)["nonce"]).toBe("fixture-nonce");
 	});
 
 	it("a clean staging's accounting leaves no drift on the record", async () => {

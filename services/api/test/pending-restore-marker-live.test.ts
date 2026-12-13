@@ -133,6 +133,12 @@ describe("readLiveRestoreMarker — the disk's truth about a pending swap", () =
 		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null, sourceArchive: null });
 	});
 
+	it("a marker that exists but cannot be read at all (a directory at the path) is live with no usable facts — never read as absent (RV-3b)", async () => {
+		const dataDir = await makeDataDir();
+		await mkdir(pendingRestoreMarkerPath(dataDir), { recursive: true });
+		expect(await readLiveRestoreMarker(dataDir)).toEqual({ extractionDir: null, restorePoint: null, sourceArchive: null });
+	});
+
 	it("a parsed non-object (array, string, number) is live with no usable facts", async () => {
 		const dataDir = await makeDataDir();
 		await writeMarkerFile(dataDir, "[1,2,3]");

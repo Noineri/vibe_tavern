@@ -17,7 +17,12 @@
  * refuses on it exactly as the hook refuses. A file this reader cannot
  * parse at all is LIVE with no usable facts — the need is unknown, never
  * proven absent, and every consumer's conservative answer (refuse the
- * start, spare everything) stands.
+ * start, spare everything) stands. The same holds since RV-3b for a file
+ * that exists but cannot be READ at all: the old single read conflated
+ * "absent" with "exists but cannot be read", so a boot with a swap
+ * possibly mid-flight started as if nothing were staged; the existence
+ * probe separates the two and the unreadable file is live with no usable
+ * facts.
  *
  * This module is a leaf: node built-ins only, no domain imports — the
  * marker's file name and its path derivation moved here from
@@ -26,6 +31,7 @@
  * restore-service imports both of them.
  */
 
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 /** The pending marker's file name, directly in `<dataDir>/backups/`. */
@@ -58,16 +64,24 @@ export interface LiveRestoreMarker {
 	readonly sourceArchive: string | null;
 }
 
+/** The existence probe — the ONE separation of "absent" from "exists but
+ *  cannot be read" (node built-ins only; the leaf rule). */
+const pathExists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
 /**
  * Read the pending-restore marker and answer whether a live one remains.
  * Null: no marker, or one carrying exactly one finished-outcome record —
  * the install is resolved, nothing on disk is still needed. Non-null: a
  * live marker and the material it names (fields null when unreadable —
- * still live). Never throws, for any file content.
+ * still live). A marker that exists but cannot be read at all is live with
+ * no usable facts (RV-3b) — never "absent". Never throws, for any file
+ * content or read error.
  */
 export async function readLiveRestoreMarker(dataDir: string): Promise<LiveRestoreMarker | null> {
-	const raw = await Bun.file(pendingRestoreMarkerPath(dataDir)).text().catch(() => null);
-	if (raw === null) return null;
+	const markerPath = pendingRestoreMarkerPath(dataDir);
+	if (!(await pathExists(markerPath))) return null;
+	const raw = await Bun.file(markerPath).text().catch(() => null);
+	if (raw === null) return { extractionDir: null, restorePoint: null, sourceArchive: null };
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(raw);

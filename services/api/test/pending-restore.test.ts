@@ -41,8 +41,12 @@ import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/back
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, stageRecoveryRestore, stageReplaceRestore, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { readLiveRestoreMarker } from "../src/domain/backup/pending-restore-marker-live.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { applyPendingRestore, buildCompletedMarker, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import { findSwapBeganEvidence } from "../src/server/pending-restore-damaged-marker.js";
+import { swapPendingRestoreBeforeStore } from "../src/server/startup-maintenance.js";
+import { StartupRefusedError, type StartupProgressEvent } from "../src/server/startup-failure.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -371,6 +375,72 @@ async function readResult(install: InstallFixture): Promise<PendingRestoreResult
 	return JSON.parse(await readFile(pendingRestoreResultPath(install.dataDir), "utf-8")) as PendingRestoreResult;
 }
 
+/** The set-aside marker file's name for this install — the damaged-marker
+ *  rule creates exactly one (RV-3b). */
+async function setAsideMarkerName(install: InstallFixture): Promise<string> {
+	const names = (await readdir(install.backupsDir)).filter((name) => name.startsWith("pending-restore.json.set-aside-")).sort();
+	expect(names).toHaveLength(1);
+	return names[0];
+}
+
+/** A replaced folder with the moved-aside database inside it — the shape
+ *  every real swap's folder carries from its first move (the disk-truth
+ *  scan's swap-material input). */
+async function makeReplacedFolder(install: InstallFixture, stamp: string): Promise<string> {
+	const name = `replaced-${stamp}`;
+	await mkdir(join(install.backupsDir, name), { recursive: true });
+	await writeFile(join(install.backupsDir, name, SNAPSHOT_ARCHIVE_NAME), utf8("the old install's database bytes"));
+	return name;
+}
+
+/** A minimal recorded APPLIED outcome naming `movedAsideDir` — exactly the
+ *  shape `readPendingRestoreResult` parses (the field-by-field read takes
+ *  the present fields and nulls the absent ones). */
+async function writeAppliedResult(install: InstallFixture, movedAsideDir: string): Promise<void> {
+	const result: PendingRestoreResult = {
+		resultVersion: 1,
+		status: "applied",
+		mode: "replace",
+		nonce: "prior-restore-nonce",
+		restorePoint: "pre-restore-2026-12-01T00-00-00-000Z.vtbackup",
+		reason: null,
+		detail: null,
+		movedAsideDir,
+		appliedCount: 4,
+		finishedAt: "2026-12-01T06:00:00.000Z",
+	};
+	await writeFile(pendingRestoreResultPath(install.dataDir), `${JSON.stringify(result, null, 2)}\n`, "utf-8");
+}
+
+/** The boot's own gate (swapPendingRestoreBeforeStore) over the REAL hook and
+ *  the REAL liveness reader: it resolves when the install is resolved (the
+ *  boot proceeds to the store open) and rejects with the typed refusal when
+ *  the disk still holds a live marker — the recovery screen. Console
+ *  captured and restored (the wiring test's idiom, R9). */
+async function runBootWrapper(install: InstallFixture): Promise<{ readonly error: unknown; readonly events: StartupProgressEvent[] }> {
+	const events: StartupProgressEvent[] = [];
+	const originalLog = console.log;
+	const originalError = console.error;
+	console.log = () => {};
+	console.error = () => {};
+	try {
+		const error = await swapPendingRestoreBeforeStore({
+			dataDir: install.dataDir,
+			dbPath: install.dbPath,
+			applyPendingRestore: (input) => applyPendingRestore(input),
+			readLiveRestoreMarker,
+			reportProgress: (event) => events.push(event),
+		}).then(
+			() => null,
+			(caught: unknown) => caught,
+		);
+		return { error, events };
+	} finally {
+		console.log = originalLog;
+		console.error = originalError;
+	}
+}
+
 /** Byte-hash a fixture's files at their data-dir locations (explicit paths —
  *  no walker; the fixture owns the list). */
 async function fileHashes(install: InstallFixture, paths: Iterable<string>): Promise<Map<string, string>> {
@@ -517,11 +587,15 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const canaryPath = join(target.dataRoot, "outside.json");
 		await writeFile(canaryPath, '{"canary":"outside-install"}', "utf-8");
 		// A crafted marker: the persisted staged set names a traversal entry.
-		// The gate must refuse it before the first move.
+		// The gate must refuse it before the first move. Swap material stands
+		// unexplained on the disk (RV-3b): the marker stays — the refusal
+		// boundary below is the begun-swap one.
 		await writeMarker(target.dataDir, target.backupsDir, {
 			...marker,
 			staged: [SNAPSHOT_ARCHIVE_NAME, "../outside.json"],
 		});
+		await makeReplacedFolder(target, FIXED_STAMP);
+		const replacedBefore = (await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort();
 
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
@@ -529,11 +603,13 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.reason).toBe("unsafe_marker_path");
 		expect(outcome.detail).toContain("../outside.json");
 		// Refused BEFORE any move: the canary outside the data dir is untouched,
-		// the staged extraction still waits, no replaced folder exists, and the
-		// marker stays (the unsafe_marker_path policy never removes).
+		// the staged extraction still waits, and the marker stays — a marker
+		// beside unexplained swap material is never set aside (RV-3b). The
+		// refusal itself creates nothing: no replaced folder appeared (the
+		// recorded result file is its only write).
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"outside-install"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
-		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort()).toEqual(replacedBefore);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
 
@@ -547,14 +623,20 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			...marker,
 			journal: [{ path: "../outside.json", kind: "swapped" }],
 		});
+		// Swap material stands unexplained on the disk (RV-3b): the refusal
+		// below is the begun-swap boundary — the marker is never set aside.
+		await makeReplacedFolder(target, FIXED_STAMP);
+		const replacedBefore = (await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort();
 
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "failed");
 		expect(outcome.reason).toBe("unsafe_marker_path");
 		expect(outcome.detail).toContain("../outside.json");
+		// The refusal itself creates nothing: no replaced folder appeared.
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"journal-probe"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort()).toEqual(replacedBefore);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
 
@@ -568,6 +650,10 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			...marker,
 			replacedDir: "replaced-../../outside-escape",
 		});
+		// Swap material stands unexplained on the disk (RV-3b): the refusal
+		// below is the begun-swap boundary — the marker is never set aside.
+		await makeReplacedFolder(target, FIXED_STAMP);
+		const replacedBefore = (await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort();
 
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
@@ -576,11 +662,12 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.detail).toContain("replaced-../../outside-escape");
 		// The escape directory was never created — neither outside backups/ nor
 		// the traversal-shell folder inside it — and the canary outside the
-		// data dir is untouched.
+		// data dir is untouched; the refusal itself creates nothing (no
+		// replaced folder appeared).
 		expect(await exists(join(target.dataDir, "outside-escape"))).toBe(false);
-		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"replaced-dir-probe"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort()).toEqual(replacedBefore);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
 
@@ -598,6 +685,10 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 			...marker,
 			sourceArchive: "../../escape.vtbackup",
 		});
+		// Swap material stands unexplained on the disk (RV-3b): the refusal
+		// below is the begun-swap boundary — the marker is never set aside.
+		await makeReplacedFolder(target, FIXED_STAMP);
+		const replacedBefore = (await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort();
 
 		releaseClosedDbHandles();
 		await waitForSidecarsGone(target.dbPath);
@@ -605,10 +696,11 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.reason).toBe("unsafe_marker_path");
 		expect(outcome.detail).toContain("../../escape.vtbackup");
 		// Refused BEFORE any move: the canary untouched, the staged extraction
-		// still waits, no replaced folder, the marker stays.
+		// still waits, the marker stays beside the unexplained material, and
+		// the refusal itself creates nothing (no replaced folder appeared).
 		expect(await readFile(canaryPath, "utf-8")).toBe('{"canary":"source-archive-probe"}');
 		expect(await exists(join(target.dataDir, ...marker.extractionDir.split("/")))).toBe(true);
-		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
+		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-")).sort()).toEqual(replacedBefore);
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
 
@@ -885,11 +977,17 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a corrupt marker is refused, recorded, and KEPT — it may name a half-finished swap", async () => {
+	it("a corrupt marker beside swap material is refused, recorded, and KEPT — it may name a half-finished swap (RV-3b)", async () => {
 		const install = await makeInstall("A");
 		await writeFile(pendingRestoreMarkerPath(install.dataDir), "{ this is not json", "utf-8");
+		// The disk shows swap material (a replaced folder no recorded outcome
+		// names): the corrupt marker may be the journal of the half-finished
+		// swap that left it — never abandoned, never set aside (RV-3b).
+		await makeReplacedFolder(install, FIXED_STAMP);
 		const filesBefore = await fileHashes(install, [...install.files.keys()]);
 
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
 		const outcome = await runHook(install);
 		expect(outcome.status).toBe("failed");
 		if (outcome.status !== "failed") throw new Error("unreachable");
@@ -897,14 +995,18 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		const result = await readResult(install);
 		expect(result.status).toBe("failed");
 		expect(result.reason).toBe("corrupt_marker");
-		// The hook cannot tell whether the swap began, so it never abandons a
-		// marker it cannot read — the next start refuses again (loudly) instead
-		// of silently orphaning a possibly half-replaced install.
+		// The marker stays: the next start refuses again (loudly) instead of
+		// silently orphaning a possibly half-replaced install — the disk's
+		// liveness answer is live, so the boot's own gate refuses (the
+		// recovery screen).
 		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
+		expect(await readLiveRestoreMarker(install.dataDir)).not.toBeNull();
+		const { error } = await runBootWrapper(install);
+		expect(error).toBeInstanceOf(StartupRefusedError);
 		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a marker from a newer Vibe Tavern is refused and kept for that newer VT", async () => {
+	it("a marker from a newer Vibe Tavern is set aside on an intact install — the file survives the rename, the start is ordinary (RV-3b)", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");
 		const marker = await stageInstallInto(source, target);
@@ -918,8 +1020,13 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		expect(outcome.status).toBe("failed");
 		if (outcome.status !== "failed") throw new Error("unreachable");
 		expect(outcome.reason).toBe("unsupported_marker_version");
-		// This build must never destroy a marker it does not understand.
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// This build never destroys a marker it does not understand — the
+		// damaged file is set aside by a rename, byte-preserved for inspection
+		// (RV-3b: no swap had begun — no replaced folder stands unexplained —
+		// so the boot starts ordinarily instead of holding the install).
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const setAsideName = await setAsideMarkerName(target);
+		expect(await readFile(join(target.backupsDir, setAsideName), "utf-8")).toContain('"markerVersion":2');
 		const result = await readResult(target);
 		expect(result.reason).toBe("unsupported_marker_version");
 	}, SLOW_TEST_TIMEOUT_MS);
@@ -1156,9 +1263,10 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		expect(result.nonce).toBe(marker.nonce);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a marker this build cannot trust refuses as corrupt_marker and is never removed", async () => {
+	it("a marker this build cannot trust refuses as corrupt_marker and is set aside, never removed (RV-3b)", async () => {
 		// (a) restorePoint null WITHOUT the recovery origin: no swap contract
-		// this build knows writes that shape — a corrupt marker, never removed.
+		// this build knows writes that shape — a corrupt marker, never
+		// removed, never acted on.
 		const sourceA = await makeInstall("A");
 		const targetA = await makeInstall("B");
 		const markerA = await stageRecoveryInto(sourceA, targetA, RECOVERY_ARCHIVE);
@@ -1175,7 +1283,11 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		await waitForSidecarsGone(targetA.dbPath);
 		const outcomeA = expectStatus(await runHook(targetA), "failed");
 		expect(outcomeA.reason).toBe("corrupt_marker");
-		expect(await exists(pendingRestoreMarkerPath(targetA.dataDir))).toBe(true);
+		// RV-3b: no swap had begun (the files are in place, no replaced
+		// folder) — the corrupt marker is set aside by a rename, never
+		// deleted; the boot starts ordinarily.
+		expect(await exists(pendingRestoreMarkerPath(targetA.dataDir))).toBe(false);
+		await setAsideMarkerName(targetA);
 		// Nothing moved: the files are in place, no replaced folder exists,
 		// the staged extraction still waits.
 		expect(await fileHashes(targetA, [...targetA.files.keys()])).toEqual(filesBeforeA);
@@ -1195,7 +1307,10 @@ describe("applyPendingRestore — the recovery variant (SU-11/B)", () => {
 		await waitForSidecarsGone(targetB.dbPath);
 		const outcomeB = expectStatus(await runHook(targetB), "failed");
 		expect(outcomeB.reason).toBe("corrupt_marker");
-		expect(await exists(pendingRestoreMarkerPath(targetB.dataDir))).toBe(true);
+		// RV-3b: the same set-aside — the install is whole, the marker's
+		// content survives the rename.
+		expect(await exists(pendingRestoreMarkerPath(targetB.dataDir))).toBe(false);
+		await setAsideMarkerName(targetB);
 		expect(await fileHashes(targetB, [...targetB.files.keys()])).toEqual(filesBeforeB);
 		expect(await exists(join(targetB.dataDir, ...markerB.extractionDir.split("/")))).toBe(true);
 	}, SLOW_TEST_TIMEOUT_MS);
@@ -1651,12 +1766,15 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "failed");
 		expect(outcome.reason).toBe("corrupt_marker");
-		// Kept — a marker no hook could have written is examined, not acted on.
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Set aside (RV-3b: the disk shows no swap material — the file's word
+		// is corrupt, the disk is the truth): a marker no hook could have
+		// written is examined, never acted on, never deleted.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await setAsideMarkerName(target);
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a non-boolean rollback record is a corrupt marker: refused and kept, nothing moves (R5)", async () => {
+	it("a non-boolean rollback record is a corrupt marker: refused and set aside, nothing moves (R5)", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");
 		const stagedMarker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
@@ -1668,7 +1786,10 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "failed");
 		expect(outcome.reason).toBe("corrupt_marker");
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Set aside (RV-3b) — the record-shaped damage never holds a whole
+		// install out of its own start.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await setAsideMarkerName(target);
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 	}, SLOW_TEST_TIMEOUT_MS);
 
@@ -1872,7 +1993,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("a non-boolean completion field is a corrupt marker: refused and kept, nothing moves", async () => {
+	it("a non-boolean completion field is a corrupt marker: refused and set aside, nothing moves", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");
 		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
@@ -1884,9 +2005,11 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "failed");
 		expect(outcome.reason).toBe("corrupt_marker");
-		// Kept — a marker this build does not understand may name a
-		// half-finished swap.
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Set aside (RV-3b: no swap material stands on the disk) — a marker
+		// this build does not understand never deletes, never blocks a whole
+		// install.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await setAsideMarkerName(target);
 		// Nothing moved.
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
@@ -1896,7 +2019,7 @@ describe("applyPendingRestore — the completed swap's marker (SU-12/A1)", () =>
 describe("the changed-after-copy record (RV-6)", () => {
 	const RECOVERY_ARCHIVE = "auto-2026-12-01T00-00-00-000Z.vtbackup";
 
-	it("a non-boolean libraryChangedAfterCopy is a corrupt marker: refused and kept, nothing moves", async () => {
+	it("a non-boolean libraryChangedAfterCopy is a corrupt marker: refused and set aside, nothing moves", async () => {
 		const source = await makeInstall("A");
 		const target = await makeInstall("B");
 		const marker = await stageRecoveryInto(source, target, RECOVERY_ARCHIVE);
@@ -1909,10 +2032,10 @@ describe("the changed-after-copy record (RV-6)", () => {
 		await waitForSidecarsGone(target.dbPath);
 		const outcome = expectStatus(await runHook(target), "failed");
 		expect(outcome.reason).toBe("corrupt_marker");
-		// Kept — a marker this build does not understand may name a
-		// half-finished swap (the gate's record policy, identical to the
-		// completion/rollback records).
-		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+		// Set aside (RV-3b) — the record-shaped damage never deletes the file
+		// and never blocks a whole install.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		await setAsideMarkerName(target);
 		// Nothing moved.
 		expect(await fileHashes(target, [...target.files.keys()])).toEqual(filesBefore);
 		expect((await readdir(target.backupsDir)).filter((name) => name.startsWith("replaced-"))).toEqual([]);
@@ -1950,5 +2073,185 @@ describe("the changed-after-copy record (RV-6)", () => {
 		// Present exactly when true — absent on every clean copy (the field
 		// policy of every optional-true record).
 		expect(outcome.libraryChangedAfterCopy).toBeUndefined();
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+// ─── RV-3b_marker_launch — the damaged marker's launch rule ──────────────────
+//
+// A marker the hook cannot act on — a file that exists but cannot be read,
+// content that does not parse, a shape or path the gate refuses — used to
+// split three ways: a garbled one refused the whole start (the recovery
+// screen) on an install where no swap had begun — the supervisor's fault F2
+// of 2026-12-13 — while one that could not be read at all was treated as
+// ABSENT, a silent start even where a swap may have begun. Since RV-3b the
+// DISK decides (pending-restore-damaged-marker.ts): the swap's first disk
+// effect is the replaced folder's creation (the hook's mkdir stands before
+// the reconcile save and every move), a clean rollback removes that folder,
+// and a completed swap names it on the recorded applied result — so "no
+// unexplained replaced folder and a live database present" proves no swap
+// began, the damaged file is set aside by a rename, the outcome is recorded,
+// and the boot proceeds; anything unexplained keeps today's refusal.
+describe("the damaged marker's launch rule (RV-3b)", () => {
+	it("RV-3b (supervisor's fault F2, found 2026-12-13): a garbled marker on an intact install starts ordinarily — the damaged file is set aside by a rename and the outcome says the restore did not happen", async () => {
+		const install = await makeInstall("A");
+		const garbled = "{ this is not json";
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), garbled, "utf-8");
+		const filesBefore = await fileHashes(install, [...install.files.keys()]);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = expectStatus(await runHook(install), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// The damaged file is set aside — never deleted, never left at the
+		// path the boot reads; its content survives byte for byte.
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(false);
+		const setAsideName = await setAsideMarkerName(install);
+		expect(await readFile(join(install.backupsDir, setAsideName), "utf-8")).toBe(garbled);
+		// The recorded outcome says the restore did not happen and why — and
+		// its technical detail NAMES the set-aside file, so the Data section
+		// says where the damaged marker went (RV-3b's contract).
+		const result = await readResult(install);
+		expect(result.status).toBe("failed");
+		expect(result.reason).toBe("corrupt_marker");
+		expect(result.detail).toContain(`set aside as ${setAsideName}`);
+		// The disk's liveness answer is null — the boot's own gate (the REAL
+		// wrapper over the REAL hook and reader) proceeds instead of refusing.
+		expect(await readLiveRestoreMarker(install.dataDir)).toBeNull();
+		const { error, events } = await runBootWrapper(install);
+		expect(error).toBeNull();
+		// The NEXT start finds no marker at all: a quiet ordinary boot, no
+		// restore event — this start's outcome rides the recorded result file.
+		expect(events).toEqual([]);
+		// Nothing else moved.
+		expect(await fileHashes(install, [...install.files.keys()])).toEqual(filesBefore);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: the boot that sets the marker aside reports the recorded outcome and proceeds — the Data section sees the failed record at this very start", async () => {
+		const install = await makeInstall("A");
+		const garbled = "{ this is not json";
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), garbled, "utf-8");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		// ONE call through the boot's own gate: the hook set-asides inside it,
+		// the outcome event goes out, and the boot proceeds to the store open.
+		const { error, events } = await runBootWrapper(install);
+		expect(error).toBeNull();
+		expect(events).toEqual([{ type: "pending-restore", status: "failed", reason: "corrupt_marker" }]);
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(false);
+		await setAsideMarkerName(install);
+		const result = await readResult(install);
+		expect(result.status).toBe("failed");
+		expect(result.reason).toBe("corrupt_marker");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: a marker file that exists but cannot be read (a directory standing at the marker path) is set aside the same way — never a silent no-marker start", async () => {
+		const install = await makeInstall("A");
+		await mkdir(pendingRestoreMarkerPath(install.dataDir), { recursive: true });
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = await runHook(install);
+		expect(outcome.status).toBe("failed");
+		if (outcome.status === "no-marker") throw new Error("expected a recorded outcome, got no-marker");
+		expect(outcome.reason).toBe("corrupt_marker");
+		// The directory is renamed aside whole (a same-volume rename moves a
+		// directory too), the path the boot reads is clear again.
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(false);
+		const setAsideName = await setAsideMarkerName(install);
+		expect(await stat(join(install.backupsDir, setAsideName)).then((entry) => entry.isDirectory())).toBe(true);
+		expect(await readLiveRestoreMarker(install.dataDir)).toBeNull();
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: the recorded applied outcome's own prior install does not hold the install hostage — one replaced folder the result names set-asides the damaged marker", async () => {
+		const install = await makeInstall("A");
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), "{ this is not json", "utf-8");
+		const priorName = await makeReplacedFolder(install, FIXED_STAMP);
+		await writeAppliedResult(install, priorName);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = expectStatus(await runHook(install), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(false);
+		await setAsideMarkerName(install);
+		expect(await readLiveRestoreMarker(install.dataDir)).toBeNull();
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: a second replaced folder the recorded outcome does not name is unexplained swap material — refused and kept", async () => {
+		const install = await makeInstall("A");
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), "{ this is not json", "utf-8");
+		const priorName = await makeReplacedFolder(install, FIXED_STAMP);
+		await writeAppliedResult(install, priorName);
+		await makeReplacedFolder(install, "2026-12-05T12-00-00-000Z");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = expectStatus(await runHook(install), "failed");
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
+		expect(await readLiveRestoreMarker(install.dataDir)).not.toBeNull();
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: a damaged marker beside a missing live database never starts — refused and kept (the swap may sit mid-move)", async () => {
+		const install = await makeInstall("A");
+		// The unreadable-at-all class: today this is a silent no-marker start
+		// on an install whose database is GONE — the exact hole the finding
+		// under RV-3b names. The missing database is doubt by itself.
+		await mkdir(pendingRestoreMarkerPath(install.dataDir), { recursive: true });
+		// The fixture's closed handle lingers until GC (the
+		// releaseClosedDbHandles quirk) — the synchronous full GC is the
+		// deterministic release, then the removal goes through.
+		releaseClosedDbHandles();
+		await rm(install.dbPath, { force: true });
+		expect(await exists(install.dbPath)).toBe(false);
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = await runHook(install);
+		expect(outcome.status).toBe("failed");
+		if (outcome.status === "no-marker") throw new Error("expected a recorded outcome, got no-marker");
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
+		expect(await readLiveRestoreMarker(install.dataDir)).not.toBeNull();
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: a backups/ listing that cannot be read is doubt — the scan never turns a read error into 'no swap began'", async () => {
+		// The one read error the scan can be driven into deterministically on
+		// both CI OSes: `backups` standing as a plain FILE makes readdir fail
+		// (ENOTDIR) while the live database is present, so the scan reaches
+		// the listing with every other fact in its favour — the exact shape
+		// the audit's F1 probe hunted for live (inconclusive there: bun opens
+		// directories with FILE_FLAG_BACKUP_SEMANTICS, and an admin process
+		// cannot be stripped of directory listing by an ACL).
+		const dataRoot = await mkdtemp(join(tmpdir(), "vt-pending-restore-"));
+		await writeFile(join(dataRoot, "vibe-tavern.db"), utf8("a database file"), "utf-8");
+		await writeFile(join(dataRoot, "backups"), "not a directory", "utf-8");
+
+		const evidence = await findSwapBeganEvidence({ dataDir: dataRoot, dbPath: join(dataRoot, "vibe-tavern.db"), log: () => {} });
+		// Doubt, never a verdict: the boot keeps the damaged marker and
+		// refuses through the recovery screen, exactly as for every other
+		// read error inside the scan.
+		expect(evidence).not.toBeNull();
+		expect(evidence).toContain("the disk-truth scan failed");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("RV-3b: a set-aside rename that fails keeps the refusal of today — the marker stays and the boot refuses", async () => {
+		const install = await makeInstall("A");
+		await writeFile(pendingRestoreMarkerPath(install.dataDir), "{ this is not json", "utf-8");
+
+		releaseClosedDbHandles();
+		await waitForSidecarsGone(install.dbPath);
+		const outcome = expectStatus(
+			await runHook(install, {
+				rename: async () => {
+					throw new Error("injected set-aside rename failure");
+				},
+			}),
+			"failed",
+		);
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(install.dataDir))).toBe(true);
+		expect(await readLiveRestoreMarker(install.dataDir)).not.toBeNull();
 	}, SLOW_TEST_TIMEOUT_MS);
 });

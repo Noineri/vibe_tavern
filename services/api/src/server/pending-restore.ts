@@ -71,6 +71,17 @@
  * extras walk, no per-item rollback; it rewrites the outcome from the
  * marker's facts and cleans up. A marker claiming both records is corrupt.
  *
+ * The damaged marker (RV-3b): a marker the hook cannot act on — a file that
+ * exists but cannot be read, content that does not parse, a shape or path
+ * the gate refuses — is decided by the DISK, never by the file's word
+ * (pending-restore-damaged-marker.ts): where no replaced folder stands
+ * unexplained in backups/ and the live database is present, no swap can
+ * have begun — the damaged file is set aside by a rename (never deleted),
+ * the recorded outcome says the restore did not happen and why, and this
+ * boot proceeds ordinarily; anything unexplained (a begun swap's material,
+ * a missing database, a failed set-aside rename) keeps the marker and the
+ * refusal — the recovery screen.
+ *
  * The recovery variant (SU-11/B): a marker with `origin: "recovery"` and
  * `restorePoint: null` was staged from an archive already in `backups/`
  * while the current state could not be archived — by `stageRecoveryRestore`
@@ -135,6 +146,7 @@ import { contentDigestOf, journalFingerprint, journalStateOf, reconcileJournal, 
 import { rollBackAndRecord } from "./pending-restore-rollback.js";
 import { applyMergeMediaOps } from "./pending-merge-media.js";
 import { applyMergeFileOps } from "./pending-merge-files.js";
+import { findSwapBeganEvidence, setDamagedMarkerAside } from "./pending-restore-damaged-marker.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 // The recorded outcome — moved VERBATIM to restore-result.ts (SU-12/A1: the
 // completion/rollback records pushed this file over its 800-line cap) and
@@ -248,17 +260,30 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 
 	// ── 1. The marker ── no marker, no-op: nothing is read further, nothing
 	// written — not even a result file (this boot is an ordinary start).
+	// RV-3b: the read's old fallback conflated "absent" with "exists but
+	// cannot be read" — an unreadable marker was a silent no-op even where a
+	// swap may have begun. The existence probe separates the two; the
+	// unreadable file takes the damaged-marker rule below.
 	const markerPath = pendingRestoreMarkerPath(dataDir);
+	if (!(await exists(markerPath))) return { status: "no-marker" };
 	const rawMarker = await Bun.file(markerPath).text().catch(() => null);
-	if (rawMarker === null) return { status: "no-marker" };
+	if (rawMarker === null) {
+		return await recordDamagedMarkerRefusal(input, dataDir, dbPath, now, move, {
+			reason: "corrupt_marker",
+			detail: "the marker file exists but could not be read",
+			removeMarker: false,
+		});
+	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(rawMarker);
 	} catch (error) {
-		// A marker this build cannot read may name a half-finished swap — it
-		// is never removed; the loud log and the result file say what happened.
-		return await recordRefusal(input, dataDir, now, null, {
+		// A marker this build cannot read may name a half-finished swap — the
+		// disk truth (RV-3b) decides whether it is set aside on an intact
+		// install or kept for the recovery screen; the result file always
+		// says what happened.
+		return await recordDamagedMarkerRefusal(input, dataDir, dbPath, now, move, {
 			reason: "corrupt_marker",
 			detail: messageOf(error),
 			removeMarker: false,
@@ -268,7 +293,7 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 	// ── 2. Shape and path gates (no side effects; refusals recorded here).
 	const gated = gateMarker(dataDir, now, parsed);
 	if ("refusal" in gated) {
-		return await recordRefusal(input, dataDir, now, null, gated.refusal);
+		return await recordDamagedMarkerRefusal(input, dataDir, dbPath, now, move, gated.refusal);
 	}
 
 	// ── 2b. A completed swap (SU-12/A1): the marker records its own
@@ -687,5 +712,52 @@ async function recordRefusal(
 		});
 	}
 	input.log(`[restore] pending restore refused (${refusal.reason}): ${refusal.detail}`);
+	return result;
+}
+
+// ─── The damaged marker's launch rule (RV-3b) ────────────────────────────────
+
+/**
+ * Record a refusal for a marker the hook cannot act on — a file that exists
+ * but cannot be read, content that does not parse, a shape or path the gate
+ * refuses. The DISK decides (pending-restore-damaged-marker.ts, RV-3b — the
+ * supervisor's reading of the owner's rule of 2026-12-12: the user is never
+ * blocked from launching or from trying to repair): when it proves no swap
+ * began — no unexplained replaced folder in backups/, the live database
+ * present — the damaged file is set aside by a rename (never deleted), the
+ * recorded outcome says the restore did not happen and why, and the boot
+ * proceeds (the marker path is clear, so the boot's liveness check answers
+ * resolved). Anything unexplained — a begun swap's material, a missing
+ * database, a failed set-aside rename — keeps the marker and today's
+ * refusal: the boot refuses into the recovery screen exactly as before.
+ * Never throws.
+ */
+async function recordDamagedMarkerRefusal(
+	input: ApplyPendingRestoreInput,
+	dataDir: string,
+	dbPath: string,
+	now: () => Date,
+	move: (from: string, to: string) => Promise<void>,
+	refusal: GateRefusal,
+): Promise<PendingRestoreResult> {
+	const evidence = await findSwapBeganEvidence({ dataDir, dbPath, log: input.log });
+	let setAsideName: string | null = null;
+	if (evidence === null) {
+		setAsideName = await setDamagedMarkerAside({ dataDir, move, now, log: input.log });
+	} else {
+		input.log(`[restore] the damaged marker stays: the disk shows swap material (${evidence}) — the next start refuses again`);
+	}
+	// The recorded detail NAMES the set-aside (RV-3b): the Data section's
+	// technical line (the record's `detail`) must say where the damaged file
+	// went, not only the boot log. The detail is a technical string, never a
+	// locale sentence, so the name is appended verbatim.
+	const recorded: GateRefusal =
+		setAsideName === null
+			? refusal
+			: { ...refusal, detail: `${refusal.detail} (the damaged marker file was set aside as ${setAsideName} in backups)` };
+	const result = await recordRefusal(input, dataDir, now, null, recorded);
+	if (setAsideName !== null) {
+		input.log(`[restore] the damaged pending-restore marker was set aside as ${setAsideName}: the disk proves no swap began — the restore did not happen, Vibe Tavern starts ordinarily`);
+	}
 	return result;
 }
