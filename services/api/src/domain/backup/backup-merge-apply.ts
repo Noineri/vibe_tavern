@@ -652,9 +652,9 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// dependent row that neither arrived again nor was written back is
 			// counted per table — the replacement's named cost, never a silent
 			// loss, never a refusal.
-			const restoredTraceRows = input.tracesIncluded
+			const restoredTraceRows = input.tracesIncluded || dependentPlan.removed.traceCaptureTable === null
 				? {}
-				: restoreReplacedTraces(db, dependentPlan.removed.traceRows, byTable.get("prompt_traces")!, byTable);
+				: restoreReplacedTraces(db, dependentPlan.removed.traceCaptureTable, byTable.get("prompt_traces")!, byTable);
 			const lostDependentRows = countLostDependentRows(db, dependentPlan.removed);
 
 			db.exec("COMMIT");

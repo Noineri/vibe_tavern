@@ -138,10 +138,11 @@ What a schema change must bring:
 | A new table | `unclassified-table` | Its class in `BACKUP_TABLE_CLASSES` (`backup-inventory.ts`). |
 | A new table of class `content` or `traces` | `content-table-without-root` | A rule in `ROOT_ENTITIES`, or an entry in exactly one root's `owns` list (`owned-table-ambiguous` when two roots own it). |
 | A new column ending in `_id` with no declared foreign key | `id-column-unresolved` | Either a reference site on the root it points at, or an entry in `NON_ENTITY_ID_COLUMNS` with the reason it holds an external id. |
+| A new key-like column without the `_id` suffix — `*_ref`, `*_key`, `*_uuid`, `*_guid`, `*_uid` — or a new column bearing a declared secret column's own name (`api_key`, `password`) | `key-like-column-unresolved` | A reference site on the root it points at, an entry in `NON_ENTITY_ID_COLUMNS` with the reason, or — for a credential — its entry in `SECRET_COLUMNS` (the accepted place for that name). |
 | A new declared foreign key (its column ending in `_id`) from one root's family into a `content` or `traces` table of another | `cross-family-fk-without-site` | A reference site for it on the target root. |
 | A new JSON-storing column named `*_json`, on a `content` or `traces` table | `json-column-unresolved` | A `JSON_REFERENCE_SITES` entry (`backup-json-columns.ts`) when its documents hold root-entity ids, or a `JSON_NON_ENTITY_COLUMNS` reason when they do not. |
 | A new JSON-storing column named without the suffix | nothing — the guard cannot see it | An entry in `JSON_COLUMN_NAME_EXCEPTIONS`, and then a verdict as above. |
-| A new column that stores a credential | nothing — the list is not derived | Its entry in `SECRET_COLUMNS`, or the API-keys checkbox stops covering it. |
+| A new column that stores a credential under a name the declared secrets do not share | nothing — the guard can only see the declared names | Its entry in `SECRET_COLUMNS` (which also arms that name everywhere through the key-like rule), or the API-keys checkbox stops covering it. |
 | A new data-dir folder or file that must never travel in a backup | nothing on its own | Its entry in `DATA_DIR_EXCLUSIONS` — one relative name segment (`exclusion-entry-unsafe` only rejects a malformed entry). |
 
 The four classes decide how a table behaves in a merge: `content` is merged per root entity, `singleton` is a table where the current install always wins, `local` is install-local state that never transfers, and `traces` is the trace family behind its checkbox.

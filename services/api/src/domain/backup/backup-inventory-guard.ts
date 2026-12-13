@@ -9,9 +9,11 @@
  * the guard import it from THIS module directly.
  *
  * Every rule turns schema growth into a red test: a new table without a
- * class, a new `*_id` column without a site or a non-entity reason, a new
- * JSON column without a verdict, a moved secret — nothing silently falls out
- * of backup or merge.
+ * class, a new key-like column (`*_id` plus reference-shaped suffixes —
+ * `*_ref`, `*_key`, `*_uuid`, `*_guid`, `*_uid` — or a column bearing a
+ * declared secret column's name) without a site, a non-entity reason, or a
+ * secret declaration, a new JSON column without a verdict, a moved secret —
+ * nothing silently falls out of backup or merge.
  */
 
 import {
@@ -51,6 +53,39 @@ for (const rule of ROOT_ENTITIES) {
 	for (const owned of rule.owns) familyOf.set(owned, rule.root);
 }
 
+/** The `table.column` lookup key shared by every registry index in the guard. */
+const siteKey = (table: string, column: string): string => `${table}.${column}`;
+
+/**
+ * The column-name shapes the guard reads as KEY-LIKE — a name that suggests
+ * the column identifies a row somewhere. `_id` is the convention the sites
+ * follow; the rest are the shapes a reference can hide behind (the
+ * `tts_profiles.provider_ref` precedent — a pointer column found only by a
+ * manual sweep because the guard saw `_id` names alone). On top of the
+ * suffixes, a column bearing one of the DECLARED SECRET COLUMNS' own names
+ * (`api_key`, `password`) is key-like too: a credential-shaped column must
+ * sit where `SECRET_COLUMNS` declares it, or the API-keys checkbox stops
+ * covering it. A key-like column must be a declared reference site, a
+ * non-entity verdict, or a declared secret entry in backup-inventory.ts —
+ * `model_slug`-style catalog slugs and `*_hash` content digests are
+ * deliberately NOT key-like (catalog-slug vocabularies, not entity
+ * references).
+ */
+const KEY_LIKE_COLUMN_SUFFIXES: readonly string[] = ["_id", "_ref", "_key", "_uuid", "_guid", "_uid"];
+
+const keyLikeSuffixOf = (column: string): string | undefined =>
+	KEY_LIKE_COLUMN_SUFFIXES.find((suffix) => column.endsWith(suffix));
+
+/** The declared secret columns' own names — the second key-like shape. The
+ *  set derives from SECRET_COLUMNS so a future secret declaration arms the
+ *  name everywhere at once (a column of that name outside the declaration
+ *  turns red instead of silently escaping the API-keys checkbox). */
+const SECRET_COLUMN_NAMES: ReadonlySet<string> = new Set(SECRET_COLUMNS.map((s) => s.column));
+
+/** The (table, column) entries SECRET_COLUMNS declares — the only places a
+ *  secret-named column is accepted. */
+const DECLARED_SECRET_ENTRIES: ReadonlySet<string> = new Set(SECRET_COLUMNS.map((s) => siteKey(s.table, s.column)));
+
 /** Does this FK site declare a reference that the schema's FK list backs up? */
 function fkMatchesSite(
 	site: ReferenceSite,
@@ -87,7 +122,6 @@ export function findBackupInventoryViolations(
 	}
 
 	// Index every declared site and non-entity entry for lookup.
-	const siteKey = (table: string, column: string) => `${table}.${column}`;
 	const declaredSites = new Map<string, ReferenceSite[]>();
 	for (const rule of ROOT_ENTITIES) {
 		for (const site of rule.sites) {
@@ -99,14 +133,18 @@ export function findBackupInventoryViolations(
 	}
 	const nonEntity = new Set(NON_ENTITY_ID_COLUMNS.map((c) => siteKey(c.table, c.column)));
 
-	// 2. every FK-less `*_id` column is a site or explicitly non-entity. FK
-	// columns are covered by 2b (declared fk sites must match the schema) and
-	// 2c (cross-family FKs must carry a site): an internal-family FK is the
-	// ownership edge the merge engine rewrites during the entity copy itself.
+	// 2. every FK-less key-like column (`*_id` plus the suffix set above, or a
+	// column bearing a declared secret column's name) is a site, an explicitly
+	// non-entity column, or a declared secret entry. FK columns are covered by
+	// 2b (declared fk sites must match the schema) and 2c (cross-family FKs
+	// must carry a site): an internal-family FK is the ownership edge the
+	// merge engine rewrites during the entity copy itself.
 	for (const f of facts) {
 		const fkColumns = new Set(f.foreignKeys.map((fk) => fk.column));
 		for (const column of f.columns) {
-			if (!column.endsWith("_id") || fkColumns.has(column)) continue;
+			const suffix = keyLikeSuffixOf(column);
+			const secretNamed = SECRET_COLUMN_NAMES.has(column);
+			if ((suffix === undefined && !secretNamed) || fkColumns.has(column)) continue;
 			const key = siteKey(f.table, column);
 			const sites = declaredSites.get(key);
 			if (sites) {
@@ -119,9 +157,10 @@ export function findBackupInventoryViolations(
 				continue;
 			}
 			if (nonEntity.has(key)) continue;
+			if (DECLARED_SECRET_ENTRIES.has(key)) continue; // the credential sits where SECRET_COLUMNS declares it
 			violations.push({
-				rule: "id-column-unresolved",
-				detail: `${f.table}.${column} is neither a reference site nor a non-entity column`,
+				rule: suffix === "_id" ? "id-column-unresolved" : "key-like-column-unresolved",
+				detail: `${f.table}.${column} is neither a reference site, a non-entity column, nor a declared secret`,
 			});
 		}
 	}

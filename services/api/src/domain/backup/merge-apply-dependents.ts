@@ -48,13 +48,15 @@
  * The traces-omitted keep: when the backup carries no traces, nothing
  * restores the replaced chats' CURRENT traces that the cascade removed. The
  * capture (also from the cascade simulation) records those `prompt_traces`
- * rows before B1; after the inserts the ones whose owner rows exist in the
- * merged copy are written back with their CURRENT content. An owner that is
- * gone with the replaced family leaves the row unwritten — counted, never
- * silent. A nullable FK association whose target is gone is written back
- * NULLed — the schema's own ON DELETE SET NULL outcome for that association,
- * not a guessed substitute; a NOT NULL owner that is gone leaves the row
- * unrestorable (counted).
+ * rows before B1 — staged as whole rows in a TEMP table on the merged-copy
+ * connection, never a process-side array (CF-1), and read back in row-id
+ * batches by the write-back; after the inserts the ones whose owner rows
+ * exist in the merged copy are written back with their CURRENT content. An
+ * owner that is gone with the replaced family leaves the row unwritten —
+ * counted, never silent. A nullable FK association whose target is gone is
+ * written back NULLed — the schema's own ON DELETE SET NULL outcome for that
+ * association, not a guessed substitute; a NOT NULL owner that is gone leaves
+ * the row unrestorable (counted).
  *
  * The count: the rows of other entities that the replacement removed, minus
  * those written back or arrived again, per table — captured from the same
@@ -79,6 +81,20 @@ import { decodeKey, identityColumns, keyPredicate, ownedAttribution, type MergeK
 /** The traces family root whose rows the traces-omitted write-back restores.
  *  The write-back captures whole rows of THIS table only (see the module doc). */
 const TRACE_FAMILY_ROOT = "prompt_traces";
+
+/** The TEMP table the capture stages the whole `prompt_traces` rows in
+ *  (CF-1: a replaced chat family can hold tens of thousands of trace rows,
+ *  and staging them in a JS array held every row in the process's memory for
+ *  the merge's whole run). The table lives on the merged-copy connection's
+ *  temp database — outside the file, dropped when the connection closes —
+ *  so the write-back reads the captured rows back in row-id batches instead
+ *  of holding them. Created only when a «take from backup» capture runs. */
+const TRACE_CAPTURE_TABLE = "merge_trace_capture";
+
+/** How many captured rows the write-back reads per row-id batch — the read
+ *  chunk that keeps `restoreReplacedTraces` memory-flat over any capture
+ *  size (the capture's own scans batch by ID_BATCH_SIZE bound parameters). */
+const TRACE_READ_BATCH_SIZE = 500;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -112,11 +128,12 @@ export interface RemovedTableRows {
 }
 
 /** What the replacement is predicted to remove: per-table dependent rows for
- *  the lost count, plus the captured full `prompt_traces` rows for the
- *  traces-omitted write-back. */
+ *  the lost count, plus the temp table staging the captured full
+ *  `prompt_traces` rows for the traces-omitted write-back (null when no
+ *  capture ran — the temp table's own rows are never held in the process). */
 export interface ReplacedDependentCapture {
 	readonly rows: ReadonlyMap<string, RemovedTableRows>;
-	readonly traceRows: readonly Record<string, unknown>[];
+	readonly traceCaptureTable: string | null;
 }
 
 export interface DependentRowPlan {
@@ -192,15 +209,25 @@ export function planDependentRows(input: {
 	if (conflictEntities.length === 0) return emptyPlan();
 
 	// The trigger sets: the row ids a dependent's FK value is checked against.
+	// `extendTriggers` answers whether it ADDED anything — the promotion
+	// fixpoint's re-check scheduling rides that signal (a keep-both promotion
+	// whose family ids were all already triggers re-opens no candidate).
 	const triggers = new Map<string, Set<string>>();
-	const extendTriggers = (table: string, ids: readonly string[]): void => {
-		if (ids.length === 0) return;
+	const extendTriggers = (table: string, ids: readonly string[]): boolean => {
+		if (ids.length === 0) return false;
 		let perTable = triggers.get(table);
 		if (perTable === undefined) {
 			perTable = new Set();
 			triggers.set(table, perTable);
 		}
-		for (const id of ids) perTable.add(id);
+		let added = false;
+		for (const id of ids) {
+			if (!perTable.has(id)) {
+				perTable.add(id);
+				added = true;
+			}
+		}
+		return added;
 	};
 	// «take from backup»: simulate B1's deletions and the database's own
 	// ON DELETE CASCADE over the pre-deletion state — the simulation's output
@@ -224,30 +251,67 @@ export function planDependentRows(input: {
 	// from backup» no extension is needed: the simulation already holds every
 	// row the cascade will remove, the promoted entity's deleted rows among
 	// them, and a dependent of a SURVIVING promoted row resolves as it stands.
-	const promotedByRoot = new Map<string, string[]>();
-	let progressed = true;
-	while (progressed) {
-		progressed = false;
-		for (const work of input.classifiedRoots) {
-			const promoted = promotedByRoot.get(work.rule.root) ?? [];
-			for (const item of work.classified) {
-				if (item.classification !== "identical" || promoted.includes(item.encodedKey)) continue;
-				const entity: AttributedEntity = { rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey };
-				if (!entityHangsOnTriggers(input.db, entity, input.byTable, triggers)) continue;
-				promoted.push(item.encodedKey);
-				promotedByRoot.set(work.rule.root, promoted);
-				if (input.policy === "keep-both") {
-					collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers);
-				}
-				progressed = true;
+	//
+	// The work-list shape (CF-1, the quadratic-scan fix): membership is a SET
+	// per root (the former per-item `Array.includes` rescan made every pass
+	// O(identical × promoted)), and a candidate whose check already failed is
+	// re-checked only when the trigger sets have GROWN since — a pass that
+	// promotes nothing therefore ends the fixpoint instead of re-running every
+	// entity's FK queries once more per pass. The verdict is unchanged: an
+	// entity is promoted exactly when its family FK hits the trigger sets at
+	// some point, and a keep-both promotion re-opens every unresolved
+	// candidate by bumping the trigger version.
+	const promotedByRoot = new Map<string, Set<string>>();
+	let triggerVersion = 1;
+	// Candidates start unchecked (-1 < every version), so the first pass runs
+	// every identical entity exactly once.
+	let pending: { readonly work: ClassifiedRootWork; readonly encodedKey: string; checkedAtVersion: number }[] = [];
+	for (const work of input.classifiedRoots) {
+		for (const item of work.classified) {
+			if (item.classification === "identical") pending.push({ work, encodedKey: item.encodedKey, checkedAtVersion: -1 });
+		}
+	}
+	while (pending.length > 0) {
+		const versionAtPassStart = triggerVersion;
+		const pendingAtPassStart = pending.length;
+		const stillPending: typeof pending = [];
+		for (const candidate of pending) {
+			if (candidate.checkedAtVersion === triggerVersion) {
+				// Nothing grew since this candidate's failed check — deciding it
+				// again would answer the same. It waits for the next growth.
+				stillPending.push(candidate);
+				continue;
+			}
+			const entity: AttributedEntity = { rule: candidate.work.rule, keyColumns: candidate.work.keyColumns, encodedKey: candidate.encodedKey };
+			if (!entityHangsOnTriggers(input.db, entity, input.byTable, triggers)) {
+				candidate.checkedAtVersion = triggerVersion;
+				stillPending.push(candidate);
+				continue;
+			}
+			let promoted = promotedByRoot.get(candidate.work.rule.root);
+			if (promoted === undefined) {
+				promoted = new Set();
+				promotedByRoot.set(candidate.work.rule.root, promoted);
+			}
+			promoted.add(candidate.encodedKey);
+			if (input.policy === "keep-both" && collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers)) {
+				triggerVersion += 1;
 			}
 		}
+		// The fixpoint: a pass that promoted nobody (nothing left the list) and
+		// grew the triggers not at all decides no further candidate — every
+		// remaining one failed at the current version and no growth will come.
+		if (triggerVersion === versionAtPassStart && stillPending.length === pendingAtPassStart) break;
+		pending = stillPending;
 	}
 
 	const removed = input.policy === "take-backup"
 		? captureReplacedDependentRows(input.db, input.byTable, conflictEntities, cascadeDeleted)
-		: { rows: new Map<string, RemovedTableRows>(), traceRows: [] };
-	return { promotedByRoot, removed };
+		: emptyRemoved();
+	return {
+		promotedByRoot: new Map<string, readonly string[]>([...promotedByRoot].map(([root, keys]) => [root, [...keys]])),
+		removed,
+	};
 }
 
 /** True when any FOREIGN KEY value of the entity's family rows sits in the
@@ -288,16 +352,18 @@ function entityHangsOnTriggers(
 
 /** Visit the single-column primary-key id of every family row of `entity`
  *  (root row included) in the given schema — the ids the entity owns and its
- *  own rows can be referenced by. Tables without a single-column primary key
- *  (junction tables, keyless roots — nothing references a keyless root by id
- *  today) contribute nothing. */
+ *  own rows can be referenced by. Answers whether ANY visit added an id the
+ *  visitor had not seen (the promotion fixpoint's re-check signal). Tables
+ *  without a single-column primary key (junction tables, keyless roots —
+ *  nothing references a keyless root by id today) contribute nothing. */
 function collectFamilyRowIds(
 	db: Database,
 	schema: string,
 	entity: AttributedEntity,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	visit: (table: string, ids: readonly string[]) => void,
-): void {
+	visit: (table: string, ids: readonly string[]) => boolean,
+): boolean {
+	let added = false;
 	const keyValues = decodeKey(entity.encodedKey);
 	for (const table of [entity.rule.root, ...entity.rule.owns]) {
 		const tableFacts = byTable.get(table);
@@ -309,8 +375,9 @@ function collectFamilyRowIds(
 		const rows = db
 			.query(`SELECT ${q(pk)} FROM ${q(schema)}.${q(table)} AS ${q(table)} WHERE ${filter.sql}`)
 			.all(...filter.params) as Record<string, unknown>[];
-		visit(table, rows.map((row) => String(row[pk])));
+		if (visit(table, rows.map((row) => String(row[pk])))) added = true;
 	}
+	return added;
 }
 
 /**
@@ -473,10 +540,20 @@ function captureReplacedDependentRows(
 		}
 	}
 	const isOwnRow = (table: string, key: string): boolean => ownIdentities.get(table)?.has(key) === true;
+	// The whole-row capture's TEMP staging (CF-1): the captured trace rows
+	// live in the connection's temp database, never in a process-side array —
+	// the write-back (B5) reads them back in row-id batches. The clone carries
+	// the column names/order only (CREATE TABLE AS keeps no constraints), so
+	// the staged rows re-insert into main exactly as they were bound here.
+	const traceFacts = byTable.get(TRACE_FAMILY_ROOT);
+	let traceCaptured = false;
+	if (traceFacts !== undefined && traceFacts.primaryKeys.length === 1) {
+		db.exec(`CREATE TEMP TABLE ${q(TRACE_CAPTURE_TABLE)} AS SELECT * FROM main.${q(TRACE_FAMILY_ROOT)} WHERE 0`);
+		traceCaptured = true;
+	}
 	// The mutable builder for the readonly capture shape (a mutable tuple array
 	// assigns into the readonly field — array covariance).
 	const rows = new Map<string, { readonly identityColumns: readonly string[]; readonly tuples: MergeKeyValue[][] }>();
-	const traceRows: Record<string, unknown>[] = [];
 	for (const [table, tableClass] of Object.entries(BACKUP_TABLE_CLASSES)) {
 		if (tableClass !== "content" && tableClass !== "traces") continue;
 		const facts = byTable.get(table);
@@ -492,15 +569,30 @@ function captureReplacedDependentRows(
 			const targetFacts = byTable.get(fk.targetTable)!;
 			const referenced = fk.to ?? targetFacts.primaryKeys[0];
 			if (referenced !== targetFacts.primaryKeys[0]) continue; // not a pk reference — not simulated
-			if (isTraceFamilyTable) {
-				// Whole rows for the write-back, deduped by the row id (a removed
-				// trace usually matches through more than one of its FK columns).
-				const fullRows = queryIdSetBatches(db, targets, (inList) => `SELECT * FROM main.${q(table)} WHERE ${q(fk.column)} IN (${inList})`);
-				for (const row of fullRows) {
-					const id = String(row[identity[0]]);
-					if (seenTuples.has(`row:${id}`) || isOwnRow(table, JSON.stringify([id]))) continue;
-					seenTuples.add(`row:${id}`);
-					traceRows.push(row);
+			if (isTraceFamilyTable && traceCaptured) {
+				// Whole rows for the write-back, staged per batch into the temp
+				// table — deduped by the row id (a removed trace usually matches
+				// through more than one of its FK columns) and excluding the
+				// replaced entities' own rows, exactly as the former JS array
+				// did; the batch keeps only one scan's rows in the process.
+				const captureColumns = facts.columns;
+				const capturePlaceholders = captureColumns.map(() => "?").join(", ");
+				const ids = [...targets];
+				for (let index = 0; index < ids.length; index += ID_BATCH_SIZE) {
+					const batch = ids.slice(index, index + ID_BATCH_SIZE);
+					const batchRows = db
+						.query(`SELECT * FROM main.${q(table)} WHERE ${q(fk.column)} IN (${batch.map(() => "?").join(", ")})`)
+						.all(...batch) as Record<string, unknown>[];
+					for (const row of batchRows) {
+						const id = String(row[identity[0]]);
+						if (seenTuples.has(`row:${id}`) || isOwnRow(table, JSON.stringify([id]))) continue;
+						seenTuples.add(`row:${id}`);
+						// The captured values are the row's own column values read
+						// straight out of main (text ids, numbers, payload blobs,
+						// nulls) — bound into the staging as such.
+						const binds: SQLQueryBindings[] = captureColumns.map((c) => (row[c] ?? null) as SQLQueryBindings);
+						db.query(`INSERT INTO ${q(TRACE_CAPTURE_TABLE)} VALUES (${capturePlaceholders})`).run(...binds);
+					}
 				}
 			}
 			const tupleRows = queryIdSetBatches(db, targets, (inList) => `SELECT ${identity.map(q).join(", ")} FROM main.${q(table)} WHERE ${q(fk.column)} IN (${inList})`);
@@ -518,29 +610,37 @@ function captureReplacedDependentRows(
 			}
 		}
 	}
-	return { rows, traceRows };
+	return { rows, traceCaptureTable: traceCaptured ? TRACE_CAPTURE_TABLE : null };
+}
+
+/** The capture's empty shape — no capture ran (no temp table exists). */
+function emptyRemoved(): ReplacedDependentCapture {
+	return { rows: new Map<string, RemovedTableRows>(), traceCaptureTable: null };
 }
 
 /** The plan's empty shape — «keep current», or a run with no conflicts. */
 function emptyPlan(): DependentRowPlan {
-	return { promotedByRoot: new Map(), removed: { rows: new Map(), traceRows: [] } };
+	return { promotedByRoot: new Map(), removed: emptyRemoved() };
 }
 
 // ─── The write phases' companions (inside the engine's transaction) ──────────
 
 /**
  * The traces-omitted keep: write back the captured current-install trace rows
- * of the replaced chats, whose owner rows exist in the merged copy. One FK
- * column at a time: a target that exists keeps the value; a SET NULL target
- * that is gone nulls the value (the schema's own deletion outcome for that
- * association); any other missing owner — a NOT NULL chat/branch/message the
- * replacement took with it — leaves the row unrestorable (the lost count
- * reports it). A row whose id is already present is left alone (it arrived
- * again through the normal phases). Returns the per-table written-back count.
+ * of the replaced chats, whose owner rows exist in the merged copy. The rows
+ * are read back from the capture's TEMP table in row-id batches (CF-1: the
+ * capture is never materialized in the process — the batch is the only set of
+ * rows held at once). One FK column at a time: a target that exists keeps the
+ * value; a SET NULL target that is gone nulls the value (the schema's own
+ * deletion outcome for that association); any other missing owner — a NOT
+ * NULL chat/branch/message the replacement took with it — leaves the row
+ * unrestorable (the lost count reports it). A row whose id is already present
+ * is left alone (it arrived again through the normal phases). Returns the
+ * per-table written-back count.
  */
 export function restoreReplacedTraces(
 	db: Database,
-	traceRows: readonly Record<string, unknown>[],
+	traceCaptureTable: string,
 	traceFacts: MergeSchemaFacts,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
 ): Record<string, number> {
@@ -550,41 +650,48 @@ export function restoreReplacedTraces(
 	// primary key), so the id column writes the NOT EXISTS guard.
 	const idColumn = traceFacts.primaryKeys[0];
 	if (idColumn === undefined) return restored;
-	for (const row of traceRows) {
-		const values: Record<string, unknown> = { ...row };
-		let restorable = true;
-		for (const [column, fk] of fkByColumn) {
-			const value = values[column];
-			if (value === null || value === undefined) continue;
-			const targetFacts = byTable.get(fk.targetTable);
-			if (targetFacts === undefined || targetFacts.primaryKeys.length !== 1) {
+	const columns = traceFacts.columns;
+	const insertSql = `INSERT INTO main.${q(traceFacts.table)} (${columns.map(q).join(", ")}) SELECT ${columns.map((c) => `? AS ${q(c)}`).join(", ")} WHERE NOT EXISTS (SELECT 1 FROM main.${q(traceFacts.table)} WHERE ${q(idColumn)} = ?)`;
+	let lastRowId = 0;
+	for (;;) {
+		const batch = db
+			.query(`SELECT rowid AS vt_rowid, * FROM temp.${q(traceCaptureTable)} WHERE rowid > ? ORDER BY rowid LIMIT ?`)
+			.all(lastRowId, TRACE_READ_BATCH_SIZE) as Record<string, unknown>[];
+		if (batch.length === 0) break;
+		for (const row of batch) {
+			lastRowId = Number(row.vt_rowid);
+			const values: Record<string, unknown> = { ...row };
+			let restorable = true;
+			for (const [column, fk] of fkByColumn) {
+				const value = values[column];
+				if (value === null || value === undefined) continue;
+				const targetFacts = byTable.get(fk.targetTable);
+				if (targetFacts === undefined || targetFacts.primaryKeys.length !== 1) {
+					restorable = false;
+					break;
+				}
+				const exists = db
+					.query(`SELECT 1 FROM main.${q(fk.targetTable)} WHERE ${q(fk.to ?? targetFacts.primaryKeys[0])} = ? LIMIT 1`)
+					.get(String(value)) !== null;
+				if (exists) continue;
+				if (fk.onDelete === "SET NULL") {
+					values[column] = null; // the association the schema itself drops on deletion
+					continue;
+				}
 				restorable = false;
 				break;
 			}
-			const exists = db
-				.query(`SELECT 1 FROM main.${q(fk.targetTable)} WHERE ${q(fk.to ?? targetFacts.primaryKeys[0])} = ? LIMIT 1`)
-				.get(String(value)) !== null;
-			if (exists) continue;
-			if (fk.onDelete === "SET NULL") {
-				values[column] = null; // the association the schema itself drops on deletion
-				continue;
+			if (!restorable) continue;
+			// The captured values are the row's own column values read straight
+			// out of main (text ids, numbers, payload blobs, nulls) — bound back
+			// as such.
+			const bindValues: SQLQueryBindings[] = columns.map((c) => (values[c] ?? null) as SQLQueryBindings);
+			const inserted = db.query(insertSql).run(...bindValues, String(row[idColumn]));
+			if (inserted.changes > 0) {
+				restored[traceFacts.table] = (restored[traceFacts.table] ?? 0) + 1;
 			}
-			restorable = false;
-			break;
 		}
-		if (!restorable) continue;
-		const columns = traceFacts.columns;
-		// The captured values are the row's own column values read straight out
-		// of main (text ids, numbers, payload blobs, nulls) — bound back as such.
-		const bindValues: SQLQueryBindings[] = columns.map((c) => (values[c] ?? null) as SQLQueryBindings);
-		const inserted = db
-			.query(
-				`INSERT INTO main.${q(traceFacts.table)} (${columns.map(q).join(", ")}) SELECT ${columns.map((c) => `? AS ${q(c)}`).join(", ")} WHERE NOT EXISTS (SELECT 1 FROM main.${q(traceFacts.table)} WHERE ${q(idColumn)} = ?)`,
-			)
-			.run(...bindValues, String(row[idColumn]));
-		if (inserted.changes > 0) {
-			restored[traceFacts.table] = (restored[traceFacts.table] ?? 0) + 1;
-		}
+		if (batch.length < TRACE_READ_BATCH_SIZE) break;
 	}
 	return restored;
 }

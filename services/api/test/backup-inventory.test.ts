@@ -20,8 +20,10 @@ import {
 	DATA_DIR_EXCLUSIONS,
 	SECRET_COLUMNS,
 	BACKUP_TABLE_CLASSES,
+	ROOT_ENTITIES,
 	type DataDirExclusion,
 } from "../src/domain/backup/backup-inventory.js";
+import { IMAGE_GEN_TARGET_TYPE, REGEX_TARGET_TYPE, TTS_TARGET_TYPE } from "@vibe-tavern/domain";
 import {
 	findBackupInventoryViolations,
 	findDataDirExclusionViolations,
@@ -141,6 +143,112 @@ describe("backup inventory guard — synthetic facts prove each rule fires", () 
 		expect(
 			violations.some((v) => v.rule === "id-column-unresolved" && v.detail.includes("characters.mystery_id")),
 		).toBe(true);
+	});
+
+	// CF-1: the key-like sweep — a reference-shaped column WITHOUT the `_id`
+	// suffix (the `tts_profiles.provider_ref` precedent, once found only by a
+	// manual sweep) turns the guard red on the day it appears on an
+	// already-classified table, until it carries a site or a non-entity
+	// verdict.
+	it("flags a key-like column that is neither a site nor non-entity", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "personas");
+		if (!target) throw new Error("personas table missing from schema facts");
+		target.columns = [...target.columns, "owner_ref"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "key-like-column-unresolved" && v.detail.includes("personas.owner_ref")),
+		).toBe(true);
+		// And it is NOT the plain id-column rule — the suffix set is what fired.
+		expect(
+			violations.some((v) => v.rule === "id-column-unresolved" && v.detail.includes("personas.owner_ref")),
+		).toBe(false);
+	});
+
+	it("sees every key-like suffix shape as key-like", () => {
+		for (const suffix of ["_ref", "_key", "_uuid", "_guid", "_uid"]) {
+			const synthetic = greenBase();
+			const target = synthetic.find((f) => f.table === "personas");
+			if (!target) throw new Error("personas table missing from schema facts");
+			const column = `mystery${suffix}`;
+			target.columns = [...target.columns, column];
+			const violations = findBackupInventoryViolations(synthetic);
+			expect(
+				violations.some((v) => v.rule === "key-like-column-unresolved" && v.detail.includes(`personas.${column}`)),
+			).toBe(true);
+		}
+	});
+
+	// CF-1 audit: the secret names are the second key-like shape — the names
+	// the five declared secret columns share (`api_key`, `password`). A
+	// credential-shaped column outside SECRET_COLUMNS must turn red, or the
+	// API-keys checkbox silently stops covering it.
+	it("flags a password column that is neither a site, nor a verdict, nor a declared secret", () => {
+		const synthetic = greenBase();
+		const target = synthetic.find((f) => f.table === "personas");
+		if (!target) throw new Error("personas table missing from schema facts");
+		target.columns = [...target.columns, "password"];
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.some((v) => v.rule === "key-like-column-unresolved" && v.detail.includes("personas.password")),
+		).toBe(true);
+	});
+
+	it("accepts a secret-named column only where SECRET_COLUMNS declares it", () => {
+		// The declared entry itself (proxy_profiles.password) is green in the
+		// live-schema path above; the same NAME on an undeclared table is red —
+		// including api_key, which also matches the _key suffix.
+		for (const column of ["password", "api_key"]) {
+			const synthetic = greenBase();
+			const target = synthetic.find((f) => f.table === "personas");
+			if (!target) throw new Error("personas table missing from schema facts");
+			target.columns = [...target.columns, column];
+			const violations = findBackupInventoryViolations(synthetic);
+			expect(
+				violations.some((v) => v.rule === "key-like-column-unresolved" && v.detail.includes(`personas.${column}`)),
+			).toBe(true);
+		}
+	});
+
+	it("declares each junction's discriminators from the domain constants the stores write", () => {
+		// CF-1 audit (the critical finding's class): a hand-spelled literal the
+		// junction rows never carry cannot pass — the declared targetTypes must
+		// BE the constants (regex-store writes REGEX_TARGET_TYPE, tts-store
+		// TTS_TARGET_TYPE, image-gen-store IMAGE_GEN_TARGET_TYPE).
+		const polymorphicSites = (table: string): { root: string; types: string[] }[] =>
+			ROOT_ENTITIES.flatMap((r) =>
+				r.sites
+					.filter((s) => s.table === table && s.kind === "polymorphic")
+					.map((s) => ({ root: r.root, types: [...(s.targetTypes ?? [])] })),
+			);
+		expect(polymorphicSites("regex_links")).toEqual([
+			{ root: "characters", types: [REGEX_TARGET_TYPE.Character] },
+			{ root: "prompt_presets", types: [REGEX_TARGET_TYPE.Preset] },
+		]);
+		expect(polymorphicSites("regex_profile_links")).toEqual([
+			{ root: "characters", types: [REGEX_TARGET_TYPE.Character] },
+			{ root: "prompt_presets", types: [REGEX_TARGET_TYPE.Preset] },
+		]);
+		expect(polymorphicSites("tts_profile_links")).toEqual([
+			{ root: "characters", types: [TTS_TARGET_TYPE.Character] },
+			{ root: "personas", types: [TTS_TARGET_TYPE.Persona] },
+		]);
+		expect(polymorphicSites("image_gen_links")).toEqual([
+			{ root: "characters", types: [IMAGE_GEN_TARGET_TYPE.Character] },
+		]);
+	});
+
+	it("stays green on the declared non-id reference site and the declared key-like verdicts", () => {
+		// `tts_profiles.provider_ref` is a declared pointer site (the TTS soft
+		// provider link) and the api_key / stable_key / row_key columns carry
+		// non-entity verdicts — the live-schema zero-violation path above
+		// already proves the union; this pin names the shape explicitly so a
+		// suffix-set regression cannot pass silently.
+		const synthetic = greenBase();
+		const violations = findBackupInventoryViolations(synthetic);
+		expect(
+			violations.filter((v) => v.rule === "key-like-column-unresolved").map((v) => v.detail).join("\n"),
+		).toBe("");
 	});
 
 	it("flags a cross-family FK without a site", () => {

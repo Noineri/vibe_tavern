@@ -20,9 +20,10 @@
  *
  * The guard (`findBackupInventoryViolations`) runs over freshly migrated DB
  * facts and turns schema growth into a red test: a new table without a class,
- * a new `*_id` column without a site or a non-entity reason, a new JSON
- * column without a verdict, a moved secret — nothing silently falls out of
- * backup or merge.
+ * a new key-like column (`*_id` plus the reference-shaped suffixes and the
+ * declared secret columns' own names the guard names) without a site, a
+ * non-entity reason, or a secret declaration, a new JSON column without a
+ * verdict, a moved secret — nothing silently falls out of backup or merge.
  *
  * Polymorphic junction convention: `*_links` tables carry `target_type` +
  * `target_id`; the site declares the discriminator column and the slug values
@@ -46,6 +47,7 @@ import {
 	JSON_NON_ENTITY_COLUMNS,
 	JSON_REFERENCE_SITES,
 } from "./backup-json-columns.js";
+import { IMAGE_GEN_TARGET_TYPE, REGEX_TARGET_TYPE, TTS_TARGET_TYPE } from "@vibe-tavern/domain";
 
 // ─── Data-dir exclusion list ─────────────────────────────────────────────────
 // Inclusion-by-default: everything under the data dir rides the backup except
@@ -267,12 +269,20 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "experience_visuals", column: "character_id", kind: "fk", scope: "external" },
 			{ table: "experience_chat_configs", column: "context_source_character_id", kind: "fk", scope: "external" },
 			{ table: "experience_context_bundles", column: "source_character_id", kind: "pointer", scope: "external" },
+			// Junction literals come from the constants the stores WRITE — never
+			// re-spelled here. The closing review's critical finding (CF-1) was
+			// exactly a hand-written literal ("prompt_preset") the junction rows
+			// never carry: regex junctions write "preset" (REGEX_TARGET_TYPE), so
+			// keep-both never matched the arriving rows and their preset links
+			// kept pointing at the current install's preset. lorebook/script
+			// links have no domain constant — their literals are the stores'
+			// inline unions ('character' | 'persona', lorebook-store/script-store).
 			{ table: "lorebook_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
 			{ table: "script_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
-			{ table: "tts_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
-			{ table: "image_gen_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
-			{ table: "regex_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
-			{ table: "regex_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["character"] },
+			{ table: "tts_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [TTS_TARGET_TYPE.Character] },
+			{ table: "image_gen_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [IMAGE_GEN_TARGET_TYPE.Character] },
+			{ table: "regex_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [REGEX_TARGET_TYPE.Character] },
+			{ table: "regex_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [REGEX_TARGET_TYPE.Character] },
 			{ table: "characters", column: "avatar_source_asset_id", kind: "pointer", scope: "internal", via: "character_assets", note: "gallery row the avatar was set from — same entity's gallery" },
 		],
 		note: "The character's media folder (data/characters/{id}) and gallery files move with the entity in keep-both.",
@@ -288,7 +298,7 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "experience_context_bundles", column: "source_persona_id", kind: "pointer", scope: "external" },
 			{ table: "lorebook_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["persona"] },
 			{ table: "script_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["persona"] },
-			{ table: "tts_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["persona"] },
+			{ table: "tts_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [TTS_TARGET_TYPE.Persona] },
 		],
 	},
 	{
@@ -330,8 +340,11 @@ export const ROOT_ENTITIES: readonly RootEntityRule[] = [
 			{ table: "chats", column: "prompt_preset_id", kind: "fk", scope: "external" },
 			{ table: "ui_settings", column: "active_prompt_preset_id", kind: "fk", scope: "external", note: "set-null FK from the singleton" },
 			{ table: "chat_generation_jobs", column: "prompt_preset_id", kind: "pointer", scope: "external" },
-			{ table: "regex_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["prompt_preset"] },
-			{ table: "regex_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: ["prompt_preset"] },
+			// The regex junction rows carry "preset" (REGEX_TARGET_TYPE.Preset) —
+			// NOT "prompt_preset" (that literal belongs to the copilot
+			// context-links JSON vocabulary, a different vocabulary on purpose).
+			{ table: "regex_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [REGEX_TARGET_TYPE.Preset] },
+			{ table: "regex_profile_links", column: "target_id", kind: "polymorphic", scope: "external", discriminator: "target_type", targetTypes: [REGEX_TARGET_TYPE.Preset] },
 		],
 		note: "Preset rows live in the database since the storage change (the retired data/promptPresets files moved under backups/ by the reconcile).",
 	},
@@ -613,6 +626,21 @@ export const NON_ENTITY_ID_COLUMNS: readonly NonEntityIdColumn[] = [
 	{ table: "skill_orders", column: "skill_id", reason: "skill directory id (files on disk)" },
 	{ table: "tts_profiles", column: "voice_id", reason: "voice catalog id" },
 	{ table: "tts_profiles", column: "narrator_voice_id", reason: "voice catalog id" },
+	// Key-like columns WITHOUT the `_id` suffix (the guard's key-like sweep,
+	// CF-1): the guard treats every `*_ref` / `*_key` / `*_uuid` / `*_guid` /
+	// `*_uid` column — and every column bearing a declared secret column's
+	// own name (`api_key`, `password`) — like an `*_id` one, so a new
+	// reference-shaped or credential-shaped column is declared here, as a
+	// site, or in SECRET_COLUMNS on the day it appears — the `provider_ref`
+	// precedent was found by a manual sweep, the guard now catches the next
+	// one itself.
+	{ table: "provider_profiles", column: "api_key", reason: "secret — guarded by SECRET_COLUMNS (BR-3), never a reference" },
+	{ table: "tts_profiles", column: "api_key", reason: "secret — guarded by SECRET_COLUMNS (BR-3), never a reference" },
+	{ table: "stt_profiles", column: "api_key", reason: "secret — guarded by SECRET_COLUMNS (BR-3), never a reference" },
+	{ table: "image_gen_profiles", column: "api_key", reason: "secret — guarded by SECRET_COLUMNS (BR-3), never a reference" },
+	{ table: "experience_visuals", column: "stable_key", reason: "the visual kit's own provenance key (unique; nulled on a colliding value by the merge's provenance rule)" },
+	{ table: "builtin_experience_dismissals", column: "visual_stable_key", reason: "the built-in visual's catalog key the tombstone names (code-defined)" },
+	{ table: "image_prompt_variants", column: "row_key", reason: "the override's own row identity within its (row_key, family) scope — never a reference" },
 ] as const;
 
 

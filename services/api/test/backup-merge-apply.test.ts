@@ -46,6 +46,10 @@ import {
 	lorebookLinks,
 	promptPresets,
 	providerProfiles,
+	regexPresets,
+	regexLinks,
+	regexProfiles,
+	regexProfileLinks,
 	uiSettings,
 	chatGenerationJobs,
 	promptTraces,
@@ -79,6 +83,9 @@ const LORE = "lore-shared";
 const ENTRY = "entry-shared";
 const PRESET = "preset-shared";
 const PROFILE = "prof-keys";
+/** Shared-history regex rule and profile, each linking the shared preset. */
+const RX_RULE = "rx-shared";
+const RX_PROFILE = "rxprof-shared";
 const TRACE = "trace-1";
 /** Backup-only entities. */
 const CHAR_B_ONLY = "char-b-only";
@@ -122,6 +129,23 @@ async function seedSharedRow(store: StoreContainer, side: "A" | "B"): Promise<vo
 		.run();
 	db.insert(promptPresets)
 		.values({ id: PRESET, name: "Shared Preset", systemPrompt: side === "A" ? "A prompt" : "B prompt", createdAt: NOW, updatedAt: NOW })
+		.run();
+	// A regex rule and a regex profile, both carrying a junction link to the
+	// shared prompt preset (`target_type` holds the junction's own literal
+	// "preset" — REGEX_TARGET_TYPE.Preset, the value regex-store writes).
+	// Under keep-both the rule and the profile re-id with the other shared
+	// entities, and their arriving links must follow the preset's fresh id.
+	db.insert(regexPresets)
+		.values({ id: RX_RULE, name: side === "A" ? "A rule" : "B rule", findRegex: "/x/g", createdAt: NOW, updatedAt: NOW })
+		.run();
+	db.insert(regexLinks)
+		.values({ regexPresetId: RX_RULE, targetType: "preset", targetId: PRESET })
+		.run();
+	db.insert(regexProfiles)
+		.values({ id: RX_PROFILE, name: side === "A" ? "A profile" : "B profile", createdAt: NOW, updatedAt: NOW })
+		.run();
+	db.insert(regexProfileLinks)
+		.values({ regexProfileId: RX_PROFILE, targetType: "preset", targetId: PRESET })
 		.run();
 	db.insert(providerProfiles)
 		.values({ id: PROFILE, name: side === "A" ? "Keys A" : "Keys B", providerPreset: "openai-compatible", endpoint: "https://api.example.com/v1", apiKey: side === "A" ? "sk-current-KEY" : "sk-backup-KEY", createdAt: NOW, updatedAt: NOW })
@@ -518,6 +542,45 @@ describe("merge engine — keep both", () => {
 			expect(scalar(merged, "SELECT avatar_full_asset_id FROM characters WHERE id = ?", charNew)).toBe(assets["asset-2"]);
 			// Nothing skipped: every arriving row of this merge inserted (the
 			// colliding ones were re-id'd, never dropped) — no silent skip.
+			expect(result.skippedRows).toEqual({});
+			expect(result.skippedEntities).toEqual({});
+			expect(fkViolations(merged)).toEqual([]);
+		} finally {
+			merged.close();
+		}
+	});
+
+	// The closing review's critical finding (CF-1): an arriving regex-rule
+	// link and regex-profile link to a prompt preset must rewrite onto the
+	// preset's fresh id — the junction rows carry the literal "preset"
+	// (REGEX_TARGET_TYPE.Preset), and a site that names a literal the rows
+	// never carry leaves the arriving link pointing at the CURRENT install's
+	// preset. The current rule's link stays untouched.
+	it("rewrites an arriving regex link to a prompt preset onto the preset's fresh id", async () => {
+		const { result, merged } = await runMerge("keep-both", true);
+		try {
+			const presetNew = scalar(merged, "SELECT id FROM prompt_presets WHERE system_prompt = 'B prompt' AND id != ?", PRESET) as string;
+			expect(presetNew).toBeTruthy();
+			const ruleNew = scalar(merged, "SELECT id FROM regex_presets WHERE name = 'B rule' AND id != ?", RX_RULE) as string;
+			expect(ruleNew).toBeTruthy();
+			expect(ruleNew).not.toBe(RX_RULE);
+			const profileNew = scalar(merged, "SELECT id FROM regex_profiles WHERE name = 'B profile' AND id != ?", RX_PROFILE) as string;
+			expect(profileNew).toBeTruthy();
+			// THE DEFECT: both arriving links must point at the arriving preset
+			// copy — never at the current install's preset id.
+			expect(
+				scalar(merged, "SELECT target_id FROM regex_links WHERE regex_preset_id = ? AND target_type = 'preset'", ruleNew),
+			).toBe(presetNew);
+			expect(
+				scalar(merged, "SELECT target_id FROM regex_profile_links WHERE regex_profile_id = ? AND target_type = 'preset'", profileNew),
+			).toBe(presetNew);
+			// The current rule's link is never rewritten (only arriving rows are).
+			expect(
+				scalar(merged, "SELECT target_id FROM regex_links WHERE regex_preset_id = ? AND target_type = 'preset'", RX_RULE),
+			).toBe(PRESET);
+			expect(
+				scalar(merged, "SELECT target_id FROM regex_profile_links WHERE regex_profile_id = ? AND target_type = 'preset'", RX_PROFILE),
+			).toBe(PRESET);
 			expect(result.skippedRows).toEqual({});
 			expect(result.skippedEntities).toEqual({});
 			expect(fkViolations(merged)).toEqual([]);

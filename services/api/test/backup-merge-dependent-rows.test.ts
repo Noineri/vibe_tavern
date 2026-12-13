@@ -50,6 +50,9 @@ import {
 	type StoreContainer,
 } from "@vibe-tavern/db";
 import { applyMergePolicies, type MergeApplyResult, type MergeConflictPolicy } from "../src/domain/backup/backup-merge-apply.js";
+import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
+import { BACKUP_SCHEMA, mergeEntityKeyColumns, readSchemaFacts } from "../src/domain/backup/backup-merge-analysis.js";
+import { planDependentRows, restoreReplacedTraces } from "../src/domain/backup/merge-apply-dependents.js";
 
 const NOW = "2026-12-11T00:00:00.000Z";
 
@@ -403,6 +406,152 @@ describe("merge engine — dependent rows follow their parent (RV-8)", () => {
 			expect(fkViolations(merged)).toEqual([]);
 		} finally {
 			merged.close();
+		}
+	});
+});
+
+// ─── CF-1: the capture stages whole trace rows in a TEMP table ───────────────
+// The replaced-traces capture used to hold every removed `prompt_traces` row
+// (payloads included) in one process-side array for the merge's whole run;
+// it now stages them in a TEMP table on the merged-copy connection and the
+// write-back reads them back in row-id batches. The engine-level tests above
+// pin the write-back's BEHAVIOUR; this test pins the staging's SHAPE over a
+// raw connection — a temp table named by the plan, one row per removed trace,
+// no row array anywhere in the plan object.
+
+describe("merge engine — the removed-rows capture staging (CF-1)", () => {
+	it("stages the captured trace rows in a temp table and writes them back from it", async () => {
+		const scratch = join(rootA, `.tmp-dep-capture-${crypto.randomUUID()}.db`);
+		await vacuumIntoWithRetry(dbPathA, scratch);
+		const db = new Database(scratch);
+		try {
+			const byTable = new Map(readSchemaFacts(db).map((f) => [f.table, f]));
+			const chatsRule = ROOT_ENTITIES.find((r) => r.root === "chats");
+			if (chatsRule === undefined) throw new Error("chats root rule missing from the inventory");
+			const keyColumns = [...mergeEntityKeyColumns(byTable.get("chats")!)];
+			const plan = planDependentRows({
+				db,
+				byTable,
+				policy: "take-backup",
+				classifiedRoots: [{
+					rule: chatsRule,
+					keyColumns,
+					classified: [{ classification: "conflict", encodedKey: JSON.stringify([CHAT]) }],
+				}],
+			});
+			// The plan names the temp table and nothing else — the whole rows
+			// live in the connection's temp database, never in the process.
+			expect(plan.removed.traceCaptureTable).toBe("merge_trace_capture");
+			expect(db.query("SELECT name FROM sqlite_temp_master WHERE name = 'merge_trace_capture'").get()).toBeTruthy();
+			// All three of the chat's current traces were captured whole, each
+			// exactly once (the FK scans match a trace through chat/branch/
+			// message and dedupe by row id).
+			expect((db.query("SELECT COUNT(*) AS n FROM temp.merge_trace_capture").get() as { n: number }).n).toBe(3);
+			expect(plan.removed.rows.get("prompt_traces")?.tuples.length).toBe(3);
+			// The merge's write shape: B1 cascade-deletes the traces, then B5
+			// writes the captured rows back from the temp table (owner rows here
+			// survive under the same ids, so every captured row restores).
+			db.exec("DELETE FROM prompt_traces");
+			const traceFacts = byTable.get("prompt_traces")!;
+			const restored = restoreReplacedTraces(db, plan.removed.traceCaptureTable!, traceFacts, byTable);
+			expect(restored).toEqual({ prompt_traces: 3 });
+			expect((db.query("SELECT COUNT(*) AS n FROM prompt_traces").get() as { n: number }).n).toBe(3);
+			expect((db.query("SELECT model FROM prompt_traces WHERE id = ?").get(T_LOCAL) as { model: string }).model).toBe("model-local");
+		} finally {
+			db.close();
+			await rm(scratch, { force: true });
+		}
+	});
+});
+
+// ─── CF-1: the promotion fixpoint stays linear at scale ──────────────────────
+// The fixpoint once re-scanned every identical candidate on every pass with
+// per-item Array.includes membership — quadratic in the candidate count. The
+// work-list rewrite makes the cost linear in the candidates (each checked
+// once, re-checked only on trigger growth), and this test pins that at scale:
+// the plan's wall time over 3× the candidates must stay within 3× plus noise
+// headroom (a reintroduced per-pass full rescan grows the curve faster than
+// the headroom at these sizes). Timing, not a sleep — the assertion bounds
+// the growth of real work.
+
+describe("merge engine — the promotion fixpoint's scaling (CF-1)", () => {
+	const CONFLICT_CHAT = "chat-cf1-scale";
+	const TRACES_TOTAL = 6000;
+	const SMALL_COUNT = 2000;
+	const traceId = (n: number): string => `trace-cf1-${String(n).padStart(5, "0")}`;
+
+	it("times the plan over 2000 and 6000 identical candidates and bounds the growth", async () => {
+		const rootCurrent = await mkdtemp(join(tmpdir(), "vt-merge-dep-scale-a-"));
+		const rootBackup = await mkdtemp(join(tmpdir(), "vt-merge-dep-scale-b-"));
+		await mkdir(join(rootCurrent, "data"), { recursive: true });
+		await mkdir(join(rootBackup, "data"), { recursive: true });
+		const dbPathCurrent = join(rootCurrent, "data", "vibe-tavern.db");
+		const dbPathBackup = join(rootBackup, "data", "vibe-tavern.db");
+		const storesCurrent = await createStoreContainer(dbPathCurrent, join(rootCurrent, "data"));
+		const storesBackup = await createStoreContainer(dbPathBackup, join(rootBackup, "data"));
+		try {
+			// The backup side carries the whole shape: the arriving conflict
+			// chat's family (its ids seed the trigger sets) and TRACES_TOTAL
+			// identical traces hanging on it — every one promotes in the first
+			// pass, each promotion extending the triggers.
+			storesBackup.db.insert(characters)
+				.values({ id: "char-cf1-scale", name: "Scale Host", description: "scale", createdAt: NOW, updatedAt: NOW })
+				.run();
+			storesBackup.db.insert(chats)
+				.values({ id: CONFLICT_CHAT, characterId: "char-cf1-scale", personaId: null, activeBranchId: "branch-cf1-scale", promptPresetId: null, title: "scale chat", createdAt: NOW, updatedAt: NOW })
+				.run();
+			storesBackup.db.insert(chatBranches)
+				.values({ id: "branch-cf1-scale", chatId: CONFLICT_CHAT, parentBranchId: null, label: "branch-cf1-scale", createdAt: NOW })
+				.run();
+			storesBackup.db.insert(messages)
+				.values({ id: "msg-cf1-scale", chatId: CONFLICT_CHAT, branchId: "branch-cf1-scale", role: "user", authorType: "user", position: 0, content: "scale body", state: "active", createdAt: NOW, updatedAt: NOW })
+				.run();
+			const traceValues = Array.from({ length: TRACES_TOTAL }, (_, n) => ({
+				id: traceId(n), chatId: CONFLICT_CHAT, branchId: "branch-cf1-scale", messageId: "msg-cf1-scale",
+				model: "model-scale", presetName: "preset", assembledLayersJson: Buffer.from("{}"), tokenAccountingJson: "{}", latencyMs: 1, createdAt: NOW,
+			}));
+			for (let index = 0; index < traceValues.length; index += 500) {
+				storesBackup.db.insert(promptTraces).values(traceValues.slice(index, index + 500)).run();
+			}
+			storesCurrent.db.$client.close();
+			storesBackup.db.$client.close();
+			const db = new Database(dbPathCurrent);
+			try {
+				db.exec(`ATTACH DATABASE '${dbPathBackup.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
+				const byTable = new Map(readSchemaFacts(db).map((f) => [f.table, f]));
+				const chatsRule = ROOT_ENTITIES.find((r) => r.root === "chats");
+				const tracesRule = ROOT_ENTITIES.find((r) => r.root === "prompt_traces");
+				if (chatsRule === undefined || tracesRule === undefined) throw new Error("root rules missing from the inventory");
+				const timePlan = (traceCount: number): number => {
+					const classified = [];
+					for (let n = 0; n < traceCount; n += 1) classified.push({ classification: "identical" as const, encodedKey: JSON.stringify([traceId(n)]) });
+					const started = performance.now();
+					const plan = planDependentRows({
+						db,
+						byTable,
+						policy: "keep-both",
+						classifiedRoots: [
+							{ rule: chatsRule, keyColumns: [...mergeEntityKeyColumns(byTable.get("chats")!)], classified: [{ classification: "conflict", encodedKey: JSON.stringify([CONFLICT_CHAT]) }] },
+							{ rule: tracesRule, keyColumns: [...mergeEntityKeyColumns(byTable.get("prompt_traces")!)], classified },
+						],
+					});
+					const elapsed = performance.now() - started;
+					// Correctness at scale: every identical candidate promoted.
+					expect(plan.promotedByRoot.get("prompt_traces")?.length).toBe(traceCount);
+					return elapsed;
+				};
+				// Min of two runs per size — the noise floor of the owner's
+				// machine, not one lucky sample, decides the ratio.
+				const small = Math.min(timePlan(SMALL_COUNT), timePlan(SMALL_COUNT));
+				const large = Math.min(timePlan(TRACES_TOTAL), timePlan(TRACES_TOTAL));
+				expect(large / small).toBeLessThan(6);
+				db.exec(`DETACH DATABASE ${BACKUP_SCHEMA}`);
+			} finally {
+				db.close();
+			}
+		} finally {
+			storesCurrent.db.$client.close();
+			storesBackup.db.$client.close();
 		}
 	});
 });
