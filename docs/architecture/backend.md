@@ -1019,6 +1019,7 @@ A new table or folder is carried by a backup automatically; what does not carry 
 
 `backup-json-columns.ts` is the verdict table for ids stored inside JSON: every JSON-storing column of every `content` or `traces` table either declares the shape of the references it carries (rewritten by a merge) or a named reason why it carries none.
 The guard — `findBackupInventoryViolations` and `findDataDirExclusionViolations` in `backup-inventory-guard.ts`, run by `services/api/test/backup-inventory.test.ts` over the freshly migrated schema — turns unclassified schema growth into a red test.
+The guard also fails on a new key-like column of an already-classified table — one ending in `_id`, `_ref`, `_key`, `_uuid`, `_guid` or `_uid`, or bearing a declared secret's own name such as `api_key` or `password` — until a reference site, a `NON_ENTITY_ID_COLUMNS` verdict or a `SECRET_COLUMNS` entry settles it, so a future secret cannot ride into a keys-off export unnoticed.
 [The migration guide](../DATABASE_MIGRATIONS.md#backup-classification-the-inventory-guard) says what a new table, `*_id` column or JSON column must bring.
 
 ### Restore, step by step
@@ -1033,6 +1034,8 @@ The guard — `findBackupInventoryViolations` and `findDataDirExclusionViolation
 
 Abandoned uploads never survive a restart: `sweepStagedUploads` removes every direct child of `backups/staging/` that no live pending-restore marker references once per boot (RV-3) — a kept marker's staged extraction is the next start's swap material, and a boot that finds such a marker refuses before readiness, so the sweep only ever runs on a resolved install.
 After a start that set a damaged marker aside (step 6), the sweep also removes the abandoned staged extraction: the disk proved no swap began, so nothing references it — the set-aside file, the restore point and the archive it was staged from stay (RV-3b).
+The restore extraction's own leftovers are swept by `sweepRestoreExtractionLeftovers` in the same module, scheduled once per start between the pending-restore hook and the store open (`scheduleRestoreLeftoverSweep` in `startup-maintenance.ts`): the `.tmp-restore-item-<id>` and `.tmp-reconcile-<id>` folders a process death left in the middle of a rollback fallback or a reconcile, and the marker's temporary `.tmp-pending-restore.json` — each an unpacked copy of the install that no list shows — are removed, and nothing else is.
+No link is followed, and no `replaced-<timestamp>` folder, archive, set-aside file or staging child carries one of those names.
 
 **2. Validation.** `validateStagedBackup` (`backup-validator.ts`) treats an uploaded archive as untrusted and checks it in full before anything else happens to it: a safe unzip through the one extractor; the shape (a manifest archive, or a legacy zip); the exclusion drop, every dropped entry reported with its reason; the checksums (every manifest entry's size and SHA-256, and every remaining file must be listed); the database; the schema version; the merge analysis.
 The database is inspected on a byte-identical temp copy: opening the extracted file itself — even read-only — would make SQLite create `-wal`/`-shm` sidecars inside the extracted set.
@@ -1103,6 +1106,8 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 - An arriving entity whose family references a row that will not exist in the merged database skips whole — root row and family together — and is counted in the merge accounting the outcome record carries; nothing is skipped silently.
 - Mutually dependent arrivals are decided together (RV-7, `merge-apply-skip-pass.ts`): a group whose members depend only on each other and on the backup arrives whole, and a group with a member that truly cannot arrive is skipped whole with every dependent counted.
 - Dependents are accounted for before a parent is replaced or re-identified (RV-8, `merge-apply-dependents.ts`): identical traces and agent threads that already exist on the current side are promoted to follow the copy that stays, arriving dependents are reattached to their exact copies, and a dependent that cannot be resolved is counted as lost — never given a guessed substitute.
+  The replaced chats' traces are captured into a temporary table and read back in batches of 500, so a large merge never holds them all at once.
+- Every discriminator the inventory declares for a junction comes from its domain constant — the regex links carry `preset` and `character`, the TTS and image-generation links their own kinds — so a `keep-both` rewrite matches the value the rows really hold.
 - User themes and file-backed skills follow the same three policies (RV-9, RV-10): their planned operations ride the marker as `fileOps` and are applied with the merged database by the same move-aside-then-in primitive; `keep-both` lands a differing file beside the current one under a fresh name (`-2`, `-3`), and a file the archive does not carry is never moved aside.
 - The write phase is one transaction with deferred foreign keys: a reference nobody rewrote fails at commit, the merge refuses with `merge_apply_failed`, and its copy is removed — never half-installed.
 

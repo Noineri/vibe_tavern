@@ -115,7 +115,7 @@ All paths can be overridden via environment variables:
 | `VIBE_TAVERN_DATA_DIR` | OS convention (see above) | Root directory for all user data |
 | `VIBE_TAVERN_ROOT_DIR` | `process.cwd()` | Root directory for resolving relative paths |
 | `VIBE_TAVERN_WEB_DIR` | `web/` next to executable | Frontend static files directory |
-| `VIBE_TAVERN_HOST` | `127.0.0.1` | Listen host |
+| `VIBE_TAVERN_HOST` | `0.0.0.0` | Listen host |
 | `VIBE_TAVERN_PORT` | `8787` | Listen port |
 | `VIBE_TAVERN_OPEN_BROWSER` | `1` | Set to `0` to suppress auto-open |
 | `VIBE_TAVERN_QUOTA_POLLING` | *(unset)* | Set to `0` to skip the provider quota poller (used by `bun run test-instance`, see `docs/guides/running-a-test-instance.md`) |

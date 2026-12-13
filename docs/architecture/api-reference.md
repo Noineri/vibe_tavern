@@ -1849,7 +1849,7 @@ Options live in the JSON body: an absent or empty body means both flags off, and
 
 **Response:** the `.vtbackup` bytes (`application/zip`) with `Content-Disposition: attachment` and a `vibe-tavern-<timestamp>.vtbackup` file name.
 
-**Non-2xx:** `400` (a body that is not JSON or fails the schema).
+**Non-2xx:** `400` (a body that is not JSON or fails the schema — an unknown field included: the schema is strict, so a misspelled option is refused by name instead of being silently dropped).
 
 ### `POST /api/backup/upload`
 
