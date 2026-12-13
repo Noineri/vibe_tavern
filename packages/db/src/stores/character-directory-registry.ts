@@ -376,6 +376,10 @@ export class CharacterDirectoryRegistry {
    * against actual on-disk directories AND in-memory reservations owned by
    * OTHER characters. The owner's own current directory never counts as a
    * collision. Does not mutate the map. (HRF-4.)
+   *
+   * forks: 1 — merge-file-plan.ts `collisionResolve` (services/api): the
+   * merge's fresh-id rule over merge-time name sets; this method stays the
+   * registry's own, over on-disk directories and reservations.
    */
   private async collisionResolve(base: string, ownerId: string): Promise<string> {
     // Windows paths are case-insensitive: an out-of-band `Andrea/` must occupy

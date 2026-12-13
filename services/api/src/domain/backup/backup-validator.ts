@@ -447,7 +447,7 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 				detail: error instanceof Error ? error.message : String(error),
 			});
 		}
-		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.keepMergeCopy === true, input.statFree);
+		return await checkExtractedArchive(extractionDir, uploadDir, input.readRunningMigrationJournal, input.currentDbPath, input.dataDir, input.keepMergeCopy === true, input.statFree);
 	} catch (error) {
 		// A refused archive's bytes never linger: staging must be empty of them
 		// even before the next start-up sweep.
@@ -461,13 +461,16 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
  *  `.tmp-` siblings of the extraction dir, never members of the extracted
  *  set. With `currentDbPath` the merge analysis (BR-7) runs after every
  *  check and its counts ride the preview; its refusals clean the extraction
- *  dir like every other refusal. `statFree` is RV-5b's probe seam, handed to
- *  every copy step below (the fold, the inspection, the analysis). */
+ *  dir like every other refusal. `dataDir` is the analysis's live side of
+ *  the file-only content comparison (RV-9). `statFree` is RV-5b's probe
+ *  seam, handed to every copy step below (the fold, the inspection, the
+ *  analysis). */
 async function checkExtractedArchive(
 	extractionDir: string,
 	uploadDir: string,
 	readRunningMigrationJournal: ReadRunningMigrationJournal,
 	currentDbPath: string | undefined,
+	dataDir: string,
 	keepMergeCopy: boolean,
 	statFree?: StatFreeBytes,
 ): Promise<ValidatedBackup> {
@@ -679,6 +682,7 @@ async function checkExtractedArchive(
 			dbFile,
 			rootPrefix,
 			currentDbPath,
+			currentDataDir: dataDir,
 			secretsIncluded: manifest === null ? true : manifest.secretsIncluded,
 			keepCopy: keepMergeCopy === true,
 			statFree,

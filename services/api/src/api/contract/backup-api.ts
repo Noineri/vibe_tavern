@@ -135,7 +135,11 @@ export interface BackupValidateWireResponse {
   /** Rows per ROOT_ENTITIES root table in the extracted DB. */
   readonly entityCounts: Readonly<Record<string, number>>;
   /** Per-root new/identical/conflict counts against THIS install (BR-7).
-   *  Never-analysed roots carry zeros. */
+   *  Never-analysed roots carry zeros. Since RV-9 the keys also name the
+   *  file-only content roots (merge-file-plan.ts's MERGE_FILE_ROOTS —
+   *  `themes` and one key per supported user skill root), so file-backed
+   *  themes and skills participate in the preview and the conflict choice
+   *  like every other content. */
   readonly mergeAnalysis: MergeAnalysis;
   readonly secretsIncluded: boolean;
   readonly tracesIncluded: boolean;

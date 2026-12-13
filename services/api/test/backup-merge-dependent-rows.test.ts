@@ -146,7 +146,8 @@ beforeAll(async () => {
 	storesB.db.$client.close();
 });
 
-/** Run the engine under one policy over the shared fixture. */
+/** Run the engine under one policy over the shared fixture. The file-only
+ *  content inputs stay empty — this fixture carries no themes or skills. */
 async function runMerge(policy: MergeConflictPolicy, tracesIncluded: boolean, backupDbPath: string = dbPathB): Promise<{ result: MergeApplyResult; merged: Database }> {
 	const destination = join(rootA, `.tmp-merged-dep-${policy}-${crypto.randomUUID()}.db`);
 	const result = await applyMergePolicies({
@@ -157,6 +158,8 @@ async function runMerge(policy: MergeConflictPolicy, tracesIncluded: boolean, ba
 		secretsIncluded: true,
 		tracesIncluded,
 		assetFileFacts: {},
+		fileItemFacts: {},
+		fileItemCurrentIds: {},
 	});
 	const merged = new Database(destination, { readonly: true });
 	return { result, merged };
@@ -312,6 +315,8 @@ describe("merge engine — dependent rows follow their parent (RV-8)", () => {
 				secretsIncluded: true,
 				tracesIncluded: false,
 				assetFileFacts: {},
+				fileItemFacts: {},
+				fileItemCurrentIds: {},
 			});
 			const merged = new Database(destination, { readonly: true });
 			try {

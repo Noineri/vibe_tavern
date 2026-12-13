@@ -93,6 +93,8 @@ import { applyMergePolicies, type AssetFileFact } from "./backup-merge-apply.js"
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "./backup-service.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
+import { scanMergeFileContent } from "./merge-file-inventory.js";
+import { collisionResolve } from "./merge-file-plan.js";
 import {
 	RESTORE_POINT_KEEP_COUNT,
 	dataDirRelativePath,
@@ -219,21 +221,10 @@ async function writeIdentityFile(charactersRoot: string, dirName: string, storag
 	await writeFileAtomic(tempPath, identityPath, `${storageId}\n`);
 }
 
-/**
- * Collision-free directory name: the candidate, suffixed `-2`, `-3`, …
- * against the taken set (case-folded — Windows paths are
- * case-insensitive, so every platform honors the stricter rule). The same
- * deterministic rule CharacterDirectoryRegistry.collisionResolve follows,
- * over this staging's name set: the live directories plus the targets the
- * earlier ops already claimed.
- */
-function collisionResolve(candidate: string, taken: ReadonlySet<string>): string {
-	const normalize = (name: string): string => name.toLowerCase();
-	if (!taken.has(normalize(candidate))) return candidate;
-	let n = 2;
-	while (taken.has(normalize(`${candidate}-${n}`))) n += 1;
-	return `${candidate}-${n}`;
-}
+// The collision-free directory-name rule (`-2`/`-3` suffix, case-folded) is
+// merge-file-plan.ts's `collisionResolve` — fork #2 of
+// CharacterDirectoryRegistry.collisionResolve, shared here since RV-9 with
+// the file items' fresh-id derivation (one rule, one module).
 
 /** The staged flat asset file for `assetId`, probed by its extension; null
  *  when the staged tree carries no such asset. */
@@ -351,6 +342,10 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		const resultPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
 		const currentDbStat = await stat(dbPath);
 		await assertStagingRoom({ path: uploadDir, requiredBytes: currentDbStat.size + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
+		// RV-9: the file-only content's facts are probed beside the flat
+		// assets' — the staged tree against the live data dir (fresh per
+		// build, like the asset facts, so a retake sees the current state).
+		const fileItemScan = await scanMergeFileContent(scopeRoot, dataDir);
 		const planResult = await applyMergePolicies({
 			currentDbPath: dbPath,
 			backupDbCopyPath: mergeCopyPath,
@@ -359,6 +354,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			secretsIncluded,
 			tracesIncluded,
 			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
+			fileItemFacts: fileItemScan.facts,
+			fileItemCurrentIds: fileItemScan.currentIds,
 		});
 		return { planResult, resultPath };
 	};
@@ -515,8 +512,12 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			throw storageErrorOrOriginal(error, pendingRestoreMarkerPath(dataDir));
 		}
 
+		const fileEntries = planResult.mediaPlan.fileItems;
+		const fileInserted = fileEntries.filter((entry) => entry.action === "insert").length;
+		const fileOverwritten = fileEntries.filter((entry) => entry.action === "overwrite").length;
+		const fileKeptBoth = fileEntries.filter((entry) => entry.action === "reid").length;
 		input.log(
-			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)})`,
+			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)}), file items ${fileEntries.length} (inserted ${fileInserted}, overwritten ${fileOverwritten}, kept both ${fileKeptBoth}), missing file refs ${planResult.missingFileItems.length}`,
 		);
 		return {
 			restartRequired: true,

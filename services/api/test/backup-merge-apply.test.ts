@@ -195,7 +195,8 @@ const ASSET_FACTS: Readonly<Record<string, AssetFileFact>> = {
 
 /** Run the engine under one policy and open the merged copy for assertions.
  *  `backupDbPath` defaults to the shared backup fixture; a test that needs a
- *  MODIFIED backup side passes its own scratch copy. */
+ *  MODIFIED backup side passes its own scratch copy. The file-only content
+ *  inputs stay empty — this fixture carries no themes or skills. */
 async function runMerge(
 	policy: MergeConflictPolicy,
 	secretsIncluded: boolean,
@@ -211,6 +212,8 @@ async function runMerge(
 		secretsIncluded,
 		tracesIncluded: true,
 		assetFileFacts,
+		fileItemFacts: {},
+		fileItemCurrentIds: {},
 	});
 	const merged = new Database(destination, { readonly: true });
 	return { result, merged };
@@ -670,6 +673,8 @@ describe("merge engine — mutually dependent arrivals (RV-7)", () => {
 		secretsIncluded: true,
 		tracesIncluded: true,
 		assetFileFacts: {},
+		fileItemFacts: {},
+		fileItemCurrentIds: {},
 	});
 		const merged = new Database(destination, { readonly: true });
 		return { result, merged };
@@ -865,6 +870,8 @@ describe("merge engine — mutually dependent arrivals (RV-7)", () => {
 				secretsIncluded: true,
 				tracesIncluded: true,
 				assetFileFacts: {},
+				fileItemFacts: {},
+				fileItemCurrentIds: {},
 			});
 		} catch (error) {
 			failure = error;

@@ -356,7 +356,8 @@ const ASSET_FACTS: Readonly<Record<string, AssetFileFact>> = {
 	[ASSET]: "differs",
 };
 
-/** Run keep-both and open the merged copy for assertions. */
+/** Run keep-both and open the merged copy for assertions. The file-only
+ *  content inputs stay empty — this fixture carries no themes or skills. */
 async function runKeepBoth(): Promise<{ result: MergeApplyResult; merged: Database }> {
 	const destination = join(rootA, `.tmp-merged-json-${crypto.randomUUID()}.db`);
 	const result = await applyMergePolicies({
@@ -367,6 +368,8 @@ async function runKeepBoth(): Promise<{ result: MergeApplyResult; merged: Databa
 		secretsIncluded: true,
 		tracesIncluded: true,
 		assetFileFacts: ASSET_FACTS,
+		fileItemFacts: {},
+		fileItemCurrentIds: {},
 	});
 	const merged = new Database(destination, { readonly: true });
 	return { result, merged };
@@ -540,6 +543,8 @@ describe("merge engine — JSON references under keep both", () => {
 			secretsIncluded: true,
 			tracesIncluded: true,
 			assetFileFacts: ASSET_FACTS,
+			fileItemFacts: {},
+			fileItemCurrentIds: {},
 		});
 		const merged = new Database(destination, { readonly: true });
 		try {

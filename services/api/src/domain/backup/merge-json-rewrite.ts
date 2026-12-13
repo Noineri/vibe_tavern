@@ -32,6 +32,7 @@ import { Database } from "bun:sqlite";
 import { JSON_REFERENCE_SITES, type JsonIdPath, type JsonKeyValueMap, type JsonKeyMap, type JsonReferenceSite } from "./backup-json-columns.js";
 import { q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
 import { keyPredicate, type MergeKeyValue } from "./merge-apply-statements.js";
+import { MERGE_FILE_JSON_SITES } from "./merge-file-plan.js";
 
 /** The id map read: the new id for a re-id'd entity of `root`, else the same
  *  id. Backed by the engine's fully seeded map (every re-id lands there
@@ -213,6 +214,20 @@ function descend(container: unknown, path: readonly string[], index: number): un
 export function buildJsonSiteIndex(): ReadonlyMap<string, readonly JsonReferenceSite[]> {
 	const byTable = new Map<string, JsonReferenceSite[]>();
 	for (const site of JSON_REFERENCE_SITES) {
+		const list = byTable.get(site.table) ?? [];
+		list.push(site);
+		byTable.set(site.table, list);
+	}
+	// RV-9: the file-only content's JSON reference sites — bare id arrays of
+	// a FILE root (no DB table); the same walker rewrites them through the
+	// engine's id map, seeded by the file plan's re-id seeds.
+	for (const fileSite of MERGE_FILE_JSON_SITES) {
+		const site: JsonReferenceSite = {
+			table: fileSite.table,
+			column: fileSite.column,
+			paths: [{ path: ["[]"], root: fileSite.root }],
+			note: fileSite.note,
+		};
 		const list = byTable.get(site.table) ?? [];
 		list.push(site);
 		byTable.set(site.table, list);

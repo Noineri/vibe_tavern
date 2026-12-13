@@ -70,6 +70,7 @@ import {
 	type MergeAnalysis,
 	type MergeSchemaFacts,
 } from "../src/domain/backup/backup-merge-analysis.js";
+import { MERGE_FILE_ROOTS } from "../src/domain/backup/merge-file-plan.js";
 import { extractArchive } from "../src/server/archive-extract.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -256,6 +257,7 @@ async function analyseArchive(bytes: Uint8Array, secretsIncluded: boolean): Prom
 		dbFile: validated.dbFile,
 		rootPrefix: validated.rootPrefix,
 		currentDbPath: dbPath,
+		currentDataDir: dataDir,
 		secretsIncluded,
 		...analysisTestRemovalSeams(),
 	});
@@ -290,9 +292,16 @@ function analysisTestRemovalSeams(): { rm: (path: string) => Promise<void>; dela
 
 /** The analysis covers the ONE entity list, and a backup entity is always in
  *  exactly one bucket: new + identical + conflict equals the preview's count
- *  of that root's rows (both are backup-side counts). */
+ *  of that root's rows (both are backup-side counts). Since RV-9 the list
+ *  also names the file-only content roots (themes and the skill roots —
+ *  this fixture carries no such files, so they answer zeros). */
 function expectAnalysisCoversEntityList(analysis: MergeAnalysis, validated: ValidatedBackup): void {
-	expect(Object.keys(analysis).sort()).toEqual(ROOT_ENTITIES.map((rule) => rule.root).sort());
+	expect(Object.keys(analysis).sort()).toEqual(
+		[...ROOT_ENTITIES.map((rule) => rule.root), ...MERGE_FILE_ROOTS.map((root) => root.path)].sort(),
+	);
+	for (const root of MERGE_FILE_ROOTS) {
+		expect(analysis[root.path]).toEqual({ new: 0, identical: 0, conflict: 0 });
+	}
 	for (const rule of ROOT_ENTITIES) {
 		const counts = analysis[rule.root];
 		// The root name rides in both strings so a failure names its root.
@@ -411,6 +420,7 @@ describe("disjoint installs", () => {
 			dbFile: validated.dbFile,
 			rootPrefix: validated.rootPrefix,
 			currentDbPath: dbPath,
+			currentDataDir: dataDir,
 			secretsIncluded: false,
 			...analysisTestRemovalSeams(),
 		});
@@ -713,6 +723,7 @@ describe("analyseStagedBackupForMerge — the temp copy's removal order (FIX-V1)
 			dbFile: validated.dbFile,
 			rootPrefix: validated.rootPrefix,
 			currentDbPath: dbPath,
+			currentDataDir: dataDir,
 			secretsIncluded: false,
 			rm: async (path) => {
 				removalOrder.push(path);

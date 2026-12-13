@@ -29,6 +29,7 @@ import {
 	JSON_NON_ENTITY_COLUMNS,
 	JSON_REFERENCE_SITES,
 } from "./backup-json-columns.js";
+import { MERGE_FILE_JSON_SITES, MERGE_FILE_ROOTS, MERGE_FILE_SCALAR_SITES } from "./merge-file-plan.js";
 
 // ─── Guard ───────────────────────────────────────────────────────────────────
 
@@ -259,6 +260,19 @@ export function findBackupInventoryViolations(
 		const f = byTable.get(exception.table);
 		if (!f || !f.columns.includes(exception.column)) {
 			violations.push({ rule: "json-exception-column-missing", detail: `${exception.table}.${exception.column}: the JSON-name exception names a column that does not exist` });
+		}
+	}
+
+	// 9. the merge's file-only content reference sites (RV-9) point at
+	// existing tables/columns — a rename or drop turns the guard red instead
+	// of leaving the merge rewriting into a column that is no longer there.
+	for (const site of [...MERGE_FILE_SCALAR_SITES, ...MERGE_FILE_JSON_SITES]) {
+		const f = byTable.get(site.table);
+		if (!f || !f.columns.includes(site.column)) {
+			violations.push({ rule: "file-reference-column-missing", detail: `${site.table}.${site.column}: the file-content reference site names a column that does not exist` });
+		}
+		if (!MERGE_FILE_ROOTS.some((root) => root.path === site.root)) {
+			violations.push({ rule: "file-reference-root-unknown", detail: `${site.table}.${site.column}: references root ${site.root}, which is not a supported file root` });
 		}
 	}
 

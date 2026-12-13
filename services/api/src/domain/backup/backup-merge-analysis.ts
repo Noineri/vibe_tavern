@@ -46,6 +46,19 @@
  * Unanalysed roots carry all-zero counts so the analysis covers the ONE
  * entity list, aligned with the preview's `entityCounts`.
  *
+ * File-only content (RV-9, wave 9 item 9): the analysis also classifies the
+ * content a full archive carries as files — the user themes and the
+ * file-backed skill libraries — against the current install's data dir,
+ * through the same three buckets and the same probed-facts split the flat
+ * assets use (merge-file-inventory.ts walks both trees; merge-file-plan.ts
+ * holds the vocabulary). The counts ride `mergeAnalysis` under the FILE
+ * ROOT paths (merge-file-plan.ts's `MERGE_FILE_ROOTS` — `themes` and one key
+ * per supported skill root), zeros when the archive carries none, so the
+ * preview's analysis covers ONE list: the database roots plus the file
+ * roots. File-only content participates in the conflict choice like every
+ * other content (the plan's own wording); the planning is the engine's
+ * (backup-merge-apply.ts B3b) and the file operations are RV-10's.
+ *
  * Entity keys: a content root is keyed on its single-column primary key —
  * or, when it has none (a keyless root like `agent_review_rounds`, a 1:1
  * satellite of its owner), on its whole-table single-column UNIQUE columns
@@ -84,6 +97,8 @@ import { unprocessable } from "../../shared/errors.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { ROOT_ENTITIES, SECRET_COLUMNS, type RootEntityRule } from "./backup-inventory.js";
 import type { InventoryViolation } from "./backup-inventory-guard.js";
+import { scanMergeFileContent } from "./merge-file-inventory.js";
+import { MERGE_FILE_ROOTS, type MergeFileItemFacts } from "./merge-file-plan.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -166,6 +181,9 @@ export interface AnalyseStagedBackupForMergeInput {
 	readonly rootPrefix: string;
 	/** The current install's DB file path — opened read-only here. */
 	readonly currentDbPath: string;
+	/** The current install's data directory — the live side of the file-only
+	 *  content comparison (RV-9: themes and skills). */
+	readonly currentDataDir: string;
 	readonly secretsIncluded: boolean;
 	/** True → the upgraded snapshot copy is NOT removed after the comparison:
 	 *  the merge staging (BR-8) consumes it as the merge's backup side, so
@@ -587,6 +605,29 @@ function compareAgainstCurrent(db: Database, secretsIncluded: boolean): MergeAna
 	return analysis;
 }
 
+/**
+ * The file-only content's per-root counts from the scanned facts — the same
+ * three buckets as the database roots; every supported root carries an entry
+ * (zeros when the archive carries none) so the analysis covers the ONE list:
+ * the database roots plus the file roots.
+ */
+function fileContentCounts(fileFacts: MergeFileItemFacts): Record<string, MergeEntityCounts> {
+	const counts: Record<string, { new: number; identical: number; conflict: number }> = {};
+	for (const root of MERGE_FILE_ROOTS) {
+		counts[root.path] = { new: 0, identical: 0, conflict: 0 };
+	}
+	for (const [root, rootFacts] of Object.entries(fileFacts)) {
+		const tally = counts[root];
+		if (tally === undefined) continue; // the walk only produces supported roots
+		for (const fact of Object.values(rootFacts)) {
+			if (fact === "missing-live") tally.new += 1;
+			else if (fact === "identical") tally.identical += 1;
+			else tally.conflict += 1;
+		}
+	}
+	return counts;
+}
+
 // ─── The analyser ────────────────────────────────────────────────────────────
 
 /**
@@ -649,10 +690,14 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 
 		// (3) The current database read-only; the upgraded copy attached as the
 		// backup side. The comparison reads only — neither side is written.
+		// (RV-9) After it, the file-only content — themes and skills — is
+		// classified from the staged tree against the current data dir and
+		// merges its counts under the file roots' keys.
 		current = new Database(input.currentDbPath, { readonly: true });
 		current.exec(`ATTACH DATABASE '${copyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
 		const analysis = compareAgainstCurrent(current, input.secretsIncluded);
-		return { analysis, copyPath: input.keepCopy === true ? copyPath : null };
+		const fileScan = await scanMergeFileContent(join(input.extractionDir, input.rootPrefix), input.currentDataDir);
+		return { analysis: { ...analysis, ...fileContentCounts(fileScan.facts) }, copyPath: input.keepCopy === true ? copyPath : null };
 	} finally {
 		if (current !== null) {
 			try {

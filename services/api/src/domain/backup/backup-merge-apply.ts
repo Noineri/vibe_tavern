@@ -105,6 +105,16 @@
  * data folder holds retired text since the storage change (SU-8 moved it
  * into the staged tree's own pre-unification folder during validation), so
  * the plan is media only by construction.
+ *
+ * File-only content (RV-9, wave 9 item 9): the plan also carries the user
+ * themes and the file-backed skills the probed facts classify (`fileItems` —
+ * merge-file-plan.ts holds the vocabulary and the per-policy planner). A
+ * keep-both re-id of a skill seeds the id map, so every ARRIVING row's skill
+ * reference (the declared file-reference sites) follows the fresh id, and a
+ * reference that names a file neither side carries is counted and named
+ * (`missingFileItems`) — never a refusal (the owner's rule of 2026-12-12).
+ * The current install's rows are never rewritten. The file operations that
+ * place the chosen files are RV-10's.
  */
 
 import { Database } from "bun:sqlite";
@@ -123,34 +133,47 @@ import {
 	type MergeSchemaFacts,
 } from "./backup-merge-analysis.js";
 import {
+	arrivalsFor,
 	buildSiteIndex,
+	collectArrivingFileReferences,
 	decodeKey,
 	deleteFamilyRows,
+	FAMILY_MEDIA_ROOTS,
 	ID_MAP_TABLE,
 	identityColumns,
 	isProvenanceColumn,
 	keyPredicate,
 	ownedAttribution,
+	readDisplayName,
 	rewriteForColumn,
 	updateRootRow,
+	type ArrivingEntity,
 	type DeclaredSite,
 	type MergeKeyValue,
+	type RootWork,
 } from "./merge-apply-statements.js";
+import {
+	missingFileItemsFromReferences,
+	planMergeFileItems,
+	type MergeConflictPolicy,
+	type MergeFileItemFacts,
+	type MergeFileCurrentIds,
+	type MergeFilePlanEntry,
+} from "./merge-file-plan.js";
 import { resolveArrivalDecisions } from "./merge-apply-skip-pass.js";
 import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, restoreReplacedTraces, type ClassifiedRootWork } from "./merge-apply-dependents.js";
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-/** The ONE conflict choice the user made for all conflicts (the plan's
- *  "ask on restore" rule — one choice, per root entity). */
-export type MergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
-
-export const MERGE_CONFLICT_POLICIES: readonly MergeConflictPolicy[] = [
-	"keep-current",
-	"take-backup",
-	"keep-both",
-] as const;
+/**
+ * The ONE conflict choice the user made for all conflicts (the plan's
+ * "ask on restore" rule — one choice, per root entity). Declared in
+ * merge-file-plan.ts since RV-9 (the extracted file planner needs it without
+ * importing the engine); re-exported here so every importer keeps its path.
+ */
+export { MERGE_CONFLICT_POLICIES } from "./merge-file-plan.js";
+export type { MergeConflictPolicy } from "./merge-file-plan.js";
 
 /** The probed file fact for one legacy flat-asset id (`data/assets/{id}.{ext}`),
  *  supplied by the stager which owns the filesystem. */
@@ -175,6 +198,15 @@ export interface ApplyMergePoliciesInput {
 	readonly tracesIncluded: boolean;
 	/** Per flat-asset id, how the two sides' files compare. */
 	readonly assetFileFacts: Readonly<Record<string, AssetFileFact>>;
+	/** RV-9: per file root, per backup-carried item id, how the two sides'
+	 *  files compare (merge-file-inventory.ts's probe of the staged tree vs
+	 *  the live data dir — the engine stays filesystem-free, the stager
+	 *  probes, exactly like the flat-asset facts). */
+	readonly fileItemFacts: MergeFileItemFacts;
+	/** RV-9: per file root, the CURRENT install's item ids — the collision
+	 *  set a keep-both fresh id resolves against and the resolvability side
+	 *  of the missing-reference count. */
+	readonly fileItemCurrentIds: MergeFileCurrentIds;
 }
 
 /** One arriving media-bearing entity the stager must move a folder for. */
@@ -199,6 +231,10 @@ export interface MergeMediaAssetEntry {
 export interface MergeMediaPlan {
 	readonly entities: readonly MergeMediaEntityEntry[];
 	readonly assets: readonly MergeMediaAssetEntry[];
+	/** RV-9: the arriving file-only content — user themes and file-backed
+	 *  skills — under the ONE conflict choice (merge-file-plan.ts's planner;
+	 *  the file operations that place them are RV-10's). */
+	readonly fileItems: readonly MergeFilePlanEntry[];
 }
 
 export interface MergeApplyResult {
@@ -235,40 +271,27 @@ export interface MergeApplyResult {
 	 *  and that neither arrived again nor were written back — per table, the
 	 *  replacement's named cost (RV-8's no-silent-loss rule). */
 	readonly lostDependentRows: Readonly<Record<string, number>>;
+	/** File-only content references inside ARRIVING rows that name a file
+	 *  neither side carries — counted and named (RV-9), never a refusal
+	 *  (the owner's rule of 2026-12-12). Deduped per root+id, sorted. */
+	readonly missingFileItems: readonly { readonly root: string; readonly id: string }[];
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
-/** The content roots whose entities carry an on-disk media folder, and the
- *  kind the stager must handle. Every other data folder holds retired text
- *  since the storage change (see the module doc). */
-const FAMILY_MEDIA_ROOTS: Readonly<Record<string, "character" | "persona">> = {
-	characters: "character",
-	personas: "persona",
-};
-
-/** The display-name column of the media roots (the stager's directory-name
- *  derivation input). */
-const MEDIA_DISPLAY_NAME_COLUMN = "name";
+// FAMILY_MEDIA_ROOTS and MEDIA_DISPLAY_NAME_COLUMN (the media-bearing roots
+// and the display-name read the media plan is built from) moved VERBATIM to
+// merge-apply-statements.ts with the RV-9 file-reference work — the row-read
+// helpers sit beside the attribution vocabulary they are built on, and the
+// extraction keeps this file under its arch-gate cap.
 
 /** Family tables whose id IS the content (see the module doc). */
 const CONTENT_ADDRESSED_TABLES: ReadonlySet<string> = new Set(["prompt_trace_chunks"]);
 
-/** Which entities each policy arrives with: identical entities never arrive
- *  (nothing differs), keep-current arrives with new entities only, the other
- *  two also apply their choice to every conflict. */
-function arrivalsFor(policy: MergeConflictPolicy): readonly ("new" | "conflict")[] {
-	return policy === "keep-current" ? ["new"] : ["new", "conflict"];
-}
-
-interface RootWork {
-	readonly rule: RootEntityRule;
-	readonly keyColumns: readonly string[];
-	/** The arriving entities: classification + encoded key. "promoted" marks
-	 *  an identical dependent entity the dependent plan (Phase A2) turned into
-	 *  an arrival — see the module doc and merge-apply-dependents.ts. */
-	readonly arrivals: readonly { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[];
-}
+// Which entities each policy arrives with, and the phase vocabulary the
+// write phases walk (RootWork / ArrivingEntity) — moved VERBATIM to
+// merge-apply-statements.ts with the RV-9 file-reference work (the same
+// extraction remedy as every phase helper before).
 
 // The statement builders this module's phases are written with — the key
 // predicates, the family-row attribution, the per-column reference
@@ -526,6 +549,20 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				}
 			}
 
+			// ── B3b (RV-9): the file-only content — user themes and the
+			// file-backed skill libraries. The probed facts classify each item;
+			// the ONE choice decides every conflict exactly as it decides a
+			// database entity's (merge-file-plan.ts's planner: keep-current plans
+			// nothing, take-backup overwrites the current name, keep-both re-ids
+			// under a fresh, collision-free id). A re-id seeds the id map BEFORE
+			// the inserts, so every arriving row's skill reference (the declared
+			// file-reference sites) follows the fresh id; current rows are never
+			// rewritten — the map only carries arriving content.
+			const filePlan = planMergeFileItems(input.conflictPolicy, input.fileItemFacts, input.fileItemCurrentIds);
+			for (const seed of filePlan.reidSeeds) {
+				seedMap(seed.root, seed.backupId, seed.appliedId);
+			}
+
 			// ── B4. The inserts: one statement per arriving entity per family
 			// table, every reference column rewritten through the id map, and a
 			// post-rewrite NOT EXISTS so a row whose identity cannot be made
@@ -556,21 +593,46 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				else if (input.conflictPolicy === "keep-both") applied.keptBoth += 1;
 				// (a take-backup conflict was counted at its update, above)
 
-				const mediaKind = FAMILY_MEDIA_ROOTS[work.rule.root];
-				if (mediaKind !== undefined) {
-					const backupId = String(keyValues[0]);
-					const reidTo = seededMap.get(work.rule.root)?.get(backupId);
-					mediaEntities.push({
-						kind: mediaKind,
-						backupId,
-						appliedId: reidTo ?? backupId,
-						// A promoted identical media entity is not an overwrite (its
-						// parent is) — it arrives as its own insert/re-id copy.
-						action: reidTo !== undefined ? "reid" : arrival.classification === "conflict" ? "overwrite" : "insert",
-						displayName: readDisplayName(byTable.get(work.rule.root), db, work, keyValues),
-					});
+					const mediaKind = FAMILY_MEDIA_ROOTS[work.rule.root];
+					if (mediaKind !== undefined) {
+						const backupId = String(keyValues[0]);
+						const reidTo = seededMap.get(work.rule.root)?.get(backupId);
+						mediaEntities.push({
+							kind: mediaKind,
+							backupId,
+							appliedId: reidTo ?? backupId,
+							// A promoted identical media entity is not an overwrite (its
+							// parent is) — it arrives as its own insert/re-id copy.
+							action: reidTo !== undefined ? "reid" : arrival.classification === "conflict" ? "overwrite" : "insert",
+							displayName: readDisplayName(byTable.get(work.rule.root), db, work, keyValues),
+						});
+					}
 				}
-			}
+
+				// ── B4b (RV-9): the arriving rows' file references. A value at a
+				// declared file-reference site that names a file neither side
+				// carries is counted and named — never a refusal, never a silent
+				// loss (the owner's rule); a reference either side can satisfy
+				// resolves (a kept-both re-id already rewrote it above). Rows that
+				// do not arrive contribute nothing; the current install's rows are
+				// never read for this (their references were resolvable or not
+				// before the merge — not its doing). Unparseable JSON documents
+				// yield no ids here; the JSON fix-up pass counts them.
+				const referencedByRoot: Record<string, Set<string>> = {};
+				for (const [index, entity] of entities.entries()) {
+					if (decisions.get(index) !== "insert") continue;
+					for (const [root, ids] of Object.entries(
+						collectArrivingFileReferences(db, entity.work.rule, byTable, entity.work.keyColumns, decodeKey(entity.arrival.encodedKey)),
+					)) {
+						let set = referencedByRoot[root];
+						if (set === undefined) {
+							set = new Set<string>();
+							referencedByRoot[root] = set;
+						}
+						for (const id of ids) set.add(id);
+					}
+				}
+				const missingFileItems = missingFileItemsFromReferences(referencedByRoot, input.fileItemFacts, input.fileItemCurrentIds);
 
 			// ── B5 (RV-8, still inside the transaction): the dependent rows'
 			// write-side companions. With traces omitted the replaced chats'
@@ -587,7 +649,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			db.exec("COMMIT");
 			succeeded = true;
 			return {
-				mediaPlan: { entities: mediaEntities, assets: mediaAssets },
+				mediaPlan: { entities: mediaEntities, assets: mediaAssets, fileItems: filePlan.entries },
 				destinationPath: input.destinationPath,
 				applied,
 				skippedEntities,
@@ -596,6 +658,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				promotedDependents,
 				restoredTraceRows,
 				lostDependentRows,
+				missingFileItems,
 			};
 		} catch (error) {
 			try {
@@ -633,30 +696,6 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			}
 		}
 	}
-}
-
-/** One arriving entity of the flat write-phase list: its root rule and its
- *  classification + encoded key. "promoted" marks an identical dependent the
- *  dependent plan turned into an arrival (RV-8). The skip pass
- *  (merge-apply-skip-pass.ts) consumes this list by the same shape. */
-interface ArrivingEntity {
-	readonly work: RootWork;
-	readonly arrival: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string };
-}
-
-/** The arriving root row's display name, for the stager's directory-name
- *  derivation; "" when the schema has no such column. */
-function readDisplayName(
-	rootFacts: MergeSchemaFacts | undefined,
-	db: Database,
-	work: RootWork,
-	keyValues: readonly MergeKeyValue[],
-): string {
-	if (rootFacts === undefined || !rootFacts.columns.includes(MEDIA_DISPLAY_NAME_COLUMN)) return "";
-	const row = db
-		.query(`SELECT ${q(MEDIA_DISPLAY_NAME_COLUMN)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`)
-		.get(...keyValues) as Record<string, unknown> | null;
-	return typeof row?.[MEDIA_DISPLAY_NAME_COLUMN] === "string" ? (row[MEDIA_DISPLAY_NAME_COLUMN] as string) : "";
 }
 
 /** An entity key for diagnostics: the values, comma-joined. */

@@ -16,6 +16,7 @@
 import { Database } from "bun:sqlite";
 import { NON_ENTITY_ID_COLUMNS, ROOT_ENTITIES, type ReferenceSite, type RootEntityRule } from "./backup-inventory.js";
 import { BACKUP_SCHEMA, cascadeChains, comparedColumnsFor, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
+import { MERGE_FILE_JSON_SITES, MERGE_FILE_SCALAR_SITES, type MergeConflictPolicy, type MergeFileReferenceSite } from "./merge-file-plan.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -47,10 +48,43 @@ export function buildSiteIndex(): ReadonlyMap<string, readonly DeclaredSite[]> {
 			byTable.set(site.table, list);
 		}
 	}
+	// RV-9: the file-only content's scalar reference sites — the referenced
+	// target is a FILE root path (no DB table), so the site rides the same
+	// index with the root path as the map key the engine seeds.
+	for (const fileSite of MERGE_FILE_SCALAR_SITES) {
+		const site: ReferenceSite = { table: fileSite.table, column: fileSite.column, kind: "pointer", scope: "external", via: fileSite.root };
+		const list = byTable.get(site.table) ?? [];
+		list.push({ site, declaringRoot: fileSite.root });
+		byTable.set(site.table, list);
+	}
 	return byTable;
 }
 
 // ─── Statement builders ──────────────────────────────────────────────────────
+
+/** Which entities each policy arrives with: identical entities never arrive
+ *  (nothing differs), keep-current arrives with new entities only, the other
+ *  two also apply their choice to every conflict. */
+export function arrivalsFor(policy: MergeConflictPolicy): readonly ("new" | "conflict")[] {
+	return policy === "keep-current" ? ["new"] : ["new", "conflict"];
+}
+
+/** One root's write-phase work: its rule, key columns and the arriving
+ *  entities. "promoted" marks an identical dependent entity the dependent
+ *  plan (Phase A2) turned into an arrival — see merge-apply-dependents.ts. */
+export interface RootWork {
+	readonly rule: RootEntityRule;
+	readonly keyColumns: readonly string[];
+	readonly arrivals: readonly { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[];
+}
+
+/** One arriving entity of the engine's flat write-phase list: its root work
+ *  and its classification + encoded key. The skip pass
+ *  (merge-apply-skip-pass.ts) consumes this list by the same shape. */
+export interface ArrivingEntity {
+	readonly work: RootWork;
+	readonly arrival: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string };
+}
 
 /** The (null-safe) key predicate of one entity: `k IS ?` per key column, in
  *  key order, over the given correlation name. `IS` (not `=`) because a
@@ -252,4 +286,117 @@ export function updateRootRow(
 	for (let index = 0; index < compared.length; index += 1) params.push(...keyValues);
 	params.push(...keyValues);
 	db.query(`UPDATE main.${q(work.rule.root)} SET ${sets} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`).run(...params);
+}
+
+// ─── The media plan's row reads (RV-9 moved them here verbatim) ──────────────
+// The engine's media plan is built from these during the write phase; they
+// sit beside the attribution vocabulary they are built on, and the move
+// keeps backup-merge-apply.ts under its arch-gate cap.
+
+/** The content roots whose entities carry an on-disk media folder, and the
+ *  kind the stager must handle. Every other data folder holds retired text
+ *  since the storage change (see the engine's module doc). */
+export const FAMILY_MEDIA_ROOTS: Readonly<Record<string, "character" | "persona">> = {
+	characters: "character",
+	personas: "persona",
+};
+
+/** The display-name column of the media roots (the stager's directory-name
+ *  derivation input). */
+const MEDIA_DISPLAY_NAME_COLUMN = "name";
+
+/** The arriving root row's display name, for the stager's directory-name
+ *  derivation; "" when the schema has no such column. */
+export function readDisplayName(
+	rootFacts: MergeSchemaFacts | undefined,
+	db: Database,
+	work: { readonly rule: RootEntityRule; readonly keyColumns: readonly string[] },
+	keyValues: readonly MergeKeyValue[],
+): string {
+	if (rootFacts === undefined || !rootFacts.columns.includes(MEDIA_DISPLAY_NAME_COLUMN)) return "";
+	const row = db
+		.query(`SELECT ${q(MEDIA_DISPLAY_NAME_COLUMN)} FROM ${q(BACKUP_SCHEMA)}.${q(work.rule.root)} WHERE ${keyPredicate(work.keyColumns, work.rule.root)}`)
+		.get(...keyValues) as Record<string, unknown> | null;
+	return typeof row?.[MEDIA_DISPLAY_NAME_COLUMN] === "string" ? (row[MEDIA_DISPLAY_NAME_COLUMN] as string) : "";
+}
+
+// ─── The arriving rows' file references (RV-9) ───────────────────────────────
+
+/**
+ * Every file-root id the arriving entity's family rows reference, per root
+ * path: the values at the declared file-reference sites (the scalar columns
+ * and the bare-id JSON arrays) across the entity's root table and owned
+ * tables, attributed through the SAME chains every other family read uses.
+ * Read-only over the backup side. Unparseable JSON documents yield no ids
+ * here — the JSON fix-up pass counts them (one counter per concern).
+ */
+export function collectArrivingFileReferences(
+	db: Database,
+	rule: RootEntityRule,
+	byTable: ReadonlyMap<string, MergeSchemaFacts>,
+	keyColumns: readonly string[],
+	keyValues: readonly MergeKeyValue[],
+): Readonly<Record<string, readonly string[]>> {
+	const scalarByTable = new Map<string, MergeFileReferenceSite[]>();
+	for (const site of MERGE_FILE_SCALAR_SITES) {
+		const list = scalarByTable.get(site.table) ?? [];
+		list.push(site);
+		scalarByTable.set(site.table, list);
+	}
+	const jsonByTable = new Map<string, MergeFileReferenceSite[]>();
+	for (const site of MERGE_FILE_JSON_SITES) {
+		const list = jsonByTable.get(site.table) ?? [];
+		list.push(site);
+		jsonByTable.set(site.table, list);
+	}
+	const referenced: Record<string, Set<string>> = {};
+	for (const table of [rule.root, ...rule.owns]) {
+		const scalars = scalarByTable.get(table) ?? [];
+		const jsons = jsonByTable.get(table) ?? [];
+		if (scalars.length === 0 && jsons.length === 0) continue;
+		const columns = [...scalars.map((site) => site.column), ...jsons.map((site) => site.column)];
+		const filter =
+			table === rule.root
+				? { sql: keyPredicate(keyColumns, table), params: [...keyValues] }
+				: ownedAttribution(BACKUP_SCHEMA, table, rule, byTable, keyColumns, keyValues, table);
+		const rows = db
+			.query(`SELECT ${columns.map((column) => q(column)).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} WHERE ${filter.sql}`)
+			.all(...filter.params) as Record<string, unknown>[];
+		for (const row of rows) {
+			for (const site of scalars) {
+				const value = row[site.column];
+				if (typeof value === "string" && value.length > 0) {
+					let set = referenced[site.root];
+					if (set === undefined) {
+						set = new Set<string>();
+						referenced[site.root] = set;
+					}
+					set.add(value);
+				}
+			}
+			for (const site of jsons) {
+				const raw = row[site.column];
+				if (typeof raw !== "string") continue;
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(raw);
+				} catch {
+					continue; // the fix-up pass counts the unparseable document
+				}
+				if (!Array.isArray(parsed)) continue;
+				for (const item of parsed) {
+					if (typeof item !== "string" || item.length === 0) continue;
+					let set = referenced[site.root];
+					if (set === undefined) {
+						set = new Set<string>();
+						referenced[site.root] = set;
+					}
+					set.add(item);
+				}
+			}
+		}
+	}
+	const byRoot: Record<string, readonly string[]> = {};
+	for (const [root, ids] of Object.entries(referenced)) byRoot[root] = [...ids];
+	return byRoot;
 }

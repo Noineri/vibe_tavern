@@ -518,6 +518,26 @@ describe("merge staging", () => {
 		expect(reads).toBe(3);
 		expect(staged.marker["libraryChangedAfterCopy"]).toBe(true);
 	});
+
+	it("the file-only content rides the plan: a theme and a skill in the backup are counted on the staging's log line (RV-9)", async () => {
+		// The source install gains a theme and a coauthor skill; the target
+		// carries neither, so both classify as new. RV-9: the file-only
+		// content is planned beside the database entities (the staging's log
+		// line counts it); the marker carries no file operation yet — the
+		// file marker gate and the startup moves are RV-10's.
+		await mkdir(join(dataDirSource, "themes"), { recursive: true });
+		await Bun.write(join(dataDirSource, "themes", "rv9-theme.css"), "/* rv9 staged theme */\n");
+		await mkdir(join(dataDirSource, "coauthor", "skills", "rv9-skill"), { recursive: true });
+		await Bun.write(join(dataDirSource, "coauthor", "skills", "rv9-skill", "SKILL.md"), "---\nname: rv9-skill\ndescription: staged\n---\n\nbody\n");
+		const logs: string[] = [];
+		const staged = await stage("keep-current", logs);
+		const logLine = logs.find((m) => m.includes("merge-restore staged"));
+		expect(logLine?.includes("file items 2 (inserted 2, overwritten 0, kept both 0)")).toBe(true);
+		expect(logLine?.includes("missing file refs 0")).toBe(true);
+		// The marker's ops stay the database-media kinds — no file op rides it yet.
+		const mediaOps = staged.marker["mediaOps"] as { kind: string }[];
+		expect(mediaOps.every((op) => op.kind === "entity-folder" || op.kind === "asset-file")).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("merge hook — rollback", () => {
