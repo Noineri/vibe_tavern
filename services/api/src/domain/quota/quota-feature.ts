@@ -2,7 +2,7 @@
  * @module quota-feature
  *
  * The quota HTTP surface: read the capability, read the state, write the three
- * toggles — and one global SSE channel for the two notification events.
+ * toggles — and one global SSE channel for notifications and account balance invalidation.
  *
  * There is deliberately NO refresh route and no endpoint field anywhere in the
  * payloads. Polling is automatic and endpoints live only inside registry
@@ -61,7 +61,7 @@ export function createQuotaFeature(deps: QuotaFeatureDeps): FeatureModule {
 				const controller = new AbortController();
 				stream.onAbort(() => controller.abort());
 
-				const forward = (eventName: string) => (event: ProviderQuotaEvent) => {
+				const forward = (eventName: string) => (event: ProviderQuotaEvent | { providerProfileId: string }) => {
 					if (controller.signal.aborted) return;
 					void stream
 						.writeSSE({ event: eventName, data: JSON.stringify(event) })
@@ -75,6 +75,7 @@ export function createQuotaFeature(deps: QuotaFeatureDeps): FeatureModule {
 
 				events.on(PROVIDER_QUOTA_EVENT_NAME.lowRemaining, forward(PROVIDER_QUOTA_EVENT_NAME.lowRemaining), { signal: controller.signal });
 				events.on(PROVIDER_QUOTA_EVENT_NAME.windowReset, forward(PROVIDER_QUOTA_EVENT_NAME.windowReset), { signal: controller.signal });
+				events.on(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, forward(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated), { signal: controller.signal });
 
 				// Handshake AFTER subscribing: it flushes the headers so the client's
 				// EventSource reaches OPEN, and doing it second means an event
@@ -186,6 +187,12 @@ function stripDailyCounter(snapshot: WindowedProviderQuotaSnapshot): WindowedPro
 	};
 }
 
+function stripAccountBalance(snapshot: ProviderQuotaRecord["snapshot"]): ProviderQuotaRecord["snapshot"] {
+	if (snapshot?.kind !== PROVIDER_QUOTA_KIND.windowed || !snapshot.openRouterAccountBalance) return snapshot;
+	const { openRouterAccountBalance: _balance, ...rest } = snapshot;
+	return rest;
+}
+
 /**
  * Current state for one profile. A profile with no persisted row reports its
  * capability kind's defaults rather than 404 — "not configured yet" is a normal
@@ -218,7 +225,7 @@ async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Pro
 		return {
 			providerProfileId,
 			config,
-			snapshot: baseSnapshot,
+			snapshot: stripAccountBalance(baseSnapshot),
 			lastError,
 			updatedAt,
 		};
@@ -243,9 +250,16 @@ async function readQuota(deps: QuotaFeatureDeps, providerProfileId: string): Pro
 		&& isQuotaObservationFresh(openRouterSnapshot.observedAt, now, config, capability.requestTimeoutMs)
 		&& isValidDailyCounter(openRouterSnapshot.openRouterKey?.freeModelDailyRequests),
 	);
-	const snapshot = openRouterSnapshot && !hasCurrentDailyCounter
+	const keySnapshot = openRouterSnapshot && !hasCurrentDailyCounter
 		? stripDailyCounter(openRouterSnapshot)
 		: baseSnapshot;
+	const account = keySnapshot?.kind === PROVIDER_QUOTA_KIND.windowed ? keySnapshot.openRouterAccountBalance : undefined;
+	const snapshot = !sameRevision || config.kind !== PROVIDER_QUOTA_KIND.windowed || !config.displayEnabled
+		? stripAccountBalance(keySnapshot)
+		: keySnapshot?.kind === PROVIDER_QUOTA_KIND.windowed && account?.state === "fresh"
+			&& !isQuotaObservationFresh(account.observedAt, now, config, capability.requestTimeoutMs)
+			? { ...keySnapshot, openRouterAccountBalance: { ...account, state: "stale" as const } }
+			: keySnapshot;
 	const openRouterFreeAttempts =
 		!hasCurrentDailyCounter && deps.openRouterRequests && currentRevision !== undefined
 			? {

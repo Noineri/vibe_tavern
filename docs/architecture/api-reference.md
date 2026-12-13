@@ -1092,6 +1092,9 @@ Generic provider writes may update the named model entries and limits, but prese
 New profiles start with warming off.
 The per-model `warmingIntervalSeconds` defaults to 270, `warmingLimitMinutes` is required for ON, and `warmingCaps` carries `{ usd, attempts }`; legacy saved numeric limits retain their effective values until edited.
 The `/key` monetary limit and a fresh reported free-model daily counter are separate facts.
+On the official OpenRouter API, the existing display poll also checks `/credits` using the saved profile key; it requires no additional key configuration in VT.
+`snapshot.openRouterAccountBalance` keeps available USD and its own last-success timestamp separate from `/key` data; a missing or refused balance is not zero, and balance failures do not erase key data or chat spend.
+The existing `/api/quota/events` stream sends `provider.quota.account-balance-updated` with the profile ID after a balance check is stored; the browser reads the local projection without causing another provider request.
 If the daily counter is missing, stale, or cannot be attributed to the current key and UTC day, `openRouterFreeAttempts` may report local attempts only; it is never used to infer OpenRouter's remaining allowance.
 Chat spend, reply receipts, and estimated cache expiry use the separate [chat Quota read](#get-apichatschatidquota).
 The runtime checks the active binding, exact route, current prices, key allowance and episode limits before paid automatic warming; saving ON or renewing a lease does not authorize an immediate request.

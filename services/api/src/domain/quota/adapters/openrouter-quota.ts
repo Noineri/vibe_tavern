@@ -1,13 +1,11 @@
 /**
  * @module quota/adapters/openrouter
  *
- * OpenRouter — polls `GET {baseUrl}/key` using the profile's inference API key.
+ * OpenRouter — polls `GET {baseUrl}/key` using the saved profile API key.
  *
- * `/credits` requires a management key and fails with HTTP 403 for ordinary
- * inference keys, so polling never requests or depends on `/credits`; if an
- * independently authorized `/credits` result is ever passed into `normalize`,
- * it remains distinctly labelled under account `credits` rather than conflated
- * with the key's own spend cap (`spendLimit`).
+ * Read the account balance from `/credits` independently using the same key.
+ * A refusal or malformed response from either endpoint does not invalidate
+ * the other, and the balance is never interpreted as the key's own spend cap.
  *
  * Classified WINDOWED rather than balance because the spend cap behaves like a
  * quota window in every way except one: it has no reset boundary, ever. That is
@@ -22,21 +20,21 @@
 import { z } from "zod";
 import {
 	OPENROUTER_KEY_LIMIT_STATE,
-	PROVIDER_BALANCE_KIND,
-	PROVIDER_BALANCE_UNIT,
 	PROVIDER_QUOTA_KIND,
 	PROVIDER_QUOTA_WINDOW_KIND,
+	compareOpenRouterMoney,
 	normalizeOpenRouterMoney,
+	subtractOpenRouterMoney,
 	type OpenRouterFreeModelDailyRequests,
 	type OpenRouterKeyQuota,
 	type OpenRouterKeySpendLimit,
 	type ProviderQuotaWindow,
 } from "@vibe-tavern/domain";
-import type { QuotaCapabilityAdapter, QuotaRequestResult } from "../quota-capability-types.js";
+import { isOfficialOpenRouterApiBaseUrl } from "../../providers/provider-transport.js";
+import type { QuotaAccountBalanceReader, QuotaCapabilityAdapter, QuotaRequestResult } from "../quota-capability-types.js";
 import {
 	QuotaNormalizationError,
 	assertAllowedOrigin,
-	toCanonicalDecimal,
 	toNumber,
 	toUsedPercent,
 	trimTrailingSlash,
@@ -70,6 +68,39 @@ const creditsSchema = z.object({
 		total_usage: numeric,
 	}).passthrough(),
 }).passthrough();
+
+const accountBalance: QuotaAccountBalanceReader = {
+	buildRequest(baseUrl, apiKey) {
+		if (!isOfficialOpenRouterApiBaseUrl(baseUrl)) return null;
+		return {
+			id: CREDITS_REQUEST,
+			url: "https://openrouter.ai/api/v1/credits",
+			method: "GET",
+			headers: authorizationHeaders(apiKey),
+			redirect: "error",
+		};
+	},
+	async read(response) {
+		// Keep the source lexemes: subtracting totals after a double conversion
+		// can erase a small but real balance or add digits the vendor never sent.
+		const payload: unknown = JSON.parse(await response.text(), (
+			key: string, value: unknown, context?: { source?: string },
+		) => (key === "total_credits" || key === "total_usage") && typeof value === "number"
+			? context?.source ?? null
+			: value);
+		const { data } = creditsSchema.parse(payload);
+		const credits = normalizeSignedOpenRouterUsd(data.total_credits);
+		const usage = normalizeSignedOpenRouterUsd(data.total_usage);
+		if (credits.startsWith("-") || usage.startsWith("-")) {
+			throw new QuotaNormalizationError("OpenRouter credit totals must be non-negative");
+		}
+		return compareOpenRouterMoney(credits, usage) < 0 ? "0" : subtractOpenRouterMoney(credits, usage);
+	},
+};
+
+function authorizationHeaders(apiKey: string): Record<string, string> {
+	return { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
+}
 
 function optionalNumber(value: string | number | null | undefined): number | null {
 	if (value === null || value === undefined) return null;
@@ -221,7 +252,7 @@ function keyUsedPercent(data: OpenRouterKeyData): number | null {
 	return toUsedPercent(Math.min(limit, used), limit);
 }
 
-export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
+export const openrouterQuotaAdapter: QuotaCapabilityAdapter & { accountBalance: QuotaAccountBalanceReader } = {
 	id: "openrouter",
 	version: 2,
 	kind: PROVIDER_QUOTA_KIND.windowed,
@@ -230,10 +261,11 @@ export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 	allowedRequestOrigins: ["https://openrouter.ai"],
 	pollIntervalMs: 300_000,
 	requestTimeoutMs: 10_000,
+	accountBalance,
 
 	buildRequests(baseUrl, apiKey) {
 		const base = trimTrailingSlash(baseUrl);
-		const headers = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" };
+		const headers = authorizationHeaders(apiKey);
 		return [
 			assertAllowedOrigin({ id: KEY_REQUEST, url: `${base}/key`, method: "GET", headers }, this.allowedRequestOrigins),
 		];
@@ -254,24 +286,6 @@ export const openrouterQuotaAdapter: QuotaCapabilityAdapter = {
 				resetsAt: null,
 			});
 		}
-		const openRouterKey = parseOpenRouterKeyQuota(key.data);
-
-		const creditsResult = results.find((entry) => entry.spec.id === CREDITS_REQUEST);
-		if (!creditsResult) return { windows, openRouterKey };
-
-		const credits = creditsSchema.parse(creditsResult.json);
-		// Clamped at zero like CodexBar's `balance`: a negative "remaining credits"
-		// is an overspent account, not money the user has.
-		const remaining = Math.max(0, toNumber(credits.data.total_credits) - toNumber(credits.data.total_usage));
-		return {
-			windows,
-			openRouterKey,
-			balances: [{
-				kind: PROVIDER_BALANCE_KIND.credits,
-				unit: PROVIDER_BALANCE_UNIT.credits,
-				amount: toCanonicalDecimal(remaining),
-				primary: true,
-			}],
-		};
+		return { windows, openRouterKey: parseOpenRouterKeyQuota(key.data) };
 	},
 };

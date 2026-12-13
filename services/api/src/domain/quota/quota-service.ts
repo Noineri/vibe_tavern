@@ -28,6 +28,7 @@ import {
 	type BalanceProviderQuotaSnapshot,
 	type EventBus,
 	type NoProviderQuotaSnapshot,
+	type OpenRouterAccountBalance,
 	type ProviderQuotaConfig,
 	type ProviderQuotaErrorKind,
 	type ProviderQuotaEvent,
@@ -40,10 +41,12 @@ import { defaultQuotaConfigForKind, type QuotaStore } from "@vibe-tavern/db";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
 import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
 import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
+import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import {
 	isPollableCapability,
 	isQuotaResponseJson,
 	type QuotaCapabilityAdapter,
+	type QuotaAccountBalanceReader,
 	type QuotaNormalizedReading,
 	type QuotaRequestResult,
 	type QuotaRequestSpec,
@@ -81,10 +84,16 @@ export interface QuotaServiceDeps {
 	readonly random?: () => number;
 }
 
+interface AccountPollSchedule {
+	keyDue: number;
+	balanceDue: number;
+}
+
 export class QuotaService {
 	private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly failures = new Map<string, number>();
 	private readonly pollGenerations = new Map<string, number>();
+	private readonly accountSchedules = new Map<string, AccountPollSchedule>();
 	private lifecycle: (() => void) | null = null;
 	private running = false;
 
@@ -122,6 +131,8 @@ export class QuotaService {
 		for (const timer of this.timers.values()) clearTimeout(timer);
 		this.timers.clear();
 		this.failures.clear();
+		this.accountSchedules.clear();
+		for (const profileId of this.pollGenerations.keys()) this.bumpGeneration(profileId);
 	}
 
 	/** Timers currently armed. Test seam — a stopped service must report zero. */
@@ -185,6 +196,7 @@ export class QuotaService {
 		if (timer !== undefined) clearTimeout(timer);
 		this.timers.delete(profileId);
 		this.failures.delete(profileId);
+		this.accountSchedules.delete(profileId);
 	}
 
 	private schedule(profileId: string, delayMs: number): void {
@@ -232,14 +244,17 @@ export class QuotaService {
 	 */
 	private async pollProfile(profileId: string): Promise<void> {
 		if (!this.running) return;
+		const generation = this.pollGenerations.get(profileId) ?? this.bumpGeneration(profileId);
 
 		const profile = await this.deps.profiles.getProviderProfileForQuota(profileId);
+		if (!this.isCurrentGeneration(profileId, generation)) return;
 		if (!profile) {
 			this.cancel(profileId);
 			return;
 		}
 
 		const settings = await this.deps.quota.getSettings(profileId);
+		if (!this.isCurrentGeneration(profileId, generation)) return;
 		if (!settings || !isQuotaPollingEnabled(settings.config)) {
 			this.cancel(profileId);
 			return;
@@ -258,26 +273,88 @@ export class QuotaService {
 			return;
 		}
 
-		if (!profile.apiKey) {
-			await this.recordFailure(profileId, PROVIDER_QUOTA_ERROR_KIND.auth);
+		const apiKey = profile.apiKey;
+		if (!apiKey) {
+			const delay = await this.recordFailure(profileId, PROVIDER_QUOTA_ERROR_KIND.auth, generation);
+			if (delay !== undefined && this.isCurrentGeneration(profileId, generation)) this.schedule(profileId, delay);
 			return;
 		}
 
-		const generation = this.pollGenerations.get(profileId) ?? 0;
+		const config = settings.config;
+		const reader = capability.accountBalance;
+		const spec = config.kind === PROVIDER_QUOTA_KIND.windowed && config.displayEnabled
+			? reader?.buildRequest(profile.endpoint, apiKey)
+			: undefined;
+		const resolveFetch = this.deps.resolveFetch ?? resolveProviderFetchForProfile;
+		let transport: Promise<ProviderFetch> | undefined;
+		const getTransport = () => transport ??= Promise.resolve().then(() => resolveFetch(profile)).then((resolved) => resolved ?? fetch);
+		if (reader && spec) {
+			await this.pollWithAccountBalance(profileId, profile, capability, config, apiKey, generation, getTransport, reader, spec);
+			return;
+		}
+		const delay = await this.pollKey(profileId, profile, capability, config, apiKey, generation, getTransport());
+		if (delay !== undefined && this.isCurrentGeneration(profileId, generation)) this.schedule(profileId, delay);
+	}
 
+	private async pollWithAccountBalance(
+		profileId: string,
+		profile: StoredProviderProfileRecord,
+		capability: QuotaCapabilityAdapter,
+		config: ProviderQuotaConfig,
+		apiKey: string,
+		generation: number,
+		getTransport: () => Promise<ProviderFetch>,
+		reader: QuotaAccountBalanceReader,
+		spec: QuotaRequestSpec,
+	): Promise<void> {
+		const now = Date.parse(this.nowIso());
+		const schedule = this.accountSchedules.get(profileId) ?? { keyDue: now, balanceDue: now };
+		this.accountSchedules.set(profileId, schedule);
+		// Start both network reads straight away if due; serialize their writes so
+		// either result can merge with the last known state of the other endpoint.
+		const balance = now >= schedule.balanceDue
+			? getTransport()
+				.then((transport) => readSpec(transport, spec, capability.requestTimeoutMs, reader.read))
+				.then((availableUsd) => ({ state: "fresh", availableUsd, observedAt: this.nowIso() }) as const,
+					(error: unknown) => ({ state: "unavailable", transient: classifyError(error) !== PROVIDER_QUOTA_ERROR_KIND.auth }) as const)
+			: null;
+		if (now >= schedule.keyDue) {
+			const delay = await this.pollKey(profileId, profile, capability, config, apiKey, generation, getTransport());
+			if (delay === undefined) return;
+			schedule.keyDue = Date.parse(this.nowIso()) + delay;
+		}
+		if (balance) {
+			const reading = await balance;
+			await this.applyAccountBalance(profileId, profile, capability, config, reading, generation);
+			schedule.balanceDue = Date.parse(this.nowIso()) + this.jittered(pollIntervalOf(config));
+		}
+		if (this.isCurrentGeneration(profileId, generation)) {
+			this.schedule(profileId, Math.max(0, Math.min(schedule.keyDue, schedule.balanceDue) - Date.parse(this.nowIso())));
+		}
+	}
+
+	private async pollKey(
+		profileId: string,
+		profile: StoredProviderProfileRecord,
+		capability: QuotaCapabilityAdapter,
+		config: ProviderQuotaConfig,
+		apiKey: string,
+		generation: number,
+		providerFetch: Promise<ProviderFetch>,
+	): Promise<number | undefined> {
 		try {
-			const results = await this.executeRequests(capability, profile, profile.apiKey);
+			const results = await this.executeRequests(capability, profile, apiKey, await providerFetch);
 			if (!this.isCurrentGeneration(profileId, generation)) return;
 			const reading = capability.normalize(results);
-			const applied = await this.applyReading(profileId, capability, settings.config, reading, profile, generation);
+			const applied = await this.applyReading(profileId, capability, config, reading, profile, generation);
 			if (!applied || !this.isCurrentGeneration(profileId, generation)) return;
 			this.failures.delete(profileId);
-			this.schedule(profileId, this.jittered(pollIntervalOf(settings.config)));
+			return this.jittered(pollIntervalOf(config));
 		} catch (error) {
 			if (!this.isCurrentGeneration(profileId, generation)) return;
 			const kind = classifyError(error);
 			log.warn("poll failed for profile %s (%s)", profileId, kind);
-			await this.recordFailure(profileId, kind, generation);
+			return this.recordFailure(profileId, kind, generation);
 		}
 	}
 
@@ -285,16 +362,63 @@ export class QuotaService {
 		adapter: QuotaCapabilityAdapter,
 		profile: StoredProviderProfileRecord,
 		apiKey: string,
+		providerFetch: ProviderFetch,
 	): Promise<QuotaRequestResult[]> {
 		const specs = adapter.buildRequests(profile.endpoint, apiKey);
-		const resolveFetch = this.deps.resolveFetch ?? resolveProviderFetchForProfile;
-		const providerFetch = (await resolveFetch(profile)) ?? fetch;
 
 		const results: QuotaRequestResult[] = [];
 		for (const spec of specs) {
 			results.push({ spec, json: await executeSpec(providerFetch, spec, adapter.requestTimeoutMs) });
 		}
 		return results;
+	}
+
+	private async applyAccountBalance(
+		profileId: string,
+		profile: StoredProviderProfileRecord,
+		capability: QuotaCapabilityAdapter,
+		config: ProviderQuotaConfig,
+		reading: Exclude<OpenRouterAccountBalance, { state: "unavailable" }> | { state: "unavailable"; transient: boolean },
+		generation: number,
+	): Promise<void> {
+		if (!this.isCurrentGeneration(profileId, generation)) return;
+		const stored = await this.deps.quota.getSnapshot(profileId);
+		if (!this.isCurrentGeneration(profileId, generation)) return;
+		const keyRevision = keyRevisionOf(profile);
+		const previous = stored?.snapshot?.kind === PROVIDER_QUOTA_KIND.windowed
+			&& stored.snapshot.capabilityId === capability.id
+			&& !hasKeyRevisionMismatch(stored.transitionState, profile) ? stored.snapshot : undefined;
+		const lastBalance = stored?.transitionState?.keyRevision === keyRevision ? previous?.openRouterAccountBalance : undefined;
+		const balance: OpenRouterAccountBalance = reading.state !== "unavailable"
+			? reading
+			: reading.transient && lastBalance && lastBalance.state !== "unavailable"
+				? { ...lastBalance, state: "stale" }
+				: { state: "unavailable" };
+		// Do not re-stamp a key reading when only the account read completed.
+		const snapshot: WindowedProviderQuotaSnapshot = {
+			...(previous ?? {
+				kind: PROVIDER_QUOTA_KIND.windowed,
+				providerProfileId: profileId,
+				capabilityId: capability.id,
+				capabilityVersion: capability.version,
+				observedAt: this.nowIso(),
+				windows: [],
+			}),
+			openRouterAccountBalance: balance,
+		};
+		const baseline = stored?.transitionState?.keyRevision === keyRevision && previous
+			? stored?.transitionState
+			: undefined;
+		const state = baseline ?? evaluateWindowedQuotaTransitions(null, { ...snapshot, windows: [] },
+			asWindowedConfig(config), null, snapshot.observedAt).state;
+		await this.deps.quota.upsertSnapshot(profileId, {
+			snapshot,
+			transitionState: keyRevision ? { ...state, keyRevision } : state,
+			lastError: stored?.lastError ?? null,
+		});
+		if (this.isCurrentGeneration(profileId, generation)) {
+			this.deps.events.emit(PROVIDER_QUOTA_EVENT_NAME.accountBalanceUpdated, { providerProfileId: profileId });
+		}
 	}
 
 	/** Persist a fresh reading and emit whatever notifications it implies. */
@@ -309,6 +433,7 @@ export class QuotaService {
 		const observedAt = this.nowIso();
 		const stored = await this.deps.quota.getSnapshot(profileId);
 		if (!this.isCurrentGeneration(profileId, generation)) return false;
+		const keyRevision = keyRevisionOf(profile);
 
 		if (adapter.kind === PROVIDER_QUOTA_KIND.balance) {
 			if (!reading.balances || reading.balances.length === 0) {
@@ -335,9 +460,15 @@ export class QuotaService {
 			windows: reading.windows ?? [],
 			...(reading.balances && reading.balances.length > 0 ? { balances: reading.balances } : {}),
 			...(reading.openRouterKey ? { openRouterKey: reading.openRouterKey } : {}),
+			...(adapter.accountBalance && config.kind === PROVIDER_QUOTA_KIND.windowed && config.displayEnabled
+				&& isOfficialOpenRouterApiBaseUrl(profile.endpoint)
+				&& stored?.snapshot?.kind === PROVIDER_QUOTA_KIND.windowed
+				&& stored.snapshot.capabilityId === adapter.id
+				&& stored.transitionState?.keyRevision === keyRevision
+				&& stored.snapshot.openRouterAccountBalance
+				? { openRouterAccountBalance: stored.snapshot.openRouterAccountBalance } : {}),
 		};
 
-		const keyRevision = keyRevisionOf(profile);
 		const revisionMismatch = hasKeyRevisionMismatch(stored?.transitionState, profile);
 		if (revisionMismatch) {
 			await this.deps.quota.deleteEvents(profileId);
@@ -390,14 +521,14 @@ export class QuotaService {
 		this.deps.events.emit(PROVIDER_QUOTA_EVENT_NAME.windowReset, event);
 	}
 
-	/** Record the error next to the existing snapshot and back off. */
-	private async recordFailure(profileId: string, kind: ProviderQuotaErrorKind, generation?: number): Promise<void> {
-		if (generation !== undefined && !this.isCurrentGeneration(profileId, generation)) return;
+	/** Record the key error next to the existing snapshot and return its separate backoff. */
+	private async recordFailure(profileId: string, kind: ProviderQuotaErrorKind, generation: number): Promise<number | undefined> {
+		if (!this.isCurrentGeneration(profileId, generation)) return;
 		const failures = (this.failures.get(profileId) ?? 0) + 1;
 		this.failures.set(profileId, failures);
 
 		const stored = await this.deps.quota.getSnapshot(profileId);
-		if (generation !== undefined && !this.isCurrentGeneration(profileId, generation)) return;
+		if (!this.isCurrentGeneration(profileId, generation)) return;
 		await this.deps.quota.upsertSnapshot(profileId, {
 			snapshot: stored?.snapshot ?? null,
 			transitionState: stored?.transitionState ?? null,
@@ -406,8 +537,7 @@ export class QuotaService {
 
 		// A rejected key will still be rejected in thirty seconds. Go straight to
 		// the cap and wait for the user to fix it (an edit triggers a resync).
-		const delay = kind === PROVIDER_QUOTA_ERROR_KIND.auth ? BACKOFF_CAP_MS : this.backoffFor(profileId);
-		this.schedule(profileId, delay);
+		return kind === PROVIDER_QUOTA_ERROR_KIND.auth ? BACKOFF_CAP_MS : this.backoffFor(profileId);
 	}
 }
 
@@ -503,6 +633,19 @@ async function executeSpec(
 	spec: QuotaRequestSpec,
 	timeoutMs: number,
 ): Promise<QuotaResponseJson> {
+	return readSpec(providerFetch, spec, timeoutMs, async (response) => {
+		const parsed: unknown = await response.json();
+		if (!isQuotaResponseJson(parsed)) throw new Error("Quota response was not JSON");
+		return parsed;
+	});
+}
+
+async function readSpec<T>(
+	providerFetch: ProviderFetch,
+	spec: QuotaRequestSpec,
+	timeoutMs: number,
+	read: (response: Response) => Promise<T>,
+): Promise<T> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
@@ -510,6 +653,7 @@ async function executeSpec(
 			method: spec.method,
 			headers: { ...spec.headers },
 			...(spec.body === undefined ? {} : { body: spec.body }),
+			...(spec.redirect === undefined ? {} : { redirect: spec.redirect }),
 			signal: controller.signal,
 		});
 		if (response.status === 401 || response.status === 403) {
@@ -518,16 +662,11 @@ async function executeSpec(
 		if (!response.ok) {
 			throw new QuotaRequestError(`Quota request failed with ${response.status}`, PROVIDER_QUOTA_ERROR_KIND.http);
 		}
-		let parsed: unknown;
 		try {
-			parsed = await response.json();
+			return await read(response);
 		} catch {
-			throw new QuotaRequestError("Quota response was not JSON", PROVIDER_QUOTA_ERROR_KIND.schema);
+			throw new QuotaRequestError("Quota response could not be read", PROVIDER_QUOTA_ERROR_KIND.schema);
 		}
-		if (!isQuotaResponseJson(parsed)) {
-			throw new QuotaRequestError("Quota response was not JSON", PROVIDER_QUOTA_ERROR_KIND.schema);
-		}
-		return parsed;
 	} catch (error) {
 		if (error instanceof QuotaRequestError) throw error;
 		throw new QuotaRequestError(

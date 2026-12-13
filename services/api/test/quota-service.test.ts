@@ -123,10 +123,95 @@ describe("QuotaService", () => {
 		});
 	}
 
-	/** Let the poll's awaits settle — fake timers do not advance microtasks. */
+	/** Drain microtasks for both observations, storage writes and the reschedule. */
 	async function settle(): Promise<void> {
-		for (let i = 0; i < 20; i++) await Promise.resolve();
+		for (let i = 0; i < 80; i++) await Promise.resolve();
 	}
+
+	async function useOpenRouter(): Promise<void> {
+		await providers.update(profileId, { providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1" });
+		profiles.set(profileId, (await providers.getById(profileId))!);
+		await enableWindowed();
+	}
+
+	async function advance(ms: number): Promise<void> {
+		clockMs += ms;
+		jest.advanceTimersByTime(ms);
+		await settle();
+	}
+
+	test("refreshes OpenRouter balance on an uncapped key even while the key read is backing off", async () => {
+		await useOpenRouter();
+		const BALANCE = "https://openrouter.ai/api/v1/credits";
+		const KEY = "https://openrouter.ai/api/v1/key";
+		const initialTime = new Date(clockMs).toISOString();
+		let creditStatus = 200;
+		let credits = 10;
+		let keyStatus = 200;
+		respond = (url) => url === BALANCE
+			? Response.json({ data: { total_credits: credits, total_usage: 2 } }, { status: creditStatus })
+			: Response.json({ data: { limit: null, limit_remaining: null } }, { status: keyStatus });
+		await makeService().start();
+		await advance(0);
+		expect((await quota.getSnapshot(profileId))?.snapshot).toMatchObject({
+			observedAt: initialTime,
+			openRouterKey: { spendLimit: { state: "unlimited" } },
+			openRouterAccountBalance: { state: "fresh", availableUsd: "8", observedAt: initialTime },
+		});
+
+		keyStatus = 403;
+		creditStatus = 503;
+		await advance(300_000);
+		expect(await quota.getSnapshot(profileId)).toMatchObject({
+			lastError: "auth",
+			snapshot: { observedAt: initialTime, openRouterAccountBalance: { state: "stale", availableUsd: "8", observedAt: initialTime } },
+		});
+
+		fetchCalls.length = 0;
+		credits = 15;
+		creditStatus = 200;
+		await advance(300_000);
+		expect(fetchCalls).toEqual([BALANCE]);
+		expect(await quota.getSnapshot(profileId)).toMatchObject({
+			lastError: "auth",
+			snapshot: { observedAt: initialTime, openRouterAccountBalance: { state: "fresh", availableUsd: "13" } },
+		});
+
+		keyStatus = 200;
+		for (let i = 0; i < 11; i++) await advance(300_000);
+		expect(fetchCalls.filter((url) => url === KEY)).toHaveLength(1);
+		expect((await quota.getSnapshot(profileId))?.lastError).toBeNull();
+	});
+
+	test("OpenRouter notification-only quota still reads the key but does not check the balance", async () => {
+		await useOpenRouter();
+		const { config } = (await quota.getSettings(profileId))!;
+		if (config.kind !== PROVIDER_QUOTA_KIND.windowed) throw new Error("Expected windowed quota settings");
+		await quota.upsertSettings(profileId, { ...config, displayEnabled: false });
+		respond = () => Response.json({ data: { limit: 10, limit_remaining: 5 } });
+		await makeService().start();
+		await advance(0);
+		expect(fetchCalls).toEqual(["https://openrouter.ai/api/v1/key"]);
+		const snapshot = (await quota.getSnapshot(profileId))?.snapshot;
+		expect(snapshot).toMatchObject({ openRouterKey: { spendLimit: { remainingUsd: "5" } } });
+		expect(snapshot).not.toHaveProperty("openRouterAccountBalance");
+	});
+
+	test("a first balance can be shown without fabricating any key reading", async () => {
+		await useOpenRouter();
+		respond = (url) => url.endsWith("/credits")
+			? Response.json({ data: { total_credits: 4, total_usage: 4 } })
+			: new Response(null, { status: 503 });
+		await makeService().start();
+		await advance(0);
+		const stored = await quota.getSnapshot(profileId);
+		expect(stored).toMatchObject({
+			lastError: "http",
+			snapshot: { windows: [], openRouterAccountBalance: { state: "fresh", availableUsd: "0" } },
+			transitionState: { windows: {}, keyRevision: (await providers.getById(profileId))!.keyRevision },
+		});
+		expect(stored?.snapshot).not.toHaveProperty("openRouterKey");
+	});
 
 	test("start() polls nothing when no profile has a settings row", async () => {
 		const service = makeService();

@@ -23,6 +23,18 @@ const CANONICAL_DECIMAL = /^-?(0|[1-9]\d*)(\.\d{1,8})?$/;
 const OPENROUTER_SIGNED_DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const NEGATIVE_ZERO = /^-0(\.0+)?$/;
 
+/** Non-negative canonical OpenRouter USD amount string (arbitrary precision, no trailing fraction zeroes). */
+export const openRouterNonNegativeUsdSchema = z.string().refine(
+  (value) => {
+    try {
+      return normalizeOpenRouterMoney(value) === value;
+    } catch {
+      return false;
+    }
+  },
+  { message: "Expected a canonical non-negative OpenRouter decimal string (no trailing fraction zeroes, no exponent, no -0)" },
+);
+
 /**
  * Money as a canonical decimal STRING — it never round-trips through a float.
  *
@@ -108,6 +120,15 @@ export const providerBalanceAmountSchema = z.object({
   primary: z.boolean(),
 }).strict();
 
+const openRouterAccountBalanceSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.enum(["fresh", "stale"]),
+    availableUsd: openRouterNonNegativeUsdSchema,
+    observedAt: canonicalUtcInstantSchema,
+  }).strict(),
+  z.object({ state: z.literal("unavailable") }).strict(),
+]);
+
 const windowedSnapshotSchema = z.object({
   kind: z.literal(PROVIDER_QUOTA_KIND.windowed),
   providerProfileId: z.string().min(1),
@@ -118,6 +139,7 @@ const windowedSnapshotSchema = z.object({
   windows: z.array(providerQuotaWindowSchema),
   balances: z.array(providerBalanceAmountSchema).min(1).optional(),
   openRouterKey: openRouterKeyQuotaSchema.optional(),
+  openRouterAccountBalance: openRouterAccountBalanceSchema.optional(),
 }).strict();
 
 const balanceSnapshotSchema = z.object({
@@ -190,6 +212,13 @@ export const providerQuotaSnapshotSchema = z
           message: `OpenRouter key facts are only valid for capabilityId "openrouter", got "${snapshot.capabilityId}"`,
         });
       }
+      if (snapshot.openRouterAccountBalance && snapshot.capabilityId !== "openrouter") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["openRouterAccountBalance"],
+          message: "Account balance is only valid for the OpenRouter capability",
+        });
+      }
       return;
     }
     if (snapshot.kind === PROVIDER_QUOTA_KIND.balance) {
@@ -245,18 +274,6 @@ export const utcDaySchema = z.string().regex(
     return !Number.isNaN(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
   },
   "Expected a valid calendar date in YYYY-MM-DD format",
-);
-
-/** Non-negative canonical OpenRouter USD amount string (arbitrary precision, no trailing fraction zeroes). */
-export const openRouterNonNegativeUsdSchema = z.string().refine(
-  (value) => {
-    try {
-      return normalizeOpenRouterMoney(value) === value;
-    } catch {
-      return false;
-    }
-  },
-  { message: "Expected a canonical non-negative OpenRouter decimal string (no trailing fraction zeroes, no exponent, no -0)" },
 );
 
 /**

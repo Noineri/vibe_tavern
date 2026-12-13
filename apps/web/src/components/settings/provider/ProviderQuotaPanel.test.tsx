@@ -375,7 +375,7 @@ describe("ProviderQuotaPanel", () => {
       sentCount: 4,
     });
 
-    // Later server poll reports current valid /key counter and unlimited cap -> fallback is cleared and replaced.
+    // The later poll reports an account balance and a current /key counter, but no configured key cap.
     record = {
       providerProfileId: PROFILE,
       config: WINDOWED_CONFIG,
@@ -386,6 +386,7 @@ describe("ProviderQuotaPanel", () => {
         capabilityVersion: 2,
         observedAt: "2026-12-09T10:05:00.000Z",
         windows: [],
+        openRouterAccountBalance: { state: "fresh", availableUsd: "10.6343", observedAt: "2026-12-09T10:05:00.000Z" },
         openRouterKey: {
           spendLimit: { state: "unlimited", remainingUsd: null, limitUsd: null, reset: null },
           freeModelDailyRequests: { limit: 50, used: 9, remaining: 41 },
@@ -398,7 +399,10 @@ describe("ProviderQuotaPanel", () => {
     await act(async () => {
       await useQuotaStore.getState().fetchQuota(PROFILE);
     });
-    await waitFor(() => expect(getByText("quota_openrouter_key_unlimited")).toBeTruthy());
+    expect(await findByText("$10.6343")).toBeTruthy();
+    expect(getByText("quota_openrouter_balance")).toBeTruthy();
+    expect(queryByText("quota_openrouter_key_remaining")).toBeNull();
+    expect(queryByText("quota_openrouter_key_unlimited")).toBeNull();
     expect(getByText('quota_openrouter_free_server_value:{"used":9,"limit":50}')).toBeTruthy();
     expect(queryByText('quota_openrouter_free_local_value:{"sent":4}')).toBeNull();
     expect(useQuotaStore.getState().entries[PROFILE]?.openRouterFreeAttempts).toBeUndefined();

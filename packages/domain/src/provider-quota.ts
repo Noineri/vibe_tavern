@@ -179,6 +179,11 @@ export interface OpenRouterKeyQuota {
   readonly freeModelDailyRequests?: OpenRouterFreeModelDailyRequests;
 }
 
+/** Account funds from `/credits`, never the `/key` spend cap. */
+export type OpenRouterAccountBalance =
+  | { readonly state: "fresh" | "stale"; readonly availableUsd: string; readonly observedAt: string }
+  | { readonly state: "unavailable" };
+
 // ─── Snapshots ──────────────────────────────────────────────────────────────
 
 export interface WindowedProviderQuotaSnapshot {
@@ -195,6 +200,8 @@ export interface WindowedProviderQuotaSnapshot {
   readonly balances?: readonly ProviderBalanceAmount[];
   /** Typed OpenRouter `/key` cap remainder and free-model daily request counter. */
   readonly openRouterKey?: OpenRouterKeyQuota;
+  /** Independent account-level observation, with its own last-success time. */
+  readonly openRouterAccountBalance?: OpenRouterAccountBalance;
 }
 
 export interface BalanceProviderQuotaSnapshot {
@@ -451,6 +458,7 @@ export type ProviderQuotaEvent = ProviderQuotaLowRemainingEvent | ProviderQuotaW
 export const PROVIDER_QUOTA_EVENT_NAME = {
   lowRemaining: "provider.quota.low-remaining",
   windowReset: "provider.quota.window-reset",
+  accountBalanceUpdated: "provider.quota.account-balance-updated",
 } as const;
 
 export type ProviderQuotaEventName =
@@ -460,6 +468,7 @@ declare module "./event-bus.js" {
   interface EventMap {
     "provider.quota.low-remaining": ProviderQuotaLowRemainingEvent;
     "provider.quota.window-reset": ProviderQuotaWindowResetEvent;
+    "provider.quota.account-balance-updated": { readonly providerProfileId: string };
   }
 }
 
