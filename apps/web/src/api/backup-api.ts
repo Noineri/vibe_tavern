@@ -3,8 +3,9 @@
  * call the section makes — the create-backup download, the chunked restore
  * upload (start → slices → complete, resumable), the validation preview, the
  * restore staging of an uploaded archive AND of one already in `backups/`,
- * the per-archive delete, the restart wait's /health ask, the recorded
- * restore outcome, the storage usage report and the trace-cleanup
+ * the per-archive delete, the prior-install inventory and its manual removal
+ * (RV-16), the restart wait's /health ask, the recorded restore outcome, the
+ * storage usage report and the trace-cleanup
  * pair — through THE api seam (client.ts's apiFetch — never a bare fetch).
  *
  * Conventions, per surface:
@@ -44,6 +45,7 @@ import { recoveryRestoreRequestSchema, type StorageTraceCleanupScope } from "@vi
 import type {
   BackupRestoreStatus,
   BackupValidateWireResponse,
+  PriorInstallEntry,
   RecoveryRestoreResponse,
   RestorableArchive,
   StorageUsageReport,
@@ -509,6 +511,86 @@ export async function deleteBackupArchive(name: string): Promise<BackupArchiveDe
   let response: Response;
   try {
     response = await apiFetch(`/api/backup/archives/${encodeURIComponent(parsed.data.name)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    return { kind: "refused", facts: REFUSED_NO_ANSWER };
+  }
+  if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
+  return { kind: "deleted" };
+}
+
+// ─── Prior installs (RV-16) ──────────────────────────────────────────────────
+
+export type PriorInstallsOutcome =
+  | { readonly kind: "list"; readonly priorInstalls: readonly PriorInstallEntry[] }
+  | { readonly kind: "refused" };
+
+/**
+ * `GET /api/backup/prior-installs` — the inventory of completed prior-install
+ * copies in `backups/replaced-<timestamp>/` (RV-15): name, the name's moment,
+ * recursive size, and the per-entry removability the server's ONE classifier
+ * derived (a live pending-restore marker protects everything; the delete
+ * rechecks it at deletion time). Field-by-field over exactly the fields the
+ * rows read — a list this build cannot trust is the failed-list line, never
+ * half-usable rows; `removable` and `blockedReason` are the classifier's pair
+ * and must hold together, so a body splitting them is refused too.
+ */
+export async function listPriorInstalls(): Promise<PriorInstallsOutcome> {
+  let response: Response;
+  try {
+    response = await apiFetch("/api/backup/prior-installs");
+  } catch {
+    return { kind: "refused" };
+  }
+  if (!response.ok) return { kind: "refused" };
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    return { kind: "refused" };
+  }
+  const body = parsed as { priorInstalls?: unknown } | null;
+  const entries = body?.priorInstalls;
+  if (!Array.isArray(entries)) return { kind: "refused" };
+  for (const item of entries) {
+    if (typeof item !== "object" || item === null) return { kind: "refused" };
+    const entry = item as Record<string, unknown>;
+    if (typeof entry["name"] !== "string" || entry["name"] === "") return { kind: "refused" };
+    // `replacedAt` is the stamp the swap encoded in the folder's name — the
+    // rows render it through the ONE archive date formatter (FIX-V1), never a
+    // component-side re-derivation.
+    if (typeof entry["replacedAt"] !== "string") return { kind: "refused" };
+    if (typeof entry["bytes"] !== "number" || !Number.isFinite(entry["bytes"])) return { kind: "refused" };
+    if (typeof entry["removable"] !== "boolean") return { kind: "refused" };
+    const reason = entry["blockedReason"];
+    if (reason !== null && reason !== "protected_by_pending_restore" && reason !== "unsafe_prior_install_path") {
+      return { kind: "refused" };
+    }
+    if (entry["removable"] !== (reason === null)) return { kind: "refused" };
+  }
+  return { kind: "list", priorInstalls: entries as PriorInstallEntry[] };
+}
+
+export type PriorInstallDeleteOutcome =
+  | { readonly kind: "deleted" }
+  | { readonly kind: "refused"; readonly facts: RefusalFacts };
+
+/**
+ * `DELETE /api/backup/prior-installs/:name` — one named copy, removed by the
+ * user's explicit confirmed choice (the confirm dialog is the block's). No
+ * client-side name gate: the server's ONE pattern gate refuses anything that
+ * is not the whole `replaced-<stamp>` name before any path is built, and its
+ * deletion-time recheck re-reads the pending-restore marker — the named
+ * refusals (`prior_install_not_found`, `unsafe_prior_install_path`,
+ * `protected_by_pending_restore`) map to the section's sentences. A failed
+ * removal (the connection died) answers the answer-less facts — a retryable
+ * state, never a throw.
+ */
+export async function deletePriorInstall(name: string): Promise<PriorInstallDeleteOutcome> {
+  let response: Response;
+  try {
+    response = await apiFetch(`/api/backup/prior-installs/${encodeURIComponent(name)}`, {
       method: "DELETE",
     });
   } catch {

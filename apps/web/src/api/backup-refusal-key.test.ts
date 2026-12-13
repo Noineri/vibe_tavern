@@ -9,6 +9,8 @@
  * reasons carry sentences too: the already-staged and awaiting-restart holds
  * (RV-6), the protected archive (RV-4), the storage pair (RV-5b, whose space
  * sentence reuses the recovery screen's own) and the failed merge (BR-8).
+ * RV-16 adds the prior-install removal's pair and pins that the invalid-name
+ * code — unreachable from a listed row — still falls back.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -73,6 +75,23 @@ describe("backupRefusalKey", () => {
 
 	test("an unreadable picked file draws the file-read sentence (RV-13)", () => {
 		expect(backupRefusalKey({ status: null, code: "upload_file_read_failed" })).toBe("settings_data_restore_fail_read");
+	});
+
+	// RV-16: the prior-install removal's named refusals (RV-15's stable codes).
+	// `protected_by_pending_restore` reuses the archive protection's sentence —
+	// one situation, one code, one sentence (RV-15's principle, pinned above).
+	test("a prior install already removed draws the gone sentence (RV-16)", () => {
+		expect(backupRefusalKey({ status: 404, code: "prior_install_not_found" })).toBe("settings_data_prior_installs_fail_gone");
+	});
+
+	test("a replaced-named entry that is not a real folder draws the unsafe sentence (RV-16)", () => {
+		expect(backupRefusalKey({ status: 422, code: "unsafe_prior_install_path" })).toBe("settings_data_prior_installs_reason_unsafe");
+	});
+
+	test("an invalid prior-install name — unreachable from a listed row — falls back (RV-16)", () => {
+		// The server only ever lists names its own gate accepts, so the client
+		// cannot provoke this code; the generic sentence never lies.
+		expect(backupRefusalKey({ status: 400, code: "invalid_prior_install_name" })).toBe("settings_data_restore_fail_generic");
 	});
 
 	test("no answer, no code, unknown codes — and a 403, whose local gate is gone (RV-0) — fall back", () => {

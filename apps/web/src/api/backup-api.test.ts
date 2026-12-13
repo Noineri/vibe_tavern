@@ -19,12 +19,15 @@
  * local-only archive actions, the cleanup pair's query/body shapes, and the
  * RV-0b restart wait — `/health`'s classification (serving / recovery /
  * failed / waiting) and the changed-record comparison that decides the
- * reload.
+ * reload. RV-16 adds the prior-install surface's own pair: the inventory
+ * list's shape guard (the removable/blockedReason pair must hold together)
+ * and the delete's named refusals with the answer-less facts of a dead
+ * connection.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
-import type { RestorableArchive } from "@vibe-tavern/api";
+import type { PriorInstallEntry, RestorableArchive } from "@vibe-tavern/api";
 
 const { useDomEnv } = await import("../../test/dom-env.js");
 useDomEnv();
@@ -621,6 +624,82 @@ describe("the archives already in backups/", () => {
 			kind: "refused",
 			facts: { status: 404, code: "archive_not_found", message: "boom archive_not_found", detail: null },
 		});
+	});
+});
+
+describe("the prior installs (RV-16)", () => {
+	const ENTRY: PriorInstallEntry = {
+		name: "replaced-2026-12-02T00-00-00-000Z",
+		replacedAt: "2026-12-02T00:00:00.000Z",
+		bytes: 7340032,
+		removable: true,
+		blockedReason: null,
+	};
+
+	it("lists a valid body and refuses a hostile item", async () => {
+		globalThis.fetch = mockFetch(async (input) => {
+			record(String(input), "GET", null);
+			return jsonOk({ priorInstalls: [ENTRY] });
+		});
+		const listed = await backupApi.listPriorInstalls();
+		expect(listed).toEqual({ kind: "list", priorInstalls: [ENTRY] });
+		expect(calls[0]?.url).toBe("/api/backup/prior-installs");
+
+		// A blocked reason this build does not know is a body it cannot trust.
+		globalThis.fetch = mockFetch(async () =>
+			jsonOk({ priorInstalls: [{ ...ENTRY, removable: false, blockedReason: "mysterious" }] }),
+		);
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+
+		// The server's classifier derives removable and blockedReason together —
+		// a body splitting the pair is foreign state the rows must not render.
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [{ ...ENTRY, blockedReason: "protected_by_pending_restore" }] }));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+		globalThis.fetch = mockFetch(async () =>
+			jsonOk({ priorInstalls: [{ ...ENTRY, removable: false, blockedReason: null }] }),
+		);
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [{ ...ENTRY, bytes: "12" }] }));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [{ ...ENTRY, replacedAt: undefined }] }));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+		globalThis.fetch = mockFetch(async () => jsonOk({ priorInstalls: [{ ...ENTRY, removable: "yes" }] }));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+		globalThis.fetch = mockFetch(async () => jsonOk({}));
+		expect(await backupApi.listPriorInstalls()).toEqual({ kind: "refused" });
+	});
+
+	it("deletes one prior install and reads a named refusal", async () => {
+		globalThis.fetch = mockFetch(async (input, init) => {
+			record(String(input), init?.method ?? "GET", init?.body);
+			return jsonOk({ deleted: true });
+		});
+		const deleted = await backupApi.deletePriorInstall(ENTRY.name);
+		expect(deleted).toEqual({ kind: "deleted" });
+		expect(calls[0]?.url).toBe(`/api/backup/prior-installs/${ENTRY.name}`);
+
+		globalThis.fetch = mockFetch(async () => errorBody(404, "prior_install_not_found"));
+		const gone = await backupApi.deletePriorInstall(ENTRY.name);
+		expect(gone).toEqual({
+			kind: "refused",
+			facts: { status: 404, code: "prior_install_not_found", message: "boom prior_install_not_found", detail: null },
+		});
+
+		globalThis.fetch = mockFetch(async () => errorBody(409, "protected_by_pending_restore"));
+		const protectedRefusal = await backupApi.deletePriorInstall(ENTRY.name);
+		expect(protectedRefusal).toEqual({
+			kind: "refused",
+			facts: { status: 409, code: "protected_by_pending_restore", message: "boom protected_by_pending_restore", detail: null },
+		});
+
+		// No answer at all (the connection died) is a refused state with the
+		// answer-less facts — the retryable sentence, never a throw.
+		globalThis.fetch = mockFetch(async () => {
+			throw new TypeError("the connection is down");
+		});
+		const dead = await backupApi.deletePriorInstall(ENTRY.name);
+		expect(dead).toEqual({ kind: "refused", facts: { status: null, code: null, message: null, detail: null } });
 	});
 });
 

@@ -17,7 +17,12 @@
  * technical-error sentence. RV-13 adds the two client-synthesized codes the
  * upload flow answers with when NO server answer carried the failure — the
  * bounded retries' exhausted connection and the picked file that could not
- * be read — both retryable states with a sentence of their own.
+ * be read — both retryable states with a sentence of their own. RV-16 adds
+ * the prior-install removal's pair (`prior_install_not_found`,
+ * `unsafe_prior_install_path`); the surface's `protected_by_pending_restore`
+ * keeps the archive protection's sentence (one situation, one code, one
+ * sentence), and its `invalid_prior_install_name` — unreachable from a
+ * listed row — stays with the fallback.
  *
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
@@ -92,6 +97,13 @@ const CODE_KEYS = {
   connectionLost: "settings_data_restore_fail_connection",
   /** RV-13: the picked file could not be read (client-synthesized code). */
   fileRead: "settings_data_restore_fail_read",
+  /** RV-16: the prior-install copy was already removed (RV-15's named
+   *  refusal) — the removal refusal's own sentence. */
+  priorInstallGone: "settings_data_prior_installs_fail_gone",
+  /** RV-16: the replaced-named entry is not a real folder (a plain file or a
+   *  symbolic link — foreign state). Serves both the row's reason line and
+   *  the removal refusal — one situation, one sentence. */
+  priorInstallUnsafe: "settings_data_prior_installs_reason_unsafe",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -128,6 +140,12 @@ export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
     if (refusal.code === "merge_apply_failed") return CODE_KEYS.merge;
     if (refusal.code === "upload_connection_lost") return CODE_KEYS.connectionLost;
     if (refusal.code === "upload_file_read_failed") return CODE_KEYS.fileRead;
+    // RV-16: the prior-install removal's named refusals. The fourth stable
+    // code of the surface, `invalid_prior_install_name`, is unreachable from
+    // a listed row (the server only lists names its own gate accepts) and
+    // stays with the generic fallback — a sentence that never lies.
+    if (refusal.code === "prior_install_not_found") return CODE_KEYS.priorInstallGone;
+    if (refusal.code === "unsafe_prior_install_path") return CODE_KEYS.priorInstallUnsafe;
   }
   return FALLBACK_KEY;
 }

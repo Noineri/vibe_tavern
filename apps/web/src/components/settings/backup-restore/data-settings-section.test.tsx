@@ -28,7 +28,12 @@
  * sentences (which accounting parts render, and what the user reads for one
  * and several counts in EN and RU through the real bundled resources), the
  * preview's file-only root labels and the WAL sidecar's interface words, and
- * an already-staged refusal drawing its own sentence.
+ * an already-staged refusal drawing its own sentence. The RV-16 pins: the
+ * prior-install rows' size and reason lines (a protected row offers no
+ * removal), the empty list's line, the cancel/confirm law (cancel sends
+ * nothing, confirm sends once), a refused or failed removal keeping the row
+ * with its sentence, and the refresh — the list re-read and the usage bars
+ * refetched after a removal — with the confirm's EN and RU sentences.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -179,6 +184,38 @@ let cleanupStaleRunsLeft = 0;
 let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string }[] = [];
 /** The list's per-request direct-local fact (RV-0) — flipped by the remote tests. */
 let archivesDirectLocal = true;
+/** The prior-install inventory the list route answers (RV-16) — the mock
+ *  reads the CURRENT value at request time, so a test can empty it mid-flow
+ *  to stand in for the removal the refresh then sees. */
+let priorInstallsAnswer: unknown[] = [];
+/** When set, the next prior-install DELETE answers the named 404 refusal or
+ *  rejects like a dead connection — the kept-row refusal frames (RV-16). */
+let priorInstallDeleteRefusal: "not_found" | "network" | null = null;
+
+/** One removable completed copy, one copy a live pending-restore marker
+ *  protects, and one foreign non-folder entry with a replaced name — the
+ *  three row states the inventory answers (RV-15's classifier). */
+const PRIOR_REMOVABLE = {
+  name: "replaced-2026-12-02T00-00-00-000Z",
+  replacedAt: "2026-12-02T00:00:00.000Z",
+  bytes: 7340032,
+  removable: true,
+  blockedReason: null,
+};
+const PRIOR_PROTECTED = {
+  name: "replaced-2026-12-03T00-00-00-000Z",
+  replacedAt: "2026-12-03T00:00:00.000Z",
+  bytes: 15728640,
+  removable: false,
+  blockedReason: "protected_by_pending_restore",
+};
+const PRIOR_UNSAFE = {
+  name: "replaced-2026-12-04T00-00-00-000Z",
+  replacedAt: "2026-12-04T00:00:00.000Z",
+  bytes: 52428800,
+  removable: false,
+  blockedReason: "unsafe_prior_install_path",
+};
 /** The validate route's answer — flipped to a remote or zero-conflict preview per test. */
 let validateAnswer: Record<string, unknown> = PREVIEW;
 /** The restore-status route's answer — the recorded outcome after a restart
@@ -331,6 +368,8 @@ beforeEach(() => {
   cleanupStaleRunsLeft = 0;
   archivesAnswer = [];
   archivesDirectLocal = true;
+  priorInstallsAnswer = [];
+  priorInstallDeleteRefusal = null;
   validateAnswer = PREVIEW;
   restoreStatusAnswer = null;
   restoreStatusReply = () => reply(restoreStatusAnswer);
@@ -421,6 +460,7 @@ beforeEach(() => {
       return reply(restoreStagedAnswer);
     }
     if (method === "GET" && url === "/api/backup/archives") return reply({ archives: archivesAnswer, directLocal: archivesDirectLocal });
+    if (method === "GET" && url === "/api/backup/prior-installs") return reply({ priorInstalls: priorInstallsAnswer });
     if (method === "GET" && url === "/api/backup/restore/status") return restoreStatusReply();
     if (method === "GET" && url === "/health") {
       healthCalls += 1;
@@ -436,6 +476,16 @@ beforeEach(() => {
       });
     }
     if (method === "DELETE" && url.startsWith("/api/backup/archives/")) return reply({ deleted: true });
+    if (method === "DELETE" && url.startsWith("/api/backup/prior-installs/")) {
+      if (priorInstallDeleteRefusal === "not_found") {
+        return Response.json(
+          { error: { kind: "Conflict", message: "the copy is gone", details: { reason: "prior_install_not_found" } } },
+          { status: 404 },
+        );
+      }
+      if (priorInstallDeleteRefusal === "network") throw new TypeError("the connection is down");
+      return reply({ deleted: true });
+    }
     if (method === "PATCH" && url.includes("/api/settings/ui")) {
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
       return reply({ ...wireUiSettings(), ...body });
@@ -1110,6 +1160,143 @@ describe("automatic backups", () => {
     fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
     expect(view.getByText("settings_data_archives_delete_confirm_body")).toBeTruthy();
     expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
+  });
+});
+
+describe("prior installs (RV-16)", () => {
+  // The rows render date · size like the archive rows; the date is the
+  // locale's (formatArchiveDate, the same formatter the archive rows use —
+  // asserted in the archives tests through the confirm title, not here), so
+  // these pins read the sizes and the reason keys.
+  test("the rows render size and reason; a protected row offers no removal; an empty list says so", async () => {
+    priorInstallsAnswer = [PRIOR_REMOVABLE, PRIOR_PROTECTED, PRIOR_UNSAFE];
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("7 MB", { exact: false })).toBeTruthy();
+    expect(view.getByText("15 MB", { exact: false })).toBeTruthy();
+    expect(view.getByText("50 MB", { exact: false })).toBeTruthy();
+    // The protected row's reason is the archive protection's sentence (one
+    // situation, one sentence, RV-15's principle); the foreign entry says its own.
+    expect(view.getByText("settings_data_restore_fail_protected_archive")).toBeTruthy();
+    expect(view.getByText("settings_data_prior_installs_reason_unsafe")).toBeTruthy();
+    // Only the removable row offers removal — the second "delete" button is
+    // the cleanup block's older-than action (the archives list is empty here,
+    // so this block's is the first in the DOM).
+    expect(view.getAllByRole("button", { name: "delete" }).length).toBe(2);
+  });
+
+  test("an empty list renders the empty line and offers no removal", async () => {
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_prior_installs_empty")).toBeTruthy();
+    // The only "delete" button left is the cleanup block's older-than action.
+    expect(view.getAllByRole("button", { name: "delete" }).length).toBe(1);
+  });
+
+  test("cancel keeps everything; confirm sends the request once", async () => {
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    const view = render(<DataSettingsSection />);
+    // The block's list is in BEFORE clicking: the cleanup block's "delete"
+    // button mounts earlier, and a role query alone would race it.
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    expect(view.getByText("settings_data_prior_installs_delete_confirm_title")).toBeTruthy();
+    expect(view.getByText("settings_data_prior_installs_delete_confirm_body")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "cancel" }));
+    // The confirm is gone, the row stands, nothing was sent.
+    expect(view.queryByText("settings_data_prior_installs_delete_confirm_title")).toBeNull();
+    expect(view.getByText("7 MB", { exact: false })).toBeTruthy();
+    expect(requests.some((entry) => entry.startsWith("DELETE /api/backup/prior-installs/"))).toBe(false);
+
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    // The open dialog aria-hides the background: the modal's confirm is the one left.
+    const confirm = view.getAllByRole("button", { name: "delete" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    await waitFor(() => {
+      expect(requests.some((entry) => entry === "DELETE /api/backup/prior-installs/replaced-2026-12-02T00-00-00-000Z")).toBe(true);
+    });
+    expect(requests.filter((entry) => entry.startsWith("DELETE /api/backup/prior-installs/")).length).toBe(1);
+  });
+
+  test("a refused removal keeps the row and draws its sentence", async () => {
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    priorInstallDeleteRefusal = "not_found";
+    const view = render(<DataSettingsSection />);
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "delete" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    // The refusal's sentence draws beside the KEPT row; the button is live again.
+    expect(await view.findByText("settings_data_prior_installs_fail_gone")).toBeTruthy();
+    expect(view.getByText("7 MB", { exact: false })).toBeTruthy();
+    const rowButton = view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement;
+    expect(rowButton.disabled).toBe(false);
+  });
+
+  test("a failed removal with no answer draws the retryable sentence, row kept", async () => {
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    priorInstallDeleteRefusal = "network";
+    const view = render(<DataSettingsSection />);
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "delete" });
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    expect(await view.findByText("settings_data_restore_fail_generic")).toBeTruthy();
+    expect(view.getByText("7 MB", { exact: false })).toBeTruthy();
+  });
+
+  test("the sizes refresh after a removal: the list re-reads and the usage bars follow", async () => {
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    const view = render(<DataSettingsSection />);
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    // The copy is gone by the time the confirm lands — the refresh reads the
+    // empty folder (the mock answers the CURRENT fixture at request time).
+    priorInstallsAnswer = [];
+    const confirm = view.getAllByRole("button", { name: "delete" });
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    await waitFor(() => {
+      expect(requests.filter((entry) => entry === "GET /api/backup/prior-installs").length).toBe(2);
+    });
+    expect(await view.findByText("settings_data_prior_installs_empty")).toBeTruthy();
+    // The section's usage bars re-read the report after the removal.
+    await waitFor(() => expect(usageCalls).toBe(2));
+  });
+});
+
+describe("the prior installs' confirm sentences, English and Russian (RV-16)", () => {
+  // The confirmed removal's real sentences — the {name} and {size}
+  // interpolations resolved through the REAL bundled resources (the raw-key
+  // tests above pin which lines render). R13: the file restores the i18n
+  // state in afterAll.
+  test("EN names the folder and its size in the confirm", async () => {
+    await act(async () => {
+      await i18next.changeLanguage("en");
+    });
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    // The block's list is in before the click: the cleanup block's "Delete"
+    // button mounts earlier, and a role query alone would race it.
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "Delete" })[0] as HTMLButtonElement);
+    expect(view.getByText("Delete replaced-2026-12-02T00-00-00-000Z?")).toBeTruthy();
+    expect(view.getByText("The copy of the previous install is deleted for good — about 7 MB is freed.")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+    view.unmount();
+  });
+
+  test("RU names the folder and its size in the confirm", async () => {
+    await act(async () => {
+      await i18next.changeLanguage("ru");
+    });
+    priorInstallsAnswer = [PRIOR_REMOVABLE];
+    const view = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    await view.findByText("7 MB", { exact: false });
+    fireEvent.click(view.getAllByRole("button", { name: "Удалить" })[0] as HTMLButtonElement);
+    expect(view.getByText("Удалить replaced-2026-12-02T00-00-00-000Z?")).toBeTruthy();
+    expect(view.getByText("Копия прошлой установки удаляется безвозвратно — освободится около 7 MB.")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Отмена" }));
+    view.unmount();
   });
 });
 

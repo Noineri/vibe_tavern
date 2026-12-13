@@ -1,9 +1,10 @@
 /**
  * The Data section (BR-10, DATA_BACKUP_RESTORE_PLAN wave 7): the usage
- * bars, Create a backup, Restore, the automatic backups, and the
- * trace cleanup — in the plan's order, at the section's reserved slot
- * between Sound and Network. Both viewports render the same blocks — the
- * settings modal's own drill-down owns the mobile shape; nothing is hidden.
+ * bars, Create a backup, Restore, the automatic backups, the prior
+ * installs' disk usage and removal (RV-16), and the trace cleanup — in the
+ * plan's order, at the section's reserved slot between Sound and Network.
+ * Both viewports render the same blocks — the settings modal's own
+ * drill-down owns the mobile shape; nothing is hidden.
  *
  * A completed restore staging — from the upload flow or from the archives
  * list — swaps the section for the non-dismissable restart notice and locks
@@ -52,6 +53,7 @@ import { askServerHealth, fetchRestoreStatus, restoreRecordChanged } from "../..
 import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
+import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
 import { StorageUsageBlock } from "./storage-usage-block.js";
 import { TraceCleanupBlock } from "./trace-cleanup-block.js";
@@ -257,6 +259,12 @@ export function DataSettingsSection() {
           onArchivesChanged={() => setUsageReload((count) => count + 1)}
           onStagingChange={handleStagingChange}
         />
+      </DataBlock>
+      <DataBlock label={t("settings_data_prior_installs_block")}>
+        {/* RV-16: the prior installs' disk usage and manual removal — the
+            sizes re-read after a committed removal (the fresh list), and the
+            usage bars re-read with them (the freed space). */}
+        <PriorInstallsBlock onChanged={() => setUsageReload((count) => count + 1)} />
       </DataBlock>
       <DataBlock label={t("settings_data_cleanup_block")}>
         <TraceCleanupBlock onChanged={() => setUsageReload((count) => count + 1)} />
