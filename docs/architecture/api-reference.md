@@ -2033,7 +2033,8 @@ Reads actual bytes and writes nothing.
   },
   "dataDir": {
     "folders": [{ "name": "assets", "sizeBytes": 0 }, { "name": "backups", "sizeBytes": 1639367 }],
-    "excludedCaches": [{ "name": "kokoro-model-cache", "sizeBytes": 31850496, "reason": "re-downloadable TTS model cache" }]
+    "excludedCaches": [{ "name": "kokoro-model-cache", "sizeBytes": 31850496, "reason": "re-downloadable TTS model cache" }],
+    "unreadableFolders": []
   }
 }
 ```
@@ -2042,7 +2043,11 @@ Reads actual bytes and writes nothing.
 - `database.fileSizeBytes` — the size on disk of the database file with its `-wal` and `-shm` sidecars.
 - `dataDir.folders` — the data dir's top-level folders, sized recursively, sorted by name; `backups/` is counted like every other folder.
 - `dataDir.excludedCaches` — the re-downloadable model caches, listed apart so they never drown the content bars; each with the exclusion list's own reason.
+- `dataDir.unreadableFolders` — the top-level folders the walk could not read (a denied permission, a folder that vanished while its tree was walked), sorted by name; empty when the walk was complete.
 The database files and other loose root files are in neither list.
+One unreadable folder answers a partial `200` (OF-3): the folder's bytes are in no bar and in no cache list, and the whole database section answers as before — a cache folder that cannot be read is named in `unreadableFolders` and appears in neither list.
+
+**Non-2xx:** `507` with `error.details.reason: "storage_failure"` (the `Storage` kind, with `details.code` when the system gave one) — the database could not be measured for the report; the route never answers it as an unnamed error.
 
 ### `GET /api/storage/traces/cleanup/preview?scope=all`
 
@@ -2064,7 +2069,8 @@ An empty scope runs nothing at all (no `VACUUM`) and answers zeros.
 **Body:** `{ "scope": { "scope": "all" }, "previewToken": "<the preview's token>" }` or `{ "scope": { "scope": "olderThan", "olderThanDays": 30 }, "previewToken": "…" }` (`storageTraceCleanupRunSchema`, strict — unknown fields are refused).
 The server re-resolves the scope and refuses with `409` and the stable reason `preview_stale` unless its digest matches the token: exactly the set the user's preview showed is deleted (RV-14) — a trace saved between the preview and the confirmation is never silently swept in.
 
-**Response:** `TraceCleanupResult` — the preview's fields plus `deletedTraceCount` and `compaction`: `vacuumed` (the explicit `VACUUM` ran), `failed` (with `error` — the deletion is already committed, the space is not freed yet), or `skipped` (an empty scope ran nothing).
+**Response:** `TraceCleanupResult` — the preview's fields plus `deletedTraceCount`, `chunkReclaimFailed` and `compaction`: `vacuumed` (the explicit `VACUUM` ran), `failed` (with `error` — the deletion is already committed, the space is not freed yet), or `skipped` (an empty scope ran nothing).
+The result's `estimatedFreeableBytes` is what the run really released (OF-2): a reclamation of the chunks that lost a part is not counted as freed and `chunkReclaimFailed` is `true` (the rest is reclaimed after the next restart); while the trace-storage v2 conversion is in flight the result keeps the preview's numbers and the flag is `false`.
 
 **Non-2xx:** `400` (a body that is not JSON or fails the schema — including a missing or empty `previewToken` and an out-of-range `olderThanDays`); `409` with `error.details.reason: "preview_stale"` (the confirmed set no longer matches the current one).
 
