@@ -209,6 +209,36 @@ export interface PendingMergeMediaOp {
 	readonly toName: string;
 }
 
+/**
+ * One file-only content operation of a merge marker (RV-10): a user theme
+ * file (`themes/<id>.css`) or a whole file-backed skill folder
+ * (`<skillRoot>/<id>/`) the engine's file plan chose (RV-9's
+ * `MergeFilePlanEntry`, turned into a pure rename against the staged tree).
+ * `root` is a data-dir-relative root path of `MERGE_FILE_ROOTS`
+ * (merge-file-plan.ts); `fromName`/`toName` are single directory-or-file
+ * segments (never paths) — the gate validates each. A re-id'd (keep-both)
+ * item's `toName` carries the fresh, collision-resolved id.
+ */
+export interface PendingMergeFileOp {
+	readonly kind: "theme" | "skill";
+	readonly root: string;
+	/** The staged folder/file name inside the extraction's root. */
+	readonly fromName: string;
+	/** The live folder/file name under the data dir (fresh when re-id'd). */
+	readonly toName: string;
+}
+
+/**
+ * The ONE path derivation of a file op: where the staged copy sits inside
+ * the extraction and where it lands under the data dir, both as
+ * forward-slash relative paths — the shapes the marker's journal, the
+ * reconcile, the rollback and the hook's completion verification all name
+ * the item by. Every consumer imports this; none re-derives it.
+ */
+export function mergeFileOpPaths(op: PendingMergeFileOp): { readonly targetRel: string; readonly fromRel: string } {
+	return { targetRel: `${op.root}/${op.toName}`, fromRel: `${op.root}/${op.fromName}` };
+}
+
 /** The pending-restore marker the startup hook consumes. */
 export interface PendingRestoreMarker {
 	/** Bumped when the marker's shape changes meaningfully. */
@@ -259,8 +289,14 @@ export interface PendingRestoreMarker {
 	 *  merged database swaps in — the merged DB alone is the marker's staged
 	 *  DB item, and these ops carry the media of the inserted, overwritten
 	 *  and re-id'd entities. A merge NEVER triggers the extras walk (it
-	 *  touches only its own items); this list IS its items beyond the DB. */
+	 *  touches only its own items); this list and `fileOps` ARE its items
+	 *  beyond the DB. */
 	readonly mediaOps?: readonly PendingMergeMediaOp[];
+	/** Merge only (RV-10): the file-only content operations the hook applies
+	 *  after the merged database and the media ops — the user themes and
+	 *  file-backed skills the engine's file plan chose under the ONE
+	 *  conflict choice (RV-9), each a pure rename against the staged tree. */
+	readonly fileOps?: readonly PendingMergeFileOp[];
 	/** Random value tying this marker to one staging attempt. */
 	readonly nonce: string;
 	/** When the staging completed (ISO UTC). */
@@ -326,9 +362,12 @@ export interface PendingRestoreJournalEntry {
 	 *  `swapped` — the staged content is in place, the old content aside;
 	 *  `rolled-back` — the item's undo COMPLETED: the old content is back in
 	 *  place (recorded by the rollback as it goes, so an interrupted rollback
-	 *  is visible per item at the next start); `media-swapped` — a merge's
-	 *  media op applied: the staged folder/file `from` (extraction-relative)
-	 *  is in place at `path`, the old content aside. */
+	 *  is visible per item at the next start, and by the reconcile when it
+	 *  proves the pre-restore bytes already stand at an unjournaled item's
+	 *  target — the undo must then do nothing, never rename the live bytes
+	 *  away); `media-swapped` — a merge's media op applied: the staged
+	 *  folder/file `from` (extraction-relative) is in place at `path`, the
+	 *  old content aside. */
 	readonly kind: "pending" | "moved-aside" | "swapped" | "rolled-back" | "media-swapped";
 	/** Where the staged copy came from when it differs from `path` — a
 	 *  re-id'd merge folder lands under a new name. Carried by

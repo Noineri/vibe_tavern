@@ -20,11 +20,13 @@
 import { join, resolve, sep } from "node:path";
 import { isSafeRelativeEntryPath } from "../domain/backup/backup-validator.js";
 import { backupTimestamp } from "../domain/backup/auto-backup-service.js";
+import { mergeFileRootKind } from "../domain/backup/merge-file-plan.js";
 import {
 	isReplacedDirName,
 	isRestorableArchiveName,
 	isRestorePointName,
 	type MarkerMergeConflictPolicy,
+	type PendingMergeFileOp,
 	type PendingMergeMediaOp,
 	type PendingRestoreJournalEntry,
 	type PendingRestoreMarker,
@@ -52,6 +54,8 @@ export interface MarkerFacts {
 	/** Merge only (BR-8): the conflict choice and the media ops, gated. */
 	readonly conflictPolicy: MarkerMergeConflictPolicy | undefined;
 	readonly mediaOps: readonly PendingMergeMediaOp[];
+	/** Merge only (RV-10): the file-only content ops, gated the same way. */
+	readonly fileOps: readonly PendingMergeFileOp[];
 }
 
 /** A refusal waiting to be recorded (no side effects at gate time). */
@@ -145,7 +149,7 @@ export function gateMarker(
 			return { refusal: { reason: "corrupt_marker", detail: `conflictPolicy ${String(rawPolicy)}`, removeMarker: false } };
 		}
 		conflictPolicy = rawPolicy;
-	} else if (record["conflictPolicy"] !== undefined || record["mediaOps"] !== undefined) {
+	} else if (record["conflictPolicy"] !== undefined || record["mediaOps"] !== undefined || record["fileOps"] !== undefined) {
 		// Merge fields on a REPLACE marker: no replace hook writes them.
 		return { refusal: { reason: "corrupt_marker", detail: "merge fields on a replace marker", removeMarker: false } };
 	}
@@ -174,6 +178,44 @@ export function gateMarker(
 				return { refusal: { reason: "corrupt_marker", detail: `mediaOps entry ${JSON.stringify(candidate)}`, removeMarker: false } };
 			}
 			mediaOps.push({ kind, folder, fromName, toName });
+		}
+	}
+	// The file-only content ops (RV-10), gated exactly like the media ops:
+	// optional (a merge without file-backed content carries none), but every
+	// op on the list must be fully typed with a `root` of the supported file
+	// roots (merge-file-plan.ts's MERGE_FILE_ROOTS — the ONE source of what
+	// may merge as files) whose KIND matches the op's, and single-segment
+	// names. Anything malformed is a marker this build cannot drive —
+	// corrupt, never removed. Shape only: the gate is fs-free by contract,
+	// so whether a named staged source EXISTS is proven later, by the swap's
+	// pre-move reconcile (an item it cannot place makes the whole run roll
+	// back before the first move), never here.
+	const fileOps: PendingMergeFileOp[] = [];
+	if (isMerge && record["fileOps"] !== undefined) {
+		if (!Array.isArray(record["fileOps"])) {
+			return { refusal: { reason: "corrupt_marker", detail: "fileOps not an array", removeMarker: false } };
+		}
+		for (const entry of record["fileOps"]) {
+			if (typeof entry !== "object" || entry === null) {
+				return { refusal: { reason: "corrupt_marker", detail: "fileOps entry not an object", removeMarker: false } };
+			}
+			const candidate = entry as Record<string, unknown>;
+			const kind = candidate["kind"];
+			const root = candidate["root"];
+			const fromName = candidate["fromName"];
+			const toName = candidate["toName"];
+			if (
+				(kind !== "theme" && kind !== "skill") ||
+				typeof root !== "string" ||
+				mergeFileRootKind(root) !== kind ||
+				typeof fromName !== "string" ||
+				typeof toName !== "string" ||
+				!isSafeRelativeEntrySegment(fromName) ||
+				!isSafeRelativeEntrySegment(toName)
+			) {
+				return { refusal: { reason: "corrupt_marker", detail: `fileOps entry ${JSON.stringify(candidate)}`, removeMarker: false } };
+			}
+			fileOps.push({ kind, root, fromName, toName });
 		}
 	}
 	const kind = record["kind"];
@@ -374,6 +416,9 @@ export function gateMarker(
 		// still be one after every progress save below.
 		...(conflictPolicy !== undefined ? { conflictPolicy } : {}),
 		...(mediaOps.length > 0 ? { mediaOps } : {}),
+		// The file ops travel the same way (RV-10) — a merge marker must still
+		// carry them after every progress save below.
+		...(fileOps.length > 0 ? { fileOps } : {}),
 		nonce: typeof record["nonce"] === "string" ? record["nonce"] : "",
 		stagedAt: typeof record["stagedAt"] === "string" ? record["stagedAt"] : "",
 		replacedDir: replacedDirName,
@@ -395,6 +440,7 @@ export function gateMarker(
 			swapStarted,
 			conflictPolicy,
 			mediaOps,
+			fileOps,
 		},
 	};
 }

@@ -523,8 +523,8 @@ describe("merge staging", () => {
 		// The source install gains a theme and a coauthor skill; the target
 		// carries neither, so both classify as new. RV-9: the file-only
 		// content is planned beside the database entities (the staging's log
-		// line counts it); the marker carries no file operation yet — the
-		// file marker gate and the startup moves are RV-10's.
+		// line counts it). RV-10: the plan's items are also the marker's file
+		// ops — the startup moves of merge-file-swap.test.ts land them.
 		await mkdir(join(dataDirSource, "themes"), { recursive: true });
 		await Bun.write(join(dataDirSource, "themes", "rv9-theme.css"), "/* rv9 staged theme */\n");
 		await mkdir(join(dataDirSource, "coauthor", "skills", "rv9-skill"), { recursive: true });
@@ -534,13 +534,61 @@ describe("merge staging", () => {
 		const logLine = logs.find((m) => m.includes("merge-restore staged"));
 		expect(logLine?.includes("file items 2 (inserted 2, overwritten 0, kept both 0)")).toBe(true);
 		expect(logLine?.includes("missing file refs 0")).toBe(true);
-		// The marker's ops stay the database-media kinds — no file op rides it yet.
+		// The marker's mediaOps stay the database-media kinds; the file ops
+		// ride their own field, one op per planned item.
 		const mediaOps = staged.marker["mediaOps"] as { kind: string }[];
 		expect(mediaOps.every((op) => op.kind === "entity-folder" || op.kind === "asset-file")).toBe(true);
+		expect(staged.marker["fileOps"]).toEqual([
+			{ kind: "theme", root: "themes", fromName: "rv9-theme.css", toName: "rv9-theme.css" },
+			{ kind: "skill", root: "coauthor/skills", fromName: "rv9-skill", toName: "rv9-skill" },
+		]);
 	}, SLOW_TEST_TIMEOUT_MS);
 });
 
 describe("merge hook — rollback", () => {
+	it("an aside-move failure on a media entity-folder op rolls back cleanly (the shared folder-safe undo)", async () => {
+		// The BR-8 media op class rides the same folder-safe undo the RV-10
+		// skill ops pinned: fail the ASIDE move of the overwrite op (its
+		// source is the live character FOLDER, its destination the replaced
+		// folder) — nothing has moved yet, so nothing may be undone: the
+		// outcome is a clean rolled-back restore and the live folder keeps
+		// its original bytes.
+		const staged = await stage("take-backup");
+		sourceUploadId = staged.uploadId;
+		storesTarget.db.$client.close();
+		storesSource.db.$client.close();
+		releaseClosedDbHandles();
+		const mediaOps = staged.marker["mediaOps"] as { fromName: string; toName: string }[];
+		const overwriteOp = mediaOps.find((op) => op.toName === SHARED_CHAR_ID);
+		expect(overwriteOp).toBeTruthy();
+		const failingMove = async (from: string, to: string): Promise<void> => {
+			if (from.includes(join("characters", SHARED_CHAR_ID)) && to.includes("replaced-")) {
+				throw new Error("fixture rename failure at the media aside move");
+			}
+			await renameWithRetry(from, to);
+		};
+		let outcome: PendingRestoreOutcome;
+		try {
+			outcome = await applyPendingRestore({
+				dataDir: dataDirTarget,
+				dbPath: dbPathTarget,
+				log: () => undefined,
+				rename: failingMove,
+			});
+		} finally {
+			storesTarget = await createStoreContainer(dbPathTarget, dataDirTarget);
+		}
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		// The live folder is intact under its own name with its original bytes.
+		const restoredAvatar = await readFile(join(dataDirTarget, "characters", SHARED_CHAR_ID, "avatar.png"));
+		expect(Buffer.from(restoredAvatar).equals(Buffer.from(AVATAR_A))).toBe(true);
+		// Clean rollback: marker gone, result says so.
+		expect(await stat(pendingRestoreMarkerPath(dataDirTarget)).then(() => true, () => false)).toBe(false);
+		const resultFile = JSON.parse(await readFile(pendingRestoreResultPath(dataDirTarget), "utf8")) as Record<string, unknown>;
+		expect(resultFile["status"]).toBe("rolled-back");
+	}, SLOW_TEST_TIMEOUT_MS);
+
 	it("rolls the whole swap back when a media move fails mid-swap", async () => {
 		const staged = await stage("keep-both");
 		sourceUploadId = staged.uploadId;
@@ -678,8 +726,10 @@ describe("merge hook — applied", () => {
 		expect(outcome.status).toBe("applied");
 		expectRecorded(outcome);
 		expect(outcome.mode).toBe("merge");
-		// The DB item + both media folders.
-		expect(outcome.appliedCount).toBe(3);
+		// The DB item + both media folders + the two file ops the RV-9
+		// seeding above left on the source install (its theme and skill
+		// arrive as inserts under every policy).
+		expect(outcome.appliedCount).toBe(5);
 
 		// The merged rows: the kept pair coexists — the current shared hero
 		// under its id, the arriving one under a fresh id with the backup's

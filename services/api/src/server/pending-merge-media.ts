@@ -6,15 +6,20 @@
  * the precedent). The orchestrator (`applyPendingRestore`) stays the one
  * boot-contract owner: this module holds only the merge's own items — the
  * folder/file moves the merge staging derived — and nothing else of the
- * swap.
+ * swap. Since RV-10 it also owns the move primitive ITSELF
+ * (`applyMergeOps`), generalized over relative-path moves so the file-only
+ * content ops (pending-merge-files.ts) run the SAME loop — one primitive,
+ * one journal contract, two op kinds; the marker's journal names a
+ * completed op of either kind `media-swapped` ("a merge op applied: the
+ * staged copy `from` is in place at `path`").
  *
  * Each op is the SAME move-aside-then-in primitive the item swap uses, at
- * folder/file granularity: the live content at `folder/toName` moves aside
- * whole (never deleted) into the replaced folder, then the staged copy at
- * `folder/fromName` inside the extraction moves into its place. A re-id'd
- * entity's folder lands under its NEW name with the identity file already
- * rewritten in the staged tree by the staging (`merge-restore-staging.ts`),
- * so the apply is a pure rename. Journal discipline — the rollback contract
+ * folder/file granularity: the live content at the op's target moves aside
+ * whole (never deleted) into the replaced folder, then the staged copy
+ * inside the extraction moves into its place. A re-id'd entity's folder
+ * lands under its NEW name with the identity file already rewritten in the
+ * staged tree by the staging (`merge-restore-staging.ts`), so the apply is
+ * a pure rename. Journal discipline — the rollback contract
  * rides on it: the op's INTENT (`pending`, carrying its extraction-relative
  * `from`) is journaled BEFORE its first rename, the aside is journaled as
  * `moved-aside` THE MOMENT it completes (before the into-place rename can
@@ -46,23 +51,46 @@ export interface MergeMediaFacts {
 	readonly journal: PendingRestoreJournalEntry[];
 }
 
+/** The fact subset the move primitive itself reads — shared with the file
+ *  ops' module (RV-10), whose facts are these plus its own op list. */
+export interface MergeOpFacts {
+	readonly dataDirAbs: string;
+	/** The extraction's data-dir root (the staged copy lives here). */
+	readonly scopeRoot: string;
+	readonly replacedDirAbs: string;
+	/** Mutated as ops complete — the hook journals and saves around this. */
+	readonly journal: PendingRestoreJournalEntry[];
+}
+
+/** One op's two relative paths: where the staged copy sits inside the
+ *  extraction and where it lands under the data dir. Each op kind derives
+ *  these through its own marker shape (media ops inline below, file ops
+ *  through `mergeFileOpPaths`) and the primitive stays kind-blind. */
+export interface MergeOpMove {
+	readonly targetRel: string;
+	readonly fromRel: string;
+}
+
 /**
- * Apply every merge media op, idempotently, journaling as each completes
- * (`saveMarker` is the hook's marker-writer seam; `stagedDigests` collects
- * each op's staged-content fingerprint captured before its into-place move,
- * the completion verification's reference). Throws on a damaged staged set
- * — the caller's rollback covers it exactly as an item swap's failure does.
+ * The move-aside-then-in primitive over a list of relative-path moves —
+ * THE apply loop of every merge op beyond the database (media and file
+ * ops alike), journaling as each completes (`saveMarker` is the hook's
+ * marker-writer seam; `stagedDigests` collects each op's staged-content
+ * fingerprint captured before its into-place move, the completion
+ * verification's reference). Throws on a damaged staged set — the caller's
+ * rollback covers it exactly as an item swap's failure does.
  */
-export async function applyMergeMediaOps(
-	facts: MergeMediaFacts,
+export async function applyMergeOps(
+	facts: MergeOpFacts,
+	ops: readonly MergeOpMove[],
 	move: (from: string, to: string) => Promise<void>,
 	saveMarker: () => Promise<void>,
 	exists: (path: string) => Promise<boolean>,
 	stagedDigests: Map<string, StagedContentDigest>,
 ): Promise<void> {
-	for (const op of facts.mediaOps) {
-		const targetRel = `${op.folder}/${op.toName}`;
-		const fromRel = `${op.folder}/${op.fromName}`;
+	for (const op of ops) {
+		const targetRel = op.targetRel;
+		const fromRel = op.fromRel;
 		if (journalStateOf(facts.journal, targetRel)?.kind === "media-swapped") continue;
 		// The op's INTENT, before its first rename — the same durable-intent
 		// rule the item swap runs on (RV-2): the intent carries `from`, so a
@@ -112,4 +140,26 @@ export async function applyMergeMediaOps(
 			await saveMarker();
 		}
 	}
+}
+
+/**
+ * Apply every merge media op, idempotently — the media ops' derivation of
+ * the shared primitive above (`{folder}/{name}` relative paths on both
+ * sides). See {@link applyMergeOps} for the journal contract.
+ */
+export async function applyMergeMediaOps(
+	facts: MergeMediaFacts,
+	move: (from: string, to: string) => Promise<void>,
+	saveMarker: () => Promise<void>,
+	exists: (path: string) => Promise<boolean>,
+	stagedDigests: Map<string, StagedContentDigest>,
+): Promise<void> {
+	await applyMergeOps(
+		facts,
+		facts.mediaOps.map((op) => ({ targetRel: `${op.folder}/${op.toName}`, fromRel: `${op.folder}/${op.fromName}` })),
+		move,
+		saveMarker,
+		exists,
+		stagedDigests,
+	);
 }

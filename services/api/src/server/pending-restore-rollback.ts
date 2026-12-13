@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { extractArchive } from "./archive-extract.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "../domain/backup/backup-service.js";
 import {
+	mergeFileOpPaths,
 	pendingRestoreMarkerPath,
 	writeMarker,
 	type PendingRestoreJournalEntry,
@@ -28,7 +29,7 @@ import {
 } from "../domain/backup/restore-service.js";
 import type { MarkerFacts } from "./pending-restore-marker-gate.js";
 import { setJournalState, undoJournalItem, unaccountedAsideFiles } from "./pending-restore-reconcile.js";
-import { exists, isFile } from "./pending-restore-swap-item.js";
+import { exists } from "./pending-restore-swap-item.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 import { RESULT_VERSION, writeResultBestEffort, type PendingRestoreResult } from "./restore-result.js";
 
@@ -110,6 +111,13 @@ export async function rollBackAndRecord(
 			.map((op) => ({ path: `${op.folder}/${op.toName}`, from: `${op.folder}/${op.fromName}` }))
 			.filter((op) => !journaled.has(op.path))
 			.map((op) => ({ path: op.path, kind: "pending" as const, from: op.from })),
+		// The file ops' intents ride the same list (RV-10): an op the swap
+		// never reached (or whose intent write was lost) is undone from its
+		// files exactly like a journaled one.
+		...facts.fileOps
+			.map((op) => mergeFileOpPaths(op))
+			.filter((op) => !journaled.has(op.targetRel))
+			.map((op) => ({ path: op.targetRel, kind: "pending" as const, from: op.fromRel })),
 	];
 	for (const entry of [...[...facts.journal].reverse(), ...unjournaled]) {
 		const isDb = entry.path === SNAPSHOT_ARCHIVE_NAME;
@@ -132,7 +140,7 @@ export async function rollBackAndRecord(
 			// the extraction — a moved-aside EXTRA must never (its only live
 			// copy would land in a folder the clean tail deletes).
 			const allowsRenameBack = entry.from !== undefined || facts.stagedItems.includes(entry.path);
-			await undoJournalItem({ entry, targetAbs, stagedSourceAbs, asideAbs, isDb, allowsRenameBack, move, exists, isFile });
+			await undoJournalItem({ entry, targetAbs, stagedSourceAbs, asideAbs, isDb, allowsRenameBack, move, exists });
 			// The undo COMPLETED — journal it as it goes (RV-2): a kill before
 			// the next item's undo leaves every finished item named
 			// `rolled-back`, and the next start's reconcile re-swaps those
@@ -297,7 +305,12 @@ async function restoreItemFromRestorePoint(
 		await mkdir(tempRoot, { recursive: true });
 		await extractArchive(restorePointPath, tempRoot);
 		const source = join(tempRoot, ...entry.path.split("/"));
-		if (!(await isFile(source))) {
+		// Presence, not file-ness: the restore point carries FOLDER items
+		// too — a merge's entity-folder op and, since RV-10, a skill op —
+		// and a file-only probe made every folder item's fallback fail by
+		// construction ("does not carry"), turning a recoverable rollback
+		// into a recovery_incomplete.
+		if (!(await exists(source))) {
 			throw new Error(`the restore point does not carry ${entry.path}`);
 		}
 		await mkdir(dirname(targetAbs), { recursive: true });

@@ -88,10 +88,12 @@
  * it and resuming forward to the restored install.
  *
  * The merge variant (BR-8): a marker with `mode: "merge"` swaps the MERGED
- * database the merge staging built, then applies the marker's media ops (its
- * own module, pending-merge-media.ts) — and NEVER runs the extras walk: a
+ * database the merge staging built, then applies the marker's media ops and
+ * — since RV-10 — its file-only content ops (the chosen themes and skills;
+ * their own module, pending-merge-files.ts, over the shared primitive in
+ * pending-merge-media.ts) — and NEVER runs the extras walk: a
  * merge touches only its own items, never the files it did not bring. The
- * rollback is a replace's, media entries included.
+ * rollback is a replace's, media and file entries included.
  *
  * On failure: roll back (its own module, pending-restore-rollback.ts,
  * extracted when the durable intent pushed this file over the arch-gate
@@ -121,6 +123,7 @@ import { SNAPSHOT_ARCHIVE_NAME, walkDataDir } from "../domain/backup/backup-serv
 import { walkFiles } from "../domain/backup/backup-validator.js";
 import { exists, isFile, swapItem } from "./pending-restore-swap-item.js";
 import {
+	mergeFileOpPaths,
 	pendingRestoreMarkerPath,
 	writeMarker,
 	type PendingRestoreJournalEntry,
@@ -131,6 +134,7 @@ import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restor
 import { contentDigestOf, journalFingerprint, journalStateOf, reconcileJournal, setJournalState, type StagedContentDigest } from "./pending-restore-reconcile.js";
 import { rollBackAndRecord } from "./pending-restore-rollback.js";
 import { applyMergeMediaOps } from "./pending-merge-media.js";
+import { applyMergeFileOps } from "./pending-merge-files.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 // The recorded outcome — moved VERBATIM to restore-result.ts (SU-12/A1: the
 // completion/rollback records pushed this file over its 800-line cap) and
@@ -353,6 +357,7 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		journal: facts.journal,
 		stagedItems,
 		mediaOps: facts.mediaOps,
+		fileOps: facts.fileOps,
 		dbPath,
 		scopeRoot: facts.scopeRoot,
 		dataDirAbs: facts.dataDirAbs,
@@ -399,6 +404,14 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		// marker-writer seam.
 		await applyMergeMediaOps(facts, move, saveMarker, exists, stagedDigests);
 
+		// ── 5c. The merge's file ops (RV-10): the chosen themes and skills
+		// land with the merged database, right after the media ops, under the
+		// SAME primitive and journal contract (pending-merge-files.ts — the
+		// new op kinds' own module; the primitive itself is shared). Same
+		// atomicity: a failure at any file move rolls the database back with
+		// the files.
+		await applyMergeFileOps(facts, move, saveMarker, exists, stagedDigests);
+
 		// ── 6. The extras walk — locals not in the archive move aside, never
 		// deleted; a db-only archive skips it entirely (the DB alone swaps);
 		// a MERGE always skips it (BR-8: a merge touches only its own items —
@@ -434,44 +447,48 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		}
 
 		// ── 6a. The completion verification (RV-2): `applied` is recorded only
-		// after every staged item AND every media op is verified at its
-		// target AGAINST ITS STAGED CONTENT — byte size and SHA-256 digest
-		// (a folder's: its sorted file manifest's), captured before the move
-		// and, for resumed runs, carried on the journaled entry. A target
-		// that holds other content than the staged copy — the mid-swap
-		// interference class — rolls the swap back instead of ever reaching
-		// the completion record. Only an item whose staged copy was consumed
-		// BEFORE this run began (a resume of an entry the pre-digest code
-		// wrote, or the consumed-staged resume state) has no reference to
+		// after every staged item AND every merge op (media and file alike) is
+		// verified at its target AGAINST ITS STAGED CONTENT — byte size and
+		// SHA-256 digest (a folder's: its sorted file manifest's), captured
+		// before the move and, for resumed runs, carried on the journaled
+		// entry. A target that holds other content than the staged copy — the
+		// mid-swap interference class — rolls the swap back instead of ever
+		// reaching the completion record. Only an item whose staged copy was
+		// consumed BEFORE this run began (a resume of an entry the pre-digest
+		// code wrote, or the consumed-staged resume state) has no reference to
 		// compare: those verify by presence, their truth owned by the
-		// reconcile's journal states.
+		// reconcile's journal states. ONE loop over the three derivations of
+		// "what should stand where" (the reconcile walks the same three lists
+		// as one item list): the staged files probe presence by file-ness, the
+		// op targets (folders or files) by presence alone — the digest branch
+		// reads either shape.
+		const verificationTargets: readonly { readonly rel: string; readonly abs: string; readonly present: (path: string) => Promise<boolean> }[] = [
+			...stagedItems.map((item) => ({
+				rel: item,
+				abs: item === SNAPSHOT_ARCHIVE_NAME ? dbPath : join(facts.dataDirAbs, ...item.split("/")),
+				present: isFile,
+			})),
+			...facts.mediaOps.map((op) => ({
+				rel: `${op.folder}/${op.toName}`,
+				abs: join(facts.dataDirAbs, ...`${op.folder}/${op.toName}`.split("/")),
+				present: exists,
+			})),
+			...facts.fileOps.map((op) => ({
+				rel: mergeFileOpPaths(op).targetRel,
+				abs: join(facts.dataDirAbs, ...mergeFileOpPaths(op).targetRel.split("/")),
+				present: exists,
+			})),
+		];
 		const incompleteAtTarget: string[] = [];
-		for (const item of stagedItems) {
-			const targetAbs = item === SNAPSHOT_ARCHIVE_NAME ? dbPath : join(facts.dataDirAbs, ...item.split("/"));
-			const expected = stagedDigests.get(item) ?? journalFingerprint(journalStateOf(facts.journal, item));
+		for (const target of verificationTargets) {
+			const expected = stagedDigests.get(target.rel) ?? journalFingerprint(journalStateOf(facts.journal, target.rel));
 			if (expected !== undefined) {
-				const actual = await contentDigestOf(targetAbs).catch(() => null);
+				const actual = await contentDigestOf(target.abs).catch(() => null);
 				if (actual === null || actual.size !== expected.size || actual.sha256 !== expected.sha256) {
-					incompleteAtTarget.push(`${item} (content does not match the staged copy: ${expected.size} bytes, sha256 ${expected.sha256})`);
+					incompleteAtTarget.push(`${target.rel} (content does not match the staged copy: ${expected.size} bytes, sha256 ${expected.sha256})`);
 				}
-			} else if (!(await isFile(targetAbs))) {
-				incompleteAtTarget.push(`${item} (missing at its target)`);
-			}
-		}
-		for (const op of facts.mediaOps) {
-			const targetRel = `${op.folder}/${op.toName}`;
-			const targetAbs = join(facts.dataDirAbs, ...targetRel.split("/"));
-			const expected = stagedDigests.get(targetRel) ?? journalFingerprint(journalStateOf(facts.journal, targetRel));
-			// Presence, not file-ness, for the presence branch: an
-			// entity-folder op's target is a folder; the digest branch reads
-			// the folder's manifest either way.
-			if (expected !== undefined) {
-				const actual = await contentDigestOf(targetAbs).catch(() => null);
-				if (actual === null || actual.size !== expected.size || actual.sha256 !== expected.sha256) {
-					incompleteAtTarget.push(`${targetRel} (content does not match the staged copy: ${expected.size} bytes, sha256 ${expected.sha256})`);
-				}
-			} else if (!(await exists(targetAbs))) {
-				incompleteAtTarget.push(`${targetRel} (missing at its target)`);
+			} else if (!(await target.present(target.abs))) {
+				incompleteAtTarget.push(`${target.rel} (missing at its target)`);
 			}
 		}
 		if (incompleteAtTarget.length > 0) {

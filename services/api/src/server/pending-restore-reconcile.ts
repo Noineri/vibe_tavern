@@ -34,14 +34,14 @@
  *    the folder while any such file exists (it may be the only viable copy).
  */
 
-import { readFile, mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { walkFiles } from "../domain/backup/backup-validator.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "../domain/backup/backup-service.js";
 import { extractArchive } from "./archive-extract.js";
 import { sha256OfFile } from "../domain/backup/upload-staging.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
-import type { PendingMergeMediaOp, PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
+import { mergeFileOpPaths, type PendingMergeFileOp, type PendingMergeMediaOp, type PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
 
 /** Sidecars that travel with the DB file, wherever it goes — the forward
  *  swap moves them (pending-restore-swap-item.ts), the undo moves them back
@@ -153,6 +153,9 @@ export interface ReconcileInput {
 	readonly journal: PendingRestoreJournalEntry[];
 	readonly stagedItems: readonly string[];
 	readonly mediaOps: readonly PendingMergeMediaOp[];
+	/** RV-10: the merge's file-only content ops — their items reconcile like
+	 *  the media ops' (same journal kinds, same file-derived truth). */
+	readonly fileOps: readonly PendingMergeFileOp[];
 	readonly dbPath: string;
 	readonly scopeRoot: string;
 	readonly dataDirAbs: string;
@@ -209,6 +212,7 @@ export async function reconcileJournal(input: ReconcileInput): Promise<{ readonl
 	const items: readonly string[] = [
 		...input.stagedItems,
 		...input.mediaOps.map((op) => `${op.folder}/${op.toName}`),
+		...input.fileOps.map((op) => mergeFileOpPaths(op).targetRel),
 	];
 	// The restore point is extracted AT MOST ONCE per run, and only when the
 	// ambiguous unjournaled state actually appears (old-release markers only —
@@ -217,17 +221,21 @@ export async function reconcileJournal(input: ReconcileInput): Promise<{ readonl
 	try {
 		for (const item of items) {
 			const isDb = item === SNAPSHOT_ARCHIVE_NAME;
-			const stagedRel = stagedFromOf(input.journal, input.mediaOps, item);
+			const stagedRel = stagedFromOf(input.journal, input.mediaOps, input.fileOps, item);
 			const stagedAbs = join(input.scopeRoot, ...stagedRel.split("/"));
 			const targetAbs = isDb ? input.dbPath : join(input.dataDirAbs, ...item.split("/"));
 			const asideAbs = isDb ? join(input.replacedDirAbs, SNAPSHOT_ARCHIVE_NAME) : join(input.replacedDirAbs, ...item.split("/"));
 			const entry = journalStateOf(input.journal, item);
-			// Presence, not file-ness, for a merge's entity-folder op: BOTH its
-			// staged copy and its live content are FOLDERS, and the state
-			// branches below read only whether each side is there.
-			const isMediaTarget = input.mediaOps.some((op) => `${op.folder}/${op.toName}` === item);
-			const stagedPresent = isMediaTarget ? await input.exists(stagedAbs) : await input.isFile(stagedAbs);
-			const targetPresent = isMediaTarget ? await input.exists(targetAbs) : await input.isFile(targetAbs);
+			// Presence, not file-ness, for a merge's op targets (an
+			// entity-folder op, a skill FOLDER op): BOTH their staged copies
+			// and their live content are FOLDERS, and the state branches below
+			// read only whether each side is there. (A theme op's target is a
+			// file — the folder-probe answers it the same way.)
+			const isMergeOpTarget =
+				input.mediaOps.some((op) => `${op.folder}/${op.toName}` === item) ||
+				input.fileOps.some((op) => mergeFileOpPaths(op).targetRel === item);
+			const stagedPresent = isMergeOpTarget ? await input.exists(stagedAbs) : await input.isFile(stagedAbs);
+			const targetPresent = isMergeOpTarget ? await input.exists(targetAbs) : await input.isFile(targetAbs);
 			const asidePresent = await input.exists(asideAbs);
 			if (entry === undefined) {
 				if (stagedPresent) continue; // the forward swap places it as usual
@@ -245,11 +253,22 @@ export async function reconcileJournal(input: ReconcileInput): Promise<{ readonl
 					unresolvable.add(item);
 					continue;
 				}
+				// The ambiguous unjournaled state, decided by the restore
+				// point's own bytes (files and FOLDERS alike — see
+				// {@link targetHoldsRestorePointBytes}).
 				if (await targetHoldsRestorePointBytes(input, item, targetAbs, restorePointEvidence)) {
 					// The target's bytes ARE the pre-restore bytes: an old
 					// release's rollback returned this item to the old install
 					// and the sweep has since taken its staged copy. The new
 					// install can never be assembled — never "already in place".
+					// Journal the PROVEN truth (`rolled-back`: the old content
+					// stands at the target, the undo has nothing to do): a
+					// synthetic intent here would send the undo's rename-back
+					// after the LIVE bytes — into the staged slot of a doomed
+					// extraction, which the clean tail then deletes from the
+					// tree, leaving the old content only inside the restore
+					// point (the audit's file-eviction class).
+					setJournalState(input.journal, { path: item, kind: "rolled-back" });
 					unresolvable.add(item);
 				} else {
 					// The fresh-item crash window: the target holds bytes the
@@ -324,11 +343,16 @@ async function targetHoldsRestorePointBytes(
 	const root = await ensureRestorePointExtracted(input, evidence);
 	if (root === null) return false;
 	const source = join(root, ...item.split("/"));
-	const stagedBytes = await readFile(source).catch(() => null);
-	if (stagedBytes === null) return false; // the restore point never carried it: a fresh item
-	const targetBytes = await readFile(targetAbs).catch(() => null);
-	if (targetBytes === null) return false;
-	return Buffer.from(stagedBytes).equals(Buffer.from(targetBytes));
+	// Content digests, not raw file bytes: the compared item may be a FOLDER
+	// (a merge's entity-folder op, a skill op) — a file-only read fails for
+	// every folder item, the tie-break then answers false, and the ambiguous
+	// unjournaled state is misread as the fresh-item window — `applied` over
+	// a mixed install. A digest pair decides files and folders alike.
+	const sourceDigest = await contentDigestOf(source).catch(() => null);
+	if (sourceDigest === null) return false; // the restore point never carried it: a fresh item
+	const targetDigest = await contentDigestOf(targetAbs).catch(() => null);
+	if (targetDigest === null) return false;
+	return sourceDigest.size === targetDigest.size && sourceDigest.sha256 === targetDigest.sha256;
 }
 
 /** Extract the restore point once (the fallback's own `.tmp-` idiom); null
@@ -355,15 +379,19 @@ async function ensureRestorePointExtracted(input: ReconcileInput, evidence: { ro
 	}
 }
 
-/** Where an item's staged copy lives inside the extraction: a merge media
- *  item's source (`from`) may differ from its live path. */
+/** Where an item's staged copy lives inside the extraction: a merge op
+ *  item's source (`from`) may differ from its live path — a media op's
+ *  re-id'd folder, a file op's re-id'd theme or skill. */
 function stagedFromOf(
 	journal: readonly PendingRestoreJournalEntry[],
 	mediaOps: readonly PendingMergeMediaOp[],
+	fileOps: readonly PendingMergeFileOp[],
 	item: string,
 ): string {
 	const op = mediaOps.find((candidate) => `${candidate.folder}/${candidate.toName}` === item);
 	if (op !== undefined) return `${op.folder}/${op.fromName}`;
+	const fileOp = fileOps.find((candidate) => mergeFileOpPaths(candidate).targetRel === item);
+	if (fileOp !== undefined) return mergeFileOpPaths(fileOp).fromRel;
 	const entry = journalStateOf(journal, item);
 	return entry?.from !== undefined ? entry.from : item;
 }
@@ -379,14 +407,13 @@ export interface UndoItemInput {
 	readonly asideAbs: string;
 	readonly isDb: boolean;
 	/** Whether the target's content may return to the staged slot — true for
-	 *  the marker's staged items and media ops (their extraction slot is
+	 *  the marker's staged items and merge ops (their extraction slot is
 	 *  theirs), FALSE for a moved-aside EXTRA (renaming it into the
 	 *  extraction would hand the user's only live copy to the clean tail's
 	 *  extraction removal). */
 	readonly allowsRenameBack: boolean;
 	readonly move: (from: string, to: string) => Promise<void>;
 	readonly exists: (path: string) => Promise<boolean>;
-	readonly isFile: (path: string) => Promise<boolean>;
 }
 
 /**
@@ -401,7 +428,12 @@ export interface UndoItemInput {
  *    a fresh item's only new copy preserved into the extraction); when the
  *    slot is OCCUPIED the rename back would clobber the staged copy, and the
  *    target already holds the old bytes (an unjournaled undo) — nothing to
- *    move;
+ *    move. The slot probe is PRESENCE, not file-ness: a merge's op items
+ *    stage and live as FOLDERS too (an entity-folder op, a skill op) — a
+ *    file-only probe would read an occupied folder slot as empty, rename the
+ *    live folder into it (a guaranteed failure), and turn "nothing moved" —
+ *    the aside failure class — into a recovery_incomplete instead of the
+ *    contractual clean rollback;
  *  - the target and the aside copy BOTH holding content after that is
  *    contradictory — the undo throws (the caller's fallback decides), it
  *    never deletes or overwrites either copy;
@@ -415,7 +447,7 @@ export async function undoJournalItem(input: UndoItemInput): Promise<void> {
 		}
 		return;
 	}
-	if (input.allowsRenameBack && !(await input.isFile(input.stagedSourceAbs)) && (await input.exists(input.targetAbs))) {
+	if (input.allowsRenameBack && !(await input.exists(input.stagedSourceAbs)) && (await input.exists(input.targetAbs))) {
 		await input.move(input.targetAbs, input.stagedSourceAbs);
 	}
 	// Contradictory copies: after the rename-back, the target AND the aside

@@ -1,0 +1,679 @@
+/**
+ * RV-10_file_swap tests — the merge's file-only content operations (user
+ * themes, the file-backed skill libraries) land WITH the merged database:
+ * all of them or none, the prior files kept recoverable, and an interrupted
+ * swap converging on the next start (DATA_BACKUP_RESTORE_PLAN wave 9,
+ * item 10, over RV-9's file plan).
+ *
+ * The scenarios, each on real files in temp data roots through the REAL
+ * pipeline (createVtBackup → staged upload layout → stageMergeRestore →
+ * applyPendingRestore — the marker is the one the staging wrote, except
+ * where a test deliberately corrupts or rewinds it):
+ *   - the staging derives file ops for every planned item kind (a theme
+ *     file, a skill folder with its NESTED inner structure) beside the
+ *     media ops;
+ *   - the applied merge lands the chosen files with the merged database,
+ *     preserving every unrelated file, under every policy (insert;
+ *     keep-both's collision-resolved fresh ids; take-backup's overwrite
+ *     with the prior file recoverable in the replaced folder);
+ *   - a failure at a later file move rolls the DATABASE back with the files
+ *     (all of them or none) — and a failure at the aside move leaves the
+ *     current file intact;
+ *   - a kill at the first move, in the middle and after the last move is
+ *     reconciled and converged by the next start (the durable journal);
+ *   - the gate refuses a malformed or crafted file op (never removes the
+ *     marker) and merge fields on a replace marker.
+ *
+ * Fixture discipline is merge-restore-staging.test.ts's: two installs per
+ * case (a source whose archive becomes the staged set, a target that
+ * swaps), FILE-backed template DBs forced into DELETE mode with the clients
+ * CLOSED at fixture build (the journal facts captured then — no open handle
+ * anywhere near the hook's renames), injected `rename` seam for the named
+ * failures, injected log (the console untouched), mkdtemp
+ * `vt-merge-file-swap-` roots (the preloads sweep them).
+ */
+import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { chatBranches, chats as chatsTable, characters as charactersTable, createStoreContainer, renameWithRetry, type StoreContainer } from "@vibe-tavern/db";
+import { createVtBackup, SNAPSHOT_ARCHIVE_NAME } from "../src/domain/backup/backup-service.js";
+import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
+import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
+import { pendingRestoreMarkerPath, writeMarker, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { contentDigestOf } from "../src/server/pending-restore-reconcile.js";
+import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
+
+const VT_VERSION = "1.5.2-test";
+const SLOW_TEST_TIMEOUT_MS = 30_000;
+const FIXED_NOW = new Date("2026-12-13T12:00:00.000Z");
+/** The replaced folder NAME the gate's own pattern accepts (the sibling
+ *  suites' stamp idiom) — the hand-built interrupted states use it. */
+const FIXED_STAMP = FIXED_NOW.toISOString().replace(/[:.]/g, "-");
+
+const CHAR_ID = "char-file-swap";
+const CHAT_ID = "chat-file-swap";
+const BRANCH_ID = "branch-file-swap";
+
+const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+interface InstallFixture {
+	readonly dataDir: string;
+	readonly dbPath: string;
+	readonly backupsDir: string;
+	readonly stagingRoot: string;
+	readonly readRunningMigrationJournal: () => Promise<RunningMigrationJournal>;
+}
+
+/**
+ * One minimal install: the template schema, one character row and one chat
+ * row (same ids on both sides; the chat TITLE diverges per tag, so a
+ * take-backup merge's database swap is observable row-side and a rollback
+ * proves the old database came back whole). The store client is CLOSED at
+ * fixture build — the journal facts are captured first — so no handle exists
+ * near the staging's copies or the hook's renames.
+ */
+async function makeInstall(tag: "A" | "B"): Promise<InstallFixture> {
+	const dataDir = join(await mkdtemp(join(tmpdir(), "vt-merge-file-swap-")), "data");
+	const dbPath = join(dataDir, "vibe-tavern.db");
+	await mkdir(dataDir, { recursive: true });
+	await mkdir(join(dataDir, "backups"), { recursive: true });
+	const stores: StoreContainer = await createStoreContainer(dbPath, dataDir);
+	stores.db.$client.exec("PRAGMA journal_mode = DELETE");
+	const now = new Date().toISOString();
+	stores.db.insert(charactersTable).values({ id: CHAR_ID, name: `Character-${tag}`, description: "", createdAt: now, updatedAt: now }).run();
+	stores.db
+		.insert(chatsTable)
+		.values({ id: CHAT_ID, characterId: CHAR_ID, personaId: null, activeBranchId: BRANCH_ID, promptPresetId: null, title: `title of ${tag}`, createdAt: now, updatedAt: now })
+		.run();
+	stores.db.insert(chatBranches).values({ id: BRANCH_ID, chatId: CHAT_ID, parentBranchId: null, label: BRANCH_ID, createdAt: now }).run();
+	const journalRows = stores.db.$client.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid").all() as { created_at: number }[];
+	const journalFacts: RunningMigrationJournal = {
+		lastCreatedAt: Number(journalRows.at(-1)?.created_at ?? 0),
+		appliedMigrationCount: journalRows.length,
+	};
+	stores.db.$client.close();
+	return {
+		dataDir,
+		dbPath,
+		backupsDir: join(dataDir, "backups"),
+		stagingRoot: join(dataDir, "backups", "staging"),
+		readRunningMigrationJournal: async (): Promise<RunningMigrationJournal> => journalFacts,
+	};
+}
+
+async function writeTheme(dataDir: string, id: string, body: string): Promise<void> {
+	await mkdir(join(dataDir, "themes"), { recursive: true });
+	await writeFile(join(dataDir, "themes", `${id}.css`), body);
+}
+
+async function writeSkill(dataDir: string, root: string, id: string, files: Readonly<Record<string, string>>): Promise<void> {
+	for (const [relativePath, body] of Object.entries(files)) {
+		const absolutePath = join(dataDir, ...root.split("/"), id, ...relativePath.split("/"));
+		await mkdir(dirname(absolutePath), { recursive: true });
+		await writeFile(absolutePath, body);
+	}
+}
+
+async function readLiveTitle(target: InstallFixture): Promise<string> {
+	const db = new Database(target.dbPath, { readonly: true });
+	try {
+		return (db.query("SELECT title FROM chats WHERE id = ?").get(CHAT_ID) as { title: string }).title;
+	} finally {
+		db.close();
+	}
+}
+
+async function readMarkerFile(target: InstallFixture): Promise<PendingRestoreMarker> {
+	return JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8")) as PendingRestoreMarker;
+}
+
+async function readResult(target: InstallFixture): Promise<PendingRestoreResult> {
+	return JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf8")) as PendingRestoreResult;
+}
+
+/** Stage the source install's archive into the target through the REAL
+ *  merge pipeline; returns the staged answer plus the marker on disk. */
+async function stage(
+	source: InstallFixture,
+	target: InstallFixture,
+	conflictPolicy: "keep-current" | "take-backup" | "keep-both",
+): Promise<{ readonly marker: PendingRestoreMarker; readonly answer: Awaited<ReturnType<typeof stageMergeRestore>> }> {
+	const uploadId = randomUUID();
+	await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
+	const created = await createVtBackup({ dataDir: source.dataDir, dbPath: source.dbPath, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
+	await writeArchiveToFile(created.archive, stagedUploadArchivePath(target.dataDir, uploadId));
+	const answer = await stageMergeRestore({
+		uploadId,
+		dataDir: target.dataDir,
+		dbPath: target.dbPath,
+		conflictPolicy,
+		vtVersion: VT_VERSION,
+		readRunningMigrationJournal: target.readRunningMigrationJournal,
+		resolveCharacterDirectory: async () => null,
+		listCharacterDirectories: async () => [],
+		log: () => {},
+	});
+	return { marker: await readMarkerFile(target), answer };
+}
+
+/** The closed handles of the fixture DBs must be gone before a hook run
+ *  renames the live DB (the sibling suites' synchronous-GC release). */
+function releaseClosedDbHandles(): void {
+	Bun.gc(true);
+}
+
+function runHook(target: InstallFixture, overrides: { rename?: (from: string, to: string) => Promise<void> } = {}): Promise<PendingRestoreOutcome> {
+	releaseClosedDbHandles();
+	return applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => FIXED_NOW, ...overrides });
+}
+
+/** Narrow a hook outcome to its recorded form (the sibling suites' idiom). */
+function expectRecorded(outcome: PendingRestoreOutcome): asserts outcome is PendingRestoreResult {
+	if (outcome.status === "no-marker") throw new Error("unexpected no-marker outcome");
+}
+
+async function assertFileBytes(path: string, expected: string): Promise<void> {
+	const bytes = await readFile(path);
+	expect(bytes.toString("utf8")).toBe(expected);
+}
+
+const SOURCE_THEME = "/* source fresh theme */\n";
+const TARGET_THEME = "/* target local theme */\n";
+const SKILL_FILES = {
+	"SKILL.md": "---\nname: fresh-skill\ndescription: staged\n---\n\nbody\n",
+	"lib/deep.js": "export const deep = 'staged-inner-structure';\n",
+};
+
+// The restore hold (RV-6) is process-global: every test starts from idle and
+// the file ends clean.
+beforeEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterEach(() => {
+	__resetRestoreHoldForTests();
+});
+afterAll(() => {
+	__resetRestoreHoldForTests();
+});
+
+describe("merge file staging", () => {
+	it("stages file ops for a new theme and a nested skill beside the media ops", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(source.dataDir, "fresh-theme", SOURCE_THEME);
+		await writeSkill(source.dataDir, "coauthor/skills", "fresh-skill", SKILL_FILES);
+
+		const { marker, answer } = await stage(source, target, "keep-current");
+
+		// The file ops ride their own marker field — one op per planned item,
+		// the theme as its .css file, the skill as its folder.
+		expect(marker.fileOps).toEqual([
+			{ kind: "theme", root: "themes", fromName: "fresh-theme.css", toName: "fresh-theme.css" },
+			{ kind: "skill", root: "coauthor/skills", fromName: "fresh-skill", toName: "fresh-skill" },
+		]);
+		// The media ops stay the database-media kinds; the staged set stays the
+		// merged DB alone.
+		expect((marker.mediaOps ?? []).every((op) => op.kind === "entity-folder" || op.kind === "asset-file")).toBe(true);
+		expect(marker.staged).toEqual([SNAPSHOT_ARCHIVE_NAME]);
+		expect(answer.fileOpCount).toBe(2);
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("merge file hook — applied", () => {
+	it("lands the chosen theme and skill with the merged database; unrelated files stay", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "local-theme", TARGET_THEME);
+		await writeFile(join(target.dataDir, "local-only.txt"), "target local\n");
+		await writeTheme(source.dataDir, "fresh-theme", SOURCE_THEME);
+		await writeSkill(source.dataDir, "coauthor/skills", "fresh-skill", SKILL_FILES);
+
+		// take-backup over the diverged chat title makes the DATABASE swap
+		// observable row-side (the live title becomes the source's).
+		const staged = await stage(source, target, "take-backup");
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("applied");
+		expectRecorded(outcome);
+		expect(outcome.mode).toBe("merge");
+		// The DB item + both file ops.
+		expect(outcome.appliedCount).toBe(3);
+		// The theme and the NESTED skill structure landed with the merged DB.
+		await assertFileBytes(join(target.dataDir, "themes", "fresh-theme.css"), SOURCE_THEME);
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "fresh-skill", "SKILL.md"), SKILL_FILES["SKILL.md"] ?? "");
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "fresh-skill", "lib", "deep.js"), SKILL_FILES["lib/deep.js"] ?? "");
+		// The merged database itself swapped in.
+		expect(await readLiveTitle(target)).toBe("title of A");
+		// Unrelated files: the target's own theme in the same root, its local
+		// top-level file — untouched (a merge touches only its own items).
+		await assertFileBytes(join(target.dataDir, "themes", "local-theme.css"), TARGET_THEME);
+		await assertFileBytes(join(target.dataDir, "local-only.txt"), "target local\n");
+		// The marker is gone; the result records the applied merge.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		expect((await readResult(target)).status).toBe("applied");
+		expect(staged.marker.nonce.length).toBeGreaterThan(0);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("keep-both resolves the name collision: arriving copies land under fresh ids, both sides kept", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "shared-item", "/* target shared */\n");
+		await writeSkill(target.dataDir, "coauthor/skills", "shared-skill", { "SKILL.md": "target skill body\n", "lib/deep.js": "target deep\n" });
+		await writeTheme(source.dataDir, "shared-item", "/* backup shared */\n");
+		await writeSkill(source.dataDir, "coauthor/skills", "shared-skill", { "SKILL.md": "backup skill body\n", "nested/inner.md": "backup inner\n" });
+
+		const { marker } = await stage(source, target, "keep-both");
+		expect(marker.fileOps).toEqual([
+			{ kind: "theme", root: "themes", fromName: "shared-item.css", toName: "shared-item-2.css" },
+			{ kind: "skill", root: "coauthor/skills", fromName: "shared-skill", toName: "shared-skill-2" },
+		]);
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("applied");
+		// The current side is intact under its own names.
+		await assertFileBytes(join(target.dataDir, "themes", "shared-item.css"), "/* target shared */\n");
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "shared-skill", "SKILL.md"), "target skill body\n");
+		// The backup's copies arrived under the fresh collision-resolved ids,
+		// the skill with its nested inner structure.
+		await assertFileBytes(join(target.dataDir, "themes", "shared-item-2.css"), "/* backup shared */\n");
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "shared-skill-2", "SKILL.md"), "backup skill body\n");
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "shared-skill-2", "nested", "inner.md"), "backup inner\n");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("take-backup overwrites: the current file moves aside whole and stays recoverable", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "overwritten-theme", TARGET_THEME);
+		await writeTheme(source.dataDir, "overwritten-theme", SOURCE_THEME);
+
+		await stage(source, target, "take-backup");
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("applied");
+		expectRecorded(outcome);
+		// The backup's bytes are live.
+		await assertFileBytes(join(target.dataDir, "themes", "overwritten-theme.css"), SOURCE_THEME);
+		// The prior file moved aside whole — recoverable in the replaced
+		// folder the outcome names.
+		const asidePath = join(target.backupsDir, outcome.movedAsideDir ?? "", "themes", "overwritten-theme.css");
+		expect(outcome.movedAsideDir).toBeTruthy();
+		await assertFileBytes(asidePath, TARGET_THEME);
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("merge file hook — rollback", () => {
+	it("a failure at a later file move rolls the database back with the files — all of them or none", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(source.dataDir, "fresh-theme", SOURCE_THEME);
+		await writeSkill(source.dataDir, "coauthor/skills", "fresh-skill", SKILL_FILES);
+		await writeSkill(source.dataDir, "coauthor/skills", "second-skill", { "SKILL.md": "second\n" });
+		await writeSkill(source.dataDir, "agent-sidechat/skills", "side-skill", { "SKILL.md": "side\n" });
+
+		await stage(source, target, "take-backup");
+		// Fail the into-place move of the THIRD op (second-skill): the theme
+		// and fresh-skill have already landed by then.
+		const outcome = await runHook(target, {
+			rename: async (from, to) => {
+				if (to.includes(join("coauthor", "skills", "second-skill")) && from.includes("staging")) {
+					throw new Error("fixture rename failure at a file op");
+				}
+				await renameWithRetry(from, to);
+			},
+		});
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		// Every landed file op is undone: the inserts return to absence.
+		expect(await exists(join(target.dataDir, "themes", "fresh-theme.css"))).toBe(false);
+		expect(await exists(join(target.dataDir, "coauthor", "skills", "fresh-skill"))).toBe(false);
+		expect(await exists(join(target.dataDir, "coauthor", "skills", "second-skill"))).toBe(false);
+		expect(await exists(join(target.dataDir, "agent-sidechat", "skills", "side-skill"))).toBe(false);
+		// The database rolled back with them — the OLD title is live again.
+		expect(await readLiveTitle(target)).toBe("title of B");
+		// Clean rollback: marker gone, result says so.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const result = await readResult(target);
+		expect(result.status).toBe("rolled-back");
+		expect(result.mode).toBe("merge");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a failure at a file op's aside move leaves the current file exactly as it was", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "overwritten-theme", TARGET_THEME);
+		await writeTheme(source.dataDir, "overwritten-theme", SOURCE_THEME);
+
+		await stage(source, target, "take-backup");
+		const outcome = await runHook(target, {
+			rename: async (from, to) => {
+				// Fail exactly the ASIDE move (its source is the live tree, its
+				// destination the replaced folder) of the theme op — nothing has
+				// moved yet.
+				if (from.includes(join("themes", "overwritten-theme.css")) && to.includes("replaced-")) {
+					throw new Error("fixture rename failure at the aside move");
+				}
+				await renameWithRetry(from, to);
+			},
+		});
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		await assertFileBytes(join(target.dataDir, "themes", "overwritten-theme.css"), TARGET_THEME);
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("an aside-move failure on a whole skill FOLDER rolls back cleanly and never re-applies", async () => {
+		// The audit's failed scenario: the undo must recognize an OCCUPIED
+		// staged slot for a FOLDER item too (the slot probe was file-only),
+		// so "nothing moved yet" stays "nothing to undo" — a rolled-back
+		// outcome with the prior install whole, the marker gone, and the
+		// merge the user saw fail never applied by a later start.
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeSkill(target.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "target skill\n" });
+		await writeTheme(target.dataDir, "overwritten-theme", TARGET_THEME);
+		await writeSkill(source.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "backup skill\n", "lib/deep.js": "backup deep\n" });
+		await writeTheme(source.dataDir, "overwritten-theme", SOURCE_THEME);
+
+		await stage(source, target, "take-backup");
+		const outcome = await runHook(target, {
+			rename: async (from, to) => {
+				// Fail exactly the ASIDE move of the skill FOLDER op (its source
+				// is the live tree, its destination the replaced folder); the
+				// theme overwrite before it lands whole.
+				if (from.includes(join("coauthor", "skills", "conflict-skill")) && to.includes("replaced-")) {
+					throw new Error("fixture rename failure at the skill aside move");
+				}
+				await renameWithRetry(from, to);
+			},
+		});
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("swap_failed");
+		// The prior install is whole: the target's skill bytes, its theme and
+		// its database.
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "conflict-skill", "SKILL.md"), "target skill\n");
+		await assertFileBytes(join(target.dataDir, "themes", "overwritten-theme.css"), TARGET_THEME);
+		expect(await readLiveTitle(target)).toBe("title of B");
+		// A clean rollback removed the marker: the next start is an ordinary
+		// one, and the merge the user saw fail stays unapplied.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const second = await runHook(target);
+		expect(second.status).toBe("no-marker");
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "conflict-skill", "SKILL.md"), "target skill\n");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a skill folder the swap left missing comes back from the restore point — the fallback carries folders", async () => {
+		// Hand-build the state whose folder the undo cannot rename back: the
+		// op completed and was journaled rolled-back, then the folder (and
+		// its staged copy) vanished — the reconcile proves the item
+		// unresolvable, and the restore-point fallback is the only source of
+		// the original bytes. The fallback must recognize a FOLDER at the
+		// item's path, not demand a file.
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeSkill(target.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "target skill\n" });
+		await writeSkill(source.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "backup skill\n" });
+
+		const { marker } = await stage(source, target, "take-backup");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const liveSkillAbs = join(target.dataDir, "coauthor", "skills", "conflict-skill");
+		await rm(liveSkillAbs, { recursive: true, force: true });
+		await rm(join(extractionDir, "coauthor", "skills", "conflict-skill"), { recursive: true, force: true });
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: [{ path: "coauthor/skills/conflict-skill", kind: "rolled-back", from: "coauthor/skills/conflict-skill" }],
+		});
+
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		// The original bytes (the restore point = the target pre-merge) are
+		// back in place, and the rollback is clean.
+		await assertFileBytes(join(liveSkillAbs, "SKILL.md"), "target skill\n");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a staged file source missing at resume refuses forward with a clean rolled-back — the reconcile owns this, not the gate", async () => {
+		// The gate is fs-free by contract; the staged source's EXISTENCE is
+		// proven by the swap's pre-move reconcile — an unresolvable item
+		// rolls the swap back before the first move, nothing displaced.
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(source.dataDir, "fresh-theme", SOURCE_THEME);
+
+		const { marker } = await stage(source, target, "keep-current");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		await rm(join(extractionDir, "themes", "fresh-theme.css"), { force: true });
+
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("swap_failed");
+		expect(outcome.detail).toContain("themes/fresh-theme.css");
+		expect(await readLiveTitle(target)).toBe("title of B");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a fresh marker whose staged skill FOLDER is gone with the live skill present refuses forward — never applied over a mixed install", async () => {
+		// The audit's probe F (damaged staged set before the first move — no
+		// honest flow produces it): the staged copy was deleted, the live
+		// skill still stands at the target, and the marker carries no journal.
+		// The tie-break must recognize the OLD bytes through a FOLDER probe
+		// and refuse forward: the merge must never record applied over the
+		// old skill plus a new database.
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeSkill(target.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "target skill body\n" });
+		await writeSkill(source.dataDir, "coauthor/skills", "conflict-skill", { "SKILL.md": "backup skill body\n" });
+
+		const { marker } = await stage(source, target, "take-backup");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		await rm(join(extractionDir, "coauthor", "skills", "conflict-skill"), { recursive: true, force: true });
+
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("swap_failed");
+		// The prior install is whole and stays whole: the old skill bytes and
+		// the old database, and the merge never applies on a later start.
+		await assertFileBytes(join(target.dataDir, "coauthor", "skills", "conflict-skill", "SKILL.md"), "target skill body\n");
+		expect(await readLiveTitle(target)).toBe("title of B");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const second = await runHook(target);
+		expect(second.status).toBe("no-marker");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("the rollback of a damaged fresh marker never evicts the live file from the tree", async () => {
+		// The audit's probe F2 (the FILE contrast): the refusal fires, but the
+		// undo's rename-back must not move the LIVE target file into the
+		// staged slot of a doomed extraction — the clean tail deletes that
+		// tree, and the old bytes would survive only inside the restore point.
+		// When the reconcile proves the pre-restore bytes stand at the target,
+		// it journals the item `rolled-back` (the undo has nothing to do) and
+		// the file stays exactly where it is.
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "conflict-theme", TARGET_THEME);
+		await writeTheme(source.dataDir, "conflict-theme", SOURCE_THEME);
+
+		const { marker } = await stage(source, target, "take-backup");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		await rm(join(extractionDir, "themes", "conflict-theme.css"), { force: true });
+
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("rolled-back");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("swap_failed");
+		// THE pin: the file is still in the tree with its original bytes.
+		await assertFileBytes(join(target.dataDir, "themes", "conflict-theme.css"), TARGET_THEME);
+		expect(await readLiveTitle(target)).toBe("title of B");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(false);
+		const second = await runHook(target);
+		expect(second.status).toBe("no-marker");
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("merge file hook — interrupted swap converges", () => {
+	it("a kill at the first move, in the middle and after the last move converges to applied on the next start", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(source.dataDir, "fresh-theme", SOURCE_THEME);
+		await writeSkill(source.dataDir, "coauthor/skills", "fresh-skill", SKILL_FILES);
+		await writeSkill(source.dataDir, "coauthor/skills", "second-skill", { "SKILL.md": "second\n" });
+
+		const { marker } = await stage(source, target, "keep-current");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const themeStagedAbs = join(extractionDir, "themes", "fresh-theme.css");
+		const freshStagedAbs = join(extractionDir, "coauthor", "skills", "fresh-skill");
+		const secondStagedAbs = join(extractionDir, "coauthor", "skills", "second-skill");
+		const freshLiveAbs = join(target.dataDir, "coauthor", "skills", "fresh-skill");
+		const secondLiveAbs = join(target.dataDir, "coauthor", "skills", "second-skill");
+
+		// Hand-build the kill state of a swap interrupted three ways at once:
+		// - fresh-theme: the INTENT is journaled, nothing moved yet (the kill
+		//   came before the first op's first move);
+		// - fresh-skill: fully applied INCLUDING its journal write — the
+		//   middle op's completed state (staged copy consumed);
+		// - second-skill: moved into place but the journal write was lost (the
+		//   LAST op's kill window — intent on the marker, files already there).
+		await mkdir(dirname(freshLiveAbs), { recursive: true });
+		await rename(freshStagedAbs, freshLiveAbs);
+		await mkdir(dirname(secondLiveAbs), { recursive: true });
+		await rename(secondStagedAbs, secondLiveAbs);
+		const freshDigest = await contentDigestOf(freshLiveAbs);
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: [
+				{ path: "themes/fresh-theme.css", kind: "pending", from: "themes/fresh-theme.css" },
+				{ path: "coauthor/skills/fresh-skill", kind: "media-swapped", from: "coauthor/skills/fresh-skill", size: freshDigest.size, sha256: freshDigest.sha256 },
+				{ path: "coauthor/skills/second-skill", kind: "pending", from: "coauthor/skills/second-skill" },
+			],
+		});
+
+		// The pre-restart truth: the theme not placed, both skills in place,
+		// the theme's staged copy still in the extraction.
+		expect(await exists(themeStagedAbs)).toBe(true);
+		expect(await exists(join(target.dataDir, "themes", "fresh-theme.css"))).toBe(false);
+		expect(await exists(freshLiveAbs)).toBe(true);
+		expect(await exists(secondLiveAbs)).toBe(true);
+
+		const outcome = await runHook(target);
+
+		// The next start reconciles the three states and converges FORWARD to
+		// the restored install: the theme lands from its staged copy, the DB
+		// swaps, the completed ops verify against their journaled fingerprints.
+		expect(outcome.status).toBe("applied");
+		expectRecorded(outcome);
+		await assertFileBytes(join(target.dataDir, "themes", "fresh-theme.css"), SOURCE_THEME);
+		await assertFileBytes(join(freshLiveAbs, "SKILL.md"), SKILL_FILES["SKILL.md"] ?? "");
+		await assertFileBytes(join(secondLiveAbs, "SKILL.md"), "second\n");
+		expect((await readResult(target)).status).toBe("applied");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("an aside move lost its journal write: the next start converges and the prior file stays recoverable", async () => {
+		const source = await makeInstall("A");
+		const target = await makeInstall("B");
+		await writeTheme(target.dataDir, "overwritten-theme", TARGET_THEME);
+		await writeTheme(source.dataDir, "overwritten-theme", SOURCE_THEME);
+
+		const { marker } = await stage(source, target, "take-backup");
+		const extractionDir = join(target.dataDir, ...marker.extractionDir.split("/"));
+		const replacedDirAbs = join(target.backupsDir, `replaced-${FIXED_STAMP}`);
+		// The kill window: the op's INTENT is on the marker, its ASIDE move
+		// landed (the live file now exists only in the replaced folder), the
+		// journal write of the move did not.
+		await mkdir(join(replacedDirAbs, "themes"), { recursive: true });
+		await rename(join(target.dataDir, "themes", "overwritten-theme.css"), join(replacedDirAbs, "themes", "overwritten-theme.css"));
+		await writeMarker(target.dataDir, target.backupsDir, {
+			...marker,
+			replacedDir: `replaced-${FIXED_STAMP}`,
+			journal: [{ path: "themes/overwritten-theme.css", kind: "pending", from: "themes/overwritten-theme.css" }],
+		});
+
+		const outcome = await runHook(target);
+
+		expect(outcome.status).toBe("applied");
+		// The backup's bytes landed.
+		await assertFileBytes(join(target.dataDir, "themes", "overwritten-theme.css"), SOURCE_THEME);
+		// The PRIOR file is still recoverable in the replaced folder — the
+		// aside copy of the interrupted move was never deleted.
+		await assertFileBytes(join(replacedDirAbs, "themes", "overwritten-theme.css"), TARGET_THEME);
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("the file-op gate", () => {
+	/** Write a full merge marker the gate reads, over a named (not nec.
+	 *  existing) extraction — the gate refuses BEFORE anything is read from
+	 *  disk. The hostile `fileOps` these cases carry is DELIBERATELY
+	 *  malformed data, so the marker goes to disk as raw JSON (the marker is
+	 *  read back as data — the gate trusts nothing), never through the typed
+	 *  `writeMarker`. */
+	async function writeMarkerWithFileOps(dataDir: string, marker: Record<string, unknown>): Promise<void> {
+		await Bun.write(pendingRestoreMarkerPath(dataDir), `${JSON.stringify(marker, null, 2)}\n`);
+	}
+
+	function mergeMarker(fileOps: readonly Record<string, unknown>[]): Record<string, unknown> {
+		return {
+			markerVersion: 1,
+			mode: "merge",
+			kind: "full",
+			conflictPolicy: "keep-current",
+			uploadId: "fixture",
+			extractionDir: "backups/staging/fixture/extracted",
+			rootPrefix: "",
+			restorePoint: null,
+			origin: "recovery",
+			nonce: "fixture-nonce",
+			stagedAt: "2026-12-13T00:00:00.000Z",
+			staged: [SNAPSHOT_ARCHIVE_NAME],
+			fileOps,
+		};
+	}
+
+	it("refuses a crafted file-op root and keeps the marker", async () => {
+		const target = await makeInstall("B");
+		await writeMarkerWithFileOps(target.dataDir, mergeMarker([{ kind: "theme", root: "../../etc", fromName: "x.css", toName: "x.css" }]));
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("failed");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("corrupt_marker");
+		// A marker this build does not understand is never removed.
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("refuses a file op naming a non-file root (a media folder) and keeps the marker", async () => {
+		const target = await makeInstall("B");
+		await writeMarkerWithFileOps(target.dataDir, mergeMarker([{ kind: "skill", root: "characters", fromName: "mira", toName: "mira" }]));
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("failed");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("refuses fileOps on a replace marker (merge fields on a replace) and keeps the marker", async () => {
+		const target = await makeInstall("B");
+		const base = mergeMarker([{ kind: "theme", root: "themes", fromName: "x.css", toName: "x.css" }]);
+		await writeMarkerWithFileOps(target.dataDir, { ...base, mode: "replace", conflictPolicy: undefined });
+		const outcome = await runHook(target);
+		expect(outcome.status).toBe("failed");
+		expectRecorded(outcome);
+		expect(outcome.reason).toBe("corrupt_marker");
+		expect(await exists(pendingRestoreMarkerPath(target.dataDir))).toBe(true);
+	}, SLOW_TEST_TIMEOUT_MS);
+});

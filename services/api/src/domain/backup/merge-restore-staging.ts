@@ -41,7 +41,12 @@
  *      the live tree plus this staging's own assigned targets (the same
  *      deterministic `-2`/`-3` suffix rule
  *      `CharacterDirectoryRegistry.collisionResolve` follows, over a
- *      different name set — live directories and these assignments).
+ *      different name set — live directories and these assignments). Since
+ *      RV-10 the file-only content's plan (the fileItems of step 2)
+ *      derives its OWN ops the same way — one per chosen theme file /
+ *      skill folder under the ONE conflict choice — onto the marker's
+ *      `fileOps`; the hook applies them right after the media ops, within
+ *      the same journalled swap (pending-merge-files.ts).
  *   5. the restore point — the CURRENT state, complete and verified
  *      readable, through the ONE restore-point writer
  *      (`writeRestorePoint` from restore-service.ts) — it is the rollback.
@@ -94,7 +99,7 @@ import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup
 import { SNAPSHOT_ARCHIVE_NAME } from "./backup-service.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
 import { scanMergeFileContent } from "./merge-file-inventory.js";
-import { collisionResolve } from "./merge-file-plan.js";
+import { collisionResolve, type MergeFilePlanEntry } from "./merge-file-plan.js";
 import {
 	RESTORE_POINT_KEEP_COUNT,
 	dataDirRelativePath,
@@ -103,6 +108,7 @@ import {
 	writeMarker,
 	writeRestorePoint,
 	type MarkerMergeConflictPolicy,
+	type PendingMergeFileOp,
 	type PendingMergeMediaOp,
 	type PendingRestoreMarker,
 	type ReplaceRestoreMode,
@@ -180,6 +186,9 @@ export interface StagedMergeRestore {
 	readonly removedByRetention: readonly string[];
 	/** How many media operations the marker carries (diagnostics). */
 	readonly mediaOpCount: number;
+	/** How many file-only content operations the marker carries (RV-10,
+	 *  diagnostics). */
+	readonly fileOpCount: number;
 }
 
 // ─── Small helpers ───────────────────────────────────────────────────────────
@@ -371,14 +380,20 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	const swapAndDerive = async (
 		planResult: Awaited<ReturnType<typeof applyMergePolicies>>,
 		resultPath: string,
-	): Promise<readonly PendingMergeMediaOp[]> => {
+	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[] }> => {
 		// 3. The merged database becomes the staged DB item.
 		const stagedDbPath = join(scopeRoot, SNAPSHOT_ARCHIVE_NAME);
 		await rm(stagedDbPath, { force: true });
 		await renameWithRetry(resultPath, stagedDbPath);
 		// 4. The media ops — derived against the STAGED tree, never the live
-		// one; the hook applies them as pure renames (see the header).
-		return await deriveMediaOps(input, scopeRoot, planResult.mediaPlan);
+		// one; the hook applies them as pure renames (see the header). The
+		// file ops ride beside them since RV-10: the engine's file plan
+		// (planResult.mediaPlan.fileItems) turns into the same kind of pure
+		// rename, one op per chosen theme file / skill folder.
+		return {
+			mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan),
+			fileOps: await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems),
+		};
 	};
 
 	let mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
@@ -392,7 +407,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 		const first = await buildFreshMergeResult();
 		mergedPath = first.resultPath;
-		const firstMediaOps = await swapAndDerive(first.planResult, first.resultPath);
+		const firstOps = await swapAndDerive(first.planResult, first.resultPath);
 
 		// 5–6. The restore point (the rollback) and its retention — the SAME
 		// writer and rule the replace staging uses.
@@ -418,7 +433,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// refusal (the owner's rule).
 		const stampBeforeMarker = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 		let planResult = first.planResult;
-		let mediaOps = firstMediaOps;
+		let mediaOps = firstOps.mediaOps;
+		let fileOps = firstOps.fileOps;
 		let restorePointName = firstRestorePointName;
 		let removedByRetentionAll = removedByRetention;
 		let libraryChangedAfterCopy = false;
@@ -443,7 +459,9 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			if (retakenBuild !== null) {
 				planResult = retakenBuild.planResult;
 				mergedPath = retakenBuild.resultPath;
-				mediaOps = await swapAndDerive(retakenBuild.planResult, retakenBuild.resultPath);
+				const retakenOps = await swapAndDerive(retakenBuild.planResult, retakenBuild.resultPath);
+				mediaOps = retakenOps.mediaOps;
+				fileOps = retakenOps.fileOps;
 			}
 			// The restore point is retaken with the merge — unconditionally on
 			// this path (the retake decision is already made, against this
@@ -479,7 +497,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		}
 
 		// 7. The marker, written LAST — with the staged list the gate
-		// requires (the merged DB is the merge's ONLY staged item).
+		// requires (the merged DB is the merge's ONLY staged item; the media
+		// ops and the file ops carry everything else the merge chose).
 		const nonce = crypto.randomUUID();
 		const marker: PendingRestoreMarker = {
 			markerVersion: 1,
@@ -487,6 +506,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			kind: "full",
 			conflictPolicy: input.conflictPolicy,
 			mediaOps,
+			fileOps,
 			uploadId: input.uploadId,
 			extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
 			rootPrefix: validated.rootPrefix,
@@ -517,7 +537,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		const fileOverwritten = fileEntries.filter((entry) => entry.action === "overwrite").length;
 		const fileKeptBoth = fileEntries.filter((entry) => entry.action === "reid").length;
 		input.log(
-			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)}), file items ${fileEntries.length} (inserted ${fileInserted}, overwritten ${fileOverwritten}, kept both ${fileKeptBoth}), missing file refs ${planResult.missingFileItems.length}`,
+			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s), ${fileOps.length} file op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)}), file items ${fileEntries.length} (inserted ${fileInserted}, overwritten ${fileOverwritten}, kept both ${fileKeptBoth}), missing file refs ${planResult.missingFileItems.length}`,
 		);
 		return {
 			restartRequired: true,
@@ -527,6 +547,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			nonce,
 			removedByRetention: removedByRetentionAll,
 			mediaOpCount: mediaOps.length,
+			fileOpCount: fileOps.length,
 		};
 	} finally {
 		// The kept analysis copy and the merged result (if still here — it was
@@ -639,6 +660,28 @@ async function deriveMediaOps(
 		ops.push({ kind: "asset-file", folder: "assets", fromName: stagedFile, toName: `${asset.toAssetId}.${ext}` });
 	}
 
+	return ops;
+}
+
+/**
+ * The file-only content plan (RV-9) → the marker's file ops (RV-10),
+ * derived entirely against the STAGED tree (never the live one): a theme
+ * item is its `.css` file (the plan ids are the file stems), a skill item
+ * its whole top-level folder (nested structure rides along the rename). A
+ * re-id'd (keep-both) item's `toName` carries the plan's fresh
+ * collision-resolved id; the hook's move-aside-then-in primitive keeps any
+ * name the plan could not know about (created after the staging) aside
+ * whole — never overwritten blind. An op exists only when the staged tree
+ * actually carries the item, exactly like the media ops' probe above.
+ */
+async function deriveFileOps(scopeRoot: string, fileItems: readonly MergeFilePlanEntry[]): Promise<readonly PendingMergeFileOp[]> {
+	const ops: PendingMergeFileOp[] = [];
+	for (const entry of fileItems) {
+		const fromName = entry.kind === "theme" ? `${entry.backupId}.css` : entry.backupId;
+		const toName = entry.kind === "theme" ? `${entry.appliedId}.css` : entry.appliedId;
+		if (!(await exists(join(scopeRoot, ...entry.root.split("/"), fromName)))) continue; // the plan saw it, the tree lost it
+		ops.push({ kind: entry.kind, root: entry.root, fromName, toName });
+	}
 	return ops;
 }
 
