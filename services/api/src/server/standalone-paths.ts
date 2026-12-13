@@ -7,8 +7,12 @@
  * Environment variables:
  *   VIBE_TAVERN_DATA_DIR  — all user data (DB, assets, traces, logs)
  *   VIBE_TAVERN_WEB_DIR   — built frontend static files
- *   VIBE_TAVERN_HOST      — listen host (default: 127.0.0.1)
  *   VIBE_TAVERN_PORT      — listen port (default: 8787)
+ *
+ * The listen host is NOT resolved here: each server entry point reads
+ * VIBE_TAVERN_HOST itself (standalone-server.ts, npm-server.ts — both
+ * defaulting to 0.0.0.0 so mobile access works in every channel;
+ * prod-server.ts builds its own config and never calls this module).
  *
  * OS convention defaults:
  *   Windows: %LOCALAPPDATA%\VibeTavern
@@ -34,8 +38,6 @@ export interface StandalonePaths {
 	readonly webDir: string;
 	/** Whether the frontend static dir exists and contains index.html. */
 	readonly webEnabled: boolean;
-	/** Listen host. */
-	readonly host: string;
 	/** Listen port. */
 	readonly port: number;
 }
@@ -108,7 +110,6 @@ export async function resolveStandalonePaths(
 		logsDir: resolve(dataDir, "logs"),
 		webDir,
 		webEnabled,
-		host: process.env.VIBE_TAVERN_HOST ?? "127.0.0.1",
 		port: Number(process.env.VIBE_TAVERN_PORT ?? "8787"),
 	};
 }

@@ -73,6 +73,10 @@ if (subcommand === "check-update") {
 
 async function main() {
 	const paths = await resolveStandalonePaths();
+	// Non-loopback default: mobile access is a shipped feature and it needs a
+	// bind on all interfaces (the same default as the npm channel — see
+	// npm-server.ts; the listen host is the entry point's concern, not
+	// resolveStandalonePaths').
 	const host = process.env.VIBE_TAVERN_HOST ?? "0.0.0.0";
 
 	console.log(`[standalone] Vibe Tavern v${_version}`);

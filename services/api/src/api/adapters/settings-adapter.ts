@@ -53,11 +53,15 @@ export class SettingsAdapter implements SettingsRuntimeApi {
 			...(typeof body.modelCatalogAutoRefresh === "boolean" ? { modelCatalogAutoRefresh: body.modelCatalogAutoRefresh } : {}),
 			...(typeof body.modelCatalogUseProxy === "boolean" ? { modelCatalogUseProxy: body.modelCatalogUseProxy } : {}),
 			// Automatic DB-only backups (BR-3b): the toggle is a plain boolean
-			// gate; the keep count must arrive as an integer of 1 or more —
-			// anything else is filtered (not applied), never silently coerced.
-			// No upper bound: the list the UI offers is BR-10's and the owner's.
+			// gate. The keep count's gate is three-way (see
+			// autoBackupKeepCountPatch below): absent or malformed is filtered
+			// (not applied), never silently coerced; an in-range integer is
+			// applied; an integer beyond the safe-integer range is refused BY
+			// NAME. The product places no cap of its own — the list the UI
+			// offers is BR-10's and the owner's; the safe-integer ceiling is
+			// the store's invariant, not a product choice.
 			...(typeof body.autoBackupsEnabled === "boolean" ? { autoBackupsEnabled: body.autoBackupsEnabled } : {}),
-			...(isPositiveInteger(body.autoBackupKeepCount) ? { autoBackupKeepCount: body.autoBackupKeepCount } : {}),
+			...autoBackupKeepCountPatch(body.autoBackupKeepCount),
 			...(isFallbackDirection(body.reasoningEffortFallbackDirection) ? { reasoningEffortFallbackDirection: body.reasoningEffortFallbackDirection } : {}),
 			...(imageDescriptionSetting !== undefined ? { imageDescriptionSetting } : {}),
 		});
@@ -82,6 +86,30 @@ function isNonNegativeInteger(value: unknown): value is number {
  *  `isNonNegativeInteger` above, with the unit's lower bound. */
 function isPositiveInteger(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+/**
+ * The keep count's three-way patch fragment (BR-3b). Absent, or malformed
+ * (not an integer, or below 1) → an empty fragment: the field is filtered
+ * (not applied), never silently coerced — the allowlist behavior every
+ * scalar setting here follows. An integer of 1 or more within the
+ * safe-integer range → applied as sent. An integer of 1 or more BEYOND
+ * `Number.MAX_SAFE_INTEGER` → a named Validation refusal: the value is
+ * well-formed, so silently dropping it would lose an explicit user choice,
+ * and the store's own guard (`ui-settings-store`'s
+ * `assertAutoBackupFields`, whose `Number.isSafeInteger` bound this gate
+ * mirrors) would otherwise surface as an unnamed 500 — the closing review's
+ * finding. The message names the field and the bound so a client can show
+ * what was refused and why.
+ */
+function autoBackupKeepCountPatch(value: unknown): { autoBackupKeepCount?: number } {
+	if (value === undefined || !isPositiveInteger(value)) return {};
+	if (!Number.isSafeInteger(value)) {
+		throw validation(
+			`autoBackupKeepCount must be an integer between 1 and ${Number.MAX_SAFE_INTEGER}, got ${String(value)}`,
+		);
+	}
+	return { autoBackupKeepCount: value };
 }
 
 function isFallbackDirection(value: unknown): value is ReasoningEffortFallbackDirection {

@@ -208,13 +208,55 @@ describe("POST /api/backup", () => {
 		expect(Array.isArray(payload.error.details?.issues)).toBe(true);
 	});
 
+	it("refuses an unknown body key by name instead of silently dropping it", async () => {
+		// The create schema is strict like every sibling in backup-schema.ts:
+		// a body key beyond the two checkboxes is a client bug, so the refusal
+		// must name the key (zod's unrecognized_keys issue), never accept the
+		// request with the field stripped off.
+		const res = await app.request("/api/backup", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ secretsIncluded: false, tracesIncluded: false, unknownOption: true }),
+		});
+		expect(res.status).toBe(400);
+		const payload = (await res.json()) as { error: { kind: string; message: string; details?: { issues?: unknown[] } } };
+		expect(payload.error.kind).toBe("Validation");
+		expect(payload.error.message).toContain("Invalid backup request");
+		expect(JSON.stringify(payload.error.details?.issues)).toContain("unknownOption");
+	});
+
+	it("accepts each of the four documented checkbox combinations", async () => {
+		for (const secretsIncluded of [false, true]) {
+			for (const tracesIncluded of [false, true]) {
+				const res = await app.request("/api/backup", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ secretsIncluded, tracesIncluded }),
+				});
+				expectBackupHeaders(res);
+				// Drain the archive stream to completion: the service deletes
+				// its temp snapshot when the body is fully read (the
+				// aborted-download test below pins that contract).
+				await res.arrayBuffer();
+			}
+		}
+	});
+
 	it("leaves no temp snapshot behind when the download is aborted mid-stream", async () => {
 		const res = await app.request("/api/backup", { method: "POST" });
 		const reader = res.body!.getReader();
 		await reader.read();
 		await reader.read();
 		await reader.cancel();
-		const leftovers = (await readdir(join(dataDir, "backups"))).filter((name) => name.startsWith(".tmp-"));
+		// The cancel path unlinks the temp snapshot asynchronously — read the
+		// terminal state on disk with a bounded poll instead of racing the
+		// unlink right after cancel().
+		let leftovers: string[] = [];
+		for (let attempt = 0; attempt < 100; attempt++) {
+			leftovers = (await readdir(join(dataDir, "backups"))).filter((name) => name.startsWith(".tmp-"));
+			if (leftovers.length === 0) break;
+			await Bun.sleep(10);
+		}
 		expect(leftovers).toEqual([]);
 	});
 

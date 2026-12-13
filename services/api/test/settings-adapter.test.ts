@@ -66,6 +66,36 @@ describe("SettingsAdapter — automatic backup settings (BR-3b)", () => {
 		expect(stringToggle.autoBackupsEnabled).toBe(true);
 		expect(stringToggle.autoBackupKeepCount).toBe(4);
 	});
+
+	test("a keep count beyond the safe-integer range is refused by name through the real route", async () => {
+		const { adapter } = await setup();
+		const app = createSettingsApp(adapter);
+		// Seed a distinctive in-range value first, so "unchanged" has a pin.
+		const seeded = await patchUi(app, { autoBackupKeepCount: 4 });
+		expect(seeded.status).toBe(200);
+		// 2^53 is an integer of 1 or more, so the old filter passed it on —
+		// and the store's own guard answered with an unnamed 500. The wire
+		// now refuses it by name before the store is ever reached.
+		const beyond = 2 ** 53;
+		expect(Number.isSafeInteger(beyond)).toBe(false);
+		const refused = await patchUi(app, { autoBackupKeepCount: beyond });
+		expect(refused.status).toBe(400);
+		const payload = (await refused.json()) as { error: { kind: string; message: string } };
+		expect(payload.error.kind).toBe("Validation");
+		expect(payload.error.message).toContain("autoBackupKeepCount");
+		// A refused save mutates no state — the stored count is untouched.
+		const reread = (await (await app.request("/api/settings/ui")).json()) as { autoBackupKeepCount: number };
+		expect(reread.autoBackupKeepCount).toBe(4);
+	});
+
+	test("the largest safe integer is still an in-range keep count", async () => {
+		const { adapter } = await setup();
+		const app = createSettingsApp(adapter);
+		const applied = await patchUi(app, { autoBackupKeepCount: Number.MAX_SAFE_INTEGER });
+		expect(applied.status).toBe(200);
+		const payload = (await applied.json()) as { autoBackupKeepCount: number };
+		expect(payload.autoBackupKeepCount).toBe(Number.MAX_SAFE_INTEGER);
+	});
 });
 
 describe("SettingsAdapter — per-context secondary-model pairs (SUM-5)", () => {

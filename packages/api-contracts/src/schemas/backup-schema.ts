@@ -7,11 +7,19 @@ import { z } from "zod";
  * backup never carries API keys or prompt traces unless explicitly asked.
  * With the keys option on, the produced archive holds secrets; the UI owns
  * the warning copy, the wire only carries the choice.
+ *
+ * Strict per the api-contracts norm (the closing review's finding): a body
+ * key beyond the two checkboxes is a client bug — the route's named refusal
+ * must carry the `unrecognized_keys` issue, never accept the request with
+ * the unknown field silently stripped off. The empty-body default is the
+ * route's concern (an absent body means both off), not the schema's.
  */
-export const backupCreateRequestSchema = z.object({
-  secretsIncluded: z.boolean().default(false),
-  tracesIncluded: z.boolean().default(false),
-});
+export const backupCreateRequestSchema = z
+  .object({
+    secretsIncluded: z.boolean().default(false),
+    tracesIncluded: z.boolean().default(false),
+  })
+  .strict();
 
 /** Parsed body: both booleans resolved (the defaults are applied here, so the
  * adapter and the service always receive explicit booleans). */
