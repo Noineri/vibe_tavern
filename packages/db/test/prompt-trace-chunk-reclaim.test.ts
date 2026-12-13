@@ -72,9 +72,14 @@ describe("PromptTraceStore — scoped chunk reclamation (step 8)", () => {
   const chunkExists = (content: string): boolean =>
     (db.select({ n: sql<number>`count(*)` }).from(schema.promptTraceChunks)
       .where(sql`id = ${hashTraceChunk(content)}`).get() as { n: number }).n === 1;
+  const chunkExistsById = (id: string): boolean =>
+    (db.select({ n: sql<number>`count(*)` }).from(schema.promptTraceChunks)
+      .where(sql`id = ${id}`).get() as { n: number }).n === 1;
   const refsOf = (traceId: string): string[] =>
     (db.select({ chunkId: schema.promptTraceChunkRefs.chunkId }).from(schema.promptTraceChunkRefs)
       .where(sql`trace_id = ${traceId}`).all()).map((r) => r.chunkId);
+  const chunkBytesSum = (): number =>
+    (db.$client.query("SELECT COALESCE(SUM(byte_size), 0) AS b FROM prompt_trace_chunks").get() as { b: number }).b;
 
   beforeEach(async () => {
     idCounters = new Map();
@@ -169,6 +174,72 @@ describe("PromptTraceStore — scoped chunk reclamation (step 8)", () => {
     expect(refsOf(t1.id).length).toBeGreaterThan(0);
   });
 
+  test("OF-2: the outcome carries the chunk bytes actually freed — the estimate's reclaimable bytes on a clean run", async () => {
+    const shared = bigText("shared-history");
+    const replyOne = bigText("reply-one");
+    const replyTwo = bigText("reply-two");
+    await store.saveTrace(makeTraceData("chat_1", "brnch_1", "msg_1", shared, replyOne));
+    const t2 = await store.saveTrace(makeTraceData("chat_1", "brnch_1", "msg_2", shared, replyTwo));
+
+    const est = await store.estimateCleanupBytes([t2.id]);
+    expect(est.reclaimableChunkBytes).toBeGreaterThan(0);
+    const bytesBefore = chunkBytesSum();
+    db.run(sql`DELETE FROM prompt_traces WHERE id = ${t2.id}`);
+    const outcome = await store.reclaimChunksForTraces([t2.id]);
+
+    // The honest answer: exactly the solely-owned chunk bytes died, the refs
+    // went with them, nothing failed — the cleanup's run answer is built
+    // from this outcome, never from the preview's plan.
+    expect(outcome).toEqual({ freedChunkBytes: est.reclaimableChunkBytes, refsRemoved: true, failed: false });
+    expect(bytesBefore - chunkBytesSum()).toBe(est.reclaimableChunkBytes);
+  });
+
+  test("OF-2: a part of the chunks failing frees only the rest — the mark is set, the failed batch stays", async () => {
+    // 600 solely-owned candidates = two 500-row batches. The candidates
+    // iterate in the refs scan's PK order (chunk_id sorted), so the poisoned
+    // chunk — sorted last — lands in the SECOND batch and the first batch's
+    // bytes are genuinely freed before it. Raw inserts (no FK from refs to
+    // traces — the db-schema comment) keep the fixture cheap and the byte
+    // sizes exact.
+    const dying = "trace_die";
+    const poisonId = "zzz_poison_chunk";
+    const sizes = new Map<string, number>();
+    for (let i = 0; i < 599; i++) {
+      const id = `aaa_chunk_${String(i).padStart(4, "0")}`;
+      const size = 100 + i;
+      sizes.set(id, size);
+      db.insert(schema.promptTraceChunks).values({ id, byteSize: size, content: "x".repeat(size) }).run();
+      db.insert(schema.promptTraceChunkRefs).values({ traceId: dying, chunkId: id }).run();
+    }
+    sizes.set(poisonId, 699);
+    db.insert(schema.promptTraceChunks).values({ id: poisonId, byteSize: 699, content: "x".repeat(699) }).run();
+    db.insert(schema.promptTraceChunkRefs).values({ traceId: dying, chunkId: poisonId }).run();
+    // A REAL database-level refusal for exactly one chunk. The failing
+    // statement is its batch's whole DELETE, so the failed batch's good
+    // chunks roll back with it — that is the honest granularity: the answer
+    // carries only the batches that really died, and the failed batch's
+    // chunks stay (refs already gone — true orphans) for the boot sweep.
+    db.$client.exec(`CREATE TRIGGER vt_test_poison BEFORE DELETE ON prompt_trace_chunks
+      WHEN OLD.id = '${poisonId}' BEGIN SELECT RAISE(ABORT, 'test: poisoned chunk'); END;`);
+    const sortedIds = [...sizes.keys()].sort();
+    const firstBatch = sortedIds.slice(0, 500);
+    const failedBatch = sortedIds.slice(500);
+    const expectedFreed = firstBatch.reduce((sum, id) => sum + sizes.get(id)!, 0);
+    expect(failedBatch).toContain(poisonId);
+
+    const outcome = await store.reclaimChunksForTraces([dying]);
+
+    expect(outcome.failed).toBe(true);
+    expect(outcome.freedChunkBytes).toBe(expectedFreed);
+    expect(outcome.refsRemoved).toBe(true);
+    // Exactly the failed batch's chunks survived; the freed batch's are gone.
+    expect((db.$client.query("SELECT count(*) AS n FROM prompt_trace_chunks").get() as { n: number }).n).toBe(failedBatch.length);
+    for (const id of failedBatch) expect(chunkExistsById(id)).toBe(true);
+    // The dead trace's refs are gone — the boot sweep reclaims the failed
+    // batch's leftover chunks at the next start.
+    expect(refsOf(dying)).toEqual([]);
+  });
+
   test("best-effort: an internal failure is logged and never breaks the user-visible delete", async () => {
     const t1 = await store.saveTrace(makeTraceData("chat_1", "brnch_1", "msg_1", bigText("a"), bigText("b")));
     // Break the refs table so the reclaim's SQL fails mid-flight.
@@ -179,8 +250,11 @@ describe("PromptTraceStore — scoped chunk reclamation (step 8)", () => {
     });
     try {
       // Same never-throws contract as the global sweep (the delete response is
-      // already committed; reclamation must not turn it into a 500).
-      await expect(store.reclaimChunksForTraces([t1.id])).resolves.toBeUndefined();
+      // already committed; reclamation must not turn it into a 500). The
+      // resolved outcome (OF-2) is the failure shape with nothing freed: the
+      // caller claims neither the refs nor the chunks.
+      const outcome = await store.reclaimChunksForTraces([t1.id]);
+      expect(outcome).toEqual({ freedChunkBytes: 0, refsRemoved: false, failed: true });
     } finally {
       warnSpy.mockRestore();
     }

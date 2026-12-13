@@ -15,9 +15,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { scheduleStagingSweep } from "../src/server/startup-maintenance.js";
-import { sweepStagedUploads } from "../src/domain/backup/upload-staging.js";
+import {
+	appendStagedUploadChunk,
+	completeStagedUpload,
+	sweepStagedUploads,
+	startStagedUpload,
+} from "../src/domain/backup/upload-staging.js";
 
 type SweepDeps = Parameters<typeof scheduleStagingSweep>[0];
+
+// fork #3 of services/api/test/backup-create.test.ts (sha256Hex)
+function sha256Hex(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
 
 /** One macrotask turn — every pending microtask (the wrapper's .then chain)
  *  settles before it; the fire-and-forget boot-pass idiom. */
@@ -109,5 +119,40 @@ describe("scheduleStagingSweep — the boot wiring (BR-4)", () => {
 		// Every foreign file survives byte-identical.
 		expect(await readFile(foreignPath)).toEqual(foreignBytes);
 		expect(await readFile(dbStandIn)).toEqual(dbBytes);
+	});
+
+	it("OF-2: an upload begun in the readiness-to-conversion window survives the post-conversion sweep and completes", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-upload-sweep-"));
+		// Readiness precedes the conversion's end: this process ACCEPTED a real
+		// upload while the conversion promise was still pending — its liveness
+		// entry exists before any sweep can run.
+		const started = await startStagedUpload(dataDir);
+		const chunk = new Uint8Array(64).fill(7);
+		await appendStagedUploadChunk(dataDir, started.uploadId, 0, chunk);
+		// The abandoned class beside it: a dead process's staging child.
+		const abandonedId = crypto.randomUUID();
+		const abandonedDir = join(dataDir, "backups", "staging", abandonedId);
+		await mkdir(abandonedDir, { recursive: true });
+		await writeFile(join(abandonedDir, "archive.vtbackup"), "dead-process-upload-bytes");
+
+		let release!: (value: unknown) => void;
+		const conversion = new Promise<unknown>((resolve) => {
+			release = resolve;
+		});
+		const finished = Promise.withResolvers<ReturnType<typeof sweepStagedUploads>>();
+		scheduleStagingSweep(baseDeps({ dataDir, conversion, sweepStagedUploads(dir) {
+			const sweep = sweepStagedUploads(dir);
+			finished.resolve(sweep);
+			return sweep;
+		} }));
+		release(undefined);
+		// The post-conversion sweep removed exactly the abandoned child…
+		expect(await finished.promise).toEqual({ removedUploadIds: [abandonedId] });
+		// …the active upload's staged bytes survived whole, and the upload
+		// still completes: the sweep never cost it anything.
+		expect(new Uint8Array(await readFile(started.archivePath))).toEqual(chunk);
+		const completed = await completeStagedUpload(dataDir, started.uploadId, chunk.byteLength, sha256Hex(chunk));
+		expect(completed.size).toBe(chunk.byteLength);
+		expect(completed.sha256).toBe(sha256Hex(chunk));
 	});
 });

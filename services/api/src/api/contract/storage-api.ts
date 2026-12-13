@@ -49,8 +49,11 @@ export interface StorageRuntimeApi {
 	 * scope's trace ids, delete those rows only, reclaim their solely-owned
 	 * chunks, then run the explicit VACUUM (with a truncating checkpoint),
 	 * whose outcome the three-way `compaction` status reports truthfully.
-	 * Chats and messages are never touched. An empty scope runs nothing and
-	 * answers zeros with `compaction: skipped`.
+	 * The freed number is what the run actually released (OF-2): a
+	 * reclamation that lost a part is not counted as freed — the answer
+	 * marks it with `chunkReclaimFailed` and the boot sweep reclaims the
+	 * remainder. Chats and messages are never touched. An empty scope runs
+	 * nothing and answers zeros with `compaction: skipped`.
 	 */
 	runTraceCleanup: (input: TraceCleanupRunRequest) => Promise<TraceCleanupResult>;
 }

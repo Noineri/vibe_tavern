@@ -21,9 +21,14 @@
  *              upload and is a named rejection, never a silent leftover;
  *   sweep    — start-up maintenance (stage C wires it): delete every DIRECT
  *              child of `backups/staging/` that no live pending-restore
- *              marker references (RV-3) — abandoned uploads, whatever they
- *              are — and nothing else; never `backups/` itself, never a file
- *              directly in `backups/`, never anything outside.
+ *              marker references (RV-3) and this process never began
+ *              (OF-2, owner 2026-12-13: the sweep spares every upload the
+ *              running process accepted — the `liveUploadIds` liveness set
+ *              below — so an upload begun in the readiness-to-conversion
+ *              window survives it and completes) — abandoned uploads,
+ *              whatever their origin — and nothing else; never `backups/`
+ *              itself, never a file directly in `backups/`, never anything
+ *              outside.
  *   leftover sweep — the sibling start-up pass (CF-2): delete the restore
  *              extraction's OWN leftovers directly in `backups/` — the
  *              rollback fallback's `.tmp-restore-item-<uuid>/` and the
@@ -158,12 +163,29 @@ export interface StagedUploadStart {
 }
 
 /**
+ * The uploads THIS process has begun: every id `startStagedUpload` issued,
+ * kept for the process's whole lifetime (append-only). This set is the
+ * liveness fact behind the staging sweep's spare (OF-2, owner decision
+ * 2026-12-13): an upload this process accepted after readiness is never the
+ * sweep's "abandoned" class — mid-chunks it is being written, verified-and-
+ * completed it awaits the validator and the restore stager that consume it —
+ * so the sweep spares its directory in whatever state the flow stands. The
+ * flows remove their own trees (complete's mismatch removal, the restore
+ * stager, the reconcile gate's finally); a client that simply vanishes
+ * leaves the entry inert — the NEXT process has no entry for it, and its
+ * sweep reclaims the dir exactly as every abandoned upload's today.
+ */
+const liveUploadIds = new Set<string>();
+
+/**
  * Begin one staged upload: generate the id here (a request never names its
- * own upload) and create the staging directory. No archive file exists yet —
- * the first chunk creates it.
+ * own upload), register it as this process's live upload (the sweep's
+ * liveness spare — see `liveUploadIds`) and create the staging directory. No
+ * archive file exists yet — the first chunk creates it.
  */
 export async function startStagedUpload(dataDir: string): Promise<StagedUploadStart> {
 	const uploadId = crypto.randomUUID();
+	liveUploadIds.add(uploadId);
 	const stagingDir = stagedUploadDir(dataDir, uploadId);
 	await mkdir(stagingDir, { recursive: true });
 	return { uploadId, stagingDir, archivePath: join(stagingDir, STAGED_ARCHIVE_NAME) };
@@ -386,11 +408,14 @@ async function sparedStagingChild(dataDir: string): Promise<{ readonly spareAll:
 }
 
 /**
- * Delete every DIRECT child of `backups/staging/` that no live
+ * Delete every DIRECT child of `backups/staging/` that neither a live
  * pending-restore marker references (RV-3: the next start's swap consumes
- * the staged extraction a kept marker names, so the sweep that once deleted
- * "every child, whatever it is" now spares the referenced upload dir — and
- * a live marker this reader cannot read spares EVERYTHING) — abandoned
+ * the staged extraction a kept marker names; a live marker this reader
+ * cannot read spares EVERYTHING) nor this very process began (OF-2, owner
+ * decision 2026-12-13: an upload accepted after readiness survives the
+ * sweep — the spare is the `liveUploadIds` liveness set, and an upload
+ * still standing in staging when the sweep runs is either mid-chunks or
+ * verified and awaiting the validator that consumes it) — abandoned
  * staging directories and any stray file that ended up there — and NOTHING
  * else: never `backups/` itself, never a file directly in `backups/` (the
  * updater's `pre-update-*.db`, the automatic `auto-*.vtbackup`, `.tmp-*`
@@ -410,7 +435,10 @@ export async function sweepStagedUploads(dataDir: string): Promise<SweptStaging>
 	const children = [...dirents].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 	const removed: string[] = [];
 	for (const child of children) {
-		if (spare.spareAll || child.name === spare.childName) continue;
+		// The liveness spare is an exact-name match against the ids THIS
+		// process issued — a leftover from an earlier process has no entry
+		// here and stays the abandoned class the sweep exists for.
+		if (spare.spareAll || child.name === spare.childName || liveUploadIds.has(child.name)) continue;
 		await rm(join(stagingRoot, child.name), { recursive: true, force: true });
 		removed.push(child.name);
 	}

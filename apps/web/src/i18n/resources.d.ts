@@ -3754,6 +3754,7 @@ export default interface Resources {
     "settings_data_cleanup_done_count_one": "{count} trace deleted.",
     "settings_data_cleanup_done_count_other": "{count} traces deleted.",
     "settings_data_cleanup_done_freed": "Freed: about {size}.",
+    "settings_data_cleanup_done_reclaim_failed": "Part of the chunk storage could not be reclaimed now; it is reclaimed after the next restart.",
     "settings_data_cleanup_failed": "The cleanup did not go through. Try again.",
     "settings_data_cleanup_hint": "Prompt traces are the recorded prompts of past replies. Chats are never touched.",
     "settings_data_cleanup_older": "Delete older than",

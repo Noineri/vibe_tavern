@@ -23,7 +23,9 @@
  *   4. delete the trace rows,
  *   5. `reclaimChunksForTraces(ids)` (scoped reclamation — the global
  *      `sweepOrphanedChunks` stays boot-only maintenance, never a request
- *      primitive),
+ *      primitive; OF-2: its outcome — bytes actually freed, a failure mark —
+ *      is what prices the answer, so a reclamation that lost a part is never
+ *      counted as freed),
  *   6. the explicit, user-requested `VACUUM` (+ truncating checkpoint).
  *      Blocking by design. The deletion is ALREADY committed when it runs,
  *      so its outcome is reported as the three-way `compaction` status
@@ -35,7 +37,11 @@
  * `byte_size`) — never inflated text lengths. While trace-storage v2 is
  * repairing legacy refs, reclamation is deferred to that pass and the
  * preview claims NO immediate chunk recovery: those bytes are reported as
- * `deferredChunkBytes`, never inside `estimatedFreeableBytes`.
+ * `deferredChunkBytes`, never inside `estimatedFreeableBytes`. And the run
+ * reports what it truly freed (OF-2, owner decision 2026-12-13): its
+ * `estimatedFreeableBytes` is priced from the reclamation's own outcome —
+ * bytes whose reclamation failed are not counted — with the mark in
+ * `chunkReclaimFailed`.
  */
 
 import { vacuumDatabase, type StoreContainer, type TraceCleanupByteEstimate } from "@vibe-tavern/db";
@@ -54,13 +60,30 @@ interface TraceCleanupAccounting {
 	/** The compressed bytes this cleanup and its VACUUM will release NOW —
 	 *  trace rows + refs + solely-owned chunks, unless reclamation is
 	 *  deferred (see below). An estimate in stored bytes, page-rounded only
-	 *  by VACUUM itself. Still the deleted rows' bytes when the compaction
-	 *  failed — the compaction status carries that truth separately. */
+	 *  by VACUUM itself. The PREVIEW's number is the estimate; the RUN's
+	 *  number is what the run actually released (see
+	 *  {@link TraceCleanupRunAccounting}). Still the deleted rows' bytes when
+	 *  the compaction failed — the compaction status carries that truth
+	 *  separately. */
 	readonly estimatedFreeableBytes: number;
 	/** Chunk bytes NOT freed by this run because trace-storage v2 is still
 	 *  repairing legacy refs — the conversion pass reclaims them instead.
 	 *  Zero on a converted install. */
 	readonly deferredChunkBytes: number;
+}
+
+/** The run's accounting on top of the preview's numbers (OF-2, owner
+ *  decision 2026-12-13): the freed number is what the run REALLY released —
+ *  the dying rows, the dying refs only when the reclamation removed them,
+ *  and only the chunk bytes the reclamation actually deleted — and a
+ *  reclamation that lost a part is named, never silent. */
+interface TraceCleanupRunAccounting extends TraceCleanupAccounting {
+	/** True when the scoped reclamation failed for a part of the chunks: the
+	 *  freed number above carries only the bytes that really died, and the
+	 *  boot sweep reclaims the remainder at the next start. Never true in the
+	 *  conversion's deferred window — the reclamation is deliberately left to
+	 *  that pass, a deferral, not a failure. */
+	readonly chunkReclaimFailed: boolean;
 }
 
 /** The confirmation's stable handle: the digest of the previewed set. */
@@ -93,13 +116,13 @@ export interface TraceCleanupPreviewOlderThan extends TraceCleanupAccounting {
 /** The dry-run answer: what `scope` would delete and free, changing nothing. */
 export type TraceCleanupPreview = TraceCleanupPreviewAll | TraceCleanupPreviewOlderThan;
 
-export interface TraceCleanupResultAll extends TraceCleanupAccounting {
+export interface TraceCleanupResultAll extends TraceCleanupRunAccounting {
 	readonly scope: "all";
 	readonly deletedTraceCount: number;
 	readonly compaction: TraceCleanupCompaction;
 }
 
-export interface TraceCleanupResultOlderThan extends TraceCleanupAccounting {
+export interface TraceCleanupResultOlderThan extends TraceCleanupRunAccounting {
 	readonly scope: "olderThan";
 	readonly olderThanDays: number;
 	readonly deletedTraceCount: number;
@@ -191,7 +214,11 @@ export async function previewTraceCleanup(deps: TraceCleanupDeps, scope: Storage
  *  nothing at all (no delete, no VACUUM — there is no space to free) and
  *  answers zeros with `compaction: skipped`. A VACUUM failure does NOT
  *  undo the committed deletion and is reported as `compaction: failed`
- *  with its error — never as though nothing changed. */
+ *  with its error — never as though nothing changed. OF-2 (owner decision
+ *  2026-12-13): the freed number is what the run REALLY released, priced
+ *  from the reclamation's own outcome — a reclamation that lost a part is
+ *  reported as `chunkReclaimFailed` with only the really-freed bytes
+ *  counted, never the preview's plan. */
 export async function runTraceCleanup(deps: TraceCleanupDeps, request: TraceCleanupRunRequest): Promise<TraceCleanupResult> {
 	const scope = request.scope;
 	const ids = await captureScopeIds(deps, scope);
@@ -201,11 +228,26 @@ export async function runTraceCleanup(deps: TraceCleanupDeps, request: TraceClea
 			reason: "preview_stale",
 		});
 	}
-	const accounting = accountingOf(await deps.stores.traces.estimateCleanupBytes(ids), ids.length);
+	const estimate = await deps.stores.traces.estimateCleanupBytes(ids);
+	const accounting = accountingOf(estimate, ids.length);
 	let compaction: TraceCleanupCompaction = { status: "skipped" };
+	// The run's freed bytes (OF-2): the preview's estimate only until the
+	// reclamation's own outcome re-prices them below.
+	let freedBytes = accounting.estimatedFreeableBytes;
+	let chunkReclaimFailed = false;
 	if (ids.length > 0) {
 		await deps.stores.traces.deleteTracesByIds(ids);
-		await deps.stores.traces.reclaimChunksForTraces(ids);
+		const reclaim = await deps.stores.traces.reclaimChunksForTraces(ids);
+		if (!estimate.chunkReclaimDeferred) {
+			// The honest price: the rows always died (the delete committed
+			// above), the dying refs only when the reclamation removed them,
+			// and only the chunk bytes it actually deleted. In the deferred
+			// window the answer keeps the preview's numbers — leaving the
+			// reclamation to the conversion pass is a deferral, never a
+			// failure, so no mark is raised there.
+			freedBytes = estimate.traceRowBytes + (reclaim.refsRemoved ? estimate.traceRefBytes : 0) + reclaim.freedChunkBytes;
+			chunkReclaimFailed = reclaim.failed;
+		}
 		try {
 			(deps.vacuum ?? (() => vacuumDatabase(deps.stores.db)))();
 			compaction = { status: "vacuumed" };
@@ -218,6 +260,6 @@ export async function runTraceCleanup(deps: TraceCleanupDeps, request: TraceClea
 		}
 	}
 	return scope.scope === "all"
-		? { scope: "all", ...accounting, deletedTraceCount: ids.length, compaction }
-		: { scope: "olderThan", olderThanDays: scope.olderThanDays, ...accounting, deletedTraceCount: ids.length, compaction };
+		? { scope: "all", traceCount: accounting.traceCount, estimatedFreeableBytes: freedBytes, deferredChunkBytes: accounting.deferredChunkBytes, chunkReclaimFailed, deletedTraceCount: ids.length, compaction }
+		: { scope: "olderThan", olderThanDays: scope.olderThanDays, traceCount: accounting.traceCount, estimatedFreeableBytes: freedBytes, deferredChunkBytes: accounting.deferredChunkBytes, chunkReclaimFailed, deletedTraceCount: ids.length, compaction };
 }

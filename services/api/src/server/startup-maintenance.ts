@@ -94,18 +94,21 @@ export function scheduleAutomaticStartupBackup(deps: {
  * The staging sweep's boot wiring (DATA_BACKUP_RESTORE_PLAN BR-4): abandoned
  * restore uploads never survive a restart — every direct child of
  * `<dataDir>/backups/staging/` that no live pending-restore marker
- * references is removed once per boot (RV-3: the sweep spares what a kept
- * marker names; and a boot that finds such a marker is refused before
+ * references and this process never began is removed once per boot (RV-3:
+ * the sweep spares what a kept marker names; OF-2, owner 2026-12-13: it
+ * spares every upload the running process accepted, so one begun in the
+ * readiness-to-conversion window this pass runs at the end of survives and
+ * completes; and a boot that finds such a marker is refused before
  * readiness, so this pass only ever runs on a resolved install). Like the
  * automatic backup above, it starts only AFTER the passed conversion promise
  * resolves (no backup-area work while the trace-storage converter is
  * running), is fire-and-forget with the never-fail-boot contract — a
  * rejection is caught and logged with the stable prefix, never surfaced into
  * startup — and is silent on success (boot maintenance, like the boot chunk
- * sweep). The sweep's deletion contract itself (every unreferenced child of
- * staging/, nothing else) lives in the staging module and is pinned in
- * upload-staging.test.ts. Structural deps on purpose: the real caller passes
- * the domain function, the wiring test passes fakes.
+ * sweep). The sweep's deletion contract itself (every unreferenced,
+ * un-begun child of staging/, nothing else) lives in the staging module and
+ * is pinned in upload-staging.test.ts. Structural deps on purpose: the real
+ * caller passes the domain function, the wiring test passes fakes.
  */
 export function scheduleStagingSweep(deps: {
 	/** The trace-storage conversion's completion — the sweep waits for it. */

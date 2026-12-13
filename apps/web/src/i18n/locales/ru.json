@@ -337,6 +337,7 @@
   "settings_data_cleanup_done_count_many": "Удалено {count} трассировок.",
   "settings_data_cleanup_done_count_other": "Удалено {count} трассировок.",
   "settings_data_cleanup_done_freed": "Освобождено: около {size}.",
+  "settings_data_cleanup_done_reclaim_failed": "Часть места в чанках сейчас освободить не удалось — она освободится после следующего перезапуска.",
   "settings_data_cleanup_compaction_failed": "Удалено {count} трассировок, но освобождение места на диске не удалось. Место останется занятым до следующей успешной очистки.",
   "settings_data_cleanup_compaction_failed_one": "Удалена {count} трассировка, но освобождение места на диске не удалось. Место останется занятым до следующей успешной очистки.",
   "settings_data_cleanup_compaction_failed_few": "Удалены {count} трассировки, но освобождение места на диске не удалось. Место останется занятым до следующей успешной очистки.",

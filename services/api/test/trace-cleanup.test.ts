@@ -299,6 +299,8 @@ describe("trace cleanup — the real run", () => {
 		expect(result.deletedTraceCount).toBe(preview.traceCount);
 		expect(result.estimatedFreeableBytes).toBe(preview.estimatedFreeableBytes);
 		expect(result.deferredChunkBytes).toBe(preview.deferredChunkBytes);
+		// A clean reclamation answers today's numbers with no failure mark.
+		expect(result.chunkReclaimFailed).toBe(false);
 	});
 
 	test("a chunk shared with a surviving trace is neither claimed nor reclaimed (RV-14)", async () => {
@@ -351,6 +353,12 @@ describe("trace cleanup — the real run", () => {
 		const result = await runTraceCleanup(deps(), { scope: { scope: "all" }, previewToken: preview.previewToken });
 		expect(result.deletedTraceCount).toBe(1);
 		expect(result.deferredChunkBytes).toBe(preview.deferredChunkBytes);
+		// The deferred window's answer is UNCHANGED by the honesty rule (OF-2):
+		// the reclamation is deliberately left to the conversion pass — that is
+		// a deferral, never a failure — so the run keeps the preview's numbers
+		// and raises no mark.
+		expect(result.estimatedFreeableBytes).toBe(preview.estimatedFreeableBytes);
+		expect(result.chunkReclaimFailed).toBe(false);
 		// …and the run really left the chunks for the converter: no orphan sweep
 		// happened, the refs the converter will repair are still in place.
 		const refsLeft = (stores.db.$client.query("SELECT count(*) AS n FROM prompt_trace_chunk_refs").get() as { n: number }).n;
@@ -364,7 +372,67 @@ describe("trace cleanup — the real run", () => {
 		expect(result.compaction).toEqual({ status: "skipped" });
 		expect(result.estimatedFreeableBytes).toBe(0);
 		expect(result.deferredChunkBytes).toBe(0);
+		expect(result.chunkReclaimFailed).toBe(false);
 		expect(chatState().messages).toBe(1);
+	});
+
+	test("OF-2: a reclamation that fails at the volume carries the bytes actually freed and the failure mark", async () => {
+		const dying = await stores.traces.saveTrace(traceData("chat_a", "poisoned"));
+		const estimate = await stores.traces.estimateCleanupBytes([dying.id]);
+		expect(estimate.reclaimableChunkBytes).toBeGreaterThan(0);
+		// A REAL database-level refusal for exactly the chunk reclamation: the
+		// trigger aborts the chunk deletes (the dying trace's chunks all sit in
+		// one 500-row batch, so the whole chunk phase fails).
+		stores.db.$client.exec(
+			"CREATE TRIGGER vt_test_poison BEFORE DELETE ON prompt_trace_chunks BEGIN SELECT RAISE(ABORT, 'test: poisoned chunk'); END;",
+		);
+		const preview = await previewTraceCleanup(deps(), { scope: "all" });
+
+		const result = await runTraceCleanup(deps(), { scope: { scope: "all" }, previewToken: preview.previewToken });
+
+		// The run RESOLVES — the deletion committed before the reclamation —
+		// and the answer reports only what is really gone: the trace rows and
+		// the dying refs, none of the chunk bytes, plus the failure mark.
+		expect(result.deletedTraceCount).toBe(1);
+		expect(result.chunkReclaimFailed).toBe(true);
+		expect(result.estimatedFreeableBytes).toBe(estimate.traceRowBytes + estimate.traceRefBytes);
+		expect(result.estimatedFreeableBytes).toBeLessThan(preview.estimatedFreeableBytes);
+		expect(result.deferredChunkBytes).toBe(0);
+		expect(result.compaction).toEqual({ status: "vacuumed" });
+		// The chunks really survived the failed reclamation — the boot sweep
+		// reclaims them at the next start.
+		const chunksLeft = (stores.db.$client.query("SELECT count(*) AS n FROM prompt_trace_chunks").get() as { n: number }).n;
+		expect(chunksLeft).toBeGreaterThan(0);
+	});
+
+	test("OF-2: a partially failed reclamation is reported as exactly the freed part, with the mark", async () => {
+		await stores.traces.saveTrace(traceData("chat_a", "partial"));
+		const estimate = await stores.traces.estimateCleanupBytes(await stores.traces.listAllTraceIds());
+		const preview = await previewTraceCleanup(deps(), { scope: "all" });
+		// The instance-local patch idiom (delete-chunk-reclaim.test.ts): the
+		// store boundary answers a partial truth — some chunk bytes freed, the
+		// refs gone, a part failed.
+		const freedPart = Math.floor(estimate.reclaimableChunkBytes / 2);
+		stores.traces.reclaimChunksForTraces = async () => ({ freedChunkBytes: freedPart, refsRemoved: true, failed: true });
+
+		const result = await runTraceCleanup(deps(), { scope: { scope: "all" }, previewToken: preview.previewToken });
+
+		expect(result.chunkReclaimFailed).toBe(true);
+		expect(result.estimatedFreeableBytes).toBe(estimate.traceRowBytes + estimate.traceRefBytes + freedPart);
+		expect(result.estimatedFreeableBytes).toBeLessThan(preview.estimatedFreeableBytes);
+	});
+
+	test("OF-2: a reclamation that lost the refs phase claims neither the refs nor the chunks", async () => {
+		await stores.traces.saveTrace(traceData("chat_a", "refslost"));
+		const estimate = await stores.traces.estimateCleanupBytes(await stores.traces.listAllTraceIds());
+		const preview = await previewTraceCleanup(deps(), { scope: "all" });
+		stores.traces.reclaimChunksForTraces = async () => ({ freedChunkBytes: 0, refsRemoved: false, failed: true });
+
+		const result = await runTraceCleanup(deps(), { scope: { scope: "all" }, previewToken: preview.previewToken });
+
+		expect(result.chunkReclaimFailed).toBe(true);
+		expect(result.estimatedFreeableBytes).toBe(estimate.traceRowBytes);
+		expect(result.estimatedFreeableBytes).toBeLessThan(preview.estimatedFreeableBytes);
 	});
 
 	test("a failed VACUUM is a committed deletion with a failed compaction, never a silent nothing (RV-14)", async () => {

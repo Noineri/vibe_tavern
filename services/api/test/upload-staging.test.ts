@@ -16,9 +16,11 @@
  * SHA-256; a wrong offset is refused with the current size and appends
  * nothing; a bad checksum or size at complete removes the staged upload and
  * is a named rejection; an id carrying a path fragment is refused BEFORE any
- * path is built; the sweep removes every child of staging/ and every foreign
- * file survives; and the data-safety envelope — the live DB stand-in and
- * every pre-existing data-dir file stay byte-identical through a full flow.
+ * path is built; the sweep removes every child no live marker references and
+ * this process never began (OF-2: the process's own uploads survive it), and
+ * every foreign file survives; and the data-safety envelope — the live DB
+ * stand-in and every pre-existing data-dir file stay byte-identical through
+ * a full flow.
  */
 
 // fork #2 of services/api/test/backup-create.test.ts (sha256Hex)
@@ -494,6 +496,50 @@ describe("sweepStagedUploads", () => {
 		expect(await stat(backupStagingRoot(dataDir)).then(() => true, () => false)).toBe(false);
 		expect(await pinnedFileHashes(dataDir, FOREIGN_FILES)).toEqual(before);
 	});
+
+	it("OF-2: an upload begun in this process survives the sweep mid-chunks and completes", async () => {
+		const dataDir = await makeDataDir();
+		// This process accepted the upload (readiness precedes the sweep): its
+		// id is live, whatever stage the flow stands in.
+		const started = await startStagedUpload(dataDir);
+		const first = makeChunkBytes(301, 200);
+		await appendStagedUploadChunk(dataDir, started.uploadId, 0, first);
+		// The abandoned class stays the abandoned class: a staging child this
+		// process never began (an earlier process's leftover) is still removed.
+		const abandonedId = crypto.randomUUID();
+		await mkdir(join(backupStagingRoot(dataDir), abandonedId), { recursive: true });
+		await writeFile(stagedUploadArchivePath(dataDir, abandonedId), makeChunkBytes(302, 32));
+
+		const swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([abandonedId]);
+		// The active upload's staged bytes survive the sweep whole.
+		expect(new Uint8Array(await readFile(stagedUploadArchivePath(dataDir, started.uploadId)))).toEqual(first);
+
+		// The upload continues after the sweep and completes: the sweep never
+		// cost it a byte.
+		const second = makeChunkBytes(303, 100);
+		const progress = await appendStagedUploadChunk(dataDir, started.uploadId, first.byteLength, second);
+		expect(progress.stagedBytes).toBe(first.byteLength + second.byteLength);
+		const expected = new Uint8Array(first.byteLength + second.byteLength);
+		expected.set(first, 0);
+		expected.set(second, first.byteLength);
+		const completed = await completeStagedUpload(dataDir, started.uploadId, expected.byteLength, sha256Hex(expected));
+		expect(completed.size).toBe(expected.byteLength);
+		expect(completed.sha256).toBe(sha256Hex(expected));
+	});
+
+	it("OF-2: a completed upload this process verified still survives the sweep — the validator may consume it next", async () => {
+		const dataDir = await makeDataDir();
+		const { uploadId, bytes } = await seedThreeChunkUpload(dataDir, 311);
+		await completeStagedUpload(dataDir, uploadId, bytes.byteLength, sha256Hex(bytes));
+
+		const swept = await sweepStagedUploads(dataDir);
+		expect(swept.removedUploadIds).toEqual([]);
+		// The verified archive stays byte-exact in staging for BR-5's
+		// validation; the next process's sweep is what reclaims a client
+		// that vanished after completing.
+		expect((await stat(stagedUploadArchivePath(dataDir, uploadId))).size).toBe(bytes.byteLength);
+	});
 });
 
 describe("data-safety envelope", () => {
@@ -520,8 +566,11 @@ describe("data-safety envelope", () => {
 		// backups/ gained only the staging folder — every pre-existing entry
 		// is still there.
 		expect(await sortedDirents(join(dataDir, "backups"))).toEqual([...backupsListingBefore, "staging"].sort());
-		// The sweep left staging/ itself in place, empty.
-		expect(await readdir(backupStagingRoot(dataDir))).toEqual([]);
+		// The sweep left staging/ itself in place, holding the one upload this
+		// process began and verified (OF-2: its liveness entry spares it — the
+		// validator may consume it next); the failed verification's dir was
+		// already removed by the complete call itself.
+		expect(await readdir(backupStagingRoot(dataDir))).toEqual([uploadId]);
 	});
 
 	it("staged paths are excluded from backups by the one exclusion list", () => {

@@ -14,8 +14,11 @@
  * `preview_stale` refusal — the block toasts the stale sentence and opens a
  * REFRESHED preview for a fresh confirmation. The run's answer distinguishes
  * a committed deletion from a failed compaction (RV-14): a failed VACUUM is
- * a warning toast that names both facts, never a silent success. Either way
- * the section's usage bars refresh (`onChanged`).
+ * a warning toast that names both facts, never a silent success. And the
+ * done-toast's freed number is what the run really released (OF-2): a chunk
+ * reclamation that lost a part shows the honest bytes with the failure
+ * mark, never the preview's plan. Either way the section's usage bars
+ * refresh (`onChanged`).
  */
 import { useState } from "react";
 import { toast } from "sonner";
@@ -90,7 +93,12 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
         toast.warning(t("settings_data_cleanup_compaction_failed", { count: outcome.result.deletedTraceCount }));
         onChanged();
       } else {
-        toast.success(`${t("settings_data_cleanup_done_count", { count: outcome.result.deletedTraceCount })} ${t("settings_data_cleanup_done_freed", { size: formatBytes(outcome.result.estimatedFreeableBytes) })}`);
+        // OF-2: the answer's freed number is what the run really released.
+        // When the chunk reclamation lost a part, the honest number stands
+        // and the failure gets its mark — the boot sweep reclaims the
+        // remainder at the next start.
+        const done = `${t("settings_data_cleanup_done_count", { count: outcome.result.deletedTraceCount })} ${t("settings_data_cleanup_done_freed", { size: formatBytes(outcome.result.estimatedFreeableBytes) })}`;
+        toast.success(outcome.result.chunkReclaimFailed ? `${done} ${t("settings_data_cleanup_done_reclaim_failed")}` : done);
         onChanged();
       }
     } catch {

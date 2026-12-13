@@ -114,6 +114,25 @@ export interface TraceCleanupByteEstimate {
   chunkReclaimDeferred: boolean;
 }
 
+/**
+ * What one scoped reclamation actually did (OF-2, owner decision 2026-12-13)
+ * — the honest answer behind the trace cleanup's freed-space report: the
+ * bytes ACTUALLY freed, never the bytes the run planned to free.
+ */
+export interface ChunkReclaimOutcome {
+  /** Stored `byte_size` sum of the chunks actually deleted this run. */
+  freedChunkBytes: number;
+  /** Whether every ref row of the dying traces was removed. False (a failed
+   *  refs phase, or the conversion's deferred no-op) tells the caller NOT to
+   *  claim the dying refs' measured bytes — the boot sweep or the conversion
+   *  pass reclaims the remainder later. */
+  refsRemoved: boolean;
+  /** True when any part of the reclamation failed — the caller must not
+   *  report the un-freed remainder as freed. The conversion's deferred
+   *  no-op is a deferral, never a failure: `failed` stays false there. */
+  failed: boolean;
+}
+
 // ─── Store ────────────────────────────────────────────────────────────────────
 
 /**
@@ -450,18 +469,28 @@ export class PromptTraceStore {
    *
    * Best-effort by design: a failure is logged and NEVER breaks the
    * user-visible delete that already committed (same contract as the sweep).
+   * OF-2 (owner 2026-12-13) makes the answer honest: the chunk phase runs in
+   * PER-BATCH transactions so one failing batch no longer rolls back the
+   * bytes other batches really freed, and the returned outcome carries the
+   * byte_size sum of the chunks ACTUALLY deleted plus the failure mark —
+   * the caller prices the cleanup's answer from it, never from the preview's
+   * plan. A failed batch's leftover chunks keep no refs (phase 1 already
+   * removed them) — true orphans the boot sweep reclaims at the next start.
    */
-  async reclaimChunksForTraces(traceIds: readonly string[]): Promise<void> {
-    if (traceIds.length === 0) return;
+  async reclaimChunksForTraces(traceIds: readonly string[]): Promise<ChunkReclaimOutcome> {
+    if (traceIds.length === 0) return { freedChunkBytes: 0, refsRemoved: false, failed: false };
+    const outcome: ChunkReclaimOutcome = { freedChunkBytes: 0, refsRemoved: false, failed: false };
     try {
       // Historical fork refs may be incomplete until the converter repairs
       // EVERY skeleton. The converter also reclaims refs for deleted traces.
-      if (isTraceStorageConversionRunning(this.db)) return;
+      // The deferred no-op is a deferral, not a failure (see ChunkReclaimOutcome).
+      if (isTraceStorageConversionRunning(this.db)) return { freedChunkBytes: 0, refsRemoved: false, failed: false };
+      // Phase 1 — refs: candidates collected BEFORE their refs are deleted,
+      // one transaction for the whole phase as before — a failure here leaves
+      // refs and chunks untouched, and the outcome claims neither.
+      const candidates = new Set<string>();
+      const BATCH = 500; // keep IN clauses inside SQLite variable limits
       this.db.transaction((tx) => {
-        // Candidate chunks: what the dying traces' refs point at — collected
-        // BEFORE their refs are deleted, deduplicated across traces.
-        const candidates = new Set<string>();
-        const BATCH = 500; // keep IN clauses inside SQLite variable limits
         for (let i = 0; i < traceIds.length; i += BATCH) {
           const idBatch = traceIds.slice(i, i + BATCH);
           const refRows = tx
@@ -474,19 +503,45 @@ export class PromptTraceStore {
             .where(inArray(promptTraceChunkRefs.traceId, idBatch))
             .run();
         }
-        const chunkList = [...candidates];
-        for (let i = 0; i < chunkList.length; i += BATCH) {
-          const chunkBatch = chunkList.slice(i, i + BATCH);
-          tx.run(sql`DELETE FROM prompt_trace_chunks
-            WHERE id IN ${inList(chunkBatch)}
-            AND NOT EXISTS (SELECT 1 FROM prompt_trace_chunk_refs WHERE chunk_id = prompt_trace_chunks.id)`);
-        }
       });
+      outcome.refsRemoved = true;
+      // Phase 2 — chunks, per-batch transactions. The freeable set and its
+      // byte sum are read synchronously before each batch's delete; the
+      // single-threaded server cannot interleave another statement into the
+      // window (the estimateCleanupBytes precedent), so the outcome's sum is
+      // exactly the rows the DELETE removed.
+      const chunkList = [...candidates];
+      for (let i = 0; i < chunkList.length; i += BATCH) {
+        const chunkBatch = chunkList.slice(i, i + BATCH);
+        try {
+          const placeholders = chunkBatch.map(() => "?").join(", ");
+          const freeable = this.db.$client
+            .query<{ id: string; bytes: number }, string[]>(
+              `SELECT id, byte_size AS bytes FROM prompt_trace_chunks
+              WHERE id IN (${placeholders})
+              AND NOT EXISTS (SELECT 1 FROM prompt_trace_chunk_refs WHERE chunk_id = prompt_trace_chunks.id)`,
+            )
+            .all(...chunkBatch);
+          if (freeable.length === 0) continue;
+          this.db.transaction((tx) => {
+            tx.delete(promptTraceChunks)
+              .where(inArray(promptTraceChunks.id, freeable.map((row) => row.id)))
+              .run();
+          });
+          for (const row of freeable) outcome.freedChunkBytes += row.bytes;
+        } catch (error: unknown) {
+          // This batch's bytes stay; the other batches' freed bytes stand.
+          outcome.failed = true;
+          console.warn(`[db] prompt-trace chunk reclamation batch skipped: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
     } catch (error: unknown) {
       // The delete response is already committed; reclamation must not turn
       // it into a 500 (same best-effort contract as sweepOrphanedChunks).
+      outcome.failed = true;
       console.warn(`[db] prompt-trace chunk reclamation skipped: ${error instanceof Error ? error.message : String(error)}`);
     }
+    return outcome;
   }
 
   /**
@@ -580,10 +635,4 @@ function dedupeChunks(deflated: Array<{ chunks: TraceChunk[] }>): TraceChunk[] {
     for (const chunk of d.chunks) if (!byId.has(chunk.id)) byId.set(chunk.id, chunk);
   }
   return [...byId.values()];
-}
-
-/** SQL `(?, ?, …)` list for raw-statement IN clauses (drizzle's inArray
- *  composes only into query-builder where clauses). */
-function inList(values: readonly string[]): ReturnType<typeof sql> {
-  return sql`(${sql.join(values.map((value) => sql`${value}`), sql`, `)})`;
 }
