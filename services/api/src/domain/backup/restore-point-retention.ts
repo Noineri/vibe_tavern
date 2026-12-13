@@ -67,6 +67,18 @@ export function parseRestorePointTimestamp(name: string): number | null {
 	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
 }
 
+/** Parse the replaced-folder pattern above into the moment the swap took the
+ *  old install aside; null for anything else. Exported for the prior-install
+ *  inventory's `replacedAt` (RV-15): the ONE parser of THIS pattern, beside
+ *  the restore-point parser above — the identity a consumer renders, never
+ *  restated. */
+export function parseReplacedDirTimestamp(name: string): number | null {
+	const match = REPLACED_DIR_NAME_PATTERN.exec(name);
+	if (match === null) return null;
+	const [, year, month, day, hour, minute, second, ms] = match;
+	return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), Number(ms));
+}
+
 /**
  * Delete restore points, oldest first, until keepCount remain.
  *

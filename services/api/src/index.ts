@@ -25,6 +25,9 @@ export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/ba
 // and the merge staging's answer — the ONE declaration, re-exported for the
 // client (type-only, like every wire shape above).
 export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/backup-api.js";
+// RV-15: the prior-install surface's wire shapes — the inventory row and its
+// stable blocked reasons (type-only, like every wire shape above).
+export type { PriorInstallEntry, PriorInstallBlockedReason } from "./api/contract/backup-api.js";
 export type { StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "./api/contract/storage-api.js";
 // RV-14: the run request (scope + preview token) and the three-way
 // compaction status — the client seam and the cleanup block read both.

@@ -14,8 +14,11 @@ import type {
   BackupUploadStarted,
   BackupValidated,
   BackupValidateInput,
+  PriorInstallEntry,
+  PriorInstallNameRequest,
 } from "../contract/backup-api.js";
 import type { RestorableArchive } from "../../domain/backup/restore-service.js";
+import { deletePriorInstall, listPriorInstalls } from "../../domain/backup/prior-installs.js";
 import type { RecoveryRestoreResponse } from "../contract/recovery-api.js";
 import { createVtBackup } from "../../domain/backup/backup-service.js";
 import {
@@ -215,6 +218,18 @@ export class BackupAdapter implements BackupRuntimeApi {
 
     readRestoreStatus = async (): Promise<BackupRestoreStatus> => {
         return await readPendingRestoreResult(this.deps.dataDir);
+    };
+
+    // RV-15: the prior-install surface — both operations delegate to the
+    // domain module, whose name gate, shape rule and deletion-time
+    // recovery-ownership recheck carry the whole safety; the adapter adds
+    // the wiring's logger and nothing else.
+    listPriorInstalls = async (): Promise<readonly PriorInstallEntry[]> => {
+        return await listPriorInstalls(this.deps.dataDir, { log: this.log });
+    };
+
+    deletePriorInstall = async (input: PriorInstallNameRequest): Promise<void> => {
+        return await deletePriorInstall({ name: input.name, dataDir: this.deps.dataDir, log: this.log });
     };
 
     /**

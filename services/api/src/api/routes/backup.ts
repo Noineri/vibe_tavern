@@ -176,6 +176,22 @@ function requestIsDirectLocal(c: Context): boolean {
  * request schema (`{ name }`), validates the archive IN FULL, and exits
  * through the updater's path exactly as the upload flow's restore route
  * does, after the same grace — whoever's device confirmed it.
+ *
+ * GET /api/backup/prior-installs + DELETE /api/backup/prior-installs/:name
+ * (RV-15, plan item 15 — the owner's decision on the review's choice 5):
+ * the Data section's prior-install surface — the inventory of the kept
+ * `backups/replaced-<timestamp>/` folders with their recursive size,
+ * identity and per-entry `removable`, and the BY-HAND removal of ONE
+ * completed copy. The routes add nothing: both delegate to the domain
+ * module (`domain/backup/prior-installs.ts`), whose name-pattern gate,
+ * shape rule and DELETION-TIME recovery-ownership recheck are the safety
+ * (a wrong removal there deletes the user's whole prior install). There is
+ * NO automatic deletion on this surface. The delete is a data-changing
+ * request like any other: while a completed staging holds the exit grace,
+ * the restore-hold middleware refuses it with the named 503 — and the
+ * marker the staging wrote refuses it again at the domain, whichever wins
+ * the race. `Cache-Control: no-store` on both (a prior install can hold
+ * API keys, exactly like the archive list).
  */
 export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreExitDeps = PRODUCTION_EXIT) {
   return new Hono()
@@ -370,6 +386,19 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
       // module's own gate, which refuses anything that is not a plain
       // `.vtbackup` file name before any path is built.
       await runtime.deleteBackupArchive({ name: c.req.param("name") });
+      return c.json({ deleted: true }, 200, { "Cache-Control": "no-store" });
+    })
+    // ── RV-15: the Data section's prior-install surface ───────────────────
+    .get("/api/backup/prior-installs", async (c) => {
+      const priorInstalls = await runtime.listPriorInstalls();
+      return c.json({ priorInstalls }, 200, { "Cache-Control": "no-store" });
+    })
+    .delete("/api/backup/prior-installs/:name", async (c) => {
+      // Hono decodes the percent-encoding; the name reaches the domain
+      // module's own gate, which refuses anything that is not the whole
+      // `replaced-<timestamp>` pattern before any path is built — and
+      // rechecks recovery ownership right before the removal (RV-15).
+      await runtime.deletePriorInstall({ name: c.req.param("name") });
       return c.json({ deleted: true }, 200, { "Cache-Control": "no-store" });
     });
 }
