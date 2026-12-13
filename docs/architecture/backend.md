@@ -997,6 +997,7 @@ A symbolic link is never followed and never archived as a link; every skipped li
 
 The copy is forced to `journal_mode = DELETE`, so the packed snapshot is one self-contained file and no consumer looks for a `-wal` sidecar next to it.
 An archive without a manifest is accepted on restore too: a `vibe-tavern.db` at the root or under exactly one top-level folder is a legacy data-dir zip from an install that predates the backup button; its version and date are unknown, and its two flags read as the may-contain direction.
+A legacy database that arrives with a committed write-ahead log is reconciled on an isolated copy before anything is excluded or validated (`legacy-wal-reconcile.ts`), so preview, merge and replace all see what the log committed; a pair whose consistency cannot be established is refused by name (RV-5a).
 
 ### Automatic backups
 
@@ -1027,8 +1028,11 @@ The guard — `findBackupInventoryViolations` and `findDataDirExclusionViolation
 - the server issues the upload id and validates its exact UUID shape before any path is built from it;
 - a chunk's `offset` must equal the staged file's current size — a mismatch is a `409` carrying the current size, which is the client's resume point — and one chunk may be at most 16 MiB (`MAX_UPLOAD_CHUNK_BYTES`);
 - `complete` verifies the declared size and the SHA-256 of the whole file, hashed in one streaming pass; a mismatch removes the staged upload.
+- A lost answer is not a lost upload (RV-13): when the reply to a chunk never arrives, the client sends the chunk again from the server's own number — the `409` of a mismatched offset carries the staged file's current size — and never hashes the whole file a second time; a connection lost mid-upload and a file that cannot be read are two retryable states of the Data section, each with its own sentence.
+- A storage failure is named as one (`storage-errors.ts`, RV-5b): a disk error during extraction or preparation is never reported as a malformed archive, and room is asked for before it runs out — a capacity refusal names the numbers and refuses only what would fail anyway; a restore point that does not fit is skipped, never a refusal.
 
 Abandoned uploads never survive a restart: `sweepStagedUploads` removes every direct child of `backups/staging/` that no live pending-restore marker references once per boot (RV-3) — a kept marker's staged extraction is the next start's swap material, and a boot that finds such a marker refuses before readiness, so the sweep only ever runs on a resolved install.
+After a start that set a damaged marker aside (step 6), the sweep also removes the abandoned staged extraction: the disk proved no swap began, so nothing references it — the set-aside file, the restore point and the archive it was staged from stay (RV-3b).
 
 **2. Validation.** `validateStagedBackup` (`backup-validator.ts`) treats an uploaded archive as untrusted and checks it in full before anything else happens to it: a safe unzip through the one extractor; the shape (a manifest archive, or a legacy zip); the exclusion drop, every dropped entry reported with its reason; the checksums (every manifest entry's size and SHA-256, and every remaining file must be listed); the database; the schema version; the merge analysis.
 The database is inspected on a byte-identical temp copy: opening the extracted file itself — even read-only — would make SQLite create `-wal`/`-shm` sidecars inside the extracted set.
@@ -1039,6 +1043,7 @@ The result is the preview: version, date, entity counts per root, the two flags,
 **3. Merge analysis.** `analyseStagedBackupForMerge` (`backup-merge-analysis.ts`) brings the staged snapshot to the current shape on its own temp copy — the `createDb` migrations and the two storage passes, with the staged tree as their data dir — and compares it with the current database, opened read-only.
 Each root entity of the backup is counted `new` (only in the backup), `identical` (on both sides, no differing row) or `conflict` (on both sides, at least one differing row) — per root entity, never half an entity.
 Roots that are never merged — the traces family, the `assets` pseudo-root — carry zeros.
+User themes and file-backed skills take part in the same comparison (RV-9, `merge-file-plan.ts` and `merge-file-inventory.ts`): the `themes/` folder and the skill folders of the coauthor, the experience copilot, the agent script and the agent sidechat are compared file by file — new, identical or conflicting — and the single conflict choice decides them together with the entities.
 
 **4. Staging.** `stageReplaceRestore` (`restore-service.ts`) and `stageMergeRestore` (`merge-restore-staging.ts`) write nothing live while the server runs — only inside the excluded `backups/` tree:
 1. The archive is validated in full again: a refused archive must never cost a restore point.
@@ -1047,13 +1052,18 @@ Roots that are never merged — the traces family, the `assets` pseudo-root — 
 4. The marker `backups/pending-restore.json` is written last, under a `.tmp-` name and then renamed — a marker without a verified restore point would send the next start into a swap it could not roll back.
 
 A merge builds two more things before the restore point: the merged database (below), which becomes the marker's only staged item, and the list of media operations the next start applies.
-One staging runs at a time — a second concurrent staging is a `409` `staging_in_progress` — and a marker that already exists is overwritten: the last staging intent wins.
+One staging runs at a time under one hold (`restore-hold.ts`): a staging begun while another is in flight is a `409` `staging_in_progress`, and one begun while a completed staging still awaits the exit is a `409` `restore_already_staged` — a live marker is never replaced and its material is never overtaken (RV-6).
+While a completed staging holds the exit grace, the restore-hold middleware refuses data-changing requests with a named `503`, so no write can land after the snapshot the next start will swap in.
 
 **5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first; the app closes and does not relaunch.
 A refused staging never exits — the server keeps serving so another archive can be picked.
 
 **6. The swap at the next start.** `applyPendingRestore` (`services/api/src/server/pending-restore.ts`) is step 7 of the boot (see [Entry Points](#entry-points)): awaited before any connection to the old database exists and before the staging sweep — which spares what a live marker names (RV-3) — runs after readiness.
 With no marker it is a no-op.
+- A marker the hook cannot act on — content that does not parse, a shape or path the gate refuses, or a file that exists but cannot be read — is decided by the disk, never by the damaged file's word (`services/api/src/server/pending-restore-damaged-marker.ts`, RV-3b): when the live database stands and every `replaced-<timestamp>/` folder in `backups/` is the one the recorded applied outcome names, no swap can have begun.
+  Then the damaged file is renamed to `backups/pending-restore.json.set-aside-<timestamp>` (never deleted), the outcome is recorded `failed` with its reason and the set-aside file's name, and the start is an ordinary one — a user is not kept out of a whole install by a damaged instruction file.
+  Anything else keeps the start refused exactly as before: a missing live database, a replaced folder no applied outcome names (a swap that began, or kept prior installs older than the recorded one), a listing that cannot be read, or a rename that fails.
+  While the damaged file stands under either name, every sweep, retention and the prior-install removal treat the restore as live and spare its material.
 - `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
 - Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
 - A replace also moves aside every local file the archive does not carry — moved, never deleted; a `db-only` archive swaps the database alone; excluded paths are never touched.
@@ -1065,13 +1075,16 @@ With no marker it is a no-op.
   A clean rollback removes the marker, the staged extraction and the emptied replaced folder and records `rolled-back`; a rollback that fails for an item leaves the marker in place so the next start resumes, and records `failed`.
 - A start that finds the marker still live after the hook ran — the install stands between two whole states of a restore — refuses before the restore-point gate or any store opens and serves recovery mode with the reason and a retry (RV-3); the retry re-runs the start, the hook resumes under the journal reconciliation, and a start that reaches one whole state boots as usual.
   The refused start reports the hook's outcome as its `pending-restore` event before the throw, so the recovery screen says the restore of this start did not go through — never that the data was untouched.
+- A staged set that no longer holds its database is refused with `staged_set_missing` before anything moves: the outcome is recorded `failed`, the marker goes, and the install starts as it is.
 
 The outcome is always written to `<dataDir>/backups/restore-result.json` (`services/api/src/server/restore-result.ts`) — `applied`, `rolled-back` or `failed`, with its reason — which `GET /api/backup/restore/status` and the recovery status serve; the hook never throws into the boot sequence.
 After a successful swap the `replaced-<timestamp>/` folder stays where it is.
+An applied merge outcome carries its accounting (`mergeAccounting`, `merge-accounting.ts`, RV-11): how many entities were inserted, overwritten or kept as a second copy, which files moved, what was skipped and why, and the dependents that arrived with a promoted parent — the numbers the Data section shows after the restart.
+A staging whose copy was overtaken by a later write carries that fact on its record (`library_changed_after_copy`, and the merge's own drift reasons on its accounting), so the outcome notice can say the result may differ from the preview — a stale result is never applied without a word.
 
 ### The merge
 
-`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-statements.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a `VACUUM INTO` copy of the current database; the copy is what the next start swaps in, and the live database is only read.
+`applyMergePolicies` (`backup-merge-apply.ts`, with `merge-apply-statements.ts`, `merge-apply-insert.ts`, `merge-apply-skip-pass.ts`, `merge-apply-dependents.ts` and `merge-json-rewrite.ts`) merges the schema-upgraded backup snapshot into a `VACUUM INTO` copy of the current database; the copy is what the next start swaps in, and the live database is only read.
 The user makes ONE conflict choice, and it applies to every conflict per root entity:
 
 | Policy | Entities only in the backup | A conflicting entity |
@@ -1087,15 +1100,26 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 - Columns recorded as frozen history — a trace shows exactly what was sent — are declared non-entity on purpose and are not rewritten; the verdict table names each with its reason.
 - Identical entities write nothing; singletons and install-local tables are never touched; traces follow the flag — a backup taken without traces leaves the current traces untouched.
 - A backup made with API keys off does not claim to carry them: a `take-backup` update preserves the current secret values.
-- An arriving entity whose family references a row that will not exist in the merged database skips whole — root row and family together — and is counted (`skippedEntities`, `skippedRows`) in the server log; nothing is skipped silently.
+- An arriving entity whose family references a row that will not exist in the merged database skips whole — root row and family together — and is counted in the merge accounting the outcome record carries; nothing is skipped silently.
+- Mutually dependent arrivals are decided together (RV-7, `merge-apply-skip-pass.ts`): a group whose members depend only on each other and on the backup arrives whole, and a group with a member that truly cannot arrive is skipped whole with every dependent counted.
+- Dependents are accounted for before a parent is replaced or re-identified (RV-8, `merge-apply-dependents.ts`): identical traces and agent threads that already exist on the current side are promoted to follow the copy that stays, arriving dependents are reattached to their exact copies, and a dependent that cannot be resolved is counted as lost — never given a guessed substitute.
+- User themes and file-backed skills follow the same three policies (RV-9, RV-10): their planned operations ride the marker as `fileOps` and are applied with the merged database by the same move-aside-then-in primitive; `keep-both` lands a differing file beside the current one under a fresh name (`-2`, `-3`), and a file the archive does not carry is never moved aside.
 - The write phase is one transaction with deferred foreign keys: a reference nobody rewrote fails at commit, the merge refuses with `merge_apply_failed`, and its copy is removed — never half-installed.
 
 ### Restore from the archives list
 
 `recovery-staging.ts` is the recovery screen's machinery, reused by the Data section's archive list: `listRestorableArchives` lists every `.vtbackup` file directly in `backups/`, newest first by the moment each was taken (`archivedAt` — the stamp in the file name when it carries one, else the file's modification time), and `stageRecoveryRestore` stages one — hard-linked into the validator's layout, validated in full, the marker written last with `origin: "recovery"` and `restorePoint: null`.
-No restore-point archive is written on this path: the recovery screen runs exactly when the current state could not be archived.
-What keeps the data safe without it is the swap's own rule — nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
-The rollback's restore-point fallback is therefore absent there: a rename back that fails is recorded as `failed` with the reason `recovery_incomplete`, the marker stays, and the next start resumes forward to the restored install.
+On a healthy server the same path makes a fresh, verified restore point first (RV-4): a restore from the list is an ordinary restore, only picked from a file already on disk, and its rollback has the same fallback.
+Emergency recovery — the start was refused and the current state could not be archived — goes on without one, by the owner's rule that a restore point which cannot be made never stops a repair: the marker carries `restorePoint: null`, nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
+The rollback's restore-point fallback is absent there: a rename back that fails is recorded as `failed` with the reason `recovery_incomplete`, the marker stays, and the next start resumes forward to the restored install.
+
+### Prior installs
+
+Every completed restore leaves what it moved aside in `backups/replaced-<timestamp>/`: a replace the whole install, a merge its database and the items the merge brought.
+`prior-installs.ts` lists these folders for the Data section with their date, their size in bytes and whether they may be removed, and removes one on request (RV-15): only a copy that a recorded applied outcome names as its moved-aside install, whose path resolves inside `backups/` and is not a link.
+The facts are read again right before the removal, so a restore staged between the list and the request makes it refuse.
+Refusals are named — an invalid name, a folder that is not there, an unsafe path, a copy a pending restore still needs — and a live or unreadable pending marker protects every copy.
+Nothing is removed automatically: the user frees the space by hand.
 
 ### Storage usage and trace cleanup
 
@@ -1109,6 +1133,8 @@ The re-downloadable model caches are listed apart (`excludedCaches`, through `us
 The trace cleanup (`trace-cleanup.ts`) is explicit and never automatic, and deletes traces only — never a chat, a message or a branch.
 The preview is a dry run: `traceCount`, `estimatedFreeableBytes` (compressed bytes freed now) and `deferredChunkBytes` (chunk space held back while the trace-storage v2 pass repairs legacy references).
 The real run captures the affected ids first, measures them with the same call the preview makes, deletes the trace rows, reclaims their chunks (`reclaimChunksForTraces`) and then runs an explicit `VACUUM` (`vacuumDatabase`, `packages/db/src/trace-storage-vacuum.ts`); an empty scope runs nothing at all.
+The confirmation is bound to the preview (RV-14): the preview answers a `previewToken` over the traced set it showed, the confirm carries it back, and a set that changed in between is refused with `409` `preview_stale` — a trace saved between the preview and the confirmation is never deleted unseen.
+The outcome says separately whether the space was actually reclaimed — vacuumed, or still occupied because compaction failed — and never reports freed space that is still held.
 
 ---
 

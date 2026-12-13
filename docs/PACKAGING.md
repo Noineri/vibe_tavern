@@ -124,13 +124,16 @@ All paths can be overridden via environment variables:
 
 ## Mobile/LAN Access in Standalone Builds
 
-By default the standalone app listens on `127.0.0.1`, which is only reachable from the same machine. To use **Mobile Access** from another device on the LAN or through Tailscale/VPN, run the server on a reachable host, for example:
+By default the standalone app listens on `0.0.0.0` with the Mobile Access token as its guard: a phone on the LAN or over Tailscale/VPN can reach it, and a loopback connection needs no token.
+To keep it reachable from the same machine only, set the host to loopback before starting:
 
 ```powershell
-$env:VIBE_TAVERN_HOST = "0.0.0.0"
+$env:VIBE_TAVERN_HOST = "127.0.0.1"
 $env:VIBE_TAVERN_PORT = "8787"
 .\vibe-tavern.exe
 ```
+
+`VIBE_TAVERN_HOST` and `VIBE_TAVERN_PORT` (default `8787`) are read once, at start.
 
 Then open **Mobile Access** in the web UI and scan/copy one of the generated `http(s)://IP:PORT/#token=...` URLs.
 

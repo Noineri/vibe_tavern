@@ -1834,8 +1834,9 @@ How the archive, the restore swap at the next start and the merge work is in [Ba
 Routes: `services/api/src/api/routes/backup.ts` and `services/api/src/api/routes/storage.ts`; the wire shapes are declared once in `services/api/src/api/contract/backup-api.ts` and `services/api/src/api/contract/storage-api.ts`, the request schemas (`backupCreateRequestSchema`, `backupRestoreRequestSchema`, `storageTraceCleanupScopeSchema`, …) in `packages/api-contracts/src/schemas/backup-schema.ts` and `packages/api-contracts/src/schemas/storage-schema.ts`.
 Every response carries `Cache-Control: no-store` — an archive can hold API keys, so a browser cache is no place for it.
 Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
-These are ordinary authenticated routes of the real app; only the two archive actions (`POST /api/backup/archives/restore`, `DELETE /api/backup/archives/:name`) are restricted to a direct local request.
+These are ordinary authenticated routes of the real app: every authorized device gets the same answers on all of them, and none carries a direct-local gate (RV-0); `services/api/test/backup-storage-access.test.ts` pins each route for the app's own device and for a token-bearing remote device (RV-17a).
 A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — the app closes and does not relaunch, and the swap happens at the next start.
+While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6).
 A refused staging never exits: the server keeps serving so another archive can be picked.
 The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
 
@@ -1926,7 +1927,7 @@ Stages a restore of a validated upload; nothing live is written — the restore 
 
 **Response:** `200 { restartRequired: true }` — then the process stops serving and exits; the client shows a non-dismissable restart notice.
 
-**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging at a time, whichever stager runs); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied; nothing was staged).
+**Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging at a time, whichever stager runs) and `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied; nothing was staged).
 
 ### `GET /api/backup/restore/status`
 
@@ -1951,10 +1952,13 @@ The recorded outcome of the last swap — what the start-up hook wrote to `backu
 
 - `status` — `"applied"`, `"rolled-back"` or `"failed"`.
 - `mode` — `"replace"` or `"merge"`; `null` when the outcome was recorded before the marker's mode could be read.
-- `restorePoint` — the restore point's file name in `backups/`; `null` for a restore staged from the archives list (no restore point is written there).
+- `restorePoint` — the restore point's file name in `backups/`; `null` for an emergency staging whose current state could not be archived — a restore staged on a healthy server from the archives list has one too (RV-4).
 - `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, or a marker refusal such as `corrupt_marker` / `unsupported_marker_version`).
 - `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved.
 - `appliedCount` — how many items were swapped into place; files moved aside are not counted.
+- `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons the staged result may differ from the preview; the Data section renders its count lines from it.
+- `libraryChangedAfterCopy` — `true` when a write overtook the staging's snapshot (RV-6); the outcome notice says the result may differ from the preview.
+- A start that set a damaged marker aside (RV-3b) answers the same `failed` shape with the marker's refusal code, its `detail` naming the set-aside file, and `mode` and `nonce` `null` — the marker could not be read.
 
 ### `GET /api/backup/archives`
 
@@ -1966,28 +1970,46 @@ An ordinary authenticated read — a phone sees the list too.
 ### `POST /api/backup/archives/restore`
 
 Stages one archive from that list for the restore swap at the NEXT start — the recovery screen's staging (`stageRecoveryRestore`), reused on the real app.
-Guard: a direct local request only — staging a restore ends the process, so only the machine the server runs on may trigger it; the 403 is answered before the body is read.
-A remote viewer — a phone with a valid mobile token included — gets the 403.
+Any authorized device may call it, like every route of this section (RV-0): staging a restore ends the process, and the confirm's warning says Vibe Tavern must be started again on the device it runs on.
 
 **Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (the recovery screen's request shape: non-empty, ≤ 255 characters, strict).
 
-**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point — no restore-point archive is written on this path; what keeps the data safe is the swap's own rule that nothing is deleted (every current item moves into `backups/replaced-<timestamp>/`).
+**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"`.
+On a healthy server a fresh, verified restore point of the current state is written first (RV-4); it is skipped only when it cannot be made, and then the marker carries `restorePoint: null` — what keeps the data safe is the swap's own rule that nothing is deleted (every current item moves into `backups/replaced-<timestamp>/`).
 A `db-only` archive (an automatic backup) swaps the database alone.
 Only then does the process schedule its exit, after the same 1.5 s grace as the upload flow's restore.
 
 **Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, `null` for a legacy zip.
 
-**Non-2xx:** `403` for a non-local peer (`{ error: { kind: "Forbidden", message } }`, no `details`); `400` (a body that is not JSON or fails the schema; `invalid_archive_name` — a schema-valid name that is not a plain `.vtbackup` file name); `404` `archive_not_found`; `409` `staging_in_progress`; `422` (the validator's named refusals, as for validate); a staging failure outside those named refusals (the disk filled, a refused permission, a held file) answers `500`.
+**Non-2xx:** `400` (a body that is not JSON or fails the schema; `invalid_archive_name` — a schema-valid name that is not a plain `.vtbackup` file name); `404` `archive_not_found`; `409` `staging_in_progress` or `restore_already_staged`; `422` (the validator's named refusals, as for validate); a staging failure outside those named refusals (the disk filled, a refused permission, a held file) answers `500`.
 
 ### `DELETE /api/backup/archives/:name`
 
 Deletes one archive from that list.
-Guard: the same direct-local gate as the restore — deleting removes a file of the install.
+Any authorized device may call it (RV-0); deleting removes a file of the install.
 The name reaches the staging layer's own gate, which refuses anything that is not a plain `.vtbackup` file name before any path is built.
 
 **Response:** `{ deleted: true }`.
 
-**Non-2xx:** `403` for a non-local peer; `400` `invalid_archive_name`; `404` `archive_not_found`.
+**Non-2xx:** `400` `invalid_archive_name`; `404` `archive_not_found`.
+
+### `GET /api/backup/prior-installs`
+
+Lists the earlier installs completed restores left in `backups/replaced-<timestamp>/` (RV-15): every such folder with its name, when it was made, its size and whether it may be removed.
+An ordinary authenticated read — a phone sees the list too.
+
+**Response:** `{ priorInstalls: [{ name, replacedAt, bytes, removable, blockedReason }] }` — `name` is the folder's whole name; `replacedAt` the stamp it encodes, as ISO UTC; `bytes` its recursive size (links never followed).
+`removable` is `false` only while a pending restore is live (`blockedReason: "protected_by_pending_restore"` — every copy is spared then) or when the entry is a link or a plain file (`"unsafe_prior_install_path"`); otherwise `blockedReason` is `null`.
+
+### `DELETE /api/backup/prior-installs/:name`
+
+Removes one prior install by hand — nothing is ever removed automatically.
+The facts are read again right before the removal, so a restore staged between the list and this request makes it refuse.
+Any authorized device may call it.
+
+**Response:** `{ deleted: true }`.
+
+**Non-2xx:** `400` `invalid_prior_install_name` (anything but the whole `replaced-<timestamp>` pattern, before any path is built); `404` `prior_install_not_found`; `409` `protected_by_pending_restore`; `422` `unsafe_prior_install_path`.
 
 ### `GET /api/storage/usage`
 

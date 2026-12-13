@@ -887,3 +887,42 @@ A restore may also be staged over an unreadable current database: the schema com
 The classifier also names SQLite's own full-disk message (`database or disk is full`, `SQLITE_FULL`) as `disk_full`.
 
 **Revisit trigger:** a second classification of a failure's cause anywhere; a fourth consumer of the machine-local predicate; a second place that must re-run a start.
+
+## AD-034: Backup Actions Answer Every Authorized Device, and a Safety Copy Never Blocks a Restore
+
+**Context:** A restore is prepared while the server runs and applied at the next start.
+Before the backup plan's ninth wave the two archive actions of the Data section borrowed recovery mode's machine-local predicate (AD-033), a second staging overwrote the first one's marker, and a restore from the archives list wrote no restore point at all.
+A phone with a valid token was refused after it had passed the token, and a disk too full for a safety copy could stop a repair before it began.
+
+**Options considered:**
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Keep the machine-local gate | Only the server's own device stages or deletes | The token already decides who is authorized; the second predicate refused a device that had passed it |
+| Require the safety copy | No restore without a verified restore point | Protects the copy and loses the repair — the one moment the user needs it most |
+| **Answer every authorized device; make the copy when it can be made** | One boundary — the token; the restore point is tried, never required | The restore is confirmed from a device that will not see it finish; an emergency staging has no rollback fallback |
+
+**Decision:** The backup and storage routes carry no direct-local gate: every authorized device gets the same answers, and a restore confirmed from another device says on screen that Vibe Tavern must be started again on the device it runs on.
+A restore point is made and verified whenever the current state can be archived — on the archives list's path too — and one that cannot be made never stops the restore.
+A pending marker is never replaced: one staging runs at a time, and a second request waits for the exit.
+Earlier installs are removed by hand only — nothing frees their space automatically.
+
+Owner decisions (2026-12-12, recorded in `DATA_BACKUP_RESTORE_PLAN.md` in the plan repo — her words are there verbatim).
+
+**Rationale:**
+- The token is the boundary: `createMobileAuthMiddleware` (`services/api/src/domain/mobile-access/mobile-auth.ts`) already decides who is authorized, and `services/api/test/backup-storage-access.test.ts` pins each of the fifteen backup and storage routes for the app's own device and for a token-bearing remote device.
+- The restore point exists to lose nothing; refusing the restore when it cannot be written protected the copy and lost the repair.
+  The swap's own rule holds without it — nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
+- One staging at a time under one hold (`services/api/src/domain/backup/restore-hold.ts`): an overtaken marker would swap in a result nobody had confirmed, so a second staging is a named `409` and data-changing requests are refused with a named `503` while a completed staging awaits the exit.
+- Space comes back by hand: `services/api/src/domain/backup/prior-installs.ts` lists the earlier installs with their size and removes one on request, reading the facts again right before the removal.
+
+**Trade-off:**
+- A restore confirmed from another device is finished by a start the confirming device does not see; the outcome is shown in Data after the restart instead.
+- An emergency staging without a restore point has no rollback fallback: a rename back that fails is recorded `recovery_incomplete`, and the next start resumes forward.
+- Removing a prior install cannot be undone; the confirmation says so.
+
+**Update (the ninth wave's `RV-3b` — the supervisor's reading of the owner's rule, offered to her for her veto, not an owner decision):** a pending marker the start cannot act on no longer keeps the user out of an install where the disk proves no swap began — the damaged file is set aside and the start is an ordinary one (`services/api/src/server/pending-restore-damaged-marker.ts`).
+
+**Evidence:** the access table named above, the pending-restore suite `services/api/test/pending-restore.test.ts`, the staging, hold and prior-install tests beside them, and the plan repo's `DATA_BACKUP_RESTORE_PLAN.md` execution log with the live probes on disposable installs.
+
+**Revisit trigger:** a backup route that must answer differently per device; a second path that writes the pending marker; a sweep that may remove a prior install by itself.

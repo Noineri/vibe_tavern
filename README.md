@@ -325,15 +325,19 @@ To move an install to another machine, or to keep a copy before a risky change, 
 **Settings → Data → Create a backup** saves one `.vtbackup` file with the whole install: characters, chats, personas, lorebooks, scripts, presets, and media.
 API keys and prompt traces stay out of the file unless you tick them.
 A file with API keys holds them in plain text — keep it somewhere safe.
+What never travels: this device's provider logins and its mobile access token, the logs, and the model caches the app can download again.
 
 **Settings → Data → Restore** brings a `.vtbackup` file (or a zip of an old data folder) back, in one of two ways:
 
 - **Replace** — the install returns to the state of the backup; what you did after it is not deleted, it moves into the `backups` folder inside the data folder.
+  **Settings → Data** shows how much space those earlier installs take and lets you remove the ones you no longer need.
 - **Merge** — everything that exists only in the backup is added, identical items stay as they are, and for the items that exist on both sides and differ you make one choice for all: keep the current one, take the backup's, or keep both.
 
 A restore is prepared while the app runs and applied at the next start, so the app closes by itself once you confirm it.
 The app also saves a copy of the database on its own — once a day at start, with API keys and without pictures and prompt traces — and keeps the last few; that list, the amount of space the install takes, and a cleanup for prompt traces are all on the same **Settings → Data** page.
 Nothing is cleaned up automatically.
+If a start has to be refused — a restore could not be completed or undone — Vibe Tavern opens a recovery screen instead, which offers the backups already in the `backups` folder.
+The restore you prepared and its result are shown on the same **Settings → Data** page after the restart.
 
 ---
 
