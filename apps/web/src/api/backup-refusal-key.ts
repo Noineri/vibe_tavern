@@ -14,7 +14,10 @@
  * to the fallback like any unknown refusal. Since RV-12 every refusal of the
  * ninth wave has a sentence of its own (see {@link backupRefusalKey});
  * anything this build still does not know falls back to the generic
- * technical-error sentence.
+ * technical-error sentence. RV-13 adds the two client-synthesized codes the
+ * upload flow answers with when NO server answer carried the failure — the
+ * bounded retries' exhausted connection and the picked file that could not
+ * be read — both retryable states with a sentence of their own.
  *
  * Pure and DOM-free on purpose — the mapping is pinned by its own module
  * test (`backup-refusal-key.test.ts`), one case per table row. The keys are
@@ -84,6 +87,11 @@ const CODE_KEYS = {
   storage: "settings_data_restore_fail_storage",
   /** BR-8: the merge engine refused — nothing live was written. */
   merge: "settings_data_restore_fail_merge",
+  /** RV-13: the connection died inside the upload's bounded retries — no
+   *  attempt was answered (client-synthesized code, see `backup-api.ts`). */
+  connectionLost: "settings_data_restore_fail_connection",
+  /** RV-13: the picked file could not be read (client-synthesized code). */
+  fileRead: "settings_data_restore_fail_read",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -118,6 +126,8 @@ export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
     if (refusal.code === "protected_by_pending_restore") return CODE_KEYS.protectedArchive;
     if (refusal.code === "storage_failure") return CODE_KEYS.storage;
     if (refusal.code === "merge_apply_failed") return CODE_KEYS.merge;
+    if (refusal.code === "upload_connection_lost") return CODE_KEYS.connectionLost;
+    if (refusal.code === "upload_file_read_failed") return CODE_KEYS.fileRead;
   }
   return FALLBACK_KEY;
 }

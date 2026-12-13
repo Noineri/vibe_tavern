@@ -15,7 +15,13 @@
  *   draw, with the stable `error.details.reason` code the i18n mapping keys
  *   on. The chunked upload resumes a 409 `offset_mismatch` from the
  *   `currentSize` the conflict carries (the BR-4 wire contract) — a retry of
- *   already-staged bytes is the normal recovery path, not an error.
+ *   already-staged bytes is the normal recovery path, not an error, and the
+ *   server's staged size naming exactly this chunk's end (RV-13: the reply
+ *   was lost, not the bytes) ADVANCES the upload to it without re-sending
+ *   or re-hashing. A failing file read and the exhausted bounded retries
+ *   answer `refused` with client-synthesized codes (the
+ *   `invalid_archive_name` precedent) the i18n mapping words — never a
+ *   throw escaping the result union, never the answer-less nulls.
  * - The REPORT surfaces (usage, cleanup preview/run) throw on failure like
  *   the diagnostics client — the section draws one failed line and the user
  *   retries by reopening.
@@ -155,15 +161,33 @@ export type BackupUploadOutcome =
 const UPLOAD_ATTEMPTS_PER_CHUNK = 3;
 
 /**
+ * Client-synthesized refusal codes (the `invalid_archive_name` precedent at
+ * the archive seam): no server answer carried them — the client names the
+ * failure it saw so the i18n mapping (`backup-refusal-key.ts`, whose table
+ * matches these literals) can word a retryable sentence. RV-13: a lost
+ * connection after the bounded retries, and a picked file that could not be
+ * read.
+ */
+const CONNECTION_LOST_CODE = "upload_connection_lost";
+const FILE_READ_FAILED_CODE = "upload_file_read_failed";
+
+/**
  * Start → slices → complete for one restore archive: each chunk POSTs raw
  * bytes with `?index=&offset=` metadata, and the WHOLE-file SHA-256 grows
  * incrementally while slicing (a hasher snapshot per chunk boundary makes a
  * 409 resume rewind the hash to the server's exact staged position). A 409
- * `offset_mismatch` rewinds to the `currentSize` the conflict carries and
- * continues — the BR-4 resume contract. Network failures and 5xx retry the
- * chunk a bounded number of times; any other refusal surfaces as `refused`
- * with its facts (the i18n mapping's key material). Progress rides
- * `onProgress` (uploaded / total bytes) and `signal` aborts the wait.
+ * `offset_mismatch` is read against the `currentSize` the conflict carries
+ * — the BR-4 resume contract: a size BELOW a known boundary rewinds the
+ * offset AND the hash to it and re-slices from there; a size naming exactly
+ * this chunk's end means the append landed and only the acknowledgement was
+ * lost (RV-13) — the upload advances to it with the already-updated hasher,
+ * appending nothing twice and hashing nothing twice, the last chunk
+ * included, so the loop falls straight into the complete. Network failures
+ * and 5xx retry the chunk a bounded number of times; exhausted retries and
+ * a failing file read answer `refused` with their own retryable codes; any
+ * other refusal surfaces as `refused` with its facts (the i18n mapping's
+ * key material). Progress rides `onProgress` (uploaded / total bytes) and
+ * `signal` aborts the wait.
  */
 export async function uploadRestoreArchive(
   file: File,
@@ -176,7 +200,9 @@ export async function uploadRestoreArchive(
   try {
     startResponse = await apiFetch("/api/backup/upload", { method: "POST", signal });
   } catch {
-    return signal?.aborted ? { kind: "aborted" } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+    return signal?.aborted
+      ? { kind: "aborted" }
+      : { kind: "refused", facts: { status: null, code: CONNECTION_LOST_CODE, message: null, detail: null } };
   }
   if (!startResponse.ok) return { kind: "refused", facts: await refusalFacts(startResponse) };
   let startBody: unknown;
@@ -204,8 +230,16 @@ export async function uploadRestoreArchive(
 
   while (offset < file.size) {
     if (signal?.aborted) return { kind: "aborted" };
-    const slice = file.slice(offset, offset + RESTORE_UPLOAD_CHUNK_BYTES);
-    const bytes = new Uint8Array(await slice.arrayBuffer());
+    // RV-13: a read that fails (the file vanished, the volume refused) is a
+    // terminal the interface can word and the user can retry — never a
+    // throw escaping the result union.
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      const slice = file.slice(offset, offset + RESTORE_UPLOAD_CHUNK_BYTES);
+      bytes = new Uint8Array(await slice.arrayBuffer());
+    } catch {
+      return { kind: "refused", facts: { status: null, code: FILE_READ_FAILED_CODE, message: null, detail: null } };
+    }
     if (bytes.byteLength === 0) break; // The file shrank under the pick — complete what is staged.
     boundaries.length = index; // A rewind invalidated every later snapshot.
     boundaries.push({ offset, hash: hasher.clone() });
@@ -236,6 +270,17 @@ export async function uploadRestoreArchive(
       if (response.status === 409 && facts.code === "offset_mismatch") {
         const currentSize = details?.["currentSize"];
         const rewindTo = typeof currentSize === "number" && Number.isFinite(currentSize) ? currentSize : null;
+        // RV-13: the server's staged size naming exactly THIS chunk's end
+        // means the append landed and only the acknowledgement was lost.
+        // The working hasher already absorbed the chunk (update precedes the
+        // send), so the delivered tail below advances offset/index without
+        // re-sending the bytes (nothing appended twice) and without
+        // re-reading or re-hashing them — the last chunk included, so the
+        // loop falls straight into the complete.
+        if (rewindTo !== null && rewindTo === offset + bytes.byteLength) {
+          delivered = true;
+          break;
+        }
         const rewind = rewindTo === null ? -1 : boundaries.findIndex((boundary) => boundary.offset === rewindTo);
         if (rewindTo !== null && rewind >= 0) {
           hasher = boundaries[rewind].hash; // The snapshot IS the state at that offset.
@@ -252,9 +297,11 @@ export async function uploadRestoreArchive(
     }
     if (resumed) continue; // The outer loop re-slices from the restored position.
     if (!delivered) {
+      // RV-13: every bounded attempt went unanswered — the retryable
+      // connection-lost terminal, never the answer-less nulls.
       return signal?.aborted
         ? { kind: "aborted" }
-        : { kind: "refused", facts: { status: null, code: null, message: null, detail: null } };
+        : { kind: "refused", facts: { status: null, code: CONNECTION_LOST_CODE, message: null, detail: null } };
     }
     offset += bytes.byteLength;
     index += 1;
@@ -271,7 +318,9 @@ export async function uploadRestoreArchive(
       signal,
     });
   } catch {
-    return signal?.aborted ? { kind: "aborted" } : { kind: "refused", facts: REFUSED_NO_ANSWER };
+    return signal?.aborted
+      ? { kind: "aborted" }
+      : { kind: "refused", facts: { status: null, code: CONNECTION_LOST_CODE, message: null, detail: null } };
   }
   if (!completeResponse.ok) return { kind: "refused", facts: await refusalFacts(completeResponse) };
   return { kind: "uploaded", uploadId };

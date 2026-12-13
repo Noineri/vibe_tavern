@@ -17,14 +17,20 @@
  * nothing to resolve), the chosen one otherwise; a replace sends none. A
  * refusal draws ONE mapped sentence (`backup-refusal-key.ts`) with the
  * server's technical line under it — the recovery dialog's failed-state
- * idiom.
+ * idiom. RV-13 makes the transfer's terminal states predictable: a lost
+ * connection after the bounded retries and an unreadable file each draw
+ * their own retryable sentence (the pick button beside it is the retry), a
+ * newer pick supersedes an older operation (its transport is cancelled and
+ * every later settlement of it is discarded — a stale answer never replaces
+ * the current operation's state), and the confirm's staging request arms the
+ * section's leave guard through `onStagingChange` until the operation ends.
  *
  * Segmented controls carry `wrap mobileFill mobileSelect` (the scope/depth
  * idiom): Russian runs 20–30% longer than EN, so nothing here has a fixed
  * width. The confirm is the destructive canon (DestructiveConfirmModal) — a
  * replace restore REPLACES the data, exactly the recovery dialog's reasoning.
  */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as RadioGroup from "@radix-ui/react-radio-group";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
@@ -98,26 +104,59 @@ function hasConflicts(preview: BackupValidateWireResponse): boolean {
   return false;
 }
 
-export function RestoreBackupBlock({ onStaged }: { onStaged: () => void }) {
+export function RestoreBackupBlock({ onStaged, onStagingChange }: {
+  onStaged: () => void;
+  /** RV-13: armed while this block's staging request is in flight — the
+   *  section's leave guard holds departure until the operation ends. */
+  onStagingChange: (active: boolean) => void;
+}) {
   const { t } = useT();
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbort = useRef<AbortController | null>(null);
+  /** The running operation's token (RV-13): every async flow captures it at
+   *  its start and discards its own settlements once a newer operation has
+   *  superseded it — a stale answer never replaces the current operation's
+   *  state. */
+  const operationSeq = useRef(0);
+  /** Whether this block's staging hold is still armed: the staged path
+   *  leaves it armed (the section's restart notice holds the guard) and the
+   *  unmount release below retires it; the refused/aborted paths release it
+   *  explicitly. The flag keeps the release idempotent. */
+  const stagingHoldArmed = useRef(false);
+
+  // The unmount release: a hold left armed by the staged path (the section
+  // swapped this block for the restart notice) is retired here.
+  useEffect(() => {
+    return () => {
+      if (stagingHoldArmed.current) {
+        stagingHoldArmed.current = false;
+        onStagingChange(false);
+      }
+    };
+  }, [onStagingChange]);
 
   const onPick = async (picked: FileList | null): Promise<void> => {
     const file = picked?.[0];
     if (!file) return;
+    const op = ++operationSeq.current;
+    // A newer pick supersedes an older operation still in flight: cancel
+    // its transport (its staged bytes die in the server's documented
+    // start-up sweep) and discard every later settlement of it below.
+    uploadAbort.current?.abort();
     const abort = new AbortController();
     uploadAbort.current = abort;
     setPhase({ kind: "uploading", uploadedBytes: 0, totalBytes: file.size });
     const uploaded = await uploadRestoreArchive(file, {
       signal: abort.signal,
       onProgress: ({ uploadedBytes, totalBytes }) => {
+        if (op !== operationSeq.current) return;
         setPhase((current) =>
           current.kind === "uploading" ? { kind: "uploading", uploadedBytes, totalBytes } : current,
         );
       },
     });
+    if (op !== operationSeq.current) return;
     if (uploaded.kind === "aborted") {
       setPhase({ kind: "idle" });
       return;
@@ -128,6 +167,7 @@ export function RestoreBackupBlock({ onStaged }: { onStaged: () => void }) {
     }
     setPhase({ kind: "validating" });
     const validated = await validateBackupUpload(uploaded.uploadId, abort.signal);
+    if (op !== operationSeq.current) return;
     if (validated.kind === "aborted") {
       setPhase({ kind: "idle" });
       return;
@@ -150,7 +190,10 @@ export function RestoreBackupBlock({ onStaged }: { onStaged: () => void }) {
   const onConfirm = async (): Promise<void> => {
     if (phase.kind !== "preview") return;
     const { uploadId, mode, conflictPolicy } = phase;
+    const op = ++operationSeq.current;
     setPhase({ kind: "staging" });
+    stagingHoldArmed.current = true;
+    onStagingChange(true);
     const staged = await restoreBackupUpload({
       uploadId,
       mode,
@@ -161,10 +204,16 @@ export function RestoreBackupBlock({ onStaged }: { onStaged: () => void }) {
       // a policy `missing_conflict_policy`). A replace sends none.
       conflictPolicy: mode === "merge" ? conflictPolicy : undefined,
     });
+    if (op !== operationSeq.current) return;
     if (staged.kind === "staged") {
+      // The hold stays armed: the restart notice holds the guard, and the
+      // unmount release (this block leaves with the section's swap) retires
+      // the hold's count.
       onStaged();
       return;
     }
+    stagingHoldArmed.current = false;
+    onStagingChange(false);
     if (staged.kind === "aborted") {
       setPhase({ kind: "idle" });
       return;

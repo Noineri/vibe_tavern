@@ -199,10 +199,30 @@ let healthCalls = 0;
 /** The bodies the section actually PUT on the wire — the router records them. */
 let backupBodies: unknown[] = [];
 let restoreBodies: unknown[] = [];
-/** When set, the next chunk POST parks until the test releases it — the mid-upload frame the progress assertions read. */
+/** When set, the next chunk POST parks until the test releases it — the mid-upload frame the progress assertions read. A parked chunk is an in-flight request: a cancel tears it down, so the park rejects on the abort signal like a real transport would (RV-13's stale-operation pin rides that teardown). */
 let parkNextChunk = false;
 let releaseChunk: (() => void) | null = null;
+/** When set, every chunk POST rejects like a dead connection — the exhausted-retries pin (RV-13). */
+let chunkFailure: "network" | null = null;
+/** The upload starts hand out sequential ids (upload-1, upload-2, …) — the stale-operation pin reads the second upload's requests. */
+let uploadCounter = 0;
+/** When set, the next upload-path staging POST parks until the test releases it — the in-flight staging frame the leave-guard assertions read (RV-13). */
+let parkNextRestore = false;
+let releaseRestore: (() => void) | null = null;
+/** When set, the upload-path staging POST answers a 409 refusal instead of staging — the guard's release-on-failure pin (RV-13). */
+let restoreRefusal: "busy" | null = null;
+/** The archives-list restore's park and refusal — the same two frames on the list path (RV-13). */
+let parkNextArchiveRestore = false;
+let releaseArchiveRestore: (() => void) | null = null;
+let archiveRestoreRefusal: "busy" | null = null;
 let restoreStagedAnswer: Record<string, unknown> = { restartRequired: true, name: "auto-2026-12-01T00-00-00-000Z.vtbackup", kind: "db-only", createdAt: null };
+
+function stagingBusyRefusal(): Response {
+  return Response.json(
+    { error: { message: "A completed staging is holding the process for its exit grace.", details: { reason: "staging_in_progress" } } },
+    { status: 409 },
+  );
+}
 
 function reply(payload: unknown): Response {
   return Response.json(payload);
@@ -315,6 +335,14 @@ beforeEach(() => {
   restoreBodies = [];
   parkNextChunk = false;
   releaseChunk = null;
+  chunkFailure = null;
+  uploadCounter = 0;
+  parkNextRestore = false;
+  releaseRestore = null;
+  restoreRefusal = null;
+  parkNextArchiveRestore = false;
+  releaseArchiveRestore = null;
+  archiveRestoreRefusal = null;
   restoreStagedAnswer = { restartRequired: true, name: ARCHIVES[0]?.name, kind: "db-only", createdAt: null };
   globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -332,23 +360,52 @@ beforeEach(() => {
         headers: { "Content-Type": "application/zip", "Content-Disposition": 'attachment; filename="vibe-tavern-1.vtbackup"' },
       });
     }
-    if (method === "POST" && url === "/api/backup/upload") return reply({ uploadId: "upload-1" });
-    if (method === "POST" && url.includes("/api/backup/upload/upload-1/chunk")) {
+    if (method === "POST" && url === "/api/backup/upload") {
+      uploadCounter += 1;
+      return reply({ uploadId: `upload-${uploadCounter}` });
+    }
+    if (method === "POST" && url.startsWith("/api/backup/upload/") && url.includes("/chunk")) {
+      if (chunkFailure === "network") throw new TypeError("the connection is down");
       if (parkNextChunk) {
         parkNextChunk = false;
-        await new Promise<void>((resolve) => { releaseChunk = resolve; });
+        const signal = init?.signal ?? null;
+        await new Promise<void>((resolve, reject) => {
+          // A parked chunk is an in-flight request: a cancel tears the
+          // request down — the abort rejects the park like a real transport.
+          const onAbort = (): void => reject(new DOMException("The upload was cancelled.", "AbortError"));
+          if (signal !== null) {
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          releaseChunk = resolve;
+        });
       }
       return reply({ stagedBytes: 1024 });
     }
-    if (method === "POST" && url.includes("/api/backup/upload/upload-1/complete")) {
-      return reply({ uploadId: "upload-1", size: 1024, sha256: "a".repeat(64) });
+    if (method === "POST" && url.startsWith("/api/backup/upload/") && url.endsWith("/complete")) {
+      return reply({ uploadId: "upload", size: 1024, sha256: "a".repeat(64) });
     }
     if (method === "POST" && url.includes("/api/backup/upload/validate")) return reply(validateAnswer);
     if (method === "POST" && url === "/api/backup/restore") {
       restoreBodies.push(init?.body);
+      if (parkNextRestore) {
+        parkNextRestore = false;
+        await new Promise<void>((resolve) => { releaseRestore = resolve; });
+      }
+      if (restoreRefusal === "busy") return stagingBusyRefusal();
       return reply({ restartRequired: true });
     }
-    if (method === "POST" && url === "/api/backup/archives/restore") return reply(restoreStagedAnswer);
+    if (method === "POST" && url === "/api/backup/archives/restore") {
+      if (parkNextArchiveRestore) {
+        parkNextArchiveRestore = false;
+        await new Promise<void>((resolve) => { releaseArchiveRestore = resolve; });
+      }
+      if (archiveRestoreRefusal === "busy") return stagingBusyRefusal();
+      return reply(restoreStagedAnswer);
+    }
     if (method === "GET" && url === "/api/backup/archives") return reply({ archives: archivesAnswer, directLocal: archivesDirectLocal });
     if (method === "GET" && url === "/api/backup/restore/status") return restoreStatusReply();
     if (method === "GET" && url === "/health") {
@@ -397,6 +454,24 @@ function cleanupSections() {
 /** The bytes of a small .vtbackup file for the pick → upload flow. */
 function pickedFile(): File {
   return new File([new Uint8Array(1024).fill(7)], "backup.vtbackup");
+}
+
+// RV-13's file-read repro at the UI's pick — the same double the API seam's
+// test carries (backup-api.test.ts); test doubles are per-file on purpose.
+class UnreadableBlob extends Blob {
+  override arrayBuffer(): Promise<ArrayBuffer> {
+    return Promise.reject(new Error("the read failed"));
+  }
+}
+
+class UnreadableFile extends File {
+  override slice(): Blob {
+    return new UnreadableBlob();
+  }
+}
+
+function unreadableFile(): File {
+  return new UnreadableFile([new Uint8Array(1024).fill(7)], "backup.vtbackup");
 }
 
 describe("registration", () => {
@@ -773,6 +848,158 @@ describe("restore flow", () => {
       fireEvent.click(view.getByRole("button", { name: "close" }));
       expect(useModalStore.getState().isSettingsOpen).toBe(true);
       expect(view.getByText("settings_data_restore_staged_body")).toBeTruthy();
+    } finally {
+      dispose();
+    }
+  });
+});
+
+// RV-13: the transfer's retryable terminal states. The exhausted retries and
+// the failing file read each draw their OWN sentence (never the generic
+// technical error) beside the pick button the retry rides; a stale answer
+// for a superseded operation never replaces the newer operation's state.
+describe("RV-13: the transfer's retryable terminal states", () => {
+  test("exhausted retries draw the connection sentence and leave the pick button for the retry", async () => {
+    chunkFailure = "network";
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    expect(await view.findByText("settings_data_restore_fail_connection")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_fail_generic")).toBeNull();
+    // The retryable state: the pick button is back beside the sentence.
+    expect(view.getByRole("button", { name: "settings_data_restore_pick" })).toBeTruthy();
+    // Exactly the bounded attempts, and no complete was ever requested.
+    const chunkPosts = requests.filter((entry) => entry.startsWith("POST /api/backup/upload/") && entry.includes("/chunk"));
+    expect(chunkPosts).toHaveLength(3);
+    expect(requests.some((entry) => entry.endsWith("/complete"))).toBe(false);
+  });
+
+  test("a file that cannot be read draws its own sentence and keeps the retry button", async () => {
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [unreadableFile()] } });
+    expect(await view.findByText("settings_data_restore_fail_read")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_fail_generic")).toBeNull();
+    expect(view.getByRole("button", { name: "settings_data_restore_pick" })).toBeTruthy();
+    // The first read failed before any byte went out — nothing further is
+    // sent, and the complete is never requested.
+    expect(requests.filter((entry) => entry.startsWith("POST /api/backup/upload/") && entry.includes("/chunk"))).toHaveLength(0);
+    expect(requests.some((entry) => entry.endsWith("/complete"))).toBe(false);
+  });
+
+  test("a stale answer for an older operation never replaces the newer operation's state", async () => {
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    parkNextChunk = true;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    expect(await view.findByText("settings_data_restore_uploading")).toBeTruthy();
+    // A second pick starts the newer operation while the older one is still
+    // parked mid-chunk — the older flow settles only afterwards, so every
+    // answer of it is stale.
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    expect(await view.findByText("settings_data_restore_preview_title_versioned")).toBeTruthy();
+    // The flow that ran to the preview is the SECOND upload's: one validate,
+    // upload-2's complete; the parked older upload sent neither.
+    expect(requests.filter((entry) => entry.includes("/api/backup/upload/validate"))).toHaveLength(1);
+    expect(requests.some((entry) => entry.includes("/api/backup/upload/upload-1/complete"))).toBe(false);
+    expect(requests.some((entry) => entry.includes("/api/backup/upload/upload-2/complete"))).toBe(true);
+    // The stale release: the older operation resumes and must be discarded
+    // wholesale — no validate of its own, no complete of its own, and the
+    // newer operation's preview stays on screen.
+    releaseChunk?.();
+    await act(async () => {
+      await drainMicrotasks();
+    });
+    expect(requests.filter((entry) => entry.includes("/api/backup/upload/validate"))).toHaveLength(1);
+    expect(requests.some((entry) => entry.includes("/api/backup/upload/upload-1/complete"))).toBe(false);
+    expect(view.getByText("settings_data_restore_preview_title_versioned")).toBeTruthy();
+  });
+});
+
+// RV-13: the leave guard holds departure through the staging request itself
+// — the upload path and the archives-list path — and releases when the
+// operation ends (a staging that stages hands the hold to the non-dismissable
+// restart notice; a refused one releases it back to the user).
+describe("RV-13: the leave guard during the staging request", () => {
+  test("the modal close is refused while the upload staging request is in flight, and after it stages", async () => {
+    const dispose = registerDataSettingsSection();
+    try {
+      useModalStore.getState().openSettings("data");
+      const view = render(<TooltipProvider><SettingsModal /></TooltipProvider>);
+      const confirm = await stageRestoreToConfirm(view);
+      parkNextRestore = true;
+      fireEvent.click(confirm);
+      // The staging request is in flight (the spinner phase).
+      expect(await view.findByText("recovery_staging")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "close" }));
+      expect(useModalStore.getState().isSettingsOpen).toBe(true);
+      releaseRestore?.();
+      expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+      // The staged notice's own non-dismissable law still holds.
+      fireEvent.click(view.getByRole("button", { name: "close" }));
+      expect(useModalStore.getState().isSettingsOpen).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
+
+  test("a refused upload staging releases the guard — the modal closes again", async () => {
+    const dispose = registerDataSettingsSection();
+    try {
+      useModalStore.getState().openSettings("data");
+      const view = render(<TooltipProvider><SettingsModal /></TooltipProvider>);
+      const confirm = await stageRestoreToConfirm(view);
+      restoreRefusal = "busy";
+      fireEvent.click(confirm);
+      expect(await view.findByText("recovery_restore_fail_busy")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "close" }));
+      expect(useModalStore.getState().isSettingsOpen).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  test("the archives-list restore holds departure during its staging request and after it stages", async () => {
+    archivesAnswer = ARCHIVES;
+    const dispose = registerDataSettingsSection();
+    try {
+      useModalStore.getState().openSettings("data");
+      const view = render(<TooltipProvider><SettingsModal /></TooltipProvider>);
+      const restoreButtons = await view.findAllByRole("button", { name: "recovery_restore_choose" });
+      parkNextArchiveRestore = true;
+      fireEvent.click(restoreButtons[0] as HTMLButtonElement);
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      expect(confirm.length).toBe(1);
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+      // The staging request is in flight (the row's busy spinner).
+      expect(await view.findByText("recovery_staging")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "close" }));
+      expect(useModalStore.getState().isSettingsOpen).toBe(true);
+      releaseArchiveRestore?.();
+      expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+    } finally {
+      dispose();
+    }
+  });
+
+  test("a refused archive restore releases the guard — the modal closes again", async () => {
+    archivesAnswer = ARCHIVES;
+    archiveRestoreRefusal = "busy";
+    const dispose = registerDataSettingsSection();
+    try {
+      useModalStore.getState().openSettings("data");
+      const view = render(<TooltipProvider><SettingsModal /></TooltipProvider>);
+      const restoreButtons = await view.findAllByRole("button", { name: "recovery_restore_choose" });
+      fireEvent.click(restoreButtons[0] as HTMLButtonElement);
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      expect(confirm.length).toBe(1);
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+      expect(await view.findByText("recovery_restore_fail_busy")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "close" }));
+      expect(useModalStore.getState().isSettingsOpen).toBe(false);
     } finally {
       dispose();
     }

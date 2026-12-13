@@ -8,7 +8,12 @@
  * `?index=&offset=`, the whole-file SHA-256 computed incrementally (the
  * complete body carries the SAME hex the server's CryptoHasher would), the
  * 409 `offset_mismatch` resume rewinding to the server's `currentSize` with
- * the hash staying exact, the bounded 5xx retry — plus the preview's refusal
+ * the hash staying exact, the bounded 5xx retry — plus (RV-13) the lost
+ * reply after a successful append advancing to the server's staged size
+ * without re-sending, re-reading or re-hashing, the bounded retries
+ * answering a retryable refusal of their own, a failing file read landing
+ * in the result union instead of a throw, and a cancel sending nothing
+ * further — plus the preview's refusal
  * facts (`error.details.reason`), the staged answers, the archives list's
  * shape guard (a hostile item is `refused`, never half-painted rows), the
  * local-only archive actions, the cleanup pair's query/body shapes, and the
@@ -17,7 +22,7 @@
  * reload.
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { RestorableArchive } from "@vibe-tavern/api";
 
@@ -258,7 +263,215 @@ describe("uploadRestoreArchive — the chunked upload", () => {
 		});
 		expect(outcome).toEqual({ kind: "aborted" });
 	});
+
+	// RV-13: a lost reply AFTER a successful append — the review's repro. The
+	// server's staged size is the truth: when the 409 names exactly this
+	// chunk's end, the append landed and only the answer was lost — the
+	// client advances to it without re-sending the bytes (nothing appended
+	// twice) and without re-reading or re-hashing them (the working hasher
+	// already absorbed the chunk), the last chunk included, so the loop falls
+	// straight into the complete with the whole-file digest intact.
+	it("recovers a lost acknowledgement after a successful append — the last chunk included — without re-reading or re-sending", async () => {
+		const CHUNK = backupApi.RESTORE_UPLOAD_CHUNK_BYTES;
+		const content = bytes(2 * CHUNK + 123);
+		const file = new File([content], "lost-ack.vtbackup");
+		const sliceSpy = spyOn(file, "slice");
+		// The simulated server: one staged buffer, appended by the route.
+		let stagedSize = 0;
+		const appended: number[] = [];
+		let chunkPosts = 0;
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url === "/api/backup/upload") {
+				record(url, method, null);
+				return jsonOk({ uploadId: "upload-la" });
+			}
+			if (method === "POST" && url.includes("/api/backup/upload/upload-la/chunk")) {
+				const offset = Number(new URL(url, "http://localhost").searchParams.get("offset"));
+				const body = new Uint8Array(await (init?.body as ArrayBuffer).slice(0));
+				chunkPosts += 1;
+				// Posts 2 and 4: the second and third chunks' first attempts —
+				// each append lands server-side, then the reply is lost.
+				if (chunkPosts === 2 || chunkPosts === 4) {
+					stagedSize += body.byteLength;
+					appended.push(body.byteLength);
+					throw new TypeError("connection lost after the append");
+				}
+				// Posts 3 and 5: the retry the real server answers — its staged
+				// size says the append landed; the client must advance to it.
+				if (chunkPosts === 3 || chunkPosts === 5) {
+					return errorBody(409, "offset_mismatch", { declaredOffset: offset, currentSize: stagedSize });
+				}
+				// Post 1: the first chunk, an ordinary delivery.
+				stagedSize += body.byteLength;
+				appended.push(body.byteLength);
+				return jsonOk({ stagedBytes: stagedSize });
+			}
+			if (method === "POST" && url.endsWith("/complete")) {
+				record(url, method, init?.body);
+				if (stagedSize !== content.length) throw new Error(`complete over a broken staging: ${stagedSize}`);
+				return jsonOk({ uploadId: "upload-la", size: stagedSize, sha256: shaHex(content) });
+			}
+			throw new Error(`unexpected ${method} ${url}`);
+		});
+		const outcome = await backupApi.uploadRestoreArchive(file);
+		expect(outcome).toEqual({ kind: "uploaded", uploadId: "upload-la" });
+		// Five posts: chunk 1 once; chunks 2 and 3 twice each (the lost reply,
+		// then the 409 that reveals the landed append). Nothing appended twice:
+		// every chunk's bytes reached the simulated buffer exactly once.
+		expect(chunkPosts).toBe(5);
+		expect(appended).toEqual([CHUNK, CHUNK, 123]);
+		expect(stagedSize).toBe(content.length);
+		// The digest still matches — no double hashing on the recovered path.
+		expect(calls[calls.length - 1]?.body).toBe(
+			JSON.stringify({ size: content.length, sha256: shaHex(content) }),
+		);
+		// The file was read once per chunk: three slices, advancing ranges —
+		// the recovered chunks' ranges were never sliced again. (The slice
+		// END argument overshoots on the short last chunk by construction —
+		// offset + CHUNK — the blob itself is size-capped, which the exact
+		// digest above already proves.)
+		expect(sliceSpy.mock.calls).toEqual([[0, CHUNK], [CHUNK, 2 * CHUNK], [2 * CHUNK, 3 * CHUNK]]);
+	}, 20_000);
+
+	// RV-13: the bounded retries end in a state the interface can word and
+	// the user can retry — no answer came from any attempt, and the code
+	// says so instead of the answer-less nulls that fell to the generic
+	// technical sentence.
+	it("bounds the retries on a lost connection, then answers a retryable refusal with its own code", async () => {
+		const content = bytes(128);
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url === "/api/backup/upload") {
+				record(url, method, null);
+				return jsonOk({ uploadId: "upload-conn" });
+			}
+			if (method === "POST" && url.includes("/chunk")) {
+				record(url, method, null);
+				throw new TypeError("the connection is down");
+			}
+			throw new Error(`unexpected ${method} ${url}`);
+		});
+		const outcome = await backupApi.uploadRestoreArchive(new File([content], "down.vtbackup"));
+		expect(outcome).toEqual({
+			kind: "refused",
+			facts: { status: null, code: "upload_connection_lost", message: null, detail: null },
+		});
+		// Exactly the bounded attempts, and no complete was ever requested.
+		expect(calls.filter((call) => call.url.includes("chunk"))).toHaveLength(3);
+		expect(calls.some((call) => call.url.endsWith("/complete"))).toBe(false);
+	});
+
+	it("bounds the retries on server failures too, then answers the same retryable refusal", async () => {
+		const content = bytes(128);
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url === "/api/backup/upload") {
+				record(url, method, null);
+				return jsonOk({ uploadId: "upload-5xx" });
+			}
+			if (method === "POST" && url.includes("/chunk")) {
+				record(url, method, null);
+				return new Response("no", { status: 503 });
+			}
+			throw new Error(`unexpected ${method} ${url}`);
+		});
+		const outcome = await backupApi.uploadRestoreArchive(new File([content], "5xx.vtbackup"));
+		expect(outcome).toEqual({
+			kind: "refused",
+			facts: { status: null, code: "upload_connection_lost", message: null, detail: null },
+		});
+		expect(calls.filter((call) => call.url.includes("chunk"))).toHaveLength(3);
+	});
+
+	// RV-13: the review's second repro — a failing file read must not escape
+	// the result union. It lands in a retryable refusal of its own, and
+	// nothing further is sent (the abandoned staging dies in the server's
+	// documented start-up sweep).
+	it("turns a failing file read into a retryable refusal instead of a throw, and sends nothing further", async () => {
+		const CHUNK = backupApi.RESTORE_UPLOAD_CHUNK_BYTES;
+		const content = bytes(2 * CHUNK);
+		const file = new HalfReadableFile([content], "gone.vtbackup");
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url === "/api/backup/upload") {
+				record(url, method, null);
+				return jsonOk({ uploadId: "upload-read" });
+			}
+			if (method === "POST" && url.includes("/chunk")) {
+				record(url, method, null);
+				return jsonOk({ stagedBytes: CHUNK });
+			}
+			if (method === "POST" && url.endsWith("/complete")) {
+				record(url, method, null);
+				return jsonOk({ uploadId: "upload-read", size: content.length, sha256: shaHex(content) });
+			}
+			throw new Error(`unexpected ${method} ${url}`);
+		});
+		const outcome = await backupApi.uploadRestoreArchive(file);
+		expect(outcome).toEqual({
+			kind: "refused",
+			facts: { status: null, code: "upload_file_read_failed", message: null, detail: null },
+		});
+		// The first chunk delivered; the second's read failed — the complete
+		// is never requested.
+		expect(calls.filter((call) => call.url.includes("chunk"))).toHaveLength(1);
+		expect(calls.some((call) => call.url.endsWith("/complete"))).toBe(false);
+	}, 20_000);
+
+	// RV-13: a cancel mid-stream is terminal — the in-flight chunk's failure
+	// is the abort, no retry of it goes out, and the complete is never asked.
+	it("sends nothing further after a cancel mid-stream", async () => {
+		const CHUNK = backupApi.RESTORE_UPLOAD_CHUNK_BYTES;
+		const content = bytes(2 * CHUNK);
+		const controller = new AbortController();
+		globalThis.fetch = mockFetch(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			if (method === "POST" && url === "/api/backup/upload") return jsonOk({ uploadId: "upload-abort" });
+			if (method === "POST" && url.includes("/chunk")) {
+				const offset = Number(new URL(url, "http://localhost").searchParams.get("offset"));
+				record(url, method, offset);
+				if (offset > 0) {
+					// The user's cancel lands the moment the second chunk goes out;
+					// the transport tears the request down.
+					controller.abort();
+					throw new DOMException("The request was aborted.", "AbortError");
+				}
+				return jsonOk({ stagedBytes: CHUNK });
+			}
+			throw new Error(`unexpected ${method} ${url}`);
+		});
+		const outcome = await backupApi.uploadRestoreArchive(new File([content], "x.vtbackup"), {
+			signal: controller.signal,
+		});
+		expect(outcome).toEqual({ kind: "aborted" });
+		const chunkOffsets = calls.filter((call) => call.url.includes("chunk")).map((call) => call.body);
+		expect(chunkOffsets).toEqual([0, CHUNK]);
+		expect(calls.some((call) => call.url.endsWith("/complete"))).toBe(false);
+	});
 });
+
+/** A blob whose read always fails — the review's file-read repro at the
+ *  read seam, without touching any real path. */
+class UnreadableBlob extends Blob {
+	override arrayBuffer(): Promise<ArrayBuffer> {
+		return Promise.reject(new Error("the read failed"));
+	}
+}
+
+/** A file whose FIRST slice reads fine and every later one fails — the
+ *  mid-upload read failure, the stronger terminal. */
+class HalfReadableFile extends File {
+	override slice(start?: number, end?: number): Blob {
+		if ((start ?? 0) > 0) return new UnreadableBlob();
+		return super.slice(start, end);
+	}
+}
 
 describe("validateBackupUpload / restoreBackupUpload", () => {
 	it("reads the preview and the refusal code", async () => {

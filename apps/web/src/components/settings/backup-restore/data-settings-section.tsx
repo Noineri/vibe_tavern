@@ -10,7 +10,11 @@
  * the leave guard: the modal cannot be closed while the staged restore waits
  * for the restart (the About update flow's non-dismissable law, the same
  * host guard; the server exits behind the answer, so there is nothing to go
- * back to). While that notice is up, the open page asks `/health` every
+ * back to). RV-13 extends the guard over the staging REQUEST itself: from
+ * either path's confirm to the operation's end the modal cannot close — the
+ * holds are counted, since the two paths can hold at once, and a hold left
+ * by a staged staging is retired by the block's unmount under the notice.
+ * While that notice is up, the open page asks `/health` every
  * second — the loading placeholder's own endpoint, interval and rules (RV-0)
  * plus the one distinction the placeholder can never have (RV-0b): the OLD
  * server answers ok through its whole exit grace, so a 200 counts only when
@@ -37,7 +41,7 @@
  * Nothing here is a store: the section's state is component state,
  * and every fetch goes through the API seam (`api/backup-api.ts`).
  */
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
 import type { BackupRestoreStatus, MergeAccounting, MergePreviewDriftReason } from "@vibe-tavern/api";
@@ -118,6 +122,10 @@ function outcomeCountParts(accounting: MergeAccounting): OutcomeCountPart[] {
 export function DataSettingsSection() {
   const { t } = useT();
   const [restoreStaged, setRestoreStaged] = useState(false);
+  // The live staging holds (RV-13): one per staging request in flight — a
+  // count, because the upload path and the archives-list path can hold at
+  // the same time, and one block's release must not retire the other's.
+  const [stagingHolds, setStagingHolds] = useState(0);
   // The recorded outcome of the last swap (the status route answers null
   // when none is written) — the notice the reload shows.
   const [restoreOutcome, setRestoreOutcome] = useState<BackupRestoreStatus>(null);
@@ -199,11 +207,21 @@ export function DataSettingsSection() {
     };
   }, [restoreStaged]);
 
+  // The staging hold's bookkeeping (RV-13): each block arms its own hold
+  // for its staging request and retires it when the operation ends (an
+  // armed hold left by a staged staging is retired by the block's unmount,
+  // when the notice swaps it out).
+  const handleStagingChange = useCallback((active: boolean) => {
+    setStagingHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
+  }, []);
+
   useSettingsSectionLeaveGuard((continueLeaving) => {
-    // The staged restore's restart notice: the server is exiting behind it —
-    // nothing to go back to. Close and section change both refuse, exactly
-    // like the About update flow's running/complete states.
-    if (restoreStaged) return;
+    // The staged restore's restart notice (the server is exiting behind it —
+    // nothing to go back to), AND the staging request itself (RV-13): a
+    // confirmed staging is in flight, so departure waits until the
+    // operation ends. Close and section change both refuse, exactly like
+    // the About update flow's running/complete states.
+    if (restoreStaged || stagingHolds > 0) return;
     continueLeaving();
   });
 
@@ -231,12 +249,13 @@ export function DataSettingsSection() {
         <BackupCreateBlock />
       </DataBlock>
       <DataBlock label={t("settings_data_restore_block")}>
-        <RestoreBackupBlock onStaged={() => setRestoreStaged(true)} />
+        <RestoreBackupBlock onStaged={() => setRestoreStaged(true)} onStagingChange={handleStagingChange} />
       </DataBlock>
       <DataBlock label={t("settings_data_archives_block")}>
         <BackupArchivesBlock
           onStaged={() => setRestoreStaged(true)}
           onArchivesChanged={() => setUsageReload((count) => count + 1)}
+          onStagingChange={handleStagingChange}
         />
       </DataBlock>
       <DataBlock label={t("settings_data_cleanup_block")}>

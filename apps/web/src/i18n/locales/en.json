@@ -273,6 +273,8 @@
   "settings_data_restore_fail_protected_archive": "A pending restore still needs this archive — let the restore finish or roll back first.",
   "settings_data_restore_fail_storage": "The disk returned an error during the operation. Try again.",
   "settings_data_restore_fail_merge": "The merge could not be completed — nothing was changed. Try again.",
+  "settings_data_restore_fail_connection": "The connection was interrupted during the upload — nothing was changed. Try again.",
+  "settings_data_restore_fail_read": "The file could not be read — it may have been moved or is in use. Try again.",
   "settings_data_archives_toggle": "Automatic backups",
   "settings_data_archives_toggle_hint": "Once a day at start Vibe Tavern saves a copy of the database alone — without pictures and without prompt traces.",
   "settings_data_archives_keep_label": "Keep the last",

@@ -12,7 +12,9 @@
  * could not be archived; every authorized device since RV-0; the list's
  * `directLocal` fact decides whether the confirm carries the restart
  * warning for a remote confirmation); both actions confirm through the
- * destructive canon.
+ * destructive canon. RV-13: the restore's staging request arms the section's
+ * leave guard through `onStagingChange` until the operation ends — the
+ * archive-list path guards departure exactly like the upload path.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
@@ -44,9 +46,12 @@ type Phase =
   | { readonly kind: "listFailed" }
   | { readonly kind: "actionFailed"; readonly facts: RefusalFacts };
 
-export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
+export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChange }: {
   onStaged: () => void;
   onArchivesChanged: () => void;
+  /** RV-13: armed while this block's staging request is in flight — the
+   *  section's leave guard holds departure until the operation ends. */
+  onStagingChange: (active: boolean) => void;
 }) {
   const { t } = useT();
   const uiSettings = useBootstrapStore((s) => s.data?.uiSettings ?? null);
@@ -59,6 +64,22 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
   const [pending, setPending] = useState<null | { readonly kind: "restore" | "delete"; readonly archive: RestorableArchive }>(null);
   const [busyName, setBusyName] = useState<string | null>(null);
   const loadSeq = useRef(0);
+  /** Whether this block's staging hold is still armed: the staged path
+   *  leaves it armed (the section's restart notice holds the guard) and the
+   *  unmount release below retires it; the refused path releases it
+   *  explicitly. The flag keeps the release idempotent. */
+  const stagingHoldArmed = useRef(false);
+
+  // The unmount release: a hold left armed by the staged path (the section
+  // swapped this block for the restart notice) is retired here.
+  useEffect(() => {
+    return () => {
+      if (stagingHoldArmed.current) {
+        stagingHoldArmed.current = false;
+        onStagingChange(false);
+      }
+    };
+  }, [onStagingChange]);
 
   const loadList = useCallback(async (): Promise<void> => {
     const seq = ++loadSeq.current;
@@ -94,9 +115,20 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged }: {
       setPhase({ kind: "actionFailed", facts: deleted.facts });
       return;
     }
+    // RV-13: the staging request arms the section's leave guard until the
+    // operation ends — the same hold the upload path arms.
+    stagingHoldArmed.current = true;
+    onStagingChange(true);
     const staged = await restoreBackupArchive(action.archive.name);
+    if (staged.kind !== "staged") {
+      stagingHoldArmed.current = false;
+      onStagingChange(false);
+    }
     setBusyName(null);
     if (staged.kind === "staged") {
+      // The hold stays armed: the restart notice holds the guard, and the
+      // unmount release (this block leaves with the section's swap) retires
+      // the hold's count.
       onStaged();
       return;
     }

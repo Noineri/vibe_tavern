@@ -64,6 +64,17 @@ describe("backupRefusalKey", () => {
 		expect(backupRefusalKey({ status: 422, code: "merge_apply_failed" })).toBe("settings_data_restore_fail_merge");
 	});
 
+	// RV-13: the two client-synthesized codes the upload flow answers with
+	// when no server answer carried the failure — the bounded retries'
+	// exhausted connection, and the picked file that could not be read.
+	test("a connection lost inside the bounded retries draws the connection sentence (RV-13)", () => {
+		expect(backupRefusalKey({ status: null, code: "upload_connection_lost" })).toBe("settings_data_restore_fail_connection");
+	});
+
+	test("an unreadable picked file draws the file-read sentence (RV-13)", () => {
+		expect(backupRefusalKey({ status: null, code: "upload_file_read_failed" })).toBe("settings_data_restore_fail_read");
+	});
+
 	test("no answer, no code, unknown codes — and a 403, whose local gate is gone (RV-0) — fall back", () => {
 		expect(backupRefusalKey({ status: null, code: null })).toBe("settings_data_restore_fail_generic");
 		expect(backupRefusalKey({ status: 500, code: null })).toBe("settings_data_restore_fail_generic");

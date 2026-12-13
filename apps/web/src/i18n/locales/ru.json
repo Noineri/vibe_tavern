@@ -295,6 +295,8 @@
   "settings_data_restore_fail_protected_archive": "Этот архив нужен подготовленному восстановлению — дайте восстановлению завершиться или откатиться.",
   "settings_data_restore_fail_storage": "Диск вернул ошибку во время операции. Попробуйте ещё раз.",
   "settings_data_restore_fail_merge": "Объединение не удалось выполнить — ничего не изменено. Попробуйте ещё раз.",
+  "settings_data_restore_fail_connection": "Соединение прервалось во время загрузки — ничего не изменено. Попробуйте ещё раз.",
+  "settings_data_restore_fail_read": "Файл не удалось прочитать — возможно, он был перемещён или занят. Попробуйте ещё раз.",
   "settings_data_archives_toggle": "Автоматические бэкапы",
   "settings_data_archives_toggle_hint": "Раз в сутки при запуске Vibe Tavern сохраняет копию одной базы данных — без картинок и без трассировок промптов.",
   "settings_data_archives_keep_label": "Хранить последних",
