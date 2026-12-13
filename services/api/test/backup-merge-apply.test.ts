@@ -402,18 +402,14 @@ describe("merge engine — take from backup", () => {
 			expect(scalar(merged, "SELECT active_prompt_preset_id FROM ui_settings WHERE id = 'ui-default'")).toBe(PRESET);
 			expect(scalar(merged, "SELECT ai_assistant_provider_id FROM ui_settings WHERE id = 'ui-default'")).toBe(PROFILE);
 			expect(scalar(merged, "SELECT COUNT(*) AS n FROM chat_generation_jobs WHERE id = 'job-1'")).toBe(0);
-			// No silent skip: each overwritten entity's ROOT row is one counted
-			// insert skip (the id was updated in place a moment ago — the
-			// module's own named exception); nothing else skips here.
+			// No silent skip — and no phantom skip either (RV-11, the
+			// supervisor's live check S-5): each overwritten entity's ROOT row
+			// arrived by its in-place UPDATE, so its expected insert refusal
+			// is not counted; the family rows of the replaced entities
+			// re-inserted cleanly after the scoped delete, so nothing else
+			// skips here either.
 			expect(result.skippedEntities).toEqual({});
-			expect(result.skippedRows).toEqual({
-				characters: 1,
-				chats: 1,
-				lorebooks: 1,
-				personas: 1,
-				prompt_presets: 1,
-				provider_profiles: 1,
-			});
+			expect(result.skippedRows).toEqual({});
 			expect(fkViolations(merged)).toEqual([]);
 		} finally {
 			merged.close();

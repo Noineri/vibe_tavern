@@ -21,6 +21,10 @@ export type { RecoveryRestoreResponse } from "./api/contract/recovery-api.js";
 // vanish from the web bundle — the barrel's value exports stay server-only).
 export type { BackupValidateWireResponse, BackupRestoreStatus } from "./api/contract/backup-api.js";
 export type { RestorableArchive, RestorableArchiveKind } from "./api/contract/backup-api.js";
+// RV-11: the merge accounting rides BackupRestoreStatus (`mergeAccounting`)
+// and the merge staging's answer — the ONE declaration, re-exported for the
+// client (type-only, like every wire shape above).
+export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/backup-api.js";
 export type { StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "./api/contract/storage-api.js";
 // Image-gen static capability table: lives in the DOMAIN leaf
 // (packages/domain/src/imagegen-capabilities.ts) — NOT re-exported from this

@@ -52,9 +52,11 @@
  *      (`writeRestorePoint` from restore-service.ts) — it is the rollback.
  *   6. retention — after the complete, verified write, as in replace.
  *   7. the marker, written LAST — `mode: "merge"`, the conflict choice, the
- *      media ops, and `staged: ["vibe-tavern.db"]` (the gate refuses a
- *      merge marker without a staged list; a fresh walk of the extraction
- *      would sweep the media of entities the merge never touched).
+ *      media ops, the merge's ONE accounting (RV-11: the counts and reasons
+ *      the applied outcome carries to the status route after the restart),
+ *      and `staged: ["vibe-tavern.db"]` (the gate refuses a merge marker
+ *      without a staged list; a fresh walk of the extraction would sweep
+ *      the media of entities the merge never touched).
  *
  * One staging at a time, whichever stager runs: the shared single-flight
  * (`runStagingExclusive`, through the ONE hold — restore-hold.ts) covers
@@ -95,6 +97,7 @@ import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CHARACTER_IDENTITY_FILE, IMAGE_EXTENSIONS, parseProfileMd, renameWithRetry, sanitizeDirectoryName, writeFileAtomic } from "@vibe-tavern/db";
 import { applyMergePolicies, type AssetFileFact } from "./backup-merge-apply.js";
+import { mergeAccountingCountsLine, mergeAccountingOf, MERGE_PREVIEW_DRIFT_REASONS, type MergeAccounting, type MergePreviewDriftReason } from "./merge-accounting.js";
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { SNAPSHOT_ARCHIVE_NAME } from "./backup-service.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
@@ -189,6 +192,10 @@ export interface StagedMergeRestore {
 	/** How many file-only content operations the marker carries (RV-10,
 	 *  diagnostics). */
 	readonly fileOpCount: number;
+	/** RV-11: the merge's ONE accounting — the same record the marker
+	 *  carries to the restart and the applied outcome carries to the
+	 *  status route. */
+	readonly mergeAccounting: MergeAccounting;
 }
 
 // ─── Small helpers ───────────────────────────────────────────────────────────
@@ -245,13 +252,9 @@ async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<st
 	return null;
 }
 
-/** Compact per-table counts for the log line — `none` when nothing skipped
- *  (the engine's skips are never silent; this keeps them visible in the one
- *  place the user's staging story is told). */
-function formatSkipCounts(counts: Readonly<Record<string, number>>): string {
-	const entries = Object.entries(counts).filter(([, count]) => count > 0);
-	return entries.length === 0 ? "none" : entries.map(([table, count]) => `${table}=${count}`).join(", ");
-}
+// The log line's compact per-table counts rendering (`none` when nothing
+// skipped) moved VERBATIM into merge-accounting.ts with the RV-11
+// accounting — the log line and the carried record render from ONE source.
 
 /**
  * Probe every legacy flat-asset id the backup's pointer columns carry, and
@@ -430,15 +433,17 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// copy — the merge runs again ONCE from a fresh copy of the current
 		// database, the staged DB and the media ops are replaced, and the
 		// restore point is retaken through the ONE retake mechanics. Never a
-		// refusal (the owner's rule).
+		// refusal (the owner's rule). RV-11: the fact is also the accounting's
+		// drift reason — a changed result is on the record, never silent.
 		const stampBeforeMarker = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+		const libraryChangedDuringStaging = !liveDbStampEquals(stampBaseline, stampBeforeMarker);
 		let planResult = first.planResult;
 		let mediaOps = firstOps.mediaOps;
 		let fileOps = firstOps.fileOps;
 		let restorePointName = firstRestorePointName;
 		let removedByRetentionAll = removedByRetention;
 		let libraryChangedAfterCopy = false;
-		if (!liveDbStampEquals(stampBaseline, stampBeforeMarker)) {
+		if (libraryChangedDuringStaging) {
 			input.log("[backup] the live database changed while the merge was being staged — the merge runs again from a fresh copy of the current database");
 			let retakenBuild: Awaited<ReturnType<typeof buildFreshMergeResult>> | null = null;
 			try {
@@ -499,6 +504,16 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// 7. The marker, written LAST — with the staged list the gate
 		// requires (the merged DB is the merge's ONLY staged item; the media
 		// ops and the file ops carry everything else the merge chose).
+		// RV-11: the merge's ONE accounting rides beside them — derived from
+		// THIS build's result (the retaken one when the retake ran), with the
+		// drift reasons for why it may differ from the confirmed preview.
+		// One accounting, three renderings: the marker carries it to the
+		// restart (the applied outcome copies it verbatim), the log line
+		// below renders its numbers, and the staging answer echoes it.
+		const previewDrift: MergePreviewDriftReason[] = [];
+		if (libraryChangedDuringStaging) previewDrift.push(MERGE_PREVIEW_DRIFT_REASONS.libraryChangedDuringStaging);
+		if (libraryChangedAfterCopy) previewDrift.push(MERGE_PREVIEW_DRIFT_REASONS.libraryChangedAfterCopy);
+		const mergeAccounting: MergeAccounting = mergeAccountingOf(planResult, input.conflictPolicy, previewDrift);
 		const nonce = crypto.randomUUID();
 		const marker: PendingRestoreMarker = {
 			markerVersion: 1,
@@ -512,6 +527,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			rootPrefix: validated.rootPrefix,
 			restorePoint: restorePointName,
 			...(libraryChangedAfterCopy ? { libraryChangedAfterCopy: true as const } : {}),
+			mergeAccounting,
 			nonce,
 			stagedAt: createdAt.toISOString(),
 			staged: [SNAPSHOT_ARCHIVE_NAME],
@@ -532,12 +548,11 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			throw storageErrorOrOriginal(error, pendingRestoreMarkerPath(dataDir));
 		}
 
-		const fileEntries = planResult.mediaPlan.fileItems;
-		const fileInserted = fileEntries.filter((entry) => entry.action === "insert").length;
-		const fileOverwritten = fileEntries.filter((entry) => entry.action === "overwrite").length;
-		const fileKeptBoth = fileEntries.filter((entry) => entry.action === "reid").length;
+		// The log line renders the ONE accounting's numbers (RV-11) — the JSON
+		// skips included, every group named, so the user's staging story and
+		// the carried record can never disagree.
 		input.log(
-			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s), ${fileOps.length} file op(s); inserted ${planResult.applied.inserted}, overwritten ${planResult.applied.overwritten}, kept both ${planResult.applied.keptBoth}, skipped entities (${formatSkipCounts(planResult.skippedEntities)}), skipped rows (${formatSkipCounts(planResult.skippedRows)}), promoted dependents (${formatSkipCounts(planResult.promotedDependents)}), restored traces (${formatSkipCounts(planResult.restoredTraceRows)}), lost dependent rows (${formatSkipCounts(planResult.lostDependentRows)}), file items ${fileEntries.length} (inserted ${fileInserted}, overwritten ${fileOverwritten}, kept both ${fileKeptBoth}), missing file refs ${planResult.missingFileItems.length}`,
+			`[backup] merge-restore staged: incoming upload ${input.uploadId}, policy ${input.conflictPolicy}, restore point ${restorePointName} (retention removed ${removedByRetentionAll.length}), ${mediaOps.length} media op(s), ${fileOps.length} file op(s); ${mergeAccountingCountsLine(mergeAccounting)}`,
 		);
 		return {
 			restartRequired: true,
@@ -548,6 +563,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			removedByRetention: removedByRetentionAll,
 			mediaOpCount: mediaOps.length,
 			fileOpCount: fileOps.length,
+			mergeAccounting,
 		};
 	} finally {
 		// The kept analysis copy and the merged result (if still here — it was

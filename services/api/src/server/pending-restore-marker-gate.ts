@@ -18,6 +18,7 @@
  */
 
 import { join, resolve, sep } from "node:path";
+import { parseMergeAccounting, type MergeAccounting } from "../domain/backup/merge-accounting.js";
 import { isSafeRelativeEntryPath } from "../domain/backup/backup-validator.js";
 import { backupTimestamp } from "../domain/backup/auto-backup-service.js";
 import { mergeFileRootKind } from "../domain/backup/merge-file-plan.js";
@@ -149,7 +150,12 @@ export function gateMarker(
 			return { refusal: { reason: "corrupt_marker", detail: `conflictPolicy ${String(rawPolicy)}`, removeMarker: false } };
 		}
 		conflictPolicy = rawPolicy;
-	} else if (record["conflictPolicy"] !== undefined || record["mediaOps"] !== undefined || record["fileOps"] !== undefined) {
+	} else if (
+		record["conflictPolicy"] !== undefined ||
+		record["mediaOps"] !== undefined ||
+		record["fileOps"] !== undefined ||
+		record["mergeAccounting"] !== undefined
+	) {
 		// Merge fields on a REPLACE marker: no replace hook writes them.
 		return { refusal: { reason: "corrupt_marker", detail: "merge fields on a replace marker", removeMarker: false } };
 	}
@@ -221,6 +227,21 @@ export function gateMarker(
 	const kind = record["kind"];
 	if (kind !== undefined && kind !== "full" && kind !== "db-only") {
 		return { refusal: { reason: "unsupported_marker_kind", detail: String(kind), removeMarker: false } };
+	}
+	// The merge's accounting (RV-11), gated exactly like its sibling merge
+	// fields: optional (markers written before the field existed carry none),
+	// but a present value must parse as the ONE accounting shape this build
+	// carries (merge-accounting.ts's shared parse) — it is diagnostics, it
+	// never drives a move, but a shape this build cannot read is a marker it
+	// does not understand: corrupt, never removed. The post-restart record
+	// copies it verbatim, so the parse here IS the record's truth.
+	let mergeAccounting: MergeAccounting | undefined;
+	if (isMerge && record["mergeAccounting"] !== undefined) {
+		const parsedAccounting = parseMergeAccounting(record["mergeAccounting"]);
+		if (parsedAccounting === null) {
+			return { refusal: { reason: "corrupt_marker", detail: "mergeAccounting", removeMarker: false } };
+		}
+		mergeAccounting = parsedAccounting;
 	}
 	// The origin: absent on every marker the restore route writes,
 	// "recovery" on a recovery-staged one (SU-11/B). Anything else is a
@@ -419,6 +440,9 @@ export function gateMarker(
 		// The file ops travel the same way (RV-10) — a merge marker must still
 		// carry them after every progress save below.
 		...(fileOps.length > 0 ? { fileOps } : {}),
+		// The accounting travels the same way (RV-11) — the recorded outcome
+		// must still find it after every progress save.
+		...(mergeAccounting !== undefined ? { mergeAccounting } : {}),
 		nonce: typeof record["nonce"] === "string" ? record["nonce"] : "",
 		stagedAt: typeof record["stagedAt"] === "string" ? record["stagedAt"] : "",
 		replacedDir: replacedDirName,

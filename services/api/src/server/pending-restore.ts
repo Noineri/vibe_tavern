@@ -578,6 +578,12 @@ async function recordAppliedAndCleanup(
 		// folder the record already names — the write the restore's copy may
 		// be missing survives exactly there.
 		...(facts.marker.libraryChangedAfterCopy === true ? { libraryChangedAfterCopy: true as const } : {}),
+		// RV-11: the merge's accounting rides an APPLIED outcome only — the
+		// numbers describe what the swap put in place; a rolled-back or
+		// failed restore put nothing in place, so its record stays without
+		// them. The gate already parsed the shape (corrupt otherwise), so
+		// this copy is verbatim.
+		...(facts.marker.mergeAccounting !== undefined ? { mergeAccounting: facts.marker.mergeAccounting } : {}),
 	};
 	// A re-run over an already-recorded applied outcome leaves the record
 	// exactly as it is and answers it (SU-12/A1 R-B).

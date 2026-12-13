@@ -117,6 +117,23 @@ export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
  * ALIASED from the hook module's own export (one source per shape). Null when
  * no outcome is recorded: no swap has ever run, or the file is unreadable
  * (the next swap rewrites it) — the safe reading for a status display.
+ *
+ * RV-11 — the merge's accounting rides an APPLIED merge outcome as
+ * `mergeAccounting` (`MergeAccounting`, one shape from
+ * `domain/backup/merge-accounting.ts`): `conflictPolicy` (the ONE choice the
+ * staged merge ran under), `applied` (`inserted` / `overwritten` /
+ * `keptBoth`, unit: entities), the per-table skip records —
+ * `skippedEntities` (entities skipped whole: a family FK points into a
+ * family that does not arrive), `skippedRows` (rows whose rewritten
+ * identity still collides with a current row; an overwritten root's own
+ * insert refusal is NOT a skip), `skippedJsonDocuments` (documents carried
+ * unparseable as they came, keyed `<table>.<column>`),
+ * `promotedDependents` / `restoredTraceRows` / `lostDependentRows` (RV-8's
+ * dependent accounting, per root table / per table), `missingFileItems`
+ * (per root+id list), `fileItems` (the file plan's counts, unit: items) —
+ * and `previewDrift`, the stable reason codes for WHY the staged result may
+ * differ from the confirmed preview (`library_changed_during_staging`,
+ * `library_changed_after_copy`), present only when it may.
  */
 export type BackupRestoreStatus = PendingRestoreResult | null;
 
@@ -175,8 +192,12 @@ export type BackupArchiveNameRequest = RecoveryRestoreRequest;
 
 /** Re-exported under the contract's names — the wire item shapes the web client reads.
  *  The archive restore's ANSWER is not re-declared here: it IS the recovery
- *  contract's `RecoveryRestoreResponse` (one declaration, imported above). */
+ *  contract's `RecoveryRestoreResponse` (one declaration, imported above).
+ *  The merge accounting rides `BackupRestoreStatus` (`mergeAccounting`) and
+ *  the merge staging's answer — re-exported with its drift-reason vocabulary
+ *  so the client renders the record from the ONE declaration. */
 export type { RestorableArchive, RestorableArchiveKind };
+export type { MergeAccounting, MergePreviewDriftReason } from "../../domain/backup/merge-accounting.js";
 
 export interface BackupRuntimeApi {
   createBackup: (input: BackupCreateRequest) => Promise<BackupDownload>;

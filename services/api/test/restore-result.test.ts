@@ -14,15 +14,17 @@
  * there and the pin pins the bytes alone.
  */
 import { closeSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
 import {
 	pendingRestoreResultPath,
+	readPendingRestoreResult,
 	writeResultBestEffort,
 	type PendingRestoreResult,
 } from "../src/server/restore-result.js";
+import type { MergeAccounting } from "../src/domain/backup/merge-accounting.js";
 
 function resultWith(status: PendingRestoreResult["status"]): PendingRestoreResult {
 	return {
@@ -70,5 +72,60 @@ describe("writeResultBestEffort — the recorded outcome's atomic write (SU-12/A
 		} finally {
 			release();
 		}
+	});
+});
+
+// ─── RV-11: the merge accounting rides the record — a record without the
+// ─── new fields still reads, and a damaged one reads without them.
+
+const accountingWith = (inserted: number): MergeAccounting => ({
+	conflictPolicy: "take-backup",
+	applied: { inserted, overwritten: 2, keptBoth: 0 },
+	skippedEntities: { experience_copilot_threads: 1 },
+	skippedRows: {},
+	skippedJsonDocuments: { "chats.auto_summary_config_json": 1 },
+	promotedDependents: {},
+	restoredTraceRows: {},
+	lostDependentRows: {},
+	missingFileItems: [{ root: "coauthor/skills", id: "gone-skill" }],
+	fileItems: { inserted: 1, overwritten: 0, keptBoth: 0, total: 1 },
+	previewDrift: ["library_changed_during_staging"],
+});
+
+describe("readPendingRestoreResult — the merge accounting field (RV-11)", () => {
+	it("reads a record written before the field existed — no accounting, everything else intact", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-old-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		const record = { ...resultWith("applied") };
+		await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify(record, null, 2)}\n`);
+		const read = await readPendingRestoreResult(dataDir);
+		expect(read).not.toBeNull();
+		expect(read?.status).toBe("applied");
+		expect(read?.appliedCount).toBe(4);
+		expect(read?.mergeAccounting).toBeUndefined();
+	});
+
+	it("reads a record carrying an accounting field-by-field", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-acc-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		const accounting = accountingWith(4);
+		const record: PendingRestoreResult = { ...resultWith("applied"), mergeAccounting: accounting };
+		await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify(record, null, 2)}\n`);
+		const read = await readPendingRestoreResult(dataDir);
+		expect(read?.mergeAccounting).toEqual(accounting);
+	});
+
+	it("drops a damaged accounting — a status display, not a data source", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-junk-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		const damaged = {
+			...resultWith("applied"),
+			mergeAccounting: { ...accountingWith(4), applied: { inserted: "many", overwritten: 0, keptBoth: 0 } },
+		};
+		await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify(damaged, null, 2)}\n`);
+		const read = await readPendingRestoreResult(dataDir);
+		expect(read).not.toBeNull();
+		expect(read?.status).toBe("applied");
+		expect(read?.mergeAccounting).toBeUndefined();
 	});
 });

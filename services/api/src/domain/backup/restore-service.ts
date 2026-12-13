@@ -128,6 +128,7 @@ import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { abandonRestoreStaging, beginRestorePreparation, completeRestoreStaging, getRestoreHold } from "./restore-hold.js";
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
+import type { MergeAccounting } from "./merge-accounting.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
 import { DomainError, conflict, internal, validation } from "../../shared/errors.js";
@@ -340,6 +341,15 @@ export interface PendingRestoreMarker {
 	 *  written before the field existed and on every staging whose final
 	 *  snapshot was taken clean. */
 	readonly libraryChangedAfterCopy?: true;
+	/** Merge only (RV-11): the merge's ONE accounting — the counts and
+	 *  reasons the engine produced (applied, entity/row/JSON skips,
+	 *  promoted and lost dependents, the file plan), the conflict choice
+	 *  they answer to, and why the result may differ from the confirmed
+	 *  preview. The hook copies it onto the applied outcome, whose record
+	 *  the status route reads. Absent on replace markers (its presence
+	 *  there is corrupt, like every merge field) and on markers written
+	 *  before the field existed. */
+	readonly mergeAccounting?: MergeAccounting;
 }
 
 /**

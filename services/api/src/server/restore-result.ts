@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { writeFileAtomic } from "@vibe-tavern/db";
 import type { ReplaceRestoreMode } from "../domain/backup/restore-service.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
+import { parseMergeAccounting, type MergeAccounting } from "../domain/backup/merge-accounting.js";
 
 /** The result file the status route reads, directly in `<dataDir>/backups/`. */
 export const RESTORE_RESULT_NAME = "restore-result.json";
@@ -46,6 +47,14 @@ export interface PendingRestoreResult {
 	 *  absent on results written before the field existed and on every
 	 *  restore whose final copy was taken clean. */
 	readonly libraryChangedAfterCopy?: true;
+	/** The merge's ONE accounting (RV-11) — the applied/skip/dependent
+	 *  counts and reasons the staged merge produced, the conflict choice
+	 *  they answer to, and the recorded drift reasons when the result may
+	 *  differ from the confirmed preview. Copied verbatim from the marker
+	 *  onto an APPLIED outcome only: a rolled-back or failed restore put
+	 *  nothing in place, so its counts would describe a state that does not
+	 *  exist. Absent on results written before the field existed. */
+	readonly mergeAccounting?: MergeAccounting;
 }
 
 /** What the hook returns: the no-op, or exactly what it recorded on disk. */
@@ -79,6 +88,10 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 	if (record["status"] !== "applied" && record["status"] !== "rolled-back" && record["status"] !== "failed") return null;
 	// Field-by-field, never a blind cast: a hand-edited file with junk reads
 	// as nulls — a status display, not a data source.
+	// The merge accounting (RV-11) parses through the ONE shared parse; a
+	// damaged or foreign value drops the field (a status display, never a
+	// data source) exactly like every other field here.
+	const mergeAccounting = parseMergeAccounting(record["mergeAccounting"]);
 	const result: PendingRestoreResult = {
 		resultVersion: RESULT_VERSION,
 		status: record["status"],
@@ -94,6 +107,7 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 		// marker's: present exactly as `true`, absent otherwise — a result
 		// file written before the field existed reads without it.
 		...(record["libraryChangedAfterCopy"] === true ? { libraryChangedAfterCopy: true as const } : {}),
+		...(mergeAccounting !== null ? { mergeAccounting } : {}),
 	};
 	return result;
 }

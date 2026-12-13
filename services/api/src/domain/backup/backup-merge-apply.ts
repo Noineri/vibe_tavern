@@ -76,7 +76,11 @@
  * cycle, counted. Every arrival carries a final verdict — written or
  * counted, never lost between the two. Both skip kinds — these entity skips
  * and the insert's own per-row identity skips — ride the result per table
- * (`skippedEntities`, `skippedRows`) for the stager's log line.
+ * (`skippedEntities`, `skippedRows`) for the stager's log line. The
+ * overwritten root's own insert-refusal is not one of them: under «take
+ * from backup» the root row arrived by its update, and counting its
+ * expected refusal reported a skip where nothing was lost (RV-11, the
+ * supervisor's live check S-5 of 2026-12-13).
  *
  * Dependent rows (RV-8, wave 9 item 8): classification precedes the
  * replacement, and an identical entity never arrives — so replacing a chat
@@ -141,17 +145,15 @@ import {
 	FAMILY_MEDIA_ROOTS,
 	ID_MAP_TABLE,
 	identityColumns,
-	isProvenanceColumn,
 	keyPredicate,
 	ownedAttribution,
 	readDisplayName,
-	rewriteForColumn,
 	updateRootRow,
 	type ArrivingEntity,
-	type DeclaredSite,
 	type MergeKeyValue,
 	type RootWork,
 } from "./merge-apply-statements.js";
+import { insertEntityFamily } from "./merge-apply-insert.js";
 import {
 	missingFileItemsFromReferences,
 	planMergeFileItems,
@@ -577,6 +579,15 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				const arrival = entity.arrival;
 				const keyValues = decodeKey(arrival.encodedKey);
 				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, jsonSitesByTable, jsonLookup, jsonSkips, keyValues)) {
+					// The overwritten root's own insert-refusal is expected (RV-11):
+					// under «take from backup» the conflict's ROOT row was UPDATEd
+					// in place in B1, so its insert is refused by its own identity
+					// — the row ARRIVED by the update, and counting the refusal
+					// reported a skip where nothing was lost (the supervisor's live
+					// check S-5 of 2026-12-13). Exactly one row matches the
+					// entity's key predicate, so the refusal IS the whole root
+					// count here; genuine family-row skips keep counting.
+					if (input.conflictPolicy === "take-backup" && arrival.classification === "conflict" && table === work.rule.root) continue;
 					skippedRows[table] = (skippedRows[table] ?? 0) + count;
 				}
 				// A «take from backup» conflict's ROOT row was UPDATEd in place
@@ -698,98 +709,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 	}
 }
 
-/** An entity key for diagnostics: the values, comma-joined. */
-function arrivalKeyLabel(keyValues: readonly MergeKeyValue[]): string {
-	return keyValues.map((value) => (value === null ? "NULL" : value)).join(",");
-}
-
-/**
- * Insert one arriving entity's whole family (root row + owned rows) with
- * every reference column rewritten through the id map and every unique
- * provenance column nulled on a colliding value. The post-rewrite identity
- * NOT EXISTS makes the insert idempotent under a re-run and skips rows whose
- * rewritten identity still collides (unresolvable keyless entities,
- * content-addressed chunks — see the module doc). For a «take from backup»
- * conflict the root row's insert is always skipped this way: the id was
- * updated in place a moment ago. Returns the per-table count of those
- * skipped rows — a skip is acceptable, a silent one is not (the caller
- * reports them in the result's `skippedRows`).
- *
- * Tables with declared JSON reference sites (BR-8b) also capture their
- * inserted rows' post-rewrite identities through `RETURNING` and pass them
- * to the JSON fix-up (`rewriteInsertedJsonColumns`) — the only rows that
- * pass may be rewritten, so a current install's row is never touched even
- * when a skipped arriving row's would-be identity belongs to one.
- */
-function insertEntityFamily(
-	db: Database,
-	work: RootWork,
-	byTable: ReadonlyMap<string, MergeSchemaFacts>,
-	sitesByTable: ReadonlyMap<string, readonly DeclaredSite[]>,
-	jsonSitesByTable: ReadonlyMap<string, readonly JsonReferenceSite[]>,
-	jsonLookup: JsonIdLookup,
-	jsonSkips: Record<string, number>,
-	keyValues: readonly MergeKeyValue[],
-): ReadonlyMap<string, number> {
-	const skippedByTable = new Map<string, number>();
-	const family = [work.rule.root, ...work.rule.owns];
-	// Parents first so a plain read of the statement order tells the story;
-	// deferred FKs make the order irrelevant to correctness.
-	for (const table of family) {
-		const tableFacts = byTable.get(table);
-		if (tableFacts === undefined) continue;
-		const identity = identityColumns(tableFacts, work.rule, work.keyColumns);
-		const jsonSites = jsonSitesByTable.get(table) ?? [];
-		const filter = table === work.rule.root
-			? { sql: keyPredicate(work.keyColumns, "meS"), params: [...keyValues] }
-			: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS");
-		const expressions = tableFacts.columns.map((column) => {
-			const referenced = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
-			const base = referenced ?? `meS.${q(column)}`;
-			// The provenance rule WRAPS the base (it never replaces a reference
-			// rewrite — the two concern different columns today, and a future
-			// overlap must keep both semantics).
-			if (!isProvenanceColumn(column, tableFacts, work.keyColumns)) return base;
-			return `CASE WHEN EXISTS (SELECT 1 FROM main.${q(table)} AS meU WHERE meU.${q(column)} IS ${base}) THEN NULL ELSE ${base} END`;
-		});
-		const identityMatch = identity
-			.map((column) => {
-				const rewritten = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
-				return `meX.${q(column)} IS ${rewritten ?? `meS.${q(column)}`}`;
-			})
-			.join(" AND ");
-		const sql = `INSERT INTO main.${q(table)} (${tableFacts.columns.map(q).join(", ")}) SELECT ${expressions.join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql} AND NOT EXISTS (SELECT 1 FROM main.${q(table)} AS meX WHERE ${identityMatch})`;
-		// The arriving-row count and the insert run in the same transaction, so
-		// the difference is exactly the rows the NOT EXISTS skipped.
-		const arrivingCount = (db
-			.query(`SELECT COUNT(*) AS n FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)
-			.get(...filter.params) as { n: number }).n;
-		try {
-			// With declared JSON sites the insert also returns each inserted
-			// row's post-rewrite identity (one tuple per inserted row, so the
-			// tuple count IS the change count).
-			const identityRows =
-				jsonSites.length > 0
-					? (db.query(`${sql} RETURNING ${identity.map(q).join(", ")}`).all(...filter.params) as Record<string, unknown>[])
-					: [];
-			const changes =
-				jsonSites.length > 0
-					? identityRows.length
-					: db.query(sql).run(...filter.params).changes;
-			const skipped = arrivingCount - changes;
-			if (skipped > 0) skippedByTable.set(table, skipped);
-			if (jsonSites.length > 0 && identityRows.length > 0) {
-				const jsonResult = rewriteInsertedJsonColumns(db, table, identity, identityRows, jsonSites, jsonLookup);
-				for (const [key, count] of Object.entries(jsonResult.skipped)) {
-					jsonSkips[key] = (jsonSkips[key] ?? 0) + count;
-				}
-			}
-		} catch (error) {
-			// The statement context rides on the error: a constraint failure
-			// names the exact entity/table it hit, so a refusal is diagnosable
-			// without reproducing the merge.
-			throw new Error(`merge insert into ${table} for entity ${arrivalKeyLabel(keyValues)} failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-	return skippedByTable;
-}
+// The insert pass (one statement per arriving entity per family table, the
+// per-table skip counts and the BR-8b JSON fix-up) moved VERBATIM to
+// merge-apply-insert.ts when the RV-11 accounting pushed this file over its
+// arch-gate cap — the same extraction remedy as every phase helper before.
