@@ -234,7 +234,7 @@ export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBack
 	const backups: unknown = candidate.backups;
 	if (!Array.isArray(backups)) return false;
 	const kinds: readonly string[] = ["auto-backup", "pre-restore", "other"];
-	const manifestKinds: readonly string[] = ["full", "db-only", "db-and-files"];
+	const manifestKinds: readonly string[] = ["full", "db-only", "db-and-files", "db-files-and-avatars"];
 	for (const item of backups) {
 		if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
 		const archive = item as Record<string, unknown>;

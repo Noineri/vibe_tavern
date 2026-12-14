@@ -70,6 +70,11 @@ describe("archiveIdentity — an automatic backup's row says what THAT copy carr
 		expect(archiveIdentity(facts({ manifestKind: null }), null).contentKey).toBe("unknown");
 	});
 
+	it("labels new automatic archives with avatar coverage without changing older labels", () => {
+		expect(archiveIdentity(facts({ manifestKind: "db-files-and-avatars" }), null).contentKey).toBe("dbFilesAndAvatars");
+		expect(ARCHIVE_CONTENT_KEYS.dbFilesAndAvatars).toBe("recovery_backup_db_files_and_avatars");
+	});
+
 	it("a manifest that parses says what it says — full on an auto-named file renders the everything sentence", () => {
 		expect(archiveIdentity(facts({ manifestKind: "full" }), null).contentKey).toBe("full");
 	});

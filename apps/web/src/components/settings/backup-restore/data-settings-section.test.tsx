@@ -2041,7 +2041,7 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     expect(await view.findByText("The restore was applied — Vibe Tavern started with the restored data.")).toBeTruthy();
     expect(view.getByText("Added 3 from the backup.")).toBeTruthy();
     expect(view.getByText("Replaced 1 with the backup's version.")).toBeTruthy();
-    expect(view.getByText("Kept both copies for 2.")).toBeTruthy();
+    expect(view.getByText("Kept both sides of 2 conflicts.")).toBeTruthy();
     expect(view.getByText("Themes and skills applied: 2.")).toBeTruthy();
     expect(view.getByText("Skipped (could not be merged in): 3.")).toBeTruthy();
     expect(view.getByText("Removed with the replaced data and not in the backup: 4.")).toBeTruthy();
@@ -2051,7 +2051,7 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_ONE };
     const one = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
     expect(await one.findByText("Added 1 from the backup.")).toBeTruthy();
-    expect(one.getByText("Kept both copies for 1.")).toBeTruthy();
+    expect(one.getByText("Kept both sides of 1 conflict.")).toBeTruthy();
     expect(one.queryByText("Replaced 1 with the backup's version.")).toBeNull();
     // The file-only roots carried nothing — no file line.
     expect(one.queryByText("Themes and skills applied: 1.")).toBeNull();
@@ -2064,7 +2064,7 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     expect(await view.findByText("Восстановление применено — Vibe Tavern запустилась с восстановленными данными.")).toBeTruthy();
     expect(view.getByText("Добавлено из копии: 3.")).toBeTruthy();
     expect(view.getByText("Заменено версией из копии: 1.")).toBeTruthy();
-    expect(view.getByText("Сохранены обе версии: 2.")).toBeTruthy();
+    expect(view.getByText("Сохранены обе стороны конфликтов: 2.")).toBeTruthy();
     expect(view.getByText("Тем и навыков перенесено: 2.")).toBeTruthy();
     expect(view.getByText("Пропущено (не удалось объединить): 3.")).toBeTruthy();
     expect(view.getByText("Удалено вместе с заменённым, а в копии этого нет: 4.")).toBeTruthy();
@@ -2074,7 +2074,7 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_ONE };
     const one = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
     expect(await one.findByText("Добавлено из копии: 1.")).toBeTruthy();
-    expect(one.getByText("Сохранены обе версии: 1.")).toBeTruthy();
+    expect(one.getByText("Сохранены обе стороны конфликта: 1.")).toBeTruthy();
     expect(one.queryByText("Заменено версией из копии: 1.")).toBeNull();
   });
 

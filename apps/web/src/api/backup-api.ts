@@ -456,7 +456,7 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
 export type BackupArchiveStaged = RecoveryRestoreResponse;
 
 function isBackupManifestKind(value: unknown): value is BackupArchiveStaged["kind"] {
-  return value === "full" || value === "db-only" || value === "db-and-files";
+  return value === "full" || value === "db-only" || value === "db-and-files" || value === "db-files-and-avatars";
 }
 
 export type BackupArchiveRestoreOutcome =
