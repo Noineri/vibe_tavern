@@ -34,7 +34,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { zipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import { createStoreContainer, characters, chats, chatBranches, messages, providerProfiles, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { BackupArchivePump, SNAPSHOT_ARCHIVE_NAME, createVtBackup, scrubSnapshotCopy } from "../src/domain/backup/backup-service.js";
@@ -1010,7 +1010,7 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		await writeFile(join(target.dataDir, "themes", "auto-theme.css"), conflictTheme, "utf-8");
 		await writeFile(join(target.dataDir, "themes", "b-local.css"), localTheme, "utf-8");
 
-		// The db-and-files archive is BR-3b's real product.
+		// Recreate the historical kind using the same real snapshot and theme bytes.
 		const auto = await runAutomaticBackup({
 			dataDir: source.dataDir,
 			dbPath: source.dbPath,
@@ -1023,7 +1023,10 @@ describe("applyPendingRestore — the start-up swap (BR-6/B)", () => {
 		if (auto.status !== "written") throw new Error("unreachable");
 		const uploadId = randomUUID();
 		await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
-		await copyFile(auto.archivePath, stagedUploadArchivePath(target.dataDir, uploadId));
+		const legacyContents = unzipSync(await readFile(auto.archivePath));
+		const legacyManifest = JSON.parse(new TextDecoder().decode(legacyContents["manifest.json"])) as Record<string, unknown>;
+		legacyContents["manifest.json"] = new TextEncoder().encode(JSON.stringify({ ...legacyManifest, kind: "db-and-files" }));
+		await writeFile(stagedUploadArchivePath(target.dataDir, uploadId), zipSync(legacyContents));
 		await stageReplaceRestore({
 			uploadId,
 			dataDir: target.dataDir,
