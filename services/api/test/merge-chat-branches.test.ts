@@ -3,7 +3,9 @@ import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
-import { createStoreContainer } from "@vibe-tavern/db";
+import { createHash } from "node:crypto";
+import { canonicalJsonString, createStoreContainer } from "@vibe-tavern/db";
+import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
@@ -71,10 +73,9 @@ const now = "2026-12-14T12:00:00.000Z";
 				__resetRestoreHoldForTests();
 			}
 		};
-		const makeSharedFork = async (onMain: boolean) => {
-			const current = join(root, `shared-${onMain}`, "data.db");
-			const backup = join(root, `incoming-${onMain}`, "data.db");
-			for (const path of [current, backup]) await mkdir(dirname(path));
+		const makeSharedFork = async (onMain: boolean, extraForks = 0) => {
+			const current = join(await mkdtemp(join(root, "shared-")), "data.db");
+			const backup = join(await mkdtemp(join(root, "incoming-")), "data.db");
 			const stores = await createStoreContainer(current, dirname(current));
 			const db = stores.db.$client;
 			db.exec("PRAGMA journal_mode = DELETE");
@@ -86,6 +87,13 @@ const now = "2026-12-14T12:00:00.000Z";
 			const child = await stores.chats.forkBranch(chat.id, first.id, "Shared fork");
 			await stores.chats.activateBranch(chat.id, child.id);
 			const second = await add(stores, child.id, "shared child message");
+			const divergences = [{ id: onMain ? chat.activeBranchId : child.id, anchor: onMain ? first.id : second.id }];
+			for (let index = 0; index <= extraForks && extraForks > 0; index++) {
+				const sibling = await stores.chats.forkBranch(chat.id, first.id, `Sibling ${index}`);
+				const shared = await add(stores, sibling.id, `shared sibling ${index}`);
+				if (index < extraForks) divergences.push({ id: sibling.id, anchor: shared.id });
+			}
+			if (extraForks > 0) divergences.push({ id: child.id, anchor: second.id });
 			db.run("INSERT INTO chat_summaries (id, chat_id, branch_id, content, created_at, updated_at) VALUES ('shared-memory', ?, ?, 'shared child memory', ?, ?)", [chat.id, child.id, now, now]);
 			db.clearQueryCache();
 			db.close();
@@ -96,14 +104,15 @@ const now = "2026-12-14T12:00:00.000Z";
 			for (const [path, side] of [[current, "current"], [backup, "incoming"]]) {
 				const store = await createStoreContainer(path, dirname(path));
 				await store.characters.update(character.id, { description: `${side} card` });
+				for (const branch of divergences) if (branch.id !== diverged) await add(store, branch.id, `${side} sibling tail`);
 				const tail = await add(store, diverged, `${side} tail`);
 				store.db.$client.run("UPDATE chat_branches SET lore_activation_state_json = ? WHERE id = ?", [JSON.stringify({ side }), diverged]);
 				store.db.$client.run("INSERT INTO chat_summaries (id, chat_id, branch_id, content, created_at, updated_at) VALUES ('fork-memory', ?, ?, ?, ?, ?)", [chat.id, diverged, `${side} memory`, now, now]);
-				if (side === "incoming" && !onMain) descendant = (await store.chats.forkBranch(chat.id, tail.id, "Incoming descendant")).id;
+				if (side === "incoming" && (!onMain || extraForks > 0)) descendant = (await store.chats.forkBranch(chat.id, tail.id, "Incoming descendant")).id;
 				store.db.$client.clearQueryCache();
 				store.db.$client.close();
 			}
-			return { current, backup, chat, child, character, diverged, descendant, anchor: onMain ? first.id : second.id, add };
+			return { current, backup, chat, child, character, diverged, descendant, divergences, anchor: onMain ? first.id : second.id, add };
 		};
 		return { make, merge, archive, fullArchive, makeSharedFork };
 	}
@@ -183,7 +192,7 @@ describe("merge chat continuations", () => {
 				expect(imported.forked_from_message_id).toBe(seeded.anchor);
 				expect(rows.find((row) => row.id === seeded.child.id)?.parent_branch_id).toBe(seeded.chat.activeBranchId);
 				if (seeded.descendant) {
-					const descendant = rows.find((row) => row.id === seeded.descendant);
+					const descendant = rows.find((row) => row.parent_branch_id === imported.id);
 					expect(descendant?.parent_branch_id).toBe(imported.id);
 					expect(descendant?.forked_from_message_id).toBe((await stores.messages.getMessages(imported.id)).at(-1)?.id);
 				}
@@ -205,4 +214,101 @@ describe("merge chat continuations", () => {
 			}
 		});
 	}
+
+	it("merges a nested pair and twelve sibling divergences without copying their chat or unchanged sibling", async () => {
+		const seeded = await setup.makeSharedFork(true, 12);
+		const archive = await setup.fullArchive(seeded.backup);
+		await setup.merge(seeded.current, archive);
+		await setup.merge(seeded.current, archive);
+		const stores = await createStoreContainer(seeded.current, dirname(seeded.current));
+		try {
+			const db = stores.db.$client;
+			expect((await stores.chats.listAll()).map((chat) => [chat.id, chat.activeBranchId])).toEqual([[seeded.chat.id, seeded.child.id]]);
+			const rows = db.query<{ id: string; label: string; parent_branch_id: string; forked_from_message_id: string }, []>("SELECT * FROM chat_branches").all();
+			expect(rows.filter((row) => row.label === "Sibling 12")).toHaveLength(1);
+			expect(rows).toHaveLength(30);
+			for (const { id, anchor } of seeded.divergences) {
+				const copies = rows.filter((row) => row.parent_branch_id === id && row.forked_from_message_id === anchor && row.id.startsWith("brnch-merge-"));
+				expect(copies).toHaveLength(1);
+				const [copy] = copies;
+				await stores.chats.activateBranch(seeded.chat.id, copy.id);
+				await seeded.add(stores, copy.id, `continued ${id}`);
+				expect((await stores.messages.getMessages(copy.id)).at(-1)?.content).toBe(`continued ${id}`);
+				expect((await stores.messages.getMessages(id)).at(-1)?.content).toStartWith("current");
+			}
+			const descendant = rows.find((row) => row.label === "Incoming descendant");
+			const copiedRoot = rows.find((row) => row.parent_branch_id === seeded.diverged && row.id.startsWith("brnch-merge-"));
+			expect(descendant?.parent_branch_id).toBe(copiedRoot?.id);
+			expect(descendant?.forked_from_message_id).toBe((await stores.messages.getMessages(copiedRoot?.id ?? "")).at(-2)?.id);
+		} finally {
+			stores.db.$client.close();
+		}
+	});
+
+	it("adds only the changed continuation from a later archive", async () => {
+		const seeded = await setup.makeSharedFork(true, 2);
+		await setup.merge(seeded.current, await setup.fullArchive(seeded.backup));
+		const changed = seeded.divergences[1].id;
+		const source = await createStoreContainer(seeded.backup, dirname(seeded.backup));
+		await seeded.add(source, changed, "later archive tail");
+		source.db.$client.clearQueryCache();
+		source.db.$client.close();
+		await setup.merge(seeded.current, await setup.fullArchive(seeded.backup));
+		const restored = await createStoreContainer(seeded.current, dirname(seeded.current));
+		try {
+			const db = restored.db.$client;
+			expect(await restored.chats.listAll()).toHaveLength(1);
+			for (const { id, anchor } of seeded.divergences) {
+				const copies = db.query<{ id: string }, [string, string]>("SELECT id FROM chat_branches WHERE parent_branch_id = ? AND forked_from_message_id = ? AND id LIKE 'brnch-merge-v2-%'").all(id, anchor);
+				expect(copies).toHaveLength(id === changed ? 2 : 1);
+				if (id === changed) expect((await Promise.all(copies.map(async (copy) => (await restored.messages.getMessages(copy.id)).at(-1)?.content))).sort()).toEqual(["incoming sibling tail", "later archive tail"]);
+			}
+			expect(db.query("SELECT id FROM chat_branches WHERE label = 'Incoming descendant'").all()).toHaveLength(1);
+		} finally {
+			restored.db.$client.close();
+		}
+	});
+
+	it("recognizes a prior whole-chat fingerprint after a second branch diverges", async () => {
+		const seeded = await setup.makeSharedFork(true, 0);
+		const incoming = await createStoreContainer(seeded.backup, dirname(seeded.backup));
+		const db = incoming.db.$client;
+		const hash = createHash("sha256").update(canonicalJsonString(db.query("SELECT * FROM chats").get()));
+		const owns = ROOT_ENTITIES.find((rule) => rule.root === "chats")?.owns ?? [];
+		for (const table of owns) {
+			const rows = db.query(`SELECT * FROM ${table}`).all();
+			if (!["chat_agent_settings", "experience_chat_configs", "fly_tribunal_memory"].includes(table)) {
+				hash.update(canonicalJsonString([table, canonicalJsonString(rows.map((row) => canonicalJsonString(row)).sort())]));
+			}
+		}
+		const legacyId = `brnch-merge-${hash.digest("hex")}`;
+		db.clearQueryCache(); db.close();
+		const archive = await setup.fullArchive(seeded.backup);
+		await setup.merge(seeded.current, archive);
+		const current = await createStoreContainer(seeded.current, dirname(seeded.current));
+		const live = current.db.$client;
+		const v2 = live.query<{ id: string }, []>("SELECT id FROM chat_branches WHERE id LIKE 'brnch-merge-v2-%'").get();
+		if (!v2) throw new Error("Missing initial fork");
+		// Recreate the prior release's branch ID shape while retaining the
+		// remapped message and summary IDs that the matcher must prove.
+		live.transaction(() => {
+			live.exec("PRAGMA defer_foreign_keys = ON");
+			for (const table of ["messages", "chat_summaries"]) live.run(`UPDATE ${table} SET branch_id = ? WHERE branch_id = ?`, [legacyId, v2.id]);
+			live.run("UPDATE chat_branches SET id = ? WHERE id = ?", [legacyId, v2.id]);
+		})();
+		await seeded.add(current, seeded.child.id, "current new divergence");
+		live.clearQueryCache(); live.close();
+		const backup = await createStoreContainer(seeded.backup, dirname(seeded.backup));
+		await seeded.add(backup, seeded.child.id, "archive new divergence");
+		backup.db.$client.clearQueryCache(); backup.db.$client.close();
+		await setup.merge(seeded.current, await setup.fullArchive(seeded.backup));
+		const restored = new Database(seeded.current, { readonly: true });
+		try {
+			expect(restored.query("SELECT id FROM chats").all()).toHaveLength(1);
+			expect(restored.query("SELECT id FROM chat_branches WHERE parent_branch_id = ? AND id LIKE 'brnch-merge-%'").all(seeded.diverged)).toEqual([{ id: legacyId }]);
+			expect(restored.query("SELECT id FROM chat_branches WHERE parent_branch_id = ? AND id LIKE 'brnch-merge-v2-%'").all(seeded.child.id)).toHaveLength(1);
+		} finally {
+			restored.close();
+		}
+	});
 });

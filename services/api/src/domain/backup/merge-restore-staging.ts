@@ -271,7 +271,7 @@ async function probeStagedAsset(assetsRoot: string, assetId: string, extensions:
  * references to a fresh id). The engine consumes the facts; this keeps the
  * engine filesystem-free.
  */
-async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string, includeChatAssets: boolean): Promise<Record<string, AssetFileFact>> {
+async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string, includeChatAssets: boolean) {
 	const backup = new Database(backupDbCopyPath, { readonly: true });
 	let ids: string[] = [];
 	let chatAssets: ReadonlySet<string> = new Set();
@@ -287,11 +287,13 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
 		backup.close();
 	}
 	const facts: Record<string, AssetFileFact> = {};
+	const incomingAssetDigests = new Map<string, string>();
 	for (const id of new Set([...ids, ...chatAssets])) {
 		const extensions = chatAssets.has(id) ? ASSET_FILE_EXTENSIONS : IMAGE_EXTENSIONS;
 		const stagedFile = await probeStagedAsset(stagedAssetsRoot, id, extensions);
 		if (stagedFile === null) continue; // the backup carries the pointer but no file — nothing to place
 		const stagedBytes = await readFile(join(stagedAssetsRoot, stagedFile));
+		if (chatAssets.has(id)) incomingAssetDigests.set(id, new Bun.CryptoHasher("sha256").update(stagedBytes).digest("hex"));
 		let liveBytes: Buffer | null = null;
 		for (const ext of extensions) {
 			const livePath = join(dataDir, "assets", `${id}.${ext}`);
@@ -302,7 +304,7 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
 		}
 		facts[id] = liveBytes === null ? "missing-live" : liveBytes.equals(stagedBytes) ? "identical" : "differs";
 	}
-	return facts;
+	return { assetFileFacts: facts, incomingAssetDigests };
 }
 
 // ─── The staging ─────────────────────────────────────────────────────────────
@@ -391,7 +393,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			secretsIncluded,
 			tracesIncluded,
 			portraitFacts,
-			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir, input.conflictPolicy === "keep-both" && (validated.manifest === null || validated.manifest.kind === "full")),
+			...await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir, input.conflictPolicy === "keep-both" && (validated.manifest === null || validated.manifest.kind === "full")),
 			fileItemFacts: fileItemScan.facts,
 			fileItemCurrentIds: fileItemScan.currentIds,
 		});

@@ -10,9 +10,60 @@ import type { RootEntityRule } from "./backup-inventory.js";
 
 type Row = Record<string, unknown>;
 type Branch = { id: string; parent_branch_id: string | null; forked_from_message_id: string | null };
-export type ChatBranchImport = { root: string; target: string; anchor: string; alreadyImported: boolean; ownedRowIds: ReadonlyMap<string, readonly string[]> };
+export type ChatBranchImport = {
+	readonly forks: readonly { source: string; target: string; anchor: string }[];
+	readonly seeds: readonly { table: string; source: string; target: string }[];
+	readonly alreadyImported: boolean;
+	readonly ownedRowIds: ReadonlyMap<string, readonly string[]>;
+};
 
 const canonicalRows = (rows: readonly Row[]): string => canonicalJsonString(rows.map((row) => canonicalJsonString(row)).sort());
+
+type RowSeed = ChatBranchImport["seeds"][number];
+
+/** Old imports used whole-chat digests and random row IDs. Recognize an
+ * unchanged simple fork even if another branch made that digest obsolete.
+ * Never infer a mapping from ambiguous rows or unverified attachment IDs. */
+function legacySeeds(source: string, target: string, incoming: Map<string, Row[]>, live: Map<string, Row[]>, matchesAttachments: (row: Row, table: string) => boolean): RowSeed[] | null {
+	const scalars = new Set(["chat_branches", "messages", "message_variants", "chat_summaries"]);
+	const seeds: RowSeed[] = [];
+	const messages = new Map<string, string>();
+	for (const table of scalars) {
+		const rows = incoming.get(table) ?? [];
+		const candidates = [...(live.get(table) ?? [])];
+		if (rows.length !== candidates.length) return null;
+		for (const row of rows) {
+			if (typeof row.id !== "string") return null;
+			const { id, ...values } = row;
+			if (table === "chat_branches") {
+				delete values.parent_branch_id;
+				delete values.forked_from_message_id;
+			}
+			if (values.branch_id === source) values.branch_id = target;
+			if (table === "message_variants") {
+				if (typeof values.message_id !== "string" || !messages.has(values.message_id)) return null;
+				values.message_id = messages.get(values.message_id);
+			}
+			if (!matchesAttachments(row, table)) return null;
+			const signature = canonicalJsonString(values);
+			const matches = candidates.filter((candidate) => {
+				const { id: candidateId, ...projection } = candidate;
+				if (table === "chat_branches") {
+					delete projection.parent_branch_id;
+					delete projection.forked_from_message_id;
+				}
+				return typeof candidateId === "string" && signature === canonicalJsonString(projection);
+			});
+			if (matches.length !== 1 || typeof matches[0].id !== "string") return null;
+			const applied = matches[0].id;
+			candidates.splice(candidates.indexOf(matches[0]), 1);
+			seeds.push({ table, source: id, target: applied });
+			if (table === "messages") messages.set(id, applied);
+		}
+	}
+	if ([...incoming, ...live].some(([table, rows]) => !scalars.has(table) && rows.length > 0)) return null;
+	return seeds;
+}
 
 /** Use the schema's cascade ownership, not a second list of branch tables. */
 function branchFamilies(db: Database, schema: string, chatId: string, rule: RootEntityRule, byTable: ReadonlyMap<string, MergeSchemaFacts>) {
@@ -60,7 +111,7 @@ function validTree(side: NonNullable<ReturnType<typeof branchFamilies>>, root: s
 }
 
 /** ChatStore branches materialize their entire history, including a private prefix. */
-export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>): Map<string, ChatBranchImport> {
+export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string, MergeSchemaFacts>, roots: readonly ClassifiedRootWork[], assetFacts: Readonly<Record<string, AssetFileFact>>, assetDigests?: ReadonlyMap<string, string>): Map<string, ChatBranchImport> {
 	const plans = new Map<string, ChatBranchImport>();
 	const work = roots.find(({ rule }) => rule.root === "chats");
 	if (work === undefined) return plans;
@@ -119,36 +170,84 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		};
 		if (existing) {
 			if (existing.chat_id === id && shared(existing.parent_branch_id)?.prefix.has(existing.forked_from_message_id)) {
-				plans.set(encodedKey, { root: existing.parent_branch_id, target, anchor: existing.forked_from_message_id, alreadyImported: true, ownedRowIds: new Map() });
+				plans.set(encodedKey, { forks: [], seeds: [], alreadyImported: true, ownedRowIds: new Map() });
 			}
 			continue;
 		}
-		const imports = new Set<string>();
-		let divergence: { id: string; anchor: string; prefix: ReadonlySet<string> } | undefined;
+		const divergences = new Map<string, { anchor: string; prefix: ReadonlySet<string> }>();
 		let compatible = true;
 		for (const branch of backup.branches) {
 			const liveBranch = current.branches.find((item) => item.id === branch.id);
 			const comparison = shared(branch.id);
-			if (!liveBranch || !comparison) { imports.add(branch.id); continue; }
+			if (!liveBranch || !comparison) continue;
 			if (liveBranch.parent_branch_id !== branch.parent_branch_id || liveBranch.forked_from_message_id !== branch.forked_from_message_id) { compatible = false; break; }
 			const { prefix, historyEqual, live, incoming } = comparison;
 			if (historyEqual && [...incoming].every(([table, rows]) => canonicalRows(rows) === canonicalRows(live.get(table) ?? []))) continue;
 			const anchor = [...prefix].at(-1);
-			if (!anchor || historyEqual || divergence) { compatible = false; break; }
-			divergence = { id: branch.id, anchor, prefix };
-			imports.add(branch.id);
+			if (!anchor || historyEqual) { compatible = false; break; }
+			divergences.set(branch.id, { anchor, prefix });
 		}
-		if (!compatible || !divergence) continue;
-		// A retained child cannot follow the copied tail. Its original fork point
-		// must still denote the same message on the retained parent.
-		const { id: parent, anchor, prefix } = divergence;
-		if (backup.branches.some((branch) => !imports.has(branch.id) && branch.parent_branch_id === parent &&
-			(branch.forked_from_message_id === null || !prefix.has(branch.forked_from_message_id)))) continue;
+		if (!compatible || divergences.size === 0) continue;
+		// Every shared child (including a diverged one) is anchored on its
+		// original branch. The link to its original parent must be proven too.
+		if (backup.branches.some((branch) => {
+			const parent = branch.parent_branch_id === null ? undefined : divergences.get(branch.parent_branch_id);
+			return current.byBranch.has(branch.id) && parent !== undefined &&
+				(branch.forked_from_message_id === null || !parent.prefix.has(branch.forked_from_message_id));
+		})) continue;
 		const ownedRowIds = new Map<string, string[]>(work.rule.owns.map((table) => [table, []]));
-		for (const branch of imports) for (const [table, rows] of backup.byBranch.get(branch) ?? []) {
-			for (const row of rows) if (typeof row.id === "string") ownedRowIds.get(table)?.push(row.id);
+		const forks: { source: string; target: string; anchor: string }[] = [];
+		const seeds: { table: string; source: string; target: string }[] = [];
+		const targets = new Map<string, string>();
+		// Topological walk: an incoming-only child follows the selected archive
+		// copy of its parent, whereas a diverged shared child forks from itself.
+		const children = Map.groupBy(backup.branches, (branch) => branch.parent_branch_id);
+		const queue = [...(children.get(null) ?? [])];
+		for (let index = 0; index < queue.length; index++) {
+			const branch = queue[index];
+			queue.push(...(children.get(branch.id) ?? []));
+			const divergence = divergences.get(branch.id);
+			if (!divergence && current.byBranch.has(branch.id)) continue;
+			const family = backup.byBranch.get(branch.id)!;
+			if (divergence) {
+				const matchingLegacy = current.branches.flatMap((candidate) => {
+					if (!/^brnch-merge-[0-9a-f]{64}$/.test(candidate.id) || candidate.parent_branch_id !== branch.id ||
+						candidate.forked_from_message_id === null || !divergence.prefix.has(candidate.forked_from_message_id)) return [];
+					const mapping = legacySeeds(branch.id, candidate.id, family, current.byBranch.get(candidate.id)!, matchesAttachments);
+					return mapping === null ? [] : [{ id: candidate.id, mapping }];
+				});
+				if (matchingLegacy.length === 1) {
+					targets.set(branch.id, matchingLegacy[0].id);
+					seeds.push(...matchingLegacy[0].mapping);
+					continue;
+				}
+			}
+			const parent = divergence ? branch.id : branch.parent_branch_id === null ? null : targets.get(branch.parent_branch_id) ?? branch.parent_branch_id;
+			const assets = new Set<string>();
+			for (const table of ["messages", "message_variants"]) for (const row of family.get(table) ?? []) {
+				for (const asset of attachmentIds(row.attachments_json, table) ?? []) assets.add(asset);
+			}
+			const files = [...assets].sort().map((asset) => [asset, assetDigests?.get(asset) ?? null]);
+			const digest = createHash("sha256").update(canonicalJsonString([id, branch.id, parent, [...family].map(([table, rows]) => [table, canonicalRows(rows)]), files])).digest("hex");
+			const target = `brnch-merge-v2-${digest}`;
+			const liveTarget = db.query<Branch & { chat_id: string }, [string]>("SELECT * FROM chat_branches WHERE id = ?").get(target);
+			const sourceAnchor = divergence?.anchor ?? branch.forked_from_message_id;
+			const anchor = divergence || sourceAnchor === null ? sourceAnchor : seeds.find((seed) => seed.table === "messages" && seed.source === sourceAnchor)?.target ?? sourceAnchor;
+			if (liveTarget && (liveTarget.chat_id !== id || liveTarget.parent_branch_id !== parent ||
+				(divergence ? liveTarget.forked_from_message_id === null || !divergence.prefix.has(liveTarget.forked_from_message_id) : liveTarget.forked_from_message_id !== anchor))) { compatible = false; break; }
+			targets.set(branch.id, target);
+			for (const [table, rows] of family) for (const row of rows) {
+				if (typeof row.id !== "string") { compatible = false; break; }
+				const applied = table === "chat_branches" ? target : `merge-row-${createHash("sha256").update(canonicalJsonString([target, table, row.id])).digest("hex")}`;
+				const present = db.query(`SELECT 1 FROM main.${q(table)} WHERE id = ?`).get(applied) !== null;
+				if (present !== (liveTarget !== null) || (liveTarget && !current.byBranch.get(target)?.get(table)?.some((item) => item.id === applied))) { compatible = false; break; }
+				seeds.push({ table, source: row.id, target: applied });
+				if (!liveTarget) ownedRowIds.get(table)?.push(row.id);
+			}
+			if (!compatible) break;
+			if (!liveTarget && divergence) forks.push({ source: branch.id, target, anchor: divergence.anchor });
 		}
-		plans.set(encodedKey, { root: parent, target, anchor, alreadyImported: false, ownedRowIds });
+		if (compatible) plans.set(encodedKey, { forks, seeds, alreadyImported: ![...ownedRowIds.values()].some((ids) => ids.length > 0), ownedRowIds });
 	}
 	return plans;
 }

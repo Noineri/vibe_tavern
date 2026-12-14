@@ -15,12 +15,16 @@ export function attachmentIds(raw: unknown, table: string): ReadonlySet<string> 
 	return ids;
 }
 
-export function readChatAssetIds(db: Database, schema: "main" | typeof BACKUP_SCHEMA, chatId?: string): Set<string> {
+export function readChatAssetIds(db: Database, schema: "main" | typeof BACKUP_SCHEMA, chatId?: string, ownedRowIds?: ReadonlyMap<string, readonly string[]>): Set<string> {
 	const ids = new Set<string>();
 	for (const { table, column } of sites) {
 		const chatFilter = chatId === undefined ? "" : table === "messages" ? " AND chat_id = ?" : ` AND message_id IN (SELECT id FROM ${schema}.messages WHERE chat_id = ?)`;
 		const params: SQLQueryBindings[] = chatId === undefined ? [] : [chatId];
-		for (const row of db.query<{ payload: string }, SQLQueryBindings[]>(`SELECT DISTINCT ${q(column)} payload FROM ${schema}.${q(table)} WHERE ${q(column)} IS NOT NULL${chatFilter}`).all(...params)) {
+		const selected = ownedRowIds?.get(table);
+		if (selected?.length === 0) continue;
+		if (selected) params.push(JSON.stringify(selected));
+		const scope = selected ? " AND id IN (SELECT value FROM json_each(?))" : "";
+		for (const row of db.query<{ payload: string }, SQLQueryBindings[]>(`SELECT DISTINCT ${q(column)} payload FROM ${schema}.${q(table)} WHERE ${q(column)} IS NOT NULL${chatFilter}${scope}`).all(...params)) {
 			for (const id of attachmentIds(row.payload, table) ?? []) ids.add(id);
 		}
 	}

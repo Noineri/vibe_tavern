@@ -76,6 +76,7 @@ export interface ResolveArrivalDecisionsInput {
 	 *  "insert" by the engine (a half-applied overwrite is impossible by
 	 *  construction there; see the engine's B2c comment). */
 	readonly initialDecisions: ReadonlyMap<number, PendingVerdict>;
+	readonly mapId?: (table: string, id: string) => string;
 }
 
 export interface ResolveArrivalDecisionsResult {
@@ -102,7 +103,7 @@ export function resolveArrivalDecisions(input: ResolveArrivalDecisionsInput): Re
 		if (pk.length !== 1) {
 			throw new Error(`The merge engine cannot resolve an FK target of ${table}: expected a single-column primary key.`);
 		}
-		return db.query(`SELECT 1 FROM main.${q(table)} WHERE ${q(pk[0])} = ? LIMIT 1`).get(id) !== null;
+		return db.query(`SELECT 1 FROM main.${q(table)} WHERE ${q(pk[0])} = ? LIMIT 1`).get(input.mapId?.(table, id) ?? id) !== null;
 	};
 	let progressed = true;
 	while (progressed) {

@@ -205,6 +205,7 @@ export interface ApplyMergePoliciesInput {
 	readonly tracesIncluded: boolean;
 	/** Per flat-asset id, how the two sides' files compare. */
 	readonly assetFileFacts: Readonly<Record<string, AssetFileFact>>;
+	readonly incomingAssetDigests?: ReadonlyMap<string, string>;
 	readonly portraitFacts?: MergePortraitFacts;
 	/** RV-9: per file root, per backup-carried item id, how the two sides'
 	 *  files compare (merge-file-inventory.ts's probe of the staged tree vs
@@ -371,7 +372,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		// THE APPLY ONLY, transitively; for «take from backup» the same
 		// simulation captures the rows the replacement will cascade-remove
 		// (the traces-omitted write-back's capture and the lost count).
-		const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts) : new Map<string, never>();
+		const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests) : new Map<string, never>();
 		const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
 			...work,
 			classified: work.classified.map((item) => {
@@ -421,6 +422,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				perTable.set(oldId, newId);
 			};
 			const applied = { inserted: 0, overwritten: 0, keptBoth: applyCharacterVersions(db, versionPlans) };
+			for (const plan of branchImports.values()) for (const { table, source, target } of plan.seeds) seedMap(table, source, target);
 			const mediaEntities: MergeMediaEntityEntry[] = [];
 			const mediaAssets: MergeMediaAssetEntry[] = [];
 			const planAsset = (value: string, attachment?: true): void => {
@@ -476,7 +478,6 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				const keyValues = decodeKey(arrival.encodedKey);
 				const rootSeedsArrival = !(input.conflictPolicy === "take-backup" && arrival.classification === "conflict");
 				const branchImport = branchImportFor(entity);
-				if (branchImport) seedMap("chat_branches", branchImport.root, branchImport.target);
 				const idKeyedRoot = byTable.get(work.rule.root)?.primaryKeys.length === 1;
 				for (const table of [work.rule.root, ...work.rule.owns]) {
 					if (CONTENT_ADDRESSED_TABLES.has(table)) continue;
@@ -559,7 +560,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			entities.forEach((entity, index) => {
 				initialDecisions.set(index, input.conflictPolicy === "take-backup" && entity.arrival.classification === "conflict" ? "insert" : "pending");
 			});
-			const { decisions, skippedEntities } = resolveArrivalDecisions({ db, entities, byTable, owners, initialDecisions });
+			const { decisions, skippedEntities } = resolveArrivalDecisions({ db, entities, byTable, owners, initialDecisions, mapId: jsonLookup });
 
 			// ── B3. Flat-asset pointers: the probed file facts decide relocate
 			// (fresh id, pointer rewritten through the map) or copy (same id).
@@ -584,7 +585,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			for (const [index, entity] of entities.entries()) {
 				if (decisions.get(index) !== "insert" || !branchImportFor(entity)) continue;
 				const [chatId] = decodeKey(entity.arrival.encodedKey);
-				if (typeof chatId === "string") for (const assetId of readChatAssetIds(db, BACKUP_SCHEMA, chatId)) planAsset(assetId, true);
+				if (typeof chatId === "string") for (const assetId of readChatAssetIds(db, BACKUP_SCHEMA, chatId, entity.work.ownedRowIds)) planAsset(assetId, true);
 			}
 
 			// ── B3b (RV-9): the file-only content — user themes and the
@@ -627,8 +628,8 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 					if (input.conflictPolicy === "take-backup" && arrival.classification === "conflict" && table === work.rule.root) continue;
 					skippedRows[table] = (skippedRows[table] ?? 0) + count;
 				}
-				if (branchImport) db.query("UPDATE chat_branches SET parent_branch_id = ?, forked_from_message_id = ? WHERE id = ?")
-					.run(branchImport.root, branchImport.anchor, branchImport.target);
+				for (const fork of branchImport?.forks ?? []) db.query("UPDATE chat_branches SET parent_branch_id = ?, forked_from_message_id = ? WHERE id = ?")
+					.run(fork.source, fork.anchor, fork.target);
 				// A «take from backup» conflict's ROOT row was UPDATEd in place
 				// (B1) — it never passes the insert above, so its JSON fix-up
 				// runs through its unchanged key (see rewriteJsonForRootRow).
