@@ -139,6 +139,8 @@ import { inspectExtractedDb, type ReadRunningMigrationJournal, type WriteInspect
 import { analyseStagedBackupForMerge, type MergeAnalysis } from "./backup-merge-analysis.js";
 import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalSidecars, type LegacyWalReconcileResult, type ReadLegacyWalBytes } from "./legacy-wal-reconcile.js";
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
+import { verifyPortraitOwners } from "./portrait-restore-plan.js";
+import { PORTRAIT_BACKUP_KIND } from "./backup-portraits.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { type BackupManifest, type BackupManifestEntry } from "./backup-manifest.js";
 
@@ -608,6 +610,7 @@ async function checkExtractedArchive(input: {
 	// volume failures the named STORAGE refusal — OF-1), and the copy is
 	// removed with its own sidecars when the inspection ends.
 	const { entityCounts } = await inspectExtractedDb({
+		...(manifest?.kind === PORTRAIT_BACKUP_KIND ? { inspectSnapshot: (db) => verifyPortraitOwners(db, manifest.entries.map((entry) => entry.path)) } : {}),
 		dbFile,
 		uploadDir,
 		dbRelativePath,
