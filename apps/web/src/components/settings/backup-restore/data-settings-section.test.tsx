@@ -141,6 +141,7 @@ const ARCHIVES = [
     modifiedAt: "2026-12-01T00:00:00.000Z",
     archivedAt: "2026-12-01T00:00:00.000Z",
     kind: "auto-backup",
+    manifestKind: "db-only",
   },
   {
     name: "pre-restore-2026-12-02T00-00-00-000Z.vtbackup",
@@ -148,6 +149,17 @@ const ARCHIVES = [
     modifiedAt: "2026-12-02T00:00:00.000Z",
     archivedAt: "2026-12-02T00:00:00.000Z",
     kind: "pre-restore",
+    manifestKind: "full",
+  },
+  {
+    // OF-7: a since-OF-4 automatic copy — its row says the database with the
+    // themes and the skills, its own manifest's answer.
+    name: "auto-2026-12-03T00-00-00-000Z.vtbackup",
+    size: 8910,
+    modifiedAt: "2026-12-03T00:00:00.000Z",
+    archivedAt: "2026-12-03T00:00:00.000Z",
+    kind: "auto-backup",
+    manifestKind: "db-and-files",
   },
 ];
 
@@ -192,7 +204,7 @@ let usageReport: typeof USAGE = USAGE;
 let cleanupBodies: unknown[] = [];
 /** How many of the NEXT cleanup runs answer the named `preview_stale` 409. */
 let cleanupStaleRunsLeft = 0;
-let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string }[] = [];
+let archivesAnswer: readonly { name: string; size: number; modifiedAt: string; archivedAt: string; kind: string; manifestKind: string | null }[] = [];
 /** The list's per-request direct-local fact (RV-0) — flipped by the remote tests. */
 let archivesDirectLocal = true;
 /** The prior-install inventory the list route answers (RV-16) — the mock
@@ -1152,9 +1164,12 @@ describe("automatic backups", () => {
     // delete confirm's title); the sizes are the archive file's bytes.
     expect(await view.findByText("1.2 KB", { exact: false })).toBeTruthy();
     expect(view.getByText("4.5 KB", { exact: false })).toBeTruthy();
-    // The recovery dialog's identity lines by kind.
+    // The recovery dialog's identity lines by kind; OF-7: the automatic rows
+    // say what THEIR copy carries — the before-OF-4 one the database alone,
+    // the since-OF-4 one the database with the themes and the skills.
     expect(view.getByText("recovery_backup_pre_restore")).toBeTruthy();
     expect(view.getByText("recovery_backup_db_only")).toBeTruthy();
+    expect(view.getByText("recovery_backup_db_and_files")).toBeTruthy();
 
     // The FIRST delete button is the archives block's (the cleanup block's
     // older-than action carries the same label later in the DOM).

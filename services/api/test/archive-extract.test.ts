@@ -17,7 +17,7 @@ import { createGzip, deflateRawSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { strToU8, Zip, ZipDeflate, ZipPassThrough, zipSync } from "fflate";
 import { pack } from "tar-stream";
-import { ArchiveExtractError, extractArchive, resolveEntryPath } from "../src/server/archive-extract.js";
+import { ArchiveExtractError, extractArchive, readArchiveManifestJson, resolveEntryPath } from "../src/server/archive-extract.js";
 
 /**
  * POSIX permission bits have no Windows counterpart: `chmod` there only toggles
@@ -929,5 +929,105 @@ describe("extractArchive — dispatch", () => {
 		// The staging dir is discarded wholesale by the caller; what matters is
 		// that nothing escaped it.
 		expect(await exists("../escaped.txt")).toBe(false);
+	});
+});
+
+describe("readArchiveManifestJson — the manifest entry, read without extracting (OF-7)", () => {
+	/** One manifest.json as the create side writes it: a JSON object at the
+	 *  zip root. Only the fields the reader needs for the round-trip. */
+	const manifest = {
+		formatVersion: 1,
+		kind: "db-and-files",
+		vtVersion: "1.5.2-test",
+		lastMigrationCreatedAt: null,
+		appliedMigrationCount: 1,
+		createdAt: "2026-12-14T12:00:00.000Z",
+		sourcePlatform: process.platform,
+		secretsIncluded: true,
+		tracesIncluded: false,
+		entries: [],
+		skippedEntries: [],
+	};
+
+	it("reads the manifest of an archive whose entries stream with trailing data descriptors (the backup pump's shape)", async () => {
+		const archive = await makeStreamedZip("pumped.vtbackup", [
+			{ path: "vibe-tavern.db", bytes: mediaBytes(4096, -1), stored: false },
+			{ path: "manifest.json", bytes: new TextEncoder().encode(JSON.stringify(manifest)), stored: false },
+		]);
+
+		expect(await readArchiveManifestJson(archive)).toEqual(manifest);
+	});
+
+	it("reads a stored (uncompressed) manifest entry", async () => {
+		const archive = await makeStreamedZip("stored.vtbackup", [
+			{ path: "manifest.json", bytes: new TextEncoder().encode(JSON.stringify(manifest)), stored: true },
+		]);
+
+		expect(await readArchiveManifestJson(archive)).toEqual(manifest);
+	});
+
+	it("reads a manifest from a zipSync-built archive (the validator's fixture shape)", async () => {
+		const archive = await makeZip("sync.vtbackup", { "manifest.json": JSON.stringify(manifest) });
+
+		expect(await readArchiveManifestJson(archive)).toEqual(manifest);
+	});
+
+	it("answers null when the archive carries no manifest.json", async () => {
+		const archive = await makeZip("bare.vtbackup", { "other.json": "{}" });
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
+	});
+
+	it("answers null for bytes that never were a zip", async () => {
+		const archive = join(root, "text.vtbackup");
+		await writeFile(archive, "not an archive at all");
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
+	});
+
+	it("answers null for an unreadable file", async () => {
+		expect(await readArchiveManifestJson(join(root, "absent.vtbackup"))).toBeNull();
+	});
+
+	it("answers null when the manifest entry is not JSON", async () => {
+		const archive = await makeZip("badjson.vtbackup", { "manifest.json": "{not json" });
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
+	});
+
+	it("answers null when the manifest entry's declared data runs past the central directory", async () => {
+		// The record lie no writer emits: the central directory declares far
+		// more compressed data than the archive carries — the entry's data
+		// would run into the directory itself. Hand-assembled, exactly like
+		// the extractor's own record-lie cases.
+		const deflated = deflateRawSync(new TextEncoder().encode(JSON.stringify(manifest)));
+		const archive = await makeRawZipArchive("overrun.vtbackup", {
+			name: "manifest.json",
+			bytes: deflated,
+			method: 8,
+			declares: { compressedSize: deflated.length + 50_000 },
+		});
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
+	});
+
+	it("answers null when the manifest entry declares more bytes than this process reads whole", async () => {
+		// The hostile shape no writer emits: the central record declares an
+		// uncompressed size beyond the read ceiling for a tiny entry. Hand-
+		// assembled, exactly like the extractor's own record-lie cases.
+		const archive = await makeRawZipArchive("oversized.vtbackup", {
+			name: "manifest.json",
+			bytes: new TextEncoder().encode(JSON.stringify(manifest)),
+			method: 0,
+			declares: { uncompressedSize: 0x08000000 },
+		});
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
+	});
+
+	it("answers null for an archive whose extension is neither .zip nor .vtbackup", async () => {
+		const archive = await makeTarGz("other.tar.gz", [{ name: "manifest.json", content: JSON.stringify(manifest) }]);
+
+		expect(await readArchiveManifestJson(archive)).toBeNull();
 	});
 });

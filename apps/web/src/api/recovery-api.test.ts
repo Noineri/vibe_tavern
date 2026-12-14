@@ -347,6 +347,7 @@ const VALID_BACKUPS: RecoveryBackupsResponse = {
 			modifiedAt: "2026-12-07T09:00:00.000Z",
 			archivedAt: "2026-12-07T09:00:00.000Z",
 			kind: "other",
+			manifestKind: "full",
 		},
 		{
 			name: "auto-backup-20261206-090000.vtbackup",
@@ -354,6 +355,7 @@ const VALID_BACKUPS: RecoveryBackupsResponse = {
 			modifiedAt: "2026-12-06T09:00:00.000Z",
 			archivedAt: "2026-12-06T09:00:00.000Z",
 			kind: "auto-backup",
+			manifestKind: "db-and-files",
 		},
 	],
 };
@@ -457,6 +459,7 @@ describe("fetchRecoveryBackups", () => {
 							modifiedAt: "2026-12-06T09:00:00.000Z",
 							archivedAt: "2026-12-06T09:00:00.000Z",
 							kind: "mystery",
+							manifestKind: null,
 						},
 					],
 				},
@@ -465,6 +468,71 @@ describe("fetchRecoveryBackups", () => {
 		);
 
 		expect(await recoveryApi.fetchRecoveryBackups()).toEqual({ kind: "refused" });
+	});
+
+	// OF-7: the rows' content sentences read the per-row manifest fact — a
+	// list without it would say the database alone for every copy again, the
+	// defect OF-7 fixed.
+	it("refuses an item without a trustworthy manifestKind, and accepts every kind the server writes", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{
+					backups: [
+						{
+							name: "a.vtbackup",
+							size: 1,
+							modifiedAt: "2026-12-06T09:00:00.000Z",
+							archivedAt: "2026-12-06T09:00:00.000Z",
+							kind: "auto-backup",
+						},
+					],
+				},
+				200,
+			),
+		);
+		expect(await recoveryApi.fetchRecoveryBackups()).toEqual({ kind: "refused" });
+
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{
+					backups: [
+						{
+							name: "a.vtbackup",
+							size: 1,
+							modifiedAt: "2026-12-06T09:00:00.000Z",
+							archivedAt: "2026-12-06T09:00:00.000Z",
+							kind: "auto-backup",
+							manifestKind: "mystery",
+						},
+					],
+				},
+				200,
+			),
+		);
+		expect(await recoveryApi.fetchRecoveryBackups()).toEqual({ kind: "refused" });
+
+		for (const manifestKind of ["full", "db-only", "db-and-files", null] as const) {
+			globalThis.fetch = mockFetch(async () =>
+				jsonResponse(
+					{
+						backups: [
+							{
+								name: "a.vtbackup",
+								size: 1,
+								modifiedAt: "2026-12-06T09:00:00.000Z",
+								archivedAt: "2026-12-06T09:00:00.000Z",
+								kind: "auto-backup",
+								manifestKind,
+							},
+						],
+					},
+					200,
+				),
+			);
+			const result = await recoveryApi.fetchRecoveryBackups();
+			expect(result.kind).toBe("list");
+			if (result.kind === "list") expect(result.backups[0]?.manifestKind).toBe(manifestKind);
+		}
 	});
 
 	it("accepts an empty list", async () => {

@@ -344,7 +344,9 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		expect(await res.json()).toEqual({
 			// FIX-V1: the row carries `archivedAt` too — the name-stamp date the
 			// screens render (here the file name carries no stamp, so it equals
-			// the mtime the server read).
+			// the mtime the server read). OF-7: the row carries `manifestKind`
+			// too — null here, the bytes are not an archive, so the row falls
+			// back to the checked-when-chosen sentence.
 			backups: [
 				{
 					name: ARCHIVE_NAME,
@@ -352,6 +354,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 					modifiedAt: expect.any(String),
 					archivedAt: expect.any(String),
 					kind: "auto-backup",
+					manifestKind: null,
 				},
 			],
 		});

@@ -438,6 +438,17 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
     if (archive["kind"] !== "auto-backup" && archive["kind"] !== "pre-restore" && archive["kind"] !== "other") {
       return { kind: "refused" };
     }
+    // OF-7: what the copy carries — the row's content sentence reads it. A
+    // row without the fact is a list this build cannot trust: the rows would
+    // silently all say the database alone again, the defect OF-7 fixed.
+    if (
+      archive["manifestKind"] !== null &&
+      archive["manifestKind"] !== "full" &&
+      archive["manifestKind"] !== "db-only" &&
+      archive["manifestKind"] !== "db-and-files"
+    ) {
+      return { kind: "refused" };
+    }
   }
   return { kind: "list", archives: archives as RestorableArchive[], directLocal: body.directLocal };
 }

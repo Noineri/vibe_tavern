@@ -4943,6 +4943,7 @@
   "recovery_backup_update_point": "Копия, сделанная перед этим обновлением",
   "recovery_backup_pre_restore": "Копия, сделанная перед восстановлением",
   "recovery_backup_full": "Всё: база и картинки",
+  "recovery_backup_db_and_files": "База, темы и навыки. Картинки остаются текущими.",
   "recovery_backup_db_only": "Только база: персонажи, чаты, настройки. Картинки остаются текущими.",
   "recovery_backup_unknown_content": "Содержимое проверится при выборе",
   "recovery_restore_list_loading": "Загружаю список копий…",

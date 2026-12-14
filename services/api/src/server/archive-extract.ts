@@ -122,6 +122,103 @@ export async function declaredUncompressedSize(archivePath: string): Promise<num
 	}
 }
 
+/** Above this size a manifest entry is not something this process reads
+ *  whole — an honest manifest (every packed entry's path, size and SHA-256,
+ *  ~150 bytes per entry) stays orders of magnitude below it even for an
+ *  install of hundreds of thousands of files. */
+const MANIFEST_MAX_BYTES = 64 * 1024 * 1024;
+/** The manifest entry's name, exactly as the create side writes it — at the
+ *  zip root (the manifest contract in backup-manifest.ts). */
+const MANIFEST_ENTRY_NAME = "manifest.json";
+
+/**
+ * The parsed JSON of the archive's `manifest.json` entry, read from the same
+ * central-directory records (and the ONE reader) extraction is driven by,
+ * answered WITHOUT extracting — the archive-lists' per-row content fact
+ * (OF-7) asks one manifest per listed archive, and extracting each whole
+ * archive for it would be absurd. Answers null when it cannot know without
+ * extracting — a non-zip (`.tar.gz`), an unreadable file, a malformed or
+ * hostile archive, an absent manifest (a legacy data-dir zip), an oversized
+ * or unreadable manifest entry. Null is the caller's fallback signal; the
+ * JSON itself is UNTRUSTED — the domain's ONE manifest parse
+ * (backup-manifest-parse.ts) judges it, never this function. This is never a
+ * second zip reader — it is `readZipDirectory` answering one more question
+ * the extractor already reads, with `declaredUncompressedSize`'s own
+ * without-extracting shape.
+ */
+export async function readArchiveManifestJson(archivePath: string): Promise<unknown | null> {
+	const lower = archivePath.toLowerCase();
+	if (!lower.endsWith(".zip") && !lower.endsWith(".vtbackup")) return null;
+	let handle: FileHandle;
+	try {
+		handle = await open(archivePath, "r");
+	} catch {
+		return null;
+	}
+	try {
+		const { entries, directoryStart, base } = await readZipDirectory(handle, (await handle.stat()).size);
+		// The manifest contract's exact root name — a nested or differently
+		// spelled entry is not the manifest, and the validator's extraction
+		// would not find it under this name either.
+		const entry = entries.find((candidate) => candidate.name === MANIFEST_ENTRY_NAME);
+		if (entry === undefined) return null;
+		if ((entry.flags & FLAG_ENCRYPTED) !== 0) return null;
+		if (entry.method !== METHOD_STORED && entry.method !== METHOD_DEFLATED) return null;
+		if (entry.uncompressedSize > MANIFEST_MAX_BYTES) return null;
+		// The local header locates the data — its name and extra field may
+		// differ in length from the directory's copy (the extractor's rule),
+		// and the streamed pump's local header carries no sizes at all.
+		const localAt = entry.localOffset + base;
+		if (localAt < 0 || localAt + LOCAL_BYTES > directoryStart) return null;
+		const local = viewOf(await readExactly(handle, localAt, LOCAL_BYTES));
+		if (u32(local, 0) !== LOCAL_SIGNATURE) return null;
+		const dataStart = localAt + LOCAL_BYTES + u16(local, 26) + u16(local, 28);
+		if (dataStart + entry.compressedSize > directoryStart) return null;
+
+		const parts: Uint8Array[] = [];
+		let total = 0;
+		if (entry.method === METHOD_STORED) {
+			// A stored entry's compressed bytes ARE its contents — the extractor
+			// refuses the two-sizes lie before reading, and so does this read.
+			if (entry.compressedSize !== entry.uncompressedSize) return null;
+			for await (const chunk of entryData(handle, dataStart, entry.compressedSize)) {
+				parts.push(chunk);
+				total += chunk.length;
+			}
+		} else {
+			const source = Readable.from(entryData(handle, dataStart, entry.compressedSize), { objectMode: false });
+			await pipeline(
+				source,
+				createInflateRaw(),
+				// The same while-streaming guard the extractor inflates under: a
+				// record that promises small and inflates huge never reaches the
+				// buffer whole.
+				sizeGuard(entry.uncompressedSize, entry.name),
+				async (chunks: AsyncIterable<Uint8Array>) => {
+					for await (const chunk of chunks) {
+						parts.push(chunk);
+						total += chunk.length;
+					}
+				},
+			);
+		}
+		// The records' declared size decides the read — a short inflate is a
+		// truncated manifest, never a guess about where it ends.
+		if (total !== entry.uncompressedSize) return null;
+		try {
+			return JSON.parse(Buffer.concat(parts).toString("utf-8"));
+		} catch {
+			return null;
+		}
+	} catch {
+		// A malformed or unreadable archive answers null: the row's fact is
+		// advisory, and the archive's fault stays the validator's to name.
+		return null;
+	} finally {
+		await handle.close();
+	}
+}
+
 // ─── Path safety ────────────────────────────────────────────────────────────
 
 /**

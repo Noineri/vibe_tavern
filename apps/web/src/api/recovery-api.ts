@@ -215,9 +215,10 @@ export async function retryRecovery(token: string): Promise<RecoveryRetryResult>
  * Runtime guard over the backups list contract: a `backups` array whose
  * items each carry the fields the dialog reads — name, size, modifiedAt,
  * archivedAt (FIX-V1: the server-derived stamp-in-name date the rows
- * render), kind (one of the list's three). Field-by-field, never a blind
- * cast — a list this build cannot trust must fall back to the failed-list
- * line, not paint half-usable rows.
+ * render), kind (one of the list's three), manifestKind (OF-7: what the
+ * copy's own manifest says it carries, null when it cannot be read). Field-
+ * by-field, never a blind cast — a list this build cannot trust must fall
+ * back to the failed-list line, not paint half-usable rows.
  */
 export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBackupsResponse {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -225,6 +226,7 @@ export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBack
 	const backups: unknown = candidate.backups;
 	if (!Array.isArray(backups)) return false;
 	const kinds: readonly string[] = ["auto-backup", "pre-restore", "other"];
+	const manifestKinds: readonly string[] = ["full", "db-only", "db-and-files"];
 	for (const item of backups) {
 		if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
 		const archive = item as Record<string, unknown>;
@@ -233,6 +235,12 @@ export function isRecoveryBackupsResponse(value: unknown): value is RecoveryBack
 		if (typeof archive["modifiedAt"] !== "string") return false;
 		if (typeof archive["archivedAt"] !== "string") return false;
 		if (typeof archive["kind"] !== "string" || !kinds.includes(archive["kind"])) return false;
+		// OF-7: the row's content sentence reads the manifest fact — a list
+		// without it would silently say the database alone again, the defect
+		// OF-7 fixed.
+		if (archive["manifestKind"] !== null && (typeof archive["manifestKind"] !== "string" || !manifestKinds.includes(archive["manifestKind"]))) {
+			return false;
+		}
 	}
 	return true;
 }

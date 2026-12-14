@@ -12,6 +12,10 @@
 export interface ArchiveRowFacts {
   readonly name: string;
   readonly kind: "auto-backup" | "pre-restore" | "other";
+  /** What the row's own manifest says it carries, as the wire read it from
+   *  the archive (`RestorableArchive["manifestKind"]`, OF-7); null when the
+   *  manifest could not be read or could not be trusted. */
+  readonly manifestKind: "full" | "db-only" | "db-and-files" | null;
 }
 
 /** Static literals only — never a dynamic key (i18n extraction). */
@@ -22,6 +26,7 @@ export const ARCHIVE_IDENTITY_KEYS = {
 
 export const ARCHIVE_CONTENT_KEYS = {
   full: "recovery_backup_full",
+  dbAndFiles: "recovery_backup_db_and_files",
   dbOnly: "recovery_backup_db_only",
   unknown: "recovery_backup_unknown_content",
 } as const;
@@ -33,16 +38,33 @@ export interface ArchiveIdentity {
 
 /**
  * The approved rules in their order of precedence (SU-11/C2, owner-approved
- * copy of 2026-12-07): the update's own copy wins BY NAME (`restorePointName`
- * — null outside the recovery screen, which is the only surface that knows
- * one), then a pre-restore copy by kind, then the automatic backups (database
- * alone, without pictures), and anything else is checked only when chosen.
+ * copy of 2026-12-07; the automatic rows made per-copy by OF-7): the update's
+ * own copy wins BY NAME (`restorePointName` — null outside the recovery
+ * screen, which is the only surface that knows one), then a pre-restore copy
+ * by kind, then the automatic backups — each says what ITS OWN manifest says
+ * it carries (a copy since OF-4: the database with the themes and the
+ * skills; one from before OF-4: the database alone), and anything else — an
+ * automatic copy with an unreadable manifest included — is checked only when
+ * chosen.
  */
 export function archiveIdentity(archive: ArchiveRowFacts, restorePointName: string | null): ArchiveIdentity {
   if (restorePointName !== null && archive.name === restorePointName) {
     return { identityKey: "updatePoint", contentKey: "full" };
   }
   if (archive.kind === "pre-restore") return { identityKey: "preRestore", contentKey: "full" };
-  if (archive.kind === "auto-backup") return { identityKey: null, contentKey: "dbOnly" };
+  if (archive.kind === "auto-backup") {
+    // OF-7: the row says what THIS copy carries — the kind its own manifest
+    // declares, read from the archive on the wire. A copy since OF-4 carries
+    // the database WITH the file-based themes and skills (db-and-files); one
+    // from before OF-4 the database alone (db-only). A manifest that could
+    // not be read or trusted (null) keeps the checked-when-chosen sentence;
+    // a manifest that parses says what it says — a `full` kind on an
+    // auto-named file (a renamed full backup) renders the everything
+    // sentence.
+    if (archive.manifestKind === "db-and-files") return { identityKey: null, contentKey: "dbAndFiles" };
+    if (archive.manifestKind === "db-only") return { identityKey: null, contentKey: "dbOnly" };
+    if (archive.manifestKind === "full") return { identityKey: null, contentKey: "full" };
+    return { identityKey: null, contentKey: "unknown" };
+  }
   return { identityKey: null, contentKey: "unknown" };
 }

@@ -3085,6 +3085,7 @@ export default interface Resources {
     "reasoning_effort_fallback_hint": "Choose which direction to look for a supported level.",
     "reasoning_effort_fallback_lower": "Use a lower level",
     "reasoning_effort_fallback_notice": "{model}: {requested} was unavailable. Used {accepted} instead.",
+    "recovery_backup_db_and_files": "The database, the themes and the skills. Pictures stay as they are.",
     "recovery_backup_db_only": "Database only: characters, chats, settings. Pictures stay as they are.",
     "recovery_backup_full": "Everything: the database and the pictures",
     "recovery_backup_pre_restore": "A copy made before a restore",

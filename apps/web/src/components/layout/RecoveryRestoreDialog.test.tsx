@@ -6,7 +6,9 @@
  *   - the list in the server's order, each row with its date (the user's
  *     locale, MINUTE precision — the seconds are gone, SU-11/P item 4), size
  *     and content line — one row per content rule (the update's own copy by
- *     name, a pre-restore copy by kind, an auto-backup, anything else);
+ *     name, a pre-restore copy by kind, an automatic backup by what ITS OWN
+ *     manifest says it carries — OF-7 — and anything else checked only when
+ *     chosen);
  *   - the update's own copy chosen by default and nothing chosen without it;
  *   - the Restore button disabled until a row is chosen;
  *   - Cancel and Escape close it (Escape is the control that proves the
@@ -56,6 +58,7 @@ installI18nContextSeam({
 		"recovery_backup_update_point",
 		"recovery_backup_pre_restore",
 		"recovery_backup_full",
+		"recovery_backup_db_and_files",
 		"recovery_backup_db_only",
 		"recovery_backup_unknown_content",
 		"recovery_restore_list_loading",
@@ -141,15 +144,28 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 	};
 }
 
-function makeArchive(name: string, kind: Archive["kind"], modifiedAt: string, size: number, archivedAt: string = modifiedAt): Archive {
-	return { name, size, modifiedAt, archivedAt, kind };
+function makeArchive(
+	name: string,
+	kind: Archive["kind"],
+	modifiedAt: string,
+	size: number,
+	archivedAt: string = modifiedAt,
+	manifestKind: Archive["manifestKind"] = null,
+): Archive {
+	return { name, size, modifiedAt, archivedAt, kind, manifestKind };
 }
 
 const UPDATE_POINT = makeArchive(UPDATE_POINT_NAME, "other", "2026-12-07T09:00:00.000Z", FULL_SIZE);
 const PRE_RESTORE = makeArchive("pre-restore-20261206-120000.vtbackup", "pre-restore", "2026-12-06T12:00:00.000Z", FULL_SIZE);
-const AUTO_BACKUP = makeArchive("auto-backup-20261205-090000.vtbackup", "auto-backup", "2026-12-05T09:00:00.000Z", DB_SIZE);
+// OF-7: an automatic backup's content line reads its own manifest kind —
+// this fixture is a pre-OF-4 copy (the database alone).
+const AUTO_BACKUP = makeArchive("auto-backup-20261205-090000.vtbackup", "auto-backup", "2026-12-05T09:00:00.000Z", DB_SIZE, "2026-12-05T09:00:00.000Z", "db-only");
+// A since-OF-4 copy (the database with the themes and the skills), and one
+// whose manifest could not be read (the checked-when-chosen fallback).
+const AUTO_BACKUP_NEW = makeArchive("auto-backup-20261209-090000.vtbackup", "auto-backup", "2026-12-09T09:00:00.000Z", DB_SIZE, "2026-12-09T09:00:00.000Z", "db-and-files");
+const AUTO_BACKUP_UNREADABLE = makeArchive("auto-backup-20261203-090000.vtbackup", "auto-backup", "2026-12-03T09:00:00.000Z", DB_SIZE);
 const OTHER = makeArchive("manual-backup-20261204.vtbackup", "other", "2026-12-04T09:00:00.000Z", DB_SIZE);
-const LATER_ARCHIVE = makeArchive("auto-backup-20261208-090000.vtbackup", "auto-backup", "2026-12-08T09:00:00.000Z", DB_SIZE);
+const LATER_ARCHIVE = makeArchive("auto-backup-20261208-090000.vtbackup", "auto-backup", "2026-12-08T09:00:00.000Z", DB_SIZE, "2026-12-08T09:00:00.000Z", "db-only");
 
 /** The dialog's minute-precision date options (SU-11/P item 4: the seconds
  * are gone — the seconds ONLY, every field stays numeric as before; the
@@ -168,6 +184,7 @@ const COPY = {
 	identityUpdatePoint: "The copy made before this update",
 	identityPreRestore: "A copy made before a restore",
 	contentFull: "Everything: the database and the pictures",
+	contentDbAndFiles: "The database, the themes and the skills. Pictures stay as they are.",
 	contentDbOnly: "Database only: characters, chats, settings. Pictures stay as they are.",
 	contentUnknown: "What it holds is checked when it is chosen",
 	loading: "Loading the list of backups…",
@@ -320,22 +337,26 @@ describe("RecoveryRestoreDialog the restore list", () => {
 		// The default fixture names UPDATE_POINT as the update's own copy — the
 		// name rule (this row's identity and "full" content) needs it; the
 		// default choice it brings is asserted here too.
-		const view = await openAtList(makeRecovery(), [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP, OTHER]);
+		const view = await openAtList(makeRecovery(), [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP_NEW, AUTO_BACKUP, AUTO_BACKUP_UNREADABLE, OTHER]);
 
 		expect(view.getByRole("radiogroup")).toBeTruthy();
 		const rows = radioRows(view);
-		expect(rows).toHaveLength(4);
+		expect(rows).toHaveLength(6);
 
 		// Server order, newest first.
 		expect(rows[0]?.textContent).toContain(COPY.identityUpdatePoint);
 		expect(rows[0]?.textContent).toContain(COPY.contentFull);
 		expect(rows[1]?.textContent).toContain(COPY.identityPreRestore);
 		expect(rows[1]?.textContent).toContain(COPY.contentFull);
-		expect(rows[2]?.textContent).toContain(COPY.contentDbOnly);
-		expect(rows[3]?.textContent).toContain(COPY.contentUnknown);
+		// OF-7: an automatic backup's row says what THAT copy carries — its own
+		// manifest kind, read on the wire.
+		expect(rows[2]?.textContent).toContain(COPY.contentDbAndFiles);
+		expect(rows[3]?.textContent).toContain(COPY.contentDbOnly);
+		expect(rows[4]?.textContent).toContain(COPY.contentUnknown);
+		expect(rows[5]?.textContent).toContain(COPY.contentUnknown);
 
 		// Every row carries its date (the user's locale) and its size.
-		for (const [index, archive] of [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP, OTHER].entries()) {
+		for (const [index, archive] of [UPDATE_POINT, PRE_RESTORE, AUTO_BACKUP_NEW, AUTO_BACKUP, AUTO_BACKUP_UNREADABLE, OTHER].entries()) {
 			expect(rows[index]?.textContent).toContain(dateOf(archive));
 			expect(rows[index]?.textContent).toContain(formatBytes(archive.size));
 		}

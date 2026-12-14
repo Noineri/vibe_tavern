@@ -13,6 +13,9 @@ import type { Stats } from "node:fs";
 import { join, resolve } from "node:path";
 import { isAutoBackupName, parseAutoBackupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
 import { isRestorePointName, parseRestorePointTimestamp } from "./restore-point-retention.js";
+import { parseManifest } from "./backup-manifest-parse.js";
+import type { BackupManifestKind } from "./backup-manifest.js";
+import { readArchiveManifestJson } from "../../server/archive-extract.js";
 
 /** One restorable archive's kind on the recovery screen's list. */
 export type RestorableArchiveKind = "auto-backup" | "pre-restore" | "other";
@@ -30,6 +33,15 @@ export interface RestorableArchive {
 	 *  server; the components never re-derive it. */
 	readonly archivedAt: string;
 	readonly kind: RestorableArchiveKind;
+	/** What THIS archive's own manifest says it carries (OF-7) — the manifest
+	 *  kind (`full` / `db-only` / `db-and-files`), read from the archive's
+	 *  central directory WITHOUT extracting it and put through the ONE
+	 *  manifest parse. null when the manifest cannot be read or cannot be
+	 *  trusted (an absent one — a legacy or foreign archive —, a malformed
+	 *  archive, a manifest the parse refuses): the row KEEPS its place, and
+	 *  the screens fall back to the sentence that says the content is checked
+	 *  when the copy is chosen. */
+	readonly manifestKind: BackupManifestKind | null;
 }
 
 /**
@@ -102,6 +114,12 @@ export async function listRestorableArchives(
 			// THE restore point of this failure is the recovery status's
 			// knowledge (an earlier unit carries the path), not a name rule.
 			kind: isAutoBackupName(dirent.name) ? "auto-backup" : isRestorePointName(dirent.name) ? "pre-restore" : "other",
+			// OF-7: the row's content fact is what THIS archive's own manifest
+			// says it carries — read from the central directory without
+			// extracting, never inferred from the name (an `auto-` name with a
+			// `db-only` manifest IS a pre-OF-4 copy; a full backup under any
+			// name still says what it carries).
+			manifestKind: await rowManifestKind(join(backupsDir, dirent.name)),
 		});
 	}
 	// Newest first BY THE TAKEN MOMENT (FIX-V2): the list orders on
@@ -114,4 +132,29 @@ export async function listRestorableArchives(
 		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 	});
 	return archives;
+}
+
+/**
+ * The content fact OF-7 adds to every row: what THIS archive's own manifest
+ * says it carries. The untrusted JSON goes through the ONE manifest parse
+ * (`parseManifest` — the validator's own gate, so a manifest that lies about
+ * its kind or carries entries outside its kind cannot dress the row in a
+ * sentence it does not earn, and a manifest from a newer Vibe Tavern falls
+ * back like any unreadable one). Any failure — a non-zip, a malformed
+ * archive, an absent manifest (a legacy or foreign archive), a manifest the
+ * parse refuses — is `null`, and the row KEEPS its place: the screens fall
+ * back to the sentence that says the content is checked when the copy is
+ * chosen. Silent by design: an absent manifest is a legitimate archive shape
+ * (the validator's legacy zip), not an abnormality the list would log.
+ */
+async function rowManifestKind(archivePath: string): Promise<BackupManifestKind | null> {
+	const json = await readArchiveManifestJson(archivePath);
+	if (json === null) return null;
+	try {
+		return parseManifest(json).kind;
+	} catch {
+		// The manifest exists but is not one this build can trust — the
+		// checked-when-chosen fallback is the row's answer.
+		return null;
+	}
 }

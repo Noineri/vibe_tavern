@@ -54,6 +54,8 @@ interface WireArchive {
 	/** The archive name's own stamp (FIX-V1) — the taken moment, not the copy time. */
 	archivedAt: string;
 	kind: "auto-backup" | "pre-restore" | "other";
+	/** What the archive's own manifest says it carries (OF-7); null when the manifest cannot be read. */
+	manifestKind: "full" | "db-only" | "db-and-files" | null;
 }
 
 let dataRoot = "";
@@ -227,6 +229,12 @@ describe("GET /api/backup/archives — the Data section's list", () => {
 		// FIX-V1: the row carries the name's own stamp as `archivedAt` — the
 		// auto backup's date is its NAME's moment, not this seed file's mtime.
 		expect(body.archives[1]?.archivedAt).toBe("2026-01-01T00:00:00.000Z");
+		// OF-7: the content fact reads the archive's own manifest — these seed
+		// archives are real create-pipeline bytes (kind "full") under both
+		// names, so even the auto-named row says what it carries, not what its
+		// name suggests.
+		expect(body.archives[0]?.manifestKind).toBe("full");
+		expect(body.archives[1]?.manifestKind).toBe("full");
 	});
 
 	it("an empty backups folder answers an empty list", async () => {

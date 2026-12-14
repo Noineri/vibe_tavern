@@ -529,6 +529,7 @@ describe("the archives already in backups/", () => {
 		modifiedAt: "2026-12-01T00:00:00.000Z",
 		archivedAt: "2026-12-01T00:00:00.000Z",
 		kind: "auto-backup",
+		manifestKind: null,
 	};
 
 	it("lists a valid body and refuses a hostile item", async () => {
@@ -552,6 +553,23 @@ describe("the archives already in backups/", () => {
 		// trust — the warning would silently never show.
 		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [ARCHIVE] }));
 		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
+	});
+
+	// OF-7: the rows' content sentences read the per-row manifest fact — a
+	// list without it would say the database alone for every copy again, the
+	// defect OF-7 fixed, and a value the server never writes is a list this
+	// build cannot trust.
+	it("refuses a row without a trustworthy manifestKind, and accepts every kind the server writes", async () => {
+		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, manifestKind: undefined }], directLocal: true }));
+		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
+
+		globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, manifestKind: "mysterious" }], directLocal: true }));
+		expect(await backupApi.listBackupArchives()).toEqual({ kind: "refused" });
+
+		for (const manifestKind of ["full", "db-only", "db-and-files", null] as const) {
+			globalThis.fetch = mockFetch(async () => jsonOk({ archives: [{ ...ARCHIVE, manifestKind }], directLocal: true }));
+			expect(await backupApi.listBackupArchives()).toEqual({ kind: "list", archives: [{ ...ARCHIVE, manifestKind }], directLocal: true });
+		}
 	});
 
 	// FIX-V1 (finding 4): the section renders `archivedAt` — the name's own
