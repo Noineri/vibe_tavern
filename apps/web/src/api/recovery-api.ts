@@ -138,6 +138,15 @@ export function isRecoveryStatusResponse(value: unknown): value is RecoveryStatu
 		if (typeof restore["finishedAt"] !== "string") return false;
 		if (restore["reason"] !== null && typeof restore["reason"] !== "string") return false;
 	}
+	// OF-6: the damaged marker's choice — an object with an `available`
+	// boolean and a null-or-string `evidence`. Demanded like every other
+	// field: a status this build cannot trust falls back to the generic
+	// error, never paints half a screen.
+	const startAnyway: unknown = info.startAnyway;
+	if (typeof startAnyway !== "object" || startAnyway === null || Array.isArray(startAnyway)) return false;
+	const choice = startAnyway as Record<string, unknown>;
+	if (typeof choice["available"] !== "boolean") return false;
+	if (choice["evidence"] !== null && typeof choice["evidence"] !== "string") return false;
 	return true;
 }
 
@@ -314,5 +323,56 @@ export async function stageRecoveryRestore(token: string, name: string): Promise
 		status: response.status,
 		code: typeof reason === "string" && reason !== "" ? reason : null,
 		cause: typeof cause === "string" && cause !== "" ? cause : null,
+	};
+}
+
+/** The Start anyway call's result (OF-6): a discriminated RESULT, never a
+ *  thrown error — on this screen a failed request is a state to draw. */
+export type RecoveryStartAnywayResult =
+	| { readonly kind: "accepted" }
+	| {
+			readonly kind: "refused";
+			/** The HTTP status of the refusal; null when no answer came. */
+			readonly status: number | null;
+			/** The server's stable code (`error.details.reason`); null when the
+			 *  body carries none — a developer-facing fact; the dialog renders
+			 *  the ONE approved refusal line for every refusal (OF-6's
+			 *  verbatim copy). */
+			readonly code: string | null;
+	  };
+
+/**
+ * `POST /api/recovery/start-anyway` — the damaged marker's Start anyway
+ * (OF-6): the confirmed press sets the damaged pending-restore marker aside,
+ * records the Data section's warning and runs the start again in the same
+ * process. 202 is `accepted` — the answer went out BEFORE the rerun, so the
+ * reload carries the user into the app or into this screen again (the retry
+ * button's own contract). Every refusal carries the HTTP status (null when
+ * no answer came) and the stable code from `error.details.reason` (null when
+ * the body carries none); the token rides RECOVERY_TOKEN_HEADER and the
+ * request's body is not read.
+ */
+export async function startRecoveryAnyway(token: string): Promise<RecoveryStartAnywayResult> {
+	let response: Response;
+	try {
+		response = await apiFetch("/api/recovery/start-anyway", {
+			method: "POST",
+			headers: { [RECOVERY_TOKEN_HEADER]: token },
+		});
+	} catch {
+		return { kind: "refused", status: null, code: null };
+	}
+	if (response.status === 202) return { kind: "accepted" };
+	let body: unknown;
+	try {
+		body = await response.json();
+	} catch {
+		return { kind: "refused", status: response.status, code: null };
+	}
+	const reason = (body as { error?: { details?: { reason?: unknown } } } | null)?.error?.details?.reason;
+	return {
+		kind: "refused",
+		status: response.status,
+		code: typeof reason === "string" && reason !== "" ? reason : null,
 	};
 }

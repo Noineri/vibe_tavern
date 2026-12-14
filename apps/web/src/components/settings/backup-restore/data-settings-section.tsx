@@ -30,9 +30,11 @@
  * (RV-12): an applied merge renders the accounting RV-11 records (added /
  * replaced / kept both, the themes and skills, the skips and the losses),
  * a failed restore that recovery could not finish says the next start will
- * finish or undo it, and any record carrying the changed-after-copy fact
- * (RV-6) or drift reasons says the result may differ from the preview. The
- * server's technical line rides under the sentence as before.
+ * finish or undo it, a start the user chose over a damaged restore note
+ * (OF-6) says the replacement may have reached the database — check your
+ * data, and any record carrying the changed-after-copy fact (RV-6) or drift
+ * reasons says the result may differ from the preview. The server's
+ * technical line rides under the sentence as before.
  *
  * The staged notice also marks this tab for the return: the boot consume
  * (`restore-return-mark.ts`, called from main.tsx) reopens this section
@@ -75,6 +77,15 @@ const OUTCOME_TITLE_KEYS = {
 } as const;
 
 const INCOMPLETE_TITLE_KEY = "settings_data_restore_outcome_incomplete";
+
+/** OF-6: the start the user chose over a damaged restore note gets its own
+ *  warning sentence — the replacement may have reached the database. The
+ *  reason code is written by the recovery app's start-anyway action
+ *  (`services/api/src/server/pending-restore-damaged-marker.ts`,
+ *  DAMAGED_MARKER_START_ANYWAY_REASON); the web reads the recorded reasons
+ *  as literals, like `recovery_incomplete` above. The sentence is the
+ *  owner-approved copy (2026-12-13), used verbatim. */
+const STARTED_OVER_DAMAGED_MARKER_TITLE_KEY = "settings_data_restore_outcome_started_over_damaged_marker";
 
 /** The drift reasons' sentence keys — the wire's stable codes (RV-11's
  *  `MERGE_PREVIEW_DRIFT_REASONS`), mapped like the refusal codes. */
@@ -288,6 +299,9 @@ export function DataSettingsSection() {
 function RestoreOutcomeNotice({ outcome }: { outcome: NonNullable<BackupRestoreStatus> }) {
   const { t } = useT();
   const applied = outcome.status === "applied";
+  // OF-6: the forced start's own warning keyed on the reason the recovery
+  // app's start-anyway action wrote — it outranks the plain failed sentence.
+  const startAnyway = outcome.status === "failed" && outcome.reason === "damaged_marker_start_anyway";
   const incomplete = outcome.status === "failed" && outcome.reason === "recovery_incomplete";
   const technical = outcome.detail ?? outcome.reason;
   // The merge accounting rides applied outcomes only (RV-11) — a
@@ -318,7 +332,7 @@ function RestoreOutcomeNotice({ outcome }: { outcome: NonNullable<BackupRestoreS
       </span>
       <div className="min-w-0">
         <div className="text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-          {t(incomplete ? INCOMPLETE_TITLE_KEY : OUTCOME_TITLE_KEYS[outcome.status])}
+          {t(startAnyway ? STARTED_OVER_DAMAGED_MARKER_TITLE_KEY : incomplete ? INCOMPLETE_TITLE_KEY : OUTCOME_TITLE_KEYS[outcome.status])}
         </div>
         {countParts.map((part) => (
           <div key={part.key} className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">

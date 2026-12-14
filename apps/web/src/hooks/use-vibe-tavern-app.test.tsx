@@ -136,6 +136,9 @@ const VALID_STATUS = {
 		bootStartedAt: "2026-12-07T10:00:00.000Z",
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-6: the damaged marker's choice — the status's shape carries it like
+		// every other field the real guard demands (a missing one reads "none").
+		startAnyway: { available: false, evidence: null },
 	},
 };
 

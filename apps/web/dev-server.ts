@@ -121,6 +121,10 @@ if (apiEnabled) {
 					failure,
 					actions: {
 						dataDir,
+						// The damaged marker's choice (OF-6): the live database
+						// file path from the ONE derivation — the same seam the
+						// journal reader above binds to.
+						dbPath: resolveRuntimeStorePaths(dataDir).dbPath,
 						readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(dataDir).dbPath),
 						// The schema comparison's fallback (SU-12/A1): a restore may
 						// be staged over an unreadable current database.

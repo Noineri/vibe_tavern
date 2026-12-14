@@ -98,6 +98,9 @@ const VALID_STATUS: RecoveryStatusResponse = {
 		bootStartedAt: "2026-12-07T10:00:00.000Z",
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-6: the damaged marker's choice — a demanded field of the status's
+		// shape like every other one the guard inspects.
+		startAnyway: { available: false, evidence: null },
 	},
 };
 
@@ -163,6 +166,48 @@ describe("isRecoveryStatusResponse — the failure's shape by the ONE wire schem
 			expect(result.status.recovery.failure.storeReady).toBe(false);
 			expect(result.status.recovery.failure.restoreAtThisStart).toBeNull();
 			expect(result.status.recovery.failure.restorePointPath).toBeNull();
+		}
+	});
+});
+
+// ── OF-6: the damaged marker's choice is part of the status's shape ─────────
+
+describe("isRecoveryStatusResponse — the startAnyway choice (OF-6)", () => {
+	it("refuses a status whose startAnyway is missing (the choice is contract, never optional)", async () => {
+		const { startAnyway: _omitChoice, ...recoveryWithoutChoice } = VALID_STATUS.recovery;
+		globalThis.fetch = mockFetch(async () => jsonResponse({ ok: false, recovery: recoveryWithoutChoice }, 200));
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status whose startAnyway.available is not a boolean", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse({ ok: false, recovery: { ...VALID_STATUS.recovery, startAnyway: { available: "yes", evidence: null } } }, 200),
+		);
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status whose startAnyway.evidence is neither null nor a string", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse({ ok: false, recovery: { ...VALID_STATUS.recovery, startAnyway: { available: true, evidence: 42 } } }, 200),
+		);
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("accepts a status whose startAnyway offers the choice with its evidence", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ ok: false, recovery: { ...VALID_STATUS.recovery, startAnyway: { available: true, evidence: "a replaced folder stands in backups/" } } },
+				200,
+			),
+		);
+
+		const result = await recoveryApi.fetchRecoveryStatus();
+		expect(result.kind).toBe("recovery");
+		if (result.kind === "recovery") {
+			expect(result.status.recovery.startAnyway).toEqual({ available: true, evidence: "a replaced folder stands in backups/" });
 		}
 	});
 });
@@ -652,5 +697,55 @@ describe("stageRecoveryRestore", () => {
 			cause: null,
 		});
 		expect(fetchCalls).toBe(0);
+	});
+});
+
+// ── OF-6: the damaged marker's Start anyway call ─────────────────────────────
+
+describe("startRecoveryAnyway", () => {
+	it("sends POST /api/recovery/start-anyway with the token in RECOVERY_TOKEN_HEADER and reads 202 as accepted", async () => {
+		let capturedUrl = "";
+		let capturedInit: RequestInit | undefined;
+		globalThis.fetch = mockFetch(async (input, init) => {
+			capturedUrl = String(input);
+			capturedInit = init;
+			return jsonResponse({ accepted: true }, 202);
+		});
+
+		expect(await recoveryApi.startRecoveryAnyway("token-abc")).toEqual({ kind: "accepted" });
+		expect(capturedUrl.endsWith("/api/recovery/start-anyway")).toBe(true);
+		expect(capturedInit?.method).toBe("POST");
+		expect(new Headers(capturedInit?.headers).get("X-VT-Recovery-Token")).toBe("token-abc");
+	});
+
+	it("carries the stable code of a named 409 refusal (the dialog's mapping keys on it)", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse(
+				{ error: { kind: "Unprocessable", message: "the damaged marker could not be set aside", details: { reason: "set_aside_failed" } } },
+				422,
+			),
+		);
+
+		expect(await recoveryApi.startRecoveryAnyway("token-abc")).toEqual({ kind: "refused", status: 422, code: "set_aside_failed" });
+	});
+
+	it("carries no code when the refusal body carries none", async () => {
+		globalThis.fetch = mockFetch(async () => jsonResponse({ error: { kind: "Forbidden", message: "local peers only" } }, 403));
+
+		expect(await recoveryApi.startRecoveryAnyway("token-abc")).toEqual({ kind: "refused", status: 403, code: null });
+	});
+
+	it("carries no code and a null status when the refusal body is not JSON", async () => {
+		globalThis.fetch = mockFetch(async () => new Response("<html>not json</html>", { status: 500 }));
+
+		expect(await recoveryApi.startRecoveryAnyway("token-abc")).toEqual({ kind: "refused", status: 500, code: null });
+	});
+
+	it("carries a null status and a null code on a thrown network error", async () => {
+		globalThis.fetch = mockFetch(async () => {
+			throw new TypeError("the server went down mid-answer");
+		});
+
+		expect(await recoveryApi.startRecoveryAnyway("token-abc")).toEqual({ kind: "refused", status: null, code: null });
 	});
 });

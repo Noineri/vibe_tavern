@@ -1934,6 +1934,35 @@ describe("the outcome notice's counts and drift (RV-12)", () => {
   });
 });
 
+describe("the forced start's warning (OF-6)", () => {
+  test("a record with the start-anyway reason renders its own warning sentence, not the failed one", async () => {
+    const detail =
+      "a replaced folder (replaced-2026-12-13T07-38-35-826Z) stands in backups/ with no recorded applied restore naming it (the damaged marker file was set aside as pending-restore.json.set-aside-2026-12-13T07-40-00-000Z in backups; the start was made anyway by the user's explicit choice)";
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "damaged_marker_start_anyway", detail, appliedCount: 0 };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_started_over_damaged_marker")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_failed")).toBeNull();
+    expect(view.queryByText("settings_data_restore_outcome_incomplete")).toBeNull();
+    // The technical line rides under the sentence — the unexplained material
+    // and where the damaged marker went.
+    expect(view.getByText(detail)).toBeTruthy();
+    // Nothing was swapped into place — the forced start moved nothing.
+    expect(view.queryByText("settings_data_restore_outcome_counts_swapped")).toBeNull();
+  });
+
+  test("the failed and incomplete sentences keep their reasons — the warning does not swallow them", async () => {
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "recovery_incomplete", detail: null, appliedCount: 0 };
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_outcome_incomplete")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_started_over_damaged_marker")).toBeNull();
+    view.unmount();
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "corrupt_marker", detail: null, appliedCount: 0 };
+    const failed = render(<DataSettingsSection />);
+    expect(await failed.findByText("settings_data_restore_outcome_failed")).toBeTruthy();
+    expect(failed.queryByText("settings_data_restore_outcome_started_over_damaged_marker")).toBeNull();
+  });
+});
+
 describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
   // The plural sentences with their true numbers, resolved through the REAL
   // bundled resources — the raw-key tests above pin which parts render, these
@@ -2030,6 +2059,19 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
     expect(await ru.findByText("Восстановление не завершилось — при следующем запуске Vibe Tavern завершит его или отменит.")).toBeTruthy();
     expect(ru.queryByText("Добавлено из копии: 3.")).toBeNull();
+  });
+
+  test("the forced start's warning names the may-have-reached truth, EN and RU (OF-6)", async () => {
+    await setLocale("en");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "damaged_marker_start_anyway", detail: null, appliedCount: 0 };
+    const en = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    expect(await en.findByText("The replacement may have reached the database — check your data.")).toBeTruthy();
+    en.unmount();
+
+    await setLocale("ru");
+    restoreStatusAnswer = { ...RESTORE_OUTCOME, status: "failed", reason: "damaged_marker_start_anyway", detail: null, appliedCount: 0 };
+    const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    expect(await ru.findByText("Замена могла дойти до базы — проверьте данные.")).toBeTruthy();
   });
 });
 

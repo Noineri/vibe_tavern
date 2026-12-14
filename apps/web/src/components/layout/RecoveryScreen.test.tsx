@@ -57,6 +57,7 @@ installI18nContextSeam({
 		"recovery_step_report",
 		"recovery_step_report_after_restore",
 		"recovery_step_restore_or_report",
+		"recovery_start_anyway_button",
 		"recovery_restore_button",
 		"recovery_copy_error",
 		"recovery_details",
@@ -160,6 +161,9 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 		bootStartedAt: BOOT_STARTED_AT,
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-6: the damaged marker's choice — the default status does not offer
+		// it; the button tests below flip it on.
+		startAnyway: { available: false, evidence: null },
 		...overrides,
 	};
 }
@@ -183,7 +187,7 @@ type StageRefusal = {
 
 function renderLocal(
 	recovery: RecoveryInfo,
-	options: { onRetry?: () => Promise<boolean>; onRestore?: () => void; stageRefusal?: StageRefusal | null } = {},
+	options: { onRetry?: () => Promise<boolean>; onRestore?: () => void; onStartAnyway?: () => void; stageRefusal?: StageRefusal | null } = {},
 ) {
 	return render(
 		<RecoveryScreen
@@ -191,6 +195,7 @@ function renderLocal(
 			recovery={recovery}
 			onRetry={options.onRetry ?? retryAccepted}
 			onRestore={options.onRestore}
+			onStartAnyway={options.onStartAnyway}
 			stageRefusal={options.stageRefusal}
 		/>,
 	);
@@ -243,6 +248,8 @@ const COPY = {
 	stepReport: "If that does not help, write to the developer and attach the error description",
 	stepReportAfterRestore: "If that does not work, write to the developer and attach the error description",
 	stepRestoreOrReport: "If the error stays, restore your data from a backup or write to the developer",
+	// OF-6: the damaged marker's third button (the bundled EN copy).
+	startAnywayButton: "Start anyway",
 	restoreButton: "Restore from a backup…",
 	copyButton: "Copy error description",
 	details: "Details",
@@ -512,6 +519,44 @@ describe("RecoveryScreen restore button", () => {
 		fireEvent.click(view.getByRole("button", { name: COPY.restoreButton }));
 
 		expect(onRestore).toHaveBeenCalledTimes(1);
+	});
+});
+
+// ── Start anyway button (OF-6) ───────────────────────────────────────────────
+
+describe("RecoveryScreen start anyway button (OF-6)", () => {
+	test("rendered only when the status offers the choice AND onStartAnyway is given", () => {
+		const offered = makeRecovery({ startAnyway: { available: true, evidence: "a replaced folder stands in backups/" } });
+		const withHandler = renderLocal(offered, { onStartAnyway: () => {} });
+		expect(withHandler.getByRole("button", { name: COPY.startAnywayButton })).toBeTruthy();
+		withHandler.unmount();
+
+		// The choice's own dialog is the owner's explicit-confirmation
+		// addition: without the handler prop the button cannot open anything,
+		// so it does not render.
+		const withoutHandler = renderLocal(offered);
+		expect(withoutHandler.queryByRole("button", { name: COPY.startAnywayButton })).toBeNull();
+		withoutHandler.unmount();
+
+		// The restore button stays the way in every case (the supervisor's
+		// reading, offered for her veto with the design).
+		const restoreStillThere = renderLocal(offered, { onRestore: () => {} });
+		expect(restoreStillThere.getByRole("button", { name: COPY.restoreButton })).toBeTruthy();
+	});
+
+	test("a status that does not offer the choice renders no button — the screen stays as it is (today's characterization)", () => {
+		const view = renderLocal(mockScenarioRecovery(), { onStartAnyway: () => {}, onRestore: () => {} });
+		expect(view.queryByRole("button", { name: COPY.startAnywayButton })).toBeNull();
+		expect(view.getByRole("button", { name: COPY.restoreButton })).toBeTruthy();
+	});
+
+	test("clicking it asks the parent to open the explicit confirmation (the dialog owns the decision)", () => {
+		const onStartAnyway = mock(() => {});
+		const view = renderLocal(makeRecovery({ startAnyway: { available: true, evidence: null } }), { onStartAnyway });
+
+		fireEvent.click(view.getByRole("button", { name: COPY.startAnywayButton }));
+
+		expect(onStartAnyway).toHaveBeenCalledTimes(1);
 	});
 });
 

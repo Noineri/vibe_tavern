@@ -34,12 +34,34 @@
  * the browser's reload, it polls `/health`, and reloads into whatever the
  * re-run start puts in the handler's place.
  *
+ * The damaged marker's choice (OF-6 — the owner's decision of 2026-12-13,
+ * with the explicit confirmation): a start refused over a damaged
+ * pending-restore marker whose swap material the disk cannot explain no
+ * longer dead-ends on the recovery screen. The status grows the choice as
+ * the screen may offer it right now (`startAnyway`: the damaged-marker
+ * module's own disk derivation — the marker the hook cannot act on, the
+ * unexplained material, the live database standing — folded with the exit
+ * window and the store's state, so the screen never offers what the action
+ * route would refuse), and the same gate guards ONE more route,
+ * POST /api/recovery/start-anyway: the confirmed press sets the damaged
+ * marker aside by a rename through the ONE set-aside the boot's own
+ * damaged-marker rule uses (exactly one thing moves, never deleted), records
+ * the outcome the Data section renders as "the replacement may have reached
+ * the database — check your data" (reason `damaged_marker_start_anyway`),
+ * and runs the start again in this same process through the retry seam — the
+ * 202 out before the rerun, the retry route's own contract. One rerun at a
+ * time: the two routes share the flag. The choice is offered only while the
+ * live database file stands (the supervisor's reading of the owner's rule: a
+ * start without it would open an empty install and look like a total loss;
+ * the restore button stays the way in every case).
+ *
  * These routes never answer 401: the web client's single fetch seam reads a
  * 401 from our API as a dead mobile token — a remote viewer of recovery mode
  * must see the 403 notice, not lose a valid token. `/health` keeps its
  * minimal `recovery` object for everyone — it is how the loading page learns
  * to reload. WITHOUT `actions` the app is exactly what SU-11/A built:
- * read-only, no gates, no token.
+ * read-only, no gates, no token — and the status's `startAnyway` answers
+ * `available: false` (there is no data dir to read).
  */
 
 import { timingSafeEqual } from "node:crypto";
@@ -50,6 +72,7 @@ import { RECOVERY_TOKEN_HEADER, recoveryRestoreRequestSchema } from "@vibe-taver
 
 import { apiNotReadyResponse } from "./loading-placeholder.js";
 import { readPendingRestoreResult } from "./pending-restore.js";
+import { findDamagedMarkerChoice, isDamagedMarkerRefusalReason, startDamagedMarkerAnyway } from "./pending-restore-damaged-marker.js";
 import { createRemoteAddressMiddleware, bunServerPeerAddress } from "./remote-address.js";
 import { createConfiguredOriginGuardMiddleware } from "./request-origin-guard.js";
 import { mountStaticFrontend } from "./static-frontend.js";
@@ -70,6 +93,14 @@ import { conflict, domainErrorToJson, httpStatusForDomainError, isDomainError, u
  */
 export interface RecoveryActions {
 	readonly dataDir: string;
+	/**
+	 * The install's live SQLite database file path, resolved by the wiring
+	 * from the same seam the store open uses (`VIBE_TAVERN_DB_PATH` honoured
+	 * there) — never recomputed here. The damaged marker's choice (OF-6) is
+	 * offered only while the file stands, and the start-anyway action hands
+	 * the same path to that derivation.
+	 */
+	readonly dbPath: string;
 	readonly readRunningMigrationJournal: ReadRunningMigrationJournal;
 	/** The application's own migration journal (SU-12/A1): when the current
 	 *  database cannot give its journal, the staging compares the copy with
@@ -85,6 +116,13 @@ export interface RecoveryActions {
 	readonly peerAddress?: (request: Request, server: Bun.Server<undefined> | undefined) => string | undefined;
 	/** Default: 32 cryptographically random bytes as hex. Injectable for tests. */
 	readonly createToken?: () => string;
+	/**
+	 * The rename seam for the damaged-marker set-aside (OF-6) — the bounded
+	 * sharing-violation retry by default (the same seam every other rename of
+	 * the boot goes through); injectable so tests can fail the set-aside on a
+	 * named destination without touching the filesystem.
+	 */
+	readonly rename?: (from: string, to: string) => Promise<void>;
 	/**
 	 * Runs the start again, the wiring's own way (SU-11/B3): the retry route
 	 * accepts, answers, and calls this in the background. The wiring puts the
@@ -110,6 +148,7 @@ export const RECOVERY_STATUS_PATH = "/api/recovery/status";
 export const RECOVERY_BACKUPS_PATH = "/api/recovery/backups";
 export const RECOVERY_RESTORE_PATH = "/api/recovery/restore";
 export const RECOVERY_RETRY_PATH = "/api/recovery/retry";
+export const RECOVERY_START_ANYWAY_PATH = "/api/recovery/start-anyway";
 
 const RECOVERY_LOCAL_MESSAGE =
 	"The recovery endpoints answer only on the machine running Vibe Tavern.";
@@ -226,8 +265,8 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			});
 		// The ONE action gate (SU-11/B3): the local peer first (a non-local
 		// request never even names an archive or reaches the retry), then the
-		// token — one function, two callers (restore, retry), so a refusal
-		// answers exactly the same on both. The token mismatch (SU-12/A2)
+		// token — one function, three callers (restore, retry, start-anyway),
+		// so a refusal answers exactly the same on all of them. The token mismatch (SU-12/A2)
 		// carries a code so the screen can tell a local operator with a stale
 		// token apart from a remote viewer.
 		const requireLocalActionPeer = (c: Context): Response | null => {
@@ -249,6 +288,24 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		app.get(RECOVERY_STATUS_PATH, async (c) => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
 			const lastRestore = await readPendingRestoreResult(actions.dataDir);
+			// OF-6: the damaged marker's choice — the ONE derivation (the
+			// damaged-marker module's own disk scan) answers whether the screen
+			// may offer Start anyway, and the offer stands only over THIS
+			// start's own refusal of a damaged-marker kind (the recorded
+			// outcome's reason; a begun swap's refusal or a start that never
+			// answered over a marker must not offer it). The offer additionally
+			// waits while the exit is pending and stays closed once the failed
+			// attempt opened the store — the same preconditions the action
+			// route runs, so the screen never offers what the route would
+			// refuse. The evidence rides only with a STANDING offer: a folded
+			// one has no fact to stand on (the disk below it may be about to
+			// change again).
+			const choice = await findDamagedMarkerChoice({ dataDir: actions.dataDir, dbPath: actions.dbPath, log: actions.log });
+			const refusedOverDamagedMarker =
+				deps.failure.restoreAtThisStart !== null &&
+				deps.failure.restoreAtThisStart.status === "failed" &&
+				isDamagedMarkerRefusalReason(deps.failure.restoreAtThisStart.reason);
+			const choiceAvailable = choice !== null && refusedOverDamagedMarker && !exitScheduled && deps.failure.storeOpened === false;
 			return c.json(
 				{
 					ok: false,
@@ -258,6 +315,10 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 						bootStartedAt: deps.bootStartedAt,
 						actionToken,
 						lastRestore,
+						startAnyway: {
+							available: choiceAvailable,
+							evidence: choiceAvailable && choice !== null ? choice.evidence : null,
+						},
 					},
 				},
 				200,
@@ -343,13 +404,27 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 
 		// One at a time (SU-11/B3): the flag is set synchronously with the
 		// acceptance — no second request can slip between the check and the
-		// flag — and cleared when the retry settles, either way (SU-12/A2:
+		// flag — and cleared when the rerun settles, either way (SU-12/A2:
 		// even if the action ever threw SYNCHRONOUSLY — the flag must not
-		// depend on today's async implementation).
-		let retryInFlight = false;
+		// depend on today's async implementation). ONE flag for the TWO rerun
+		// routes (retry, start-anyway): a rerun is a rerun, whatever asked
+		// for it — the start-anyway route below shares this flag, so a start
+		// can never be run twice at once by the two doors together.
+		let rerunInFlight = false;
+		// The rerun's background-call shape (SU-12/A2): a SYNCHRONOUS throw
+		// of the retry action becomes a rejection here — the chain always
+		// starts from a promise. One shape for both rerun routes.
+		const settledRerun = (): Promise<void> => {
+			try {
+				return Promise.resolve(actions.retry());
+			} catch (error) {
+				return Promise.reject(error);
+			}
+		};
 		app.post(RECOVERY_RETRY_PATH, async (c) => {
-			// 1. The SAME gate the restore route uses — one function, two
-			//    callers; a refusal answers exactly what the restore answers.
+			// 1. The SAME gate the restore route uses — one function, three
+			//    callers (restore, retry, start-anyway); a refusal answers
+			//    exactly what the others answer.
 			const refusal = requireLocalActionPeer(c);
 			if (refusal !== null) return refusal;
 			// 2. The exit window (SU-12/A2): the exit's grace outranks every
@@ -370,34 +445,118 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 				});
 			}
 			// 4. One at a time.
-			if (retryInFlight) {
+			if (rerunInFlight) {
 				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
 			}
-			retryInFlight = true;
+			rerunInFlight = true;
 			// 5. The answer goes out first; the retry runs in the background.
 			//    The promise is never left to reject unobserved — the failure
-			//    goes to the actions' log, and the flag clears either way. A
-			//    SYNCHRONOUS throw of the action becomes a rejection here
-			//    (SU-12/A2): the call happens now, as before, but the chain
-			//    always starts from a promise.
-			const settledRetry = (): Promise<void> => {
-				try {
-					return Promise.resolve(actions.retry());
-				} catch (error) {
-					return Promise.reject(error);
-				}
-			};
-			void settledRetry()
+			//    goes to the actions' log, and the flag clears either way.
+			void settledRerun()
 				.catch((error) => actions.log("[recovery] the retried start failed:", error))
 				.finally(() => {
-					retryInFlight = false;
+					rerunInFlight = false;
+				});
+			return c.json({ accepted: true }, 202, { "Cache-Control": "no-store" });
+		});
+
+		// The damaged marker's choice (OF-6 — the owner's decision of
+		// 2026-12-13, with the explicit confirmation): the screen's confirmed
+		// "Start anyway" over a damaged pending-restore marker whose swap
+		// material the disk cannot explain. The action moves EXACTLY one
+		// thing — the damaged marker, set aside by a rename (never deleted),
+		// through the ONE set-aside the boot's own damaged-marker rule uses —
+		// records the outcome the Data section renders as the "check your
+		// data" warning, and runs the start again in this same process
+		// through the retry seam. Every refusal answers BEFORE anything moves.
+		app.post(RECOVERY_START_ANYWAY_PATH, async (c) => {
+			// 1. The SAME gate — one function, three callers.
+			const refusal = requireLocalActionPeer(c);
+			if (refusal !== null) return refusal;
+			// 2. The exit window (SU-12/A2): the process is leaving.
+			if (exitScheduled) {
+				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
+					reason: "exit_scheduled",
+				});
+			}
+			// 3. Safe only while the failed attempt had not opened the store —
+			//    the same precondition the retry route runs.
+			if (deps.failure.storeOpened !== false) {
+				throw conflict("This failure has already opened the store — a same-process retry is not safe; start the application again.", {
+					reason: "retry_not_safe",
+				});
+			}
+			// 3b. The choice's first condition: THIS start's own outcome was a
+			//     refusal over a marker the hook could not act on (a damaged-
+			//     marker reason) — the same precondition the status fact folds,
+			//     so a stale screen cannot act on a state the offer never
+			//     stood for. The disk below is re-verified by the action.
+			const atThisStart = deps.failure.restoreAtThisStart;
+			if (atThisStart === null || atThisStart.status !== "failed" || !isDamagedMarkerRefusalReason(atThisStart.reason)) {
+				throw conflict("The failed start was not a refusal over a damaged pending-restore marker — this choice does not apply.", {
+					reason: "start_anyway_unavailable",
+				});
+			}
+			// 4. One rerun at a time — the SAME flag the retry route holds; it
+			//    goes up BEFORE the action so no second request can slip in
+			//    behind the check, and clears on every refusal path below.
+			if (rerunInFlight) {
+				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
+			}
+			rerunInFlight = true;
+			let rerunAccepted = false;
+			try {
+				// 5. The action itself — the disk re-checked NOW (the screen's
+				//    fact may be stale), then the set-aside and the record. The
+				//    answer waits for it: a failed set-aside must answer its
+				//    named 422, never a 202 whose work then fails.
+				const outcome = await startDamagedMarkerAnyway({
+					dataDir: actions.dataDir,
+					dbPath: actions.dbPath,
+					move: actions.rename,
+					log: actions.log,
+				});
+				if (outcome.kind === "unavailable") {
+					throw conflict(
+						"The damaged marker is no longer standing over unexplained swap material — this choice is out of date; use Retry or start the application again.",
+						{ reason: "start_anyway_unavailable" },
+					);
+				}
+				if (outcome.kind === "set-aside-failed") {
+					throw unprocessable("The damaged marker could not be set aside — it may be held by another program.", {
+						reason: "set_aside_failed",
+					});
+				}
+				rerunAccepted = true;
+			} finally {
+				if (!rerunAccepted) rerunInFlight = false;
+			}
+			// 6. The answer goes out first; the rerun runs in the background —
+			//    the start takes seconds to minutes and the loading page is
+			//    already the progress display (the retry route's own contract,
+			//    and the same never-unobserved-rejection shape).
+			void settledRerun()
+				.catch((error) => actions.log("[recovery] the retried start failed:", error))
+				.finally(() => {
+					rerunInFlight = false;
 				});
 			return c.json({ accepted: true }, 202, { "Cache-Control": "no-store" });
 		});
 	} else {
 		app.get(RECOVERY_STATUS_PATH, (c) => {
 			return c.json(
-				{ ok: false, recovery: { failure: deps.failure, appVersion: deps.appVersion, bootStartedAt: deps.bootStartedAt } },
+				{
+					ok: false,
+					recovery: {
+						failure: deps.failure,
+						appVersion: deps.appVersion,
+						bootStartedAt: deps.bootStartedAt,
+						// OF-6: the read-only app has no data dir to read — the
+						// choice is never offered from here, but the status's
+						// shape stays the one contract.
+						startAnyway: { available: false, evidence: null },
+					},
+				},
 				200,
 				{ "Cache-Control": "no-store" },
 			);

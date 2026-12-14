@@ -14,6 +14,26 @@ import type { StartupFailure } from "../../server/startup-failure.js";
  */
 
 /**
+ * OF-6 (the owner's decision of 2026-12-13, with the explicit confirmation):
+ * the damaged marker's choice over a start the disk cannot explain. The
+ * status carries the choice as the screen may offer it right now:
+ * `available` is true exactly while a pending-restore marker stands at the
+ * boot's path that the hook cannot act on (unreadable, unparseable, or
+ * refused by the gate), swap material stands unexplained in `backups/`, the
+ * live database file stands, no exit is pending and the failed attempt never
+ * opened the store — the same preconditions the start-anyway action route
+ * re-verifies from the disk before it acts. `evidence` names the unexplained
+ * fact (the disk-truth scan's own sentence) — a technical string for the
+ * record (the start-anyway outcome's technical detail carries it to the Data
+ * section); the dialog's plain words are translated. The read-only app (no
+ * actions) answers `available: false` — it has no data dir to read.
+ */
+export interface RecoveryStartAnywayChoice {
+	readonly available: boolean;
+	readonly evidence: string | null;
+}
+
+/**
  * GET /api/recovery/status — what a refused or failed start serves to a LOCAL
  * peer: the typed failure (SU-11/A's `StartupFailure`, carrying its stable
  * `cause` code since SU-11/B3), the action token the action endpoints demand,
@@ -23,8 +43,9 @@ import type { StartupFailure } from "../../server/startup-failure.js";
  * `getCurrentVersion`) and `bootStartedAt` (ISO UTC, when THIS process began
  * its start) are the copied error description's facts — and `bootStartedAt`
  * is how the screen tells that a recorded restore outcome belongs to THIS
- * start. A non-local peer gets a 403 Forbidden whose body carries none of
- * this.
+ * start. `startAnyway` (OF-6) is the damaged marker's choice as the screen
+ * may offer it right now. A non-local peer gets a 403 Forbidden whose body
+ * carries none of this.
  */
 export interface RecoveryStatusResponse {
 	ok: false;
@@ -34,6 +55,7 @@ export interface RecoveryStatusResponse {
 		bootStartedAt: string;
 		actionToken: string;
 		lastRestore: PendingRestoreResult | null;
+		startAnyway: RecoveryStartAnywayChoice;
 	};
 }
 
@@ -78,5 +100,31 @@ export interface RecoveryRestoreResponse {
  * request's body is not read.
  */
 export interface RecoveryRetryResponse {
+	accepted: true;
+}
+
+/**
+ * POST /api/recovery/start-anyway — the damaged marker's Start anyway (OF-6,
+ * the owner's decision of 2026-12-13 with the explicit confirmation): set
+ * the damaged pending-restore marker aside by a RENAME (never deleted,
+ * through the ONE set-aside the boot's own damaged-marker rule uses —
+ * exactly one thing moves), write the record the Data section renders as
+ * "the replacement may have reached the database — check your data" (the
+ * recorded outcome's reason `damaged_marker_start_anyway`, declared in
+ * `services/api/src/server/pending-restore-damaged-marker.ts`), then run the
+ * start again in this same process through the retry seam. The answer is an
+ * ACCEPTANCE that goes out BEFORE the rerun — the retry's own contract: the
+ * start takes seconds to minutes and the loading page is already the
+ * progress display. Every refusal answers BEFORE anything moves, in the
+ * order the route checks them: 403 (the local gate, or the token mismatch
+ * `token_mismatch`), 409 `exit_scheduled` (a staging completed and the exit
+ * is pending), 409 `retry_not_safe` (the failed attempt opened the store),
+ * 409 `retry_in_progress` (one rerun at a time — the retry route's own flag,
+ * shared), 409 `start_anyway_unavailable` (the choice no longer stands on
+ * the disk — the screen's fact was stale), 422 `set_aside_failed` (the
+ * rename failed — the marker stays at its path and the boot refuses exactly
+ * as before). The request's body is not read.
+ */
+export interface RecoveryStartAnywayResponse {
 	accepted: true;
 }

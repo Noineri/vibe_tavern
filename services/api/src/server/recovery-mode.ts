@@ -63,6 +63,10 @@ export function formatRecoveryModeLine(mode: string, failure: StartupFailure): s
 export function runtimeRecoveryActions(config: { readonly dataDir: string }): Omit<RecoveryActions, "retry"> {
 	return {
 		dataDir: config.dataDir,
+		// The damaged marker's choice (OF-6): the live database file path from
+		// the ONE derivation — the choice is offered only while the file
+		// stands, and the start-anyway action hands the same path on.
+		dbPath: resolveRuntimeStorePaths(config.dataDir).dbPath,
 		readRunningMigrationJournal: readJournalFromFile(resolveRuntimeStorePaths(config.dataDir).dbPath),
 		// The schema comparison's fallback (SU-12/A1): a restore may be staged
 		// over an unreadable current database — the copy is compared with the

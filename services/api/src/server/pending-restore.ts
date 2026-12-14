@@ -84,7 +84,15 @@
  * the recorded outcome says the restore did not happen and why, and this
  * boot proceeds ordinarily; anything unexplained (a begun swap's material,
  * a missing database, a failed set-aside rename) keeps the marker and the
- * refusal — the recovery screen.
+ * refusal — the recovery screen, where since OF-6 (the owner's decision of
+ * 2026-12-13, with the explicit confirmation) the same module offers the
+ * choice while the marker is damaged, the material unexplained and the live
+ * database present: the confirmed press runs the ONE set-aside rename again
+ * (never deleted, exactly one thing moves), records the "the replacement
+ * may have reached the database — check your data" outcome
+ * (`damaged_marker_start_anyway`) and runs the start again — see
+ * pending-restore-damaged-marker.ts's `findDamagedMarkerChoice` /
+ * `startDamagedMarkerAnyway` and the recovery app's start-anyway route.
  *
  * The recovery variant (SU-11/B): a marker with `origin: "recovery"` and
  * `restorePoint: null` was staged from an archive already in `backups/`
@@ -745,7 +753,10 @@ async function recordRefusal(
  * proceeds (the marker path is clear, so the boot's liveness check answers
  * resolved). Anything unexplained — a begun swap's material, a missing
  * database, a failed set-aside rename — keeps the marker and today's
- * refusal: the boot refuses into the recovery screen exactly as before.
+ * refusal: the boot refuses into the recovery screen exactly as before,
+ * where OF-6's confirmed choice (the same module's
+ * `startDamagedMarkerAnyway`, through the recovery app's start-anyway
+ * route) may set the damaged marker aside and run the start after all.
  * Never throws.
  */
 async function recordDamagedMarkerRefusal(

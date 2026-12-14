@@ -39,7 +39,10 @@
  * screen — the button renders only when onRestore is given, and app.tsx
  * passes it (the dialog draws nothing while closed; SU-12/B item 4 moved
  * the data line and the copied report onto the status's true facts:
- * `restoreAtThisStart` / `storeReady`).
+ * `restoreAtThisStart` / `storeReady`). OF-6 adds the damaged marker's
+ * third button beside them — rendered only while the status's
+ * `startAnyway.available` offers the choice, opening its own confirmation
+ * dialog hosted by app.tsx; until it is pressed the screen stays as it is.
  */
 
 import { useState } from "react";
@@ -61,6 +64,10 @@ export type RecoveryScreenProps =
 			readonly onRetry: () => Promise<boolean>;
 			/** Opens the restore dialog (SU-11/C2: app.tsx hosts the dialog and passes this); the button renders only when given. */
 			readonly onRestore?: () => void;
+			/** OF-6: opens the damaged marker's Start anyway confirmation (app.tsx
+			 *  hosts the dialog and passes this); the button renders only when the
+			 *  status's fact offers the choice AND this is given. */
+			readonly onStartAnyway?: () => void;
 			/** SU-11/P B4: the refused staging's facts the restore dialog reported
 			 *  through app.tsx — the copied error description names them; null
 			 *  (or absent) once no refused staging stands or one succeeded. */
@@ -254,6 +261,11 @@ export function RecoveryScreen(props: RecoveryScreenProps) {
 	// The retry exists only while the store was never opened — with it opened,
 	// a same-process retry is not safe and step 1 says to start the app again.
 	const showRetry = failure.storeOpened === false;
+	// OF-6: the damaged marker's choice — the server computed it from the
+	// disk (the marker the hook cannot act on, the unexplained material, the
+	// live database standing); the screen only offers what the server's fact
+	// says, the confirmation dialog owns the decision.
+	const startAnywayAvailable = recovery.startAnyway.available === true;
 
 	const handleRetry = (): void => {
 		setRetryFailed(false);
@@ -306,11 +318,23 @@ export function RecoveryScreen(props: RecoveryScreenProps) {
 					{retryFailed && (
 						<div className="font-ui text-[calc(var(--ui-fs)-1px)] text-danger">{t("recovery_retry_failed")}</div>
 					)}
-					{(showRetry || props.onRestore !== undefined) && (
+					{(showRetry || props.onRestore !== undefined || props.onStartAnyway !== undefined) && (
 						<div className="flex flex-wrap items-center justify-center gap-3">
 							{showRetry && (
 								<button className="api-save-btn" onClick={handleRetry} disabled={retryInFlight}>
 									{t("retry")}
+								</button>
+							)}
+							{startAnywayAvailable && props.onStartAnyway !== undefined && (
+								// OF-6: the row's third button is the restore button's own
+								// chrome, cloned verbatim — the risk signal lives in the
+								// confirmation dialog it opens, whose confirm button alone
+								// acts.
+								<button
+									className="h-11 cursor-pointer rounded-md border border-border bg-transparent px-4 font-ui text-[calc(var(--ui-fs)-1px)] text-t3 transition-colors duration-150 hover:text-t1"
+									onClick={props.onStartAnyway}
+								>
+									{t("recovery_start_anyway_button")}
 								</button>
 							)}
 							{props.onRestore !== undefined && (

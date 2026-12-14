@@ -5,6 +5,7 @@ import { retryRecovery, type RecoveryRestoreRefusalFacts } from "./api/recovery-
 import { AppShell } from "./components/layout/AppShell.js";
 import { FloatingGalleryViewers } from "./components/build/editors/FloatingGalleryViewers.js";
 import { RecoveryRestoreDialog } from "./components/layout/RecoveryRestoreDialog.js";
+import { RecoveryStartAnywayDialog } from "./components/layout/RecoveryStartAnywayDialog.js";
 import { RecoveryScreen } from "./components/layout/RecoveryScreen.js";
 import { TooltipProvider } from "./components/shared/Tooltip.js";
 import { Logo } from "./components/shared/Logo.js";
@@ -17,6 +18,11 @@ export function App() {
   const resetSession = useSessionStore((s) => s.reset);
   // The restore dialog's open state (SU-11/C2) — the recovery screen's button opens it.
   const [restoreOpen, setRestoreOpen] = useState(false);
+  // OF-6: the damaged marker's Start anyway confirmation — the recovery
+  // screen's third button (only when the status's fact offers the choice)
+  // opens it; the dialog hosts the explicit confirmation and does its own
+  // call, reloading the page when the server accepts.
+  const [startAnywayOpen, setStartAnywayOpen] = useState(false);
   // SU-11/P B4: the refused staging's facts the dialog reports, held here so
   // the copied error description (the screen's document for the developer)
   // names what the server answered. Null until a refusal; the dialog reports
@@ -61,6 +67,7 @@ export function App() {
           recovery={recoveryState.status.recovery}
           onRetry={async () => (await retryRecovery(recoveryState.status.recovery.actionToken)) === "accepted"}
           onRestore={() => setRestoreOpen(true)}
+          onStartAnyway={() => setStartAnywayOpen(true)}
           stageRefusal={restoreRefusal}
         />
         <RecoveryRestoreDialog
@@ -68,6 +75,11 @@ export function App() {
           onClose={() => setRestoreOpen(false)}
           recovery={recoveryState.status.recovery}
           onStageRefused={setRestoreRefusal}
+        />
+        <RecoveryStartAnywayDialog
+          open={startAnywayOpen}
+          onClose={() => setStartAnywayOpen(false)}
+          recovery={recoveryState.status.recovery}
         />
       </>
     );

@@ -193,6 +193,8 @@ function stubBunServer(requestIpAddress: string | null): Bun.Server<undefined> {
 function wiringActions(dataDir: string, overrides: Partial<RecoveryActions> = {}): RecoveryActions {
 	return {
 		dataDir,
+		// OF-6: the live database file path the damaged marker's choice reads.
+		dbPath: join(dataDir, "vibe-tavern.db"),
 		readRunningMigrationJournal: async () => ({ lastCreatedAt: 1_000, appliedMigrationCount: 42 }),
 		readApplicationMigrationJournal: async () => ({ lastCreatedAt: 900, appliedMigrationCount: 40 }),
 		stopServer: () => true,
@@ -317,6 +319,10 @@ describe("the recovery wiring, executed (SU-12/A2)", () => {
 		expect(actionsA.stopServer).toBe(stopRuntimeServer);
 		expect(actionsA.exit).toBe(process.exit);
 		expect(dirname(actionsA.dataDir)).toBe(rootA);
+		// OF-6: the builder resolves the live database file path from the SAME
+		// derivation the journal reader binds to — the choice's gate reads the
+		// install's own file, never a recomputed path.
+		expect(dirname(actionsA.dbPath)).toBe(dataDirA);
 	});
 
 	test("the dev server's handler forwards the server argument at BOTH call sites (source pin — the dev server cannot be imported without starting it)", async () => {
