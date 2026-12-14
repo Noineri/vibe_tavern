@@ -74,7 +74,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { BACKUP_TABLE_CLASSES, ROOT_ENTITIES, type RootEntityRule } from "./backup-inventory.js";
 import { BACKUP_SCHEMA, mergeEntityKeyColumns, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
 import type { MergeConflictPolicy } from "./backup-merge-apply.js";
-import { decodeKey, identityColumns, keyPredicate, ownedAttribution, type MergeKeyValue } from "./merge-apply-statements.js";
+import { decodeKey, identityColumns, keyPredicate, ownedAttribution, restrictOwnedRows, type MergeKeyValue } from "./merge-apply-statements.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -101,6 +101,7 @@ const TRACE_READ_BATCH_SIZE = 500;
 /** One entity of the engine's flat arriving list, structurally — the shape
  *  both the owners index and the promotion fixpoint walk. */
 export interface AttributedEntity {
+	readonly ownedRowIds?: ReadonlyMap<string, readonly string[]>;
 	readonly rule: RootEntityRule;
 	readonly keyColumns: readonly string[];
 	readonly encodedKey: string;
@@ -109,6 +110,7 @@ export interface AttributedEntity {
 /** One classified backup entity of a root (the engine's Phase A keeps ALL
  *  three classifications until the dependent plan has run). */
 export interface ClassifiedArrival {
+	readonly ownedRowIds?: ReadonlyMap<string, readonly string[]>;
 	readonly classification: "new" | "conflict" | "identical";
 	readonly encodedKey: string;
 }
@@ -159,13 +161,14 @@ export function collectArrivingOwnersIndex(
 	const owners = new Map<string, Map<string, number>>();
 	entities.forEach((entity, index) => {
 		for (const table of [entity.rule.root, ...entity.rule.owns]) {
+			if (table === entity.rule.root && entity.ownedRowIds) continue;
 			const tableFacts = byTable.get(table);
 			if (tableFacts === undefined) continue;
 			const identity = identityColumns(tableFacts, entity.rule, entity.keyColumns);
 			if (identity.length !== 1) continue; // junction pks are never FK targets
 			const filter = table === entity.rule.root
 				? { sql: keyPredicate(entity.keyColumns, table), params: [...decodeKey(entity.encodedKey)] }
-				: ownedAttribution(BACKUP_SCHEMA, table, entity.rule, byTable, entity.keyColumns, decodeKey(entity.encodedKey), table);
+				: restrictOwnedRows(ownedAttribution(BACKUP_SCHEMA, table, entity.rule, byTable, entity.keyColumns, decodeKey(entity.encodedKey), table), table, entity.ownedRowIds?.get(table));
 			const rows = db
 				.query(`SELECT ${q(identity[0])} FROM ${q(BACKUP_SCHEMA)}.${q(table)} WHERE ${filter.sql}`)
 				.all(...filter.params) as Record<string, unknown>[];
@@ -202,7 +205,7 @@ export function planDependentRows(input: {
 	for (const work of input.classifiedRoots) {
 		for (const item of work.classified) {
 			if (item.classification === "conflict") {
-				conflictEntities.push({ rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey });
+				conflictEntities.push({ rule: work.rule, keyColumns: work.keyColumns, encodedKey: item.encodedKey, ownedRowIds: item.ownedRowIds });
 			}
 		}
 	}
@@ -240,7 +243,9 @@ export function planDependentRows(input: {
 		// «keep both»: every arriving conflict row (root row included) is
 		// re-created under a fresh id — its backup id is the trigger.
 		for (const entity of conflictEntities) {
-			collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers);
+			if (entity.ownedRowIds) {
+				for (const [table, ids] of entity.ownedRowIds) extendTriggers(table, ids);
+			} else collectFamilyRowIds(input.db, BACKUP_SCHEMA, entity, input.byTable, extendTriggers);
 		}
 	}
 

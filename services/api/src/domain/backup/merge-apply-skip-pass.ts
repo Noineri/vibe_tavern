@@ -35,8 +35,7 @@
 
 import { Database } from "bun:sqlite";
 import { BACKUP_SCHEMA, q, type MergeSchemaFacts } from "./backup-merge-analysis.js";
-import type { RootEntityRule } from "./backup-inventory.js";
-import { decodeKey, keyPredicate, ownedAttribution } from "./merge-apply-statements.js";
+import { decodeKey, keyPredicate, ownedAttribution, restrictOwnedRows, type RootWork } from "./merge-apply-statements.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -57,7 +56,7 @@ export type PendingVerdict = ArrivalVerdict | "pending";
  *  one-way (the engine imports this pass; this pass never imports the
  *  engine). */
 export interface SkipPassEntity {
-	readonly work: { readonly rule: RootEntityRule; readonly keyColumns: readonly string[] };
+	readonly work: Pick<RootWork, "rule" | "keyColumns" | "ownedRowIds">;
 	readonly arrival: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string };
 }
 
@@ -168,7 +167,7 @@ function decideArrival(
 		if (fkTargets.size === 0) continue;
 		const filter = table === entity.work.rule.root
 			? { sql: keyPredicate(entity.work.keyColumns, "meS"), params: [...keyValues] }
-			: ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, "meS");
+			: restrictOwnedRows(ownedAttribution(BACKUP_SCHEMA, table, entity.work.rule, byTable, entity.work.keyColumns, keyValues, "meS"), "meS", entity.work.ownedRowIds?.get(table));
 		const fkColumns = [...fkTargets.keys()];
 		const rows = db
 			.query(`SELECT ${fkColumns.map(q).join(", ")} FROM ${q(BACKUP_SCHEMA)}.${q(table)} AS meS WHERE ${filter.sql}`)

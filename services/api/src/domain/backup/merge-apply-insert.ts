@@ -13,6 +13,7 @@ import {
 	identityColumns,
 	keyPredicate,
 	ownedAttribution,
+	restrictOwnedRows,
 	rewriteForColumn,
 	type DeclaredSite,
 	type MergeKeyValue,
@@ -67,7 +68,7 @@ export function insertEntityFamily(
 		const jsonSites = jsonSitesByTable.get(table) ?? [];
 		const filter = table === work.rule.root
 			? { sql: keyPredicate(work.keyColumns, "meS"), params: [...keyValues] }
-			: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS");
+			: restrictOwnedRows(ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS"), "meS", work.ownedRowIds?.get(table));
 		const expressions = tableFacts.columns.map((column) => {
 			const referenced = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
 			const base = referenced ?? `meS.${q(column)}`;

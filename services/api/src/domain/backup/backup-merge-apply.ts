@@ -147,6 +147,7 @@ import {
 	identityColumns,
 	keyPredicate,
 	ownedAttribution,
+	restrictOwnedRows,
 	readDisplayName,
 	updateRootRow,
 	type ArrivingEntity,
@@ -373,8 +374,11 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts) : new Map<string, never>();
 		const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
 			...work,
-			classified: work.classified.map((item) => branchImports.get(item.encodedKey)?.alreadyImported
-				? { ...item, classification: "identical" as const } : item),
+			classified: work.classified.map((item) => {
+				const plan = branchImports.get(item.encodedKey);
+				return plan?.alreadyImported ? { ...item, classification: "identical" as const }
+					: plan ? { ...item, ownedRowIds: plan.ownedRowIds } : item;
+			}),
 		});
 		const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
 		const roots: RootWork[] = classifiedRoots.map((work) => {
@@ -438,7 +442,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			const branchImportFor = (entity: ArrivingEntity) => entity.work.rule.root === "chats" ? branchImports.get(entity.arrival.encodedKey) : undefined;
 			const entities: ArrivingEntity[] = roots.flatMap((work) => work.arrivals.map((arrival) => {
 				const plan = work.rule.root === "chats" ? branchImports.get(arrival.encodedKey) : undefined;
-				return { work: plan ? { ...work, rule: { ...work.rule, owns: work.rule.owns.filter((table) => !plan.sharedTables.has(table)) } } : work, arrival };
+				return { work: plan ? { ...work, ownedRowIds: plan.ownedRowIds } : work, arrival };
 			}));
 
 			// ── B1. «take from backup»: scoped family deletions + the root row's
@@ -487,7 +491,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 					if (NON_ENTITY_ID_COLUMNS.some((entry) => entry.table === table && entry.column === identity[0])) continue;
 					const filter = table === work.rule.root
 						? { sql: keyPredicate(work.keyColumns, table), params: [...keyValues] }
-						: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, table);
+						: restrictOwnedRows(ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, table), table, work.ownedRowIds?.get(table));
 					// The COLLIDING arriving rows only: the id exists in main —
 					// those are the ones a fresh id must replace.
 					const rows = db
@@ -532,7 +536,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// never rewritten).)
 			const owners = collectArrivingOwnersIndex(
 				db,
-				entities.map((entity) => ({ rule: entity.work.rule, keyColumns: entity.work.keyColumns, encodedKey: entity.arrival.encodedKey })),
+				entities.map((entity) => ({ rule: entity.work.rule, keyColumns: entity.work.keyColumns, encodedKey: entity.arrival.encodedKey, ownedRowIds: entity.work.ownedRowIds })),
 				byTable,
 			);
 

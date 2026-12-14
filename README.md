@@ -333,7 +333,9 @@ What never travels: this device's provider logins and its mobile access token, t
   **Settings → Data** shows how much space those earlier installs take and lets you remove the ones you no longer need.
 - **Merge** — everything that exists only in the backup is added, identical items stay as they are, and for the items that exist on both sides and differ you make one choice for all: keep the current one, take the backup's, or keep both.
   **Keep both** imports compatible card edits as inactive versions of the same character, leaving the current version active; differences outside the versioned fields may still require a separate character.
-  Compatible divergent chat histories become branches of the same chat at a verified common message, with the current branch still active; incompatible histories or chat-wide settings still require separate chats.
+  When one shared branch diverged, **Keep both** can import the backup continuation as a new branch at the last verified common message on that branch, whether it is the main history or an existing fork.
+  The current branch stays active, matching ancestors and siblings are not copied again, and incoming descendants follow their imported parent.
+  If the shared tree cannot be verified, several shared branches diverged, or settings or other data cannot safely be combined, **Keep both** keeps separate chats instead.
 
 A restore is prepared while the app runs and applied at the next start, so the app closes by itself once you confirm it.
 The app also saves a copy of the database, themes, skills, and character and persona avatars (thumbnails and originals) once a day at startup and keeps the last few.

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -71,7 +71,41 @@ const now = "2026-12-14T12:00:00.000Z";
 				__resetRestoreHoldForTests();
 			}
 		};
-		return { make, merge, archive, fullArchive };
+		const makeSharedFork = async (onMain: boolean) => {
+			const current = join(root, `shared-${onMain}`, "data.db");
+			const backup = join(root, `incoming-${onMain}`, "data.db");
+			for (const path of [current, backup]) await mkdir(dirname(path));
+			const stores = await createStoreContainer(current, dirname(current));
+			const db = stores.db.$client;
+			db.exec("PRAGMA journal_mode = DELETE");
+			const character = await stores.characters.create({ name: "Shared character" });
+			await stores.versions.ensureBaseVersion(character.id);
+			const chat = await stores.chats.createChat({ characterId: character.id, title: "Shared chat", promptPresetId: null });
+			const add = (store: typeof stores, branchId: string, content: string) => store.messages.addMessage({ chatId: chat.id, branchId, role: "user", authorType: "user", content });
+			const first = await add(stores, chat.activeBranchId, "root message");
+			const child = await stores.chats.forkBranch(chat.id, first.id, "Shared fork");
+			await stores.chats.activateBranch(chat.id, child.id);
+			const second = await add(stores, child.id, "shared child message");
+			db.run("INSERT INTO chat_summaries (id, chat_id, branch_id, content, created_at, updated_at) VALUES ('shared-memory', ?, ?, 'shared child memory', ?, ?)", [chat.id, child.id, now, now]);
+			db.clearQueryCache();
+			db.close();
+			Bun.gc(true);
+			await copyFile(current, backup);
+			const diverged = onMain ? chat.activeBranchId : child.id;
+			let descendant: string | undefined;
+			for (const [path, side] of [[current, "current"], [backup, "incoming"]]) {
+				const store = await createStoreContainer(path, dirname(path));
+				await store.characters.update(character.id, { description: `${side} card` });
+				const tail = await add(store, diverged, `${side} tail`);
+				store.db.$client.run("UPDATE chat_branches SET lore_activation_state_json = ? WHERE id = ?", [JSON.stringify({ side }), diverged]);
+				store.db.$client.run("INSERT INTO chat_summaries (id, chat_id, branch_id, content, created_at, updated_at) VALUES ('fork-memory', ?, ?, ?, ?, ?)", [chat.id, diverged, `${side} memory`, now, now]);
+				if (side === "incoming" && !onMain) descendant = (await store.chats.forkBranch(chat.id, tail.id, "Incoming descendant")).id;
+				store.db.$client.clearQueryCache();
+				store.db.$client.close();
+			}
+			return { current, backup, chat, child, character, diverged, descendant, anchor: onMain ? first.id : second.id, add };
+		};
+		return { make, merge, archive, fullArchive, makeSharedFork };
 	}
 
 describe("merge chat continuations", () => {
@@ -128,4 +162,47 @@ describe("merge chat continuations", () => {
 			fallback.close();
 		}
 	});
+
+	for (const onMain of [false, true]) {
+		it(`preserves the shared tree when ${onMain ? "main with an unchanged fork" : "an existing child branch"} diverges`, async () => {
+			const seeded = await setup.makeSharedFork(onMain);
+			const archive = await setup.fullArchive(seeded.backup);
+			await setup.merge(seeded.current, archive);
+			await setup.merge(seeded.current, archive);
+			const stores = await createStoreContainer(seeded.current, dirname(seeded.current));
+			try {
+				const db = stores.db.$client;
+				const chats = await stores.chats.listAll();
+				expect(chats.map((chat) => [chat.id, chat.activeBranchId])).toEqual([[seeded.chat.id, seeded.child.id]]);
+				expect(await stores.versions.listVersions(seeded.character.id)).toHaveLength(2);
+				const rows = db.query<{ id: string; parent_branch_id: string; forked_from_message_id: string }, []>("SELECT * FROM chat_branches").all();
+				expect(rows).toHaveLength(onMain ? 3 : 4);
+				const imported = rows.find((row) => row.id.startsWith("brnch-merge-"));
+				if (!imported) throw new Error("Missing imported branch");
+				expect(imported.parent_branch_id).toBe(seeded.diverged);
+				expect(imported.forked_from_message_id).toBe(seeded.anchor);
+				expect(rows.find((row) => row.id === seeded.child.id)?.parent_branch_id).toBe(seeded.chat.activeBranchId);
+				if (seeded.descendant) {
+					const descendant = rows.find((row) => row.id === seeded.descendant);
+					expect(descendant?.parent_branch_id).toBe(imported.id);
+					expect(descendant?.forked_from_message_id).toBe((await stores.messages.getMessages(imported.id)).at(-1)?.id);
+				}
+				const prefix = onMain ? ["root message"] : ["root message", "shared child message"];
+				expect((await stores.messages.getMessages(seeded.diverged)).map((message) => message.content)).toEqual([...prefix, "current tail"]);
+				expect((await stores.messages.getMessages(imported.id)).map((message) => message.content)).toEqual([...prefix, "incoming tail"]);
+				for (const [branch, side] of [[seeded.diverged, "current"], [imported.id, "incoming"]]) {
+					expect(db.query("SELECT content FROM chat_summaries WHERE branch_id = ? AND id != 'shared-memory' AND content != 'shared child memory'").all(branch)).toEqual([{ content: `${side} memory` }]);
+					expect(db.query("SELECT lore_activation_state_json FROM chat_branches WHERE id = ?").get(branch)).toEqual({ lore_activation_state_json: JSON.stringify({ side }) });
+					await stores.chats.activateBranch(seeded.chat.id, branch);
+					await seeded.add(stores, branch, `${side} continued`);
+				}
+				expect((await stores.messages.getMessages(seeded.diverged)).at(-1)?.content).toBe("current continued");
+				expect((await stores.messages.getMessages(imported.id)).at(-1)?.content).toBe("incoming continued");
+				expect(db.query("SELECT branch_id FROM chat_summaries WHERE id = 'shared-memory'").get()).toEqual({ branch_id: seeded.child.id });
+				expect(db.query("SELECT branch_id FROM chat_summaries WHERE content = 'shared child memory'").all()).toHaveLength(onMain ? 1 : 2);
+			} finally {
+				stores.db.$client.close();
+			}
+		});
+	}
 });
