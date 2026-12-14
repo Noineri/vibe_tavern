@@ -2089,7 +2089,7 @@ The action routes (`restore`, `retry`, `start-anyway`) additionally demand the p
 A non-local peer gets `403 { error: { kind: "Forbidden", message } }` carrying none of the reason, the token or the list — and no `details`.
 A LOCAL peer whose token is missing or wrong gets the same 403 shape with `details: { reason: "token_mismatch" }` and the same message ("This recovery action requires the recovery token from the status endpoint.") — the screen can tell an operator with a stale token (the application was restarted, the tab was not reloaded) apart from a remote viewer.
 The token does not stop a request the predicate itself admits: a relayed request that the predicate cannot see (a reverse proxy on the same host) receives the token through the status and can act — the predicate is the boundary for that, not the token.
-A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore`, with `startAnyway` answering `{ available: false, evidence: null }`, and no action routes.
+A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore`, with `refusedOverDamagedMarker` derived from the failure alone, with `startAnyway` answering `{ available: false, evidence: null }`, and no action routes.
 
 ### `GET /health` (recovery mode)
 
@@ -2102,7 +2102,7 @@ And **no `Retry-After`**: nothing is still coming, so a poller must not be told 
 
 What happened, for a local peer (no token needed to read; the token is handed out here).
 
-**Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore, startAnyway } }` (`RecoveryStartAnywayChoice`, `services/api/src/api/contract/recovery-api.ts`, is the shape of `startAnyway`):
+**Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore, refusedOverDamagedMarker, startAnyway } }` (`RecoveryStartAnywayChoice`, `services/api/src/api/contract/recovery-api.ts`, is the shape of `startAnyway`):
 
 - `failure` — the typed `StartupFailure` (`services/api/src/server/startup-failure.ts`); its wire shape is declared by `recoveryStartupFailureSchema` (`packages/api-contracts/src/schemas/recovery-schema.ts`), and a test parses the real status response's failure with it (`services/api/test/recovery-app.test.ts`) so the server's shape and the contract cannot drift — at runtime nothing validates it today.
 - `failure.stage` and `failure.storageUpdate` — `"restore-point"` or `"boot"`; `"not-reached"` / `"refused"` / `"approved"` / `"not-needed"`.
@@ -2116,6 +2116,7 @@ What happened, for a local peer (no token needed to read; the token is handed ou
 - `bootStartedAt` — ISO UTC, when THIS process began its start; how the screen tells that a recorded restore outcome belongs to THIS start.
 - `actionToken` — the per-process token the action routes demand.
 - `lastRestore` — the recorded outcome of the swap at the last start (`backups/restore-result.json`), or null; `{ status: "applied" | "rolled-back" | "failed", finishedAt, reason, ... }` (`PendingRestoreResult`, `services/api/src/server/pending-restore.ts`).
+- `refusedOverDamagedMarker` — boolean (OF-9): THIS start was refused over a pending-restore marker the hook could not act on — this start's own outcome (`failure.restoreAtThisStart`) was `failed` with one of the damaged-marker reasons (`corrupt_marker`, `unsupported_marker_version`, `unsupported_restore_mode`, `unsupported_marker_kind`, `unsafe_marker_path`). The recovery screen reads it to replace the Retry instruction, which cannot help there; the read-only app derives it from the failure alone.
 - `startAnyway` — `{ available: boolean, evidence: string | null }` (OF-6): whether the screen may offer the confirmed Start anyway right now. `available` is true exactly when all four hold: this start's own outcome (`failure.restoreAtThisStart`) was `failed` with a damaged-marker reason (`corrupt_marker`, `unsupported_marker_version`, `unsupported_restore_mode`, `unsupported_marker_kind`, `unsafe_marker_path`); the marker on the disk is still one the hook cannot act on; the live database file stands and swap material the disk cannot explain exists (`findDamagedMarkerChoice`); and the store was never opened with no exit pending. `evidence` is the disk fact that stands unexplained (a technical sentence, never shown to the user) and rides only with a standing offer.
 
 **Non-2xx:** `403` for a non-local peer (the guard above).
