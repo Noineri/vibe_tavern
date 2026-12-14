@@ -67,6 +67,7 @@ import {
 import { vacuumIntoWithRetry } from "../update/update-db-snapshot.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 import { MERGE_FILE_ROOT_PATHS } from "./merge-file-plan.js";
+import { packPortraits, PORTRAIT_BACKUP_KIND } from "./backup-portraits.js";
 
 /** One automatic backup per this interval: newer than this means skip. */
 const AUTO_BACKUP_MIN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -220,9 +221,9 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 		// removes the temp snapshot on its own exit paths (complete, error,
 		// cancel).
 		const walked = await walkDataDirRoots(input.dataDir, MERGE_FILE_ROOT_PATHS, input.dbPath);
-		const packed = buildPackedList(input.dataDir, walked.files, tempSnapshotPath);
+		const packed = [...buildPackedList(input.dataDir, walked.files, tempSnapshotPath), ...await packPortraits(input.dataDir, tempSnapshotPath, input.dbPath)];
 		const meta: ManifestMeta = {
-			kind: "db-and-files",
+			kind: PORTRAIT_BACKUP_KIND,
 			vtVersion: input.vtVersion,
 			createdAt: createdAt.toISOString(),
 			sourcePlatform: process.platform,
