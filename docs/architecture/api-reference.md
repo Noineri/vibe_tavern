@@ -1958,7 +1958,7 @@ The recorded outcome of the last swap — what the start-up hook wrote to `backu
 - `status` — `"applied"`, `"rolled-back"` or `"failed"`.
 - `mode` — `"replace"` or `"merge"`; `null` when the outcome was recorded before the marker's mode could be read.
 - `restorePoint` — the restore point's file name in `backups/`; `null` for an emergency staging whose current state could not be archived — a restore staged on a healthy server from the archives list has one too (RV-4).
-- `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, or a marker refusal such as `corrupt_marker` / `unsupported_marker_version`).
+- `reason`, `detail` — null on `applied`; otherwise a stable code with its human text (`swap_failed`, `recovery_incomplete`, a marker refusal such as `corrupt_marker` / `unsupported_marker_version`, or `damaged_marker_start_anyway` — the user's confirmed start over a damaged marker, OF-6).
 - `movedAsideDir` — the name of the `backups/replaced-<timestamp>/` folder the previous content moved into; `null` when nothing was moved.
 - `appliedCount` — how many items were swapped into place; files moved aside are not counted.
 - `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons the staged result may differ from the preview; the Data section renders its count lines from it.
@@ -2084,12 +2084,12 @@ Every response carries `Cache-Control: no-store`.
 The wire shapes are declared once in `services/api/src/api/contract/recovery-api.ts`; the restore request schema and the token header's name live in `packages/api-contracts/src/schemas/recovery-schema.ts`.
 
 **The guard (shared by every route below).** Who may call: only a direct local request — ONE predicate, `isDirectLocalRequest` (`services/api/src/domain/mobile-access/direct-local.ts`: a loopback socket, a loopback host name in the URL, no forwarding header) — reached through the same remote-address and origin-guard middlewares the real app mounts.
-The origin guard's allowed headers name the token header (`RECOVERY_TOKEN_HEADER` rides in the guard's `Access-Control-Allow-Headers` beside `Content-Type` and `Authorization`), so in a split-origin deployment the browser's preflight for the two action routes is granted and the POST is not blocked while the GET routes work.
-The action routes (`restore`, `retry`) additionally demand the per-process recovery token in the `X-VT-Recovery-Token` header (`RECOVERY_TOKEN_HEADER`), compared in constant time; the token is created once per recovery app and handed out only in the local status answer.
+The origin guard's allowed headers name the token header (`RECOVERY_TOKEN_HEADER` rides in the guard's `Access-Control-Allow-Headers` beside `Content-Type` and `Authorization`), so in a split-origin deployment the browser's preflight for the three action routes is granted and the POST is not blocked while the GET routes work.
+The action routes (`restore`, `retry`, `start-anyway`) additionally demand the per-process recovery token in the `X-VT-Recovery-Token` header (`RECOVERY_TOKEN_HEADER`), compared in constant time; the token is created once per recovery app and handed out only in the local status answer.
 A non-local peer gets `403 { error: { kind: "Forbidden", message } }` carrying none of the reason, the token or the list — and no `details`.
 A LOCAL peer whose token is missing or wrong gets the same 403 shape with `details: { reason: "token_mismatch" }` and the same message ("This recovery action requires the recovery token from the status endpoint.") — the screen can tell an operator with a stale token (the application was restarted, the tab was not reloaded) apart from a remote viewer.
 The token does not stop a request the predicate itself admits: a relayed request that the predicate cannot see (a reverse proxy on the same host) receives the token through the status and can act — the predicate is the boundary for that, not the token.
-A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore` and no action routes.
+A recovery app built without actions (none of today's wirings) serves a read-only status without `actionToken`/`lastRestore`, with `startAnyway` answering `{ available: false, evidence: null }`, and no action routes.
 
 ### `GET /health` (recovery mode)
 
@@ -2102,7 +2102,7 @@ And **no `Retry-After`**: nothing is still coming, so a poller must not be told 
 
 What happened, for a local peer (no token needed to read; the token is handed out here).
 
-**Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore } }`:
+**Response:** `{ ok: false, recovery: { failure, appVersion, bootStartedAt, actionToken, lastRestore, startAnyway } }` (`RecoveryStartAnywayChoice`, `services/api/src/api/contract/recovery-api.ts`, is the shape of `startAnyway`):
 
 - `failure` — the typed `StartupFailure` (`services/api/src/server/startup-failure.ts`); its wire shape is declared by `recoveryStartupFailureSchema` (`packages/api-contracts/src/schemas/recovery-schema.ts`), and a test parses the real status response's failure with it (`services/api/test/recovery-app.test.ts`) so the server's shape and the contract cannot drift — at runtime nothing validates it today.
 - `failure.stage` and `failure.storageUpdate` — `"restore-point"` or `"boot"`; `"not-reached"` / `"refused"` / `"approved"` / `"not-needed"`.
@@ -2116,6 +2116,7 @@ What happened, for a local peer (no token needed to read; the token is handed ou
 - `bootStartedAt` — ISO UTC, when THIS process began its start; how the screen tells that a recorded restore outcome belongs to THIS start.
 - `actionToken` — the per-process token the action routes demand.
 - `lastRestore` — the recorded outcome of the swap at the last start (`backups/restore-result.json`), or null; `{ status: "applied" | "rolled-back" | "failed", finishedAt, reason, ... }` (`PendingRestoreResult`, `services/api/src/server/pending-restore.ts`).
+- `startAnyway` — `{ available: boolean, evidence: string | null }` (OF-6): whether the screen may offer the confirmed Start anyway right now. `available` is true exactly when all four hold: this start's own outcome (`failure.restoreAtThisStart`) was `failed` with a damaged-marker reason (`corrupt_marker`, `unsupported_marker_version`, `unsupported_restore_mode`, `unsupported_marker_kind`, `unsafe_marker_path`); the marker on the disk is still one the hook cannot act on; the live database file stands and swap material the disk cannot explain exists (`findDamagedMarkerChoice`); and the store was never opened with no exit pending. `evidence` is the disk fact that stands unexplained (a technical sentence, never shown to the user) and rides only with a standing offer.
 
 **Non-2xx:** `403` for a non-local peer (the guard above).
 
@@ -2136,7 +2137,7 @@ Guard: local peer + token, then the exit window, then the body, then the staging
 A body that is not JSON or fails the schema → `400 Validation`.
 
 **Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path, after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
-From the completed staging to the exit NOTHING else is accepted: in that window a second restore or a retry answers `409 Conflict` with `error.details.reason` `exit_scheduled` — a second archive would be killed mid-extraction or overwrite the staged marker, and a retry would run the start while the exit is pending.
+From the completed staging to the exit NOTHING else is accepted: in that window a second restore, a retry or a start-anyway answers `409 Conflict` with `error.details.reason` `exit_scheduled` — a second archive would be killed mid-extraction or overwrite the staged marker, and a retry would run the start while the exit is pending.
 The exit awaits ONE bounded step (SU-12/A2): `shutdownAfterUpdate(actions.stopServer, actions.exit)` — `stopServer` is `stopRuntimeServer`, whose single await runs the listener stop, the runtime teardowns and the SOCKS-bridge cleanup together, all under one ten-second deadline `STOP_SERVER_DEADLINE_MS` (`services/api/src/domain/update/update-orchestrator.ts`); when it passes, one log line names the step and the exit continues, so the screen's "the application will close" stays true.
 The signal-driven shutdown (Ctrl+C, `gracefulShutdown`) bounds each of its two awaited steps the same way through `SHUTDOWN_STEP_DEADLINE_MS`.
 An unreadable CURRENT database no longer refuses by itself (owner decision 2026-12-08): the schema comparison falls back to the application's own migrations — the newest entry's `when` and the entry count of the migrations folder's journal, read through `readApplicationMigrationJournal` (`services/api/src/server/migration-journal-file.ts`).
@@ -2154,7 +2155,19 @@ The 202 goes out BEFORE the retry runs — a start takes seconds to minutes, and
 
 **Response:** `202 { accepted: true }`.
 
-**Non-2xx:** `403` (the guard — the same `token_mismatch` shape as the restore); `409 Conflict` with `error.details.reason` `exit_scheduled` (a staged restore awaits its exit), `retry_not_safe` (the failed attempt already opened the store — a same-process retry is not safe; start the application again) or `retry_in_progress` (one retry at a time; the in-flight flag clears even if the retry action ever threw synchronously, so a broken action cannot lock the route).
+**Non-2xx:** `403` (the guard — the same `token_mismatch` shape as the restore); `409 Conflict` with `error.details.reason` `exit_scheduled` (a staged restore awaits its exit), `retry_not_safe` (the failed attempt already opened the store — a same-process retry is not safe; start the application again) or `retry_in_progress` (one rerun at a time — the flag is the one the start-anyway route below holds too, so a start asked for by either route blocks the other; it clears even if the action ever threw synchronously, so a broken action cannot lock the route).
+
+### `POST /api/recovery/start-anyway`
+
+The confirmed Start anyway over a damaged pending-restore marker (OF-6 — the owner's decision of 2026-12-13, with an explicit confirmation by the user): the user is not kept out of an install whose disk cannot tell whether a swap began.
+Guard: the same local-peer + token gate as the restore and the retry, then the exit window, then the store precondition (`409` `retry_not_safe`, as for the retry), then this start's own outcome (`409` `start_anyway_unavailable` when the failed start was not a refusal over a damaged marker — a stale screen cannot act on a state the offer never stood for), then the rerun flag (`409` `retry_in_progress`, the flag the retry route holds); the request body is not read.
+The action moves exactly one thing: the disk is read again now (`findDamagedMarkerChoice` — the marker still damaged, the live database file present, swap material the disk cannot explain), the damaged marker is set aside by a rename through the ONE set-aside the boot's own damaged-marker rule uses (`backups/pending-restore.json.set-aside-<timestamp>`, never deleted), and the outcome is recorded `failed` with the reason `damaged_marker_start_anyway` — what the Data section shows as the sentence that says the replacement may have reached the database.
+Nothing else moves: the replaced folder, the staged extraction and every other file are left as they are by the action.
+The answer waits for the action — a failed set-aside must answer its named `422`, never a 202 whose work then fails — and only then runs the start again in this same process through the retry seam, under the retry route's own contract (the loading page is already the progress display).
+
+**Response:** `202 { accepted: true }`.
+
+**Non-2xx:** `403` (the guard — the same `token_mismatch` shape); `409 Conflict` with `error.details.reason` `exit_scheduled`, `retry_not_safe`, `start_anyway_unavailable` (this start was not refused over a damaged marker, or the marker no longer stands over swap material the disk cannot explain — use Retry or start the application again) or `retry_in_progress`; `422` with `error.details.reason` `set_aside_failed` (the marker could not be renamed — it stays under its own name, nothing was recorded, and the recovery screen stays).
 
 ### Every other `/api/*` path (recovery mode)
 

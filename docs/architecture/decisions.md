@@ -923,6 +923,9 @@ Owner decisions (2026-12-12, recorded in `DATA_BACKUP_RESTORE_PLAN.md` in the pl
 
 **Update (the ninth wave's `RV-3b` — the supervisor's reading of the owner's rule, offered to her for her veto, not an owner decision):** a pending marker the start cannot act on no longer keeps the user out of an install where the disk proves no swap began — the damaged file is set aside and the start is an ordinary one (`services/api/src/server/pending-restore-damaged-marker.ts`).
 
-**Evidence:** the access table named above, the pending-restore suite `services/api/test/pending-restore.test.ts`, the staging, hold and prior-install tests beside them, and the plan repo's `DATA_BACKUP_RESTORE_PLAN.md` execution log with the live probes on disposable installs.
+**Update (the ninth wave's `OF-6` — the owner's decision of 2026-12-13, with an explicit confirmation by the user):** where the disk cannot tell whether a swap began — a damaged marker over swap material no recorded outcome explains — the user is not kept out either: the recovery screen offers the choice, and its confirmed Start anyway sets the damaged file aside by a rename, leaves in the Data section a record saying the replacement may have reached the database, and runs the start again (`findDamagedMarkerChoice`, `startDamagedMarkerAnyway` in the same module; the route in `services/api/src/server/recovery-app.ts`).
+Nothing else moves, and the choice is offered only while the live database file stands — the supervisor's reading, offered to her for her veto: a start without it would open an empty install and look like a total loss.
+
+**Evidence:** the access table named above, the pending-restore suite `services/api/test/pending-restore.test.ts`, the start-anyway suite `services/api/test/recovery-start-anyway.test.ts`, the staging, hold and prior-install tests beside them, and the plan repo's `DATA_BACKUP_RESTORE_PLAN.md` execution log with the live probes on disposable installs.
 
 **Revisit trigger:** a backup route that must answer differently per device; a second path that writes the pending marker; a sweep that may remove a prior install by itself.

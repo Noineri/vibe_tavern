@@ -338,6 +338,7 @@ The app also saves a copy of the database with your themes and skills on its own
 Restoring such a copy brings back the database, the themes and the skills of that day; the pictures stay as they are.
 Nothing is cleaned up automatically.
 If a start has to be refused — a restore could not be completed or undone — Vibe Tavern opens a recovery screen instead, which offers the backups already in the `backups` folder.
+When the restore's note is damaged and Vibe Tavern cannot tell whether the replacement of the data began, the same screen also offers to start anyway — after a confirmation — and the Data section then asks you to check your data.
 The restore you prepared and its result are shown on the same **Settings → Data** page after the restart.
 
 ---
