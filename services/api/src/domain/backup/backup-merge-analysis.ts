@@ -97,6 +97,9 @@ import { unprocessable } from "../../shared/errors.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { ROOT_ENTITIES, SECRET_COLUMNS, type RootEntityRule } from "./backup-inventory.js";
 import type { InventoryViolation } from "./backup-inventory-guard.js";
+import type { BackupManifestKind } from "./backup-manifest.js";
+import { scanMergePortraitFacts, type MergePortraitFacts } from "./merge-portrait-facts.js";
+import { decodeKey } from "./merge-apply-statements.js";
 import { scanMergeFileContent } from "./merge-file-inventory.js";
 import { MERGE_FILE_ROOTS, type MergeFileItemFacts } from "./merge-file-plan.js";
 
@@ -173,6 +176,7 @@ export type MergeAnalysis = Readonly<Record<string, MergeEntityCounts>>;
  * reports the may-contain direction, true).
  */
 export interface AnalyseStagedBackupForMergeInput {
+	readonly archiveKind?: BackupManifestKind;
 	/** `<stagingRoot>/<uploadId>/extracted/` — the validated extraction. */
 	readonly extractionDir: string;
 	/** The extracted DB snapshot's absolute path (copied, never opened). */
@@ -535,6 +539,7 @@ export function collectRootEntitySets(
 	rule: RootEntityRule,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
 	secretsIncluded: boolean,
+	ignore?: { readonly rootColumns: readonly string[]; readonly ownedTable: string },
 ): RootEntitySets {
 	const rootFacts = byTable.get(rule.root);
 	if (rootFacts === undefined) {
@@ -546,7 +551,7 @@ export function collectRootEntitySets(
 			`The merge analysis cannot key ${rule.root}: ${rootFacts.primaryKeys.length} primary-key and ${rootFacts.uniqueColumns.length} single-column UNIQUE columns.`,
 		);
 	}
-	const compared = comparedColumnsFor(rootFacts, secretsIncluded);
+	const compared = comparedColumnsFor(rootFacts, secretsIncluded).filter((column) => !ignore?.rootColumns.includes(column));
 	// The presence lists read the key columns through the SAME aliases the
 	// diff statements project — keyOf encodes by alias, never by schema name.
 	const keySelect = keyColumns.map((column, index) => `${q(column)} AS ${q(`${ENTITY_KEY_PREFIX}${index}`)}`).join(", ");
@@ -559,6 +564,7 @@ export function collectRootEntitySets(
 	collectEntityKeys(db, rootDiffStatement(rule.root, compared, keyColumns), flagged, keyColumns.length);
 	const family = new Set<string>([rule.root, ...rule.owns]);
 	for (const owned of rule.owns) {
+		if (owned === ignore?.ownedTable) continue;
 		const ownedFacts = byTable.get(owned);
 		if (ownedFacts === undefined) continue; // a missing table is BR-2's refusal
 		const ownedCompared = comparedColumnsFor(ownedFacts, secretsIncluded);
@@ -575,6 +581,7 @@ function analyseRoot(
 	rule: RootEntityRule,
 	byTable: ReadonlyMap<string, MergeSchemaFacts>,
 	secretsIncluded: boolean,
+	mediaConflicts?: ReadonlySet<string>,
 ): MergeEntityCounts {
 	const zero: MergeEntityCounts = { new: 0, identical: 0, conflict: 0 };
 	// Never analysed — the current install wins there: the traces family
@@ -585,7 +592,7 @@ function analyseRoot(
 	if (rootFacts === undefined) return zero;
 	const { backupIds, currentIds, flaggedIds } = collectRootEntitySets(db, rule, byTable, secretsIncluded);
 
-	const conflict = [...backupIds].filter((key) => currentIds.has(key) && flaggedIds.has(key)).length;
+	const conflict = [...backupIds].filter((key) => currentIds.has(key) && (flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])))).length;
 	const both = [...backupIds].filter((key) => currentIds.has(key)).length;
 	return {
 		new: backupIds.size - both,
@@ -595,12 +602,12 @@ function analyseRoot(
 }
 
 /** The whole analysis over one open connection with the copy attached. */
-function compareAgainstCurrent(db: Database, secretsIncluded: boolean): MergeAnalysis {
+function compareAgainstCurrent(db: Database, secretsIncluded: boolean, portraitFacts: MergePortraitFacts): MergeAnalysis {
 	const facts = readSchemaFacts(db);
 	const byTable = new Map(facts.map((f) => [f.table, f]));
 	const analysis: Record<string, MergeEntityCounts> = {};
 	for (const rule of ROOT_ENTITIES) {
-		analysis[rule.root] = analyseRoot(db, rule, byTable, secretsIncluded);
+		analysis[rule.root] = analyseRoot(db, rule, byTable, secretsIncluded, portraitFacts.conflicts.get(rule.root));
 	}
 	return analysis;
 }
@@ -695,7 +702,8 @@ export async function analyseStagedBackupForMerge(input: AnalyseStagedBackupForM
 		// merges its counts under the file roots' keys.
 		current = new Database(input.currentDbPath, { readonly: true });
 		current.exec(`ATTACH DATABASE '${copyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
-		const analysis = compareAgainstCurrent(current, input.secretsIncluded);
+		const portraitFacts = await scanMergePortraitFacts(current, join(input.extractionDir, input.rootPrefix), input.currentDataDir, input.archiveKind);
+		const analysis = compareAgainstCurrent(current, input.secretsIncluded, portraitFacts);
 		const fileScan = await scanMergeFileContent(join(input.extractionDir, input.rootPrefix), input.currentDataDir);
 		return { analysis: { ...analysis, ...fileContentCounts(fileScan.facts) }, copyPath: input.keepCopy === true ? copyPath : null };
 	} finally {

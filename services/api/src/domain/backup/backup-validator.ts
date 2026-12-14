@@ -629,6 +629,7 @@ async function checkExtractedArchive(input: {
 	let mergeCopyPath: string | undefined;
 	if (currentDbPath !== undefined) {
 		const analysed = await analyseStagedBackupForMerge({
+			archiveKind: manifest?.kind,
 			extractionDir,
 			dbFile,
 			rootPrefix,

@@ -122,6 +122,11 @@ import { liveDbStampEquals, readLiveDbStamp, type LiveDbStamp, type ReadLiveDbSt
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { unprocessable } from "../../shared/errors.js";
+import { PORTRAIT_BACKUP_KIND } from "./backup-portraits.js";
+import { planPortraitMedia } from "./portrait-restore-plan.js";
+import { BACKUP_SCHEMA } from "./backup-merge-analysis.js";
+import { scanMergePortraitFacts } from "./merge-portrait-facts.js";
+import { isSafeRelativeEntrySegment } from "./backup-manifest-parse.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -245,6 +250,7 @@ async function writeIdentityFile(charactersRoot: string, dirName: string, storag
 /** The staged flat asset file for `assetId`, probed by its extension; null
  *  when the staged tree carries no such asset. */
 async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<string | null> {
+	if (!isSafeRelativeEntrySegment(assetId)) return null;
 	for (const ext of IMAGE_EXTENSIONS) {
 		const path = join(assetsRoot, `${assetId}.${ext}`);
 		if (await exists(path)) return `${assetId}.${ext}`;
@@ -335,6 +341,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		});
 	}
 	const scopeRoot = join(validated.extractionDir, validated.rootPrefix);
+	const portraitArchive = validated.manifest?.kind === PORTRAIT_BACKUP_KIND;
 	const secretsIncluded = validated.preview.secretsIncluded;
 	const tracesIncluded = validated.preview.tracesIncluded;
 
@@ -358,6 +365,19 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// assets' — the staged tree against the live data dir (fresh per
 		// build, like the asset facts, so a retake sees the current state).
 		const fileItemScan = await scanMergeFileContent(scopeRoot, dataDir);
+		const current = new Database(dbPath, { readonly: true });
+		const portraitFacts = await (async () => {
+			try {
+				current.exec(`ATTACH DATABASE '${mergeCopyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
+				return await scanMergePortraitFacts(current, scopeRoot, dataDir, validated.manifest?.kind);
+			} finally {
+				try {
+					current.clearQueryCache();
+				} finally {
+					current.close();
+				}
+			}
+		})();
 		const planResult = await applyMergePolicies({
 			currentDbPath: dbPath,
 			backupDbCopyPath: mergeCopyPath,
@@ -365,6 +385,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			conflictPolicy: input.conflictPolicy,
 			secretsIncluded,
 			tracesIncluded,
+			portraitFacts,
 			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
 			fileItemFacts: fileItemScan.facts,
 			fileItemCurrentIds: fileItemScan.currentIds,
@@ -383,7 +404,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	const swapAndDerive = async (
 		planResult: Awaited<ReturnType<typeof applyMergePolicies>>,
 		resultPath: string,
-	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[] }> => {
+	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[]; readonly portraitExtras?: readonly string[] }> => {
 		// 3. The merged database becomes the staged DB item.
 		const stagedDbPath = join(scopeRoot, SNAPSHOT_ARCHIVE_NAME);
 		await rm(stagedDbPath, { force: true });
@@ -393,10 +414,14 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// file ops ride beside them since RV-10: the engine's file plan
 		// (planResult.mediaPlan.fileItems) turns into the same kind of pure
 		// rename, one op per chosen theme file / skill folder.
-		return {
-			mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan),
-			fileOps: await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems),
-		};
+		const fileOps = await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems);
+		if (portraitArchive) {
+			const media = await planPortraitMedia(scopeRoot, dataDir, dbPath, planResult.mediaPlan.entities.map((entry) => ({
+				backupId: entry.backupId, appliedId: entry.appliedId, folder: entry.kind === "character" ? "characters" : "personas",
+			})));
+			return { fileOps, portraitExtras: media.portraitExtras, mediaOps: [...media.mediaOps, ...await deriveMediaOps(input, scopeRoot, { ...planResult.mediaPlan, entities: [] })] };
+		}
+		return { mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan), fileOps };
 	};
 
 	let mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
@@ -440,6 +465,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		let planResult = first.planResult;
 		let mediaOps = firstOps.mediaOps;
 		let fileOps = firstOps.fileOps;
+		let portraitExtras = firstOps.portraitExtras;
 		let restorePointName = firstRestorePointName;
 		let removedByRetentionAll = removedByRetention;
 		let libraryChangedAfterCopy = false;
@@ -467,6 +493,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 				const retakenOps = await swapAndDerive(retakenBuild.planResult, retakenBuild.resultPath);
 				mediaOps = retakenOps.mediaOps;
 				fileOps = retakenOps.fileOps;
+				portraitExtras = retakenOps.portraitExtras;
 			}
 			// The restore point is retaken with the merge — unconditionally on
 			// this path (the retake decision is already made, against this
@@ -518,9 +545,10 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		const marker: PendingRestoreMarker = {
 			markerVersion: 1,
 			mode: "merge",
-			kind: "full",
+			kind: portraitArchive ? PORTRAIT_BACKUP_KIND : "full",
 			conflictPolicy: input.conflictPolicy,
 			mediaOps,
+			...(portraitExtras === undefined ? {} : { portraitExtras }),
 			fileOps,
 			uploadId: input.uploadId,
 			extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),

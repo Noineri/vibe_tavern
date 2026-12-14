@@ -165,6 +165,8 @@ import {
 import { resolveArrivalDecisions } from "./merge-apply-skip-pass.js";
 import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, restoreReplacedTraces, type ClassifiedRootWork } from "./merge-apply-dependents.js";
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
+import { applyCharacterVersions, planCharacterVersions } from "./merge-character-versions.js";
+import type { MergePortraitFacts } from "./merge-portrait-facts.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -200,6 +202,7 @@ export interface ApplyMergePoliciesInput {
 	readonly tracesIncluded: boolean;
 	/** Per flat-asset id, how the two sides' files compare. */
 	readonly assetFileFacts: Readonly<Record<string, AssetFileFact>>;
+	readonly portraitFacts?: MergePortraitFacts;
 	/** RV-9: per file root, per backup-carried item id, how the two sides'
 	 *  files compare (merge-file-inventory.ts's probe of the staged tree vs
 	 *  the live data dir — the engine stays filesystem-free, the stager
@@ -336,16 +339,22 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		// identical entities before they are excluded, because some of them
 		// have to arrive after all.
 		const classifiedRoots: ClassifiedRootWork[] = [];
+		let versionPlans: ReturnType<typeof planCharacterVersions> = new Map();
 		for (const rule of ROOT_ENTITIES) {
 			if (rule.class !== "content" && rule.class !== "traces") continue;
 			if (rule.root === "assets") continue;
 			const rootFacts = byTable.get(rule.root);
 			if (rootFacts === undefined) continue;
 			const sets = collectRootEntitySets(db, rule, byTable, input.secretsIncluded);
+			const mediaConflicts = input.portraitFacts?.conflicts.get(rule.root);
+			const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
+			if (rule.root === "characters" && input.conflictPolicy === "keep-both" && input.portraitFacts !== undefined) {
+				versionPlans = planCharacterVersions(db, byTable, [...sets.backupIds].filter((key) => sets.currentIds.has(key) && isConflict(key)), input.portraitFacts.equalCharacterMedia);
+			}
 			const classified = [];
 			for (const encodedKey of sets.backupIds) {
 				const inCurrent = sets.currentIds.has(encodedKey);
-				const classification = !inCurrent ? ("new" as const) : sets.flaggedIds.has(encodedKey) ? ("conflict" as const) : ("identical" as const);
+				const classification = !inCurrent ? ("new" as const) : isConflict(encodedKey) && !(rule.root === "characters" && versionPlans.has(encodedKey)) ? ("conflict" as const) : ("identical" as const);
 				classified.push({ classification, encodedKey });
 			}
 			classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
@@ -397,7 +406,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				}
 				perTable.set(oldId, newId);
 			};
-			const applied = { inserted: 0, overwritten: 0, keptBoth: 0 };
+			const applied = { inserted: 0, overwritten: 0, keptBoth: applyCharacterVersions(db, versionPlans) };
 			const mediaEntities: MergeMediaEntityEntry[] = [];
 			const mediaAssets: MergeMediaAssetEntry[] = [];
 			// The JSON rewrite's id map read (BR-8b): the map is fully seeded in
