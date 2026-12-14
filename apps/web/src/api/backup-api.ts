@@ -441,12 +441,7 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
     // OF-7: what the copy carries — the row's content sentence reads it. A
     // row without the fact is a list this build cannot trust: the rows would
     // silently all say the database alone again, the defect OF-7 fixed.
-    if (
-      archive["manifestKind"] !== null &&
-      archive["manifestKind"] !== "full" &&
-      archive["manifestKind"] !== "db-only" &&
-      archive["manifestKind"] !== "db-and-files"
-    ) {
+    if (archive["manifestKind"] !== null && !isBackupManifestKind(archive["manifestKind"])) {
       return { kind: "refused" };
     }
   }
@@ -459,6 +454,10 @@ export async function listBackupArchives(): Promise<BackupArchivesOutcome> {
  * the recovery screen's dialog renders the same answer). The section shows
  * its facts in the restart notice. */
 export type BackupArchiveStaged = RecoveryRestoreResponse;
+
+function isBackupManifestKind(value: unknown): value is BackupArchiveStaged["kind"] {
+  return value === "full" || value === "db-only" || value === "db-and-files";
+}
 
 export type BackupArchiveRestoreOutcome =
   | { readonly kind: "staged"; readonly staged: BackupArchiveStaged }
@@ -503,7 +502,7 @@ export async function restoreBackupArchive(name: string): Promise<BackupArchiveR
     staged: {
       restartRequired: true,
       name: candidate.name,
-      kind: candidate.kind === "db-only" ? "db-only" : "full",
+      kind: isBackupManifestKind(candidate.kind) ? candidate.kind : "full",
       createdAt: typeof candidate.createdAt === "string" ? candidate.createdAt : null,
     },
   };

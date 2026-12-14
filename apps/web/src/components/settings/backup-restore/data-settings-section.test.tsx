@@ -284,7 +284,7 @@ let releaseRestore: (() => void) | null = null;
 /** When set, the next cleanup preview GET parks until the test releases it —
  *  the loading frame the confirm's wait-for-preview pin reads (OF-5). */
 let parkNextCleanupPreview = false;
-let releaseCleanupPreview: (() => void) | null = null;
+let releaseCleanupPreview: ((response?: Response) => void) | null = null;
 /** When set, the next cleanup preview GET answers 500 — the failed-preview
  *  frame the confirm's still-disabled look reads (OF-8). */
 let failNextCleanupPreview = false;
@@ -444,7 +444,12 @@ beforeEach(() => {
       }
       if (parkNextCleanupPreview) {
         parkNextCleanupPreview = false;
-        await new Promise<void>((resolve) => { releaseCleanupPreview = resolve; });
+        return new Promise<Response>((resolve) => {
+          releaseCleanupPreview = (response = reply(CLEANUP_PREVIEW)) => resolve(response);
+        });
+      }
+      if (url.includes("scope=olderThan")) {
+        return reply({ ...CLEANUP_PREVIEW, scope: "olderThan", previewToken: "cleanup-token-older" });
       }
       return reply(CLEANUP_PREVIEW);
     }
@@ -2103,6 +2108,39 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
 });
 
 describe("trace cleanup", () => {
+  test.each([200, 500])("a canceled loading preview stays closed after a late %i", async (status) => {
+    parkNextCleanupPreview = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));
+    await view.findByRole("button", { name: "cancel" });
+    fireEvent.click(view.getByRole("button", { name: "cancel" }));
+    expect(view.queryByRole("dialog")).toBeNull();
+    await act(async () => {
+      releaseCleanupPreview?.(Response.json(CLEANUP_PREVIEW, { status }));
+      await drainMicrotasks();
+    });
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(cleanupBodies).toEqual([]);
+  });
+
+  test("after cancel and reopen, the latest preview supplies the scope and token even if the old preview finishes last", async () => {
+    parkNextCleanupPreview = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));
+    fireEvent.click(await view.findByRole("button", { name: "cancel" }));
+    fireEvent.click(view.getByRole("button", { name: "delete" }));
+    await view.findByText("settings_data_cleanup_traces_count");
+    await act(async () => {
+      releaseCleanupPreview?.();
+      await drainMicrotasks();
+    });
+    expect(view.getByText("settings_data_cleanup_confirm_older_title")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "delete" }));
+    await waitFor(() => expect(cleanupBodies).toEqual([
+      JSON.stringify({ scope: { scope: "olderThan", olderThanDays: 30 }, previewToken: "cleanup-token-older" }),
+    ]));
+  });
+
   test("delete-all previews first, confirms with the numbers, runs, and refreshes the usage bars", async () => {
     const view = render(<DataSettingsSection />);
     fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));

@@ -20,7 +20,7 @@
  * mark, never the preview's plan. Either way the section's usage bars
  * refresh (`onChanged`).
  */
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useT } from "../../../i18n/context.js";
 import { STORAGE_TRACE_CLEANUP_MAX_DAYS, type StorageTraceCleanupScope } from "@vibe-tavern/api-contracts";
@@ -51,11 +51,21 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
   const [days, setDays] = useState(DEFAULT_DAYS);
   const [pending, setPending] = useState<Pending | null>(null);
   const [running, setRunning] = useState(false);
+  const previewAttempt = useRef<symbol | null>(null);
+  useLayoutEffect(() => () => { previewAttempt.current = null; }, []);
+
+  const cancelPreview = (): void => {
+    previewAttempt.current = null;
+    setPending(null);
+  };
 
   const openPreview = (scope: StorageTraceCleanupScope): void => {
+    const attempt = Symbol();
+    previewAttempt.current = attempt;
     setPending({ kind: "previewing", scope });
     void previewTraceCleanup(scope)
       .then((preview) => {
+        if (previewAttempt.current !== attempt) return;
         setPending({
           kind: "ready",
           scope,
@@ -66,6 +76,7 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
         });
       })
       .catch(() => {
+        if (previewAttempt.current !== attempt) return;
         setPending({ kind: "failed", scope });
       });
   };
@@ -73,12 +84,14 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
   const onRun = async (): Promise<void> => {
     if (pending?.kind !== "ready") return;
     const { scope, previewToken } = pending;
+    const attempt = previewAttempt.current;
     setPending(null);
     setRunning(true);
     try {
       const outcome = await runTraceCleanup({ scope, previewToken });
       if (outcome.kind === "refused") {
         if (outcome.facts.code === "preview_stale") {
+          if (previewAttempt.current !== attempt) return;
           // The traced set changed since the preview: require a refreshed
           // preview — reopen the dry run so the user confirms the fresh
           // numbers knowingly.
@@ -185,7 +198,7 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
           confirmLabel={t("delete")}
           confirmDisabled={pending.kind !== "ready"}
           onConfirm={() => void onRun()}
-          onCancel={() => setPending(null)}
+          onCancel={cancelPreview}
         />
       )}
     </div>

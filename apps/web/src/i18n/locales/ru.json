@@ -303,7 +303,7 @@
   "settings_data_restore_fail_gone": "Этого архива больше нет в папке бэкапов.",
   "settings_data_restore_fail_busy": "Другое восстановление уже готовится. Подождите немного и попробуйте снова.",
   "settings_data_archives_toggle": "Автоматические бэкапы",
-  "settings_data_archives_toggle_hint": "Раз в сутки при запуске Vibe Tavern сохраняет копию одной базы данных — без картинок и без трассировок промптов.",
+  "settings_data_archives_toggle_hint": "Раз в сутки при запуске Vibe Tavern сохраняет копию базы данных, тем и навыков — без картинок и трассировок промптов.",
   "settings_data_archives_keep_label": "Хранить последних",
   "settings_data_archives_keep_hint": "После новой автоматической копии лишние — сверх выбранного числа — удаляются.",
   "settings_data_archives_loading": "Читаю папку бэкапов…",

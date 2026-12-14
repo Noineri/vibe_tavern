@@ -3742,7 +3742,7 @@ export default interface Resources {
     "settings_data_archives_loading": "Reading the backups folder…",
     "settings_data_archives_restore_confirm_body": "The data returns to the state of this backup. The current data is not deleted — it moves into the backups folder. The app will close — start it again.",
     "settings_data_archives_toggle": "Automatic backups",
-    "settings_data_archives_toggle_hint": "Once a day at start Vibe Tavern saves a copy of the database alone — without pictures and without prompt traces.",
+    "settings_data_archives_toggle_hint": "Once a day at startup Vibe Tavern backs up the database, themes, and skills — without pictures or prompt traces.",
     "settings_data_cleanup_all": "Delete all",
     "settings_data_cleanup_block": "Prompt traces cleanup",
     "settings_data_cleanup_compaction_failed": "{count} traces deleted, but freeing the disk space failed. The space stays until the next cleanup succeeds.",
