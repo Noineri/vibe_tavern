@@ -98,6 +98,9 @@ const VALID_STATUS: RecoveryStatusResponse = {
 		bootStartedAt: "2026-12-07T10:00:00.000Z",
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-9: the damaged-note refusal fact — a demanded field of the status's
+		// shape like every other one the guard inspects.
+		refusedOverDamagedMarker: false,
 		// OF-6: the damaged marker's choice — a demanded field of the status's
 		// shape like every other one the guard inspects.
 		startAnyway: { available: false, evidence: null },
@@ -208,6 +211,35 @@ describe("isRecoveryStatusResponse — the startAnyway choice (OF-6)", () => {
 		expect(result.kind).toBe("recovery");
 		if (result.kind === "recovery") {
 			expect(result.status.recovery.startAnyway).toEqual({ available: true, evidence: "a replaced folder stands in backups/" });
+		}
+	});
+});
+
+describe("isRecoveryStatusResponse — the damaged-note refusal fact (OF-9)", () => {
+	it("refuses a status whose refusedOverDamagedMarker is missing (the fact is contract, never optional)", async () => {
+		const { refusedOverDamagedMarker: _omitFact, ...recoveryWithoutFact } = VALID_STATUS.recovery;
+		globalThis.fetch = mockFetch(async () => jsonResponse({ ok: false, recovery: recoveryWithoutFact }, 200));
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("refuses a status whose refusedOverDamagedMarker is not a boolean", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse({ ok: false, recovery: { ...VALID_STATUS.recovery, refusedOverDamagedMarker: "yes" } }, 200),
+		);
+
+		expect((await recoveryApi.fetchRecoveryStatus()).kind).toBe("none");
+	});
+
+	it("accepts a status carrying the fact as true", async () => {
+		globalThis.fetch = mockFetch(async () =>
+			jsonResponse({ ok: false, recovery: { ...VALID_STATUS.recovery, refusedOverDamagedMarker: true } }, 200),
+		);
+
+		const result = await recoveryApi.fetchRecoveryStatus();
+		expect(result.kind).toBe("recovery");
+		if (result.kind === "recovery") {
+			expect(result.status.recovery.refusedOverDamagedMarker).toBe(true);
 		}
 	});
 });

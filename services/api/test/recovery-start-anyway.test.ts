@@ -365,6 +365,63 @@ describe("the recovery status's startAnyway fact (OF-6)", () => {
 	});
 });
 
+// ── The status's damaged-note refusal fact (OF-9) ────────────────────────────
+// The screen cannot tell a damaged-marker refusal from a begun swap's refusal
+// by itself — the reason codes are the server's ONE list
+// (DAMAGED_MARKER_REFUSAL_REASONS), and a second derivation in the web would
+// be copy #2. The status carries the derivation as the wire fact
+// `refusedOverDamagedMarker`; these pins walk its cases through the real
+// route, over the real damaged install.
+
+describe("the recovery status's refusedOverDamagedMarker fact (OF-9)", () => {
+	type RefusalFactBody = { recovery: { refusedOverDamagedMarker: boolean } };
+
+	test("over a damaged marker whose swap material stands unexplained: true — beside the standing offer", async () => {
+		const install = await makeDamagedInstall();
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions: fakeActions(install.dataDir, install.dbPath) });
+		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as RefusalFactBody & { recovery: { startAnyway: { available: boolean } } };
+		expect(body.recovery.refusedOverDamagedMarker).toBe(true);
+		expect(body.recovery.startAnyway.available).toBe(true);
+	});
+
+	test("a begun swap's refusal (swap_failed) over the same disk: false — the retry can finish or undo that swap", async () => {
+		const install = await makeDamagedInstall();
+		const swapFailedFailure: StartupFailure = { ...failure, restoreAtThisStart: { status: "failed", reason: "swap_failed" } };
+		const app = await createRecoveryApp({ ...bootDeps, failure: swapFailedFailure, actions: fakeActions(install.dataDir, install.dbPath) });
+		const body = (await (await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json()) as RefusalFactBody;
+		expect(body.recovery.refusedOverDamagedMarker).toBe(false);
+	});
+
+	test("a start that never answered over a marker (restoreAtThisStart null): false", async () => {
+		const install = await makeDamagedInstall();
+		const noOutcomeFailure: StartupFailure = { ...failure, restoreAtThisStart: null };
+		const app = await createRecoveryApp({ ...bootDeps, failure: noOutcomeFailure, actions: fakeActions(install.dataDir, install.dbPath) });
+		const body = (await (await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json()) as RefusalFactBody;
+		expect(body.recovery.refusedOverDamagedMarker).toBe(false);
+	});
+
+	test("an applied outcome of this start is never the damaged-note refusal", async () => {
+		const install = await makeDamagedInstall();
+		const appliedFailure: StartupFailure = { ...failure, restoreAtThisStart: { status: "applied", reason: null } };
+		const app = await createRecoveryApp({ ...bootDeps, failure: appliedFailure, actions: fakeActions(install.dataDir, install.dbPath) });
+		const body = (await (await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json()) as RefusalFactBody;
+		expect(body.recovery.refusedOverDamagedMarker).toBe(false);
+	});
+
+	test("the read-only app derives the same fact from the failure alone — one contract shape in both branches", async () => {
+		const damagedApp = await createRecoveryApp({ ...bootDeps, failure });
+		const damagedBody = (await (await damagedApp.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json()) as RefusalFactBody;
+		expect(damagedBody.recovery.refusedOverDamagedMarker).toBe(true);
+
+		const otherFailure: StartupFailure = { ...failure, restoreAtThisStart: { status: "failed", reason: "swap_failed" } };
+		const otherApp = await createRecoveryApp({ ...bootDeps, failure: otherFailure });
+		const otherBody = (await (await otherApp.request(RECOVERY_STATUS_PATH, { headers: localHeaders() })).json()) as RefusalFactBody;
+		expect(otherBody.recovery.refusedOverDamagedMarker).toBe(false);
+	});
+});
+
 // ── The start-anyway route ───────────────────────────────────────────────────
 
 describe("the start-anyway route (OF-6)", () => {

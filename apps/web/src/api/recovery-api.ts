@@ -104,7 +104,9 @@ export interface RecoveryRestoreRefusalFacts {
 /**
  * Runtime guard over the status contract's fields the screen reads:
  * appVersion (string or null), bootStartedAt, the action token, and
- * lastRestore (null, or an object with status, finishedAt and reason).
+ * lastRestore (null, or an object with status, finishedAt and reason), plus
+ * the two damaged-note facts (OF-9's `refusedOverDamagedMarker` boolean,
+ * OF-6's `startAnyway` choice object).
  * The failure's shape is NOT a hand-kept list — it is validated by the ONE
  * wire schema (`recoveryStartupFailureSchema`, @vibe-tavern/api-contracts:
  * strict, so an unknown key refuses; SU-12/B item 1). A second hand-written
@@ -138,6 +140,12 @@ export function isRecoveryStatusResponse(value: unknown): value is RecoveryStatu
 		if (typeof restore["finishedAt"] !== "string") return false;
 		if (restore["reason"] !== null && typeof restore["reason"] !== "string") return false;
 	}
+	// OF-9: the damaged-note refusal fact — THIS start's own refusal was over
+	// a damaged pending-restore marker (the reason kinds are the server's ONE
+	// list; the web never re-derives them). Demanded like every other field:
+	// a status this build cannot trust falls back to the generic error, never
+	// paints half a screen.
+	if (typeof info.refusedOverDamagedMarker !== "boolean") return false;
 	// OF-6: the damaged marker's choice — an object with an `available`
 	// boolean and a null-or-string `evidence`. Demanded like every other
 	// field: a status this build cannot trust falls back to the generic

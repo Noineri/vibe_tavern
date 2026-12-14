@@ -55,6 +55,15 @@
  * start without it would open an empty install and look like a total loss;
  * the restore button stays the way in every case).
  *
+ * The steps' truth over that refusal (OF-9, 2026-12-14): the live check of
+ * OF-6's start showed the screen still telling the user to press Retry over
+ * a damaged marker — a retry re-runs the start the marker refuses again. The
+ * status carries the refusal as the wire fact `refusedOverDamagedMarker`
+ * (the ONE reason list read on the server; the web never re-derives it), and
+ * the screen's first step names what works there instead: restoring from a
+ * backup, and — while `startAnyway.available` stands — the start without
+ * restoring.
+ *
  * These routes never answer 401: the web client's single fetch seam reads a
  * 401 from our API as a dead mobile token — a remote viewer of recovery mode
  * must see the 403 notice, not lose a valid token. `/health` keeps its
@@ -248,6 +257,18 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 		);
 	});
 
+	// OF-9: the damaged-note refusal fact — derived from the failure alone
+	// (THIS start's own recorded outcome was a refusal of a damaged-marker
+	// kind, through the ONE reason list), so it is computed ONCE here and sent
+	// by BOTH status branches: the actions branch folds it into the
+	// startAnyway offer below, and the read-only branch sends it beside the
+	// folded-shut choice. The recovery screen keys its steps on this wire fact
+	// — the web never re-derives the server's reason list.
+	const refusedOverDamagedMarker =
+		deps.failure.restoreAtThisStart !== null &&
+		deps.failure.restoreAtThisStart.status === "failed" &&
+		isDamagedMarkerRefusalReason(deps.failure.restoreAtThisStart.reason);
+
 	if (deps.actions) {
 		const actions = deps.actions;
 		// Created once per app, handed out HERE — to a local peer — and
@@ -291,20 +312,16 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// OF-6: the damaged marker's choice — the ONE derivation (the
 			// damaged-marker module's own disk scan) answers whether the screen
 			// may offer Start anyway, and the offer stands only over THIS
-			// start's own refusal of a damaged-marker kind (the recorded
-			// outcome's reason; a begun swap's refusal or a start that never
-			// answered over a marker must not offer it). The offer additionally
-			// waits while the exit is pending and stays closed once the failed
-			// attempt opened the store — the same preconditions the action
-			// route runs, so the screen never offers what the route would
-			// refuse. The evidence rides only with a STANDING offer: a folded
-			// one has no fact to stand on (the disk below it may be about to
-			// change again).
+			// start's own refusal of a damaged-marker kind (the hoisted
+			// `refusedOverDamagedMarker`, OF-9's wire fact; a begun swap's
+			// refusal or a start that never answered over a marker must not
+			// offer it). The offer additionally waits while the exit is pending
+			// and stays closed once the failed attempt opened the store — the
+			// same preconditions the action route runs, so the screen never
+			// offers what the route would refuse. The evidence rides only with
+			// a STANDING offer: a folded one has no fact to stand on (the disk
+			// below it may be about to change again).
 			const choice = await findDamagedMarkerChoice({ dataDir: actions.dataDir, dbPath: actions.dbPath, log: actions.log });
-			const refusedOverDamagedMarker =
-				deps.failure.restoreAtThisStart !== null &&
-				deps.failure.restoreAtThisStart.status === "failed" &&
-				isDamagedMarkerRefusalReason(deps.failure.restoreAtThisStart.reason);
 			const choiceAvailable = choice !== null && refusedOverDamagedMarker && !exitScheduled && deps.failure.storeOpened === false;
 			return c.json(
 				{
@@ -315,6 +332,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 						bootStartedAt: deps.bootStartedAt,
 						actionToken,
 						lastRestore,
+						refusedOverDamagedMarker,
 						startAnyway: {
 							available: choiceAvailable,
 							evidence: choiceAvailable && choice !== null ? choice.evidence : null,
@@ -551,6 +569,9 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 						failure: deps.failure,
 						appVersion: deps.appVersion,
 						bootStartedAt: deps.bootStartedAt,
+						// OF-9: the refusal fact rides here too — it derives from the
+						// failure alone, no data dir needed.
+						refusedOverDamagedMarker,
 						// OF-6: the read-only app has no data dir to read — the
 						// choice is never offered from here, but the status's
 						// shape stays the one contract.

@@ -44,7 +44,9 @@ export interface RecoveryStartAnywayChoice {
  * its start) are the copied error description's facts — and `bootStartedAt`
  * is how the screen tells that a recorded restore outcome belongs to THIS
  * start. `startAnyway` (OF-6) is the damaged marker's choice as the screen
- * may offer it right now. A non-local peer gets a 403 Forbidden whose body
+ * may offer it right now, and `refusedOverDamagedMarker` (OF-9) is the fact
+ * that start's own refusal was over a damaged marker — the fact the screen's
+ * steps read. A non-local peer gets a 403 Forbidden whose body
  * carries none of this.
  */
 export interface RecoveryStatusResponse {
@@ -55,6 +57,20 @@ export interface RecoveryStatusResponse {
 		bootStartedAt: string;
 		actionToken: string;
 		lastRestore: PendingRestoreResult | null;
+		/**
+		 * OF-9: true when THIS start was refused over a damaged pending-restore
+		 * marker — `failure.restoreAtThisStart` recorded a failed outcome whose
+		 * reason is one of the damaged-marker kinds. The kinds are the server's
+		 * ONE list (`DAMAGED_MARKER_REFUSAL_REASONS` in
+		 * `services/api/src/server/pending-restore-damaged-marker.ts`), read on
+		 * the server; the web never re-derives them. The recovery screen keys
+		 * its steps on this fact: over such a refusal the retry cannot help
+		 * (the start refuses over the same note again), so the first step names
+		 * the restore and — while `startAnyway.available` stands — the start
+		 * without restoring. Derived from the failure alone, so both branches
+		 * send it (the read-only app included).
+		 */
+		refusedOverDamagedMarker: boolean;
 		startAnyway: RecoveryStartAnywayChoice;
 	};
 }

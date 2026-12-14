@@ -3146,6 +3146,8 @@ export default interface Resources {
     "recovery_start_anyway_confirm_body": "The restore note is damaged, and Vibe Tavern does not know whether the replacement of the data has begun. After the start, open Settings → Data and check that everything is in place. If something is wrong, you can restore your data from a backup from there too.",
     "recovery_start_anyway_confirm_title": "Start without restoring?",
     "recovery_start_anyway_failed": "Could not start. Start the application again.",
+    "recovery_step_damaged_marker_restore": "The restore note is damaged — restore your data from a backup (the \"Restore from a backup…\" button).",
+    "recovery_step_damaged_marker_restore_or_start": "The restore note is damaged — restore your data from a backup, or start the app without restoring (the \"Start anyway\" button).",
     "recovery_step_report": "If that does not help, write to the developer and attach the error description (the button below).",
     "recovery_step_report_after_restore": "If that does not work, write to the developer and attach the error description (the button below).",
     "recovery_step_restart": "Start the app again — if the failure was a random one, it will not happen again.",

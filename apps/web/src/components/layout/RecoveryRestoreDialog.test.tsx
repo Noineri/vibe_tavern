@@ -137,6 +137,9 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 		bootStartedAt: "2026-12-07T10:00:00.000Z",
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-9: the damaged-note refusal fact — this dialog never reads it; the
+		// contract's shape carries it like every other status field.
+		refusedOverDamagedMarker: false,
 		// OF-6: the damaged marker's choice — this dialog never reads it; the
 		// contract's shape carries it like every other status field.
 		startAnyway: { available: false, evidence: null },

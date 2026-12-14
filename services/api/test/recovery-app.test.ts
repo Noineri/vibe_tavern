@@ -171,7 +171,7 @@ describe("recovery app (SU-11/A)", () => {
 		const res = await app.request(RECOVERY_STATUS_PATH);
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
-		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, startAnyway: { available: false, evidence: null } } });
+		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, refusedOverDamagedMarker: false, startAnyway: { available: false, evidence: null } } });
 	});
 
 	// SU-12/A1: the status failure's WIRE shape has one contract schema — the
@@ -289,7 +289,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		const res = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("no-store");
-		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, actionToken: TOKEN, lastRestore: null, startAnyway: { available: false, evidence: null } } });
+		expect(await res.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, actionToken: TOKEN, lastRestore: null, refusedOverDamagedMarker: false, startAnyway: { available: false, evidence: null } } });
 	});
 
 	test("the status carries the recorded last restore when a result file exists", async () => {
@@ -687,7 +687,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		const app = await createRecoveryApp({ ...bootDeps, failure });
 		const status = await app.request(RECOVERY_STATUS_PATH, { headers: localHeaders() });
 		expect(status.status).toBe(200);
-		expect(await status.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, startAnyway: { available: false, evidence: null } } });
+		expect(await status.json()).toEqual({ ok: false, recovery: { failure, appVersion: bootDeps.appVersion, bootStartedAt: bootDeps.bootStartedAt, refusedOverDamagedMarker: false, startAnyway: { available: false, evidence: null } } });
 		const backups = await app.request(RECOVERY_BACKUPS_PATH, { headers: localHeaders() });
 		expect(backups.status).toBe(503);
 		const restore = await app.request(RECOVERY_RESTORE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });

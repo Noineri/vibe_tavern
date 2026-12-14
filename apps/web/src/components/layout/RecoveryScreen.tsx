@@ -140,8 +140,25 @@ function dataLine(recovery: RecoveryStatusResponse["recovery"], t: TFunc): strin
  * not safe, so step 1 is starting the app again. Step 2 is the report step:
  * the after-restore wording when step 1 was the restore, the
  * restore-or-report wording when step 1 is the restart.
+ *
+ * OF-9: over a damaged restore note (the status's own
+ * `refusedOverDamagedMarker` fact) the retry cannot help — the start
+ * refuses over the same note again — so the retry step never fires there,
+ * whatever the cause classified as. Step 1 names what works on this screen:
+ * restoring the data from a backup, and — while the status's
+ * `startAnyway.available` offers the choice — starting the application
+ * without restoring (the confirmed button of OF-6). Step 2 is the
+ * after-restore report wording, the same pair the `database_damaged` case
+ * reads. Every other case keeps its step.
  */
-function steps(failure: RecoveryStatusResponse["recovery"]["failure"], t: TFunc): [string, string] {
+function steps(recovery: RecoveryStatusResponse["recovery"], t: TFunc): [string, string] {
+	const { failure } = recovery;
+	if (recovery.refusedOverDamagedMarker === true) {
+		if (recovery.startAnyway.available === true) {
+			return [t("recovery_step_damaged_marker_restore_or_start"), t("recovery_step_report_after_restore")];
+		}
+		return [t("recovery_step_damaged_marker_restore"), t("recovery_step_report_after_restore")];
+	}
 	if (failure.cause === "database_damaged") {
 		return [t("recovery_step_restore"), t("recovery_step_report_after_restore")];
 	}
@@ -257,7 +274,7 @@ export function RecoveryScreen(props: RecoveryScreenProps) {
 				? t("recovery_what_update_failed", { cause: causeText })
 				: t("recovery_what_failed", { cause: causeText });
 	const dataText = dataLine(recovery, t);
-	const [step1, step2] = steps(failure, t);
+	const [step1, step2] = steps(recovery, t);
 	// The retry exists only while the store was never opened — with it opened,
 	// a same-process retry is not safe and step 1 says to start the app again.
 	const showRetry = failure.storeOpened === false;

@@ -57,6 +57,10 @@ installI18nContextSeam({
 		"recovery_step_report",
 		"recovery_step_report_after_restore",
 		"recovery_step_restore_or_report",
+		// OF-9: the damaged-note steps — the restore-first pair over a start
+		// refused over a damaged pending-restore marker.
+		"recovery_step_damaged_marker_restore",
+		"recovery_step_damaged_marker_restore_or_start",
 		"recovery_start_anyway_button",
 		"recovery_restore_button",
 		"recovery_copy_error",
@@ -161,6 +165,9 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 		bootStartedAt: BOOT_STARTED_AT,
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-9: the damaged-note refusal fact — the default status is an
+		// ordinary refusal; the step tests below flip it on.
+		refusedOverDamagedMarker: false,
 		// OF-6: the damaged marker's choice — the default status does not offer
 		// it; the button tests below flip it on.
 		startAnyway: { available: false, evidence: null },
@@ -248,6 +255,13 @@ const COPY = {
 	stepReport: "If that does not help, write to the developer and attach the error description",
 	stepReportAfterRestore: "If that does not work, write to the developer and attach the error description",
 	stepRestoreOrReport: "If the error stays, restore your data from a backup or write to the developer",
+	// OF-9: the damaged-note steps (the bundled EN copy). The two sentences
+	// share their lead — assertions pin the whole sentence, never the lead
+	// alone, so the no-choice pin cannot pass on the choice sentence.
+	stepDamagedRestore:
+		'The restore note is damaged — restore your data from a backup (the "Restore from a backup…" button).',
+	stepDamagedRestoreOrStart:
+		'The restore note is damaged — restore your data from a backup, or start the app without restoring (the "Start anyway" button).',
 	// OF-6: the damaged marker's third button (the bundled EN copy).
 	startAnywayButton: "Start anyway",
 	restoreButton: "Restore from a backup…",
@@ -497,6 +511,72 @@ describe("RecoveryScreen steps", () => {
 		);
 		expect(textOf(view)).toContain(COPY.stepRestart);
 		expect(textOf(view)).toContain(COPY.stepRestoreOrReport);
+	});
+});
+
+// ── Steps over a damaged note (OF-9) ─────────────────────────────────────────
+// A start refused over a damaged pending-restore marker refuses again on a
+// retry — the note still stands — so the first step names what works on this
+// screen: restoring the data from a backup and, while the status offers the
+// choice, starting the application without restoring. Every other case keeps
+// its step: a begun swap's refusal (swap_failed, the fact false) still reads
+// the finish-or-undo retry, because there the retry CAN help.
+
+describe("RecoveryScreen steps over a damaged note (OF-9)", () => {
+	/** The damaged-marker refusal as the boot records it: a failed outcome of
+	 *  THIS start over a marker the hook could not act on (the cause classifies
+	 *  as restore_unresolved — the refusal's own sentence — which is exactly
+	 *  the state that used to read "Press Retry"). */
+	function damagedMarkerFailure(overrides: Partial<FailureInfo> = {}): FailureInfo {
+		return makeFailure({
+			restoreAtThisStart: { status: "failed", reason: "corrupt_marker" },
+			reason: "the pending restore swap is unresolved (failed: corrupt_marker): the install stands between two whole states of a restore",
+			cause: "restore_unresolved",
+			...overrides,
+		});
+	}
+
+	test("the fact true, the choice not offered: step 1 is the restore, then the after-restore report — never the retry", () => {
+		const view = renderLocal(makeRecovery({ failure: damagedMarkerFailure(), refusedOverDamagedMarker: true }));
+
+		expect(textOf(view)).toContain(COPY.stepDamagedRestore);
+		expect(textOf(view)).toContain(COPY.stepReportAfterRestore);
+		expect(textOf(view)).not.toContain(COPY.stepRetryRestoreUnresolved);
+		expect(textOf(view)).not.toContain("without restoring");
+		expect(textOf(view)).not.toContain(COPY.startAnywayButton);
+	});
+
+	test("the fact true with the choice offered: step 1 names the restore and the start without restoring", () => {
+		const view = renderLocal(
+			makeRecovery({
+				failure: damagedMarkerFailure(),
+				refusedOverDamagedMarker: true,
+				startAnyway: { available: true, evidence: "a replaced folder stands in backups/" },
+			}),
+			{ onRestore: () => {}, onStartAnyway: () => {} },
+		);
+
+		expect(textOf(view)).toContain(COPY.stepDamagedRestoreOrStart);
+		expect(textOf(view)).toContain(COPY.stepReportAfterRestore);
+		expect(textOf(view)).not.toContain(COPY.stepRetryRestoreUnresolved);
+		// The buttons the step names stand under it.
+		expect(view.getByRole("button", { name: COPY.startAnywayButton })).toBeTruthy();
+		expect(view.getByRole("button", { name: COPY.restoreButton })).toBeTruthy();
+	});
+
+	test("a begun swap's refusal over the same facts keeps the finish-or-undo retry — there the retry helps", () => {
+		const view = renderLocal(
+			makeRecovery({
+				failure: damagedMarkerFailure({ restoreAtThisStart: { status: "failed", reason: "swap_failed" } }),
+				refusedOverDamagedMarker: false,
+				startAnyway: { available: true, evidence: "a replaced folder stands in backups/" },
+			}),
+		);
+
+		expect(textOf(view)).toContain(COPY.stepRetryRestoreUnresolved);
+		expect(textOf(view)).toContain(COPY.stepReport);
+		expect(textOf(view)).not.toContain(COPY.stepDamagedRestore);
+		expect(textOf(view)).not.toContain(COPY.stepDamagedRestoreOrStart);
 	});
 });
 

@@ -95,6 +95,10 @@ function makeRecovery(overrides: Partial<RecoveryInfo> = {}): RecoveryInfo {
 		bootStartedAt: "2026-12-13T10:00:00.000Z",
 		actionToken: "token-abc",
 		lastRestore: null,
+		// OF-9: the damaged-note refusal fact — true for this fixture's scenario
+		// (the damaged marker over unexplained material), though this dialog
+		// never reads it; the contract's shape carries it like every status field.
+		refusedOverDamagedMarker: true,
 		startAnyway: { available: true, evidence: "a replaced folder stands in backups/" },
 		...overrides,
 	};
