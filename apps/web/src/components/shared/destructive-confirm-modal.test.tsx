@@ -16,6 +16,12 @@
  * owner-approved fix); every other pinned boundary — the complete panel
  * class string per renderer, the button order, the tones — is unchanged.
  *
+ * OF-8: the disabled primary LOOKS disabled — the dimming utilities
+ * (`disabled:cursor-not-allowed disabled:opacity-40`, PromptModal's footer
+ * primary verbatim) landed on both primary constants, and the two primary
+ * pins moved with them (the same expectations-move-with-the-constants
+ * precedent). The characterization below pins the disabled look itself.
+ *
  * Portal note: `Modal` renders through Radix `Dialog.Portal`, so the panel
  * lives under `document.body`, not the RTL `container` — all queries go
  * through `baseElement` (the render-bound queries, never global `screen`).
@@ -50,9 +56,9 @@ const ROW_SHELL_SINGLE = "flex justify-center gap-2.5";
 // `text-[calc(var(--ui-fs)-1.5px)]` → now `text-[calc(var(--ui-fs)-1px)]` —
 // ladder offsets are whole pixels only (rounded toward the base).
 const CANCEL_BTN = "cursor-pointer rounded-md border border-border bg-transparent font-ui transition-colors h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1";
-const PRIMARY_DESTRUCTIVE_BTN = "h-8 cursor-pointer rounded-md border-0 bg-danger px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-danger transition-[filter] duration-100 hover:brightness-110";
+const PRIMARY_DESTRUCTIVE_BTN = "h-8 cursor-pointer rounded-md border-0 bg-danger px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-danger transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
 const SECONDARY_DESTRUCTIVE_BTN = "h-8 cursor-pointer rounded-md border border-danger bg-transparent px-3.5 font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-danger transition-colors duration-150 hover:bg-danger/10";
-const PRIMARY_CALM_BTN = "h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110";
+const PRIMARY_CALM_BTN = "h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
 
 function panelOf(baseElement: HTMLElement, title: string): HTMLElement {
   const titleEl = Array.from(baseElement.querySelectorAll("div")).find((d) => d.textContent === title);
@@ -272,6 +278,52 @@ describe("DestructiveConfirmModal confirmDisabled (OF-5)", () => {
     const enabledButtons = buttonsOf(panelOf(enabled.baseElement as HTMLElement, "t-title"));
     expect((enabledButtons[1] as HTMLButtonElement).disabled).toBe(false);
     enabled.unmount();
+  });
+});
+
+// OF-8 characterization first: with confirmDisabled set, the primary's class
+// string was the plain constant — the disabled state had NO look of its own
+// (the button stopped working but kept its ready-to-press face). That pin
+// held BEFORE the dimming utilities landed (run green against the unmodified
+// source); OF-8 appended them to the constants and the pin moved with them
+// (the SU-11/P precedent: expectations change WITH the constants). The
+// utilities are PromptModal's footer-primary dimming verbatim.
+describe("DestructiveConfirmModal disabled look (OF-8)", () => {
+  test("the disabled primary carries the dimming utilities — destructive and calm tones", () => {
+    const view = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+        confirmDisabled
+      />,
+    );
+    const buttons = buttonsOf(panelOf(view.baseElement as HTMLElement, "t-title"));
+    expect((buttons[1] as HTMLButtonElement).disabled).toBe(true);
+    expect(buttons[1]?.getAttribute("class")).toBe(
+      "h-8 cursor-pointer rounded-md border-0 bg-danger px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-danger transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40",
+    );
+    view.unmount();
+
+    const calm = render(
+      <DestructiveConfirmModal
+        title="t-title"
+        body="t-body"
+        confirmLabel="t-confirm"
+        onConfirm={() => {}}
+        onCancel={() => {}}
+        confirmDisabled
+        tone="calm"
+      />,
+    );
+    const calmButtons = buttonsOf(panelOf(calm.baseElement as HTMLElement, "t-title"));
+    expect((calmButtons[1] as HTMLButtonElement).disabled).toBe(true);
+    expect(calmButtons[1]?.getAttribute("class")).toBe(
+      "h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40",
+    );
+    calm.unmount();
   });
 });
 

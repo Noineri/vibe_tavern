@@ -39,6 +39,10 @@
  * user to press "Back", a button this surface does not have), a failed delete
  * re-reading the archive list, the trace-cleanup days field's descriptive
  * accessible name, and the cleanup confirm's delete waiting for the preview.
+ * The OF-8 pins: the waiting delete's disabled LOOK in both waiting states —
+ * while the preview loads and after a failed preview (the dimming rides the
+ * shared confirm's primary constants; the look's full class string is pinned
+ * in the shared modal's own test).
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -281,6 +285,9 @@ let releaseRestore: (() => void) | null = null;
  *  the loading frame the confirm's wait-for-preview pin reads (OF-5). */
 let parkNextCleanupPreview = false;
 let releaseCleanupPreview: (() => void) | null = null;
+/** When set, the next cleanup preview GET answers 500 — the failed-preview
+ *  frame the confirm's still-disabled look reads (OF-8). */
+let failNextCleanupPreview = false;
 /** When set, the upload-path staging POST answers a 409 refusal instead of staging — the guard's release-on-failure pin (RV-13). */
 let restoreRefusal: "busy" | null = null;
 /** The archives-list restore's park and refusal — the same two frames on the list path (RV-13). */
@@ -405,6 +412,7 @@ beforeEach(() => {
   archiveDeleteRefusal = null;
   parkNextCleanupPreview = false;
   releaseCleanupPreview = null;
+  failNextCleanupPreview = false;
   validateAnswer = PREVIEW;
   restoreStatusAnswer = null;
   restoreStatusReply = () => reply(restoreStatusAnswer);
@@ -430,6 +438,10 @@ beforeEach(() => {
     requests.push(`${method} ${url}`);
     if (method === "GET" && url.includes("/api/storage/usage")) { usageCalls += 1; return reply(usageReport); }
     if (method === "GET" && url.includes("/api/storage/traces/cleanup/preview")) {
+      if (failNextCleanupPreview) {
+        failNextCleanupPreview = false;
+        return new Response("the preview read failed", { status: 500 });
+      }
       if (parkNextCleanupPreview) {
         parkNextCleanupPreview = false;
         await new Promise<void>((resolve) => { releaseCleanupPreview = resolve; });
@@ -2194,5 +2206,41 @@ describe("trace cleanup", () => {
     releaseCleanupPreview?.();
     expect(await view.findByText("settings_data_cleanup_traces_count")).toBeTruthy();
     expect((view.getByRole("button", { name: "delete" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // OF-8: the waiting delete must LOOK disabled, not only be disabled — the
+  // dimming utilities (PromptModal's footer-primary idiom) ride the shared
+  // confirm's primary constants. The look's full class string is pinned in
+  // the shared modal's own test; here the section pins it in its two
+  // waiting states — while the preview loads, and after a failed preview.
+  test("the confirm's delete shows its disabled look while the preview loads (OF-8)", async () => {
+    parkNextCleanupPreview = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    expect(await view.findByText("settings_data_usage_loading")).toBeTruthy();
+    const confirm = view.getByRole("button", { name: "delete" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(confirm.className).toContain("disabled:opacity-40");
+    expect(confirm.className).toContain("disabled:cursor-not-allowed");
+    releaseCleanupPreview?.();
+    // The look is the disabled state's own: once the numbers arrive the
+    // confirm goes back to its ready face (the dimming utilities stay in the
+    // class string — they only take effect while disabled).
+    expect(await view.findByText("settings_data_cleanup_traces_count")).toBeTruthy();
+    expect((view.getByRole("button", { name: "delete" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  test("after a failed preview the confirm's delete no longer looks ready to press (OF-8)", async () => {
+    failNextCleanupPreview = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    // The failed preview's error body stands in place of the numbers — and
+    // the confirm keeps its disabled look: nothing to confirm, cancel and
+    // reopen.
+    expect(await view.findByText("settings_data_cleanup_failed")).toBeTruthy();
+    const confirm = view.getByRole("button", { name: "delete" }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(confirm.className).toContain("disabled:opacity-40");
+    expect(confirm.className).toContain("disabled:cursor-not-allowed");
   });
 });

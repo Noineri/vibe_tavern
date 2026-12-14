@@ -17,10 +17,17 @@ export const SECONDARY_OUTLINE_CORE =
 const CANCEL_BTN_CLS = cn(SECONDARY_OUTLINE_CORE, "h-8 px-3.5 text-[calc(var(--ui-fs)-1px)] text-t3 duration-150 hover:text-t1");
 /** Danger primary (the destructive default). */
 const PRIMARY_DESTRUCTIVE_CLS =
-  "h-8 cursor-pointer rounded-md border-0 bg-danger px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-danger transition-[filter] duration-100 hover:brightness-110";
+  "h-8 cursor-pointer rounded-md border-0 bg-danger px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-danger transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
 /** Accent primary (the calm tone) — the app's primary-button canon. */
 const PRIMARY_CALM_CLS =
-  "h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110";
+  "h-8 cursor-pointer rounded-md border-0 bg-accent px-[18px] font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-on-accent transition-[filter] duration-100 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40";
+// OF-8: both primaries carry the disabled dimming (`confirmDisabled`, OF-5 —
+// the trace cleanup's delete waits for its preview) so a disabled confirm
+// LOOKS disabled instead of staying ready-to-press. The two utilities are
+// PromptModal's footer primary verbatim — the mirrored sibling (same chrome,
+// `disabled` while its input is empty); AvatarCropModal's 37px confirm dims
+// the same way (`disabled:opacity-50`). Inert on the shell renderer, whose
+// primary is never disabled.
 /** Danger-outline secondary (the destructive default). */
 const SECONDARY_DESTRUCTIVE_CLS =
   "h-8 cursor-pointer rounded-md border border-danger bg-transparent px-3.5 font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-danger transition-colors duration-150 hover:bg-danger/10";
