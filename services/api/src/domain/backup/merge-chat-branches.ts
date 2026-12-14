@@ -7,6 +7,7 @@ import type { ClassifiedRootWork } from "./merge-apply-dependents.js";
 import type { AssetFileFact } from "./backup-merge-apply.js";
 import { attachmentIds } from "./merge-chat-asset-refs.js";
 import type { RootEntityRule } from "./backup-inventory.js";
+import { compareSwipes, type Swipe } from "./merge-chat-swipes.js";
 
 type Row = Record<string, unknown>;
 type Branch = { id: string; parent_branch_id: string | null; forked_from_message_id: string | null };
@@ -15,6 +16,7 @@ export type ChatBranchImport = {
 	readonly seeds: readonly { table: string; source: string; target: string }[];
 	readonly alreadyImported: boolean;
 	readonly ownedRowIds: ReadonlyMap<string, readonly string[]>;
+	readonly swipeIndices?: ReadonlyMap<string, number>;
 };
 
 const canonicalRows = (rows: readonly Row[]): string => canonicalJsonString(rows.map((row) => canonicalJsonString(row)).sort());
@@ -116,21 +118,25 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 	const work = roots.find(({ rule }) => rule.root === "chats");
 	if (work === undefined) return plans;
 	for (const { classification, encodedKey } of work.classified) {
-		if (classification !== "conflict") continue;
+		if (classification === "new") continue;
 		const [id] = decodeKey(encodedKey);
 		if (typeof id !== "string") continue;
 		const readChat = (schema: string) => db.query<Row, [string]>(`SELECT * FROM ${schema}.chats WHERE id = ?`).get(id);
 		const currentChat = readChat("main");
 		const backupChat = readChat(BACKUP_SCHEMA);
 		if (!currentChat || !backupChat) continue;
-		const common = (row: Row) => Object.fromEntries(Object.entries(row).filter(([column]) => !["updated_at", "active_branch_id", "insights_current_scene_json"].includes(column)));
+		const selectionFields = new Set(["prompt_preset_id", "persona_id", "auto_summary_config_json"]);
+		const bindingConflict = (column: string, table: string) => {
+			const value = backupChat[column];
+			return value !== null && roots.some(({ rule, classified }) => rule.root === table && classified.some((item) => item.classification === "conflict" && decodeKey(item.encodedKey)[0] === value));
+		};
+		const bindings = byTable.get("chats")?.foreignKeys ?? [];
+		if (classification === "identical" && !bindings.some((fk) => selectionFields.has(fk.column) && bindingConflict(fk.column, fk.targetTable))) continue;
+		const common = (row: Row) => Object.fromEntries(Object.entries(row).filter(([column]) => !selectionFields.has(column) && !["updated_at", "active_branch_id", "insights_current_scene_json"].includes(column)));
 		if (canonicalJsonString(common(currentChat)) !== canonicalJsonString(common(backupChat))) continue;
 		// A copied participant/configuration would require different links on one
 		// branch of a chat whose top-level bindings are shared.
-		if ((byTable.get("chats")?.foreignKeys ?? []).some((fk) => {
-			const value = backupChat[fk.column];
-			return value !== null && roots.some(({ rule, classified }) => rule.root === fk.targetTable && classified.some((item) => item.classification === "conflict" && decodeKey(item.encodedKey)[0] === value));
-		})) continue;
+		if (bindings.some((fk) => !selectionFields.has(fk.column) && bindingConflict(fk.column, fk.targetTable))) continue;
 		const current = branchFamilies(db, "main", id, work.rule, byTable);
 		const backup = branchFamilies(db, BACKUP_SCHEMA, id, work.rule, byTable);
 		const root = backup?.branches.find((branch) => branch.parent_branch_id === null)?.id;
@@ -146,7 +152,7 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		for (const [table, rows] of backup.all) if (!backup.unscoped.has(table)) hash.update(canonicalJsonString([table, canonicalRows(rows)]));
 		// Ownership of these rows follows the ordinary merge's FK/JSON rewriting;
 		// shared chat-level bindings with external owners must not be copied here.
-		if (work.rule.sites.some((site) => site.scope === "external" && site.column === "chat_id" && site.table !== "prompt_traces" &&
+		if (work.rule.sites.some((site) => site.scope === "external" && site.column === "chat_id" && site.table !== "prompt_traces" && site.table !== "openrouter_requests" &&
 			db.query(`SELECT 1 FROM ${BACKUP_SCHEMA}.${q(site.table)} WHERE ${q(site.column)} = ? LIMIT 1`).get(id) !== null)) continue;
 		const target = `brnch-merge-${hash.digest("hex")}`;
 		const existing = db.query<{ chat_id: string; parent_branch_id: string; forked_from_message_id: string }, [string]>("SELECT chat_id, parent_branch_id, forked_from_message_id FROM chat_branches WHERE id = ?").get(target);
@@ -159,14 +165,27 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			const byMessage = (rows: Map<string, Row[]>) => Map.groupBy(rows.get("message_variants") ?? [], (row) => row.message_id);
 			const av = byMessage(live), bv = byMessage(incoming);
 			const prefix = new Set<string>();
+			const swipes: Swipe[] = [];
+			let firstSwitchedResponse: number | undefined;
 			for (let index = 0; index < Math.min(a.length, b.length); index++) {
 				const message = b[index];
 				const variants = bv.get(message.id) ?? [];
-				if (typeof message.id !== "string" || canonicalJsonString(a[index]) !== canonicalJsonString(message) || !matchesAttachments(message, "messages") ||
-					variants.some((row) => !matchesAttachments(row, "message_variants")) || canonicalRows(variants) !== canonicalRows(av.get(message.id) ?? [])) break;
+				const local = av.get(message.id) ?? [];
+				if (typeof message.id !== "string") break;
+				if (canonicalJsonString(a[index]) !== canonicalJsonString(message) || !matchesAttachments(message, "messages") ||
+					variants.some((row) => !matchesAttachments(row, "message_variants")) || canonicalRows(variants) !== canonicalRows(local)) {
+					const difference = compareSwipes(a[index], message, local, variants, matchesAttachments, assetDigests);
+					if (!difference) break;
+					swipes.push(...difference.swipes);
+					if (!difference.sameResponse) firstSwitchedResponse ??= index;
+				}
 				prefix.add(message.id);
 			}
-			return { prefix, historyEqual: prefix.size === a.length && prefix.size === b.length, live, incoming };
+			const historyEqual = prefix.size === a.length && prefix.size === b.length;
+			// A later divergent turn can depend on the response visible at the
+			// first changed selection. The fork gets the whole archive history.
+			const anchors = !historyEqual && firstSwitchedResponse !== undefined ? new Set([...prefix].slice(0, Math.max(1, firstSwitchedResponse))) : prefix;
+			return { prefix: anchors, historyEqual, live, incoming, swipes };
 		};
 		if (existing) {
 			if (existing.chat_id === id && shared(existing.parent_branch_id)?.prefix.has(existing.forked_from_message_id)) {
@@ -175,19 +194,23 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			continue;
 		}
 		const divergences = new Map<string, { anchor: string; prefix: ReadonlySet<string> }>();
+		const retainedSwipes: Swipe[] = [];
 		let compatible = true;
 		for (const branch of backup.branches) {
 			const liveBranch = current.branches.find((item) => item.id === branch.id);
 			const comparison = shared(branch.id);
 			if (!liveBranch || !comparison) continue;
 			if (liveBranch.parent_branch_id !== branch.parent_branch_id || liveBranch.forked_from_message_id !== branch.forked_from_message_id) { compatible = false; break; }
-			const { prefix, historyEqual, live, incoming } = comparison;
-			if (historyEqual && [...incoming].every(([table, rows]) => canonicalRows(rows) === canonicalRows(live.get(table) ?? []))) continue;
+			const { prefix, historyEqual, live, incoming, swipes } = comparison;
+			if (historyEqual && [...incoming].every(([table, rows]) => table === "messages" || table === "message_variants" || canonicalRows(rows) === canonicalRows(live.get(table) ?? []))) {
+				retainedSwipes.push(...swipes);
+				continue;
+			}
 			const anchor = [...prefix].at(-1);
 			if (!anchor || historyEqual) { compatible = false; break; }
 			divergences.set(branch.id, { anchor, prefix });
 		}
-		if (!compatible || divergences.size === 0) continue;
+		if (!compatible) continue;
 		// Every shared child (including a diverged one) is anchored on its
 		// original branch. The link to its original parent must be proven too.
 		if (backup.branches.some((branch) => {
@@ -198,6 +221,16 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 		const ownedRowIds = new Map<string, string[]>(work.rule.owns.map((table) => [table, []]));
 		const forks: { source: string; target: string; anchor: string }[] = [];
 		const seeds: { table: string; source: string; target: string }[] = [];
+		const swipeIndices = new Map<string, number>();
+		for (const { source, target, index } of retainedSwipes) {
+			if (source !== target) seeds.push({ table: "message_variants", source, target });
+			if (index !== null) {
+				if (db.query("SELECT 1 FROM message_variants WHERE id = ?").get(target) !== null) { compatible = false; break; }
+				swipeIndices.set(source, index);
+				ownedRowIds.get("message_variants")?.push(source);
+			}
+		}
+		if (!compatible) continue;
 		const targets = new Map<string, string>();
 		// Topological walk: an incoming-only child follows the selected archive
 		// copy of its parent, whereas a diverged shared child forks from itself.
@@ -247,7 +280,7 @@ export function planChatBranchImports(db: Database, byTable: ReadonlyMap<string,
 			if (!compatible) break;
 			if (!liveTarget && divergence) forks.push({ source: branch.id, target, anchor: divergence.anchor });
 		}
-		if (compatible) plans.set(encodedKey, { forks, seeds, alreadyImported: ![...ownedRowIds.values()].some((ids) => ids.length > 0), ownedRowIds });
+		if (compatible) plans.set(encodedKey, { forks, seeds, alreadyImported: ![...ownedRowIds.values()].some((ids) => ids.length > 0), ownedRowIds, swipeIndices });
 	}
 	return plans;
 }

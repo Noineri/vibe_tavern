@@ -336,6 +336,9 @@ What never travels: this device's provider logins and its mobile access token, t
   **Keep both** can import each divergent continuation as a new branch at the last verified common message on its own branch, whether it is the main history or an existing fork.
   The current branch stays active, matching ancestors and siblings are not copied again, and incoming descendants follow their imported parent.
   Re-importing an archive does not add another copy of an already imported continuation just because a different branch changed.
+  Changing the selected preset or persona, or changing automatic summary settings, does not make a second chat; the current choices stay active.
+  Missing swipes on a verified shared assistant message are appended without changing its current answer or the order of its existing swipes.
+  When later turns diverge after different responses, each continuation keeps the response it followed.
   If the shared tree cannot be verified or settings or other data cannot safely be combined, **Keep both** keeps separate chats instead.
 
 A restore is prepared while the app runs and applied at the next start, so the app closes by itself once you confirm it.

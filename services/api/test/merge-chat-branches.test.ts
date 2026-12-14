@@ -48,10 +48,10 @@ const now = "2026-12-14T12:00:00.000Z";
 			if (result.status !== "written") throw new Error("No archive written");
 			return result.archivePath;
 		};
-		const fullArchive = async (dbPath: string) => {
+		const fullArchive = async (dbPath: string, tracesIncluded = false) => {
 			const path = join(dirname(dbPath), "backups", "test-chat.vtbackup");
 			await mkdir(dirname(path), { recursive: true });
-			const created = await createVtBackup({ dataDir: dirname(dbPath), dbPath, vtVersion: "test", secretsIncluded: true, tracesIncluded: false });
+			const created = await createVtBackup({ dataDir: dirname(dbPath), dbPath, vtVersion: "test", secretsIncluded: true, tracesIncluded });
 			await writeArchiveToFile(created.archive, path);
 			return path;
 		};
@@ -114,7 +114,49 @@ const now = "2026-12-14T12:00:00.000Z";
 			}
 			return { current, backup, chat, child, character, diverged, descendant, divergences, anchor: onMain ? first.id : second.id, add };
 		};
-		return { make, merge, archive, fullArchive, makeSharedFork };
+		const makeSwipeChat = async (swipes: boolean, combined = false) => {
+			const current = join(await mkdtemp(join(root, "swipe-current-")), "data.db");
+			const backup = join(await mkdtemp(join(root, "swipe-archive-")), "data.db");
+			const base = await createStoreContainer(current, dirname(current));
+			base.db.$client.exec("PRAGMA journal_mode = DELETE");
+			const character = await base.characters.create({ name: "Swipe character" });
+			const preset = await base.presets.create({ name: "Base preset" });
+			const basePersona = await base.personas.create({ name: "Base persona" });
+			const chat = await base.chats.createChat({ characterId: character.id, title: "Swipes", promptPresetId: preset.id });
+			const message = await base.messages.addMessage({ chatId: chat.id, branchId: chat.activeBranchId, role: "assistant", authorType: "character", content: "Shared answer", presetName: "Base preset" });
+			const child = combined ? await base.chats.forkBranch(chat.id, message.id, "Swipe-only sibling") : null;
+			const childMessage = child ? (await base.messages.getMessages(child.id))[0] : null;
+			if (child) await base.messages.addMessage({ chatId: chat.id, branchId: child.id, role: "user", authorType: "user", content: "Common next turn" });
+			base.db.$client.clearQueryCache(); base.db.$client.close();
+			Bun.gc(true);
+			await copyFile(current, backup);
+			for (const [path, side] of [[current, "local"], [backup, "incoming"]]) {
+				const store = await createStoreContainer(path, dirname(path));
+				if (swipes) await store.personas.update(basePersona.id, { name: `${side} persona` });
+				const persona = swipes ? basePersona : await store.personas.create({ name: `${side} persona` });
+				await store.chats.setPersona(chat.id, persona.id);
+				const selected = swipes ? await store.presets.update(preset.id, { name: `${side} preset` }) : await store.presets.create({ name: `${side} preset` });
+				await store.chats.setPromptPreset(chat.id, selected.id);
+				await store.chats.updateMemorySettings(chat.id, { autoSummaryConfig: { ...chat.autoSummaryConfig, enabled: side === "local", everyN: 12 } });
+				if (swipes) {
+					const variant = await store.messages.addVariant(message.id, `${side} answer`, "stop", `${side} reasoning`, 7, `${side} model`, selected.name);
+					store.db.$client.run("UPDATE message_variants SET id = 'colliding-swipe' WHERE id = ?", [variant.id]);
+					const trace = await store.traces.saveTrace({ chatId: chat.id, branchId: chat.activeBranchId, messageId: message.id, variantId: "colliding-swipe",
+						model: `${side} model`, presetName: selected.name, assembledLayers: [], tokenAccounting: {}, activatedLoreEntries: [], activatedLoreDetail: [], retrievedMemories: [], scriptInjections: [], latencyMs: 1 });
+					store.db.$client.run("UPDATE prompt_traces SET id = 'colliding-trace' WHERE id = ?", [trace.id]);
+					store.db.$client.run("UPDATE prompt_trace_chunk_refs SET trace_id = 'colliding-trace' WHERE trace_id = ?", [trace.id]);
+				}
+				if (child && childMessage) {
+					await store.messages.addMessage({ chatId: chat.id, branchId: chat.activeBranchId, role: "user", authorType: "user", content: `Follow ${side} answer` });
+					await store.messages.addVariant(childMessage.id, `${side} unused answer`, "stop", undefined, undefined, `${side} model`, selected.name);
+					await store.messages.selectVariant(childMessage.id, 0);
+				}
+				store.db.$client.run("INSERT INTO openrouter_requests (request_id, provider_profile_id, key_revision, chat_id, branch_id, purpose, sent_at, free_attempt) VALUES (?, 'test', 'test', ?, ?, 'chat', ?, 0)", [side, chat.id, chat.activeBranchId, now]);
+				store.db.$client.clearQueryCache(); store.db.$client.close();
+			}
+			return { current, backup, chat, message, child, childMessage };
+		};
+		return { make, merge, archive, fullArchive, makeSharedFork, makeSwipeChat };
 	}
 
 describe("merge chat continuations", () => {
@@ -186,7 +228,7 @@ describe("merge chat continuations", () => {
 				expect(await stores.versions.listVersions(seeded.character.id)).toHaveLength(2);
 				const rows = db.query<{ id: string; parent_branch_id: string; forked_from_message_id: string }, []>("SELECT * FROM chat_branches").all();
 				expect(rows).toHaveLength(onMain ? 3 : 4);
-				const imported = rows.find((row) => row.id.startsWith("brnch-merge-"));
+				const imported = rows.find((row) => row.id.startsWith("brnch-merge-") && row.parent_branch_id === seeded.diverged);
 				if (!imported) throw new Error("Missing imported branch");
 				expect(imported.parent_branch_id).toBe(seeded.diverged);
 				expect(imported.forked_from_message_id).toBe(seeded.anchor);
@@ -267,6 +309,63 @@ describe("merge chat continuations", () => {
 		} finally {
 			restored.db.$client.close();
 		}
+	});
+
+	for (const swipes of [false, true]) {
+		it(`keeps one chat after ${swipes ? "independent swipes" : "settings-only changes"}`, async () => {
+			const seeded = await setup.makeSwipeChat(swipes);
+			const archive = await setup.fullArchive(seeded.backup, swipes);
+			if (swipes) await setup.merge(seeded.current, archive);
+			await setup.merge(seeded.current, archive);
+			const store = await createStoreContainer(seeded.current, dirname(seeded.current));
+			try {
+				const chats = await store.chats.listAll();
+				expect(chats.map((chat) => [chat.id, chat.activeBranchId, chat.autoSummaryConfig.enabled])).toEqual([[seeded.chat.id, seeded.chat.activeBranchId, true]]);
+				expect(store.db.$client.query("SELECT id FROM chat_branches").all()).toEqual([{ id: seeded.chat.activeBranchId }]);
+				const presets = await store.presets.listAll();
+				expect(presets.find((preset) => preset.id === chats[0].promptPresetId)?.name).toBe("local preset");
+				expect(presets.some((preset) => preset.name === "incoming preset" && preset.id !== chats[0].promptPresetId)).toBe(true);
+				expect(store.db.$client.query("SELECT name FROM personas WHERE id = ?").get(chats[0].personaId)).toEqual({ name: "local persona" });
+				expect(store.db.$client.query("SELECT id FROM personas WHERE name = 'incoming persona'").get()).not.toBeNull();
+				expect(store.db.$client.query("SELECT request_id, chat_id, branch_id FROM openrouter_requests").all()).toEqual([{ request_id: "local", chat_id: seeded.chat.id, branch_id: seeded.chat.activeBranchId }]);
+				const variants = await store.messages.getVariants(seeded.message.id);
+				expect(variants.map((variant) => [variant.variantIndex, variant.presetName])).toEqual(swipes ? [[0, "Base preset"], [1, "local preset"], [2, "incoming preset"]] : [[0, "Base preset"]]);
+				if (swipes) {
+					expect(variants[2]).toMatchObject({ modelId: "incoming model", reasoning: "incoming reasoning", isSelected: false });
+					expect((await store.messages.getMessageById(seeded.message.id))?.content).toBe("local answer");
+					expect(store.db.$client.query("SELECT chat_id, branch_id, message_id, variant_id FROM prompt_traces WHERE preset_name = 'incoming preset'").all()).toEqual([
+						{ chat_id: seeded.chat.id, branch_id: seeded.chat.activeBranchId, message_id: seeded.message.id, variant_id: variants[2].id },
+					]);
+					await store.messages.selectVariant(seeded.message.id, 2);
+					expect((await store.messages.getMessageById(seeded.message.id))?.content).toBe("incoming answer");
+					await store.messages.selectVariant(seeded.message.id, 1);
+					expect((await store.messages.getMessageById(seeded.message.id))?.content).toBe("local answer");
+				}
+			} finally { store.db.$client.close(); }
+		});
+	}
+
+	it("keeps dependent selected responses on their own forks and imports unused swipes on a shared sibling", async () => {
+		const seeded = await setup.makeSwipeChat(true, true);
+		if (!seeded.child || !seeded.childMessage) throw new Error("Missing shared child");
+		const archive = await setup.fullArchive(seeded.backup, true);
+		await setup.merge(seeded.current, archive);
+		await setup.merge(seeded.current, archive);
+		const store = await createStoreContainer(seeded.current, dirname(seeded.current));
+		try {
+			const db = store.db.$client;
+			expect(await store.chats.listAll()).toHaveLength(1);
+			const fork = db.query<{ id: string }, [string]>("SELECT id FROM chat_branches WHERE parent_branch_id = ? AND id LIKE 'brnch-merge-v2-%'").get(seeded.chat.activeBranchId);
+			if (!fork) throw new Error("Missing imported response history");
+			expect(db.query("SELECT id FROM chat_branches").all()).toHaveLength(3);
+			expect((await store.messages.getMessages(seeded.chat.activeBranchId)).map((row) => row.content)).toEqual(["local answer", "Follow local answer"]);
+			const imported = await store.messages.getMessages(fork.id);
+			expect(imported.map((row) => row.content)).toEqual(["incoming answer", "Follow incoming answer"]);
+			expect((await store.messages.getVariants(imported[0].id)).find((variant) => variant.isSelected)?.presetName).toBe("incoming preset");
+			expect((await store.messages.getVariants(seeded.childMessage.id)).map((variant) => [variant.content, variant.isSelected])).toEqual([
+				["Shared answer", true], ["local unused answer", false], ["incoming unused answer", false],
+			]);
+		} finally { store.db.$client.close(); }
 	});
 
 	it("recognizes a prior whole-chat fingerprint after a second branch diverges", async () => {
