@@ -1,0 +1,131 @@
+import { beforeAll, describe, expect, it } from "bun:test";
+import { mkdir, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Database } from "bun:sqlite";
+import { createStoreContainer } from "@vibe-tavern/db";
+import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
+import { createVtBackup } from "../src/domain/backup/backup-service.js";
+import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
+import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { applyPendingRestore } from "../src/server/pending-restore.js";
+
+const now = "2026-12-14T12:00:00.000Z";
+
+	async function fixture() {
+		const root = await mkdtemp(join(tmpdir(), "vt-merge-branches-"));
+		let journal = { lastCreatedAt: 0, appliedMigrationCount: 0 };
+		const make = async (side: string, common: string) => {
+			const dir = join(root, side);
+			await mkdir(dir);
+			const path = join(dir, "data.db");
+			const stores = await createStoreContainer(path, dir);
+			const db = stores.db.$client;
+			db.exec("PRAGMA journal_mode = DELETE");
+			db.run("INSERT INTO characters (id, name, created_at, updated_at) VALUES ('char', 'Character', ?, ?)", [now, now]);
+			db.run("INSERT INTO chats (id, character_id, active_branch_id, title, created_at, updated_at) VALUES ('chat', 'char', 'main-branch', 'Chat', ?, ?)", [now, now]);
+			db.run("INSERT INTO chat_branches (id, chat_id, label, created_at) VALUES ('main-branch', 'chat', 'Main', ?)", [now]);
+			const insert = db.query("INSERT INTO messages (id, chat_id, branch_id, role, author_type, position, content, state, created_at, updated_at) VALUES (?, 'chat', 'main-branch', 'user', 'user', ?, ?, 'complete', ?, ?)");
+			insert.run("one", 0, common, now, now);
+			insert.run("two", 1, `${side} continuation`, now, now);
+			if (side === "current" || side === "backup") {
+				db.run("UPDATE messages SET attachments_json = ? WHERE id = 'two'", [JSON.stringify([{ assetId: "tail-audio", mimeType: "audio/ogg" }])]);
+				db.run("INSERT INTO chat_summaries (id, chat_id, branch_id, content, created_at, updated_at) VALUES ('memory', 'chat', 'main-branch', ?, ?, ?)", [`${side} memory`, now, now]);
+				await mkdir(join(dir, "assets"), { recursive: true });
+				await Bun.write(join(dir, "assets", "tail-audio.ogg"), `${side} audio bytes`);
+			}
+			if (side === "current") await stores.chats.forkBranch("chat", "one", "Existing fork");
+			journal = db.query<typeof journal, []>("SELECT MAX(created_at) lastCreatedAt, COUNT(*) appliedMigrationCount FROM __drizzle_migrations").get() ?? journal;
+			db.clearQueryCache();
+			db.close();
+			return path;
+		};
+		const archive = async (dbPath: string) => {
+			const result = await runAutomaticBackup({ dataDir: dirname(dbPath), dbPath, enabled: true, keepCount: 3, vtVersion: "test", log: () => {} });
+			if (result.status !== "written") throw new Error("No archive written");
+			return result.archivePath;
+		};
+		const fullArchive = async (dbPath: string) => {
+			const path = join(dirname(dbPath), "backups", "test-chat.vtbackup");
+			await mkdir(dirname(path), { recursive: true });
+			const created = await createVtBackup({ dataDir: dirname(dbPath), dbPath, vtVersion: "test", secretsIncluded: true, tracesIncluded: false });
+			await writeArchiveToFile(created.archive, path);
+			return path;
+		};
+		let attempt = 0;
+		const merge = async (dbPath: string, archivePath: string) => {
+			const dataDir = dirname(dbPath);
+			const uploadId = crypto.randomUUID();
+			const incoming = stagedUploadArchivePath(dataDir, uploadId);
+			const clock = () => new Date(Date.parse(now) + 1000 * attempt);
+			attempt += 1;
+			await mkdir(dirname(incoming), { recursive: true });
+			await Bun.write(incoming, Bun.file(archivePath));
+			try {
+				await stageMergeRestore({ uploadId, dataDir, dbPath, vtVersion: "test", conflictPolicy: "keep-both", log: () => {}, now: clock,
+					readRunningMigrationJournal: async () => journal, resolveCharacterDirectory: async () => null, listCharacterDirectories: async () => [] });
+				Bun.gc(true);
+				expect((await applyPendingRestore({ dataDir, dbPath, log: () => {}, now: clock })).status).toBe("applied");
+			} finally {
+				__resetRestoreHoldForTests();
+			}
+		};
+		return { make, merge, archive, fullArchive };
+	}
+
+describe("merge chat continuations", () => {
+	let current: string;
+	let backupArchive: string;
+	let setup: Awaited<ReturnType<typeof fixture>>;
+	beforeAll(async () => {
+		setup = await fixture();
+		current = await setup.make("current", "shared");
+		backupArchive = await setup.fullArchive(await setup.make("backup", "shared"));
+	});
+	it("keeps independent native histories, an existing branch, colliding message IDs and the active branch", async () => {
+		const { merge } = setup;
+		await merge(current, backupArchive);
+		await merge(current, backupArchive);
+		const stores = await createStoreContainer(current, dirname(current));
+		try {
+			expect(await stores.chats.listAll()).toHaveLength(1);
+			const db = stores.db.$client;
+			const rows = db.query<{ id: string; label: string; parent_branch_id: string; forked_from_message_id: string }, []>("SELECT * FROM chat_branches WHERE chat_id = 'chat'").all();
+			expect(rows).toHaveLength(3);
+			const imported = rows.find((row) => row.id.startsWith("brnch-merge-"));
+			if (!imported) throw new Error("Missing imported branch");
+			expect(imported.parent_branch_id).toBe("main-branch");
+			expect(imported.forked_from_message_id).toBe("one");
+			expect(rows.find((row) => row.label === "Existing fork")?.forked_from_message_id).toBe("one");
+			expect((await stores.chats.listAll())[0].activeBranchId).toBe("main-branch");
+			expect((await stores.messages.getMessages(imported.id)).map((message) => message.content)).toEqual(["shared", "backup continuation"]);
+			const tail = db.query<{ attachments_json: string }, [string]>("SELECT attachments_json FROM messages WHERE branch_id = ? AND position = 1").get(imported.id);
+			const ids = JSON.parse(tail?.attachments_json ?? "[]") as { assetId: string }[];
+			expect(ids[0]?.assetId).not.toBe("tail-audio");
+			expect(await Bun.file(join(dirname(current), "assets", `${ids[0]?.assetId}.ogg`)).text()).toBe("backup audio bytes");
+			expect(await Bun.file(join(dirname(current), "assets", "tail-audio.ogg")).text()).toBe("current audio bytes");
+			expect(db.query("SELECT content FROM chat_summaries WHERE branch_id = ?").get(imported.id)).toEqual({ content: "backup memory" });
+			await stores.chats.activateBranch("chat", imported.id);
+			await stores.messages.addMessage({ chatId: "chat", branchId: imported.id, role: "user", authorType: "user", content: "new turn" });
+			expect((await stores.messages.getMessages(imported.id)).map((message) => message.content)).toEqual(["shared", "backup continuation", "new turn"]);
+			await stores.chats.activateBranch("chat", "main-branch");
+			expect((await stores.messages.getMessages("main-branch")).map((message) => message.content)).toEqual(["shared", "current continuation"]);
+		} finally {
+			stores.db.$client.close();
+		}
+	});
+
+	it("keeps separate chats when matching IDs have no verified common message", async () => {
+		const { make, merge, archive } = setup;
+		const target = await make("target", "shared");
+		const unrelated = await make("unrelated", "different first message");
+		await merge(target, await archive(unrelated));
+		const fallback = new Database(target, { readonly: true });
+		try {
+			expect(fallback.query("SELECT id FROM chats").all()).toHaveLength(2);
+		} finally {
+			fallback.close();
+		}
+	});
+});

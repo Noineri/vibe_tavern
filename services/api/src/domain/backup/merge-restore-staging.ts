@@ -127,6 +127,8 @@ import { planPortraitMedia } from "./portrait-restore-plan.js";
 import { BACKUP_SCHEMA } from "./backup-merge-analysis.js";
 import { scanMergePortraitFacts } from "./merge-portrait-facts.js";
 import { isSafeRelativeEntrySegment } from "./backup-manifest-parse.js";
+import { ASSET_FILE_EXTENSIONS } from "../asset/asset-service.js";
+import { readChatAssetIds } from "./merge-chat-asset-refs.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -249,9 +251,9 @@ async function writeIdentityFile(charactersRoot: string, dirName: string, storag
 
 /** The staged flat asset file for `assetId`, probed by its extension; null
  *  when the staged tree carries no such asset. */
-async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<string | null> {
+async function probeStagedAsset(assetsRoot: string, assetId: string, extensions: readonly string[] = IMAGE_EXTENSIONS): Promise<string | null> {
 	if (!isSafeRelativeEntrySegment(assetId)) return null;
-	for (const ext of IMAGE_EXTENSIONS) {
+	for (const ext of extensions) {
 		const path = join(assetsRoot, `${assetId}.${ext}`);
 		if (await exists(path)) return `${assetId}.${ext}`;
 	}
@@ -269,9 +271,10 @@ async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<st
  * references to a fresh id). The engine consumes the facts; this keeps the
  * engine filesystem-free.
  */
-async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string): Promise<Record<string, AssetFileFact>> {
+async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string, includeChatAssets: boolean): Promise<Record<string, AssetFileFact>> {
 	const backup = new Database(backupDbCopyPath, { readonly: true });
 	let ids: string[] = [];
+	let chatAssets: ReadonlySet<string> = new Set();
 	try {
 		const rows = backup
 			.query(
@@ -279,16 +282,18 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
 			)
 			.all() as { id: string }[];
 		ids = rows.map((row) => row.id);
+		if (includeChatAssets) chatAssets = readChatAssetIds(backup, "main");
 	} finally {
 		backup.close();
 	}
 	const facts: Record<string, AssetFileFact> = {};
-	for (const id of ids) {
-		const stagedFile = await probeStagedAsset(stagedAssetsRoot, id);
+	for (const id of new Set([...ids, ...chatAssets])) {
+		const extensions = chatAssets.has(id) ? ASSET_FILE_EXTENSIONS : IMAGE_EXTENSIONS;
+		const stagedFile = await probeStagedAsset(stagedAssetsRoot, id, extensions);
 		if (stagedFile === null) continue; // the backup carries the pointer but no file — nothing to place
 		const stagedBytes = await readFile(join(stagedAssetsRoot, stagedFile));
 		let liveBytes: Buffer | null = null;
-		for (const ext of IMAGE_EXTENSIONS) {
+		for (const ext of extensions) {
 			const livePath = join(dataDir, "assets", `${id}.${ext}`);
 			if (await exists(livePath)) {
 				liveBytes = await readFile(livePath);
@@ -386,7 +391,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			secretsIncluded,
 			tracesIncluded,
 			portraitFacts,
-			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
+			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir, input.conflictPolicy === "keep-both" && (validated.manifest === null || validated.manifest.kind === "full")),
 			fileItemFacts: fileItemScan.facts,
 			fileItemCurrentIds: fileItemScan.currentIds,
 		});
@@ -698,7 +703,7 @@ async function deriveMediaOps(
 	}
 
 	for (const asset of mediaPlan.assets) {
-		const stagedFile = await probeStagedAsset(assetsRoot, asset.fromAssetId);
+		const stagedFile = await probeStagedAsset(assetsRoot, asset.fromAssetId, asset.attachment ? ASSET_FILE_EXTENSIONS : IMAGE_EXTENSIONS);
 		if (stagedFile === null) continue; // the plan saw the pointer but the tree carries no file
 		const ext = stagedFile.slice(stagedFile.lastIndexOf(".") + 1);
 		ops.push({ kind: "asset-file", folder: "assets", fromName: stagedFile, toName: `${asset.toAssetId}.${ext}` });

@@ -54,9 +54,10 @@ export function insertEntityFamily(
 	jsonLookup: JsonIdLookup,
 	jsonSkips: Record<string, number>,
 	keyValues: readonly MergeKeyValue[],
+	retainRoot = false,
 ): ReadonlyMap<string, number> {
 	const skippedByTable = new Map<string, number>();
-	const family = [work.rule.root, ...work.rule.owns];
+	const family = retainRoot ? work.rule.owns : [work.rule.root, ...work.rule.owns];
 	// Parents first so a plain read of the statement order tells the story;
 	// deferred FKs make the order irrelevant to correctness.
 	for (const table of family) {

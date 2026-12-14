@@ -57,6 +57,9 @@ const ALLOWED_MIMES = new Set([
   ...Object.keys(TEXT_MIME_TO_EXT),
 ]);
 
+/** Probe order used when resolving a flat attachment by its stored ID. */
+export const ASSET_FILE_EXTENSIONS = Object.keys(EXT_TO_MIME);
+
 /** Maximum upload size for chat attachments (20 MB — most providers cap
  *  images at this; a dictation-length voice clip is far below it). */
 const MAX_IMAGE_SIZE = 20 * 1024 * 1024;

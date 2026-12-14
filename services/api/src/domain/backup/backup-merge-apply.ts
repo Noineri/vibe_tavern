@@ -167,6 +167,8 @@ import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, 
 import { buildJsonSiteIndex, rewriteInsertedJsonColumns, rewriteJsonForRootRow, type JsonIdLookup } from "./merge-json-rewrite.js";
 import { applyCharacterVersions, planCharacterVersions } from "./merge-character-versions.js";
 import type { MergePortraitFacts } from "./merge-portrait-facts.js";
+import { planChatBranchImports } from "./merge-chat-branches.js";
+import { readChatAssetIds } from "./merge-chat-asset-refs.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -228,6 +230,7 @@ export interface MergeMediaEntityEntry {
 
 /** One flat legacy asset the stager must place (`assets/{id}.{ext}`). */
 export interface MergeMediaAssetEntry {
+	readonly attachment?: true;
 	readonly fromAssetId: string;
 	/** Equal to `fromAssetId` for a plain copy; fresh when relocated. */
 	readonly toAssetId: string;
@@ -367,11 +370,18 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		// THE APPLY ONLY, transitively; for «take from backup» the same
 		// simulation captures the rows the replacement will cascade-remove
 		// (the traces-omitted write-back's capture and the lost count).
-		const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots });
+		const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts) : new Map<string, never>();
+		const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
+			...work,
+			classified: work.classified.map((item) => branchImports.get(item.encodedKey)?.alreadyImported
+				? { ...item, classification: "identical" as const } : item),
+		});
+		const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
 		const roots: RootWork[] = classifiedRoots.map((work) => {
 			const wanted = new Set<string>(arrivalsFor(input.conflictPolicy));
 			const arrivals: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[] = [];
 			for (const item of work.classified) {
+				if (work.rule.root === "chats" && branchImports.get(item.encodedKey)?.alreadyImported) continue;
 				if (item.classification !== "identical" && wanted.has(item.classification)) {
 					arrivals.push({ classification: item.classification, encodedKey: item.encodedKey });
 				}
@@ -409,6 +419,14 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			const applied = { inserted: 0, overwritten: 0, keptBoth: applyCharacterVersions(db, versionPlans) };
 			const mediaEntities: MergeMediaEntityEntry[] = [];
 			const mediaAssets: MergeMediaAssetEntry[] = [];
+			const planAsset = (value: string, attachment?: true): void => {
+				if (mediaAssets.some((asset) => asset.fromAssetId === value)) return;
+				const fact = input.assetFileFacts[value];
+				if (fact !== "differs" && fact !== "missing-live") return;
+				const toAssetId = fact === "differs" ? randomUUID() : value;
+				if (toAssetId !== value) seedMap("assets", value, toAssetId);
+				mediaAssets.push({ fromAssetId: value, toAssetId, ...(attachment ? { attachment } : {}) });
+			};
 			// The JSON rewrite's id map read (BR-8b): the map is fully seeded in
 			// B2/B3 before the first insert, so every arriving row's JSON sees
 			// the complete mapping — the COALESCE rule of the scalar rewrites.
@@ -417,7 +435,11 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			// The flat arriving-entity list, in the roots' own order — every
 			// write phase below walks THIS list, and the skip pass (B2c)
 			// addresses each entity by its index in it.
-			const entities: ArrivingEntity[] = roots.flatMap((work) => work.arrivals.map((arrival) => ({ work, arrival })));
+			const branchImportFor = (entity: ArrivingEntity) => entity.work.rule.root === "chats" ? branchImports.get(entity.arrival.encodedKey) : undefined;
+			const entities: ArrivingEntity[] = roots.flatMap((work) => work.arrivals.map((arrival) => {
+				const plan = work.rule.root === "chats" ? branchImports.get(arrival.encodedKey) : undefined;
+				return { work: plan ? { ...work, rule: { ...work.rule, owns: work.rule.owns.filter((table) => !plan.sharedTables.has(table)) } } : work, arrival };
+			}));
 
 			// ── B1. «take from backup»: scoped family deletions + the root row's
 			// update. Children before parents (deepest chains first), so the
@@ -449,10 +471,12 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				const arrival = entity.arrival;
 				const keyValues = decodeKey(arrival.encodedKey);
 				const rootSeedsArrival = !(input.conflictPolicy === "take-backup" && arrival.classification === "conflict");
+				const branchImport = branchImportFor(entity);
+				if (branchImport) seedMap("chat_branches", branchImport.root, branchImport.target);
 				const idKeyedRoot = byTable.get(work.rule.root)?.primaryKeys.length === 1;
 				for (const table of [work.rule.root, ...work.rule.owns]) {
 					if (CONTENT_ADDRESSED_TABLES.has(table)) continue;
-					if (table === work.rule.root && !(rootSeedsArrival && idKeyedRoot)) continue;
+					if (table === work.rule.root && (!(rootSeedsArrival && idKeyedRoot) || branchImport)) continue;
 					const tableFacts = byTable.get(table);
 					if (tableFacts === undefined) continue;
 					const identity = identityColumns(tableFacts, work.rule, work.keyColumns);
@@ -472,7 +496,8 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 						)
 						.all(...filter.params) as Record<string, unknown>[];
 					for (const row of rows) {
-						seedMap(table, String(row[identity[0]]), randomUUID());
+						const id = String(row[identity[0]]);
+						if (!seededMap.get(table)?.has(id)) seedMap(table, id, randomUUID());
 					}
 				}
 				// A kept-both conflict's ROOT id is ALWAYS re-id'd — that is the
@@ -485,7 +510,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				// keep-current at insert time, like the keyless roots' does.
 				const rootIdentity = idKeyedRoot ? identityColumns(byTable.get(work.rule.root)!, work.rule, work.keyColumns)[0] : undefined;
 				if (
-					input.conflictPolicy === "keep-both" && arrival.classification === "conflict" && idKeyedRoot
+					input.conflictPolicy === "keep-both" && arrival.classification === "conflict" && idKeyedRoot && !branchImport
 					&& !NON_ENTITY_ID_COLUMNS.some((entry) => entry.table === work.rule.root && entry.column === rootIdentity)
 				) {
 					const oldId = String(keyValues[0]);
@@ -549,15 +574,13 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				for (const column of columns) {
 					const value = row[column];
 					if (typeof value !== "string" || value.length === 0) continue;
-					const fact = input.assetFileFacts[value];
-					if (fact === "differs") {
-						const newId = randomUUID();
-						seedMap("assets", value, newId);
-						mediaAssets.push({ fromAssetId: value, toAssetId: newId });
-					} else if (fact === "missing-live") {
-						mediaAssets.push({ fromAssetId: value, toAssetId: value });
-					}
+					planAsset(value);
 				}
+			}
+			for (const [index, entity] of entities.entries()) {
+				if (decisions.get(index) !== "insert" || !branchImportFor(entity)) continue;
+				const [chatId] = decodeKey(entity.arrival.encodedKey);
+				if (typeof chatId === "string") for (const assetId of readChatAssetIds(db, BACKUP_SCHEMA, chatId)) planAsset(assetId, true);
 			}
 
 			// ── B3b (RV-9): the file-only content — user themes and the
@@ -587,7 +610,8 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 				const work = entity.work;
 				const arrival = entity.arrival;
 				const keyValues = decodeKey(arrival.encodedKey);
-				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, jsonSitesByTable, jsonLookup, jsonSkips, keyValues)) {
+				const branchImport = branchImportFor(entity);
+				for (const [table, count] of insertEntityFamily(db, work, byTable, sitesByTable, jsonSitesByTable, jsonLookup, jsonSkips, keyValues, branchImport !== undefined)) {
 					// The overwritten root's own insert-refusal is expected (RV-11):
 					// under «take from backup» the conflict's ROOT row was UPDATEd
 					// in place in B1, so its insert is refused by its own identity
@@ -599,6 +623,8 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 					if (input.conflictPolicy === "take-backup" && arrival.classification === "conflict" && table === work.rule.root) continue;
 					skippedRows[table] = (skippedRows[table] ?? 0) + count;
 				}
+				if (branchImport) db.query("UPDATE chat_branches SET parent_branch_id = ?, forked_from_message_id = ? WHERE id = ?")
+					.run(branchImport.root, branchImport.anchor, branchImport.target);
 				// A «take from backup» conflict's ROOT row was UPDATEd in place
 				// (B1) — it never passes the insert above, so its JSON fix-up
 				// runs through its unchanged key (see rewriteJsonForRootRow).
