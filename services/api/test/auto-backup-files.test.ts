@@ -32,7 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
+import { createDb, createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { runAutomaticBackup, type AutoBackupOutcome } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
@@ -162,11 +162,11 @@ interface InstallFixture {
  *  trace-sized trace row (the traces-excluded pin). The store client is
  *  CLOSED at fixture build — the journal facts are captured first — so no
  *  handle exists near the archive writes or the hook's renames. */
-async function makeInstall(tag: "A" | "B", apiKey: string): Promise<InstallFixture> {
+async function makeInstall(tag: "A" | "B", apiKey: string, dbRelativePath = "vibe-tavern.db"): Promise<InstallFixture> {
 	const dataRoot = await mkdtemp(join(tmpdir(), `vt-auto-backup-files-${tag.toLowerCase()}-`));
 	const dataDir = join(dataRoot, "data");
-	const dbPath = join(dataDir, "vibe-tavern.db");
-	await mkdir(dataDir, { recursive: true });
+	const dbPath = join(dataDir, dbRelativePath);
+	await mkdir(dirname(dbPath), { recursive: true });
 	const stores: StoreContainer = await createStoreContainer(dbPath, dataDir);
 	stores.db.$client.exec("PRAGMA journal_mode = DELETE");
 	await stores.providers.create({
@@ -301,10 +301,20 @@ describe("the automatic copy's packed content", () => {
 
 describe("restoring the automatic copy", () => {
 	it("brings the themes and every skill root back with the database; the roots' own extras move aside, never deleted; nothing outside the roots moves", async () => {
-		const source = await makeInstall("A", API_KEY);
-		const target = await makeInstall("B", "sk-vt-auto-backup-files-KEY-B");
+		const customDb = join("themes", "testing.sqlite");
+		const source = await makeInstall("A", "key-before-wal-write", customDb);
+		const target = await makeInstall("B", "sk-vt-auto-backup-files-KEY-B", customDb);
 
-		const auto = expectStatus(await runAuto(source), "written");
+		const live = await createDb(source.dbPath);
+		const auto = await (async () => {
+			try {
+				live.$client.exec("UPDATE provider_profiles SET api_key = ?", [API_KEY]);
+				for (const suffix of ["-wal", "-shm"]) expect(await exists(source.dbPath + suffix)).toBe(true);
+				return expectStatus(await runAuto(source), "written");
+			} finally {
+				live.$client.close();
+			}
+		})();
 
 		// The target's own state before the restore: a conflicting theme (same
 		// id, different bytes), a conflicting skill file, a local theme the
@@ -341,6 +351,9 @@ describe("restoring the automatic copy", () => {
 		releaseClosedDbHandles();
 		const outcome = await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => NOW });
 		expect(outcome.status).toBe("applied");
+		expect(readZipCentralDirectory(await readFile(auto.archivePath)).map((entry) => entry.name).sort()).toEqual(
+			["manifest.json", ...EXPECTED_PACKED_ENTRIES].sort(),
+		);
 		const result = JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf-8")) as PendingRestoreResult;
 		expect(result.status).toBe("applied");
 		expect(result.movedAsideDir).toBeTruthy();

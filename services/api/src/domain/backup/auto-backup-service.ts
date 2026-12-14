@@ -219,7 +219,7 @@ async function runChecked(input: AutoBackupInput): Promise<AutoBackupOutcome> {
 		// MERGE_FILE_ROOT_PATHS, and written to the temp file; the pump
 		// removes the temp snapshot on its own exit paths (complete, error,
 		// cancel).
-		const walked = await walkDataDirRoots(input.dataDir, MERGE_FILE_ROOT_PATHS);
+		const walked = await walkDataDirRoots(input.dataDir, MERGE_FILE_ROOT_PATHS, input.dbPath);
 		const packed = buildPackedList(input.dataDir, walked.files, tempSnapshotPath);
 		const meta: ManifestMeta = {
 			kind: "db-and-files",

@@ -40,8 +40,8 @@
  * longer dead-ends on the recovery screen. The status grows the choice as
  * the screen may offer it right now (`startAnyway`: the damaged-marker
  * module's own disk derivation — the marker the hook cannot act on, the
- * unexplained material, the live database standing — folded with the exit
- * window and the store's state, so the screen never offers what the action
+ * unexplained material, the live database standing — folded with the action
+ * slot and the store's state, so the screen never offers what the action
  * route would refuse), and the same gate guards ONE more route,
  * POST /api/recovery/start-anyway: the confirmed press sets the damaged
  * marker aside by a rename through the ONE set-aside the boot's own
@@ -49,8 +49,8 @@
  * the outcome the Data section renders as "the replacement may have reached
  * the database — check your data" (reason `damaged_marker_start_anyway`),
  * and runs the start again in this same process through the retry seam — the
- * 202 out before the rerun, the retry route's own contract. One rerun at a
- * time: the two routes share the flag. The choice is offered only while the
+ * 202 out before the rerun, the retry route's own contract. Restore, retry
+ * and start-anyway share one action slot. The choice is offered only while the
  * live database file stands (the supervisor's reading of the owner's rule: a
  * start without it would open an empty install and look like a total loss;
  * the restore button stays the way in every case).
@@ -298,13 +298,34 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			}
 			return null;
 		};
-		// Item 1 (SU-12/A2): set SYNCHRONOUSLY right after a staging completed
-		// and before the shutdown is scheduled. While it is set, the window
-		// between the answer and the exit accepts nothing: a second restore
-		// would stage an archive the exit kills mid-extraction (or whose
-		// marker it overwrites), a retry would run the start while the exit
-		// is pending.
-		let exitScheduled = false;
+		// App-local exclusion: the boot can consume the same marker that restore
+		// writes and start-anyway moves. The stager still takes the separate,
+		// process-wide restore hold. A completed staging keeps this slot through
+		// shutdown grace so no other action can touch that marker before exit.
+		let action: "idle" | "staging" | "rerunning" | "exitScheduled" = "idle";
+		let rerunGeneration = 0;
+		const requireExitNotScheduled = (): void => {
+			if (action === "exitScheduled") {
+				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
+					reason: "exit_scheduled",
+				});
+			}
+		};
+		const requireIdle = (expectedRerun = rerunGeneration): void => {
+			if (action === "staging") {
+				throw conflict("A replace-restore staging is already in progress.", { reason: "staging_in_progress" });
+			}
+			if (action === "rerunning" || expectedRerun !== rerunGeneration) {
+				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
+			}
+		};
+		const requireRetrySafe = (): void => {
+			if (deps.failure.storeOpened !== false) {
+				throw conflict("This failure has already opened the store — a same-process retry is not safe; start the application again.", {
+					reason: "retry_not_safe",
+				});
+			}
+		};
 
 		app.get(RECOVERY_STATUS_PATH, async (c) => {
 			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
@@ -315,14 +336,14 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// start's own refusal of a damaged-marker kind (the hoisted
 			// `refusedOverDamagedMarker`, OF-9's wire fact; a begun swap's
 			// refusal or a start that never answered over a marker must not
-			// offer it). The offer additionally waits while the exit is pending
+			// offer it). The offer waits while another action owns the slot
 			// and stays closed once the failed attempt opened the store — the
 			// same preconditions the action route runs, so the screen never
 			// offers what the route would refuse. The evidence rides only with
 			// a STANDING offer: a folded one has no fact to stand on (the disk
 			// below it may be about to change again).
 			const choice = await findDamagedMarkerChoice({ dataDir: actions.dataDir, dbPath: actions.dbPath, log: actions.log });
-			const choiceAvailable = choice !== null && refusedOverDamagedMarker && !exitScheduled && deps.failure.storeOpened === false;
+			const choiceAvailable = choice !== null && refusedOverDamagedMarker && action === "idle" && deps.failure.storeOpened === false;
 			return c.json(
 				{
 					ok: false,
@@ -358,12 +379,14 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// the user can pick another archive.
 			const refusal = requireLocalActionPeer(c);
 			if (refusal !== null) return refusal;
-			if (exitScheduled) {
-				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
-					reason: "exit_scheduled",
-				});
-			}
+			requireExitNotScheduled();
+			requireIdle();
+			const expectedRerun = rerunGeneration;
+			// A slow or abandoned body must not occupy the action slot. Recheck
+			// before taking it: even a settled rerun can have replaced this app.
 			const raw = await c.req.text().catch(() => "");
+			requireExitNotScheduled();
+			requireIdle(expectedRerun);
 			let json: unknown;
 			try {
 				json = JSON.parse(raw);
@@ -373,6 +396,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			const parsed = recoveryRestoreRequestSchema.safeParse(json);
 			if (!parsed.success) throw validation("Invalid recovery restore request.", { issues: parsed.error.issues });
 			let staged;
+			action = "staging";
 			try {
 				staged = await stageRecoveryRestore({
 					archiveName: parsed.data.name,
@@ -382,6 +406,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 					log: actions.log,
 				});
 			} catch (error) {
+				action = "idle";
 				// SU-11/P B3: a DomainError passes exactly as today — every named
 				// refusal keeps its status, its code and its body. Anything else is
 				// the staging's environment failure (the disk filled while the
@@ -407,7 +432,7 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// very answer reach the client first. The flag goes up BEFORE the
 			// scheduling, synchronously — no second request can slip between
 			// the check and it.
-			exitScheduled = true;
+			action = "exitScheduled";
 			// `outcome: "restore"` (FIX-V1): the exit's log line names the staged
 			// restore, never an update.
 			(actions.scheduleShutdown ?? defaultScheduleShutdown)(() =>
@@ -420,23 +445,16 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			);
 		});
 
-		// One at a time (SU-11/B3): the flag is set synchronously with the
-		// acceptance — no second request can slip between the check and the
-		// flag — and cleared when the rerun settles, either way (SU-12/A2:
-		// even if the action ever threw SYNCHRONOUSLY — the flag must not
-		// depend on today's async implementation). ONE flag for the TWO rerun
-		// routes (retry, start-anyway): a rerun is a rerun, whatever asked
-		// for it — the start-anyway route below shares this flag, so a start
-		// can never be run twice at once by the two doors together.
-		let rerunInFlight = false;
-		// The rerun's background-call shape (SU-12/A2): a SYNCHRONOUS throw
-		// of the retry action becomes a rejection here — the chain always
-		// starts from a promise. One shape for both rerun routes.
-		const settledRerun = (): Promise<void> => {
+		// Keep the slot until the background rerun settles, including a sync
+		// throw (SU-12/A2). Both rerun routes use this path after reserving it.
+		const runRetryInBackground = async (): Promise<void> => {
+			rerunGeneration += 1;
 			try {
-				return Promise.resolve(actions.retry());
+				await actions.retry();
 			} catch (error) {
-				return Promise.reject(error);
+				actions.log("[recovery] the retried start failed:", error);
+			} finally {
+				action = "idle";
 			}
 		};
 		app.post(RECOVERY_RETRY_PATH, async (c) => {
@@ -447,34 +465,20 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			if (refusal !== null) return refusal;
 			// 2. The exit window (SU-12/A2): the exit's grace outranks every
 			//    later check — the process is leaving.
-			if (exitScheduled) {
-				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
-					reason: "exit_scheduled",
-				});
-			}
+			requireExitNotScheduled();
 			// 3. Safe only while the failed attempt had not opened the store:
 			//    nothing was created or touched, so running the start again in
 			//    this same process changes nothing but the outcome. Past that
 			//    point resources are behind — the screen says "start the
 			//    application again" and has no button.
-			if (deps.failure.storeOpened !== false) {
-				throw conflict("This failure has already opened the store — a same-process retry is not safe; start the application again.", {
-					reason: "retry_not_safe",
-				});
-			}
+			requireRetrySafe();
 			// 4. One at a time.
-			if (rerunInFlight) {
-				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
-			}
-			rerunInFlight = true;
+			requireIdle();
+			action = "rerunning";
 			// 5. The answer goes out first; the retry runs in the background.
 			//    The promise is never left to reject unobserved — the failure
 			//    goes to the actions' log, and the flag clears either way.
-			void settledRerun()
-				.catch((error) => actions.log("[recovery] the retried start failed:", error))
-				.finally(() => {
-					rerunInFlight = false;
-				});
+			void runRetryInBackground();
 			return c.json({ accepted: true }, 202, { "Cache-Control": "no-store" });
 		});
 
@@ -492,37 +496,25 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			const refusal = requireLocalActionPeer(c);
 			if (refusal !== null) return refusal;
 			// 2. The exit window (SU-12/A2): the process is leaving.
-			if (exitScheduled) {
-				throw conflict("A restore is already staged — this process is about to exit; start the application again.", {
-					reason: "exit_scheduled",
-				});
-			}
+			requireExitNotScheduled();
 			// 3. Safe only while the failed attempt had not opened the store —
 			//    the same precondition the retry route runs.
-			if (deps.failure.storeOpened !== false) {
-				throw conflict("This failure has already opened the store — a same-process retry is not safe; start the application again.", {
-					reason: "retry_not_safe",
-				});
-			}
+			requireRetrySafe();
 			// 3b. The choice's first condition: THIS start's own outcome was a
 			//     refusal over a marker the hook could not act on (a damaged-
 			//     marker reason) — the same precondition the status fact folds,
 			//     so a stale screen cannot act on a state the offer never
 			//     stood for. The disk below is re-verified by the action.
-			const atThisStart = deps.failure.restoreAtThisStart;
-			if (atThisStart === null || atThisStart.status !== "failed" || !isDamagedMarkerRefusalReason(atThisStart.reason)) {
+			if (!refusedOverDamagedMarker) {
 				throw conflict("The failed start was not a refusal over a damaged pending-restore marker — this choice does not apply.", {
 					reason: "start_anyway_unavailable",
 				});
 			}
-			// 4. One rerun at a time — the SAME flag the retry route holds; it
+			// 4. Take the same slot the retry route holds; it
 			//    goes up BEFORE the action so no second request can slip in
 			//    behind the check, and clears on every refusal path below.
-			if (rerunInFlight) {
-				throw conflict("A retry is already running.", { reason: "retry_in_progress" });
-			}
-			rerunInFlight = true;
-			let rerunAccepted = false;
+			requireIdle();
+			action = "rerunning";
 			try {
 				// 5. The action itself — the disk re-checked NOW (the screen's
 				//    fact may be stale), then the set-aside and the record. The
@@ -545,19 +537,15 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 						reason: "set_aside_failed",
 					});
 				}
-				rerunAccepted = true;
-			} finally {
-				if (!rerunAccepted) rerunInFlight = false;
+			} catch (error) {
+				action = "idle";
+				throw error;
 			}
 			// 6. The answer goes out first; the rerun runs in the background —
 			//    the start takes seconds to minutes and the loading page is
 			//    already the progress display (the retry route's own contract,
 			//    and the same never-unobserved-rejection shape).
-			void settledRerun()
-				.catch((error) => actions.log("[recovery] the retried start failed:", error))
-				.finally(() => {
-					rerunInFlight = false;
-				});
+			void runRetryInBackground();
 			return c.json({ accepted: true }, 202, { "Cache-Control": "no-store" });
 		});
 	} else {
