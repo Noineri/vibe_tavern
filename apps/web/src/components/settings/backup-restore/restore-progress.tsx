@@ -37,9 +37,11 @@
  * its own loop counts.
  *
  * Assistive technology: the running step is announced once per step, not
- * every second — the live region holds the step list alone, and the time
- * stands outside it with its own label; a finished step and a running one
- * each carry their state word.
+ * every second — the live region holds the step list alone; the time stands
+ * outside it with its own label, and the running step's share (the file
+ * count, which changes many times a second while its own loop counts) is
+ * not announced at all (`aria-hidden`) — the step's sentence and its state
+ * word stay announced.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -158,7 +160,9 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 			{aboveListKey !== null && <div className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{t(aboveListKey)}</div>}
 			{/* The live region holds the step list ALONE — the running step is
 			    announced once per step (its state word rides the row), never
-			    every second: the time above stands outside. */}
+			    every second: the time above stands outside, and the running
+			    share is hidden from announcement (it changes many times a
+			    second while the loop counts). */}
 			<div aria-live="polite">
 				<ol className="flex min-w-0 flex-col gap-0.5">
 					{progress.steps.map((entry) => {
@@ -177,7 +181,7 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 									{stateAria !== null && <span className="sr-only"> {t(stateAria)}</span>}
 								</span>
 								{entry.state === "running" && entry.share !== null && (
-									<span className="shrink-0 tabular-nums text-[calc(var(--ui-fs)-3px)] text-t3">
+									<span aria-hidden="true" className="shrink-0 tabular-nums text-[calc(var(--ui-fs)-3px)] text-t3">
 										{t("settings_data_restore_progress_files", { done: entry.share.done, count: entry.share.total })}
 									</span>
 								)}
@@ -199,22 +203,20 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 /**
  * The midway panel: the section's top display for a page that did NOT
  * confirm the restore and found a preparation running — the same display the
- * confirming page draws (the panel chrome and title tier of the staged
- * notice it hands over to — when the preparation completes, this panel is
- * replaced by that notice). No live wrapper rides the title: the display's
- * own live region is the one announcer, and the running time must never sit
- * inside a status region (it changes every second).
+ * confirming page draws (the panel chrome of the staged notice it hands
+ * over to — when the preparation completes, this panel is replaced by that
+ * notice). No title of its own: the staging's lead sentence under it opens
+ * with the same words, so a title would say them twice — the panel's first
+ * line is the display's time line. No live wrapper rides it either: the
+ * display's own live region is the one announcer, and the running time must
+ * never sit inside a status region (it changes every second).
  */
 export function RestoreProgressPanel({ progress }: { progress: RestoreProgressWireResponse | null }) {
-	const { t } = useT();
 	if (progress === null || !progress.active) return null;
 	return (
 		<div className="flex items-start gap-2.5 rounded-md bg-s2 px-3 py-2.5">
 			<div className="min-w-0">
-				<div className="text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">{t("restore_progress_title")}</div>
-				<div className="mt-1.5">
-					<RestoreProgressDetail progress={progress} />
-				</div>
+				<RestoreProgressDetail progress={progress} />
 			</div>
 		</div>
 	);

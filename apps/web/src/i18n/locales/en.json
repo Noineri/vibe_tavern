@@ -232,7 +232,6 @@
   "settings_data_restore_confirm_merge_body": "The backup merges into your current data under the chosen conflict rule. The result applies at the next start of Vibe Tavern, and the app closes.",
   "settings_data_restore_staged_title": "The restore is prepared",
   "settings_data_restore_staged_body": "Vibe Tavern is closing — start it again to apply the restore.",
-  "restore_progress_title": "Preparing the restore…",
   "settings_data_restore_progress_lead": "Preparing the restore — it runs in the application itself; the page can be closed and the phone locked.",
   "settings_data_restore_progress_next": "When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.",
   "settings_data_restore_progress_stop": "If you stop now, nothing is applied — the data stays as it is.",

@@ -2525,7 +2525,7 @@ describe("the preparation's steps display (OF-13)", () => {
 
     // The section's poll answers the record: the spinner line with the
     // running time, and the validation's step list under it.
-    expect(await view.findByText("settings_data_restore_step_extracting")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("settings_data_restore_step_extracting")).toBeTruthy(), { timeout: 3000 });
     expect(view.getByRole("timer")).toBeTruthy();
     // A closed page loses its preview and a finished validation shows a
     // question — nothing here may promise that the page can be closed or
@@ -2557,7 +2557,7 @@ describe("the preparation's steps display (OF-13)", () => {
     const confirm = await stageRestoreToConfirm(view);
     fireEvent.click(confirm);
     // The spinner line with the running time, the lead above the list.
-    expect(await view.findByRole("timer")).toBeTruthy();
+    await waitFor(() => expect(view.getByRole("timer")).toBeTruthy(), { timeout: 3000 });
     expect(view.getByText("settings_data_restore_progress_lead")).toBeTruthy();
     expect(view.getByRole("timer").getAttribute("aria-label")).toBe("settings_data_restore_progress_elapsed_aria");
     // The list in the record's order; no old busy sentence anywhere.
@@ -2582,7 +2582,7 @@ describe("the preparation's steps display (OF-13)", () => {
   test("the list is drawn in the server's order with done, running and waiting marked", async () => {
     progressAnswer = PROGRESS_STAGING;
     const view = render(<DataSettingsSection />);
-    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy(), { timeout: 3000 });
 
     // The live region's list, read top to bottom: the validation's three
     // steps, the restore point running, retention and marker waiting — the
@@ -2618,7 +2618,7 @@ describe("the preparation's steps display (OF-13)", () => {
   test("the share renders on the counted running step alone", async () => {
     progressAnswer = PROGRESS_WITH_SHARE;
     const view = render(<DataSettingsSection />);
-    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy(), { timeout: 3000 });
     // The share rides the RUNNING step's row (raw key here — the numbers
     // are pinned in the EN/RU sentence test below); no other row, no share
     // outside the list.
@@ -2626,19 +2626,28 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(listText).toContain("settings_data_restore_progress_files");
     const bodyText = document.body.textContent ?? "";
     expect(bodyText.indexOf("settings_data_restore_progress_files")).toBe(bodyText.lastIndexOf("settings_data_restore_progress_files"));
+    // The share sits INSIDE the live region (it rides the running step's
+    // row) but is not announced: it changes many times a second while the
+    // loop counts, and the running step is announced ONCE per step — the
+    // element carries aria-hidden, the step's sentence and its state word
+    // stay announced.
+    const share = view.getByText("settings_data_restore_progress_files");
+    expect(share.getAttribute("aria-hidden")).toBe("true");
+    expect(view.getByText("settings_data_restore_step_restore_point").getAttribute("aria-hidden")).toBeNull();
+    expect(view.getByText("settings_data_restore_step_running_aria").getAttribute("aria-hidden")).toBeNull();
   });
 
   test("the second-pass sentence stands in place of the lead while the repeated step runs", async () => {
     progressAnswer = PROGRESS_MERGE_AGAIN;
     const view = render(<DataSettingsSection />);
     // The merge runs again: its own sentence above the list, the lead gone.
-    expect(await view.findByText("settings_data_restore_progress_second_pass")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("settings_data_restore_progress_second_pass")).toBeTruthy(), { timeout: 3000 });
     expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
     expect(view.getByText("settings_data_restore_step_merging")).toBeTruthy();
 
     // The restore point's retake gets its own sentence the same way.
     progressAnswer = PROGRESS_POINT_AGAIN;
-    expect(await view.findByText("settings_data_restore_progress_restore_point_again")).toBeTruthy();
+    await waitFor(() => expect(view.getByText("settings_data_restore_progress_restore_point_again")).toBeTruthy(), { timeout: 3000 });
     expect(view.queryByText("settings_data_restore_progress_second_pass")).toBeNull();
     expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
   });
@@ -2653,7 +2662,7 @@ describe("the preparation's steps display (OF-13)", () => {
     progressAnswer = { ...PROGRESS_STAGING, elapsedMs: 120_000 };
     parkProgressAfterFirst = true;
     const view = render(<DataSettingsSection />);
-    expect(await view.findByRole("timer")).toBeTruthy();
+    await waitFor(() => expect(view.getByRole("timer")).toBeTruthy(), { timeout: 3000 });
     const before = view.getByRole("timer").textContent;
     expect(before).toMatch(/^\d{2,}:\d{2}$/);
     // The production interval is the real 1 s (the OF-13 deviation: fake
@@ -2673,9 +2682,12 @@ describe("the preparation's steps display (OF-13)", () => {
     // Before the first poll: nothing (the panel is the poll's answer, never
     // a guess).
     expect(view.queryByText("restore_progress_title")).toBeNull();
-    // The poll fires on the real clock: the midway panel at the top names
-    // the running step — the same display the confirming page draws.
-    expect(await view.findByText("restore_progress_title")).toBeTruthy();
+    // The poll fires on the real clock: the midway panel at the top shows
+    // the same display the confirming page draws — the panel's first line
+    // is the display's time line, and the panel has NO title of its own
+    // (its lead already opens the staging; a title would say it twice).
+    await waitFor(() => expect(view.getByRole("timer")).toBeTruthy(), { timeout: 3000 });
+    expect(view.queryByText("restore_progress_title")).toBeNull();
     expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy();
     expect(view.getByText("settings_data_restore_progress_lead")).toBeTruthy();
     // The section's own blocks stay around it (nothing is swapped out for a
@@ -2706,8 +2718,8 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(confirm.length).toBe(1);
     fireEvent.click(confirm[0] as HTMLButtonElement);
     // The live display in place of the old busy sentence.
-    expect(await view.findByRole("timer")).toBeTruthy();
-    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    await waitFor(() => expect(view.getByRole("timer")).toBeTruthy(), { timeout: 3000 });
+    await waitFor(() => expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy(), { timeout: 3000 });
     expect(view.queryByText("recovery_staging")).toBeNull();
     // This page drives the wait — no midway panel.
     expect(view.queryByText("restore_progress_title")).toBeNull();
@@ -2746,10 +2758,13 @@ describe("the preparation's steps display (OF-13)", () => {
         <DataSettingsSection />
       </LocaleProvider>,
     );
-    // The panel's title, the lead, the running step with its share, and the
-    // two sentences under the list — the copy file's EN drafts verbatim.
-    expect(await en.findByText("Preparing the restore…")).toBeTruthy();
-    expect(en.getByText("Preparing the restore — it runs in the application itself; the page can be closed and the phone locked.")).toBeTruthy();
+    // The panel draws no title of its own — its first line is the display's
+    // time line, the lead under it opens the staging (a title would repeat
+    // the lead's opening words twice); the lead's arrival is the panel's.
+    // The lead, the running step with its share, and the two sentences
+    // under the list — the copy file's EN drafts verbatim.
+    await waitFor(() => expect(en.getByText("Preparing the restore — it runs in the application itself; the page can be closed and the phone locked.")).toBeTruthy(), { timeout: 3000 });
+    expect(en.queryByText("Preparing the restore…")).toBeNull();
     expect(en.getByText("Writing the restore point")).toBeTruthy();
     expect(en.getByText("3 of 40 files")).toBeTruthy();
     expect(en.getByText("When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.")).toBeTruthy();
@@ -2764,8 +2779,8 @@ describe("the preparation's steps display (OF-13)", () => {
         <DataSettingsSection />
       </LocaleProvider>,
     );
-    expect(await ru.findByText("Готовлю восстановление…")).toBeTruthy();
-    expect(ru.getByText("Готовлю восстановление — это идёт в самом приложении, страницу можно закрыть, а телефон заблокировать.")).toBeTruthy();
+    await waitFor(() => expect(ru.getByText("Готовлю восстановление — это идёт в самом приложении, страницу можно закрыть, а телефон заблокировать.")).toBeTruthy(), { timeout: 3000 });
+    expect(ru.queryByText("Готовлю восстановление…")).toBeNull();
     expect(ru.getByText("Создаю точку восстановления")).toBeTruthy();
     expect(ru.getByText("3 из 40 файлов")).toBeTruthy();
     expect(ru.getByText("Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.")).toBeTruthy();

@@ -236,7 +236,6 @@
   "settings_data_restore_confirm_merge_body": "Данные бэкапа вольются в текущие по выбранному правилу конфликтов. Результат применится при следующем запуске Vibe Tavern, приложение закроется.",
   "settings_data_restore_staged_title": "Восстановление подготовлено",
   "settings_data_restore_staged_body": "Vibe Tavern сейчас закроется — запустите VT заново, чтобы применить восстановление.",
-  "restore_progress_title": "Готовлю восстановление…",
   "settings_data_restore_progress_lead": "Готовлю восстановление — это идёт в самом приложении, страницу можно закрыть, а телефон заблокировать.",
   "settings_data_restore_progress_next": "Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.",
   "settings_data_restore_progress_stop": "Если остановить сейчас, ничего не применится — данные останутся как есть.",
