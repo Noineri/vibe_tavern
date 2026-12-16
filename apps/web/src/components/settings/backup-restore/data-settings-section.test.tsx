@@ -43,6 +43,12 @@
  * while the preview loads and after a failed preview (the dimming rides the
  * shared confirm's primary constants; the look's full class string is pinned
  * in the shared modal's own test).
+ * The OF-10 pins: the storage report is one collapsible block, collapsed by
+ * default — the section opens with the report's header alone and no usage
+ * request, the header row expands and collapses the report (which renders as
+ * before), a reopening shows it collapsed again (the expanded state is not
+ * remembered), and the re-reads after a cleanup, an archive change and a
+ * removal still run while the report is expanded.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -622,6 +628,8 @@ describe("registration", () => {
 describe("usage bars", () => {
   test("renders the database groups, the data-dir folders and the caches from the report", async () => {
     const view = render(<DataSettingsSection />);
+    // OF-10: the report is collapsed by default — the header expands it.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     expect(await view.findByText("settings_data_usage_database")).toBeTruthy();
     // The three groups with their sizes (formatBytes output is data, not a key).
     expect(view.getByText("settings_data_usage_db_group_chats")).toBeTruthy();
@@ -645,6 +653,8 @@ describe("usage bars", () => {
   // groups, and the on-disk size rides its own muted line under the bars.
   test("the database header shows the groups' sum; the on-disk size is the muted line under the bars", async () => {
     const view = render(<DataSettingsSection />);
+    // OF-10: the report is collapsed by default — the header expands it.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     expect(await view.findByText("settings_data_usage_database")).toBeTruthy();
     // The header number is the groups' sum (1533 → "1.5 KB"), not the
     // fixture's 4096-byte on-disk trio ("4 KB" appears nowhere in the block).
@@ -661,12 +671,15 @@ describe("usage bars", () => {
 describe("the usage note for unreadable folders (OF-3)", () => {
   test("a complete report shows no note; a partial one draws it", async () => {
     const complete = render(<DataSettingsSection />);
+    // OF-10: the report is collapsed by default — the header expands it.
+    fireEvent.click(complete.getByRole("button", { name: "settings_data_usage_block" }));
     expect(await complete.findByText("settings_data_usage_database")).toBeTruthy();
     expect(complete.queryByText("settings_data_usage_unreadable")).toBeNull();
     complete.unmount();
 
     usageReport = { ...USAGE, dataDir: { ...USAGE.dataDir, unreadableFolders: ["locked-dir"] } };
     const partial = render(<DataSettingsSection />);
+    fireEvent.click(partial.getByRole("button", { name: "settings_data_usage_block" }));
     expect(await partial.findByText("settings_data_usage_unreadable")).toBeTruthy();
     partial.unmount();
   });
@@ -677,14 +690,71 @@ describe("the usage note for unreadable folders (OF-3)", () => {
       await i18next.changeLanguage("en");
     });
     const en = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
+    fireEvent.click(en.getByRole("button", { name: "Storage" }));
     expect(await en.findByText("Folders that could not be read are not counted: locked-dir.")).toBeTruthy();
     en.unmount();
     await act(async () => {
       await i18next.changeLanguage("ru");
     });
     const ru = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
+    fireEvent.click(ru.getByRole("button", { name: "Хранилище" }));
     expect(await ru.findByText("Папки, которые не удалось прочитать, в подсчёт не вошли: locked-dir.")).toBeTruthy();
     ru.unmount();
+  });
+});
+
+// OF-10: the storage report stands under one header, collapsed by default —
+// the whole report (the database's bar with its three groups, the data
+// folder's list, the model caches) is one block; the header row is the
+// toggle; the expanded state is not remembered; the report is read at the
+// first expand, so a block that was never expanded costs no walk of the data
+// folder.
+describe("the storage report's collapsible block (OF-10)", () => {
+  test("the section opens with the report's header alone and no usage request", async () => {
+    const view = render(<DataSettingsSection />);
+    // The header stands, collapsed; the report's own content does not.
+    const header = view.getByRole("button", { name: "settings_data_usage_block" });
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(view.queryByText("settings_data_usage_database")).toBeNull();
+    expect(view.queryByText("settings_data_usage_loading")).toBeNull();
+    // The never-expanded block costs no walk of the data folder.
+    expect(usageCalls).toBe(0);
+  });
+
+  test("the header expands the report, which renders as before, and collapses it again", async () => {
+    const view = render(<DataSettingsSection />);
+    // The read happens at the expand.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
+    expect(view.getByRole("button", { name: "settings_data_usage_block" }).getAttribute("aria-expanded")).toBe("true");
+    expect(await view.findByText("settings_data_usage_database")).toBeTruthy();
+    expect(view.getByText("settings_data_usage_db_group_chats")).toBeTruthy();
+    expect(view.getByText("characters")).toBeTruthy();
+    expect(view.getByText("kokoro-model-cache")).toBeTruthy();
+    expect(usageCalls).toBe(1);
+
+    // The press again hides the report — collapsed, nothing of it in the
+    // tree. The shared disclosure unmounts the body when its exit animation
+    // ends, so the pin reads the resolved state (R5: never a bare sleep).
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
+    expect(view.getByRole("button", { name: "settings_data_usage_block" }).getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => expect(view.queryByText("settings_data_usage_database")).toBeNull());
+    expect(view.queryByText("settings_data_usage_db_group_chats")).toBeNull();
+    // Collapsing asks nothing.
+    expect(usageCalls).toBe(1);
+  });
+
+  test("a reopening shows it collapsed again — the expanded state is not remembered", async () => {
+    const first = render(<DataSettingsSection />);
+    fireEvent.click(first.getByRole("button", { name: "settings_data_usage_block" }));
+    expect(await first.findByText("settings_data_usage_database")).toBeTruthy();
+    first.unmount();
+
+    const second = render(<DataSettingsSection />);
+    expect(second.getByRole("button", { name: "settings_data_usage_block" }).getAttribute("aria-expanded")).toBe("false");
+    expect(second.queryByText("settings_data_usage_database")).toBeNull();
+    // A fresh section makes no usage request of its own either.
+    expect(usageCalls).toBe(1);
+    second.unmount();
   });
 });
 
@@ -1172,6 +1242,9 @@ describe("automatic backups", () => {
   test("the list renders both archive kinds; the delete confirms and re-reads the list", async () => {
     archivesAnswer = ARCHIVES;
     const view = render(<DataSettingsSection />);
+    // OF-10: the report is collapsed by default; expanded, it reads once —
+    // so the re-read after the delete below is the second ask.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     // The rows show identity + date + size (the name itself surfaces in the
     // delete confirm's title); the sizes are the archive file's bytes.
     expect(await view.findByText("1.2 KB", { exact: false })).toBeTruthy();
@@ -1375,6 +1448,9 @@ describe("prior installs (RV-16)", () => {
   test("the sizes refresh after a removal: the list re-reads and the usage bars follow", async () => {
     priorInstallsAnswer = [PRIOR_REMOVABLE];
     const view = render(<DataSettingsSection />);
+    // OF-10: expanded, the report reads once — the re-read after the removal
+    // below is the second ask.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     await view.findByText("7 MB", { exact: false });
     fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
     // The copy is gone by the time the confirm lands — the refresh reads the
@@ -1814,7 +1890,7 @@ describe("the restart wait and the recorded outcome", () => {
     applied.unmount();
     restoreStatusAnswer = null;
     const empty = render(<DataSettingsSection />);
-    expect(await empty.findByText("settings_data_usage_database")).toBeTruthy();
+    expect(await empty.findByText("settings_data_usage_block")).toBeTruthy();
     expect(empty.queryByText("settings_data_restore_outcome_applied")).toBeNull();
     expect(empty.queryByText("settings_data_restore_outcome_failed")).toBeNull();
     expect(empty.queryByText("settings_data_restore_outcome_rolled_back")).toBeNull();
@@ -2105,6 +2181,9 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
 describe("trace cleanup", () => {
   test("delete-all previews first, confirms with the numbers, runs, and refreshes the usage bars", async () => {
     const view = render(<DataSettingsSection />);
+    // OF-10: expanded, the report reads once — the refresh after the cleanup
+    // below is the second ask.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));
     // The dry run rides the query string; the confirm shows its facts.
     expect(requests.some((entry) => entry.includes("/api/storage/traces/cleanup/preview?scope=all"))).toBe(true);
@@ -2139,6 +2218,9 @@ describe("trace cleanup", () => {
   test("a set changed under the confirm is refused stale; the refreshed preview re-binds the run", async () => {
     cleanupStaleRunsLeft = 1;
     const view = render(<DataSettingsSection />);
+    // OF-10: expanded, the report reads once — the refresh after the run
+    // below is the second ask.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_usage_block" }));
     fireEvent.click(await view.findByRole("button", { name: "settings_data_cleanup_all" }));
     expect(await view.findByText("settings_data_cleanup_confirm_all_title")).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "delete" }));

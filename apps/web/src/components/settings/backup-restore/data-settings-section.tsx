@@ -143,7 +143,10 @@ export function DataSettingsSection() {
   // when none is written) — the notice the reload shows.
   const [restoreOutcome, setRestoreOutcome] = useState<BackupRestoreStatus>(null);
   // The usage bars refresh when a cleanup or an archive change alters the
-  // numbers; a bumped key re-runs the block's fetch effect.
+  // numbers; a bumped key re-runs the block's fetch effect — which only
+  // fires while the report is expanded (OF-10: a collapsed report reads at
+  // its next expand, so a change behind a closed header costs nothing until
+  // the user looks).
   const [usageReload, setUsageReload] = useState(0);
 
   // The recorded outcome: read once on mount; a failure or a foreign body
