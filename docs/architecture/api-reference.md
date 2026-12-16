@@ -1839,7 +1839,7 @@ Every response carries `Cache-Control: no-store` — an archive can hold API key
 Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
 These are ordinary authenticated routes of the real app: every authorized device gets the same answers on all of them, and none carries a direct-local gate (RV-0); `services/api/test/backup-storage-access.test.ts` pins each route for the app's own device and for a token-bearing remote device (RV-17a).
 A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — the app closes and does not relaunch, and the swap happens at the next start.
-While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6) — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status and the archives list still answer.
+While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6) — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status, the progress and the archives list still answer.
 A refused staging never exits: the server keeps serving so another archive can be picked.
 The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
 
@@ -1964,6 +1964,54 @@ The recorded outcome of the last swap — what the start-up hook wrote to `backu
 - `mergeAccounting` — on an applied merge (RV-11, `services/api/src/domain/backup/merge-accounting.ts`): the effective outcome per kind — entities inserted, overwritten or kept as a second copy, the files moved, the skipped rows with their reasons, the dependents lost and the files the archive promised but did not carry — plus `previewDrift`, the reasons the staged result may differ from the preview; the Data section renders its count lines from it.
 - `libraryChangedAfterCopy` — `true` when a write overtook the staging's snapshot (RV-6); the outcome notice says the result may differ from the preview.
 - A start that set a damaged marker aside (RV-3b) answers the same `failed` shape with the marker's refusal code, its `detail` naming the set-aside file, and `mode` and `nonce` `null` — the marker could not be read.
+
+### `GET /api/backup/restore/progress`
+
+What a restore preparation is doing right now, for every device the status route answers (OF-13).
+A preparation is the validation of an uploaded archive for its preview, or a staging: a replace or a merge from an upload, a restore from the archives list, the recovery screen's staging.
+The record lives in memory alone, in one module (`services/api/src/domain/backup/restore-progress.ts`); it is never stored on disk, and after the restart the recorded outcome stays the truth.
+The waiting pages poll this route every second, the loading page's own interval, and derive no step, no order and no state from anything else.
+
+**Response:** `{ "active": false, "staged": false, "operation": null, "mode": null, "phase": null, "elapsedMs": null, "steps": [] }` while nothing runs.
+While a preparation runs, `active` is true and the facts ride:
+
+```json
+{
+  "active": true,
+  "staged": false,
+  "operation": "upload",
+  "mode": "merge",
+  "phase": "staging",
+  "elapsedMs": 754000,
+  "steps": [
+    { "step": "extract", "state": "done", "repeated": false, "share": null },
+    { "step": "checks", "state": "done", "repeated": false, "share": null },
+    { "step": "database", "state": "done", "repeated": false, "share": null },
+    { "step": "merge-analysis", "state": "done", "repeated": false, "share": null },
+    { "step": "merge", "state": "running", "repeated": false, "share": null },
+    { "step": "restore-point", "state": "waiting", "repeated": false, "share": null }
+  ]
+}
+```
+
+- `operation` — `upload` (the preview validation and both stagings from an upload), `archive-list` or `recovery`.
+- `mode` — `replace` or `merge`; `null` while only the preview's validation runs, because nothing is confirmed yet: the page then shows the time and the steps alone and promises nothing about closing the page or the application.
+- `phase` — `validating` (the validator's checks over the archive) or `staging` (everything after them).
+- `elapsedMs` — milliseconds since the operation began, read from the server's clock at every answer; the page moves the time between two answers and sets it right by each.
+- `steps` — the list the server declared for THIS operation and mode, in the order the code runs it.
+- `steps[].state` — `done`, `running` or `waiting`, derived from one running mark; exactly one entry is running.
+- `steps[].repeated` — `true` on a running entry that is on its second pass, the retake a write that overtook the copy forces (RV-6).
+- `steps[].share` — `{ done, total }` on the running entry only, while the step's own loop counts: the zip extraction's file entries, the manifest checksums' entries, the restore point's packed entries; the numbers are read from the loop, never estimated.
+
+The declared lists:
+
+- the preview validation — `extract`, `checks`, `database`, `merge-analysis`;
+- a replace from an upload, and a restore from the archives list — `extract`, `checks`, `database`, `restore-point`, `retention`, `marker` (a replace validates without the merge analysis);
+- a merge from an upload — `extract`, `checks`, `database`, `merge-analysis`, `merge`, `merged-file`, `media-ops`, `restore-point`, `retention`, `marker`;
+- the recovery staging — `extract`, `checks`, `database`, `marker` (no restore point and no retention can be made there).
+
+From the completed staging to the exit the route answers `{ "active": false, "staged": true, "operation": null, "mode": null, "phase": null, "elapsedMs": null, "steps": [] }` for the whole exit grace: the preparation is done and the process is about to exit, and a page that did not confirm the restore learns the completion from it.
+A read like the status route, so the staged hold never refuses it (`services/api/test/restore-hold-middleware.test.ts`); its access is pinned beside the status route's (`services/api/test/backup-storage-access.test.ts`).
 
 ### `GET /api/backup/archives`
 
@@ -2128,6 +2176,16 @@ What can be staged from `backups/` right now, for a local peer; the route reads 
 **Response:** `{ backups: [{ name, size, modifiedAt, archivedAt, kind, manifestKind }] }` — every `.vtbackup` FILE directly in the backups folder, newest first by `archivedAt` (then by name), NOT validated here (the chosen one is validated in full when it is staged); `kind` is `auto-backup` | `pre-restore` | `other`, read from the file name; `archivedAt` is when the archive was taken (the stamp in its name when it carries one, otherwise the file's modification time) — the same list the Data section's archives block reads, `manifestKind` included (OF-7: what THAT archive's own manifest says it carries — `"full"`, `"db-only"` or `"db-and-files"`, read without extracting; `null` when the manifest cannot be read or trusted, the row kept and the interface falling back to the checked-when-chosen sentence).
 
 **Non-2xx:** `403` for a non-local peer.
+
+### `GET /api/recovery/restore/progress`
+
+The same record as `GET /api/backup/restore/progress`, for a local peer: the restore dialog polls it every second while its staging request is in flight, so the user sees the running time and the steps instead of one static sentence (OF-13).
+The recovery staging declares `extract`, `checks`, `database`, `marker`.
+
+**Response:** the progress record's shape; `active` only while the recovery staging runs.
+
+**Non-2xx:** `403` for a non-local peer (the guard above).
+The read-only recovery app, built when no action can be taken, answers the same path ungated and always inactive: no staging can run there.
 
 ### `POST /api/recovery/restore`
 

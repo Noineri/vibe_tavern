@@ -1130,6 +1130,17 @@ On a healthy server the same path makes a fresh, verified restore point first (R
 Emergency recovery — the start was refused and the current state could not be archived — goes on without one, by the owner's rule that a restore point which cannot be made never stops a repair: the marker carries `restorePoint: null`, nothing is deleted, every current item moves into `backups/replaced-<timestamp>/`.
 The rollback's restore-point fallback is absent there: a rename back that fails is recorded as `failed` with the reason `recovery_incomplete`, the marker stays, and the next start resumes forward to the restored install.
 
+### The preparation's progress record
+
+`restore-progress.ts` is the ONE record of what a restore preparation is doing right now, in memory only: the validator and the four stagers report into it, the two progress routes read it, and after the restart the recorded outcome (`backups/restore-result.json`) stays the truth (OF-13).
+The caller that begins a preparation declares the ordered steps its operation and mode will run — the preview validation's four, a replace's six, a merge's ten, the recovery staging's four — and every later report moves one running mark inside that declaration.
+The states `done`, `running` and `waiting` are derived from the mark alone, so exactly one step runs at any moment and the list can neither gain nor lose a step: a report naming a step the declaration does not carry is dropped.
+The validator's reports are heard only while the phase is `validating`: the restore point's write runs the same validator as its read-back proof while the phase is already `staging`, and those internal steps must not steal the staging's display.
+Three loops count and feed the running step's share — the zip extraction's file entries (`server/archive-extract.ts`), the manifest checksums' entries (`backup-validator.ts`) and the restore point's packed entries (`BackupArchivePump` in `backup-service.ts`, reached from `restore-point-writer.ts`); a step without a counting loop carries none.
+A retake — a write that overtook the copy (RV-6) — moves the mark back to the merge or the restore point with `repeated` set: the list does not change, and the running entry says it is its second pass.
+The record is observational: every mutator runs under a guard that swallows its own failures, and the counting loops guard the observer's call too, so a throwing reporter can neither stop nor reorder a step, nor change a staging's outcome or its files.
+A begin while another preparation is tracked is refused: the running preparation keeps its record, and the refused caller never ends it.
+
 ### Prior installs
 
 Every completed restore leaves what it moved aside in `backups/replaced-<timestamp>/`: a replace the whole install, a merge its database and the items the merge brought.

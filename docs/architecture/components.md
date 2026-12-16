@@ -56,6 +56,8 @@
 | `<DiceFaces>` | per-feature dice markup | `dice-faces.tsx` | Shared 2D SVG dice renderer + pure helpers |
 | `<ResizableSidePane>` | per-panel drag/resize code | `resizable-side-pane.tsx` | Resizable side column: persisted width, drag line, width glide open/close |
 | `<AnimatedDisclosure>` | abrupt conditional body mounts | `AnimatedDisclosure.tsx` | Shared height/opacity open and exit; optional clamped `expandedHeight` and `transition` for resizable bodies |
+| `<CollapsibleDataBlock>` | hand-rolled collapsible settings blocks | `settings/backup-restore/section-chrome.tsx` | The Data section's block that collapses: the whole header row is the toggle, the caret sits left of the label and rotates when open, the body rides `AnimatedDisclosure` and mounts only while expanded; the open state is the caller's |
+| `<RestoreProgressDetail>` | a static busy sentence during a restore | `settings/backup-restore/restore-progress.tsx` | The live display of a restore preparation: the running time, the server's ordered step list with done / running / waiting, and — a confirmed staging only — the lead and the two sentences under the list |
 | `<ScrollArea>` | Custom-chrome scroll regions | `scroll-area.tsx` | Base UI native viewport with themed overlay chrome: 3px-at-rest thumbs (thin) expanding to 5px over an invisible wider grab lane, static 8px (regular), vertical/horizontal/biaxial via `orientation` |
 | `<AgentFeedScroller>` | Agent virtual-feed scroll chrome | `agent-shell/agent-feed-scroller.tsx` | Store-free core adapter: Virtuoso and the shared thin lane use one viewport, without the RP story rail |
 | `<MessageQuoteAction>` + `useMessageQuoteSelection` | Per-message selected-text quote controls | `MessageQuoteAction.tsx` + `use-message-quote-selection.ts` | Native-copy-safe action over a caller-owned eligible body, never a whole-message fallback |
@@ -1357,6 +1359,8 @@ Rendered from `App` beside the screen — always mounted, drawing nothing while 
 - A no-answer refusal adds NOTHING to the copied error description: the staging may in fact be staged on the server, so the dialog hands no facts up (`onStageRefused` is not called) — an earlier refusal's line is left as it is, and the no-answer sentence is all the user gets.
 - The confirmation is the shared `DestructiveConfirmModal` stacked above the shell (the restore REPLACES the data, so the destructive canon owns the choice) and names the consequences — what returns, that the current data is set aside rather than deleted, and that a restore saves the data but does not guarantee THIS version of the app starts.
 - Dual-mode: fork #1 of the provider helper's dual-mode overlay shell (`settings/provider/provider-helper-setup.tsx`) — one body on the shared `ScrollArea` lane inside `<Modal>` + `modalPanelCls` on desktop and `<BottomSheet>` on a phone; deviations, all deliberate: the subtitle lives inside the scroll region (it is part of the one shared body), a pinned footer sits below it (the sanctioned pinned-footer shape — the exemplar scrolls its buttons away), and the destructive confirmation stacks above the shell (the StoryCardDialog idiom).
+- While its staging request is in flight the dialog draws the shared restore progress display (`RestoreProgressDetail`) in place of a busy sentence: the running time, the recovery staging's steps as the server declares them, the lead sentence and the two sentences that say the application closes by itself and that a stop before the end applies nothing (OF-13).
+  The dialog polls `GET /api/recovery/restore/progress` every second for as long as that request runs, and stops when the phase changes or the dialog unmounts.
 
 ## RecoveryStartAnywayDialog
 
@@ -1367,3 +1371,17 @@ Rendered from `App` beside the screen and the restore dialog — always mounted,
 - The shell is the shared `DestructiveConfirmModal` (the choice risks a half-applied replacement, so the destructive canon owns it): the approved body says in plain words what is unknown and what to do after the start; ONLY the confirm button there acts — the screen's button opens the dialog and nothing else.
 - One state machine: idle → in flight → accepted (the page reloads — the server has already put its loading page back) | refused (ONE sentence for every refusal, named or not, shown under the body; Cancel stays usable). The confirm is disabled while the request is in flight (`confirmDisabled`), and a late answer of an attempt the user already closed is dropped.
 - What the server does on the confirmed press is the API reference's `POST /api/recovery/start-anyway`: exactly one thing moves — the damaged note is set aside by a rename — the Data section's record says the replacement may have reached the database, and the start runs again.
+
+## Restore progress display
+
+**File:** `settings/backup-restore/restore-progress.tsx` — what every surface that waits for a restore preparation draws (OF-13): the Restore block's validating and staging phases, the archives list's busy staging, the recovery dialog's staging, and the Data section's midway panel for a page that did not confirm the restore.
+The list is the server's: the display renders the record of `GET /api/backup/restore/progress` as it arrives and derives no step, no order and no state itself.
+
+- The order on the surface, top to bottom: the line with the spinner and the running time; the lead sentence above the list; the step list; the two sentences under the list.
+- A finished step shows a check and dimmed text, the running one normal text with its share (`N of M files`, only while the step's own loop counts), a waiting one dimmed text.
+- A preview validation — the upload flow's first phase, before anything is confirmed — shows the time and the list alone: a closed page loses its preview, so nothing there may promise that the page can be closed or that the application will close.
+- A staging shows the lead above the list and the two sentences under it; while a step runs its second pass, the second-pass sentence stands in place of the lead.
+- The running time is `m:ss` below an hour and `h:mm:ss` beyond; it moves every second between two answers and is set right by each answer.
+- Assistive technology: the step list is the one live region, so a running step is announced once; the time carries `role="timer"` with its own label outside it, and the share is hidden from assistive technology.
+- `RestoreProgressPanel` is the same display in the Data section's panel chrome, with no title of its own, for a page opened while a preparation runs; it stands down while one of the page's own blocks draws its own display, and when the record says `staged` the section shows the restart notice it already has.
+- The Data section polls the progress route every second while it is open and no restart notice stands; a failed ask means the server is gone, and the page keeps the last record it received and draws nothing new.
