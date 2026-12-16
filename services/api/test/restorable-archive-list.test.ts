@@ -122,7 +122,7 @@ function manifestJson(kind: string, entries: readonly { path: string }[], format
 }
 
 describe("listRestorableArchives — the row's manifestKind (OF-7)", () => {
-	it("a copy made since OF-4 reads as db-and-files — what its own manifest carries", async () => {
+	it("a new automatic copy reports the avatar-inclusive kind from its own manifest", async () => {
 		const install = await makeInstall("a");
 		await putAutoBackupSinceOF4(install);
 
@@ -130,7 +130,7 @@ describe("listRestorableArchives — the row's manifestKind (OF-7)", () => {
 
 		expect(listed).toHaveLength(1);
 		expect(listed[0]?.kind).toBe("auto-backup");
-		expect(listed[0]?.manifestKind).toBe("db-and-files");
+		expect(listed[0]?.manifestKind).toBe("db-files-and-avatars");
 	});
 
 	it("a copy made before OF-4 reads as db-only — the database alone", async () => {
@@ -243,6 +243,6 @@ describe("listRestorableArchives — the row's manifestKind (OF-7)", () => {
 			"auto-2026-12-14T12-00-00-000Z.vtbackup",
 		]);
 		expect(listed[0]?.manifestKind).toBe("full");
-		expect(listed[1]?.manifestKind).toBe("db-and-files");
+		expect(listed[1]?.manifestKind).toBe("db-files-and-avatars");
 	});
 });

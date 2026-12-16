@@ -123,6 +123,13 @@ import { liveDbStampEquals, readLiveDbStamp, type LiveDbStamp, type ReadLiveDbSt
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { unprocessable } from "../../shared/errors.js";
+import { PORTRAIT_BACKUP_KIND } from "./backup-portraits.js";
+import { planPortraitMedia } from "./portrait-restore-plan.js";
+import { BACKUP_SCHEMA } from "./backup-merge-analysis.js";
+import { scanMergePortraitFacts } from "./merge-portrait-facts.js";
+import { isSafeRelativeEntrySegment } from "./backup-manifest-parse.js";
+import { ASSET_FILE_EXTENSIONS } from "../asset/asset-service.js";
+import { readChatAssetIds } from "./merge-chat-asset-refs.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -245,8 +252,9 @@ async function writeIdentityFile(charactersRoot: string, dirName: string, storag
 
 /** The staged flat asset file for `assetId`, probed by its extension; null
  *  when the staged tree carries no such asset. */
-async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<string | null> {
-	for (const ext of IMAGE_EXTENSIONS) {
+async function probeStagedAsset(assetsRoot: string, assetId: string, extensions: readonly string[] = IMAGE_EXTENSIONS): Promise<string | null> {
+	if (!isSafeRelativeEntrySegment(assetId)) return null;
+	for (const ext of extensions) {
 		const path = join(assetsRoot, `${assetId}.${ext}`);
 		if (await exists(path)) return `${assetId}.${ext}`;
 	}
@@ -264,9 +272,10 @@ async function probeStagedAsset(assetsRoot: string, assetId: string): Promise<st
  * references to a fresh id). The engine consumes the facts; this keeps the
  * engine filesystem-free.
  */
-async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string): Promise<Record<string, AssetFileFact>> {
+async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: string, dataDir: string, includeChatAssets: boolean) {
 	const backup = new Database(backupDbCopyPath, { readonly: true });
 	let ids: string[] = [];
+	let chatAssets: ReadonlySet<string> = new Set();
 	try {
 		const rows = backup
 			.query(
@@ -274,16 +283,20 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
 			)
 			.all() as { id: string }[];
 		ids = rows.map((row) => row.id);
+		if (includeChatAssets) chatAssets = readChatAssetIds(backup, "main");
 	} finally {
 		backup.close();
 	}
 	const facts: Record<string, AssetFileFact> = {};
-	for (const id of ids) {
-		const stagedFile = await probeStagedAsset(stagedAssetsRoot, id);
+	const incomingAssetDigests = new Map<string, string>();
+	for (const id of new Set([...ids, ...chatAssets])) {
+		const extensions = chatAssets.has(id) ? ASSET_FILE_EXTENSIONS : IMAGE_EXTENSIONS;
+		const stagedFile = await probeStagedAsset(stagedAssetsRoot, id, extensions);
 		if (stagedFile === null) continue; // the backup carries the pointer but no file — nothing to place
 		const stagedBytes = await readFile(join(stagedAssetsRoot, stagedFile));
+		if (chatAssets.has(id)) incomingAssetDigests.set(id, new Bun.CryptoHasher("sha256").update(stagedBytes).digest("hex"));
 		let liveBytes: Buffer | null = null;
-		for (const ext of IMAGE_EXTENSIONS) {
+		for (const ext of extensions) {
 			const livePath = join(dataDir, "assets", `${id}.${ext}`);
 			if (await exists(livePath)) {
 				liveBytes = await readFile(livePath);
@@ -292,7 +305,7 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
 		}
 		facts[id] = liveBytes === null ? "missing-live" : liveBytes.equals(stagedBytes) ? "identical" : "differs";
 	}
-	return facts;
+	return { assetFileFacts: facts, incomingAssetDigests };
 }
 
 // ─── The staging ─────────────────────────────────────────────────────────────
@@ -364,6 +377,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		});
 	}
 	const scopeRoot = join(validated.extractionDir, validated.rootPrefix);
+	const portraitArchive = validated.manifest?.kind === PORTRAIT_BACKUP_KIND;
 	const secretsIncluded = validated.preview.secretsIncluded;
 	const tracesIncluded = validated.preview.tracesIncluded;
 
@@ -387,6 +401,19 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// assets' — the staged tree against the live data dir (fresh per
 		// build, like the asset facts, so a retake sees the current state).
 		const fileItemScan = await scanMergeFileContent(scopeRoot, dataDir);
+		const current = new Database(dbPath, { readonly: true });
+		const portraitFacts = await (async () => {
+			try {
+				current.exec(`ATTACH DATABASE '${mergeCopyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
+				return await scanMergePortraitFacts(current, scopeRoot, dataDir, validated.manifest?.kind);
+			} finally {
+				try {
+					current.clearQueryCache();
+				} finally {
+					current.close();
+				}
+			}
+		})();
 		const planResult = await applyMergePolicies({
 			currentDbPath: dbPath,
 			backupDbCopyPath: mergeCopyPath,
@@ -394,7 +421,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			conflictPolicy: input.conflictPolicy,
 			secretsIncluded,
 			tracesIncluded,
-			assetFileFacts: await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir),
+			portraitFacts,
+			...await probeAssetFacts(mergeCopyPath, join(scopeRoot, "assets"), dataDir, input.conflictPolicy === "keep-both" && (validated.manifest === null || validated.manifest.kind === "full")),
 			fileItemFacts: fileItemScan.facts,
 			fileItemCurrentIds: fileItemScan.currentIds,
 		});
@@ -412,7 +440,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 	const swapAndDerive = async (
 		planResult: Awaited<ReturnType<typeof applyMergePolicies>>,
 		resultPath: string,
-	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[] }> => {
+	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[]; readonly portraitExtras?: readonly string[] }> => {
 		// 3. The merged database becomes the staged DB item. OF-13: its own
 		// reported step.
 		reportStagingStep(RESTORE_PROGRESS_STEPS.mergedFile);
@@ -427,10 +455,14 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// derivation (a walk of the staged tree's folders) is one reported
 		// step with the file ops.
 		reportStagingStep(RESTORE_PROGRESS_STEPS.mediaOps);
-		return {
-			mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan),
-			fileOps: await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems),
-		};
+		const fileOps = await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems);
+		if (portraitArchive) {
+			const media = await planPortraitMedia(scopeRoot, dataDir, dbPath, planResult.mediaPlan.entities.map((entry) => ({
+				backupId: entry.backupId, appliedId: entry.appliedId, folder: entry.kind === "character" ? "characters" : "personas",
+			})));
+			return { fileOps, portraitExtras: media.portraitExtras, mediaOps: [...media.mediaOps, ...await deriveMediaOps(input, scopeRoot, { ...planResult.mediaPlan, entities: [] })] };
+		}
+		return { mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan), fileOps };
 	};
 
 	let mergedPath = join(uploadDir, `.tmp-merge-result-${randomUUID()}.db`);
@@ -485,6 +517,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		let planResult = first.planResult;
 		let mediaOps = firstOps.mediaOps;
 		let fileOps = firstOps.fileOps;
+		let portraitExtras = firstOps.portraitExtras;
 		let restorePointName = firstRestorePointName;
 		let removedByRetentionAll = removedByRetention;
 		let libraryChangedAfterCopy = false;
@@ -515,6 +548,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 				const retakenOps = await swapAndDerive(retakenBuild.planResult, retakenBuild.resultPath);
 				mediaOps = retakenOps.mediaOps;
 				fileOps = retakenOps.fileOps;
+				portraitExtras = retakenOps.portraitExtras;
 			}
 			// The restore point is retaken with the merge — unconditionally on
 			// this path (the retake decision is already made, against this
@@ -571,9 +605,10 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		const marker: PendingRestoreMarker = {
 			markerVersion: 1,
 			mode: "merge",
-			kind: "full",
+			kind: portraitArchive ? PORTRAIT_BACKUP_KIND : "full",
 			conflictPolicy: input.conflictPolicy,
 			mediaOps,
+			...(portraitExtras === undefined ? {} : { portraitExtras }),
 			fileOps,
 			uploadId: input.uploadId,
 			extractionDir: dataDirRelativePath(dataDir, validated.extractionDir),
@@ -723,7 +758,7 @@ async function deriveMediaOps(
 	}
 
 	for (const asset of mediaPlan.assets) {
-		const stagedFile = await probeStagedAsset(assetsRoot, asset.fromAssetId);
+		const stagedFile = await probeStagedAsset(assetsRoot, asset.fromAssetId, asset.attachment ? ASSET_FILE_EXTENSIONS : IMAGE_EXTENSIONS);
 		if (stagedFile === null) continue; // the plan saw the pointer but the tree carries no file
 		const ext = stagedFile.slice(stagedFile.lastIndexOf(".") + 1);
 		ops.push({ kind: "asset-file", folder: "assets", fromName: stagedFile, toName: `${asset.toAssetId}.${ext}` });

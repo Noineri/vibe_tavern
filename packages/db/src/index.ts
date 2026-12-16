@@ -1,4 +1,6 @@
 export * from './db-schema.js';
+export { characterVersionDocumentFromSql, characterVersionSqlColumns } from './stores/character-projection.js';
+export { canonicalJsonString } from './file-store.js';
 export { createDb, closeAllDbs, openedDatabases, resolveMigrationsFolder, type AppDb, type DbTransaction } from './db-connection.js';
 export { readSchemaVersion } from './schema-version.js';
 export { enableTestDbTemplate, type CreateDbOptions } from './db-template.js';

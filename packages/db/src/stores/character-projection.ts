@@ -19,6 +19,7 @@
  */
 
 import type { Character } from './character-store.js';
+import { getTableColumns } from 'drizzle-orm';
 import { characters } from '../db-schema.js';
 import { canonicalJsonString } from '../file-store.js';
 import type { VtfCharacterContent } from '../vtf/index.js';
@@ -50,6 +51,21 @@ export const VTF_CONTENT_OVERRIDE_FIELDS = [
 ] as const;
 
 export type VtfContentOverrideField = (typeof VTF_CONTENT_OVERRIDE_FIELDS)[number];
+
+const characterColumns = getTableColumns(characters);
+const jsonProperties = { alternateGreetings: 'alternateGreetingsJson', tags: 'tagsJson', extensions: 'extensionsJson' } as const;
+
+/** SQLite column names for comparisons against raw snapshots. */
+export const characterVersionSqlColumns = VTF_CONTENT_OVERRIDE_FIELDS.map((field) => {
+  const property = field === 'alternateGreetings' || field === 'tags' || field === 'extensions' ? jsonProperties[field] : field;
+  return characterColumns[property].name;
+});
+
+/** Use the store's document projection even when the row comes from an attached database. */
+export function characterVersionDocumentFromSql(row: Readonly<Record<string, unknown>>): string {
+  const raw = Object.fromEntries(Object.entries(characterColumns).map(([field, column]) => [field, row[column.name]]));
+  return canonicalJsonString(toVtfContent(mapCharacterRow(raw as typeof characters.$inferSelect)));
+}
 
 /** Compile-time exactness: the field list must cover exactly the VtfCharacterContent keys — never more, never fewer. `true` when it does; `never` (a type error at every use) when it drifts. */
 type FieldsMatchVtfKeys = [VtfContentOverrideField] extends [keyof VtfCharacterContent]

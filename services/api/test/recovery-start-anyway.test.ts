@@ -37,7 +37,7 @@
  */
 
 import { afterEach, afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -195,6 +195,18 @@ const startAnywayInit = (): RequestInit => ({
 	method: "POST",
 	headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN },
 });
+
+const restoreInit = (body: RequestInit["body"] = JSON.stringify({ name: ARCHIVE_NAME })): RequestInit => ({
+	...startAnywayInit(),
+	body,
+});
+
+async function damagedInstallWithArchive() {
+	const install = await makeDamagedInstall();
+	const source = await installWithArchive();
+	await copyFile(join(source.dataDir, "backups", ARCHIVE_NAME), join(install.backupsDir, ARCHIVE_NAME));
+	return { ...install, readJournal: readJournalFromFile(source.dbPath) };
+}
 
 interface StartAnywayBody {
 	readonly error?: { readonly kind: string; readonly message: string; readonly details?: { readonly reason?: string } };
@@ -425,6 +437,137 @@ describe("the recovery status's refusedOverDamagedMarker fact (OF-9)", () => {
 // ── The start-anyway route ───────────────────────────────────────────────────
 
 describe("the start-anyway route (OF-6)", () => {
+	test("restore cannot replace the marker during set-aside or during the resulting rerun", async () => {
+		const install = await damagedInstallWithArchive();
+		const moving = Promise.withResolvers<void>();
+		const move = Promise.withResolvers<void>();
+		const retry = Promise.withResolvers<void>();
+		const retryFailed = Promise.withResolvers<void>();
+		let scheduled = 0;
+		const app = await createRecoveryApp({
+			...bootDeps, failure,
+			actions: fakeActions(install.dataDir, install.dbPath, {
+				readRunningMigrationJournal: install.readJournal,
+				rename: async (from, to) => { moving.resolve(); await move.promise; await rename(from, to); },
+				retry: () => retry.promise,
+				log: (message) => { if (message.includes("retried start failed")) retryFailed.resolve(); },
+				scheduleShutdown: () => { scheduled += 1; },
+			}),
+		});
+		const starting = app.request(RECOVERY_START_ANYWAY_PATH, startAnywayInit());
+		await moving.promise;
+		let duringMove: Response;
+		try {
+			duringMove = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		} finally {
+			move.resolve();
+		}
+		expect((await starting).status).toBe(202);
+		const [setAside] = await setAsideNames(install.backupsDir);
+		try {
+			expect(await readFile(join(install.backupsDir, setAside ?? ""), "utf-8")).toBe(GARBLED_MARKER);
+			expect(duringMove.status).toBe(409);
+			expect((await refusalReasonOf(duringMove)).reason).toBe("retry_in_progress");
+			const duringRerun = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+			expect(duringRerun.status).toBe(409);
+			expect((await refusalReasonOf(duringRerun)).reason).toBe("retry_in_progress");
+			expect(await exists(install.markerPath)).toBe(false);
+			expect(scheduled).toBe(0);
+		} finally {
+			retry.reject(new Error("injected rerun failure"));
+			await retryFailed.promise;
+		}
+		const staged = await app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		expect(staged.status).toBe(200);
+		expect(JSON.parse(await readFile(install.markerPath, "utf-8"))).toMatchObject({ origin: "recovery", sourceArchive: ARCHIVE_NAME });
+		expect(scheduled).toBe(1);
+	});
+
+	test("restore owns the marker from staging through shutdown grace", async () => {
+		const install = await damagedInstallWithArchive();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let scheduled = 0;
+		let reruns = 0;
+		const app = await createRecoveryApp({
+			...bootDeps, failure,
+			actions: fakeActions(install.dataDir, install.dbPath, {
+				readRunningMigrationJournal: async () => {
+					entered.resolve();
+					await release.promise;
+					return install.readJournal();
+				},
+				retry: async () => { reruns += 1; },
+				scheduleShutdown: () => { scheduled += 1; },
+			}),
+		});
+		const restoring = app.request(RECOVERY_RESTORE_PATH, restoreInit());
+		await entered.promise;
+		try {
+			for (const path of [RECOVERY_START_ANYWAY_PATH, RECOVERY_RETRY_PATH]) {
+				const refused = await app.request(path, startAnywayInit());
+				expect(refused.status).toBe(409);
+				expect((await refusalReasonOf(refused)).reason).toBe("staging_in_progress");
+			}
+			expect(await readFile(install.markerPath, "utf-8")).toBe(GARBLED_MARKER);
+		} finally {
+			release.resolve();
+			await restoring;
+		}
+		expect((await restoring).status).toBe(200);
+		const markerBytes = await readFile(install.markerPath, "utf-8");
+		expect(JSON.parse(markerBytes)).toMatchObject({ origin: "recovery", sourceArchive: ARCHIVE_NAME });
+		for (const path of [RECOVERY_START_ANYWAY_PATH, RECOVERY_RETRY_PATH, RECOVERY_RESTORE_PATH]) {
+			const refused = await app.request(path, startAnywayInit());
+			expect(refused.status).toBe(409);
+			expect((await refusalReasonOf(refused)).reason).toBe("exit_scheduled");
+		}
+		expect(await readFile(install.markerPath, "utf-8")).toBe(markerBytes);
+		expect(await setAsideNames(install.backupsDir)).toEqual([]);
+		expect(reruns).toBe(0);
+		expect(scheduled).toBe(1);
+	});
+
+	test.each([
+		[RECOVERY_RETRY_PATH, 202, "retry_in_progress"],
+		[RECOVERY_RESTORE_PATH, 200, "exit_scheduled"],
+	] as const)("a parked restore body does not block %s or stage after it", async (path, status, reason) => {
+		const install = await damagedInstallWithArchive();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let scheduled = 0;
+		const app = await createRecoveryApp({
+			...bootDeps, failure,
+			actions: fakeActions(install.dataDir, install.dbPath, {
+				readRunningMigrationJournal: install.readJournal,
+				scheduleShutdown: () => { scheduled += 1; },
+			}),
+		});
+		const body = new ReadableStream<Uint8Array>({
+			async pull(controller) {
+				entered.resolve();
+				await release.promise;
+				controller.enqueue(new TextEncoder().encode(JSON.stringify({ name: ARCHIVE_NAME })));
+				controller.close();
+			},
+		}, { highWaterMark: 0 });
+		const restoring = app.request(RECOVERY_RESTORE_PATH, restoreInit(body));
+		await entered.promise;
+		let markerBeforeRelease: string;
+		try {
+			expect((await app.request(path, restoreInit())).status).toBe(status);
+			markerBeforeRelease = await readFile(install.markerPath, "utf-8");
+		} finally {
+			release.resolve();
+			await restoring;
+		}
+		const refused = await restoring;
+		expect(refused.status).toBe(409);
+		expect((await refusalReasonOf(refused)).reason).toBe(reason);
+		expect(await readFile(install.markerPath, "utf-8")).toBe(markerBeforeRelease);
+		expect(scheduled).toBe(status === 200 ? 1 : 0);
+	});
+
 	test("the confirmed press: 202 before the rerun, exactly one thing moved, the record carries the warning — the audit's happy path", async () => {
 		const install = await makeDamagedInstall();
 		const before = await dataDirSnapshot(install.dataDir);

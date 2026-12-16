@@ -43,6 +43,7 @@ import {
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { backupTimestamp, type AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
+import { planPortraitReplace } from "./portrait-restore-plan.js";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { DomainError, conflict, unprocessable, validation } from "../../shared/errors.js";
 import {
@@ -390,6 +391,7 @@ async function stageRecoveryChecked(input: StageRecoveryRestoreInput): Promise<S
 	const nonce = crypto.randomUUID();
 	const kind = validated.manifest === null ? "full" : validated.manifest.kind;
 	const marker: PendingRestoreMarker = {
+		...await planPortraitReplace(validated, dataDir),
 		markerVersion: 1,
 		mode: "replace",
 		kind,
@@ -677,6 +679,7 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	const nonce = crypto.randomUUID();
 	const kind = validated.manifest === null ? "full" : validated.manifest.kind;
 	const marker: PendingRestoreMarker = {
+		...await planPortraitReplace(validated, dataDir, dbPath),
 		markerVersion: 1,
 		mode: "replace",
 		kind,

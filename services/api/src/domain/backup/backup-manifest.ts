@@ -31,7 +31,7 @@ export const BACKUP_FORMAT_VERSION = 1;
  * (`merge-file-plan.ts`'s `MERGE_FILE_ROOTS` — the user themes and the
  * file-backed skill libraries), still without media and traces.
  */
-export type BackupManifestKind = "full" | "db-only" | "db-and-files";
+export type BackupManifestKind = "full" | "db-only" | "db-and-files" | "db-files-and-avatars";
 
 /** One packed archive entry, as described by the manifest. */
 export interface BackupManifestEntry {

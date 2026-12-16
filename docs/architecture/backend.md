@@ -977,8 +977,9 @@ A download is named `vibe-tavern-<timestamp>.vtbackup` by default.
 
 The manifest is written last, because it carries every other entry's size and SHA-256: `formatVersion` (`BACKUP_FORMAT_VERSION = 1`), `kind`, `vtVersion`, `createdAt`, `sourcePlatform`, `secretsIncluded`, `tracesIncluded`, the snapshot's own migration fact (`lastMigrationCreatedAt`, `appliedMigrationCount`) and `skippedEntries`.
 The manifest's `kind` says what the archive carries: `"full"` is the whole install the Create button downloads; `"db-only"` — the snapshot alone — is what the automatic startup backup wrote before OF-4.
-Since OF-4 (the owner's decision of 2026-12-13, automatic copies learn to carry the file-based content) the automatic startup backup's kind is `"db-and-files"` — the snapshot plus every file of the file-only content roots (`merge-file-plan.ts`'s `MERGE_FILE_ROOTS`: the user themes and the file-backed skill libraries), still without media and traces.
-The manifest parser enforces each partial kind's own scope (`backup-manifest-parse.ts`): a `db-only` archive carries the snapshot alone, a `db-and-files` archive carries the snapshot plus files under the roots — an archive claiming a kind while carrying entries outside it is refused as a manifest that lies about its own shape.
+New automatic startup copies declare `db-files-and-avatars`: the database, the file-only content roots (themes and skills), and the thumbnail and original avatar of each character and persona.
+The manifest parser enforces each partial kind's scope: `db-only` carries the snapshot alone, `db-and-files` carries the snapshot and file-only roots, and only the new kind may carry portrait paths.
+The validator checks portrait ownership against the archive's database, including references to legacy flat assets.
 
 Everything under the data dir is included by default except `DATA_DIR_EXCLUSIONS` — the one list, in `backup-inventory.ts`; `isExcludedDataDirPath` is the single matcher and folds letter case where the filesystem does:
 - `vibe-tavern.db` and its `-wal` / `-shm` sidecars — the snapshot replaces them.
@@ -1005,7 +1006,9 @@ The log's own read never refuses the restore either (OF-1): it is bounded (`LEGA
 ### Automatic backups
 
 `runAutomaticBackup` (`auto-backup-service.ts`) runs by itself at every server start, after "Application ready", through `scheduleAutomaticStartupBackup` (`services/api/src/server/startup-maintenance.ts`) — fire-and-forget, and only after the trace-storage conversion has finished.
-When the newest automatic backup is older than 24 hours it writes `<dataDir>/backups/auto-<timestamp>.vtbackup`: since OF-4 the kind is `db-and-files` — the snapshot with API keys **included** (the file sits on the same disk as the database that already holds them) and traces excluded, plus every file of the file-only content roots (the user themes and the file-backed skill libraries), walked with the one exclusion-aware walker scoped to those roots — an automatic copy is a whole install without media and traces (the owner's decision of 2026-12-13).
+When the newest automatic backup is older than 24 hours it writes `<dataDir>/backups/auto-<timestamp>.vtbackup`, with API keys included and traces excluded.
+The scoped walker carries themes and skills; portrait collection probes exact filenames and referenced legacy assets without walking galleries.
+Archive portrait folders are keyed by stable owner ID rather than by a character's mutable display-folder name.
 Restoring such a copy swaps the database and the roots' content, and a local file inside the roots the copy does not carry moves aside, never deleted; archives written before OF-4 carry the `db-only` kind and restore as they always did, the database alone.
 Then count-based retention runs, oldest first, down to the keep count; the settings are `ui_settings.auto_backups_enabled` (default on) and `ui_settings.auto_backup_keep_count` (default 5).
 Three rules hold because this code runs unattended against the user's real data: the live database is opened read-only at most; the archive is written under a `.tmp-auto-` name and renamed only when complete, and retention runs only after that — a failed write never costs a backup; and the only files retention ever deletes are files directly in `backups/` whose whole name matches this module's own `auto-…` pattern.
@@ -1077,7 +1080,9 @@ With no marker it is a no-op.
   While the damaged file still stands under its own name, every sweep, retention and the prior-install removal treat the restore as live and spare its material; under the set-aside name no lister, sweep or retention rule matches it, and it stays there for inspection.
 - `gateMarker` (`services/api/src/server/pending-restore-marker-gate.ts`) checks every marker field that is about to become a path before anything moves — the file is server-written, but its consumers trust nothing.
 - Every item is swapped by rename, never a copy: the current content moves aside into `<dataDir>/backups/replaced-<timestamp>/` first (`services/api/src/server/pending-restore-swap-item.ts`), then the staged item moves into place.
-- A replace also moves aside every local file the archive does not carry — moved, never deleted; the marker's kind scopes the walk: a `db-and-files` archive (the automatic copy) sweeps only the file roots' own extras, so media and every file outside the roots stay exactly as they are, and a `db-only` archive swaps the database alone; excluded paths are never touched.
+- A replace also moves aside local files within its declared scope that the archive does not carry, never deleting them.
+  A `db-only` archive swaps only the database; a `db-and-files` copy adds the file-only roots; a `db-files-and-avatars` copy also applies journaled portrait-file moves, matched to the current folder by owner ID.
+  Partial portrait moves never replace a whole character or persona directory and leave galleries and other media in place.
 - A merge swaps the merged database and applies its media operations (`services/api/src/server/pending-merge-media.ts`): the character folders, persona folders and flat `assets/` files of the entities that arrived, a re-identified character's folder landing under its new name with its identity file (`.vt-storage-id`) already rewritten in the staged tree.
   A merge never moves aside the files it did not bring — it touches only its own items.
 - The database's `-wal`/`-shm` sidecars travel with the database file, and a stale sidecar left by a crashed pass is moved aside before the new database lands.
@@ -1123,7 +1128,8 @@ The user makes ONE conflict choice, and it applies to every conflict per root en
 
 `recovery-staging.ts` serves two stagings of an archive already on disk: `stageHealthyArchiveRestore` is the Data section's archive list on a healthy server, and `stageRecoveryRestore` is the recovery screen's emergency staging.
 `listRestorableArchives` lists every `.vtbackup` file directly in `backups/`, newest first by the moment each was taken (`archivedAt` — the stamp in the file name when it carries one, else the file's modification time).
-Since OF-7 every row also carries `manifestKind` — what THAT archive's own manifest says it carries, read from the archive's central directory without extracting it (`readArchiveManifestJson` in `server/archive-extract.ts`, the ONE zip reader) and put through the ONE manifest parse, so an automatic copy's row says what that copy carries: `db-and-files` for one written since OF-4, `db-only` for one written before it.
+Since OF-7 every row also carries `manifestKind` — the copy's declared scope, read from the archive's central directory without extracting it and validated through the shared manifest parser.
+The list distinguishes `db-files-and-avatars` from earlier `db-and-files` and `db-only` automatic archives.
 A manifest that cannot be read or cannot be trusted (an absent one — a legacy or foreign archive —, a malformed archive, a manifest the parse refuses) answers `null`: the row stays listed, and the interface falls back to the sentence that says the content is checked when the copy is chosen.
 `stageRecoveryRestore` hard-links the chosen one into the validator's layout, validates it in full, and writes the marker last with `origin: "recovery"` and `restorePoint: null`.
 On a healthy server the same path makes a fresh, verified restore point first (RV-4): a restore from the list is an ordinary restore, only picked from a file already on disk, and its rollback has the same fallback.

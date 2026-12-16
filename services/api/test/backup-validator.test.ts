@@ -504,7 +504,7 @@ describe("the db-and-files manifest kind (the automatic backup's)", () => {
 		expectSeededCounts(result.preview.entityCounts);
 		// The automatic copy's kind since OF-4 — this fixture seeds no theme
 		// or skill files, so the archive still carries the DB alone.
-		expect(result.manifest?.kind).toBe("db-and-files");
+		expect(result.manifest?.kind).toBe("db-files-and-avatars");
 	});
 
 	it("accepts a db-and-files manifest whose entries all sit under the file roots", async () => {

@@ -32,7 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
+import { createDb, createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { extractArchive } from "../src/server/archive-extract.js";
 import { runAutomaticBackup, type AutoBackupOutcome } from "../src/domain/backup/auto-backup-service.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
@@ -41,6 +41,9 @@ import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 import type { BackupManifest } from "../src/domain/backup/backup-manifest.js";
+import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { stageHealthyArchiveRestore } from "../src/domain/backup/recovery-staging.js";
+import { parseManifest } from "../src/domain/backup/backup-manifest-parse.js";
 
 const NOW = new Date("2026-12-13T12:00:00.000Z");
 const VT_VERSION = "1.5.2-test";
@@ -130,13 +133,24 @@ const ROOT_TEMP_SEEDS: Readonly<Record<string, string>> = {
 /** Files OUTSIDE the roots (media and other data files) — never packed. */
 const NON_ROOT_SEEDS: Readonly<Record<string, string>> = {
 	"characters/mira.json": '{"name":"Mira"}',
+	"characters/old-display/gallery/shot.png": "gallery stays local",
+	"assets/unreferenced.png": "unreferenced image",
 	"assets/pic.txt": "flat asset bytes\n",
 	"local-only.txt": "an unrelated top-level data file\n",
 };
 
+const PORTRAIT_SEEDS: Readonly<Record<string, string>> = {
+	"characters/portrait-char/avatar.png": "character thumbnail",
+	"characters/portrait-char/avatar-full.webp": "character original",
+	"personas/portrait-persona/avatar.jpg": "persona thumbnail",
+	"personas/portrait-persona/avatar-full.gif": "persona original",
+	"assets/legacy-character.png": "legacy character bytes",
+	"assets/legacy-persona.webp": "legacy persona bytes",
+};
+
 /** The sorted packed-entry set a seeded install's automatic copy carries:
  *  the DB snapshot plus every seeded root file — nothing else. */
-const EXPECTED_PACKED_ENTRIES = [...Object.keys(ROOT_FILE_SEEDS), "vibe-tavern.db"].sort();
+const EXPECTED_PACKED_ENTRIES = [...Object.keys(ROOT_FILE_SEEDS), ...Object.keys(PORTRAIT_SEEDS), "vibe-tavern.db"].sort();
 
 async function writeSeedFiles(dataDir: string, seeds: Readonly<Record<string, string>>): Promise<void> {
 	for (const [relativePath, body] of Object.entries(seeds)) {
@@ -162,11 +176,11 @@ interface InstallFixture {
  *  trace-sized trace row (the traces-excluded pin). The store client is
  *  CLOSED at fixture build — the journal facts are captured first — so no
  *  handle exists near the archive writes or the hook's renames. */
-async function makeInstall(tag: "A" | "B", apiKey: string): Promise<InstallFixture> {
+async function makeInstall(tag: "A" | "B", apiKey: string, dbRelativePath = "vibe-tavern.db"): Promise<InstallFixture> {
 	const dataRoot = await mkdtemp(join(tmpdir(), `vt-auto-backup-files-${tag.toLowerCase()}-`));
 	const dataDir = join(dataRoot, "data");
-	const dbPath = join(dataDir, "vibe-tavern.db");
-	await mkdir(dataDir, { recursive: true });
+	const dbPath = join(dataDir, dbRelativePath);
+	await mkdir(dirname(dbPath), { recursive: true });
 	const stores: StoreContainer = await createStoreContainer(dbPath, dataDir);
 	stores.db.$client.exec("PRAGMA journal_mode = DELETE");
 	await stores.providers.create({
@@ -177,6 +191,16 @@ async function makeInstall(tag: "A" | "B", apiKey: string): Promise<InstallFixtu
 	});
 	await stores.uiSettings.ensureDefaults();
 	await writeSeedFiles(dataDir, { ...ROOT_FILE_SEEDS, ...ROOT_TEMP_SEEDS, ...NON_ROOT_SEEDS });
+	if (tag === "A") {
+		stores.db.$client.run("INSERT INTO characters (id, name, created_at, updated_at, avatar_ext, avatar_full_ext, avatar_asset_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			["portrait-char", "Old Display", NOW.toISOString(), NOW.toISOString(), "png", "webp", "legacy-character"]);
+		stores.db.$client.run("INSERT INTO personas (id, name, created_at, updated_at, avatar_ext, avatar_full_ext, avatar_full_asset_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			["portrait-persona", "Persona", NOW.toISOString(), NOW.toISOString(), "jpg", "gif", "legacy-persona"]);
+		await writeSeedFiles(dataDir, {
+			...Object.fromEntries(Object.entries(PORTRAIT_SEEDS).map(([path, bytes]) => [path.replace("characters/portrait-char/", "characters/old-display/"), bytes])),
+			"characters/old-display/.vt-storage-id": "portrait-char\n",
+		});
+	}
 	const journalRows = stores.db.$client.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid").all() as { created_at: number }[];
 	const journalFacts: RunningMigrationJournal = {
 		lastCreatedAt: Number(journalRows.at(-1)?.created_at ?? 0),
@@ -248,13 +272,19 @@ describe("the automatic copy's packed content", () => {
 		await extractArchive(zipPath, extractDir);
 		const manifest = JSON.parse(await readFile(join(extractDir, "manifest.json"), "utf-8")) as BackupManifest;
 		// The new kind — the automatic copy is DB + the file-only content roots.
-		expect(manifest.kind).toBe("db-and-files");
+		expect(manifest.kind).toBe("db-files-and-avatars");
 		// The automatic posture is unchanged: keys stay, traces are excluded.
 		expect(manifest.secretsIncluded).toBe(true);
 		expect(manifest.tracesIncluded).toBe(false);
 		expect(manifest.vtVersion).toBe(VT_VERSION);
 		// The manifest lists every entry except itself — exactly the packed set.
 		expect(manifest.entries.map((e) => e.path).sort()).toEqual(EXPECTED_PACKED_ENTRIES);
+		const avatar = manifest.entries.find((entry) => entry.path === "characters/portrait-char/avatar.png");
+		if (avatar === undefined) throw new Error("Missing packed avatar");
+		for (const path of ["characters/portrait-char/gallery/avatar.png", "personas/portrait-persona/attachment.png", "assets/folder/avatar.png"]) {
+			expect(() => parseManifest({ ...manifest, entries: [{ ...avatar, path }] })).toThrow("not a backup manifest");
+		}
+		expect(() => parseManifest({ ...manifest, kind: "db-and-files" })).toThrow("not a backup manifest");
 
 		// Every packed root file's bytes match the seed, with the manifest's
 		// own size and checksum agreeing (the validator reads these back).
@@ -262,7 +292,7 @@ describe("the automatic copy's packed content", () => {
 			const bytes = await readFile(join(extractDir, ...entry.path.split("/")));
 			expect(entry.size).toBe(bytes.byteLength);
 			expect(entry.sha256).toBe(sha256Hex(bytes));
-			const seed = ROOT_FILE_SEEDS[entry.path];
+			const seed = ROOT_FILE_SEEDS[entry.path] ?? PORTRAIT_SEEDS[entry.path];
 			if (seed !== undefined) expect(bytes.toString("utf-8")).toBe(seed);
 		}
 		// The nested skill structure rides the folder.
@@ -300,11 +330,89 @@ describe("the automatic copy's packed content", () => {
 });
 
 describe("restoring the automatic copy", () => {
-	it("brings the themes and every skill root back with the database; the roots' own extras move aside, never deleted; nothing outside the roots moves", async () => {
+	it("restores a deleted character from the archive list without reusing an unrelated folder", async () => {
 		const source = await makeInstall("A", API_KEY);
-		const target = await makeInstall("B", "sk-vt-auto-backup-files-KEY-B");
+		const target = await makeInstall("B", API_KEY);
+		const archive = expectStatus(await runAuto(source), "written");
+		const archiveName = autoName(NOW);
+		await mkdir(target.backupsDir, { recursive: true });
+		await Bun.write(join(target.backupsDir, archiveName), Bun.file(archive.archivePath));
+		await writeSeedFiles(target.dataDir, { "characters/portrait-char/.vt-storage-id": "unrelated\n", "characters/portrait-char/avatar.png": "local" });
+		await stageHealthyArchiveRestore({ archiveName, dataDir: target.dataDir, dbPath: target.dbPath, vtVersion: VT_VERSION, log: () => {},
+			readRunningMigrationJournal: target.readRunningMigrationJournal, readApplicationMigrationJournal: target.readRunningMigrationJournal });
+		releaseClosedDbHandles();
+		expect((await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => NOW })).status).toBe("applied");
+		const stores = await createStoreContainer(target.dbPath, target.dataDir);
+		try {
+			const dir = await stores.characterDirectory.resolve("portrait-char");
+			expect(dir).not.toBe("portrait-char");
+			expect(await Bun.file(join(target.dataDir, "characters", dir ?? "missing", "avatar-full.webp")).text()).toBe("character original");
+			expect(await Bun.file(join(target.dataDir, "characters", "portrait-char", "avatar.png")).text()).toBe("local");
+		} finally {
+			stores.db.$client.close();
+		}
+	});
+	it("keeps divergent card text as switchable versions on the same character across repeated merges", async () => {
+		const source = await makeInstall("A", API_KEY);
+		const target = await makeInstall("A", API_KEY);
+		const id = "portrait-char";
+		const sourceStore = await createStoreContainer(source.dbPath, source.dataDir);
+		await sourceStore.versions.createVersion(id, "Earlier backup edit");
+		await sourceStore.characters.update(id, { description: "Earlier text" });
+		await sourceStore.versions.createVersion(id, "Backup active");
+		await sourceStore.characters.update(id, { description: "Backup text" });
+		sourceStore.db.$client.close();
+		const targetStore = await createStoreContainer(target.dbPath, target.dataDir);
+		await targetStore.characters.update(id, { description: "Current text" });
+		targetStore.db.$client.close();
+		// The partial archive cannot prove equality of a gallery it does not carry.
+		await Bun.file(join(target.dataDir, "characters", "old-display", "gallery", "shot.png")).delete();
+		const automatic = expectStatus(await runAuto(source), "written");
+		for (let run = 0; run < 2; run += 1) {
+			const uploadId = randomUUID();
+			await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
+			await Bun.write(stagedUploadArchivePath(target.dataDir, uploadId), Bun.file(automatic.archivePath));
+			await stageMergeRestore({ uploadId, dataDir: target.dataDir, dbPath: target.dbPath, conflictPolicy: "keep-both", vtVersion: VT_VERSION,
+				readRunningMigrationJournal: target.readRunningMigrationJournal,
+				resolveCharacterDirectory: async () => "old-display", listCharacterDirectories: async () => ["old-display"],
+				now: () => new Date(NOW.getTime() + run * 1000), log: () => {} });
+			releaseClosedDbHandles();
+			expect((await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => new Date(NOW.getTime() + run * 1000) })).status).toBe("applied");
+			__resetRestoreHoldForTests();
+		}
+		const merged = await createStoreContainer(target.dbPath, target.dataDir);
+		try {
+			expect(await merged.characters.listAll()).toHaveLength(1);
+			const versions = await merged.versions.listVersions(id);
+			expect(versions).toHaveLength(4);
+			const base = versions.find((version) => version.isActive);
+			const backup = versions.find((version) => version.title === "Backup active");
+			if (!base || !backup) throw new Error("Missing version");
+			expect((await merged.characters.getById(id))?.description).toBe("Current text");
+			await merged.versions.setActive(id, backup.id);
+			expect((await merged.characters.getById(id))?.description).toBe("Backup text");
+			await merged.versions.setActive(id, base.id);
+			expect((await merged.characters.getById(id))?.description).toBe("Current text");
+		} finally {
+			merged.db.$client.close();
+		}
+	});
 
-		const auto = expectStatus(await runAuto(source), "written");
+	it("brings the themes and every skill root back with the database; the roots' own extras move aside, never deleted; nothing outside the roots moves", async () => {
+		const customDb = join("themes", "testing.sqlite");
+		const source = await makeInstall("A", "key-before-wal-write", customDb);
+		const target = await makeInstall("B", "sk-vt-auto-backup-files-KEY-B", customDb);
+
+		const live = await createDb(source.dbPath);
+		const auto = await (async () => {
+			try {
+				live.$client.exec("UPDATE provider_profiles SET api_key = ?", [API_KEY]);
+				for (const suffix of ["-wal", "-shm"]) expect(await exists(source.dbPath + suffix)).toBe(true);
+				return expectStatus(await runAuto(source), "written");
+			} finally {
+				live.$client.close();
+			}
+		})();
 
 		// The target's own state before the restore: a conflicting theme (same
 		// id, different bytes), a conflicting skill file, a local theme the
@@ -319,6 +427,11 @@ describe("restoring the automatic copy", () => {
 			"themes/local-theme.css": TARGET_LOCAL_THEME,
 			"coauthor/skills/alpha/SKILL.md": TARGET_CONFLICT_SKILL,
 			"coauthor/skills/local-skill/SKILL.md": TARGET_LOCAL_SKILL,
+			"characters/renamed/.vt-storage-id": "portrait-char\n",
+			"characters/renamed/avatar.jpg": "stale extension",
+			"characters/renamed/gallery/current.webp": "live gallery",
+			"characters/portrait-char/.vt-storage-id": "other-character\n",
+			"characters/portrait-char/avatar.png": "unrelated avatar",
 		});
 
 		// The real staging path the archives list uses, over the staged upload
@@ -336,11 +449,14 @@ describe("restoring the automatic copy", () => {
 			log: () => {},
 		});
 		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf-8")) as { kind?: string };
-		expect(marker.kind).toBe("db-and-files");
+		expect(marker.kind).toBe("db-files-and-avatars");
 
 		releaseClosedDbHandles();
 		const outcome = await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => NOW });
 		expect(outcome.status).toBe("applied");
+		expect(readZipCentralDirectory(await readFile(auto.archivePath)).map((entry) => entry.name).sort()).toEqual(
+			["manifest.json", ...EXPECTED_PACKED_ENTRIES].sort(),
+		);
 		const result = JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf-8")) as PendingRestoreResult;
 		expect(result.status).toBe("applied");
 		expect(result.movedAsideDir).toBeTruthy();
@@ -354,6 +470,13 @@ describe("restoring the automatic copy", () => {
 		// The conflicting root files: the copy's bytes are live, the target's
 		// prior bytes recoverable in the replaced folder.
 		const asideRoot = join(target.backupsDir, result.movedAsideDir ?? "");
+		for (const [path, bytes] of Object.entries(PORTRAIT_SEEDS)) {
+			const targetPath = path.replace("characters/portrait-char/", "characters/renamed/");
+			expect(await readFile(join(target.dataDir, targetPath), "utf8")).toBe(bytes);
+		}
+		expect(await readFile(join(asideRoot, "characters", "renamed", "avatar.jpg"), "utf8")).toBe("stale extension");
+		expect(await readFile(join(target.dataDir, "characters", "renamed", "gallery", "current.webp"), "utf8")).toBe("live gallery");
+		expect(await readFile(join(target.dataDir, "characters", "portrait-char", "avatar.png"), "utf8")).toBe("unrelated avatar");
 		expect(await readFile(join(asideRoot, "themes", "dark-sea.css"), "utf-8")).toBe(TARGET_CONFLICT_THEME);
 		expect(await readFile(join(asideRoot, "coauthor", "skills", "alpha", "SKILL.md"), "utf-8")).toBe(TARGET_CONFLICT_SKILL);
 

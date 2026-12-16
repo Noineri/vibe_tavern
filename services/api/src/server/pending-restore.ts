@@ -144,6 +144,8 @@ import { dirname, join, resolve } from "node:path";
 import { renameWithRetry } from "@vibe-tavern/db";
 import { SNAPSHOT_ARCHIVE_NAME, walkDataDir, walkDataDirRoots } from "../domain/backup/backup-service.js";
 import { MERGE_FILE_ROOT_PATHS } from "../domain/backup/merge-file-plan.js";
+import { PORTRAIT_BACKUP_KIND } from "../domain/backup/backup-portraits.js";
+import { assertPortraitSwapPaths } from "./pending-restore-portraits.js";
 import { walkFiles } from "../domain/backup/backup-validator.js";
 import { exists, isFile, swapItem } from "./pending-restore-swap-item.js";
 import {
@@ -369,6 +371,13 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		});
 	}
 	const facts: MarkerFacts = { ...gated.facts, stagedItems };
+	if (facts.marker.kind === PORTRAIT_BACKUP_KIND) {
+		try {
+			await assertPortraitSwapPaths(dataDir, dbPath, facts);
+		} catch (error) {
+			return await recordRefusal(input, dataDir, now, facts.marker, { reason: "unsafe_marker_path", detail: messageOf(error), removeMarker: !facts.swapStarted });
+		}
+	}
 
 	// ── 4. The replaced folder and the staged list: named on the marker
 	// before the first move, so a crash mid-swap resumes into the same folder
@@ -465,16 +474,17 @@ async function applyChecked(input: ApplyPendingRestoreInput): Promise<PendingRes
 		// `VIBE_TAVERN_DB_PATH` seam can put the live database INSIDE the data
 		// dir under another name, and the freshly swapped database sits exactly
 		// there after its item moved into place.
-		if (facts.marker.mode !== "merge") {
+		if (facts.marker.mode !== "merge" || facts.marker.kind === PORTRAIT_BACKUP_KIND) {
 			const markerKind = facts.marker.kind ?? "full";
 			const walked =
-				markerKind === "db-only"
+				markerKind === "db-only" || facts.marker.mode === "merge"
 					? null
-					: markerKind === "db-and-files"
+					: markerKind === "db-and-files" || markerKind === PORTRAIT_BACKUP_KIND
 						? await walkDataDirRoots(dataDir, MERGE_FILE_ROOT_PATHS, dbPath)
 						: await walkDataDir(dataDir, dbPath);
 			const incoming = new Set(stagedItems);
-			const extras = (walked?.files ?? []).filter((path) => !incoming.has(path)).sort();
+			for (const op of facts.mediaOps) incoming.add(`${op.folder}/${op.toName}`);
+			const extras = [...new Set([...(walked?.files ?? []), ...(facts.marker.portraitExtras ?? [])])].filter((path) => !incoming.has(path)).sort();
 			for (const extra of extras) {
 				const extraEntry = journalStateOf(facts.journal, extra);
 				if (extraEntry?.kind === "moved-aside") continue; // old-marker state: already aside

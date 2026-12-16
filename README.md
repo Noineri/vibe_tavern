@@ -332,10 +332,19 @@ What never travels: this device's provider logins and its mobile access token, t
 - **Replace** — the install returns to the state of the backup; what you did after it is not deleted, it moves into the `backups` folder inside the data folder.
   **Settings → Data** shows how much space those earlier installs take and lets you remove the ones you no longer need.
 - **Merge** — everything that exists only in the backup is added, identical items stay as they are, and for the items that exist on both sides and differ you make one choice for all: keep the current one, take the backup's, or keep both.
+  **Keep both** imports compatible card edits as inactive versions of the same character, leaving the current version active; differences outside the versioned fields may still require a separate character.
+  **Keep both** can import each divergent continuation as a new branch at the last verified common message on its own branch, whether it is the main history or an existing fork.
+  The current branch stays active, matching ancestors and siblings are not copied again, and incoming descendants follow their imported parent.
+  Re-importing an archive does not add another copy of an already imported continuation just because a different branch changed.
+  Changing the selected preset or persona, or changing automatic summary settings, does not make a second chat; the current choices stay active.
+  Missing swipes on a verified shared assistant message are appended without changing its current answer or the order of its existing swipes.
+  When later turns diverge after different responses, each continuation keeps the response it followed.
+  If the shared tree cannot be verified or settings or other data cannot safely be combined, **Keep both** keeps separate chats instead.
 
 A restore is prepared while the app runs and applied at the next start, so the app closes by itself once you confirm it.
-The app also saves a copy of the database with your themes and skills on its own — once a day at start, with API keys and without pictures and prompt traces — and keeps the last few; that list, the amount of space the install takes, and a cleanup for prompt traces are all on the same **Settings → Data** page.
-Restoring such a copy brings back the database, the themes and the skills of that day; the pictures stay as they are.
+The app also saves a copy of the database, themes, skills, and character and persona avatars (thumbnails and originals) once a day at startup and keeps the last few.
+These copies include API keys, but not other media or prompt traces.
+Restoring one leaves other media in place; automatic copies from older versions restore only what their archive label lists.
 Nothing is cleaned up automatically.
 If a start has to be refused — a restore could not be completed or undone — Vibe Tavern opens a recovery screen instead, which offers the backups already in the `backups` folder.
 When the restore's note is damaged and Vibe Tavern cannot tell whether the replacement of the data began, the same screen also offers to start anyway — after a confirmation — and the Data section then asks you to check your data.

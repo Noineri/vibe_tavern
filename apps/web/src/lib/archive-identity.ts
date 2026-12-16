@@ -15,7 +15,7 @@ export interface ArchiveRowFacts {
   /** What the row's own manifest says it carries, as the wire read it from
    *  the archive (`RestorableArchive["manifestKind"]`, OF-7); null when the
    *  manifest could not be read or could not be trusted. */
-  readonly manifestKind: "full" | "db-only" | "db-and-files" | null;
+  readonly manifestKind: "full" | "db-only" | "db-and-files" | "db-files-and-avatars" | null;
 }
 
 /** Static literals only — never a dynamic key (i18n extraction). */
@@ -27,6 +27,7 @@ export const ARCHIVE_IDENTITY_KEYS = {
 export const ARCHIVE_CONTENT_KEYS = {
   full: "recovery_backup_full",
   dbAndFiles: "recovery_backup_db_and_files",
+  dbFilesAndAvatars: "recovery_backup_db_files_and_avatars",
   dbOnly: "recovery_backup_db_only",
   unknown: "recovery_backup_unknown_content",
 } as const;
@@ -62,6 +63,7 @@ export function archiveIdentity(archive: ArchiveRowFacts, restorePointName: stri
     // auto-named file (a renamed full backup) renders the everything
     // sentence.
     if (archive.manifestKind === "db-and-files") return { identityKey: null, contentKey: "dbAndFiles" };
+    if (archive.manifestKind === "db-files-and-avatars") return { identityKey: null, contentKey: "dbFilesAndAvatars" };
     if (archive.manifestKind === "db-only") return { identityKey: null, contentKey: "dbOnly" };
     if (archive.manifestKind === "full") return { identityKey: null, contentKey: "full" };
     return { identityKey: null, contentKey: "unknown" };

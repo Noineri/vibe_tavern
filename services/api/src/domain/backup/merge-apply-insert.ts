@@ -13,6 +13,7 @@ import {
 	identityColumns,
 	keyPredicate,
 	ownedAttribution,
+	restrictOwnedRows,
 	rewriteForColumn,
 	type DeclaredSite,
 	type MergeKeyValue,
@@ -54,9 +55,11 @@ export function insertEntityFamily(
 	jsonLookup: JsonIdLookup,
 	jsonSkips: Record<string, number>,
 	keyValues: readonly MergeKeyValue[],
+	retainRoot = false,
+	swipeIndices?: ReadonlyMap<string, number>,
 ): ReadonlyMap<string, number> {
 	const skippedByTable = new Map<string, number>();
-	const family = [work.rule.root, ...work.rule.owns];
+	const family = retainRoot ? work.rule.owns : [work.rule.root, ...work.rule.owns];
 	// Parents first so a plain read of the statement order tells the story;
 	// deferred FKs make the order irrelevant to correctness.
 	for (const table of family) {
@@ -66,8 +69,13 @@ export function insertEntityFamily(
 		const jsonSites = jsonSitesByTable.get(table) ?? [];
 		const filter = table === work.rule.root
 			? { sql: keyPredicate(work.keyColumns, "meS"), params: [...keyValues] }
-			: ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS");
+			: restrictOwnedRows(ownedAttribution(BACKUP_SCHEMA, table, work.rule, byTable, work.keyColumns, keyValues, "meS"), "meS", work.ownedRowIds?.get(table));
+		const swipeParams: string[] = [];
 		const expressions = tableFacts.columns.map((column) => {
+			if (table === "message_variants" && swipeIndices?.size && (column === "variant_index" || column === "is_selected")) {
+				swipeParams.push(JSON.stringify(Object.fromEntries(swipeIndices)));
+				return `COALESCE((SELECT ${column === "is_selected" ? "0" : "value"} FROM json_each(?) WHERE key = meS.id), meS.${q(column)})`;
+			}
 			const referenced = rewriteForColumn(column, tableFacts, work.keyColumns, sitesByTable);
 			const base = referenced ?? `meS.${q(column)}`;
 			// The provenance rule WRAPS the base (it never replaces a reference
@@ -94,12 +102,12 @@ export function insertEntityFamily(
 			// tuple count IS the change count).
 			const identityRows =
 				jsonSites.length > 0
-					? (db.query(`${sql} RETURNING ${identity.map(q).join(", ")}`).all(...filter.params) as Record<string, unknown>[])
+					? (db.query(`${sql} RETURNING ${identity.map(q).join(", ")}`).all(...swipeParams, ...filter.params) as Record<string, unknown>[])
 					: [];
 			const changes =
 				jsonSites.length > 0
 					? identityRows.length
-					: db.query(sql).run(...filter.params).changes;
+					: db.query(sql).run(...swipeParams, ...filter.params).changes;
 			const skipped = arrivingCount - changes;
 			if (skipped > 0) skippedByTable.set(table, skipped);
 			if (jsonSites.length > 0 && identityRows.length > 0) {

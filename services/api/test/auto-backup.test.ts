@@ -302,7 +302,7 @@ describe("runAutomaticBackup — the unit contract (BR-3b)", () => {
 		const manifest = JSON.parse(await readFile(join(extractDir, "manifest.json"), "utf-8")) as BackupManifest;
 		// The automatic copy's kind since OF-4 (DB + the file roots; this
 		// fixture seeds no theme or skill files, so the archive carries none).
-		expect(manifest.kind).toBe("db-and-files");
+		expect(manifest.kind).toBe("db-files-and-avatars");
 		// The automatic backup's fixed posture: keys stay (same disk as the DB
 		// that already holds them), traces are excluded.
 		expect(manifest.secretsIncluded).toBe(true);

@@ -74,6 +74,7 @@ export function arrivalsFor(policy: MergeConflictPolicy): readonly ("new" | "con
  *  plan (Phase A2) turned into an arrival — see merge-apply-dependents.ts. */
 export interface RootWork {
 	readonly rule: RootEntityRule;
+	readonly ownedRowIds?: ReadonlyMap<string, readonly string[]>;
 	readonly keyColumns: readonly string[];
 	readonly arrivals: readonly { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[];
 }
@@ -97,6 +98,13 @@ export function keyPredicate(keyColumns: readonly string[], correlation: string)
 export interface AttributedFilter {
 	readonly sql: string;
 	readonly params: readonly MergeKeyValue[];
+}
+
+/** Branch imports select only arriving rows; retained owners keep their original IDs. */
+export function restrictOwnedRows(filter: AttributedFilter, correlation: string, ids: readonly string[] | undefined): AttributedFilter {
+	if (ids === undefined) return filter;
+	if (ids.length === 0) return { sql: "0", params: [] };
+	return { sql: `(${filter.sql}) AND ${q(correlation)}.id IN (SELECT value FROM json_each(?))`, params: [...filter.params, JSON.stringify(ids)] };
 }
 
 /**

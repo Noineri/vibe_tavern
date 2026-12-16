@@ -583,17 +583,17 @@ describe("the archives already in backups/", () => {
 	});
 
 	it("stages one archive; a refusal carries its facts", async () => {
-		globalThis.fetch = mockFetch(async (input, init) => {
-			record(String(input), init?.method ?? "GET", init?.body);
-			return jsonOk({ restartRequired: true, name: "auto-1.vtbackup", kind: "db-only", createdAt: null });
-		});
-		const staged = await backupApi.restoreBackupArchive("auto-1.vtbackup");
-		// The staged facts are the ONE declared wire shape (RecoveryRestoreResponse).
-		expect(staged).toEqual({
-			kind: "staged",
-			staged: { restartRequired: true, name: "auto-1.vtbackup", kind: "db-only", createdAt: null },
-		});
-		expect(calls[0]?.body).toBe(JSON.stringify({ name: "auto-1.vtbackup" }));
+		for (const kind of ["full", "db-only", "db-and-files", undefined] as const) {
+			const answer = { restartRequired: true, name: "auto-1.vtbackup", kind, createdAt: null } as const;
+			globalThis.fetch = mockFetch(async (input, init) => {
+				record(String(input), init?.method ?? "GET", init?.body);
+				return jsonOk(answer);
+			});
+			const staged = await backupApi.restoreBackupArchive(answer.name);
+			// The staged facts are the ONE declared wire shape (RecoveryRestoreResponse).
+			expect(staged).toEqual({ kind: "staged", staged: { ...answer, kind: kind ?? "full" } });
+			expect(calls.at(-1)?.body).toBe(JSON.stringify({ name: answer.name }));
+		}
 
 		globalThis.fetch = mockFetch(async () => Response.json({ error: { kind: "Forbidden", message: "local" } }, { status: 403 }));
 		const refused = await backupApi.restoreBackupArchive("auto-1.vtbackup");

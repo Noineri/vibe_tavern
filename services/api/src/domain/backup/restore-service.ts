@@ -134,6 +134,7 @@ import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js"
 import type { MergeAccounting } from "./merge-accounting.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import type { BackupManifestKind } from "./backup-manifest.js";
+import { planPortraitReplace } from "./portrait-restore-plan.js";
 import { DomainError, conflict, internal, validation } from "../../shared/errors.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -205,7 +206,9 @@ export type MarkerMergeConflictPolicy = "keep-current" | "take-backup" | "keep-b
  * directory-or-file segments (never paths) — the gate validates each.
  */
 export interface PendingMergeMediaOp {
-	readonly kind: "entity-folder" | "asset-file";
+	readonly kind: "entity-folder" | "asset-file" | "portrait-file";
+	/** The intended character identity for a partial portrait move. */
+	readonly ownerId?: string;
 	readonly folder: "characters" | "personas" | "assets";
 	/** The staged folder/file name inside the extraction's scope root. */
 	readonly fromName: string;
@@ -296,6 +299,8 @@ export interface PendingRestoreMarker {
 	 *  touches only its own items); this list and `fileOps` ARE its items
 	 *  beyond the DB. */
 	readonly mediaOps?: readonly PendingMergeMediaOp[];
+	/** Stale portrait files to move aside, never whole entity folders. */
+	readonly portraitExtras?: readonly string[];
 	/** Merge only (RV-10): the file-only content operations the hook applies
 	 *  after the merged database and the media ops — the user themes and
 	 *  file-backed skills the engine's file plan chose under the ONE
@@ -628,6 +633,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	reportStagingStep(RESTORE_PROGRESS_STEPS.marker);
 	const nonce = crypto.randomUUID();
 	const marker: PendingRestoreMarker = {
+		...await planPortraitReplace(validated, dataDir, dbPath),
 		markerVersion: 1,
 		mode: input.mode,
 		// The db-only contract travels with the marker: the startup hook swaps

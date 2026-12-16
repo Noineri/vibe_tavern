@@ -23,7 +23,9 @@
 
 import { join, resolve, sep } from "node:path";
 import { parseMergeAccounting, type MergeAccounting } from "../domain/backup/merge-accounting.js";
-import { isSafeRelativeEntryPath } from "../domain/backup/backup-validator.js";
+import { entryInsideKindScope, isSafeRelativeEntryPath, isSafeRelativeEntrySegment } from "../domain/backup/backup-manifest-parse.js";
+import { isPortraitEntry, PORTRAIT_BACKUP_KIND } from "../domain/backup/backup-portraits.js";
+import { CHARACTER_IDENTITY_FILE } from "@vibe-tavern/db";
 import { backupTimestamp } from "../domain/backup/auto-backup-service.js";
 import { mergeFileRootKind } from "../domain/backup/merge-file-plan.js";
 import {
@@ -90,15 +92,9 @@ function safeDataDirPath(dataDir: string, relativePath: string): string | null {
  * the separator: a traversal, backslash, NUL, drive-qualified or empty
  * spelling is a crafted marker.
  */
-function isSafeRelativeEntrySegment(segment: string): boolean {
-	return (
-		segment.length > 0 &&
-		!segment.includes("/") &&
-		!segment.includes("\\") &&
-		segment !== "." &&
-		segment !== ".." &&
-		isSafeRelativeEntryPath(segment)
-	);
+function portraitOpPath(folder: string, name: string): boolean {
+	return name.split("/").length === 2 && name.split("/").every(isSafeRelativeEntrySegment) &&
+		(isPortraitEntry(`${folder}/${name}`) || (folder === "characters" && name.endsWith(`/${CHARACTER_IDENTITY_FILE}`)));
 }
 
 /**
@@ -141,6 +137,7 @@ export function gateMarker(
 		return { refusal: { reason: "unsupported_restore_mode", detail: String(record["mode"]), removeMarker: false } };
 	}
 	const isMerge = record["mode"] === "merge";
+	const isPortrait = record["kind"] === PORTRAIT_BACKUP_KIND;
 	// The merge fields (BR-8): the conflict choice is REQUIRED on a merge
 	// marker and must be one the engine implements; the media ops list is
 	// optional (a db-only archive merges with no media to move) but every op
@@ -156,7 +153,7 @@ export function gateMarker(
 		conflictPolicy = rawPolicy;
 	} else if (
 		record["conflictPolicy"] !== undefined ||
-		record["mediaOps"] !== undefined ||
+		(!isPortrait && record["mediaOps"] !== undefined) ||
 		record["fileOps"] !== undefined ||
 		record["mergeAccounting"] !== undefined
 	) {
@@ -164,7 +161,7 @@ export function gateMarker(
 		return { refusal: { reason: "corrupt_marker", detail: "merge fields on a replace marker", removeMarker: false } };
 	}
 	const mediaOps: PendingMergeMediaOp[] = [];
-	if (isMerge && record["mediaOps"] !== undefined) {
+	if ((isMerge || isPortrait) && record["mediaOps"] !== undefined) {
 		if (!Array.isArray(record["mediaOps"])) {
 			return { refusal: { reason: "corrupt_marker", detail: "mediaOps not an array", removeMarker: false } };
 		}
@@ -177,17 +174,20 @@ export function gateMarker(
 			const folder = candidate["folder"];
 			const fromName = candidate["fromName"];
 			const toName = candidate["toName"];
+			const ownerId = candidate["ownerId"];
 			if (
-				(kind !== "entity-folder" && kind !== "asset-file") ||
+				(kind !== "entity-folder" && kind !== "asset-file" && kind !== "portrait-file") ||
 				(folder !== "characters" && folder !== "personas" && folder !== "assets") ||
 				typeof fromName !== "string" ||
 				typeof toName !== "string" ||
-				!isSafeRelativeEntrySegment(fromName) ||
-				!isSafeRelativeEntrySegment(toName)
+				(isPortrait
+					? !(kind === "portrait-file" && typeof ownerId === "string" && isSafeRelativeEntrySegment(ownerId) && portraitOpPath(folder, fromName) && portraitOpPath(folder, toName) && fromName.split("/")[1] === toName.split("/")[1]
+						|| kind === "asset-file" && folder === "assets" && isPortraitEntry(`assets/${fromName}`) && isPortraitEntry(`assets/${toName}`))
+					: kind === "portrait-file" || !isSafeRelativeEntrySegment(fromName) || !isSafeRelativeEntrySegment(toName))
 			) {
 				return { refusal: { reason: "corrupt_marker", detail: `mediaOps entry ${JSON.stringify(candidate)}`, removeMarker: false } };
 			}
-			mediaOps.push({ kind, folder, fromName, toName });
+			mediaOps.push({ kind, folder, fromName, toName, ...(typeof ownerId === "string" ? { ownerId } : {}) });
 		}
 	}
 	// The file-only content ops (RV-10), gated exactly like the media ops:
@@ -229,9 +229,13 @@ export function gateMarker(
 		}
 	}
 	const kind = record["kind"];
-	if (kind !== undefined && kind !== "full" && kind !== "db-only" && kind !== "db-and-files") {
+	if (kind !== undefined && kind !== "full" && kind !== "db-only" && kind !== "db-and-files" && kind !== PORTRAIT_BACKUP_KIND) {
 		return { refusal: { reason: "unsupported_marker_kind", detail: String(kind), removeMarker: false } };
 	}
+	const portraitExtras: unknown = record["portraitExtras"];
+	if (portraitExtras !== undefined && (!isPortrait || !Array.isArray(portraitExtras) || !portraitExtras.every(
+		(path: unknown) => typeof path === "string" && isSafeRelativeEntryPath(path) && isPortraitEntry(path),
+	))) return { refusal: { reason: "corrupt_marker", detail: "portraitExtras outside portrait scope", removeMarker: false } };
 	// The merge's accounting (RV-11), gated exactly like its sibling merge
 	// fields: optional (markers written before the field existed carry none),
 	// but a present value must parse as the ONE accounting shape this build
@@ -364,7 +368,7 @@ export function gateMarker(
 				// and is about to become a move target too — the same entry-path
 				// shape rule. A replace hook never writes this kind; a replace
 				// marker carrying one degrades as any unknown kind does.
-				if (!isMerge) continue;
+				if (!isMerge && !isPortrait) continue;
 				if (typeof candidate["from"] !== "string" || !isSafeRelativeEntryPath(candidate["from"])) {
 					return { refusal: { reason: "unsafe_marker_path", detail: `journal from ${String(candidate["from"])}`, removeMarker: false } };
 				}
@@ -403,6 +407,9 @@ export function gateMarker(
 	const stagedList = Array.isArray(record["staged"])
 		? record["staged"].filter((entry): entry is string => typeof entry === "string")
 		: undefined;
+	if (isPortrait && (stagedList === undefined || stagedList.some((path) => !entryInsideKindScope("db-and-files", path) || (isMerge && path !== "vibe-tavern.db")))) {
+		return { refusal: { reason: "corrupt_marker", detail: "staged items outside portrait scope", removeMarker: false } };
+	}
 	if (isMerge && stagedList === undefined) {
 		// The merge staging ALWAYS persists the staged set (the merged DB is
 		// its only staged item — walking the extraction would sweep the media
@@ -441,6 +448,7 @@ export function gateMarker(
 		// still be one after every progress save below.
 		...(conflictPolicy !== undefined ? { conflictPolicy } : {}),
 		...(mediaOps.length > 0 ? { mediaOps } : {}),
+		...(Array.isArray(portraitExtras) ? { portraitExtras: portraitExtras.filter((path): path is string => typeof path === "string") } : {}),
 		// The file ops travel the same way (RV-10) — a merge marker must still
 		// carry them after every progress save below.
 		...(fileOps.length > 0 ? { fileOps } : {}),

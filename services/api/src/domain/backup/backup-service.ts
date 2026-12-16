@@ -173,7 +173,7 @@ export function isLiveDbDataDirPath(relativePath: string, liveDbRelativePath: st
  * honours any path). The walker's input form — callers hand it the same
  * resolved dbPath they hand the snapshot core.
  */
-function liveDbDataDirRelative(dataDir: string, liveDbPath: string | undefined): string | null {
+export function liveDbDataDirRelative(dataDir: string, liveDbPath: string | undefined): string | null {
 	if (liveDbPath === undefined) return null;
 	const relativePath = relative(resolve(dataDir), resolve(liveDbPath)).split(sep).join("/");
 	if (relativePath.length === 0 || relativePath.startsWith("..")) return null;

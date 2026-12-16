@@ -80,6 +80,7 @@ function countRows(db: Database, table: string): number {
 // ─── The inspection ──────────────────────────────────────────────────────────
 
 export interface InspectExtractedDbInput {
+	readonly inspectSnapshot?: (db: Database) => void;
 	/** The extracted DB snapshot's absolute path (inside the extraction dir). */
 	readonly dbFile: string;
 	/** The staged upload dir — hosts the `.tmp-` inspection copy, never a
@@ -168,6 +169,7 @@ export async function inspectExtractedDb(input: InspectExtractedDbInput): Promis
 					detail: String(integrity === undefined ? "no result" : integrity["integrity_check"]),
 				});
 			}
+			input.inspectSnapshot?.(db);
 
 			// (7) schema version — the snapshot's own journal against the running
 			// install's (the number Drizzle compares). Older or equal is accepted:
