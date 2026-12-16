@@ -698,6 +698,81 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(view.queryByText(COPY.subtitle, { selector: "p:not(.sr-only)" })).toBeNull();
 	});
 
+	// OF-13: while the staging POST is in flight, the dialog polls the
+	// recovery app's progress route (the loading placeholder's one-second
+	// interval) and draws the live steps display under the busy sentence —
+	// the same display the Data section's flows draw. The teaching sentences
+	// ride under the step (the preparation runs in the app itself, a stop
+	// changes nothing, the app closes when it completes). Before the first
+	// poll answers (a route that answers nothing, a 403), the busy sentence
+	// stands alone.
+	it("the staging draws the progress route's step display under the busy sentence (OF-13)", async () => {
+		let release!: (response: Response) => void;
+		const parked = new Promise<Response>((resolve) => {
+			release = resolve;
+		});
+		const progressRecord = {
+			active: true,
+			staged: false,
+			operation: "recovery",
+			mode: "replace",
+			phase: "validating",
+			step: "extract",
+			repeated: false,
+		};
+		globalThis.fetch = mockFetch(async (input) => {
+			const url = String(input);
+			if (url.endsWith("/api/recovery/backups")) return listResponse([AUTO_BACKUP]);
+			if (url.endsWith("/api/recovery/restore")) return parked;
+			if (url.endsWith("/api/recovery/restore/progress")) return jsonResponse(progressRecord, 200);
+			throw new TypeError(`unexpected fetch: ${url}`);
+		});
+		const spiedClose = mock(() => {});
+		const view = renderDialog(makeRecovery(), spiedClose);
+		await waitFor(() => expect(radioRows(view)).toHaveLength(1));
+		fireEvent.click(radioRows(view)[0]!);
+		fireEvent.click(view.getByRole("button", { name: COPY.restoreChoose }));
+		await act(async () => {
+			fireEvent.click(within(confirmDialog(dateOf(AUTO_BACKUP))).getByRole("button", { name: COPY.restoreChoose }));
+		});
+
+		// The busy sentence stands; the poll's answer adds the step sentence
+		// and the preparation's facts (raw keys — the seam echoes them).
+		expect(bodyText()).toContain(COPY.staging);
+		await waitFor(() => expect(bodyText()).toContain("restore_progress_step_extract"), { timeout: 3000 });
+		expect(bodyText()).toContain("restore_progress_runs_in_app");
+		expect(bodyText()).toContain("restore_progress_stop_before_end");
+		expect(bodyText()).toContain("restore_progress_when_complete");
+		// Still unclosable.
+		await act(async () => {
+			fireEvent.keyDown(document.body, { key: "Escape" });
+		});
+		expect(spiedClose).not.toHaveBeenCalled();
+
+		// Released, the done notice takes the phase's place.
+		await act(async () => {
+			release(jsonResponse({ restartRequired: true, name: AUTO_BACKUP.name, kind: "db-only", createdAt: null }, 200));
+			await parked;
+		});
+		expect(bodyText()).toContain(COPY.doneTitle);
+	});
+
+	it("the busy sentence stands alone before the progress route answers (OF-13)", async () => {
+		// stageInFlight's mock answers no progress route (a throw — a route
+		// this build cannot reach): the poll's answer is null and the busy
+		// sentence stands alone, exactly as before OF-13.
+		const { parked, release } = await stageInFlight();
+
+		expect(bodyText()).toContain(COPY.staging);
+		// Released, the done notice takes the phase's place — the answerless
+		// polls never put anything where the sentence stood.
+		await act(async () => {
+			release(jsonResponse({ restartRequired: true, name: AUTO_BACKUP.name, kind: "db-only", createdAt: null }, 200));
+			await parked;
+		});
+		expect(bodyText()).toContain(COPY.doneTitle);
+	});
+
 	it("cannot be closed while the archive is being checked", async () => {
 		const { view, spiedClose } = await stageInFlight();
 

@@ -118,6 +118,7 @@ import {
 } from "./restore-service.js";
 import { retakeRestorePointOnce } from "./restore-point-writer.js";
 import { retainRestorePoints } from "./restore-point-retention.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { liveDbStampEquals, readLiveDbStamp, type LiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
@@ -305,7 +306,15 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
  * at the next start, out of this module.
  */
 export async function stageMergeRestore(input: StageMergeRestoreInput): Promise<StagedMergeRestore> {
-	return runStagingExclusive(() => stageChecked(input));
+	// OF-13: the preparation's progress record — the seven steps the waiting
+	// surfaces draw, begun for the single-flight gate's whole life (a begin
+	// refused leaves the running preparation's record alone).
+	const tracked = beginRestoreProgress({ operation: "upload", mode: "merge" });
+	try {
+		return await runStagingExclusive(() => stageChecked(input));
+	} finally {
+		if (tracked) endRestoreProgress();
+	}
 }
 
 async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeRestore> {
@@ -384,7 +393,9 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		planResult: Awaited<ReturnType<typeof applyMergePolicies>>,
 		resultPath: string,
 	): Promise<{ readonly mediaOps: readonly PendingMergeMediaOp[]; readonly fileOps: readonly PendingMergeFileOp[] }> => {
-		// 3. The merged database becomes the staged DB item.
+		// 3. The merged database becomes the staged DB item. OF-13: its own
+		// reported step.
+		reportStagingStep(RESTORE_PROGRESS_STEPS.mergedFile);
 		const stagedDbPath = join(scopeRoot, SNAPSHOT_ARCHIVE_NAME);
 		await rm(stagedDbPath, { force: true });
 		await renameWithRetry(resultPath, stagedDbPath);
@@ -392,7 +403,10 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// one; the hook applies them as pure renames (see the header). The
 		// file ops ride beside them since RV-10: the engine's file plan
 		// (planResult.mediaPlan.fileItems) turns into the same kind of pure
-		// rename, one op per chosen theme file / skill folder.
+		// rename, one op per chosen theme file / skill folder. OF-13: the
+		// derivation (a walk of the staged tree's folders) is one reported
+		// step with the file ops.
+		reportStagingStep(RESTORE_PROGRESS_STEPS.mediaOps);
 		return {
 			mediaOps: await deriveMediaOps(input, scopeRoot, planResult.mediaPlan),
 			fileOps: await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems),
@@ -408,12 +422,19 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// that write (the audit's finding). The baseline predates the copy
 		// point instead.
 		const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
+		// OF-13: the incoming validation returned — the staging phase begins
+		// at the merge step (the engine's copy of the current database plus
+		// the merge itself is the staging's slowest part).
+		beginStagingPhase(RESTORE_PROGRESS_STEPS.merge);
 		const first = await buildFreshMergeResult();
 		mergedPath = first.resultPath;
 		const firstOps = await swapAndDerive(first.planResult, first.resultPath);
 
 		// 5–6. The restore point (the rollback) and its retention — the SAME
-		// writer and rule the replace staging uses.
+		// writer and rule the replace staging uses. OF-13: the restore-point
+		// step's first pass is reported here; a retake reports itself through
+		// the ONE retake mechanics (repeated).
+		beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 		const firstRestorePointName = await writeRestorePoint({
 			dataDir,
 			dbPath,
@@ -426,6 +447,8 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			writeArchive: input.writeArchive,
 			now,
 		});
+		// OF-13: the retention step, reported before its walk.
+		reportStagingStep(RESTORE_PROGRESS_STEPS.retention);
 		const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
 
 		// 6b. The freshness pass (RV-6): the pre-copy baseline against a
@@ -447,6 +470,9 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			input.log("[backup] the live database changed while the merge was being staged — the merge runs again from a fresh copy of the current database");
 			let retakenBuild: Awaited<ReturnType<typeof buildFreshMergeResult>> | null = null;
 			try {
+				// OF-13: the merge's SECOND pass — the retake the overtaking write
+				// forced — is the repeated fact the progress display names.
+				reportStagingStep(RESTORE_PROGRESS_STEPS.merge, true);
 				retakenBuild = await buildFreshMergeResult();
 			} catch (error) {
 				// The owner's rule bounds the retake too: the first merged
@@ -510,6 +536,9 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 		// One accounting, three renderings: the marker carries it to the
 		// restart (the applied outcome copies it verbatim), the log line
 		// below renders its numbers, and the staging answer echoes it.
+		// OF-13: the marker is the preparation's last reported step — after
+		// it the answer is `staged` and the process is inside its exit grace.
+		reportStagingStep(RESTORE_PROGRESS_STEPS.marker);
 		const previewDrift: MergePreviewDriftReason[] = [];
 		if (libraryChangedDuringStaging) previewDrift.push(MERGE_PREVIEW_DRIFT_REASONS.libraryChangedDuringStaging);
 		if (libraryChangedAfterCopy) previewDrift.push(MERGE_PREVIEW_DRIFT_REASONS.libraryChangedAfterCopy);

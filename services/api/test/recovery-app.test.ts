@@ -6,13 +6,14 @@ import { Hono } from "hono";
 
 import { createDb } from "@vibe-tavern/db";
 
-import { createRecoveryApp, recoveryErrorResponse, RECOVERY_BACKUPS_PATH, RECOVERY_RESTORE_PATH, RECOVERY_RETRY_PATH, RECOVERY_STATUS_PATH, type RecoveryActions } from "../src/server/recovery-app.js";
+import { createRecoveryApp, recoveryErrorResponse, RECOVERY_BACKUPS_PATH, RECOVERY_RESTORE_PATH, RECOVERY_RESTORE_PROGRESS_PATH, RECOVERY_RETRY_PATH, RECOVERY_STATUS_PATH, type RecoveryActions } from "../src/server/recovery-app.js";
 import { createConfiguredOriginGuardMiddleware } from "../src/server/request-origin-guard.js";
 import type { StartupFailure } from "../src/server/startup-failure.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 import { pendingRestoreResultPath } from "../src/server/pending-restore.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreProgressForTests } from "../src/domain/backup/restore-progress.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { cancelled, unauthorized, type DomainErrorStatus } from "../src/shared/errors.js";
@@ -48,11 +49,15 @@ const temporaryDirectories: string[] = [];
 // `staged` for the exit grace plus the lift margin (the recovery route's own
 // `exit_scheduled` gate answers first, but a staging that completed in this
 // file must not refuse a later file's staging in the shared suite process).
+// The progress record (OF-13) rides the same lifecycle; the reset is the
+// shared-suite belt.
 afterEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterAll(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 
 afterEach(async () => {
@@ -1144,5 +1149,105 @@ describe("recovery guard and exit window (SU-12/A2)", () => {
 		const second = await app.request(RECOVERY_RETRY_PATH, retryInit());
 		expect(second.status).toBe(202);
 		expect(calls).toBe(2);
+	});
+});
+
+// ── OF-13: the recovery app's progress route ─────────────────────────────────
+//
+// `GET /api/recovery/restore/progress` — the same record the healthy
+// server's backup route answers, read through the ONE snapshot. The restore
+// dialog polls it while its staging POST is in flight, so the waiting user
+// sees the step the recovery preparation is at instead of one static
+// sentence. Pinned: the read-only app's inactive answer, the local gate,
+// the validating facts during a parked staging, and the staged fact inside
+// the exit window (the injected scheduleShutdown captures it — no exit).
+
+const INACTIVE_PROGRESS = {
+	active: false,
+	staged: false,
+	operation: null,
+	mode: null,
+	phase: null,
+	step: null,
+	repeated: false,
+};
+
+describe("the recovery app's progress route (OF-13)", () => {
+	test("the read-only app answers inactive — no staging can run on it", async () => {
+		const app = await createRecoveryApp({ ...bootDeps, failure });
+		const res = await app.request(RECOVERY_RESTORE_PROGRESS_PATH);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await res.json()).toEqual(INACTIVE_PROGRESS);
+	});
+
+	test("a non-local peer gets the same 403 the sibling reads answer", async () => {
+		const dataDir = await emptyDataDir();
+		const { actions } = fakeActions(dataDir);
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const res = await app.request(RECOVERY_RESTORE_PROGRESS_PATH, { headers: remoteHeaders() });
+		expect(res.status).toBe(403);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		const body = await res.json() as { error: { kind: string } };
+		expect(body.error.kind).toBe("Forbidden");
+	});
+
+	test("the validating facts ride the route while a staging is parked; the completed staging answers staged", async () => {
+		const { dataDir, dbPath } = await dataDirWithArchive();
+		// Parked at the journal reader (the SU-12/A2 describe's seam — the
+		// schema comparison reads it during the DB inspection): the staging
+		// is inside its incoming validation, at the database step — the
+		// validating facts are the route's answer to a concurrent poll (the
+		// dialog's poll).
+		let readerEntered: (() => void) | null = null;
+		let releaseReader: () => void = () => {};
+		const readerGate = new Promise<void>((resolve) => {
+			releaseReader = resolve;
+		});
+		const entered = new Promise<void>((resolve) => {
+			readerEntered = resolve;
+		});
+		const { actions, scheduled } = fakeActions(dataDir, {
+			readRunningMigrationJournal: async () => {
+				readerEntered?.();
+				await readerGate;
+				// The REAL journal after the gate — the successful staging's
+				// own reader (a fake stamp would refuse the real archive's
+				// schema as newer).
+				return await readJournalFromFile(dbPath)();
+			},
+			readApplicationMigrationJournal: readJournalFromFile(dbPath),
+		});
+		const app = await createRecoveryApp({ ...bootDeps, failure, actions });
+		const held = app.request(RECOVERY_RESTORE_PATH, {
+			method: "POST",
+			headers: { ...localHeaders(), [RECOVERY_TOKEN_HEADER]: TOKEN, "Content-Type": "application/json" },
+			body: JSON.stringify({ name: ARCHIVE_NAME }),
+		});
+		// The staging is IN its validation (the reader parked inside it) —
+		// the bounded entry wait is the SU-12/A2 describe's own idiom; a
+		// poll fired before it would read an empty record.
+		await entered;
+		const progressRes = await app.request(RECOVERY_RESTORE_PROGRESS_PATH, { headers: localHeaders() });
+		expect(progressRes.status).toBe(200);
+		expect(await progressRes.json()).toEqual({
+			active: true,
+			staged: false,
+			operation: "recovery",
+			mode: "replace",
+			phase: "validating",
+			step: "database",
+			repeated: false,
+		});
+
+		// Released, the staging completes: inside the captured exit window
+		// the route answers the STAGED fact — the dialog's own POST answers
+		// by then, but a page that did not confirm learns it this way.
+		releaseReader();
+		const heldResponse = await held;
+		expect(heldResponse.status).toBe(200);
+		expect(scheduled.length).toBe(1);
+		const stagedRes = await app.request(RECOVERY_RESTORE_PROGRESS_PATH, { headers: localHeaders() });
+		expect(await stagedRes.json()).toEqual({ ...INACTIVE_PROGRESS, staged: true });
 	});
 });

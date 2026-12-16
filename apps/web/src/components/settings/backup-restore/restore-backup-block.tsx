@@ -30,6 +30,16 @@
  * picker opens unfiltered and the server's validator refuses a wrong file; a
  * desktop browser keeps the backup extensions' filter.
  *
+ * OF-13: the validating and staging phases draw the live steps display under
+ * their sentence — the section's polled progress record (`progress` prop)
+ * names the step the server's preparation is at, so a gigabyte archive's
+ * validation or staging is no longer one static sentence; the display is
+ * also where the page learns that the preparation runs in Vibe Tavern
+ * itself (the page may be closed and the phone locked), that stopping the
+ * app before it finishes changes nothing, and that the app closes when the
+ * preparation completes. The armed wait (`onWaitChange`) stands the
+ * section's midway panel down while this block's display is up.
+ *
  * Segmented controls carry `wrap mobileFill mobileSelect` (the scope/depth
  * idiom): Russian runs 20–30% longer than EN, so nothing here has a fixed
  * width. The confirm is the destructive canon (DestructiveConfirmModal) — a
@@ -39,7 +49,7 @@ import { useEffect, useRef, useState } from "react";
 import * as RadioGroup from "@radix-ui/react-radio-group";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
-import type { BackupValidateWireResponse } from "@vibe-tavern/api";
+import type { BackupValidateWireResponse, RestoreProgressWireResponse } from "@vibe-tavern/api";
 import {
   uploadRestoreArchive,
   validateBackupUpload,
@@ -52,6 +62,7 @@ import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { backupEntityLabelKey } from "./entity-labels.js";
+import { RestoreProgressDetail } from "./restore-progress.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { Icons } from "../../shared/icons.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
@@ -110,11 +121,20 @@ function hasConflicts(preview: BackupValidateWireResponse): boolean {
   return false;
 }
 
-export function RestoreBackupBlock({ onStaged, onStagingChange }: {
+export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWaitChange }: {
   onStaged: () => void;
   /** RV-13: armed while this block's staging request is in flight — the
    *  section's leave guard holds departure until the operation ends. */
   onStagingChange: (active: boolean) => void;
+  /** OF-13: the section's polled progress record — the validating and
+   *  staging phases draw the live steps display under their sentence from
+   *  the ONE record (the section is the poller; the block never fetches). */
+  progress: RestoreProgressWireResponse | null;
+  /** OF-13: armed while this block draws its own progress display (the
+   *  validating or staging phase) — the section stands its midway panel
+   *  down while this page's own wait is on screen. No leave guard rides
+   *  it: departure during the validating phase stays as free as before. */
+  onWaitChange: (active: boolean) => void;
 }) {
   const { t } = useT();
   const mobile = useIsMobile();
@@ -142,6 +162,18 @@ export function RestoreBackupBlock({ onStaged, onStagingChange }: {
       }
     };
   }, [onStagingChange]);
+
+  // OF-13: the wait display's hold — armed while the validating or staging
+  // phase draws its progress display, so the section keeps its midway panel
+  // down; the effect's cleanup retires it on every phase change and unmount.
+  const waiting = phase.kind === "validating" || phase.kind === "staging";
+  useEffect(() => {
+    if (!waiting) return;
+    onWaitChange(true);
+    return () => {
+      onWaitChange(false);
+    };
+  }, [waiting, onWaitChange]);
 
   const onPick = async (picked: FileList | null): Promise<void> => {
     const file = picked?.[0];
@@ -292,16 +324,17 @@ export function RestoreBackupBlock({ onStaged, onStagingChange }: {
           </div>
         </div>
       )}
-      {phase.kind === "validating" && (
-        <div role="status" className="flex items-center gap-2.5">
-          <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-          <span className="text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
-        </div>
-      )}
-      {phase.kind === "staging" && (
-        <div role="status" className="flex items-center gap-2.5">
-          <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-          <span className="text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
+      {(phase.kind === "validating" || phase.kind === "staging") && (
+        // OF-13: both waiting phases draw the same spinner line with the
+        // live steps display under it — the record the section polls names
+        // the step the preparation is at, so a long validation or staging
+        // is no longer one static sentence.
+        <div role="status" className="flex flex-col gap-2">
+          <div className="flex items-center gap-2.5">
+            <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+            <span className="text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
+          </div>
+          <RestoreProgressDetail progress={progress} />
         </div>
       )}
       {phase.kind === "preview" && (

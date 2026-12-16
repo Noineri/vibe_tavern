@@ -57,6 +57,7 @@ import { createVtBackup, SNAPSHOT_ARCHIVE_NAME } from "../src/domain/backup/back
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, writeMarker } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
 import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
@@ -260,12 +261,15 @@ beforeAll(async () => {
 // from idle and the file ends clean.
 beforeEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterAll(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 
 describe("merge staging", () => {
@@ -817,5 +821,114 @@ describe("merge hook — applied", () => {
 		const setAsideNames = (await readdir(join(dataDirTarget, "backups"))).filter((name) => name.startsWith("pending-restore.json.set-aside-"));
 		expect(setAsideNames).toHaveLength(1);
 		expect(await readFile(join(dataDirTarget, "backups", setAsideNames[0]), "utf-8")).toContain("fixture-nonce");
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+// ── OF-13: the merge staging's progress record ───────────────────────────────
+//
+// The merge staging reports the seven steps the waiting surfaces draw. The
+// room asks (the volume probe the validation, the analysis copy and the
+// merged copy ask through) sit exactly at the step boundaries, so a statFree
+// that records the snapshot at every ask yields the deterministic trail —
+// no parking, no sleeps. The retake scenario drives a REAL application
+// write through the stamp seam, so the repeated facts are the retake's own.
+
+/** A statFree seam that records the progress snapshot at every room ask
+ *  (and always answers "plenty"), for the trail assertions below. */
+function stepTrail(): { statFree: NonNullable<Parameters<typeof stageMergeRestore>[0]["statFree"]>; trail: RestoreProgressSnapshot[] } {
+	const trail: RestoreProgressSnapshot[] = [];
+	return {
+		trail,
+		statFree: async () => {
+			trail.push(readRestoreProgressSnapshot());
+			return Number.MAX_SAFE_INTEGER;
+		},
+	};
+}
+
+describe("the merge staging's progress record (OF-13)", () => {
+	it("reports the validation's four steps, the merge, the restore point — and ends with the staged hold", async () => {
+		const { statFree, trail } = stepTrail();
+		await stage("keep-both", undefined, statFree);
+
+		// The asks sit at: the incoming validation's extraction, its DB
+		// inspection copy, its merge-analysis copy, the merged copy's room
+		// ask (the merge step's first moment), and the restore-point
+		// read-back's own two (its reports are NOT heard — the phase is
+		// already staging).
+		expect(trail.map((snapshot) => snapshot.step)).toEqual([
+			"extract",
+			"database",
+			"merge-analysis",
+			"merge",
+			"restore-point",
+			"restore-point",
+		]);
+		expect(trail[0]).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: "merge",
+			phase: "validating",
+			step: "extract",
+			repeated: false,
+		});
+		// The merged copy's ask — the staging phase's first step.
+		expect(trail[3]).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: "merge",
+			phase: "staging",
+			step: "merge",
+			repeated: false,
+		});
+		// The staging settled: the record is cleared, the completed staging's
+		// hold answers the STAGED snapshot (the process is inside its exit
+		// grace — the route's pin is the restore-api test's).
+		expect(readRestoreProgressSnapshot()).toEqual({
+			active: false,
+			staged: true,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("the retake reports the merge and the restore point a second time — the repeated facts", async () => {
+		const { statFree, trail } = stepTrail();
+		// A REAL write after the FIRST reading (the baseline, which the merge
+		// staging takes before the engine's copy begins — the audit's
+		// finding): the copy misses the write, the pre-marker reading sees
+		// it, the staging retakes the merge and the restore point. The same
+		// write the RV-6 test above drives.
+		let reads = 0;
+		const seam = async (dbPath: string): Promise<LiveDbStamp> => {
+			const stamp = await readLiveDbStamp(dbPath);
+			reads += 1;
+			if (reads === 1) {
+				await storesTarget.messages.addMessage({
+					chatId: CHAT_STAGE,
+					branchId: BRANCH_STAGE,
+					role: "assistant",
+					authorType: "character",
+					content: "the write that overtook the merge copy",
+				});
+			}
+			return stamp;
+		};
+		await stage("keep-both", undefined, statFree, seam);
+
+		// The retaken build's room ask records the merge step with the
+		// repeated fact; the retaken restore point's asks record its
+		// repeated fact. The first pass's entries carry none.
+		const retakenMerge = trail.filter((snapshot) => snapshot.step === "merge" && snapshot.repeated);
+		const retakenRestorePoint = trail.filter((snapshot) => snapshot.step === "restore-point" && snapshot.repeated);
+		const firstMerge = trail.filter((snapshot) => snapshot.step === "merge" && !snapshot.repeated);
+		expect(firstMerge.length).toBeGreaterThan(0);
+		expect(retakenMerge.length).toBeGreaterThan(0);
+		expect(retakenRestorePoint.length).toBeGreaterThan(0);
 	}, SLOW_TEST_TIMEOUT_MS);
 });

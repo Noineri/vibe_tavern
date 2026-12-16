@@ -21,7 +21,7 @@
  * fixtures fork the hostile-builder helpers from the stage-1 suite
  * (backup-validator.test.ts) with fork headers on both sides.
  */
-import { describe, it, expect, beforeAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterEach, afterAll } from "bun:test";
 import { mkdir, mkdtemp, writeFile, readFile, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -33,6 +33,7 @@ import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes } from "../src/api/routes/backup.js";
 import { extractArchive } from "../src/server/archive-extract.js";
+import { __resetRestoreProgressForTests } from "../src/domain/backup/restore-progress.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { getCurrentVersion } from "../src/server/updater.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
@@ -209,6 +210,112 @@ beforeAll(async () => {
 			return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
 		})
 		.route("/", createBackupRoutes(adapter));
+});
+
+// The progress record (OF-13) is process-global: the validate route's
+// adapter begins and ends it around every call, and the reset is the belt
+// the shared api-suite process needs.
+afterEach(() => {
+	__resetRestoreProgressForTests();
+});
+afterAll(() => {
+	__resetRestoreProgressForTests();
+});
+
+describe("POST /api/backup/upload/validate — the preparation's progress facts (OF-13)", () => {
+	const PROGRESS_URL = "/api/backup/restore/progress";
+
+	/** A parking adapter: its volume probe parks the FIRST room ask — the
+	 *  incoming validation's extraction — so the validating facts are the
+	 *  progress route's answer to a concurrent poll. */
+	function parkingAppWith(): { app: Hono; release: () => void; probes: () => number } {
+		let probes = 0;
+		let release: () => void = () => {};
+		const parked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const adapter = new BackupAdapter({
+			stores,
+			dataDir,
+			statFree: async () => {
+				probes += 1;
+				if (probes === 1) await parked;
+				return Number.MAX_SAFE_INTEGER;
+			},
+		});
+		const parking = new Hono()
+			.onError((error, c) => {
+				if (isDomainError(error)) {
+					return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+				}
+				return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+			})
+			.route("/", createBackupRoutes(adapter));
+		return { app: parking, release, probes: () => probes };
+	}
+
+	it("the validating facts ride the progress route while a validation runs — the mode is null", async () => {
+		const archiveBytes = await createBackupBytes();
+		const uploadId = await stageThroughRoutes(archiveBytes);
+		const parking = parkingAppWith();
+		const held = parking.app.request(VALIDATE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId }),
+		});
+		for (let turn = 0; turn < 200 && parking.probes() === 0; turn++) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		expect(parking.probes()).toBeGreaterThanOrEqual(1);
+
+		const progressRes = await parking.app.request(PROGRESS_URL, { method: "GET" });
+		expect(progressRes.status).toBe(200);
+		expect(progressRes.headers.get("Cache-Control")).toBe("no-store");
+		expect(await progressRes.json()).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: null,
+			phase: "validating",
+			step: "extract",
+			repeated: false,
+		});
+
+		// Released, the validation completes: the route answers inactive —
+		// the preview is on screen, no preparation is running.
+		parking.release();
+		const heldResponse = await held;
+		expect(heldResponse.status).toBe(200);
+		const settled = await parking.app.request(PROGRESS_URL, { method: "GET" });
+		expect(await settled.json()).toEqual({
+			active: false,
+			staged: false,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+	});
+
+	it("a refused validation leaves no record — the route answers inactive", async () => {
+		const res = await app.request(VALIDATE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId: "00000000-0000-4000-8000-000000000000" }),
+		});
+		expect(res.status).toBe(404);
+		const progressRes = await app.request(PROGRESS_URL, { method: "GET" });
+		expect(await progressRes.json()).toEqual({
+			active: false,
+			staged: false,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+	});
 });
 
 describe("POST /api/backup/upload/validate — green path", () => {

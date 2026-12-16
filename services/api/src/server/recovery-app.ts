@@ -89,6 +89,7 @@ import type { StartupFailure } from "./startup-failure.js";
 import { classifyStartupCause } from "./startup-failure.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 import type { ReadRunningMigrationJournal } from "../domain/backup/backup-validator.js";
+import { readRestoreProgressSnapshot } from "../domain/backup/restore-progress.js";
 import { isDirectLocalRequest } from "../domain/mobile-access/direct-local.js";
 import { listRestorableArchives, stageRecoveryRestore } from "../domain/backup/restore-service.js";
 import { shutdownAfterUpdate } from "../domain/update/update-orchestrator.js";
@@ -156,6 +157,7 @@ export interface RecoveryAppDeps {
 export const RECOVERY_STATUS_PATH = "/api/recovery/status";
 export const RECOVERY_BACKUPS_PATH = "/api/recovery/backups";
 export const RECOVERY_RESTORE_PATH = "/api/recovery/restore";
+export const RECOVERY_RESTORE_PROGRESS_PATH = "/api/recovery/restore/progress";
 export const RECOVERY_RETRY_PATH = "/api/recovery/retry";
 export const RECOVERY_START_ANYWAY_PATH = "/api/recovery/start-anyway";
 
@@ -349,6 +351,20 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 			// SU-12/A1: a file vanished mid-list is skipped with one log line —
 			// through the actions' own log, never a silent skip.
 			return c.json({ backups: await listRestorableArchives(actions.dataDir, { log: actions.log }) }, 200, { "Cache-Control": "no-store" });
+		});
+
+		// OF-13: the running restore preparation's step facts — the same
+		// record the healthy server's `GET /api/backup/restore/progress`
+		// answers, read through the ONE snapshot (the recovery staging
+		// reports its own steps into it). The restore dialog polls it while
+		// its staging POST is in flight, at the loading placeholder's
+		// one-second interval, so the waiting user sees the step the
+		// preparation is at instead of one static sentence. Local-only like
+		// the backups read beside it: the step facts are the local screen's
+		// display; a remote viewer gets the same 403.
+		app.get(RECOVERY_RESTORE_PROGRESS_PATH, (c) => {
+			if (!isLocalPeer(c)) return forbidden(c, RECOVERY_LOCAL_MESSAGE);
+			return c.json(readRestoreProgressSnapshot(), 200, { "Cache-Control": "no-store" });
 		});
 
 		app.post(RECOVERY_RESTORE_PATH, async (c) => {
@@ -581,6 +597,14 @@ export async function createRecoveryApp(deps: RecoveryAppDeps): Promise<Hono> {
 				200,
 				{ "Cache-Control": "no-store" },
 			);
+		});
+
+		// OF-13: the progress route's read-only twin — no staging can run on
+		// this app (there is no restore route), so the ONE snapshot answers
+		// inactive; the shape stays the one contract. Ungated like the status
+		// above: it carries no secret.
+		app.get(RECOVERY_RESTORE_PROGRESS_PATH, (c) => {
+			return c.json(readRestoreProgressSnapshot(), 200, { "Cache-Control": "no-store" });
 		});
 	}
 

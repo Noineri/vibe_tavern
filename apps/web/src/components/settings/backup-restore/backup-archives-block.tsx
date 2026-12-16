@@ -28,7 +28,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
-import type { RestorableArchive } from "@vibe-tavern/api";
+import type { RestorableArchive, RestoreProgressWireResponse } from "@vibe-tavern/api";
 import {
   deleteBackupArchive,
   listBackupArchives,
@@ -40,6 +40,7 @@ import { patchUiSettingsAction, useBootstrapStore } from "../../../stores/api-ac
 import { ARCHIVE_CONTENT_KEYS, ARCHIVE_IDENTITY_KEYS, archiveIdentity } from "../../../lib/archive-identity.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
+import { RestoreProgressDetail } from "./restore-progress.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
 import { Toggle } from "../../shared/Toggle.js";
@@ -55,12 +56,20 @@ type Phase =
   | { readonly kind: "empty" }
   | { readonly kind: "listFailed" };
 
-export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChange }: {
+export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChange, progress, onWaitChange }: {
   onStaged: () => void;
   onArchivesChanged: () => void;
   /** RV-13: armed while this block's staging request is in flight — the
    *  section's leave guard holds departure until the operation ends. */
   onStagingChange: (active: boolean) => void;
+  /** OF-13: the section's polled progress record — the busy staging draws
+   *  the live steps display under its sentence from the ONE record (the
+   *  section is the poller; this block never fetches). */
+  progress: RestoreProgressWireResponse | null;
+  /** OF-13: armed while this block draws its own progress display (the
+   *  busy staging) — the section stands its midway panel down while this
+   *  page's own wait is on screen. */
+  onWaitChange: (active: boolean) => void;
 }) {
   const { t } = useT();
   const uiSettings = useBootstrapStore((s) => s.data?.uiSettings ?? null);
@@ -94,6 +103,18 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
       }
     };
   }, [onStagingChange]);
+
+  // OF-13: the wait display's hold — armed while the busy staging draws its
+  // progress display; the effect's cleanup retires it when the busy name
+  // clears or the block unmounts.
+  const busy = busyName !== null;
+  useEffect(() => {
+    if (!busy) return;
+    onWaitChange(true);
+    return () => {
+      onWaitChange(false);
+    };
+  }, [busy, onWaitChange]);
 
   const loadList = useCallback(async (): Promise<void> => {
     const seq = ++loadSeq.current;
@@ -223,9 +244,15 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
         <div className="break-words text-[calc(var(--ui-fs)-2px)] text-danger">{t(backupRefusalKey(actionFailed))}</div>
       )}
       {busyName !== null && (
-        <div role="status" className="flex items-center gap-2.5">
-          <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-          <span className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
+        // OF-13: the busy staging's spinner line carries the live steps
+        // display under it — the record the section polls names the step
+        // the server's preparation is at.
+        <div role="status" className="flex flex-col gap-2">
+          <div className="flex items-center gap-2.5">
+            <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+            <span className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
+          </div>
+          <RestoreProgressDetail progress={progress} />
         </div>
       )}
       {phase.kind === "list" && (

@@ -128,6 +128,14 @@
  * no-space code answers the same reason); `storage_failure` — the volume
  * failed otherwise (a denied permission, an I/O error). The ONE classifier
  * and the ONE probe live in storage-errors.ts.
+ *
+ * OF-13: the checks report their progress step as they go (extract →
+ * checks → database → merge-analysis) through the restore-progress module —
+ * the step facts the progress routes answer to every waiting surface. The
+ * reports are heard only while the tracked preparation's phase is
+ * `validating`: this validator also runs as the restore-point write's
+ * read-back proof while the phase is already `staging`, and its internal
+ * steps must not steal the staging display.
  */
 
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
@@ -141,6 +149,7 @@ import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalS
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { type BackupManifest, type BackupManifestEntry } from "./backup-manifest.js";
+import { reportValidationStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -438,6 +447,10 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 			await assertStagingRoom({ path: extractionDir, requiredBytes: declaredBytes + STAGING_SPACE_MARGIN_BYTES, statFree: input.statFree });
 		}
 		try {
+			// OF-13: the extraction is the preparation's first long step — a
+			// gigabyte archive spends minutes here — so the step report goes out
+			// before the first entry is written.
+			reportValidationStep(RESTORE_PROGRESS_STEPS.extract);
 			await (input.extract ?? extractArchive)(archiveResolved, extractionDir);
 		} catch (error) {
 			// RV-5b: a VOLUME failure (the disk filled mid-entry, a refused
@@ -510,6 +523,9 @@ async function checkExtractedArchive(input: {
 	readonly readLog?: ReadLegacyWalBytes;
 }): Promise<ValidatedBackup> {
 	const { extractionDir, uploadDir, readRunningMigrationJournal, currentDbPath, dataDir, keepMergeCopy, statFree } = input;
+	// OF-13: checks 2–5 (shape, the legacy log's fold, the exclusion drop, the
+	// manifest checksums) are one reported step.
+	reportValidationStep(RESTORE_PROGRESS_STEPS.checks);
 	// (2) shape — manifest or legacy data-dir zip.
 	const files = await walkFiles(extractionDir);
 	let manifest: BackupManifest | null = null;
@@ -607,6 +623,7 @@ async function checkExtractedArchive(input: {
 	// there is named (corrupt_db, schema_newer, db_missing; the copy's
 	// volume failures the named STORAGE refusal — OF-1), and the copy is
 	// removed with its own sidecars when the inspection ends.
+	reportValidationStep(RESTORE_PROGRESS_STEPS.database);
 	const { entityCounts } = await inspectExtractedDb({
 		dbFile,
 		uploadDir,
@@ -625,6 +642,9 @@ async function checkExtractedArchive(input: {
 	let mergeAnalysis: MergeAnalysis | undefined;
 	let mergeCopyPath: string | undefined;
 	if (currentDbPath !== undefined) {
+		// OF-13: the analysis (the schema upgrade + the per-root comparison) is
+		// the validation's slowest step on a big library — its own report.
+		reportValidationStep(RESTORE_PROGRESS_STEPS.mergeAnalysis);
 		const analysed = await analyseStagedBackupForMerge({
 			extractionDir,
 			dbFile,

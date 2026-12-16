@@ -41,17 +41,28 @@
  * after the reload, so the outcome is seen without reopening Settings (the
  * supervisor's S-4).
  *
+ * OF-13: while the section is open it also polls the running preparation's
+ * progress (`GET /api/backup/restore/progress`, the loading placeholder's
+ * one-second interval). A page that did NOT confirm the restore and finds
+ * one running shows the same steps the confirming page does — the
+ * `RestoreProgressPanel` at the top, stood down while one of the section's
+ * own blocks is drawing its display — and the preparation's completion
+ * (`staged`) flips this page to the restart notice exactly like a confirmed
+ * staging does.
+ *
  * Nothing here is a store: the section's state is component state,
- * and every fetch goes through the API seam (`api/backup-api.ts`).
+ * and every fetch goes through the API seam (`api/backup-api.ts`,
+ * `api/restore-progress-api.ts`).
  */
 import { useCallback, useEffect, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
-import type { BackupRestoreStatus, MergeAccounting, MergePreviewDriftReason } from "@vibe-tavern/api";
+import type { BackupRestoreStatus, MergeAccounting, MergePreviewDriftReason, RestoreProgressWireResponse } from "@vibe-tavern/api";
 import { registerSettingsSection, SETTINGS_SECTION } from "../../../lib/settings-section-registry.js";
 import { Icons } from "../../shared/icons.js";
 import { useSettingsSectionLeaveGuard } from "../settings-section-lifecycle.js";
 import { askServerHealth, fetchRestoreStatus, restoreRecordChanged } from "../../../api/backup-api.js";
+import { fetchRestoreProgress } from "../../../api/restore-progress-api.js";
 import { markRestoreReturn } from "./restore-return-mark.js";
 import { BackupArchivesBlock } from "./backup-archives-block.js";
 import { BackupCreateBlock } from "./backup-create-block.js";
@@ -59,12 +70,15 @@ import { PriorInstallsBlock } from "./prior-installs-block.js";
 import { RestoreBackupBlock } from "./restore-backup-block.js";
 import { StorageUsageBlock } from "./storage-usage-block.js";
 import { TraceCleanupBlock } from "./trace-cleanup-block.js";
+import { RestoreProgressPanel, RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { DataBlock } from "./section-chrome.js";
 
 /** The restart wait's poll — the loading placeholder's own interval (1 s),
- *  measured between one settled answer and the next ask:
+ *  measured between one settled answer and the next ask. ONE constant: the
+ *  progress poll (OF-13) reuses it from restore-progress.tsx, the one
+ *  derivation of "the interval the page reuses".
  *  `services/api/src/server/loading-placeholder.ts`. */
-const RESTART_POLL_INTERVAL_MS = 1_000;
+const RESTART_POLL_INTERVAL_MS = RESTORE_PROGRESS_POLL_INTERVAL_MS;
 
 /** One sentence per recorded outcome status — the notice's title key. A
  *  failed restore whose recovery is incomplete (the rollback left pieces in
@@ -139,6 +153,18 @@ export function DataSettingsSection() {
   // count, because the upload path and the archives-list path can hold at
   // the same time, and one block's release must not retire the other's.
   const [stagingHolds, setStagingHolds] = useState(0);
+  // The waiting surfaces (OF-13): one per block currently drawing its own
+  // progress display (the upload flow's validating/staging phases, the
+  // archives list's busy staging). While one is up, the midway panel below
+  // stands down — this page's own wait is already on screen where the user
+  // is looking. A count for the same reason as stagingHolds; unlike them it
+  // holds NO leave guard: the validating phase of the upload flow arms it,
+  // and departure there stays as free as it was before OF-13.
+  const [waitHolds, setWaitHolds] = useState(0);
+  // The running preparation's step facts (OF-13), polled every second while
+  // the section is open — how a page that did not confirm the restore shows
+  // the same steps, and learns the preparation completed.
+  const [restoreProgress, setRestoreProgress] = useState<RestoreProgressWireResponse | null>(null);
   // The recorded outcome of the last swap (the status route answers null
   // when none is written) — the notice the reload shows.
   const [restoreOutcome, setRestoreOutcome] = useState<BackupRestoreStatus>(null);
@@ -161,10 +187,43 @@ export function DataSettingsSection() {
     };
   }, []);
 
+  // The preparation's progress (OF-13): while the section is open and no
+  // restart notice stands, ask the progress route every second — the
+  // loading placeholder's interval, one ask at a time (the restart wait's
+  // own shape: the next ask is scheduled only after the current answer
+  // settled). An active record is the midway page's steps display; the
+  // staged fact IS the completion: this page flips to the restart notice
+  // exactly like the page that confirmed the restore did. The wait ends
+  // when the section unmounts or the notice takes over (its /health poll
+  // owns the page from there).
+  useEffect(() => {
+    if (restoreStaged) return;
+    let cancelled = false;
+    const poll = async (): Promise<void> => {
+      const record = await fetchRestoreProgress();
+      if (cancelled || record === null) return;
+      setRestoreProgress(record);
+      if (record.staged) setRestoreStaged(true);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (): void => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        void poll().finally(schedule);
+      }, RESTART_POLL_INTERVAL_MS);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [restoreStaged]);
+
   // The return mark (RV-12, the supervisor's S-4): while the staged notice is
   // up, this tab is marked so the boot consume reopens THIS section after the
   // reload — the outcome is seen without reopening Settings. Both staging
-  // paths funnel through the one notice flag, so one effect marks for both.
+  // paths funnel through the one notice flag, so one effect marks for both
+  // (the midway page's staged flip marks the same way).
   useEffect(() => {
     if (restoreStaged) markRestoreReturn();
   }, [restoreStaged]);
@@ -231,6 +290,12 @@ export function DataSettingsSection() {
     setStagingHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
   }, []);
 
+  // The waiting-display hold's bookkeeping (OF-13): the same counted shape
+  // as the staging holds, without the leave guard.
+  const handleWaitChange = useCallback((active: boolean) => {
+    setWaitHolds((count) => (active ? count + 1 : Math.max(0, count - 1)));
+  }, []);
+
   useSettingsSectionLeaveGuard((continueLeaving) => {
     // The staged restore's restart notice (the server is exiting behind it —
     // nothing to go back to), AND the staging request itself (RV-13): a
@@ -257,6 +322,11 @@ export function DataSettingsSection() {
 
   return (
     <section aria-label={t("settings_section_data")} className="space-y-6">
+      {/* OF-13: a preparation running while this page did not confirm it —
+          the midway page shows the same steps the confirming page does. A
+          page that IS driving the wait keeps its block's own display (the
+          wait holds are up) and gets no second one here. */}
+      {waitHolds === 0 && <RestoreProgressPanel progress={restoreProgress} />}
       {restoreOutcome !== null && (
         <RestoreOutcomeNotice outcome={restoreOutcome} />
       )}
@@ -265,13 +335,20 @@ export function DataSettingsSection() {
         <BackupCreateBlock />
       </DataBlock>
       <DataBlock label={t("settings_data_restore_block")}>
-        <RestoreBackupBlock onStaged={() => setRestoreStaged(true)} onStagingChange={handleStagingChange} />
+        <RestoreBackupBlock
+          onStaged={() => setRestoreStaged(true)}
+          onStagingChange={handleStagingChange}
+          progress={restoreProgress}
+          onWaitChange={handleWaitChange}
+        />
       </DataBlock>
       <DataBlock label={t("settings_data_archives_block")}>
         <BackupArchivesBlock
           onStaged={() => setRestoreStaged(true)}
           onArchivesChanged={() => setUsageReload((count) => count + 1)}
           onStagingChange={handleStagingChange}
+          progress={restoreProgress}
+          onWaitChange={handleWaitChange}
         />
       </DataBlock>
       <DataBlock label={t("settings_data_prior_installs_block")}>

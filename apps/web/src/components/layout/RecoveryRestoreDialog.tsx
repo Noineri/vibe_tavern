@@ -34,13 +34,16 @@
  * draws only: it decides nothing about the server — the list and the
  * staging go through the recovery seam's discriminated results, and the
  * status (the update's copy by name and the action token) arrives through
- * props.
+ * props. OF-13: while the staging runs, the dialog polls the recovery
+ * app's progress route and draws the live steps display under the busy
+ * sentence (the shared display of the Data section's flows).
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import * as RadioGroup from "@radix-ui/react-radio-group";
-import type { RecoveryBackupsResponse, RecoveryStatusResponse } from "@vibe-tavern/api";
+import type { RecoveryBackupsResponse, RecoveryStatusResponse, RestoreProgressWireResponse } from "@vibe-tavern/api";
 import { fetchRecoveryBackups, stageRecoveryRestore, type RecoveryRestoreRefusalFacts, type RecoveryRestoreStageResult } from "../../api/recovery-api.js";
+import { fetchRecoveryRestoreProgress } from "../../api/restore-progress-api.js";
 import { recoveryRestoreFailureKey } from "../../api/recovery-restore-failure-key.js";
 import { useIsMobile } from "../../hooks/use-mobile.js";
 import { useT } from "../../i18n/context.js";
@@ -48,6 +51,7 @@ import { cn } from "../../lib/cn.js";
 import { ARCHIVE_CONTENT_KEYS, ARCHIVE_IDENTITY_KEYS, archiveIdentity } from "../../lib/archive-identity.js";
 import { formatArchiveDate } from "../../lib/format-archive-date.js";
 import { formatBytes } from "../../lib/format-bytes.js";
+import { RestoreProgressDetail, RESTORE_PROGRESS_POLL_INTERVAL_MS } from "../settings/backup-restore/restore-progress.js";
 import { BottomSheet } from "../shared/BottomSheet.js";
 import { DestructiveConfirmModal } from "../shared/destructive-confirm-modal.js";
 import { Icons } from "../shared/icons.js";
@@ -120,6 +124,37 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 
 	const restorePointPath = recovery.failure.restorePointPath;
 	const restorePointName = restorePointPath === null ? null : archiveNameOfRestorePoint(restorePointPath);
+
+	// OF-13: while the staging POST is in flight, the dialog polls the
+	// recovery app's progress route (the same record the healthy server's
+	// backup route answers) at the loading placeholder's one-second
+	// interval, and draws the live steps display under the busy sentence —
+	// the recovery preparation is the same validation-and-marker staging
+	// the Data section's flows are, and it takes minutes on a big archive.
+	// A null answer (a hiccup, a 403, the exit) draws nothing — the busy
+	// sentence stands. The poll lives exactly while the phase is staging.
+	const [progress, setProgress] = useState<RestoreProgressWireResponse | null>(null);
+	useEffect(() => {
+		if (phase.kind !== "staging") return;
+		let cancelled = false;
+		const poll = async (): Promise<void> => {
+			const record = await fetchRecoveryRestoreProgress();
+			if (cancelled || record === null) return;
+			setProgress(record);
+		};
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const schedule = (): void => {
+			if (cancelled) return;
+			timer = setTimeout(() => {
+				void poll().finally(schedule);
+			}, RESTORE_PROGRESS_POLL_INTERVAL_MS);
+		};
+		schedule();
+		return () => {
+			cancelled = true;
+			if (timer !== undefined) clearTimeout(timer);
+		};
+	}, [phase.kind]);
 
 	const loadList = useCallback(async () => {
 		const seq = ++loadSeq.current;
@@ -247,7 +282,15 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 			phaseBody = <p role="status">{t("recovery_restore_list_failed")}</p>;
 			break;
 		case "staging":
-			phaseBody = <p role="status">{t("recovery_staging")}</p>;
+			// OF-13: the busy sentence with the live steps display under it —
+			// the record the dialog polls names the step the recovery
+			// preparation is at.
+			phaseBody = (
+				<>
+					<p role="status">{t("recovery_staging")}</p>
+					<RestoreProgressDetail progress={progress} />
+				</>
+			);
 			break;
 		case "done":
 			phaseBody = (

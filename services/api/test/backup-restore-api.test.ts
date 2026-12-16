@@ -32,10 +32,12 @@ import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
 import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreProgressForTests, readRestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
 const RESTORE_URL = "/api/backup/restore";
 const STATUS_URL = "/api/backup/restore/status";
+const PROGRESS_URL = "/api/backup/restore/progress";
 
 interface ErrorEnvelope {
 	error: { kind: string; message: string; resource?: string; details?: Record<string, unknown> };
@@ -152,15 +154,20 @@ async function stageThroughRoutes(bytes: Uint8Array): Promise<string> {
 // The restore hold (RV-6) is process-global: a completed staging leaves it
 // `staged` for the exit grace plus the lift margin, so every test starts
 // from idle and the file ends clean — without it a later file in the shared
-// api-suite process would find the hold still staged.
+// api-suite process would find the hold still staged. The progress record
+// (OF-13) rides the same lifecycle; the stagers' finally clears it, and the
+// reset is the shared-suite belt.
 beforeEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterAll(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 
 describe("POST /api/backup/restore — stage, then exit once", () => {
@@ -336,5 +343,122 @@ describe("GET /api/backup/restore/status — the last swap's outcome", () => {
 		const res = await app.request(STATUS_URL, { method: "GET" });
 		expect(res.status).toBe(200);
 		expect(await res.json()).toBeNull();
+	});
+});
+
+// ── OF-13: GET /api/backup/restore/progress ──────────────────────────────────
+//
+// The route is the ONE read every waiting surface polls (the loading
+// placeholder's interval): a preparation's step facts while it runs, the
+// staged fact inside the exit grace, inactive otherwise. The record's step
+// vocabulary and lifecycle have their own unit and stager tests; these pins
+// are the route's own contract.
+
+describe("GET /api/backup/restore/progress — the preparation's step facts", () => {
+	it("answers inactive when nothing runs", async () => {
+		const res = await app.request(PROGRESS_URL, { method: "GET" });
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await res.json()).toEqual({
+			active: false,
+			staged: false,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+	});
+
+	it("answers the validating facts while a replace staging is parked in its validation", async () => {
+		const archiveBytes = await createBackupBytes();
+		const uploadId = await stageThroughRoutes(archiveBytes);
+		let probes = 0;
+		let release: () => void = () => {};
+		const parked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		// Parked at the FIRST volume probe — the incoming validation's
+		// extraction room ask — the staging's validating facts are the
+		// route's answer to a concurrent poll (a page opened meanwhile).
+		const parkingAdapter = new BackupAdapter({
+			stores,
+			dataDir,
+			statFree: async () => {
+				probes += 1;
+				if (probes === 1) await parked;
+				return Number.MAX_SAFE_INTEGER;
+			},
+		});
+		const parkingApp = new Hono()
+			.onError((error, c) => {
+				if (isDomainError(error)) {
+					return c.json(domainErrorToJson(error), new Response(null, { status: httpStatusForDomainError(error) }));
+				}
+				return c.json({ error: { kind: "Internal", message: String(error) } }, 500);
+			})
+			.route("/", createBackupRoutes(parkingAdapter, fakeExit));
+		const held = parkingApp.request(RESTORE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId, mode: "replace" }),
+		});
+		for (let turn = 0; turn < 200 && probes === 0; turn++) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		expect(probes).toBeGreaterThanOrEqual(1);
+
+		const progressRes = await parkingApp.request(PROGRESS_URL, { method: "GET" });
+		expect(progressRes.status).toBe(200);
+		expect(progressRes.headers.get("Cache-Control")).toBe("no-store");
+		expect(await progressRes.json()).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: "replace",
+			phase: "validating",
+			step: "extract",
+			repeated: false,
+		});
+
+		// Released, the staging completes: inside the exit grace the route
+		// answers the STAGED fact — the preparation is complete, the process
+		// is about to exit for the swap. This is how a page that did not
+		// confirm the restore learns it is complete.
+		release();
+		const heldResponse = await held;
+		expect(heldResponse.status).toBe(200);
+		const stagedRes = await parkingApp.request(PROGRESS_URL, { method: "GET" });
+		expect(await stagedRes.json()).toEqual({
+			active: false,
+			staged: true,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+		await waitForExit(exits.length + 1);
+	});
+
+	it("answers inactive after a refused staging — the refusal is the caller's sentence", async () => {
+		const res = await app.request(RESTORE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId: "00000000-0000-4000-8000-000000000000", mode: "replace" }),
+		});
+		expect(res.status).toBe(404);
+		const progressRes = await app.request(PROGRESS_URL, { method: "GET" });
+		expect(await progressRes.json()).toEqual({
+			active: false,
+			staged: false,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+		// The module-level belt for the shared suite process.
+		expect(readRestoreProgressSnapshot().active).toBe(false);
 	});
 });

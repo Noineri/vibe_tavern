@@ -56,6 +56,7 @@ import {
 } from "./restore-service.js";
 import { ensureRestorePointCopyFresh } from "./restore-point-writer.js";
 import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-retention.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
@@ -131,7 +132,15 @@ export async function stageRecoveryRestore(input: StageRecoveryRestoreInput): Pr
 	// Step 1 refuses before step 2: a bad name never even looks at the
 	// single-flight flag.
 	assertRestorableArchiveName(input.archiveName);
-	return runStagingExclusive(() => stageRecoveryChecked(input));
+	// OF-13: the preparation's progress record — the recovery staging's own
+	// operation kind, so a page watching the recovery screen sees the same
+	// step facts (a begin refused leaves the running record alone).
+	const tracked = beginRestoreProgress({ operation: "recovery", mode: "replace" });
+	try {
+		return await runStagingExclusive(() => stageRecoveryChecked(input));
+	} finally {
+		if (tracked) endRestoreProgress();
+	}
 }
 
 /**
@@ -366,7 +375,10 @@ async function stageRecoveryChecked(input: StageRecoveryRestoreInput): Promise<S
 	// kind (`full` for a legacy zip), `origin: "recovery"`,
 	// `restorePoint: null`, and (RV-4) the archive it was staged from. An
 	// existing marker is overwritten: the last staging intent wins, exactly
-	// as on the route.
+	// as on the route. OF-13: no restore point and no retention run here
+	// (they cannot be made — the recovery contract), so the staging phase's
+	// first step IS the marker.
+	beginStagingPhase(RESTORE_PROGRESS_STEPS.marker);
 	const nonce = crypto.randomUUID();
 	const kind = validated.manifest === null ? "full" : validated.manifest.kind;
 	const marker: PendingRestoreMarker = {
@@ -511,7 +523,15 @@ export async function stageHealthyArchiveRestore(input: StageHealthyArchiveResto
 	// Step 1 refuses before step 2: a bad name never even looks at the
 	// single-flight flag.
 	assertRestorableArchiveName(input.archiveName);
-	return runStagingExclusive(() => stageHealthyChecked(input));
+	// OF-13: the preparation's progress record — the archive-list restore's
+	// own operation kind, so a page opened on another device while the
+	// restore is being prepared sees the same step facts.
+	const tracked = beginRestoreProgress({ operation: "archive-list", mode: "replace" });
+	try {
+		return await runStagingExclusive(() => stageHealthyChecked(input));
+	} finally {
+		if (tracked) endRestoreProgress();
+	}
 }
 
 async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Promise<StagedHealthyArchiveRestore> {
@@ -547,6 +567,9 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	// audit's finding): the copy reflects the database as of its start, so a
 	// write committed during the snapshot would sit inside any reading taken
 	// after it; the baseline predates the copy point instead.
+	// OF-13: the incoming validation returned — the staging phase begins at
+	// the restore-point step (the preparation's longest single write).
+	beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 	const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 	let restorePointName: string | null = null;
 	try {
@@ -577,6 +600,8 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	let removedByRetention: readonly string[] = [];
 	if (restorePointName !== null) {
 		try {
+			// OF-13: the retention step, reported before its walk.
+			reportStagingStep(RESTORE_PROGRESS_STEPS.retention);
 			removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
 		} catch (error) {
 			input.log("[backup] restore-point retention failed", error);
@@ -621,7 +646,9 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	// 4. The marker, written LAST — the healthy form (restore point named,
 	// no origin) when there is one; the recovery variant's own form when
 	// there is not, because that form means exactly this. Both listed
-	// stagings name their source archive (RV-4).
+	// stagings name their source archive (RV-4). OF-13: the preparation's
+	// last reported step.
+	reportStagingStep(RESTORE_PROGRESS_STEPS.marker);
 	const nonce = crypto.randomUUID();
 	const kind = validated.manifest === null ? "full" : validated.manifest.kind;
 	const marker: PendingRestoreMarker = {

@@ -29,6 +29,7 @@ import {
   startStagedUpload,
 } from "../../domain/backup/upload-staging.js";
 import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
+import { beginRestoreProgress, endRestoreProgress } from "../../domain/backup/restore-progress.js";
 import {
   deleteRestorableArchive,
   listRestorableArchives,
@@ -154,20 +155,31 @@ export class BackupAdapter implements BackupRuntimeApi {
 
     validateBackupUpload = async (input: BackupValidateInput): Promise<BackupValidated> => {
         const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
-        return await validateStagedBackup({
-            archivePath: stagedUploadArchivePath(this.deps.dataDir, input.uploadId),
-            stagingRoot: backupStagingRoot(this.deps.dataDir),
-            dataDir: this.deps.dataDir,
-            readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
-            // BR-7: the merge analysis compares the staged snapshot against THIS
-            // install — the same runtime-seam db path, never a recomputed
-            // default (the validator itself still never opens the live DB; the
-            // analysis module opens it read-only).
-            currentDbPath: dbPath,
-            // RV-5b: the room asks (extraction, inspection copy, analysis copy)
-            // probe through the deps' optional seam.
-            statFree: this.deps.statFree,
-        });
+        // OF-13: the preview validation is a preparation like a staging — its
+        // step facts (extract → checks → database → merge-analysis) are what
+        // every waiting surface draws while it runs. The mode is null: the
+        // user has not chosen yet. A begin refused (a staging is running and
+        // already tracked) is left alone — this validation's end clears
+        // nothing of it.
+        const tracked = beginRestoreProgress({ operation: "upload", mode: null });
+        try {
+            return await validateStagedBackup({
+                archivePath: stagedUploadArchivePath(this.deps.dataDir, input.uploadId),
+                stagingRoot: backupStagingRoot(this.deps.dataDir),
+                dataDir: this.deps.dataDir,
+                readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
+                // BR-7: the merge analysis compares the staged snapshot against THIS
+                // install — the same runtime-seam db path, never a recomputed
+                // default (the validator itself still never opens the live DB; the
+                // analysis module opens it read-only).
+                currentDbPath: dbPath,
+                // RV-5b: the room asks (extraction, inspection copy, analysis copy)
+                // probe through the deps' optional seam.
+                statFree: this.deps.statFree,
+            });
+        } finally {
+            if (tracked) endRestoreProgress();
+        }
     };
 
     restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreStaged> => {

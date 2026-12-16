@@ -32,6 +32,7 @@ import { createVtBackup } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME } from "./upload-staging.js";
 import { backupTimestamp, writeArchiveToFile, type AutoBackupLog } from "./auto-backup-service.js";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
+import { reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { liveDbStampEquals, type LiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-retention.js";
 
@@ -167,6 +168,10 @@ export async function retakeRestorePointOnce(args: {
 }): Promise<RetakenRestorePoint> {
 	// A write overtook the snapshot: take the copy again, never refuse.
 	args.log("[backup] the live database changed while the restore was being staged — the restore point is taken again");
+	// OF-13: this is the ONE place every retake flows through (the freshness
+	// wrapper's and the merge staging's own) — the repeated fact the waiting
+	// surfaces draw is reported here, once, before the second write.
+	reportStagingStep(RESTORE_PROGRESS_STEPS.restorePoint, true);
 	let restorePointName = args.firstRestorePointName;
 	let removedByRetention: readonly string[] = [];
 	try {

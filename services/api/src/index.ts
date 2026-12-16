@@ -28,6 +28,11 @@ export type { MergeAccounting, MergePreviewDriftReason } from "./api/contract/ba
 // RV-15: the prior-install surface's wire shapes — the inventory row and its
 // stable blocked reasons (type-only, like every wire shape above).
 export type { PriorInstallEntry, PriorInstallBlockedReason } from "./api/contract/backup-api.js";
+// OF-13: the running restore preparation's step facts — the progress routes'
+// wire answer and the step codes the interface words (type-only, like every
+// wire shape above).
+export type { RestoreProgressWireResponse } from "./api/contract/backup-api.js";
+export type { RestoreProgressStep } from "./domain/backup/restore-progress.js";
 export type { StorageUsageReport, TraceCleanupPreview, TraceCleanupResult } from "./api/contract/storage-api.js";
 // RV-14: the run request (scope + preview token) and the three-way
 // compaction status — the client seam and the cleanup block read both.

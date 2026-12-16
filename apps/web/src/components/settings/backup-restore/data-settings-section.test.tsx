@@ -279,6 +279,17 @@ const PRIOR_UNSAFE = {
 };
 /** The validate route's answer — flipped to a remote or zero-conflict preview per test. */
 let validateAnswer: Record<string, unknown> = PREVIEW;
+/** When set, the next validate POST parks until the test releases it — the
+ *  validating phase's persistent frame the progress-display assertions read
+ *  (OF-13). */
+let parkNextValidate = false;
+let releaseValidate: (() => void) | null = null;
+/** The progress route's answer (OF-13) — the running preparation's step
+ *  facts. The standing default is the INACTIVE record: every test that does
+ *  not exercise the progress display sees nothing new, exactly what the
+ *  inactive server answers. */
+const PROGRESS_INACTIVE = { active: false, staged: false, operation: null, mode: null, phase: null, step: null, repeated: false };
+let progressAnswer: Record<string, unknown> = PROGRESS_INACTIVE;
 /** The restore-status route's answer — the recorded outcome after a restart
  *  (the standing default; the restart-wait tests re-point this per read). */
 let restoreStatusAnswer: unknown = null;
@@ -444,6 +455,9 @@ beforeEach(() => {
   releaseCleanupPreview = null;
   failNextCleanupPreview = false;
   validateAnswer = PREVIEW;
+  parkNextValidate = false;
+  releaseValidate = null;
+  progressAnswer = PROGRESS_INACTIVE;
   restoreStatusAnswer = null;
   restoreStatusReply = () => reply(restoreStatusAnswer);
   healthScript = [];
@@ -524,7 +538,14 @@ beforeEach(() => {
     if (method === "POST" && url.startsWith("/api/backup/upload/") && url.endsWith("/complete")) {
       return reply({ uploadId: "upload", size: 1024, sha256: "a".repeat(64) });
     }
-    if (method === "POST" && url.includes("/api/backup/upload/validate")) return reply(validateAnswer);
+    if (method === "POST" && url.includes("/api/backup/upload/validate")) {
+      if (parkNextValidate) {
+        parkNextValidate = false;
+        await new Promise<void>((resolve) => { releaseValidate = resolve; });
+      }
+      return reply(validateAnswer);
+    }
+    if (method === "GET" && url === "/api/backup/restore/progress") return reply(progressAnswer);
     if (method === "POST" && url === "/api/backup/restore") {
       restoreBodies.push(init?.body);
       if (parkNextRestore) {
@@ -2402,5 +2423,171 @@ describe("trace cleanup", () => {
     expect(confirm.disabled).toBe(true);
     expect(confirm.className).toContain("disabled:opacity-40");
     expect(confirm.className).toContain("disabled:cursor-not-allowed");
+  });
+});
+
+describe("the preparation's steps display (OF-13)", () => {
+  // The server's progress record (the wire answer the mock carries): the
+  // validating facts with the mode still null (the user has not chosen yet),
+  // the staging facts with the mode named, the retake's second pass, and the
+  // staged completion the poll turns into the restart notice.
+  const PROGRESS_VALIDATING = { active: true, staged: false, operation: "upload", mode: null, phase: "validating", step: "extract", repeated: false };
+  const PROGRESS_STAGING = { active: true, staged: false, operation: "upload", mode: "replace", phase: "staging", step: "restore-point", repeated: false };
+  const PROGRESS_REPEATED = { ...PROGRESS_STAGING, repeated: true };
+  const PROGRESS_STAGED = { active: false, staged: true, operation: null, mode: null, phase: null, step: null, repeated: false };
+
+  test("the validating phase draws the step the validation is at, with the preparation's facts — and no midway panel", async () => {
+    parkNextValidate = true;
+    progressAnswer = PROGRESS_VALIDATING;
+    const view = render(<DataSettingsSection />);
+    // Pick → the upload settles → the validating phase (the validate POST
+    // parked, so the phase stands for the assertions).
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pickedFile()] } });
+    expect(await view.findByText("settings_data_restore_uploading")).toBeTruthy();
+    expect(await view.findByText("recovery_staging")).toBeTruthy();
+
+    // The section's poll answers the record: the validating step's sentence
+    // under the spinner line.
+    expect(await view.findByText("restore_progress_step_extract")).toBeTruthy();
+    // The display is the one place that carries the preparation's facts:
+    // it runs in Vibe Tavern itself (the page may be closed, the phone
+    // locked), stopping the app before it finishes changes nothing, and the
+    // app closes when it completes.
+    expect(view.getByText("restore_progress_runs_in_app")).toBeTruthy();
+    expect(view.getByText("restore_progress_stop_before_end")).toBeTruthy();
+    expect(view.getByText("restore_progress_when_complete")).toBeTruthy();
+    // This page drives the wait (the block's display hold) — the midway
+    // panel at the top stands down.
+    expect(view.queryByText("restore_progress_title")).toBeNull();
+
+    // Released, the preview takes the phase's place (the refusal-free path).
+    await act(async () => {
+      releaseValidate?.();
+      await drainMicrotasks();
+    });
+    expect(await view.findByText("settings_data_restore_preview_title_versioned")).toBeTruthy();
+  });
+
+  test("the staging phase draws the staging's step; the second pass names the retake", async () => {
+    parkNextRestore = true;
+    progressAnswer = PROGRESS_STAGING;
+    const view = render(<DataSettingsSection />);
+    const confirm = await stageRestoreToConfirm(view);
+    fireEvent.click(confirm);
+    expect(await view.findByText("recovery_staging")).toBeTruthy();
+    // The staging's step sentence under the spinner line.
+    expect(await view.findByText("restore_progress_step_restore_point")).toBeTruthy();
+    // This page drives the wait — no midway panel.
+    expect(view.queryByText("restore_progress_title")).toBeNull();
+
+    // A write overtook the copy: the record names the step's second pass.
+    progressAnswer = PROGRESS_REPEATED;
+    expect(await view.findByText("restore_progress_second_pass", { exact: false })).toBeTruthy();
+
+    // Released, the staging's own answer brings the restart notice — the
+    // same non-dismissable swap, with the record's staged fact unneeded.
+    await act(async () => {
+      releaseRestore?.();
+      await drainMicrotasks();
+    });
+    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+  });
+
+  test("a page opened while a preparation runs shows the same steps, and its completion flips to the notice", async () => {
+    progressAnswer = PROGRESS_STAGING;
+    const view = render(<DataSettingsSection />);
+    // Before the first poll: nothing (the panel is the poll's answer, never
+    // a guess).
+    expect(view.queryByText("restore_progress_title")).toBeNull();
+    // The poll fires on the fake clock: the midway panel at the top names
+    // the running step — the same steps the confirming page draws.
+    expect(await view.findByText("restore_progress_title")).toBeTruthy();
+    expect(view.getByText("restore_progress_step_restore_point")).toBeTruthy();
+    expect(view.getByText("restore_progress_runs_in_app")).toBeTruthy();
+    // The section's own blocks stay around it (nothing is swapped out for a
+    // running preparation — only the completion does that).
+    expect(view.getByText("settings_data_restore_block")).toBeTruthy();
+
+    // The completion: the staged fact flips THIS page to the restart
+    // notice, exactly like the page that confirmed the restore — and the
+    // panel is gone with it.
+    progressAnswer = PROGRESS_STAGED;
+    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+    expect(view.queryByText("restore_progress_title")).toBeNull();
+    // The notice's own /health wait took the page over: the poll keeps
+    // asking (the answer script is dry, so the ask parks — the healthCalls
+    // count is the fact). The poll's interval is the production 1 s, so the
+    // wait is the resolved state at the real clock, with the generous bound.
+    await waitFor(() => expect(healthCalls).toBe(1), { timeout: 3000 });
+  });
+
+  test("the archives list's busy staging draws the step display; the midway panel stands down", async () => {
+    archivesAnswer = [ARCHIVES[0]];
+    parkNextArchiveRestore = true;
+    progressAnswer = { ...PROGRESS_STAGING, operation: "archive-list", mode: "replace" };
+    const view = render(<DataSettingsSection />);
+    const restoreButtons = await view.findAllByRole("button", { name: "recovery_restore_choose" });
+    fireEvent.click(restoreButtons[0] as HTMLButtonElement);
+    const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+    expect(confirm.length).toBe(1);
+    fireEvent.click(confirm[0] as HTMLButtonElement);
+    // The busy line with the live step sentence under it.
+    expect(await view.findByText("recovery_staging")).toBeTruthy();
+    expect(await view.findByText("restore_progress_step_restore_point")).toBeTruthy();
+    // This page drives the wait — no midway panel.
+    expect(view.queryByText("restore_progress_title")).toBeNull();
+    // Released, the notice takes over.
+    await act(async () => {
+      releaseArchiveRestore?.();
+      await drainMicrotasks();
+    });
+    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+  });
+
+  test("the preparation's sentences are the owner's to read, English and Russian", async () => {
+    progressAnswer = PROGRESS_STAGING;
+    await act(async () => {
+      await i18next.changeLanguage("en");
+    });
+    const en = render(
+      <LocaleProvider initialLocale="en">
+        <DataSettingsSection />
+      </LocaleProvider>,
+    );
+    expect(await en.findByText("Preparing the restore…")).toBeTruthy();
+    expect(en.getByText("Saving a safety copy of your current data…")).toBeTruthy();
+    expect(
+      en.getByText("The preparation runs in Vibe Tavern itself — you can close this page and lock your phone; it goes on."),
+    ).toBeTruthy();
+    expect(
+      en.getByText("Stopping Vibe Tavern before it finishes changes nothing — your data stays as it is."),
+    ).toBeTruthy();
+    expect(
+      en.getByText("When it finishes, Vibe Tavern closes — start it again to apply the restore."),
+    ).toBeTruthy();
+    en.unmount();
+
+    await act(async () => {
+      await i18next.changeLanguage("ru");
+    });
+    const ru = render(
+      <LocaleProvider initialLocale="ru">
+        <DataSettingsSection />
+      </LocaleProvider>,
+    );
+    expect(await ru.findByText("Готовлю восстановление…")).toBeTruthy();
+    expect(ru.getByText("Сохраняю страховочную копию текущих данных…")).toBeTruthy();
+    expect(
+      ru.getByText("Подготовка идёт в самом Vibe Tavern — эту страницу можно закрыть, а телефон заблокировать: она не прервётся."),
+    ).toBeTruthy();
+    expect(
+      ru.getByText("Если остановить Vibe Tavern до завершения — ничего не изменится: ваши данные останутся как есть."),
+    ).toBeTruthy();
+    expect(
+      ru.getByText("Когда подготовка закончится, Vibe Tavern закроется — запустите его снова, чтобы применить восстановление."),
+    ).toBeTruthy();
+    ru.unmount();
   });
 });

@@ -14,6 +14,7 @@ import type { BackupRuntimeApi, BackupValidateWireResponse } from "../contract/b
 import type { RecoveryRestoreResponse } from "../contract/recovery-api.js";
 import { isDirectLocalRequest } from "../../domain/mobile-access/direct-local.js";
 import { shutdownAfterUpdate } from "../../domain/update/update-orchestrator.js";
+import { readRestoreProgressSnapshot } from "../../domain/backup/restore-progress.js";
 import { stopRuntimeServer } from "../../server/runtime-shutdown.js";
 import { validation } from "../../shared/errors.js";
 
@@ -159,6 +160,18 @@ function requestIsDirectLocal(c: Context): boolean {
  * body is the result the start-up hook wrote (ok, or failed with its stable
  * reason code), or literal `null` when no outcome is recorded. The client
  * reads it after a restart to report how the swap went; BR-10 owns the copy.
+ *
+ * GET /api/backup/restore/progress (OF-13): the running restore preparation's
+ * step facts — the ONE record the domain keeps of what the validation or the
+ * staging is doing right now (the wire shape is the contract's
+ * `RestoreProgressWireResponse`, aliased from the progress module). A read
+ * like the status route, so it passes the restore-hold middleware's grace
+ * window too: while the hold is `staged` it answers the staged snapshot (the
+ * preparation is complete, the process is about to exit for the swap) — that
+ * is how a page that did not confirm the restore learns it is complete. The
+ * confirming page, a page opened meanwhile, and the recovery dialog all poll
+ * it at the loading placeholder's one-second interval; the route adds
+ * nothing: the snapshot is the domain module's own read.
  *
  * GET /api/backup/archives + POST /api/backup/archives/restore + DELETE
  * /api/backup/archives/:name (BR-10): the Data section's archive surface —
@@ -345,6 +358,14 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
     .get("/api/backup/restore/status", async (c) => {
       const outcome = await runtime.readRestoreStatus();
       return c.json(outcome, 200, { "Cache-Control": "no-store" });
+    })
+    // ── OF-13: the running preparation's step facts ────────────────────────
+    // The record is the progress module's own read (routes add nothing); the
+    // staged hold's answer rides inside the snapshot, so the exit grace's
+    // "the preparation is complete" fact is the same route.
+    .get("/api/backup/restore/progress", async (c) => {
+      const progress = readRestoreProgressSnapshot();
+      return c.json(progress, 200, { "Cache-Control": "no-store" });
     })
     // ── BR-10: the Data section's archive surface ──────────────────────────
     // Since RV-0 every one of the three answers EVERY device the owner

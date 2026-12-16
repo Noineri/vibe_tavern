@@ -128,6 +128,7 @@ import { writeFileAtomic } from "@vibe-tavern/db";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { abandonRestoreStaging, beginRestorePreparation, completeRestoreStaging, getRestoreHold } from "./restore-hold.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
 import type { MergeAccounting } from "./merge-accounting.js";
@@ -512,7 +513,16 @@ export async function stageReplaceRestore(input: StageReplaceRestoreInput): Prom
 			mode: input.mode,
 		});
 	}
-	return runStagingExclusive(() => stageChecked(input));
+	// OF-13: the preparation's progress record — begun for the single-flight
+	// gate's whole life, ended when it settles either way. A begin refused
+	// (another preparation is tracked — this staging is about to be refused
+	// by the hold) leaves the running preparation's record alone.
+	const tracked = beginRestoreProgress({ operation: "upload", mode: "replace" });
+	try {
+		return await runStagingExclusive(() => stageChecked(input));
+	} finally {
+		if (tracked) endRestoreProgress();
+	}
 }
 
 async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedReplaceRestore> {
@@ -542,6 +552,10 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 
 	// 2–3. The restore point: complete, verified readable, renamed into place.
+	// OF-13: the incoming validation returned — the preparation's staging
+	// phase begins here, at the restore-point step (its write is the slow
+	// part: the snapshot, the verify read-back, the rename).
+	beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 	const firstRestorePointName = await writeRestorePoint({
 		dataDir,
 		dbPath,
@@ -556,6 +570,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	});
 
 	// 4. Retention — only after the complete, verified write.
+	reportStagingStep(RESTORE_PROGRESS_STEPS.retention);
 	const removedByRetention = await retainRestorePoints(backupsDir, RESTORE_POINT_KEEP_COUNT, input.log);
 
 	// 4b. The freshness pass (RV-6): the stamp is read again right before
@@ -586,6 +601,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	const removedByRetentionAll = [...removedByRetention, ...freshness.removedByRetention];
 
 	// 5. The marker, written LAST.
+	reportStagingStep(RESTORE_PROGRESS_STEPS.marker);
 	const nonce = crypto.randomUUID();
 	const marker: PendingRestoreMarker = {
 		markerVersion: 1,

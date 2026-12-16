@@ -13,6 +13,7 @@ import type { MergeAnalysis } from "../../domain/backup/backup-merge-analysis.js
 import type { StagedMergeRestore } from "../../domain/backup/merge-restore-staging.js";
 import type { RestorableArchive, RestorableArchiveKind, StagedReplaceRestore } from "../../domain/backup/restore-service.js";
 import type { PriorInstallBlockedReason, PriorInstallEntry } from "../../domain/backup/prior-installs.js";
+import type { RestoreProgressSnapshot } from "../../domain/backup/restore-progress.js";
 import type { RecoveryRestoreResponse } from "./recovery-api.js";
 import type { PendingRestoreResult } from "../../server/pending-restore.js";
 
@@ -137,6 +138,29 @@ export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
  * `library_changed_after_copy`), present only when it may.
  */
 export type BackupRestoreStatus = PendingRestoreResult | null;
+
+/**
+ * The running restore preparation's step facts (OF-13), aliased from the
+ * progress module's own export (one source per shape) — the wire answer of
+ * `GET /api/backup/restore/progress` (and of the recovery app's
+ * `/api/recovery/restore/progress` twin, which answers the same record).
+ *
+ * `active` — a preparation is running RIGHT NOW (the validating facts or the
+ * staging facts ride: which restore (`operation`), the mode when it is known
+ * (null while a preview is being validated), the phase, the step, and
+ * `repeated` — the step running its SECOND time, the retake a write that
+ * overtook the copy forced). `staged` — the preparation completed and the
+ * process is inside its exit grace for the swap (the facts are already
+ * cleared; the surfaces show their completion notices, not the steps). Both
+ * false — nothing is going on, every fact null.
+ *
+ * The step codes are the progress module's stable vocabulary
+ * (`RestoreProgressStep`): `extract`, `checks`, `database`,
+ * `merge-analysis` (the validating four), `merge`, `merged-file`,
+ * `media-ops`, `restore-point`, `retention`, `marker` (the stagers'). The
+ * interface's sentence keys map from them.
+ */
+export type RestoreProgressWireResponse = RestoreProgressSnapshot;
 
 /**
  * The wire preview the validate route answers (BR-10 reads it): exactly the

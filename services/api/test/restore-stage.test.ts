@@ -61,6 +61,7 @@ import {
 } from "../src/domain/backup/restore-service.js";
 import { DomainError } from "../src/shared/errors.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
 import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 
@@ -353,7 +354,7 @@ async function putBackupArchive(fixture: RestoreStageFixture, archiveName: strin
 async function runRecoveryStage(
 	fixture: RestoreStageFixture,
 	archiveName: string,
-	overrides: Partial<Pick<StageRecoveryRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log">> = {},
+	overrides: Partial<Pick<StageRecoveryRestoreInput, "now" | "readRunningMigrationJournal" | "readApplicationMigrationJournal" | "link" | "rm" | "log" | "statFree">> = {},
 ): Promise<StagedRecoveryRestore> {
 	return stageRecoveryRestore({
 		archiveName,
@@ -363,6 +364,7 @@ async function runRecoveryStage(
 		now: overrides.now,
 		link: overrides.link,
 		rm: overrides.rm,
+		statFree: overrides.statFree,
 		log: overrides.log ?? (() => {}),
 	});
 }
@@ -458,15 +460,21 @@ async function probeHardLinks(dir: string): Promise<boolean> {
 // The restore hold (RV-6) is process-global: a completed staging leaves it
 // `staged` for the exit grace plus the lift margin, so every test starts
 // from idle and every file ends clean — without it a later file in the
-// shared api-suite process would find the hold still staged.
+// shared api-suite process would find the hold still staged. The progress
+// record (OF-13) rides the same lifecycle; the stagers' own finally clears
+// it on every settled path, and the reset is the belt the shared suite
+// process needs.
 beforeEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterEach(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 afterAll(() => {
 	__resetRestoreHoldForTests();
+	__resetRestoreProgressForTests();
 });
 
 describe("stageReplaceRestore — the staging contract (BR-6/A)", () => {
@@ -2084,5 +2092,130 @@ describe("writeMarker — the one atomic marker write (SU-12/A3)", () => {
 		} finally {
 			release();
 		}
+	});
+});
+
+// ── OF-13: the preparation's progress record ─────────────────────────────────
+//
+// The stagers report their steps into the restore-progress record; the
+// progress routes answer the snapshot to every waiting surface. These tests
+// sample the record at the volume probe's room asks — the ONE seam every
+// heavy copy asks through, whose calls sit exactly at the step boundaries
+// the preparation reports — so the trail is deterministic without parking:
+// each entry is the snapshot as the staging crossed that boundary. The
+// record always ends clear: the stager's finally runs on every settled path.
+
+/** A statFree seam that records the progress snapshot at every room ask
+ *  (and always answers "plenty"), for the trail assertions below. */
+function stepTrail(): { statFree: (path: string) => Promise<number>; trail: RestoreProgressSnapshot[] } {
+	const trail: RestoreProgressSnapshot[] = [];
+	return {
+		trail,
+		statFree: async () => {
+			trail.push(readRestoreProgressSnapshot());
+			return Number.MAX_SAFE_INTEGER;
+		},
+	};
+}
+
+describe("the preparation's progress record (OF-13)", () => {
+	it("a replace staging reports the validation's steps, then the restore point — and ends clear", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const { statFree, trail } = stepTrail();
+
+		await runStage(fixture, uploadId, { statFree });
+
+		// The room asks sit at: the incoming validation's extraction, its DB
+		// inspection copy, and the restore-point read-back's own two. The
+		// checks step (shape, exclusions, checksums) makes no room ask, and
+		// the read-back's reports are NOT heard (the phase is already
+		// staging), so its asks record the restore-point step.
+		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database", "restore-point", "restore-point"]);
+		// The first ask — the validating phase's facts, the operation and
+		// mode named.
+		expect(trail[0]).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: "replace",
+			phase: "validating",
+			step: "extract",
+			repeated: false,
+		});
+		// The first read-back ask — the staging phase's step (its report
+		// happened before the incoming validation's inspection ask recorded
+		// "database").
+		expect(trail[2]).toEqual({
+			active: true,
+			staged: false,
+			operation: "upload",
+			mode: "replace",
+			phase: "staging",
+			step: "restore-point",
+			repeated: false,
+		});
+		// The staging settled: the record is cleared, and the completed
+		// staging's hold answers the STAGED snapshot — the preparation is
+		// complete, the process is inside its exit grace for the swap. (The
+		// afterEach resets the hold; the lift is the hold module's own test.)
+		expect(readRestoreProgressSnapshot()).toEqual({
+			active: false,
+			staged: true,
+			operation: null,
+			mode: null,
+			phase: null,
+			step: null,
+			repeated: false,
+		});
+	});
+
+	it("a retaken copy reports the restore-point step a second time — the repeated fact", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const { statFree, trail } = stepTrail();
+		// A REAL write after the first stamp reading — the retake follows.
+		const { seam } = writeAfterReading(fixture, "written during the progress-trail staging", [1]);
+
+		await runStage(fixture, uploadId, { statFree, readLiveDbStamp: seam });
+
+		// The retake's own write and its read-back's asks record the
+		// restore-point step with the repeated fact; the first pass's asks
+		// recorded it without.
+		const firstPass = trail.filter((snapshot) => snapshot.step === "restore-point" && !snapshot.repeated);
+		const retaken = trail.filter((snapshot) => snapshot.step === "restore-point" && snapshot.repeated);
+		expect(firstPass.length).toBeGreaterThan(0);
+		expect(retaken.length).toBeGreaterThan(0);
+		expect(retaken[0]?.operation).toBe("upload");
+	});
+
+	it("the healthy listed restore names the archive-list operation over the same steps", async () => {
+		const fixture = await makeFixture();
+		const archiveName = "auto-2026-12-01T00-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, archiveName);
+		const { statFree, trail } = stepTrail();
+
+		await runHealthyStage(fixture, archiveName, { statFree });
+
+		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database", "restore-point", "restore-point"]);
+		expect(trail[0]).toMatchObject({ active: true, operation: "archive-list", mode: "replace", phase: "validating", step: "extract" });
+		expect(trail[2]).toMatchObject({ phase: "staging", step: "restore-point", repeated: false });
+		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
+	});
+
+	it("the recovery staging names the recovery operation; its staging phase is the marker alone", async () => {
+		const fixture = await makeFixture();
+		const archiveName = "auto-2026-12-02T00-00-00-000Z.vtbackup";
+		await putBackupArchive(fixture, archiveName);
+		const { statFree, trail } = stepTrail();
+
+		await runRecoveryStage(fixture, archiveName, { statFree });
+
+		// No restore point is written (it cannot be — the recovery contract),
+		// so the asks are the incoming validation's two, both validating (the
+		// second at the database step — the checks step makes no room ask).
+		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database"]);
+		expect(trail[0]).toMatchObject({ active: true, operation: "recovery", mode: "replace", phase: "validating", step: "extract" });
+		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
 	});
 });
