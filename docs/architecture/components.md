@@ -1379,6 +1379,8 @@ The list is the server's: the display renders the record of `GET /api/backup/res
 
 - The order on the surface, top to bottom: the line with the spinner and the running time; the lead sentence above the list; the step list; the two sentences under the list.
 - A finished step shows a check and dimmed text, the running one normal text with its share (`N of M files`, only while the step's own loop counts), a waiting one dimmed text.
+- The share's two numbers are grouped the way the interface's language groups them (`formatGroupedNumber` in `apps/web/src/lib`).
+- The share's ending follows the language's plural rule: the raw total goes to the translation as `count` — the number alone chooses the form — and the grouped spelling travels in its own `{total}` variable (the language guide, `docs/guides/adding-a-language.md`).
 - A preview validation — the upload flow's first phase, before anything is confirmed — shows the time and the list alone: a closed page loses its preview, so nothing there may promise that the page can be closed or that the application will close.
 - A staging shows the lead above the list and the two sentences under it; while a step runs its second pass, the second-pass sentence stands in place of the lead.
 - The running time is `m:ss` below an hour and `h:mm:ss` beyond; it moves every second between two answers and is set right by each answer.
