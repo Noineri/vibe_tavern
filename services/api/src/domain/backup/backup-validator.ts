@@ -149,7 +149,7 @@ import { FOLDED_WAL_SIDECAR_REASON, LOST_WAL_SIDECAR_REASON, reconcileLegacyWalS
 import { FILESYSTEM_IS_CASE_INSENSITIVE, SNAPSHOT_ARCHIVE_NAME, isExcludedDataDirPath, matchingDataDirExclusion } from "./backup-service.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "./upload-staging.js";
 import { type BackupManifest, type BackupManifestEntry } from "./backup-manifest.js";
-import { reportValidationStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
+import { reportValidationShare, reportValidationStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -199,9 +199,20 @@ export interface ValidateStagedBackupInput {
 	 * RV-5b test seam at the real extraction boundary: defaults to the ONE
 	 * extractor (`extractArchive`); a test throws the system's no-space
 	 * error here to pin the mid-extraction classification through the real
-	 * validator.
+	 * validator. The extractor's third argument is OF-13's share observer —
+	 * the extraction loop's own done/total; a test may wrap it to sample the
+	 * record mid-loop or throw through it (the loop guards the invocation,
+	 * so a throwing reporter changes neither the outcome nor the files).
 	 */
-	readonly extract?: (archivePath: string, destDir: string) => Promise<void>;
+	readonly extract?: (archivePath: string, destDir: string, onShare?: (done: number, total: number) => void) => Promise<void>;
+	/**
+	 * OF-13 test seam at the manifest checksums' share report: defaults to
+	 * the ONE progress wiring (`reportValidationShare` — heard only while
+	 * the phase is validating); a test collects through it to pin the
+	 * loop's own numbers on a fixture where they are known. The loop guards
+	 * the call, so a throwing observer changes nothing.
+	 */
+	readonly onChecksumShare?: (done: number, total: number) => void;
 	/**
 	 * OF-1 test seam at the real inspection-copy boundary (owner,
 	 * 2026-12-13: a volume failure at the copy answers the named storage
@@ -449,9 +460,12 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 		try {
 			// OF-13: the extraction is the preparation's first long step — a
 			// gigabyte archive spends minutes here — so the step report goes out
-			// before the first entry is written.
+			// before the first entry is written, and the loop's own share rides
+			// with it (done/total per file entry, heard only while validating —
+			// the restore-point read-back's extraction cannot overwrite the
+			// staging's share).
 			reportValidationStep(RESTORE_PROGRESS_STEPS.extract);
-			await (input.extract ?? extractArchive)(archiveResolved, extractionDir);
+			await (input.extract ?? extractArchive)(archiveResolved, extractionDir, (done, total) => reportValidationShare(done, total));
 		} catch (error) {
 			// RV-5b: a VOLUME failure (the disk filled mid-entry, a refused
 			// permission, an I/O error) is the named storage refusal — never
@@ -487,6 +501,7 @@ export async function validateStagedBackup(input: ValidateStagedBackupInput): Pr
 			dataDir: input.dataDir,
 			keepMergeCopy: input.keepMergeCopy === true,
 			statFree: input.statFree,
+			...(input.onChecksumShare !== undefined ? { onChecksumShare: input.onChecksumShare } : {}),
 			...(input.writeInspectionCopy !== undefined ? { writeInspectionCopy: input.writeInspectionCopy } : {}),
 			...(input.logReadBudgetBytes !== undefined ? { logReadBudgetBytes: input.logReadBudgetBytes } : {}),
 			...(input.readLog !== undefined ? { readLog: input.readLog } : {}),
@@ -518,6 +533,7 @@ async function checkExtractedArchive(input: {
 	readonly dataDir: string;
 	readonly keepMergeCopy: boolean;
 	readonly statFree?: StatFreeBytes;
+	readonly onChecksumShare?: (done: number, total: number) => void;
 	readonly writeInspectionCopy?: WriteInspectionCopy;
 	readonly logReadBudgetBytes?: number;
 	readonly readLog?: ReadLegacyWalBytes;
@@ -597,9 +613,14 @@ async function checkExtractedArchive(input: {
 		if (unlisted !== undefined) {
 			throw unprocessable("The archive carries a file its manifest does not list.", { reason: "unlisted_entry", path: unlisted });
 		}
-		for (const entry of manifest.entries) {
-			// Dropped entries are not being restored — their checksums are moot.
-			if (droppedPaths.has(entry.path)) continue;
+		// OF-13: the loop's own share — the entries this pass actually
+		// checksums (a dropped entry's checksum is moot — it is not being
+		// restored), counted as they finish. Heard only while validating;
+		// guarded — a throwing observer can neither stop nor reorder a step.
+		const checkable = manifest.entries.filter((entry) => !droppedPaths.has(entry.path));
+		const reportChecksumShare = input.onChecksumShare ?? ((done: number, total: number) => reportValidationShare(done, total));
+		let checked = 0;
+		for (const entry of checkable) {
 			// Path safety at the read, re-derived through the ONE check: a
 			// manifest entry must resolve INSIDE the extraction dir, or the
 			// archive lies about its own shape. (The shape parser already
@@ -610,6 +631,12 @@ async function checkExtractedArchive(input: {
 				throw invalidManifest(`entry path escapes the archive root: ${entry.path}`);
 			}
 			await assertEntryChecksum(entry, safePath);
+			checked += 1;
+			try {
+				reportChecksumShare(checked, checkable.length);
+			} catch {
+				// Observational only — the checksums go on.
+			}
 		}
 	}
 

@@ -67,7 +67,6 @@ installI18nContextSeam({
 		"recovery_restore_choose",
 		"recovery_confirm_title",
 		"recovery_confirm_body",
-		"recovery_staging",
 		"recovery_done_title",
 		"recovery_done_body",
 		"recovery_failed_title",
@@ -194,7 +193,6 @@ const COPY = {
 	empty: "There is no backup in the backups folder.",
 	listFailed: "The list of backups could not be read. Close this window and try again.",
 	restoreChoose: "Restore",
-	staging: "Checking the backup… This can take a couple of minutes.",
 	doneTitle: "Done",
 	doneBody: "The app will close — start it again and it will bring your data back from the backup.",
 	failedTitle: "It did not work",
@@ -686,10 +684,13 @@ describe("RecoveryRestoreDialog staging", () => {
 		return { ...harness, view, spiedClose };
 	}
 
-	it("shows the busy line with nothing clickable, and stages exactly once with the chosen name", async () => {
+	it("shows the waiting display with nothing clickable, and stages exactly once with the chosen name", async () => {
 		const { view } = await stageInFlight();
 
-		expect(bodyText()).toContain(COPY.staging);
+		// OF-13 rework: the staging phase draws the steps display (its spinner
+		// line from the first frame — the record fills the rest in); no static
+		// busy sentence stands here anymore.
+		expect(document.querySelector(".animate-spin")).not.toBeNull();
 		expect(document.querySelectorAll("button")).toHaveLength(0);
 		// SU-11/P item 2: there is nothing to choose while the archive is
 		// checked — the visible subtitle is not rendered. (The desktop Modal's
@@ -700,13 +701,13 @@ describe("RecoveryRestoreDialog staging", () => {
 
 	// OF-13: while the staging POST is in flight, the dialog polls the
 	// recovery app's progress route (the loading placeholder's one-second
-	// interval) and draws the live steps display under the busy sentence —
-	// the same display the Data section's flows draw. The teaching sentences
-	// ride under the step (the preparation runs in the app itself, a stop
-	// changes nothing, the app closes when it completes). Before the first
-	// poll answers (a route that answers nothing, a 403), the busy sentence
-	// stands alone.
-	it("the staging draws the progress route's step display under the busy sentence (OF-13)", async () => {
+	// interval) and draws the live steps display — the spinner line with the
+	// running time, the step list in the server's order, the lead and the two
+	// teaching sentences (the same display the Data section's flows draw; no
+	// static busy sentence stands here anymore). Before the first poll
+	// answers (a route that answers nothing, a 403), the spinner line stands
+	// alone.
+	it("the staging draws the progress route's live display (OF-13)", async () => {
 		let release!: (response: Response) => void;
 		const parked = new Promise<Response>((resolve) => {
 			release = resolve;
@@ -717,8 +718,13 @@ describe("RecoveryRestoreDialog staging", () => {
 			operation: "recovery",
 			mode: "replace",
 			phase: "validating",
-			step: "extract",
-			repeated: false,
+			elapsedMs: 65_000,
+			steps: [
+				{ step: "extract", state: "running", repeated: false, share: null },
+				{ step: "checks", state: "waiting", repeated: false, share: null },
+				{ step: "database", state: "waiting", repeated: false, share: null },
+				{ step: "marker", state: "waiting", repeated: false, share: null },
+			],
 		};
 		globalThis.fetch = mockFetch(async (input) => {
 			const url = String(input);
@@ -736,13 +742,15 @@ describe("RecoveryRestoreDialog staging", () => {
 			fireEvent.click(within(confirmDialog(dateOf(AUTO_BACKUP))).getByRole("button", { name: COPY.restoreChoose }));
 		});
 
-		// The busy sentence stands; the poll's answer adds the step sentence
-		// and the preparation's facts (raw keys — the seam echoes them).
-		expect(bodyText()).toContain(COPY.staging);
-		await waitFor(() => expect(bodyText()).toContain("restore_progress_step_extract"), { timeout: 3000 });
-		expect(bodyText()).toContain("restore_progress_runs_in_app");
-		expect(bodyText()).toContain("restore_progress_stop_before_end");
-		expect(bodyText()).toContain("restore_progress_when_complete");
+		// The poll's answer fills the display in: the running time, the
+		// recovery staging's step list, the lead and the two teaching
+		// sentences (raw keys — the seam echoes them). No old busy sentence.
+		await waitFor(() => expect(bodyText()).toContain("settings_data_restore_step_extracting"), { timeout: 3000 });
+		expect(document.querySelector("[role='timer']")).not.toBeNull();
+		expect(bodyText()).toContain("settings_data_restore_progress_lead");
+		expect(bodyText()).toContain("settings_data_restore_progress_next");
+		expect(bodyText()).toContain("settings_data_restore_progress_stop");
+		expect(bodyText()).not.toContain("recovery_staging");
 		// Still unclosable.
 		await act(async () => {
 			fireEvent.keyDown(document.body, { key: "Escape" });
@@ -757,15 +765,17 @@ describe("RecoveryRestoreDialog staging", () => {
 		expect(bodyText()).toContain(COPY.doneTitle);
 	});
 
-	it("the busy sentence stands alone before the progress route answers (OF-13)", async () => {
+	it("the spinner line stands alone before the progress route answers (OF-13)", async () => {
 		// stageInFlight's mock answers no progress route (a throw — a route
-		// this build cannot reach): the poll's answer is null and the busy
-		// sentence stands alone, exactly as before OF-13.
+		// this build cannot reach): the poll's answer is null and the
+		// display's spinner line stands alone — nothing may promise what no
+		// record has said.
 		const { parked, release } = await stageInFlight();
 
-		expect(bodyText()).toContain(COPY.staging);
+		expect(document.querySelector(".animate-spin")).not.toBeNull();
+		expect(bodyText()).not.toContain("settings_data_restore_progress_lead");
 		// Released, the done notice takes the phase's place — the answerless
-		// polls never put anything where the sentence stood.
+		// polls never put anything where the display stood.
 		await act(async () => {
 			release(jsonResponse({ restartRequired: true, name: AUTO_BACKUP.name, kind: "db-only", createdAt: null }, 200));
 			await parked;
@@ -774,13 +784,13 @@ describe("RecoveryRestoreDialog staging", () => {
 	});
 
 	it("cannot be closed while the archive is being checked", async () => {
-		const { view, spiedClose } = await stageInFlight();
+		const { spiedClose } = await stageInFlight();
 
 		await act(async () => {
 			fireEvent.keyDown(document.body, { key: "Escape" });
 		});
 		expect(spiedClose).not.toHaveBeenCalled();
-		expect(bodyText()).toContain(COPY.staging);
+		expect(document.querySelector(".animate-spin")).not.toBeNull();
 	});
 
 	it("a 200 brings the done notice with no buttons, and still cannot be closed", async () => {
@@ -1013,15 +1023,22 @@ describe("RecoveryRestoreDialog the staging lock on the phone shell (SU-12/B ite
 		expect(bodyText()).toContain(lockedText);
 	}
 
+	/** The sheet is up and the staging display's spinner line stands in it
+	 *  (the staging phase's locked look — the record fills the rest in). */
+	function assertSheetStillLockedOnStaging(): void {
+		expect(document.querySelector(".bs-popup")).toBeTruthy();
+		expect(document.querySelector(".animate-spin")).not.toBeNull();
+	}
+
 	it("stays open through a backdrop press, a real swipe and Escape while the archive is being checked; onClose never fires", async () => {
 		const { view, spiedClose } = await phoneStageInFlight();
-		expect(bodyText()).toContain(COPY.staging);
+		expect(document.querySelector(".animate-spin")).not.toBeNull();
 
 		// 1. Escape.
 		await act(async () => {
 			fireEvent.keyDown(document.body, { key: "Escape" });
 		});
-		assertSheetStillLocked(COPY.staging);
+		assertSheetStillLockedOnStaging();
 		expect(spiedClose).not.toHaveBeenCalled();
 
 		// 2. A backdrop press (pointerdown + click on the real scrim).
@@ -1031,7 +1048,7 @@ describe("RecoveryRestoreDialog the staging lock on the phone shell (SU-12/B ite
 			fireEvent.pointerDown(scrim!);
 			fireEvent.click(scrim!);
 		});
-		assertSheetStillLocked(COPY.staging);
+		assertSheetStillLockedOnStaging();
 		expect(spiedClose).not.toHaveBeenCalled();
 
 		// 3. A real downward swipe past the activation slop.
@@ -1043,10 +1060,10 @@ describe("RecoveryRestoreDialog the staging lock on the phone shell (SU-12/B ite
 			touch("touchend", 650, 250);
 			await Promise.resolve();
 		});
-		assertSheetStillLocked(COPY.staging);
+		assertSheetStillLockedOnStaging();
 		expect(spiedClose).not.toHaveBeenCalled();
 		// The confirmation above the sheet is gone; the sheet stays the topmost
-		// surface with the busy line and nothing clickable.
+		// surface with the waiting display and nothing clickable.
 		expect(document.querySelectorAll("button")).toHaveLength(0);
 		view.unmount();
 	});

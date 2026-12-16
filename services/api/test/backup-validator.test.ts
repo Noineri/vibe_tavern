@@ -53,6 +53,15 @@ import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upl
 import { DATA_DIR_EXCLUSIONS, ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import { BACKUP_FORMAT_VERSION, type BackupManifest } from "../src/domain/backup/backup-manifest.js";
 import { validateStagedBackup, isSafeRelativeEntryPath, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
+import {
+	beginRestoreProgress,
+	endRestoreProgress,
+	readRestoreProgressSnapshot,
+	reportValidationShare,
+	RESTORE_PROGRESS_STEPS,
+	__resetRestoreProgressForTests,
+	type RestoreProgressSnapshot,
+} from "../src/domain/backup/restore-progress.js";
 import { DomainError } from "../src/shared/errors.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -401,6 +410,75 @@ describe("green path — a service-built manifest archive", () => {
 		const second = await validate(join(greenUploadDir, STAGED_ARCHIVE_NAME));
 		expectSeededCounts(second.preview.entityCounts);
 		expect(await exists(join(greenUploadDir, "extracted", "characters", "planted.json"))).toBe(false);
+	});
+
+	it("reports the checksums' share from the loop's own count — known numbers, wired into the record (OF-13)", async () => {
+		const miraBytes = encode('{"name":"Mira"}');
+		const avatarBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+		const vaultBytes = encode('{"token":"install-local"}');
+		const manifest = manifestJson({
+			entries: [
+				{ path: "vibe-tavern.db", bytes: realDbBytes },
+				{ path: "characters/mira.json", bytes: miraBytes },
+				{ path: "assets/avatar.png", bytes: avatarBytes },
+				// The excluded vault is listed too: its checksum is moot (it is
+				// not being restored), so the loop's total is the three
+				// checkable entries, never four.
+				{ path: "local-provider-auth/vault.json", bytes: vaultBytes },
+			],
+		});
+		const archive = zipSync({
+			"manifest.json": manifest,
+			"vibe-tavern.db": realDbBytes,
+			"characters/mira.json": miraBytes,
+			"assets/avatar.png": avatarBytes,
+			"local-provider-auth/vault.json": vaultBytes,
+		});
+		const staged = await stageArchive(randomUUID(), archive);
+
+		// The share is heard only while the record's phase is validating, so
+		// the record is tracked around the call; the observer wraps the ONE
+		// real wiring exactly as the validator's default does — report into
+		// the record, then sample it.
+		const samples: RestoreProgressSnapshot[] = [];
+		__resetRestoreProgressForTests();
+		expect(
+			beginRestoreProgress({
+				operation: "upload",
+				mode: null,
+				steps: [RESTORE_PROGRESS_STEPS.extract, RESTORE_PROGRESS_STEPS.checks, RESTORE_PROGRESS_STEPS.database, RESTORE_PROGRESS_STEPS.mergeAnalysis],
+			}),
+		).toBe(true);
+		try {
+			await validateStagedBackup({
+				archivePath: staged.archivePath,
+				stagingRoot,
+				dataDir,
+				readRunningMigrationJournal,
+				onChecksumShare: (done, total) => {
+					reportValidationShare(done, total);
+					samples.push(readRestoreProgressSnapshot());
+				},
+			});
+
+			// The loop's own numbers: one call per checksummed entry, done
+			// counting up, the total the checkable entries — the excluded
+			// vault's checksum never counted.
+			expect(samples.map((sample) => sample.steps.find((entry) => entry.state === "running")?.share)).toEqual([
+				{ done: 1, total: 3 },
+				{ done: 2, total: 3 },
+				{ done: 3, total: 3 },
+			]);
+			// Every sample is the validating phase's checks step, the share
+			// riding the running entry alone.
+			for (const sample of samples) {
+				expect(sample).toMatchObject({ active: true, operation: "upload", mode: null, phase: "validating" });
+				expect(sample.steps.find((entry) => entry.state === "running")?.step).toBe("checks");
+			}
+		} finally {
+			endRestoreProgress();
+			__resetRestoreProgressForTests();
+		}
 	});
 });
 

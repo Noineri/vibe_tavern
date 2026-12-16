@@ -288,8 +288,15 @@ let releaseValidate: (() => void) | null = null;
  *  facts. The standing default is the INACTIVE record: every test that does
  *  not exercise the progress display sees nothing new, exactly what the
  *  inactive server answers. */
-const PROGRESS_INACTIVE = { active: false, staged: false, operation: null, mode: null, phase: null, step: null, repeated: false };
+const PROGRESS_INACTIVE = { active: false, staged: false, operation: null, mode: null, phase: null, elapsedMs: null, steps: [] };
 let progressAnswer: Record<string, unknown> = PROGRESS_INACTIVE;
+/** The progress route's ask count — the poll-stop pin (OF-13) reads it. */
+let progressCalls = 0;
+/** When set, the progress route answers the standing record ONCE and parks
+ *  every later ask — the between-answers frame the running-time pin reads
+ *  (OF-13; the section's poll holds the parked ask, one ask at a time). */
+let parkProgressAfterFirst = false;
+let releaseProgress: (() => void) | null = null;
 /** The restore-status route's answer — the recorded outcome after a restart
  *  (the standing default; the restart-wait tests re-point this per read). */
 let restoreStatusAnswer: unknown = null;
@@ -458,6 +465,9 @@ beforeEach(() => {
   parkNextValidate = false;
   releaseValidate = null;
   progressAnswer = PROGRESS_INACTIVE;
+  progressCalls = 0;
+  parkProgressAfterFirst = false;
+  releaseProgress = null;
   restoreStatusAnswer = null;
   restoreStatusReply = () => reply(restoreStatusAnswer);
   healthScript = [];
@@ -545,7 +555,15 @@ beforeEach(() => {
       }
       return reply(validateAnswer);
     }
-    if (method === "GET" && url === "/api/backup/restore/progress") return reply(progressAnswer);
+    if (method === "GET" && url === "/api/backup/restore/progress") {
+      progressCalls += 1;
+      if (parkProgressAfterFirst && progressCalls > 1) {
+        await new Promise<void>((resolve) => {
+          releaseProgress = resolve;
+        });
+      }
+      return reply(progressAnswer);
+    }
     if (method === "POST" && url === "/api/backup/restore") {
       restoreBodies.push(init?.body);
       if (parkNextRestore) {
@@ -1235,8 +1253,9 @@ describe("RV-13: the leave guard during the staging request", () => {
       const confirm = await stageRestoreToConfirm(view);
       parkNextRestore = true;
       fireEvent.click(confirm);
-      // The staging request is in flight (the spinner phase).
-      expect(await view.findByText("recovery_staging")).toBeTruthy();
+      // The staging request is in flight (the waiting display's spinner
+      // line — the record has not arrived, the spinner alone stands).
+      await waitFor(() => expect(document.querySelector(".animate-spin")).not.toBeNull());
       fireEvent.click(view.getByRole("button", { name: "close" }));
       expect(useModalStore.getState().isSettingsOpen).toBe(true);
       releaseRestore?.();
@@ -1279,8 +1298,9 @@ describe("RV-13: the leave guard during the staging request", () => {
       const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
       expect(confirm.length).toBe(1);
       fireEvent.click(confirm[0] as HTMLButtonElement);
-      // The staging request is in flight (the row's busy spinner).
-      expect(await view.findByText("recovery_staging")).toBeTruthy();
+      // The staging request is in flight (the waiting display's spinner
+      // line — the record has not arrived, the spinner alone stands).
+      await waitFor(() => expect(document.querySelector(".animate-spin")).not.toBeNull());
       fireEvent.click(view.getByRole("button", { name: "close" }));
       expect(useModalStore.getState().isSettingsOpen).toBe(true);
       releaseArchiveRestore?.();
@@ -2428,15 +2448,71 @@ describe("trace cleanup", () => {
 
 describe("the preparation's steps display (OF-13)", () => {
   // The server's progress record (the wire answer the mock carries): the
-  // validating facts with the mode still null (the user has not chosen yet),
-  // the staging facts with the mode named, the retake's second pass, and the
-  // staged completion the poll turns into the restart notice.
-  const PROGRESS_VALIDATING = { active: true, staged: false, operation: "upload", mode: null, phase: "validating", step: "extract", repeated: false };
-  const PROGRESS_STAGING = { active: true, staged: false, operation: "upload", mode: "replace", phase: "staging", step: "restore-point", repeated: false };
-  const PROGRESS_REPEATED = { ...PROGRESS_STAGING, repeated: true };
-  const PROGRESS_STAGED = { active: false, staged: true, operation: null, mode: null, phase: null, step: null, repeated: false };
+  // validating preview (the mode still null — nothing is confirmed), the
+  // staging facts with the mode named, the retake's second passes, and the
+  // staged completion the poll turns into the restart notice. The step list
+  // with each entry's state IS the server's — the display renders it as it
+  // arrives.
+  const PROGRESS_VALIDATING = {
+    active: true,
+    staged: false,
+    operation: "upload",
+    mode: null,
+    phase: "validating",
+    elapsedMs: 65_000,
+    steps: [
+      { step: "extract", state: "running", repeated: false, share: null },
+      { step: "checks", state: "waiting", repeated: false, share: null },
+      { step: "database", state: "waiting", repeated: false, share: null },
+      { step: "merge-analysis", state: "waiting", repeated: false, share: null },
+    ],
+  };
+  const PROGRESS_STAGING = {
+    active: true,
+    staged: false,
+    operation: "upload",
+    mode: "replace",
+    phase: "staging",
+    elapsedMs: 125_000,
+    steps: [
+      { step: "extract", state: "done", repeated: false, share: null },
+      { step: "checks", state: "done", repeated: false, share: null },
+      { step: "database", state: "done", repeated: false, share: null },
+      { step: "restore-point", state: "running", repeated: false, share: null },
+      { step: "retention", state: "waiting", repeated: false, share: null },
+      { step: "marker", state: "waiting", repeated: false, share: null },
+    ],
+  };
+  /** A write overtook the copy: the restore point runs its second pass. */
+  const PROGRESS_POINT_AGAIN = {
+    ...PROGRESS_STAGING,
+    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, repeated: true } : entry)),
+  };
+  /** The merge's retake (a merge record; the merge step repeated). */
+  const PROGRESS_MERGE_AGAIN = {
+    ...PROGRESS_STAGING,
+    mode: "merge",
+    steps: [
+      { step: "extract", state: "done", repeated: false, share: null },
+      { step: "checks", state: "done", repeated: false, share: null },
+      { step: "database", state: "done", repeated: false, share: null },
+      { step: "merge-analysis", state: "done", repeated: false, share: null },
+      { step: "merge", state: "running", repeated: true, share: null },
+      { step: "merged-file", state: "waiting", repeated: false, share: null },
+      { step: "media-ops", state: "waiting", repeated: false, share: null },
+      { step: "restore-point", state: "waiting", repeated: false, share: null },
+      { step: "retention", state: "waiting", repeated: false, share: null },
+      { step: "marker", state: "waiting", repeated: false, share: null },
+    ],
+  };
+  /** The staging's restore-point step counting through its packing loop. */
+  const PROGRESS_WITH_SHARE = {
+    ...PROGRESS_STAGING,
+    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, share: { done: 3, total: 40 } } : entry)),
+  };
+  const PROGRESS_STAGED = { active: false, staged: true, operation: null, mode: null, phase: null, elapsedMs: null, steps: [] };
 
-  test("the validating phase draws the step the validation is at, with the preparation's facts — and no midway panel", async () => {
+  test("a preview validation draws the running time and the list alone — no lead, no next, no stop", async () => {
     parkNextValidate = true;
     progressAnswer = PROGRESS_VALIDATING;
     const view = render(<DataSettingsSection />);
@@ -2446,21 +2522,25 @@ describe("the preparation's steps display (OF-13)", () => {
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(input, { target: { files: [pickedFile()] } });
     expect(await view.findByText("settings_data_restore_uploading")).toBeTruthy();
-    expect(await view.findByText("recovery_staging")).toBeTruthy();
 
-    // The section's poll answers the record: the validating step's sentence
-    // under the spinner line.
-    expect(await view.findByText("restore_progress_step_extract")).toBeTruthy();
-    // The display is the one place that carries the preparation's facts:
-    // it runs in Vibe Tavern itself (the page may be closed, the phone
-    // locked), stopping the app before it finishes changes nothing, and the
-    // app closes when it completes.
-    expect(view.getByText("restore_progress_runs_in_app")).toBeTruthy();
-    expect(view.getByText("restore_progress_stop_before_end")).toBeTruthy();
-    expect(view.getByText("restore_progress_when_complete")).toBeTruthy();
+    // The section's poll answers the record: the spinner line with the
+    // running time, and the validation's step list under it.
+    expect(await view.findByText("settings_data_restore_step_extracting")).toBeTruthy();
+    expect(view.getByRole("timer")).toBeTruthy();
+    // A closed page loses its preview and a finished validation shows a
+    // question — nothing here may promise that the page can be closed or
+    // that the application will close.
+    expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
+    expect(view.queryByText("settings_data_restore_progress_next")).toBeNull();
+    expect(view.queryByText("settings_data_restore_progress_stop")).toBeNull();
+    // The time's label is the validation's own (item 7b).
+    expect(view.getByRole("timer").getAttribute("aria-label")).toBe("settings_data_restore_progress_validation_elapsed_aria");
     // This page drives the wait (the block's display hold) — the midway
     // panel at the top stands down.
     expect(view.queryByText("restore_progress_title")).toBeNull();
+    // The old busy sentence with its promise of a couple of minutes is no
+    // longer drawn here.
+    expect(view.queryByText("recovery_staging")).toBeNull();
 
     // Released, the preview takes the phase's place (the refusal-free path).
     await act(async () => {
@@ -2470,21 +2550,25 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(await view.findByText("settings_data_restore_preview_title_versioned")).toBeTruthy();
   });
 
-  test("the staging phase draws the staging's step; the second pass names the retake", async () => {
+  test("a staging draws the lead, the list in the server's order, and the two sentences — the busy sentence is gone", async () => {
     parkNextRestore = true;
     progressAnswer = PROGRESS_STAGING;
     const view = render(<DataSettingsSection />);
     const confirm = await stageRestoreToConfirm(view);
     fireEvent.click(confirm);
-    expect(await view.findByText("recovery_staging")).toBeTruthy();
-    // The staging's step sentence under the spinner line.
-    expect(await view.findByText("restore_progress_step_restore_point")).toBeTruthy();
+    // The spinner line with the running time, the lead above the list.
+    expect(await view.findByRole("timer")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_progress_lead")).toBeTruthy();
+    expect(view.getByRole("timer").getAttribute("aria-label")).toBe("settings_data_restore_progress_elapsed_aria");
+    // The list in the record's order; no old busy sentence anywhere.
+    expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    expect(view.queryByText("recovery_staging")).toBeNull();
+    // The two sentences under the list: what happens when the preparation
+    // completes, and what a stop before the end does.
+    expect(view.getByText("settings_data_restore_progress_next")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_progress_stop")).toBeTruthy();
     // This page drives the wait — no midway panel.
     expect(view.queryByText("restore_progress_title")).toBeNull();
-
-    // A write overtook the copy: the record names the step's second pass.
-    progressAnswer = PROGRESS_REPEATED;
-    expect(await view.findByText("restore_progress_second_pass", { exact: false })).toBeTruthy();
 
     // Released, the staging's own answer brings the restart notice — the
     // same non-dismissable swap, with the record's staged fact unneeded.
@@ -2495,17 +2579,105 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
   });
 
-  test("a page opened while a preparation runs shows the same steps, and its completion flips to the notice", async () => {
+  test("the list is drawn in the server's order with done, running and waiting marked", async () => {
+    progressAnswer = PROGRESS_STAGING;
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+
+    // The live region's list, read top to bottom: the validation's three
+    // steps, the restore point running, retention and marker waiting — the
+    // record's order, nothing re-derived here.
+    const listText = document.querySelector("[aria-live='polite'] ol")?.textContent ?? "";
+    const order = [
+      "settings_data_restore_step_extracting",
+      "settings_data_restore_step_checking",
+      "settings_data_restore_step_database",
+      "settings_data_restore_step_restore_point",
+      "settings_data_restore_step_retention",
+      "settings_data_restore_step_marker",
+    ].map((key) => listText.indexOf(key));
+    expect(order.every((at) => at >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+
+    // The states carry their words for assistive technology: three done,
+    // one running, no word on the waiting entries.
+    expect(view.getAllByText("settings_data_restore_step_done_aria")).toHaveLength(3);
+    expect(view.getAllByText("settings_data_restore_step_running_aria")).toHaveLength(1);
+    // The running step is in normal text; the rest are dimmed.
+    const runningRow = view.getByText("settings_data_restore_step_restore_point").closest("span");
+    expect(runningRow?.className).toContain("text-t1");
+    const doneRow = view.getByText("settings_data_restore_step_extracting").closest("span");
+    expect(doneRow?.className).toContain("text-t3");
+    // A finished step carries its check.
+    expect(doneRow?.parentElement?.querySelector("svg")).not.toBeNull();
+    // The share renders only where the record carries one — this record's
+    // restore-point step counts nothing yet.
+    expect(view.queryByText("settings_data_restore_progress_files")).toBeNull();
+  });
+
+  test("the share renders on the counted running step alone", async () => {
+    progressAnswer = PROGRESS_WITH_SHARE;
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    // The share rides the RUNNING step's row (raw key here — the numbers
+    // are pinned in the EN/RU sentence test below); no other row, no share
+    // outside the list.
+    const listText = document.querySelector("[aria-live='polite'] ol")?.textContent ?? "";
+    expect(listText).toContain("settings_data_restore_progress_files");
+    const bodyText = document.body.textContent ?? "";
+    expect(bodyText.indexOf("settings_data_restore_progress_files")).toBe(bodyText.lastIndexOf("settings_data_restore_progress_files"));
+  });
+
+  test("the second-pass sentence stands in place of the lead while the repeated step runs", async () => {
+    progressAnswer = PROGRESS_MERGE_AGAIN;
+    const view = render(<DataSettingsSection />);
+    // The merge runs again: its own sentence above the list, the lead gone.
+    expect(await view.findByText("settings_data_restore_progress_second_pass")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
+    expect(view.getByText("settings_data_restore_step_merging")).toBeTruthy();
+
+    // The restore point's retake gets its own sentence the same way.
+    progressAnswer = PROGRESS_POINT_AGAIN;
+    expect(await view.findByText("settings_data_restore_progress_restore_point_again")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_progress_second_pass")).toBeNull();
+    expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
+  });
+
+  test("the running time moves every second between answers and is set right by them", async () => {
+    // The record's base is two minutes — the first poll's answer sets the
+    // readout to it; then the route parks (a real server would keep
+    // answering, each answer setting the time right again): what moves the
+    // readout between two answers is the display's own one-second ticker.
+    // (The exact first readout is not pinned — under load the assertion can
+    // land past the first second's boundary; the MECHANISM is the pin.)
+    progressAnswer = { ...PROGRESS_STAGING, elapsedMs: 120_000 };
+    parkProgressAfterFirst = true;
+    const view = render(<DataSettingsSection />);
+    expect(await view.findByRole("timer")).toBeTruthy();
+    const before = view.getByRole("timer").textContent;
+    expect(before).toMatch(/^\d{2,}:\d{2}$/);
+    // The production interval is the real 1 s (the OF-13 deviation: fake
+    // timers hang RTL's waitFor in this environment); the wait is the
+    // resolved state at the real clock, with the generous bound.
+    await waitFor(
+      () => {
+        expect(view.getByRole("timer").textContent).not.toBe(before);
+      },
+      { timeout: 3000 },
+    );
+  });
+
+  test("a page opened while a preparation runs shows the same display, and its completion flips to the notice", async () => {
     progressAnswer = PROGRESS_STAGING;
     const view = render(<DataSettingsSection />);
     // Before the first poll: nothing (the panel is the poll's answer, never
     // a guess).
     expect(view.queryByText("restore_progress_title")).toBeNull();
-    // The poll fires on the fake clock: the midway panel at the top names
-    // the running step — the same steps the confirming page draws.
+    // The poll fires on the real clock: the midway panel at the top names
+    // the running step — the same display the confirming page draws.
     expect(await view.findByText("restore_progress_title")).toBeTruthy();
-    expect(view.getByText("restore_progress_step_restore_point")).toBeTruthy();
-    expect(view.getByText("restore_progress_runs_in_app")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_progress_lead")).toBeTruthy();
     // The section's own blocks stay around it (nothing is swapped out for a
     // running preparation — only the completion does that).
     expect(view.getByText("settings_data_restore_block")).toBeTruthy();
@@ -2523,7 +2695,7 @@ describe("the preparation's steps display (OF-13)", () => {
     await waitFor(() => expect(healthCalls).toBe(1), { timeout: 3000 });
   });
 
-  test("the archives list's busy staging draws the step display; the midway panel stands down", async () => {
+  test("the archives list's busy staging draws the display; the midway panel stands down", async () => {
     archivesAnswer = [ARCHIVES[0]];
     parkNextArchiveRestore = true;
     progressAnswer = { ...PROGRESS_STAGING, operation: "archive-list", mode: "replace" };
@@ -2533,9 +2705,10 @@ describe("the preparation's steps display (OF-13)", () => {
     const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
     expect(confirm.length).toBe(1);
     fireEvent.click(confirm[0] as HTMLButtonElement);
-    // The busy line with the live step sentence under it.
-    expect(await view.findByText("recovery_staging")).toBeTruthy();
-    expect(await view.findByText("restore_progress_step_restore_point")).toBeTruthy();
+    // The live display in place of the old busy sentence.
+    expect(await view.findByRole("timer")).toBeTruthy();
+    expect(await view.findByText("settings_data_restore_step_restore_point")).toBeTruthy();
+    expect(view.queryByText("recovery_staging")).toBeNull();
     // This page drives the wait — no midway panel.
     expect(view.queryByText("restore_progress_title")).toBeNull();
     // Released, the notice takes over.
@@ -2546,8 +2719,25 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
   });
 
-  test("the preparation's sentences are the owner's to read, English and Russian", async () => {
+  test("the section's progress poll stops asking when the section unmounts", async () => {
     progressAnswer = PROGRESS_STAGING;
+    const view = render(<DataSettingsSection />);
+    // Two settled answers prove the poll is running (the interval is the
+    // real 1 s — the resolved state at the real clock).
+    await waitFor(() => expect(progressCalls).toBeGreaterThanOrEqual(2), { timeout: 4000 });
+    view.unmount();
+    // The inverse observation: watch a full interval (plus a margin) and
+    // assert no further ask lands — the unmount stopped the asking.
+    const atUnmount = progressCalls;
+    const deadline = Date.now() + 1800;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(progressCalls).toBe(atUnmount);
+  });
+
+  test("the preparation's sentences are the owner's to read, English and Russian", async () => {
+    progressAnswer = PROGRESS_WITH_SHARE;
     await act(async () => {
       await i18next.changeLanguage("en");
     });
@@ -2556,17 +2746,14 @@ describe("the preparation's steps display (OF-13)", () => {
         <DataSettingsSection />
       </LocaleProvider>,
     );
+    // The panel's title, the lead, the running step with its share, and the
+    // two sentences under the list — the copy file's EN drafts verbatim.
     expect(await en.findByText("Preparing the restore…")).toBeTruthy();
-    expect(en.getByText("Saving a safety copy of your current data…")).toBeTruthy();
-    expect(
-      en.getByText("The preparation runs in Vibe Tavern itself — you can close this page and lock your phone; it goes on."),
-    ).toBeTruthy();
-    expect(
-      en.getByText("Stopping Vibe Tavern before it finishes changes nothing — your data stays as it is."),
-    ).toBeTruthy();
-    expect(
-      en.getByText("When it finishes, Vibe Tavern closes — start it again to apply the restore."),
-    ).toBeTruthy();
+    expect(en.getByText("Preparing the restore — it runs in the application itself; the page can be closed and the phone locked.")).toBeTruthy();
+    expect(en.getByText("Writing the restore point")).toBeTruthy();
+    expect(en.getByText("3 of 40 files")).toBeTruthy();
+    expect(en.getByText("When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.")).toBeTruthy();
+    expect(en.getByText("If you stop now, nothing is applied — the data stays as it is.")).toBeTruthy();
     en.unmount();
 
     await act(async () => {
@@ -2578,16 +2765,11 @@ describe("the preparation's steps display (OF-13)", () => {
       </LocaleProvider>,
     );
     expect(await ru.findByText("Готовлю восстановление…")).toBeTruthy();
-    expect(ru.getByText("Сохраняю страховочную копию текущих данных…")).toBeTruthy();
-    expect(
-      ru.getByText("Подготовка идёт в самом Vibe Tavern — эту страницу можно закрыть, а телефон заблокировать: она не прервётся."),
-    ).toBeTruthy();
-    expect(
-      ru.getByText("Если остановить Vibe Tavern до завершения — ничего не изменится: ваши данные останутся как есть."),
-    ).toBeTruthy();
-    expect(
-      ru.getByText("Когда подготовка закончится, Vibe Tavern закроется — запустите его снова, чтобы применить восстановление."),
-    ).toBeTruthy();
+    expect(ru.getByText("Готовлю восстановление — это идёт в самом приложении, страницу можно закрыть, а телефон заблокировать.")).toBeTruthy();
+    expect(ru.getByText("Создаю точку восстановления")).toBeTruthy();
+    expect(ru.getByText("3 из 40 файлов")).toBeTruthy();
+    expect(ru.getByText("Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.")).toBeTruthy();
+    expect(ru.getByText("Если остановить сейчас, ничего не применится — данные останутся как есть.")).toBeTruthy();
     ru.unmount();
   });
 });

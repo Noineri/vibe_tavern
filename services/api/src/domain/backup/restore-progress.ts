@@ -20,6 +20,18 @@
  * exit for the swap — whatever the record still says; after the hold's lift
  * timer (or a failure) the record is gone and the snapshot is inactive.
  *
+ * THE STEP LIST IS THE SERVER'S. The caller that begins a preparation
+ * declares the ordered steps THIS operation and mode will run (the
+ * validator's steps, then the stager's — a replace and a merge differ, the
+ * recovery staging runs no restore point and no retention, a merge may run
+ * steps a second time), and every report moves the running mark INSIDE that
+ * declaration. The snapshot derives each entry's state from the mark alone:
+ * everything before it is done, it is running, everything after it waits —
+ * exactly one entry runs while a preparation is active. The web renders the
+ * list as it arrives and derives no step, no order and no state from
+ * anything else; two derivations of what comes next would drift apart, and
+ * the user is the one who sees the drift.
+ *
  * The two reporters, and why they are two:
  * - `reportValidationStep` — BR-5's validator reports its check steps while
  *   it extracts and checks an archive. Heard ONLY while the record's phase
@@ -33,6 +45,23 @@
  *   the retake a write that overtook the copy forces (RV-6; the merge's
  *   merge and restore-point steps, through retakeRestorePointOnce, the ONE
  *   retake mechanics both retake paths flow through).
+ *
+ * The share reporters are phase-gated the same way — a loop's done/total for
+ * the RUNNING step, read from that loop and never estimated: the extraction
+ * and the manifest checksums report through `reportValidationShare` (heard
+ * only while validating), the restore-point packing reports through
+ * `reportStagingShare` (heard only while staging) — so the read-back's own
+ * extraction cannot overwrite the packing share with its own counts. A step
+ * report clears the share: the next step's loop has counted nothing yet.
+ *
+ * THE RECORD STAYS OBSERVATIONAL. A failure inside it can neither stop nor
+ * reorder a step: every public mutator runs its mutation under a guard that
+ * swallows anything at all, so a bug here — or a reporter handed to one of
+ * the counting loops that throws — never reaches a stager's outcome. (The
+ * loops guard their side too: archive-extract.ts and BackupArchivePump wrap
+ * the observer invocation, so a throwing observer cannot break the
+ * extraction or the pack.) A report naming a step the declaration does not
+ * carry is dropped the same way — the display can never gain or lose a step.
  *
  * A begin while a preparation is already tracked returns false — the caller
  * (a second staging the hold refuses, a validate route racing a staging)
@@ -71,6 +100,9 @@ export const RESTORE_PROGRESS_STEPS = {
 
 export type RestoreProgressStep = (typeof RESTORE_PROGRESS_STEPS)[keyof typeof RESTORE_PROGRESS_STEPS];
 
+/** A step's state on the wire, derived from the running mark alone. */
+export type RestoreProgressStepState = "done" | "running" | "waiting";
+
 /** Which restore the preparation belongs to: an uploaded archive (the
  *  validate route and both upload stagings), one already in `backups/` (the
  *  Data section's healthy listed staging), or the recovery screen's
@@ -89,26 +121,65 @@ interface RestoreProgressRecord {
 	readonly operation: RestoreProgressOperation;
 	readonly mode: RestoreProgressMode | null;
 	readonly phase: RestoreProgressPhase;
-	readonly step: RestoreProgressStep;
+	/** The declared, ordered steps of THIS operation and mode — the list the
+	 *  surfaces draw, never re-derived on the web. */
+	readonly steps: readonly RestoreProgressStep[];
+	/** Index into `steps` of the step running right now. */
+	readonly runningIndex: number;
+	/** True while the running step is on its SECOND pass (the retake). */
 	readonly repeated: boolean;
+	/** The running step's own loop share — done/total — or null while its
+	 *  loop counts nothing (a step without a counting loop, or none yet). */
+	readonly share: Readonly<{ done: number; total: number }> | null;
+	/** `Date.now()` at the begin — the elapsed time's base (server clock). */
+	readonly startedAtMs: number;
 }
 
 let record: RestoreProgressRecord | null = null;
 
 /**
- * Begin tracking one preparation: `validating` at the first step (the
- * extraction the validator is about to start). False when a preparation is
- * already tracked — the caller must then NOT end the record (its begin was
- * refused; the running preparation owns it).
+ * The observational guard: the record must never break a preparation. Every
+ * public mutator runs through it — a bug in this module, or a reporter a
+ * counting loop was handed that throws, surfaces nowhere (the staging's
+ * outcome and its files are the same with a throwing reporter; the tests pin
+ * it at the real extraction loop).
+ */
+function guardly(mutate: () => void): void {
+	try {
+		mutate();
+	} catch {
+		// Observational only — the record can neither stop nor reorder a step.
+	}
+}
+
+/**
+ * Begin tracking one preparation: `validating` at the declared list's first
+ * step. `steps` is the ordered declaration of what THIS operation and mode
+ * will run — the begin callers own it (the validator's steps, then the
+ * stager's). False when a preparation is already tracked — the caller must
+ * then NOT end the record (its begin was refused; the running preparation
+ * owns it).
  */
 export function beginRestoreProgress(init: {
 	readonly operation: RestoreProgressOperation;
 	/** Null while validating an upload for the preview — the mode is the
 	 *  user's next choice, not the validation's fact. */
 	readonly mode: RestoreProgressMode | null;
+	/** The ordered steps this preparation will run — the wire's list. */
+	readonly steps: readonly RestoreProgressStep[];
 }): boolean {
 	if (record !== null) return false;
-	record = { operation: init.operation, mode: init.mode, phase: "validating", step: RESTORE_PROGRESS_STEPS.extract, repeated: false };
+	if (init.steps.length === 0) return false;
+	record = {
+		operation: init.operation,
+		mode: init.mode,
+		phase: "validating",
+		steps: [...init.steps],
+		runningIndex: 0,
+		repeated: false,
+		share: null,
+		startedAtMs: Date.now(),
+	};
 	return true;
 }
 
@@ -116,7 +187,21 @@ export function beginRestoreProgress(init: {
  *  exists only while the preparation runs (a completed staging leaves the
  *  hold `staged`, and the staged snapshot below is what the routes answer). */
 export function endRestoreProgress(): void {
-	record = null;
+	guardly(() => {
+		record = null;
+	});
+}
+
+/** Move the running mark to `step` in the declared list (a report naming a
+ *  step the declaration does not carry is dropped — the list is the
+ *  declaration's, never the reports'). Clears the share: the new step's
+ *  loop has counted nothing yet. */
+function runDeclaredStep(step: RestoreProgressStep, repeated: boolean): void {
+	const current = record;
+	if (current === null) return;
+	const index = current.steps.lastIndexOf(step);
+	if (index < 0) return;
+	record = { ...current, runningIndex: index, repeated, share: null };
 }
 
 /**
@@ -124,8 +209,10 @@ export function endRestoreProgress(): void {
  * `validating` (see the header for the read-back rule).
  */
 export function reportValidationStep(step: RestoreProgressStep): void {
-	if (record === null || record.phase !== "validating") return;
-	record = { ...record, step, repeated: false };
+	guardly(() => {
+		if (record === null || record.phase !== "validating") return;
+		runDeclaredStep(step, false);
+	});
 }
 
 /**
@@ -133,8 +220,11 @@ export function reportValidationStep(step: RestoreProgressStep): void {
  * one call, right after its incoming validation returned.
  */
 export function beginStagingPhase(step: RestoreProgressStep): void {
-	if (record === null) return;
-	record = { ...record, phase: "staging", step, repeated: false };
+	guardly(() => {
+		if (record === null) return;
+		record = { ...record, phase: "staging" };
+		runDeclaredStep(step, false);
+	});
 }
 
 /**
@@ -143,11 +233,47 @@ export function beginStagingPhase(step: RestoreProgressStep): void {
  * report resets it.
  */
 export function reportStagingStep(step: RestoreProgressStep, repeated = false): void {
-	if (record === null) return;
-	record = { ...record, step, repeated };
+	guardly(() => {
+		if (record === null) return;
+		runDeclaredStep(step, repeated);
+	});
+}
+
+/**
+ * A counting loop's share for the RUNNING step — the number done and the
+ * total, read from that loop and never estimated. Heard only while the
+ * phase is `validating`: the restore-point write's read-back extraction
+ * counts must not overwrite the staging's own share.
+ */
+export function reportValidationShare(done: number, total: number): void {
+	guardly(() => {
+		if (record === null || record.phase !== "validating") return;
+		record = { ...record, share: { done, total } };
+	});
+}
+
+/**
+ * The staging's share reporter — the restore-point packing's done/total.
+ * Heard only while the phase is `staging`.
+ */
+export function reportStagingShare(done: number, total: number): void {
+	guardly(() => {
+		if (record === null || record.phase !== "staging") return;
+		record = { ...record, share: { done, total } };
+	});
 }
 
 // ─── The snapshot ────────────────────────────────────────────────────────────
+
+/** One entry of the wire's step list: the code, the state derived from the
+ *  running mark, the second-pass fact (running entries only), and the
+ *  running step's loop share (present only while a counting loop feeds it). */
+export interface RestoreProgressStepEntry {
+	readonly step: RestoreProgressStep;
+	readonly state: RestoreProgressStepState;
+	readonly repeated: boolean;
+	readonly share: Readonly<{ done: number; total: number }> | null;
+}
 
 /** What the progress routes answer. `active` — a preparation runs now (the
  *  validating or staging facts ride); `staged` — the preparation completed,
@@ -160,8 +286,13 @@ export interface RestoreProgressSnapshot {
 	readonly operation: RestoreProgressOperation | null;
 	readonly mode: RestoreProgressMode | null;
 	readonly phase: RestoreProgressPhase | null;
-	readonly step: RestoreProgressStep | null;
-	readonly repeated: boolean;
+	/** Server-clock milliseconds since the operation began — every read
+	 *  re-derives it, so every poll answers the time as of NOW. Null when
+	 *  inactive or staged. */
+	readonly elapsedMs: number | null;
+	/** The declared steps with their states, in the declared order; empty
+	 *  when inactive or staged. Exactly one entry runs while active. */
+	readonly steps: readonly RestoreProgressStepEntry[];
 }
 
 const STAGED_SNAPSHOT: RestoreProgressSnapshot = {
@@ -170,8 +301,8 @@ const STAGED_SNAPSHOT: RestoreProgressSnapshot = {
 	operation: null,
 	mode: null,
 	phase: null,
-	step: null,
-	repeated: false,
+	elapsedMs: null,
+	steps: [],
 };
 
 const INACTIVE_SNAPSHOT: RestoreProgressSnapshot = {
@@ -180,15 +311,40 @@ const INACTIVE_SNAPSHOT: RestoreProgressSnapshot = {
 	operation: null,
 	mode: null,
 	phase: null,
-	step: null,
-	repeated: false,
+	elapsedMs: null,
+	steps: [],
 };
 
+/** The declared list folded with the running mark: every entry before the
+ *  mark is done, the mark is running, everything after it waits. Exactly one
+ *  running entry while a preparation is active. */
+function stepEntriesOf(current: RestoreProgressRecord): RestoreProgressStepEntry[] {
+	return current.steps.map((step, index) => ({
+		step,
+		state: index < current.runningIndex ? "done" : index === current.runningIndex ? "running" : "waiting",
+		repeated: index === current.runningIndex && current.repeated,
+		share: index === current.runningIndex ? current.share : null,
+	}));
+}
+
 /** The ONE read the progress routes answer from: the record folded with the
- *  hold (a staged hold outranks whatever the record still carries). */
+ *  hold (a staged hold outranks whatever the record still carries). The
+ *  elapsed time is read from the server's clock at every call, so every
+ *  poll answers the time as of now. */
 export function readRestoreProgressSnapshot(): RestoreProgressSnapshot {
 	if (getRestoreHold() === "staged") return STAGED_SNAPSHOT;
-	if (record !== null) return { active: true, staged: false, ...record };
+	const current = record;
+	if (current !== null) {
+		return {
+			active: true,
+			staged: false,
+			operation: current.operation,
+			mode: current.mode,
+			phase: current.phase,
+			elapsedMs: Math.max(0, Date.now() - current.startedAtMs),
+			steps: stepEntriesOf(current),
+		};
+	}
 	return INACTIVE_SNAPSHOT;
 }
 

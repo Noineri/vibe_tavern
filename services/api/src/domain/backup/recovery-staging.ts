@@ -56,7 +56,7 @@ import {
 } from "./restore-service.js";
 import { ensureRestorePointCopyFresh } from "./restore-point-writer.js";
 import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-retention.js";
-import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingShare, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { readLiveRestoreMarker } from "./pending-restore-marker-live.js";
 
@@ -134,8 +134,16 @@ export async function stageRecoveryRestore(input: StageRecoveryRestoreInput): Pr
 	assertRestorableArchiveName(input.archiveName);
 	// OF-13: the preparation's progress record — the recovery staging's own
 	// operation kind, so a page watching the recovery screen sees the same
-	// step facts (a begin refused leaves the running record alone).
-	const tracked = beginRestoreProgress({ operation: "recovery", mode: "replace" });
+	// step facts. The declared list is what THIS staging runs: the
+	// validation's three steps (no merge analysis — materializeAndValidate
+	// supplies no currentDbPath), then the marker alone (no restore point and
+	// no retention — they cannot be made, the recovery contract). A begin
+	// refused leaves the running record alone.
+	const tracked = beginRestoreProgress({
+		operation: "recovery",
+		mode: "replace",
+		steps: [RESTORE_PROGRESS_STEPS.extract, RESTORE_PROGRESS_STEPS.checks, RESTORE_PROGRESS_STEPS.database, RESTORE_PROGRESS_STEPS.marker],
+	});
 	try {
 		return await runStagingExclusive(() => stageRecoveryChecked(input));
 	} finally {
@@ -525,8 +533,21 @@ export async function stageHealthyArchiveRestore(input: StageHealthyArchiveResto
 	assertRestorableArchiveName(input.archiveName);
 	// OF-13: the preparation's progress record — the archive-list restore's
 	// own operation kind, so a page opened on another device while the
-	// restore is being prepared sees the same step facts.
-	const tracked = beginRestoreProgress({ operation: "archive-list", mode: "replace" });
+	// restore is being prepared sees the same step facts. The declared list
+	// is what THIS staging runs: the validation's three steps (no merge
+	// analysis), then the restore point, its retention, the marker.
+	const tracked = beginRestoreProgress({
+		operation: "archive-list",
+		mode: "replace",
+		steps: [
+			RESTORE_PROGRESS_STEPS.extract,
+			RESTORE_PROGRESS_STEPS.checks,
+			RESTORE_PROGRESS_STEPS.database,
+			RESTORE_PROGRESS_STEPS.restorePoint,
+			RESTORE_PROGRESS_STEPS.retention,
+			RESTORE_PROGRESS_STEPS.marker,
+		],
+	});
 	try {
 		return await runStagingExclusive(() => stageHealthyChecked(input));
 	} finally {
@@ -568,7 +589,8 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 	// write committed during the snapshot would sit inside any reading taken
 	// after it; the baseline predates the copy point instead.
 	// OF-13: the incoming validation returned — the staging phase begins at
-	// the restore-point step (the preparation's longest single write).
+	// the restore-point step (the preparation's longest single write), the
+	// packing loop's share riding it (heard only while staging).
 	beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 	const stampBaseline = await (input.readLiveDbStamp ?? readLiveDbStamp)(dbPath);
 	let restorePointName: string | null = null;
@@ -584,6 +606,7 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 			statFree: input.statFree,
 			writeArchive: input.writeArchive,
 			now,
+			onPackProgress: reportStagingShare,
 		});
 	} catch (error) {
 		input.log(
@@ -631,6 +654,8 @@ async function stageHealthyChecked(input: StageHealthyArchiveRestoreInput): Prom
 				statFree: input.statFree,
 				writeArchive: input.writeArchive,
 				now,
+				// OF-13: the retaken copy's packing share rides the same step.
+				onPackProgress: reportStagingShare,
 			},
 			firstRestorePointName: restorePointName,
 			stampBaseline,

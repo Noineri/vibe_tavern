@@ -586,6 +586,55 @@ describe("backup with both checkboxes on", () => {
 	});
 });
 
+describe("the pack pump's entry share (OF-13)", () => {
+	it("reports the pack's done/total per packed entry — the loop's own count", async () => {
+		// The share is the entry loop's own count, never an estimate: one call
+		// per packed entry on its completion, the total the packed list's
+		// length (the manifest entry itself packs after the loop and is not
+		// counted — the central directory carries it as the +1).
+		const calls: [number, number][] = [];
+		const created = await createVtBackup({
+			dataDir,
+			dbPath,
+			vtVersion: VT_VERSION,
+			secretsIncluded: false,
+			tracesIncluded: false,
+			onPackProgress: (done, total) => {
+				calls.push([done, total]);
+			},
+		});
+		const bytes = await consumeStream(created.archive);
+
+		expect(calls.length).toBeGreaterThan(0);
+		const total = calls[0]![1];
+		expect(total).toBeGreaterThan(0);
+		// Every call carries the same total; done counts up to it.
+		expect(calls.every(([done, callTotal]) => callTotal === total)).toBe(true);
+		expect(calls.map(([done]) => done)).toEqual(Array.from({ length: total }, (_, index) => index + 1));
+		// The packed count is the central directory's minus the manifest.
+		expect(readZipCentralDirectory(bytes)).toHaveLength(total + 1);
+	});
+
+	it("a throwing share observer changes neither the archive nor its outcome (OF-13)", async () => {
+		let calls = 0;
+		const created = await createVtBackup({
+			dataDir,
+			dbPath,
+			vtVersion: VT_VERSION,
+			secretsIncluded: false,
+			tracesIncluded: false,
+			onPackProgress: () => {
+				calls += 1;
+				throw new Error("the observer throws");
+			},
+		});
+		// The pack goes on; the archive completes and stays a valid zip.
+		const bytes = await consumeStream(created.archive);
+		expect(calls).toBeGreaterThan(0);
+		expect(readZipCentralDirectory(bytes).length).toBeGreaterThan(0);
+	});
+});
+
 describe("temp cleanup on every exit path", () => {
 	it("removes the temp snapshot when a source file disappears mid-archive", async () => {
 		// A file recorded by the walk but deleted before the pack reaches it —

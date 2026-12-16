@@ -499,6 +499,43 @@ describe("extractArchive — .zip", () => {
 		expect(await read("web/assets/app.js")).toBe("console.log(1)");
 	});
 
+	it("reports the extraction share per file entry — the loop's own done/total (OF-13)", async () => {
+		// The share is the loop's own count, never an estimate: one call per
+		// file entry on its landing, the total the archive's file entries.
+		const archive = await makeZip("share.zip", {
+			"a.txt": "one",
+			"dir/b.txt": "two",
+			"dir/c.txt": "three",
+		});
+
+		const calls: [number, number][] = [];
+		await extractArchive(archive, dest, (done, total) => {
+			calls.push([done, total]);
+		});
+
+		expect(calls).toEqual([
+			[1, 3],
+			[2, 3],
+			[3, 3],
+		]);
+		// The extraction completed as usual — the observer rides it.
+		expect(await read("dir/c.txt")).toBe("three");
+	});
+
+	it("a throwing share observer changes neither the extraction nor its outcome (OF-13)", async () => {
+		// The record stays observational: the loop guards the observer, so a
+		// reporter that throws is swallowed and every entry still lands.
+		const archive = await makeZip("throwing-share.zip", {
+			"keep.txt": "kept",
+		});
+
+		await extractArchive(archive, dest, () => {
+			throw new Error("the observer throws");
+		});
+
+		expect(await read("keep.txt")).toBe("kept");
+	});
+
 	it("treats backslash-separated entry names as nested paths", async () => {
 		// Compress-Archive emits these on some hosts.
 		const archive = await makeZip("bs.zip", {

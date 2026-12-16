@@ -40,7 +40,9 @@ import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-r
  *  (merge-restore-staging.ts), which stages the SAME complete restore point
  *  (it is the rollback) before its marker. `statFree` and `writeArchive`
  *  are RV-5b's seams (the probe the verify pass asks through; the write
- *  boundary a test throws the system's no-space error at). */
+ *  boundary a test throws the system's no-space error at). `onPackProgress`
+ *  is OF-13's share wiring — the packing loop's done/total, reported by the
+ *  caller into the progress record (heard only while the phase is staging). */
 export interface RestorePointDeps {
 	readonly dataDir: string;
 	readonly dbPath: string;
@@ -52,6 +54,7 @@ export interface RestorePointDeps {
 	readonly statFree?: StatFreeBytes;
 	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
 	readonly now: () => Date;
+	readonly onPackProgress?: (done: number, total: number) => void;
 }
 
 /**
@@ -97,6 +100,8 @@ export async function writeRestorePoint(deps: RestorePointDeps): Promise<string>
 			tracesIncluded: true,
 			vtVersion: deps.vtVersion,
 			now: deps.now,
+			// OF-13: the packing loop's share rides the restore-point step.
+			...(deps.onPackProgress !== undefined ? { onPackProgress: deps.onPackProgress } : {}),
 		});
 		await (deps.writeArchive ?? writeArchiveToFile)(created.archive, verifyArchivePath);
 		await validateStagedBackup({

@@ -39,6 +39,7 @@ import { Database } from "bun:sqlite";
 import { zipSync } from "fflate";
 import { createStoreContainer, characters, chats, chatBranches, messages, type StoreContainer } from "@vibe-tavern/db";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
+import { extractArchive } from "../src/server/archive-extract.js";
 import { STAGED_ARCHIVE_NAME, backupStagingRoot, stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { validateStagedBackup, walkFiles, type RunningMigrationJournal, type ValidatedBackup } from "../src/domain/backup/backup-validator.js";
@@ -61,7 +62,7 @@ import {
 } from "../src/domain/backup/restore-service.js";
 import { DomainError } from "../src/shared/errors.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
-import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
+import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot, type RestoreProgressStep } from "../src/domain/backup/restore-progress.js";
 import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { readJournalFromFile } from "../src/server/migration-journal-file.js";
 
@@ -271,12 +272,12 @@ async function stageIncomingBackup(fixture: RestoreStageFixture): Promise<string
 }
 
 /** Run the staging under test with the fixture's seams; the overrides let a
- *  test inject its own clock, journal reader, volume probe or restore-point
- *  writer for a failure-side pin. */
+ *  test inject its own clock, journal reader, volume probe, extractor or
+ *  restore-point writer for a failure-side pin. */
 async function runStage(
 	fixture: RestoreStageFixture,
 	uploadId: string,
-	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal" | "statFree" | "writeArchive" | "readLiveDbStamp">> = {},
+	overrides: Partial<Pick<StageReplaceRestoreInput, "now" | "readRunningMigrationJournal" | "statFree" | "writeArchive" | "readLiveDbStamp" | "extract">> = {},
 ): Promise<StagedReplaceRestore> {
 	return stageReplaceRestore({
 		uploadId,
@@ -289,6 +290,7 @@ async function runStage(
 		statFree: overrides.statFree,
 		writeArchive: overrides.writeArchive,
 		readLiveDbStamp: overrides.readLiveDbStamp,
+		extract: overrides.extract,
 		log: () => {},
 	});
 }
@@ -2097,13 +2099,14 @@ describe("writeMarker — the one atomic marker write (SU-12/A3)", () => {
 
 // ── OF-13: the preparation's progress record ─────────────────────────────────
 //
-// The stagers report their steps into the restore-progress record; the
-// progress routes answer the snapshot to every waiting surface. These tests
-// sample the record at the volume probe's room asks — the ONE seam every
-// heavy copy asks through, whose calls sit exactly at the step boundaries
-// the preparation reports — so the trail is deterministic without parking:
-// each entry is the snapshot as the staging crossed that boundary. The
-// record always ends clear: the stager's finally runs on every settled path.
+// The stagers DECLARE the ordered steps their operation and mode runs and
+// report their steps into the restore-progress record; the progress routes
+// answer the snapshot to every waiting surface. These tests sample the
+// record at the volume probe's room asks — the ONE seam every heavy copy
+// asks through, whose calls sit exactly at the step boundaries the
+// preparation reports — so the trail is deterministic without parking: each
+// entry is the snapshot as the staging crossed that boundary. The record
+// always ends clear: the stager's finally runs on every settled path.
 
 /** A statFree seam that records the progress snapshot at every room ask
  *  (and always answers "plenty"), for the trail assertions below. */
@@ -2118,8 +2121,23 @@ function stepTrail(): { statFree: (path: string) => Promise<number>; trail: Rest
 	};
 }
 
+/** The running entry's step code of a trail snapshot. */
+function runningStepOf(snapshot: RestoreProgressSnapshot): string | null {
+	return snapshot.steps.find((entry) => entry.state === "running")?.step ?? null;
+}
+
+/** The running entry's repeated fact of a trail snapshot. */
+function runningRepeatedOf(snapshot: RestoreProgressSnapshot): boolean {
+	return snapshot.steps.find((entry) => entry.state === "running")?.repeated === true;
+}
+
+/** The list a replace staging declares: the validation's three steps (a
+ *  replace validates without the merge analysis), then the restore point,
+ *  its retention, the marker. */
+const REPLACE_DECLARED_STEPS: RestoreProgressStep[] = ["extract", "checks", "database", "restore-point", "retention", "marker"];
+
 describe("the preparation's progress record (OF-13)", () => {
-	it("a replace staging reports the validation's steps, then the restore point — and ends clear", async () => {
+	it("a replace staging declares its own list and reports the validation's steps, then the restore point — and ends clear", async () => {
 		const fixture = await makeFixture();
 		const uploadId = await stageIncomingBackup(fixture);
 		const { statFree, trail } = stepTrail();
@@ -2131,30 +2149,25 @@ describe("the preparation's progress record (OF-13)", () => {
 		// checks step (shape, exclusions, checksums) makes no room ask, and
 		// the read-back's reports are NOT heard (the phase is already
 		// staging), so its asks record the restore-point step.
-		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database", "restore-point", "restore-point"]);
+		expect(trail.map(runningStepOf)).toEqual(["extract", "database", "restore-point", "restore-point"]);
+		// The list is the server's: exactly the steps this replace staging
+		// runs, in its declared order, no other step on it.
+		expect(trail[0]!.steps.map((entry) => entry.step)).toEqual(REPLACE_DECLARED_STEPS);
 		// The first ask — the validating phase's facts, the operation and
-		// mode named.
-		expect(trail[0]).toEqual({
-			active: true,
-			staged: false,
-			operation: "upload",
-			mode: "replace",
-			phase: "validating",
-			step: "extract",
-			repeated: false,
-		});
+		// mode named, exactly the first step running, the server-clock time
+		// riding.
+		expect(trail[0]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "replace", phase: "validating" });
+		expect(trail[0]?.steps.map((entry) => entry.state)).toEqual(["running", "waiting", "waiting", "waiting", "waiting", "waiting"]);
+		expect(runningRepeatedOf(trail[0]!)).toBe(false);
+		expect(typeof trail[0]?.elapsedMs).toBe("number");
+		expect(trail[0]!.elapsedMs!).toBeGreaterThanOrEqual(0);
 		// The first read-back ask — the staging phase's step (its report
 		// happened before the incoming validation's inspection ask recorded
-		// "database").
-		expect(trail[2]).toEqual({
-			active: true,
-			staged: false,
-			operation: "upload",
-			mode: "replace",
-			phase: "staging",
-			step: "restore-point",
-			repeated: false,
-		});
+		// "database"). The validation's steps are done, the restore point
+		// runs, retention and marker wait.
+		expect(trail[2]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "replace", phase: "staging" });
+		expect(trail[2]?.steps.map((entry) => entry.state)).toEqual(["done", "done", "done", "running", "waiting", "waiting"]);
+		expect(runningRepeatedOf(trail[2]!)).toBe(false);
 		// The staging settled: the record is cleared, and the completed
 		// staging's hold answers the STAGED snapshot — the preparation is
 		// complete, the process is inside its exit grace for the swap. (The
@@ -2165,12 +2178,12 @@ describe("the preparation's progress record (OF-13)", () => {
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 	});
 
-	it("a retaken copy reports the restore-point step a second time — the repeated fact", async () => {
+	it("a retaken copy reports the restore-point step a second time — the repeated fact on the running entry", async () => {
 		const fixture = await makeFixture();
 		const uploadId = await stageIncomingBackup(fixture);
 		const { statFree, trail } = stepTrail();
@@ -2182,14 +2195,80 @@ describe("the preparation's progress record (OF-13)", () => {
 		// The retake's own write and its read-back's asks record the
 		// restore-point step with the repeated fact; the first pass's asks
 		// recorded it without.
-		const firstPass = trail.filter((snapshot) => snapshot.step === "restore-point" && !snapshot.repeated);
-		const retaken = trail.filter((snapshot) => snapshot.step === "restore-point" && snapshot.repeated);
+		const firstPass = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point" && !runningRepeatedOf(snapshot));
+		const retaken = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point" && runningRepeatedOf(snapshot));
 		expect(firstPass.length).toBeGreaterThan(0);
 		expect(retaken.length).toBeGreaterThan(0);
 		expect(retaken[0]?.operation).toBe("upload");
 	});
 
-	it("the healthy listed restore names the archive-list operation over the same steps", async () => {
+	it("the extraction's share is the loop's own count on a fixture where it is known", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		// The share samples: the record at the moment each file entry landed,
+		// observed by wrapping the validator's own share observer at the real
+		// extraction boundary (the seam calls back per entry, then the loop's
+		// observer reports into the record).
+		const samples: RestoreProgressSnapshot[] = [];
+		await runStage(fixture, uploadId, {
+			extract: async (archivePath, destDir, onShare) => {
+				await extractArchive(archivePath, destDir, (done, total) => {
+					onShare?.(done, total);
+					samples.push(readRestoreProgressSnapshot());
+				});
+			},
+		});
+
+		// A gigabyte of entries is not needed for the shape: every sample is
+		// the validating phase's extract step, its share is the loop's own
+		// done/total pair, and the totals are one constant — the archive's
+		// file-entry count the loop itself counted.
+		expect(samples.length).toBeGreaterThan(0);
+		const total = samples[0]?.steps.find((entry) => entry.state === "running")?.share?.total ?? 0;
+		expect(total).toBeGreaterThan(0);
+		expect(samples.map((sample) => sample.steps.find((entry) => entry.state === "running")?.share?.total)).toEqual(samples.map(() => total));
+		expect(samples.map((sample) => sample.steps.find((entry) => entry.state === "running")?.share?.done)).toEqual(
+			Array.from({ length: samples.length }, (_, index) => index + 1),
+		);
+		// Every sample is the validating phase's extract step.
+		for (const sample of samples) {
+			expect(sample).toMatchObject({ active: true, staged: false, operation: "upload", mode: "replace", phase: "validating" });
+			expect(runningStepOf(sample)).toBe("extract");
+		}
+		// The last sample's done reached the total — the loop counted to its
+		// own end.
+		expect(samples.at(-1)?.steps.find((entry) => entry.state === "running")?.share).toEqual({ done: total, total });
+	});
+
+	it("a throwing share reporter changes neither the staging's outcome nor its files", async () => {
+		const fixture = await makeFixture();
+		const uploadId = await stageIncomingBackup(fixture);
+		const hashesBefore = await fixture.liveFileHashes();
+		// The REAL extractor with a THROWING observer — the loop's guard is
+		// what this pin exercises: the record stays observational, so a
+		// reporter that throws never reaches the stager's outcome.
+		let throws = 0;
+		const staged = await runStage(fixture, uploadId, {
+			extract: (archivePath, destDir) =>
+				extractArchive(archivePath, destDir, () => {
+					throws += 1;
+					throw new Error("the reporter throws");
+				}),
+		});
+		expect(staged.restartRequired).toBe(true);
+		expect(throws).toBeGreaterThan(0);
+		// The live install is untouched, the marker is on disk naming a
+		// verified restore point, and the completed staging answers the
+		// staged snapshot — the same outcome a quiet reporter leaves.
+		expect(await fixture.liveFileHashes()).toEqual(hashesBefore);
+		const marker = await readMarker(fixture);
+		expect(marker.mode).toBe("replace");
+		expect(marker.restorePoint).toMatch(RESTORE_POINT_NAME_PATTERN);
+		expect(marker.libraryChangedAfterCopy).toBeUndefined();
+		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
+	});
+
+	it("the healthy listed restore names the archive-list operation over its own steps", async () => {
 		const fixture = await makeFixture();
 		const archiveName = "auto-2026-12-01T00-00-00-000Z.vtbackup";
 		await putBackupArchive(fixture, archiveName);
@@ -2197,13 +2276,19 @@ describe("the preparation's progress record (OF-13)", () => {
 
 		await runHealthyStage(fixture, archiveName, { statFree });
 
-		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database", "restore-point", "restore-point"]);
-		expect(trail[0]).toMatchObject({ active: true, operation: "archive-list", mode: "replace", phase: "validating", step: "extract" });
-		expect(trail[2]).toMatchObject({ phase: "staging", step: "restore-point", repeated: false });
+		expect(trail.map(runningStepOf)).toEqual(["extract", "database", "restore-point", "restore-point"]);
+		// The same list a replace staging declares (the healthy listed
+		// staging IS an uploaded replace, from the archives list).
+		expect(trail[0]!.steps.map((entry) => entry.step)).toEqual(REPLACE_DECLARED_STEPS);
+		expect(trail[0]).toMatchObject({ active: true, operation: "archive-list", mode: "replace", phase: "validating" });
+		expect(runningStepOf(trail[0]!)).toBe("extract");
+		expect(trail[2]).toMatchObject({ phase: "staging" });
+		expect(runningStepOf(trail[2]!)).toBe("restore-point");
+		expect(runningRepeatedOf(trail[2]!)).toBe(false);
 		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
 	});
 
-	it("the recovery staging names the recovery operation; its staging phase is the marker alone", async () => {
+	it("the recovery staging names the recovery operation; its list is the marker alone after the validation", async () => {
 		const fixture = await makeFixture();
 		const archiveName = "auto-2026-12-02T00-00-00-000Z.vtbackup";
 		await putBackupArchive(fixture, archiveName);
@@ -2214,8 +2299,12 @@ describe("the preparation's progress record (OF-13)", () => {
 		// No restore point is written (it cannot be — the recovery contract),
 		// so the asks are the incoming validation's two, both validating (the
 		// second at the database step — the checks step makes no room ask).
-		expect(trail.map((snapshot) => snapshot.step)).toEqual(["extract", "database"]);
-		expect(trail[0]).toMatchObject({ active: true, operation: "recovery", mode: "replace", phase: "validating", step: "extract" });
+		expect(trail.map(runningStepOf)).toEqual(["extract", "database"]);
+		// The recovery staging's own list: the validation's three steps, then
+		// the marker — no restore point and no retention anywhere on it.
+		expect(trail[0]?.steps.map((entry) => entry.step)).toEqual(["extract", "checks", "database", "marker"]);
+		expect(trail[0]).toMatchObject({ active: true, operation: "recovery", mode: "replace", phase: "validating" });
+		expect(runningStepOf(trail[0]!)).toBe("extract");
 		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
 	});
 });

@@ -29,7 +29,7 @@ import {
   startStagedUpload,
 } from "../../domain/backup/upload-staging.js";
 import { validateStagedBackup, type RunningMigrationJournal } from "../../domain/backup/backup-validator.js";
-import { beginRestoreProgress, endRestoreProgress } from "../../domain/backup/restore-progress.js";
+import { beginRestoreProgress, endRestoreProgress, RESTORE_PROGRESS_STEPS } from "../../domain/backup/restore-progress.js";
 import {
   deleteRestorableArchive,
   listRestorableArchives,
@@ -158,10 +158,16 @@ export class BackupAdapter implements BackupRuntimeApi {
         // OF-13: the preview validation is a preparation like a staging — its
         // step facts (extract → checks → database → merge-analysis) are what
         // every waiting surface draws while it runs. The mode is null: the
-        // user has not chosen yet. A begin refused (a staging is running and
-        // already tracked) is left alone — this validation's end clears
-        // nothing of it.
-        const tracked = beginRestoreProgress({ operation: "upload", mode: null });
+        // user has not chosen yet. The declared list is what THIS call runs:
+        // the validator's four checks (the merge analysis always runs — the
+        // currentDbPath below is supplied). A begin refused (a staging is
+        // running and already tracked) is left alone — this validation's end
+        // clears nothing of it.
+        const tracked = beginRestoreProgress({
+            operation: "upload",
+            mode: null,
+            steps: [RESTORE_PROGRESS_STEPS.extract, RESTORE_PROGRESS_STEPS.checks, RESTORE_PROGRESS_STEPS.database, RESTORE_PROGRESS_STEPS.mergeAnalysis],
+        });
         try {
             return await validateStagedBackup({
                 archivePath: stagedUploadArchivePath(this.deps.dataDir, input.uploadId),

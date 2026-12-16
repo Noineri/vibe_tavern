@@ -349,10 +349,11 @@ describe("GET /api/backup/restore/status — the last swap's outcome", () => {
 // ── OF-13: GET /api/backup/restore/progress ──────────────────────────────────
 //
 // The route is the ONE read every waiting surface polls (the loading
-// placeholder's interval): a preparation's step facts while it runs, the
-// staged fact inside the exit grace, inactive otherwise. The record's step
-// vocabulary and lifecycle have their own unit and stager tests; these pins
-// are the route's own contract.
+// placeholder's interval): the preparation's declared step list with its
+// states and the server-clock elapsed time while it runs, the staged fact
+// inside the exit grace, inactive otherwise. The record's step vocabulary
+// and lifecycle have their own unit and stager tests; these pins are the
+// route's own contract.
 
 describe("GET /api/backup/restore/progress — the preparation's step facts", () => {
 	it("answers inactive when nothing runs", async () => {
@@ -365,8 +366,8 @@ describe("GET /api/backup/restore/progress — the preparation's step facts", ()
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 	});
 
@@ -411,14 +412,23 @@ describe("GET /api/backup/restore/progress — the preparation's step facts", ()
 		const progressRes = await parkingApp.request(PROGRESS_URL, { method: "GET" });
 		expect(progressRes.status).toBe(200);
 		expect(progressRes.headers.get("Cache-Control")).toBe("no-store");
+		// The record the route answers: the replace staging's declared list —
+		// exactly one step running, the server-clock time riding.
 		expect(await progressRes.json()).toEqual({
 			active: true,
 			staged: false,
 			operation: "upload",
 			mode: "replace",
 			phase: "validating",
-			step: "extract",
-			repeated: false,
+			elapsedMs: expect.any(Number),
+			steps: [
+				{ step: "extract", state: "running", repeated: false, share: null },
+				{ step: "checks", state: "waiting", repeated: false, share: null },
+				{ step: "database", state: "waiting", repeated: false, share: null },
+				{ step: "restore-point", state: "waiting", repeated: false, share: null },
+				{ step: "retention", state: "waiting", repeated: false, share: null },
+				{ step: "marker", state: "waiting", repeated: false, share: null },
+			],
 		});
 
 		// Released, the staging completes: inside the exit grace the route
@@ -435,8 +445,8 @@ describe("GET /api/backup/restore/progress — the preparation's step facts", ()
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 		await waitForExit(exits.length + 1);
 	});
@@ -455,8 +465,8 @@ describe("GET /api/backup/restore/progress — the preparation's step facts", ()
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 		// The module-level belt for the shared suite process.
 		expect(readRestoreProgressSnapshot().active).toBe(false);

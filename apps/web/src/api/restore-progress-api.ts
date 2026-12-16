@@ -23,9 +23,11 @@ import { apiFetch } from "./client.js";
 /**
  * Runtime guard over the progress contract's fields the displays read:
  * the two booleans, the operation and mode literals (or null), the phase
- * literal (or null), the step code (a string or null — an unknown code is
- * the display's "no sentence for this step", never a refused body), and the
- * repeated boolean. Field-by-field, never a blind cast.
+ * literal (or null), the server-clock elapsed milliseconds (a number or
+ * null), and the step list — an array of entries, each a step code (a
+ * string; an unknown code is the display's "no row for this step", never a
+ * refused body), a state literal, the repeated boolean, and the share (null
+ * or a done/total pair). Field-by-field, never a blind cast.
  */
 export function isRestoreProgressResponse(value: unknown): value is RestoreProgressWireResponse {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -38,9 +40,24 @@ export function isRestoreProgressResponse(value: unknown): value is RestoreProgr
 	if (mode !== null && mode !== "replace" && mode !== "merge") return false;
 	const phase = record["phase"];
 	if (phase !== null && phase !== "validating" && phase !== "staging") return false;
-	const step = record["step"];
-	if (step !== null && typeof step !== "string") return false;
-	if (typeof record["repeated"] !== "boolean") return false;
+	const elapsedMs = record["elapsedMs"];
+	if (elapsedMs !== null && typeof elapsedMs !== "number") return false;
+	const steps = record["steps"];
+	if (!Array.isArray(steps)) return false;
+	for (const entry of steps) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+		const row = entry as Record<string, unknown>;
+		if (typeof row["step"] !== "string") return false;
+		const state = row["state"];
+		if (state !== "done" && state !== "running" && state !== "waiting") return false;
+		if (typeof row["repeated"] !== "boolean") return false;
+		const share = row["share"];
+		if (share !== null) {
+			if (typeof share !== "object" || Array.isArray(share)) return false;
+			const counts = share as Record<string, unknown>;
+			if (typeof counts["done"] !== "number" || typeof counts["total"] !== "number") return false;
+		}
+	}
 	return true;
 }
 

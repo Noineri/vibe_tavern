@@ -118,7 +118,7 @@ import {
 } from "./restore-service.js";
 import { retakeRestorePointOnce } from "./restore-point-writer.js";
 import { retainRestorePoints } from "./restore-point-retention.js";
-import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingShare, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { liveDbStampEquals, readLiveDbStamp, type LiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import type { AutoBackupLog } from "./auto-backup-service.js";
 import { STAGING_SPACE_MARGIN_BYTES, assertStagingRoom, storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
@@ -306,10 +306,30 @@ async function probeAssetFacts(backupDbCopyPath: string, stagedAssetsRoot: strin
  * at the next start, out of this module.
  */
 export async function stageMergeRestore(input: StageMergeRestoreInput): Promise<StagedMergeRestore> {
-	// OF-13: the preparation's progress record — the seven steps the waiting
-	// surfaces draw, begun for the single-flight gate's whole life (a begin
-	// refused leaves the running preparation's record alone).
-	const tracked = beginRestoreProgress({ operation: "upload", mode: "merge" });
+	// OF-13: the preparation's progress record — the ten steps a merge runs
+	// (the validation's four, WITH the merge analysis — the currentDbPath
+	// below supplies it — then the merge, its staged file and media ops, the
+	// restore point, its retention, the marker), declared here for the
+	// single-flight gate's whole life (a begin refused leaves the running
+	// preparation's record alone). A retake runs its merge and restore-point
+	// steps a SECOND time — the list does not change; the running entry
+	// carries the repeated fact.
+	const tracked = beginRestoreProgress({
+		operation: "upload",
+		mode: "merge",
+		steps: [
+			RESTORE_PROGRESS_STEPS.extract,
+			RESTORE_PROGRESS_STEPS.checks,
+			RESTORE_PROGRESS_STEPS.database,
+			RESTORE_PROGRESS_STEPS.mergeAnalysis,
+			RESTORE_PROGRESS_STEPS.merge,
+			RESTORE_PROGRESS_STEPS.mergedFile,
+			RESTORE_PROGRESS_STEPS.mediaOps,
+			RESTORE_PROGRESS_STEPS.restorePoint,
+			RESTORE_PROGRESS_STEPS.retention,
+			RESTORE_PROGRESS_STEPS.marker,
+		],
+	});
 	try {
 		return await runStagingExclusive(() => stageChecked(input));
 	} finally {
@@ -432,8 +452,9 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 
 		// 5–6. The restore point (the rollback) and its retention — the SAME
 		// writer and rule the replace staging uses. OF-13: the restore-point
-		// step's first pass is reported here; a retake reports itself through
-		// the ONE retake mechanics (repeated).
+		// step's first pass is reported here, with the packing loop's share
+		// riding it (heard only while staging); a retake reports itself
+		// through the ONE retake mechanics (repeated).
 		beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 		const firstRestorePointName = await writeRestorePoint({
 			dataDir,
@@ -446,6 +467,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			statFree: input.statFree,
 			writeArchive: input.writeArchive,
 			now,
+			onPackProgress: reportStagingShare,
 		});
 		// OF-13: the retention step, reported before its walk.
 		reportStagingStep(RESTORE_PROGRESS_STEPS.retention);
@@ -498,6 +520,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 			// this path (the retake decision is already made, against this
 			// staging's own readings, so the freshness WRAPPER's comparison
 			// would never see the change) — through the ONE retake mechanics.
+			// OF-13: the retaken packing's share rides the same repeated step.
 			const retakenRestorePoint = await retakeRestorePointOnce({
 				backupsDir,
 				writer: {
@@ -510,6 +533,7 @@ async function stageChecked(input: StageMergeRestoreInput): Promise<StagedMergeR
 					statFree: input.statFree,
 					writeArchive: input.writeArchive,
 					now,
+					onPackProgress: reportStagingShare,
 				},
 				firstRestorePointName,
 				log: input.log,

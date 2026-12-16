@@ -244,16 +244,11 @@ export function BackupArchivesBlock({ onStaged, onArchivesChanged, onStagingChan
         <div className="break-words text-[calc(var(--ui-fs)-2px)] text-danger">{t(backupRefusalKey(actionFailed))}</div>
       )}
       {busyName !== null && (
-        // OF-13: the busy staging's spinner line carries the live steps
-        // display under it — the record the section polls names the step
-        // the server's preparation is at.
-        <div role="status" className="flex flex-col gap-2">
-          <div className="flex items-center gap-2.5">
-            <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-            <span className="min-w-0 break-words text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
-          </div>
-          <RestoreProgressDetail progress={progress} />
-        </div>
+        // OF-13: the busy staging draws the live steps display — the
+        // spinner line with the running time and the step list in the
+        // server's order (the record the section polls carries it). No
+        // static busy sentence stands here.
+        <RestoreProgressDetail progress={progress} />
       )}
       {phase.kind === "list" && (
         <div className="flex flex-col gap-1">

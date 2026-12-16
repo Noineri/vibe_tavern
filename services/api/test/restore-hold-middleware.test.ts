@@ -49,6 +49,7 @@ function makeProbeApp(): Hono {
 		.use("*", createRestoreHoldMiddleware())
 		.get("/health", (c) => c.json({ ok: true }))
 		.get("/api/backup/restore/status", (c) => c.json(null))
+		.get("/api/backup/restore/progress", (c) => c.json({ active: false, staged: false, steps: [], elapsedMs: null }))
 		.get("/probe", (c) => c.json({ reached: "get" }))
 		.post("/probe", (c) => c.json({ reached: "post" }))
 		.put("/probe", (c) => c.json({ reached: "put" }))
@@ -81,11 +82,14 @@ describe("the grace-window middleware — the staged hold refuses writes, passes
 		expect((await app.request("/probe", { method: "POST" })).status).toBe(200);
 	});
 
-	it("passes reads, the health check and the restore-status read while staged", async () => {
+	it("passes reads, the health check, the restore-status read and the progress read while staged", async () => {
 		const app = makeProbeApp();
 		beginRestorePreparation();
 		completeRestoreStaging();
-		for (const path of ["/health", "/api/backup/restore/status", "/probe"]) {
+		// The progress route is a read like the status beside it: a page
+		// waiting out the exit grace learns the preparation is complete
+		// through it, so the hold must never refuse it.
+		for (const path of ["/health", "/api/backup/restore/status", "/api/backup/restore/progress", "/probe"]) {
 			const res = await app.request(path);
 			expect(res.status, path).toBe(200);
 		}

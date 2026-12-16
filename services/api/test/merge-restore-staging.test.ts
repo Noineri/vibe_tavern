@@ -57,7 +57,7 @@ import { createVtBackup, SNAPSHOT_ARCHIVE_NAME } from "../src/domain/backup/back
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, writeMarker } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
-import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
+import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot, type RestoreProgressStep } from "../src/domain/backup/restore-progress.js";
 import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
 import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
@@ -846,8 +846,34 @@ function stepTrail(): { statFree: NonNullable<Parameters<typeof stageMergeRestor
 	};
 }
 
+/** The running entry's step code of a trail snapshot. */
+function runningStepOf(snapshot: RestoreProgressSnapshot): string | null {
+	return snapshot.steps.find((entry) => entry.state === "running")?.step ?? null;
+}
+
+/** The running entry's repeated fact of a trail snapshot. */
+function runningRepeatedOf(snapshot: RestoreProgressSnapshot): boolean {
+	return snapshot.steps.find((entry) => entry.state === "running")?.repeated === true;
+}
+
+/** The list a merge staging declares: the validation's four (WITH the merge
+ *  analysis — its currentDbPath is supplied), then the merge, its staged
+ *  file and media ops, the restore point, its retention, the marker. */
+const MERGE_DECLARED_STEPS: RestoreProgressStep[] = [
+	"extract",
+	"checks",
+	"database",
+	"merge-analysis",
+	"merge",
+	"merged-file",
+	"media-ops",
+	"restore-point",
+	"retention",
+	"marker",
+];
+
 describe("the merge staging's progress record (OF-13)", () => {
-	it("reports the validation's four steps, the merge, the restore point — and ends with the staged hold", async () => {
+	it("declares its own ten-step list, reports the validation's four steps, the merge, the restore point — and ends with the staged hold", async () => {
 		const { statFree, trail } = stepTrail();
 		await stage("keep-both", undefined, statFree);
 
@@ -856,7 +882,7 @@ describe("the merge staging's progress record (OF-13)", () => {
 		// ask (the merge step's first moment), and the restore-point
 		// read-back's own two (its reports are NOT heard — the phase is
 		// already staging).
-		expect(trail.map((snapshot) => snapshot.step)).toEqual([
+		expect(trail.map(runningStepOf)).toEqual([
 			"extract",
 			"database",
 			"merge-analysis",
@@ -864,25 +890,42 @@ describe("the merge staging's progress record (OF-13)", () => {
 			"restore-point",
 			"restore-point",
 		]);
-		expect(trail[0]).toEqual({
-			active: true,
-			staged: false,
-			operation: "upload",
-			mode: "merge",
-			phase: "validating",
-			step: "extract",
-			repeated: false,
-		});
-		// The merged copy's ask — the staging phase's first step.
-		expect(trail[3]).toEqual({
-			active: true,
-			staged: false,
-			operation: "upload",
-			mode: "merge",
-			phase: "staging",
-			step: "merge",
-			repeated: false,
-		});
+		// The list is the server's: the merge staging's own ten steps, in its
+		// declared order, no other step on it.
+		expect(trail[0]!.steps.map((entry) => entry.step)).toEqual(MERGE_DECLARED_STEPS);
+		// The first ask — the validating phase's facts, exactly the first
+		// step running, the server-clock time riding.
+		expect(trail[0]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "merge", phase: "validating" });
+		expect(trail[0]?.steps.map((entry) => entry.state)).toEqual([
+			"running",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+		]);
+		expect(runningRepeatedOf(trail[0]!)).toBe(false);
+		expect(typeof trail[0]?.elapsedMs).toBe("number");
+		// The merged copy's ask — the staging phase's first step; the four
+		// validation steps are done, the merge runs, six steps wait.
+		expect(trail[3]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "merge", phase: "staging" });
+		expect(runningStepOf(trail[3]!)).toBe("merge");
+		expect(trail[3]?.steps.map((entry) => entry.state)).toEqual([
+			"done",
+			"done",
+			"done",
+			"done",
+			"running",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+			"waiting",
+		]);
 		// The staging settled: the record is cleared, the completed staging's
 		// hold answers the STAGED snapshot (the process is inside its exit
 		// grace — the route's pin is the restore-api test's).
@@ -892,12 +935,12 @@ describe("the merge staging's progress record (OF-13)", () => {
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 	}, SLOW_TEST_TIMEOUT_MS);
 
-	it("the retake reports the merge and the restore point a second time — the repeated facts", async () => {
+	it("the retake reports the merge and the restore point a second time — the repeated facts on the running entries", async () => {
 		const { statFree, trail } = stepTrail();
 		// A REAL write after the FIRST reading (the baseline, which the merge
 		// staging takes before the engine's copy begins — the audit's
@@ -924,9 +967,9 @@ describe("the merge staging's progress record (OF-13)", () => {
 		// The retaken build's room ask records the merge step with the
 		// repeated fact; the retaken restore point's asks record its
 		// repeated fact. The first pass's entries carry none.
-		const retakenMerge = trail.filter((snapshot) => snapshot.step === "merge" && snapshot.repeated);
-		const retakenRestorePoint = trail.filter((snapshot) => snapshot.step === "restore-point" && snapshot.repeated);
-		const firstMerge = trail.filter((snapshot) => snapshot.step === "merge" && !snapshot.repeated);
+		const retakenMerge = trail.filter((snapshot) => runningStepOf(snapshot) === "merge" && runningRepeatedOf(snapshot));
+		const retakenRestorePoint = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point" && runningRepeatedOf(snapshot));
+		const firstMerge = trail.filter((snapshot) => runningStepOf(snapshot) === "merge" && !runningRepeatedOf(snapshot));
 		expect(firstMerge.length).toBeGreaterThan(0);
 		expect(retakenMerge.length).toBeGreaterThan(0);
 		expect(retakenRestorePoint.length).toBeGreaterThan(0);

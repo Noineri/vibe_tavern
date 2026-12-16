@@ -404,6 +404,12 @@ export interface ManifestMeta {
  * fresh buffer per read step, so pass-through chunks enqueued into the
  * stream are never backed by reused memory.
  *
+ * `onEntryDone` — OF-13's share (the restore-point packing's done/total):
+ * after each packed entry completes, the entry loop's own count. The
+ * invocation is guarded — a throwing observer can neither break the pack
+ * nor change the archive (the progress record stays observational;
+ * restore-progress.ts).
+ *
  * Exported for the automatic db-only backup (BR-3b), which packs the same
  * pump with a one-entry list and writes the stream to a file.
  */
@@ -412,6 +418,7 @@ export class BackupArchivePump {
 	private readonly skippedEntries: readonly BackupManifestSkippedEntry[];
 	private readonly tempSnapshotPath: string;
 	private readonly meta: ManifestMeta;
+	private readonly onEntryDone?: (done: number, total: number) => void;
 	private readonly zip: Zip;
 	private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
 	private phase: "entries" | "manifest" | "finalizing" | "done" = "entries";
@@ -428,11 +435,18 @@ export class BackupArchivePump {
 	private closed = false;
 	private errored = false;
 
-	constructor(packed: readonly PackedEntry[], skippedEntries: readonly BackupManifestSkippedEntry[], tempSnapshotPath: string, meta: ManifestMeta) {
+	constructor(
+		packed: readonly PackedEntry[],
+		skippedEntries: readonly BackupManifestSkippedEntry[],
+		tempSnapshotPath: string,
+		meta: ManifestMeta,
+		onEntryDone?: (done: number, total: number) => void,
+	) {
 		this.packed = packed;
 		this.skippedEntries = skippedEntries;
 		this.tempSnapshotPath = tempSnapshotPath;
 		this.meta = meta;
+		this.onEntryDone = onEntryDone;
 		this.zip = new Zip((err, data, final) => {
 			if (err !== null) {
 				this.zipError = err;
@@ -565,6 +579,16 @@ export class BackupArchivePump {
 		this.hasher = null;
 		this.written = 0;
 		this.entryIndex += 1;
+		// OF-13: the entry loop's own count, guarded (a throwing observer can
+		// neither break the pack nor change the archive).
+		const onEntryDone = this.onEntryDone;
+		if (onEntryDone !== undefined) {
+			try {
+				onEntryDone(this.entryIndex, this.packed.length);
+			} catch {
+				// Observational only — the pack goes on.
+			}
+		}
 	}
 
 	/** Written last: every other entry's checksum is known by now. */
@@ -624,6 +648,10 @@ export interface CreateBackupInput {
 	readonly vtVersion: string;
 	/** Clock, injectable for tests; defaults to the wall clock. */
 	readonly now?: () => Date;
+	/** OF-13: the pack pump's entry share — done/total after each packed
+	 *  entry. Defaults to absent (no observer); the restore-point write
+	 *  wires the staging share reporter in. */
+	readonly onPackProgress?: (done: number, total: number) => void;
 }
 
 export interface CreatedVtBackup {
@@ -703,6 +731,7 @@ export async function createVtBackup(input: CreateBackupInput): Promise<CreatedV
 				tracesIncluded: input.tracesIncluded,
 				migration,
 			},
+			input.onPackProgress,
 		);
 		const stamp = createdAt.toISOString().replace(/:/g, "-");
 		return {

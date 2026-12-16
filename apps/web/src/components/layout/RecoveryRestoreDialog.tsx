@@ -282,15 +282,11 @@ export function RecoveryRestoreDialog({ open, onClose, recovery, onStageRefused 
 			phaseBody = <p role="status">{t("recovery_restore_list_failed")}</p>;
 			break;
 		case "staging":
-			// OF-13: the busy sentence with the live steps display under it —
-			// the record the dialog polls names the step the recovery
-			// preparation is at.
-			phaseBody = (
-				<>
-					<p role="status">{t("recovery_staging")}</p>
-					<RestoreProgressDetail progress={progress} />
-				</>
-			);
+			// OF-13: the live steps display in place of the old busy sentence —
+			// the spinner line with the running time, the step list in the
+			// server's order, the lead and the two teaching sentences (the
+			// record the dialog polls carries it all).
+			phaseBody = <RestoreProgressDetail progress={progress} />;
 			break;
 		case "done":
 			phaseBody = (

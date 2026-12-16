@@ -476,6 +476,31 @@ describe("GET /api/backup/restore/status", () => {
 	});
 });
 
+describe("GET /api/backup/restore/progress (OF-13)", () => {
+	it("answers the running preparation's step facts to both authorized session kinds identically, and refuses an unauthorized remote one", async () => {
+		const bodies: Partial<Record<SessionKind, unknown>> = {};
+		for (const kind of AUTHORIZED_KINDS) {
+			const res = await requestAs(kind, "/api/backup/restore/progress", { method: "GET" });
+			expect(res.status, kind).toBe(200);
+			expect(res.headers.get("Cache-Control"), kind).toBe("no-store");
+			const body = (await res.json()) as { active: boolean; staged: boolean; steps: unknown[]; elapsedMs: number | null };
+			bodies[kind] = body;
+			// Nothing runs in this fixture install — the inactive record with
+			// the empty list, exactly what a page opened meanwhile draws
+			// nothing from.
+			expect(body.active, kind).toBe(false);
+			expect(body.staged, kind).toBe(false);
+			expect(body.steps, kind).toEqual([]);
+			expect(body.elapsedMs, kind).toBeNull();
+		}
+		// Identical answers for both authorized sessions — every device the
+		// status route answers, this one answers too.
+		expect(bodies.authorizedRemote).toEqual(bodies.local);
+
+		await expectUnauthorizedRemoteRefusal(await requestAs("unauthorizedRemote", "/api/backup/restore/progress", { method: "GET" }));
+	});
+});
+
 describe("GET /api/backup/archives (BR-10 list)", () => {
 	it("lists the archives for both authorized session kinds — only the DESIGNED directLocal fact differs — and refuses an unauthorized remote one", async () => {
 		const seeded = await seedArchive("auto-2026-03-10T00-00-00-000Z.vtbackup");

@@ -277,8 +277,13 @@ describe("POST /api/backup/upload/validate — the preparation's progress facts 
 			operation: "upload",
 			mode: null,
 			phase: "validating",
-			step: "extract",
-			repeated: false,
+			elapsedMs: expect.any(Number),
+			steps: [
+				{ step: "extract", state: "running", repeated: false, share: null },
+				{ step: "checks", state: "waiting", repeated: false, share: null },
+				{ step: "database", state: "waiting", repeated: false, share: null },
+				{ step: "merge-analysis", state: "waiting", repeated: false, share: null },
+			],
 		});
 
 		// Released, the validation completes: the route answers inactive —
@@ -293,8 +298,8 @@ describe("POST /api/backup/upload/validate — the preparation's progress facts 
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 	});
 
@@ -312,8 +317,8 @@ describe("POST /api/backup/upload/validate — the preparation's progress facts 
 			operation: null,
 			mode: null,
 			phase: null,
-			step: null,
-			repeated: false,
+			elapsedMs: null,
+			steps: [],
 		});
 	});
 });

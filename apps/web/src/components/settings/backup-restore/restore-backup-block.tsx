@@ -325,17 +325,12 @@ export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWait
         </div>
       )}
       {(phase.kind === "validating" || phase.kind === "staging") && (
-        // OF-13: both waiting phases draw the same spinner line with the
-        // live steps display under it — the record the section polls names
-        // the step the preparation is at, so a long validation or staging
-        // is no longer one static sentence.
-        <div role="status" className="flex flex-col gap-2">
-          <div className="flex items-center gap-2.5">
-            <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-            <span className="text-[calc(var(--ui-fs)-2px)] text-t1">{t("recovery_staging")}</span>
-          </div>
-          <RestoreProgressDetail progress={progress} />
-        </div>
+        // OF-13: both waiting phases draw the live steps display — the
+        // spinner line with the running time, the step list in the server's
+        // order, and (a confirmed staging only) the lead and the two
+        // teaching sentences. No static busy sentence stands here: the
+        // record the section polls carries everything the wait says.
+        <RestoreProgressDetail progress={progress} />
       )}
       {phase.kind === "preview" && (
         <PreviewBody

@@ -128,7 +128,7 @@ import { writeFileAtomic } from "@vibe-tavern/db";
 import { storageErrorOrOriginal, type StatFreeBytes } from "./storage-errors.js";
 import { readLiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { abandonRestoreStaging, beginRestorePreparation, completeRestoreStaging, getRestoreHold } from "./restore-hold.js";
-import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
+import { beginRestoreProgress, beginStagingPhase, endRestoreProgress, reportStagingShare, reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js";
 import { validateStagedBackup, type ReadRunningMigrationJournal } from "./backup-validator.js";
 import { backupStagingRoot, stagedUploadArchivePath } from "./upload-staging.js";
 import type { MergeAccounting } from "./merge-accounting.js";
@@ -427,6 +427,11 @@ export interface StageReplaceRestoreInput {
 	 *  to the ONE archive writer; a test throws the system's no-space error
 	 *  here to pin the classification through the real staging. */
 	readonly writeArchive?: (archive: ReadableStream<Uint8Array>, destination: string) => Promise<void>;
+	/** OF-13 test seam at the incoming validation's extraction boundary —
+	 *  forwarded to the validator (whose input documents it); a test wraps
+	 *  the share observer here to pin that a throwing reporter changes
+	 *  neither the staging's outcome nor its files. */
+	readonly extract?: (archivePath: string, destDir: string, onShare?: (done: number, total: number) => void) => Promise<void>;
 	/** RV-6: the live-database stamp reading — after the first snapshot and
 	 *  again before the marker. Defaults to the ONE real reader (the db file
 	 *  and its `-wal`, sizes and mtimes); a test injects its own, the way it
@@ -514,10 +519,24 @@ export async function stageReplaceRestore(input: StageReplaceRestoreInput): Prom
 		});
 	}
 	// OF-13: the preparation's progress record — begun for the single-flight
-	// gate's whole life, ended when it settles either way. A begin refused
-	// (another preparation is tracked — this staging is about to be refused
-	// by the hold) leaves the running preparation's record alone.
-	const tracked = beginRestoreProgress({ operation: "upload", mode: "replace" });
+	// gate's whole life, ended when it settles either way. The declared list
+	// is what THIS staging runs: the validation's three steps (a replace
+	// validates without the merge analysis — no currentDbPath below), then
+	// the restore point, its retention, the marker. A begin refused (another
+	// preparation is tracked — this staging is about to be refused by the
+	// hold) leaves the running preparation's record alone.
+	const tracked = beginRestoreProgress({
+		operation: "upload",
+		mode: "replace",
+		steps: [
+			RESTORE_PROGRESS_STEPS.extract,
+			RESTORE_PROGRESS_STEPS.checks,
+			RESTORE_PROGRESS_STEPS.database,
+			RESTORE_PROGRESS_STEPS.restorePoint,
+			RESTORE_PROGRESS_STEPS.retention,
+			RESTORE_PROGRESS_STEPS.marker,
+		],
+	});
 	try {
 		return await runStagingExclusive(() => stageChecked(input));
 	} finally {
@@ -540,6 +559,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		dataDir,
 		readRunningMigrationJournal: input.readRunningMigrationJournal,
 		statFree: input.statFree,
+		...(input.extract !== undefined ? { extract: input.extract } : {}),
 	});
 
 	// 2. The baseline stamp — read BEFORE the snapshot begins. The restore
@@ -554,7 +574,8 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 	// 2–3. The restore point: complete, verified readable, renamed into place.
 	// OF-13: the incoming validation returned — the preparation's staging
 	// phase begins here, at the restore-point step (its write is the slow
-	// part: the snapshot, the verify read-back, the rename).
+	// part: the snapshot, the verify read-back, the rename), and the
+	// packing loop's share rides the step (heard only while staging).
 	beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
 	const firstRestorePointName = await writeRestorePoint({
 		dataDir,
@@ -567,6 +588,7 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 		statFree: input.statFree,
 		writeArchive: input.writeArchive,
 		now,
+		onPackProgress: reportStagingShare,
 	});
 
 	// 4. Retention — only after the complete, verified write.
@@ -590,6 +612,8 @@ async function stageChecked(input: StageReplaceRestoreInput): Promise<StagedRepl
 			statFree: input.statFree,
 			writeArchive: input.writeArchive,
 			now,
+			// OF-13: the retaken copy's packing share rides the same step.
+			onPackProgress: reportStagingShare,
 		},
 		firstRestorePointName,
 		stampBaseline,

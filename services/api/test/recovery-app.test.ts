@@ -1168,8 +1168,8 @@ const INACTIVE_PROGRESS = {
 	operation: null,
 	mode: null,
 	phase: null,
-	step: null,
-	repeated: false,
+	elapsedMs: null,
+	steps: [],
 };
 
 describe("the recovery app's progress route (OF-13)", () => {
@@ -1230,14 +1230,21 @@ describe("the recovery app's progress route (OF-13)", () => {
 		await entered;
 		const progressRes = await app.request(RECOVERY_RESTORE_PROGRESS_PATH, { headers: localHeaders() });
 		expect(progressRes.status).toBe(200);
+		// The recovery staging's declared list — the validation's three steps,
+		// then the marker alone (no restore point and no retention).
 		expect(await progressRes.json()).toEqual({
 			active: true,
 			staged: false,
 			operation: "recovery",
 			mode: "replace",
 			phase: "validating",
-			step: "database",
-			repeated: false,
+			elapsedMs: expect.any(Number),
+			steps: [
+				{ step: "extract", state: "done", repeated: false, share: null },
+				{ step: "checks", state: "done", repeated: false, share: null },
+				{ step: "database", state: "running", repeated: false, share: null },
+				{ step: "marker", state: "waiting", repeated: false, share: null },
+			],
 		});
 
 		// Released, the staging completes: inside the captured exit window

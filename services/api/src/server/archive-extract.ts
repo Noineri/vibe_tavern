@@ -65,10 +65,31 @@ export class ArchiveExtractError extends Error {
 }
 
 /**
- * Extract `archivePath` into `destDir`, dispatching on the file extension.
- * `destDir` is created if it does not exist.
+ * A counting loop's observer (OF-13): the entries done so far and the total,
+ * read from the loop itself — never estimated. The extractor guards the
+ * invocation: a throwing observer (any reporter a caller wired in) is
+ * swallowed here and can neither break the extraction nor change its
+ * outcome — the progress record stays observational (restore-progress.ts).
  */
-export async function extractArchive(archivePath: string, destDir: string): Promise<void> {
+export type ExtractProgressObserver = (done: number, total: number) => void;
+
+function reportExtractProgress(observer: ExtractProgressObserver | undefined, done: number, total: number): void {
+	if (observer === undefined) return;
+	try {
+		observer(done, total);
+	} catch {
+		// Observational only — the extraction goes on.
+	}
+}
+
+/**
+ * Extract `archivePath` into `destDir`, dispatching on the file extension.
+ * `destDir` is created if it does not exist. `onProgress` — OF-13's share:
+ * after each file entry lands, the loop's own done/total (file entries
+ * only; the zip path is the one backup archives take — a `.vtbackup` is a
+ * zip by contract, so the tar path carries no observer).
+ */
+export async function extractArchive(archivePath: string, destDir: string, onProgress?: ExtractProgressObserver): Promise<void> {
 	await mkdir(destDir, { recursive: true });
 	const lower = archivePath.toLowerCase();
 	if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
@@ -76,7 +97,7 @@ export async function extractArchive(archivePath: string, destDir: string): Prom
 		return;
 	}
 	if (lower.endsWith(".zip") || lower.endsWith(".vtbackup")) {
-		await extractZip(archivePath, destDir);
+		await extractZip(archivePath, destDir, onProgress);
 		return;
 	}
 	throw new ArchiveExtractError(`Unsupported archive format: ${archivePath}`);
@@ -584,7 +605,7 @@ function sizeGuard(limit: number, name: string): Transform {
 	});
 }
 
-async function extractZip(archivePath: string, destDir: string): Promise<void> {
+async function extractZip(archivePath: string, destDir: string, onProgress?: ExtractProgressObserver): Promise<void> {
 	const handle = await open(archivePath, "r");
 	try {
 		const { entries, directoryStart, base } = await readZipDirectory(handle, (await handle.stat()).size);
@@ -642,6 +663,11 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
 			});
 		}
 
+		// OF-13: the share rides this loop's own count — file entries only
+		// (a directory entry completes instantly; the sentence counts files).
+		const fileEntries = plan.filter((entry) => !entry.directory);
+		const totalFiles = fileEntries.length;
+		let filesDone = 0;
 		for (const entry of plan) {
 			if (entry.directory) {
 				await mkdir(entry.target, { recursive: true });
@@ -651,16 +677,20 @@ async function extractZip(archivePath: string, destDir: string): Promise<void> {
 			if (entry.compressedSize === 0) {
 				if (entry.uncompressedSize !== 0) throw corrupt(`the entry claims ${entry.uncompressedSize} bytes but carries no data: ${entry.name}`);
 				await writeFile(entry.target, "");
-				continue;
+			} else {
+				const source = Readable.from(entryData(handle, entry.dataStart, entry.compressedSize), { objectMode: false });
+				const sink = createWriteStream(entry.target);
+				if (entry.method === METHOD_STORED) await pipeline(source, sink);
+				else await pipeline(source, createInflateRaw(), sizeGuard(entry.uncompressedSize, entry.name), sink);
+				const written = (await stat(entry.target)).size;
+				if (written !== entry.uncompressedSize) {
+					throw corrupt(`inflated to ${written} bytes where the directory says ${entry.uncompressedSize}: ${entry.name}`);
+				}
 			}
-			const source = Readable.from(entryData(handle, entry.dataStart, entry.compressedSize), { objectMode: false });
-			const sink = createWriteStream(entry.target);
-			if (entry.method === METHOD_STORED) await pipeline(source, sink);
-			else await pipeline(source, createInflateRaw(), sizeGuard(entry.uncompressedSize, entry.name), sink);
-			const written = (await stat(entry.target)).size;
-			if (written !== entry.uncompressedSize) {
-				throw corrupt(`inflated to ${written} bytes where the directory says ${entry.uncompressedSize}: ${entry.name}`);
-			}
+			// The entry landed and verified — the loop's own count, guarded (a
+			// throwing observer can neither break the extraction nor change it).
+			filesDone += 1;
+			reportExtractProgress(onProgress, filesDone, totalFiles);
 		}
 	} finally {
 		await handle.close();
