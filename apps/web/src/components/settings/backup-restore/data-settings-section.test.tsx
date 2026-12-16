@@ -49,6 +49,10 @@
  * before), a reopening shows it collapsed again (the expanded state is not
  * remembered), and the re-reads after a cleanup, an archive change and a
  * removal still run while the report is expanded.
+ * The OF-11 pin: the trace cleanup's two action rows share one form — the
+ * action's button first, its parameter after it (the older-than action is
+ * the row's button, no bare delete trails the unit word) — with the sibling
+ * blocks' gap-2 spacing.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
@@ -1256,8 +1260,9 @@ describe("automatic backups", () => {
     expect(view.getByText("recovery_backup_db_only")).toBeTruthy();
     expect(view.getByText("recovery_backup_db_and_files")).toBeTruthy();
 
-    // The FIRST delete button is the archives block's (the cleanup block's
-    // older-than action carries the same label later in the DOM).
+    // The FIRST delete button is the archives block's row (OF-11: the
+    // cleanup block's older-than action carries its own label, so the
+    // lists' row deletes are the only ones).
     fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
     expect(view.getByText("settings_data_archives_delete_confirm_body")).toBeTruthy();
     // The open dialog aria-hides the background: the modal's confirm is the one left.
@@ -1378,24 +1383,24 @@ describe("prior installs (RV-16)", () => {
     // situation, one sentence, RV-15's principle); the foreign entry says its own.
     expect(view.getByText("settings_data_restore_fail_protected_archive")).toBeTruthy();
     expect(view.getByText("settings_data_prior_installs_reason_unsafe")).toBeTruthy();
-    // Only the removable row offers removal — the second "delete" button is
-    // the cleanup block's older-than action (the archives list is empty here,
-    // so this block's is the first in the DOM).
-    expect(view.getAllByRole("button", { name: "delete" }).length).toBe(2);
+    // Only the removable row offers removal — the row's delete is the only
+    // "delete" button (OF-11: the cleanup block's older-than action carries
+    // its own label, so no bare delete rides in from that block).
+    expect(view.getAllByRole("button", { name: "delete" }).length).toBe(1);
   });
 
   test("an empty list renders the empty line and offers no removal", async () => {
     const view = render(<DataSettingsSection />);
     expect(await view.findByText("settings_data_prior_installs_empty")).toBeTruthy();
-    // The only "delete" button left is the cleanup block's older-than action.
-    expect(view.getAllByRole("button", { name: "delete" }).length).toBe(1);
+    // No "delete" button remains: an empty inventory offers no removal.
+    expect(view.queryAllByRole("button", { name: "delete" }).length).toBe(0);
   });
 
   test("cancel keeps everything; confirm sends the request once", async () => {
     priorInstallsAnswer = [PRIOR_REMOVABLE];
     const view = render(<DataSettingsSection />);
-    // The block's list is in BEFORE clicking: the cleanup block's "delete"
-    // button mounts earlier, and a role query alone would race it.
+    // The block's list is in BEFORE clicking — the row mounts with the
+    // answered list, so the click cannot race it.
     await view.findByText("7 MB", { exact: false });
     fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
     expect(view.getByText("settings_data_prior_installs_delete_confirm_title")).toBeTruthy();
@@ -1478,8 +1483,8 @@ describe("the prior installs' confirm sentences, English and Russian (RV-16)", (
     });
     priorInstallsAnswer = [PRIOR_REMOVABLE];
     const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
-    // The block's list is in before the click: the cleanup block's "Delete"
-    // button mounts earlier, and a role query alone would race it.
+    // The block's list is in before the click — the row mounts with the
+    // answered list, so the click cannot race it.
     await view.findByText("7 MB", { exact: false });
     fireEvent.click(view.getAllByRole("button", { name: "Delete" })[0] as HTMLButtonElement);
     expect(view.getByText("Delete replaced-2026-12-02T00-00-00-000Z?")).toBeTruthy();
@@ -2201,12 +2206,35 @@ describe("trace cleanup", () => {
     await waitFor(() => expect(usageCalls).toBe(2));
   });
 
+  // OF-11: the two action rows share one form — the action's button first,
+  // its parameter after it — so the older-than action is the row's BUTTON
+  // (its own label, not a bare "delete" trailing the unit word one word-gap
+  // later), and the block's rows keep the sibling blocks' spacing (gap-2;
+  // the old gap-1 + mt-1 put the two actions four pixels apart).
+  test("the two action rows share one form: the action's button first, its parameter after it (OF-11)", async () => {
+    const view = render(<DataSettingsSection />);
+    const olderButton = await view.findByRole("button", { name: "settings_data_cleanup_older" });
+    // The button leads its row; the parameter — the days stepper, then the
+    // unit word — follows it in document order.
+    const row = olderButton.parentElement as HTMLElement;
+    expect(row.children[0]).toBe(olderButton);
+    const stepperWrapper = row.children[1] as HTMLElement;
+    expect(stepperWrapper.querySelector("input")?.getAttribute("aria-label")).toBe("settings_data_cleanup_days_aria");
+    expect(row.children[2]?.textContent).toBe("settings_data_cleanup_days");
+    // No delete-labeled button stands in the rows outside an open confirm.
+    expect(view.queryByRole("button", { name: "delete" })).toBeNull();
+    // The block's rows sit on the sibling blocks' spacing: exactly gap-2 on
+    // the block, no extra offset on the first action row.
+    const block = row.parentElement as HTMLElement;
+    expect(block.className.split(/\s+/).filter((token) => token.startsWith("gap-"))).toEqual(["gap-2"]);
+    const allRow = view.getByRole("button", { name: "settings_data_cleanup_all" }).parentElement as HTMLElement;
+    expect(allRow.className.split(/\s+/).some((token) => token.startsWith("mt-"))).toBe(false);
+  });
+
   test("the older-than action carries the days in its preview query", async () => {
     const view = render(<DataSettingsSection />);
-    const olderButtons = view.getAllByRole("button", { name: "delete" });
-    // The first "delete" button in the cleanup block is the older-than action;
-    // delete-all carries its own label.
-    fireEvent.click(olderButtons[0] as HTMLButtonElement);
+    // OF-11: the older-than action carries its own label — the row's button.
+    fireEvent.click(view.getByRole("button", { name: "settings_data_cleanup_older" }));
     expect(await view.findByText("settings_data_cleanup_confirm_older_title")).toBeTruthy();
     expect(requests.some((entry) => entry.includes("scope=olderThan&olderThanDays=30"))).toBe(true);
   });
@@ -2280,7 +2308,7 @@ describe("trace cleanup", () => {
   test("the confirm's delete waits for the preview: disabled while it loads, enabled when the numbers arrive", async () => {
     parkNextCleanupPreview = true;
     const view = render(<DataSettingsSection />);
-    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    fireEvent.click(view.getByRole("button", { name: "settings_data_cleanup_older" }));
     // The confirm is open while the dry run is still parked in flight.
     expect(await view.findByText("settings_data_usage_loading")).toBeTruthy();
     const confirm = view.getByRole("button", { name: "delete" }) as HTMLButtonElement;
@@ -2298,7 +2326,7 @@ describe("trace cleanup", () => {
   test("the confirm's delete shows its disabled look while the preview loads (OF-8)", async () => {
     parkNextCleanupPreview = true;
     const view = render(<DataSettingsSection />);
-    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    fireEvent.click(view.getByRole("button", { name: "settings_data_cleanup_older" }));
     expect(await view.findByText("settings_data_usage_loading")).toBeTruthy();
     const confirm = view.getByRole("button", { name: "delete" }) as HTMLButtonElement;
     expect(confirm.disabled).toBe(true);
@@ -2315,7 +2343,7 @@ describe("trace cleanup", () => {
   test("after a failed preview the confirm's delete no longer looks ready to press (OF-8)", async () => {
     failNextCleanupPreview = true;
     const view = render(<DataSettingsSection />);
-    fireEvent.click(view.getAllByRole("button", { name: "delete" })[0] as HTMLButtonElement);
+    fireEvent.click(view.getByRole("button", { name: "settings_data_cleanup_older" }));
     // The failed preview's error body stands in place of the numbers — and
     // the confirm keeps its disabled look: nothing to confirm, cancel and
     // reopen.

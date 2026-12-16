@@ -19,6 +19,13 @@
  * reclamation that lost a part shows the honest bytes with the failure
  * mark, never the preview's plan. Either way the section's usage bars
  * refresh (`onChanged`).
+ *
+ * OF-11 (owner 2026-12-16): the two action rows share one form — the
+ * action's button first, its parameter after it — "Delete all", then
+ * "Delete older than", the stepper and "days"; the words stand, only their
+ * places move. The stepper stays the shared NumberInput as it is (the same
+ * control among the image generation settings), and the rows keep the
+ * sibling blocks' gap-2 spacing.
  */
 import { useState } from "react";
 import { toast } from "sonner";
@@ -118,15 +125,26 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
           : t("settings_data_cleanup_confirm_older_title", { count: days });
 
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-2">
       <div className="text-[calc(var(--ui-fs)-3px)] text-t3">{t("settings_data_cleanup_hint")}</div>
-      <div className="mt-1 flex flex-wrap items-center gap-2">
+      {/* OF-11: both action rows carry one form — the action's button first,
+          its parameter after it — so no delete button stands one word-gap
+          after a word reading as the sentence's end. The block's spacing is
+          the sibling blocks' gap-2 (backup-archives-block, prior-installs-block). */}
+      <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={compactActionCls} disabled={running} onClick={() => openPreview({ scope: "all" })}>
           {t("settings_data_cleanup_all")}
         </button>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_cleanup_older")}</span>
+        <button
+          type="button"
+          className={compactActionCls}
+          disabled={running}
+          onClick={() => openPreview({ scope: "olderThan", olderThanDays: days })}
+        >
+          {t("settings_data_cleanup_older")}
+        </button>
         {/* FIX-V1: the wrapper width must cover the COMPOSED budget — cn is
             join-only, so this class lands ON TOP of the primitive's own
             chrome (two w-8 stepper buttons = 64 px + a 1 px border per side).
@@ -149,14 +167,6 @@ export function TraceCleanupBlock({ onChanged }: { onChanged: () => void }) {
           disabled={running}
         />
         <span className="text-[calc(var(--ui-fs)-2px)] text-t2">{t("settings_data_cleanup_days", { count: days })}</span>
-        <button
-          type="button"
-          className={compactActionCls}
-          disabled={running}
-          onClick={() => openPreview({ scope: "olderThan", olderThanDays: days })}
-        >
-          {t("delete")}
-        </button>
       </div>
 
       {pending !== null && (
