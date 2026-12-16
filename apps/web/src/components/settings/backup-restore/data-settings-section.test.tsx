@@ -65,6 +65,12 @@
  * expected share sentences through the same formatter the display formats
  * with (`formatGroupedNumber`, for the same five-digit numbers), so a
  * bare-digits regression cannot pass and no separator is hand-written here.
+ * The OF-13 round-4 pin (the supervisor's review of 7b1e8f980): the count
+ * the display hands the translation stays a NUMBER — it alone chooses the
+ * plural form; the grouped spelling travels in its own `{total}` variable.
+ * The needles build from the locale files' OWN values (ending included), and
+ * small-total records (21 in Russian, 1 in English) pin the form selection a
+ * five-digit total cannot see.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
@@ -93,8 +99,26 @@ const { LocaleProvider } = await import("../../../i18n/context.js");
 const { i18next, initI18n } = await import("../../../i18n/i18n.js");
 // The share sentence's digit grouping (OF-13 round 3): the expected sentences
 // below are built THROUGH the same formatter the display formats with, for
-// the same numbers — never a hand-written separator.
+// the same numbers — never a hand-written separator. Round 4 adds the locale
+// files themselves: the joining word and the noun's ending come from the
+// file's own value too, so a plural-form regression cannot pass (the round-3
+// needles carried the ending by hand and were blind to it — every form of
+// the five-digit sentence reads the same, which is how 7b1e8f980 shipped
+// green).
 const { formatGroupedNumber } = await import("../../../lib/format-grouped-number.js");
+const enLocale = (await import("../../../i18n/locales/en.json")).default;
+const ruLocale = (await import("../../../i18n/locales/ru.json")).default;
+
+/**
+ * A share sentence built from a locale file's OWN value: the ending and the
+ * joining word come from the file, the two numbers through the grouping
+ * formatter for the same locale — never a hand-written separator or ending.
+ * The value is the plural variant the numeric count must land in (`{total}`
+ * carries the grouped total; the raw `count` chose this very form).
+ */
+function shareSentence(value: string, done: number, total: number, locale: "en" | "ru"): string {
+  return value.replaceAll("{done}", formatGroupedNumber(done, locale)).replaceAll("{total}", formatGroupedNumber(total, locale));
+}
 // Deterministic language base for the EN/RU sentence tests (`initI18n` is
 // once-only; a locale switch goes through `i18next.changeLanguage`, the
 // image-description-settings-section pattern).
@@ -2565,6 +2589,18 @@ describe("the preparation's steps display (OF-13)", () => {
     ...PROGRESS_STAGING,
     steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, share: { done: SHARE_DONE, total: SHARE_TOTAL } } : entry)),
   };
+  /** The round-4 records: small totals ON PURPOSE. A five-digit total cannot
+   *  see a plural regression — every form of the sentence reads the same
+   *  there (that is how 7b1e8f980 shipped green). A total of 21 takes the
+   *  Russian one-form's ending, a total of 1 the English one's noun; the
+   *  grouped string count that commit handed the translation read the base
+   *  key's form instead. */
+  const withShare = (done: number, total: number) => ({
+    ...PROGRESS_STAGING,
+    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, share: { done, total } } : entry)),
+  });
+  const PROGRESS_SHARE_TOTAL_21 = withShare(20, 21);
+  const PROGRESS_SHARE_TOTAL_1 = withShare(0, 1);
   const PROGRESS_STAGED = { active: false, staged: true, operation: null, mode: null, phase: null, elapsedMs: null, steps: [] };
 
   test("a preview validation draws the running time and the list alone — no lead, no next, no stop", async () => {
@@ -2822,9 +2858,11 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(en.queryByText("Preparing the restore…")).toBeNull();
     expect(en.getByText("Writing the restore point")).toBeTruthy();
     // The share's two numbers carry the interface language's digit grouping —
-    // the expected sentence is built with the SAME formatter the display
-    // formats with, for the SAME numbers (no hand-written separator).
-    expect(en.getByText(`${formatGroupedNumber(SHARE_DONE, "en")} of ${formatGroupedNumber(SHARE_TOTAL, "en")} files`)).toBeTruthy();
+    // the expected sentence is built from the locale file's OWN `_other`
+    // value (a numeric 67890 lands in the other-form) with the SAME formatter
+    // the display formats with, for the SAME numbers (no hand-written
+    // separator, no hand-written ending).
+    expect(en.getByText(shareSentence(enLocale["settings_data_restore_progress_files_other"], SHARE_DONE, SHARE_TOTAL, "en"), { normalizer: (text) => text })).toBeTruthy();
     expect(en.getByText("When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.")).toBeTruthy();
     expect(en.getByText("If you stop now, nothing is applied — the data stays as it is.")).toBeTruthy();
     en.unmount();
@@ -2841,17 +2879,54 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(ru.queryByText("Готовлю восстановление…")).toBeNull();
     expect(ru.getByText("Создаю точку восстановления")).toBeTruthy();
     // The Russian groups the way the Russian formatter groups (the no-break
-    // space between the digit groups) — same formatter, same numbers. The
-    // identity normalizer keeps the comparison raw: RTL's default matcher
-    // collapses whitespace on the ELEMENT side only, which would erase the
-    // no-break spaces from the rendered sentence while the needle keeps
-    // them — the raw comparison pins that the DOM carries exactly the
-    // separator the formatter produces.
-    expect(
-      ru.getByText(`${formatGroupedNumber(SHARE_DONE, "ru")} из ${formatGroupedNumber(SHARE_TOTAL, "ru")} файлов`, { normalizer: (text) => text }),
-    ).toBeTruthy();
+    // space between the digit groups) — same formatter, same numbers; a
+    // numeric 67890 lands in the many-form, and the needle takes the
+    // file's own `_many` value. The identity normalizer keeps the comparison
+    // raw: RTL's default matcher collapses whitespace on the ELEMENT side
+    // only, which would erase the no-break spaces from the rendered sentence
+    // while the needle keeps them — the raw comparison pins that the DOM
+    // carries exactly the separator the formatter produces.
+    expect(ru.getByText(shareSentence(ruLocale["settings_data_restore_progress_files_many"], SHARE_DONE, SHARE_TOTAL, "ru"), { normalizer: (text) => text })).toBeTruthy();
     expect(ru.getByText("Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.")).toBeTruthy();
     expect(ru.getByText("Если остановить сейчас, ничего не применится — данные останутся как есть.")).toBeTruthy();
     ru.unmount();
+  });
+
+  test("the share's count stays a number — the plural ending follows it, the grouped spelling rides {total} (OF-13 round 4)", async () => {
+    // 7b1e8f980 handed the translation the GROUPED STRING as the count — and
+    // a string count never selects a plural form in i18next: the base key
+    // read after 21 in Russian and after 1 in English. The count goes back
+    // to being a NUMBER (it alone chooses the form); the grouped spelling of
+    // the total travels in its own `{total}` interpolation variable. Both
+    // needles here are red on that commit and green now.
+    progressAnswer = PROGRESS_SHARE_TOTAL_21;
+    await act(async () => {
+      await i18next.changeLanguage("ru");
+    });
+    const ru = render(
+      <LocaleProvider initialLocale="ru">
+        <DataSettingsSection />
+      </LocaleProvider>,
+    );
+    // A total of 21 takes the Russian one-form: the needle is the locale
+    // file's own `_one` value (ending and all) over the grouped numbers.
+    const ruNeedle = shareSentence(ruLocale["settings_data_restore_progress_files_one"], 20, 21, "ru");
+    await waitFor(() => expect(ru.getByText(ruNeedle, { normalizer: (text) => text })).toBeTruthy(), { timeout: 3000 });
+    ru.unmount();
+
+    progressAnswer = PROGRESS_SHARE_TOTAL_1;
+    await act(async () => {
+      await i18next.changeLanguage("en");
+    });
+    const en = render(
+      <LocaleProvider initialLocale="en">
+        <DataSettingsSection />
+      </LocaleProvider>,
+    );
+    // A total of 1 takes the English one-form's noun ("file") — the string
+    // count of 7b1e8f980 read the base key's plural noun instead.
+    const enNeedle = shareSentence(enLocale["settings_data_restore_progress_files_one"], 0, 1, "en");
+    await waitFor(() => expect(en.getByText(enNeedle, { normalizer: (text) => text })).toBeTruthy(), { timeout: 3000 });
+    en.unmount();
   });
 });

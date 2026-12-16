@@ -36,7 +36,10 @@
  * every answer. The share renders on the RUNNING step only, and only while
  * its own loop counts; its two numbers carry the interface language's digit
  * grouping (`formatGroupedNumber` — the separators belong to the language,
- * not to the code).
+ * not to the code), and the total ALSO rides to the translation as its raw
+ * number under `count`: the number chooses the plural form, the grouped
+ * spelling travels in `{total}` — one value cannot carry both (a string
+ * count silently falls back to the base sentence; round 4, 2026-12-16).
  *
  * Assistive technology: the running step is announced once per step, not
  * every second — the live region holds the step list alone; the time stands
@@ -186,8 +189,15 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 								{entry.state === "running" && entry.share !== null && (
 									<span aria-hidden="true" className="shrink-0 tabular-nums text-[calc(var(--ui-fs)-3px)] text-t3">
 										{t("settings_data_restore_progress_files", {
+											// The count stays a NUMBER — it alone chooses the
+											// plural form (a string count falls back to the
+											// base key: the share read the many-form after
+											// 21 until the supervisor's probe caught it,
+											// 2026-12-16); the grouped spelling of the
+											// total travels in its own `{total}` variable.
+											count: entry.share.total,
 											done: formatGroupedNumber(entry.share.done, locale),
-											count: formatGroupedNumber(entry.share.total, locale),
+											total: formatGroupedNumber(entry.share.total, locale),
 										})}
 									</span>
 								)}
