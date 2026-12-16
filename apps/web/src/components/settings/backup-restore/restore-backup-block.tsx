@@ -25,6 +25,11 @@
  * the current operation's state), and the confirm's staging request arms the
  * section's leave guard through `onStagingChange` until the operation ends.
  *
+ * The pick input's `accept` filter follows the device (OF-12): a phone's
+ * system picker cannot map `.vtbackup` to a file type it knows, so there the
+ * picker opens unfiltered and the server's validator refuses a wrong file; a
+ * desktop browser keeps the backup extensions' filter.
+ *
  * Segmented controls carry `wrap mobileFill mobileSelect` (the scope/depth
  * idiom): Russian runs 20–30% longer than EN, so nothing here has a fixed
  * width. The confirm is the destructive canon (DestructiveConfirmModal) — a
@@ -43,6 +48,7 @@ import {
   type RefusalFacts,
 } from "../../../api/backup-api.js";
 import { backupRefusalKey } from "../../../api/backup-refusal-key.js";
+import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { backupEntityLabelKey } from "./entity-labels.js";
@@ -111,6 +117,7 @@ export function RestoreBackupBlock({ onStaged, onStagingChange }: {
   onStagingChange: (active: boolean) => void;
 }) {
   const { t } = useT();
+  const mobile = useIsMobile();
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbort = useRef<AbortController | null>(null);
@@ -232,11 +239,17 @@ export function RestoreBackupBlock({ onStaged, onStagingChange }: {
 
   return (
     <div className="flex flex-col gap-3">
+      {/* OF-12: a phone's system picker cannot map `.vtbackup` to a file type
+          it knows, so this filter hid the downloaded backup behind the
+          photos-and-videos entry (the owner's phone test, 2026-12-16). There
+          the picker opens unfiltered — where a downloaded backup lies — and
+          the server's validator still refuses a wrong file; a desktop browser
+          filters by the extensions as before. */}
       <input
         ref={fileInputRef}
         type="file"
         className="hidden"
-        accept=".vtbackup,.zip"
+        accept={mobile ? undefined : ".vtbackup,.zip"}
         onChange={(event) => {
           void onPick(event.target.files);
           event.target.value = "";

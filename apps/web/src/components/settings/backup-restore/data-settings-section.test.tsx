@@ -53,14 +53,34 @@
  * action's button first, its parameter after it (the older-than action is
  * the row's button, no bare delete trails the unit word) — with the sibling
  * blocks' gap-2 spacing.
+ * The OF-12 pins: the restore picker's accept filter follows the device — a
+ * phone's system picker cannot map `.vtbackup` to a type it knows (the
+ * owner's phone test of 2026-12-16 reached the downloaded backup only
+ * through the photos-and-videos entry), so on a phone the input carries no
+ * accept attribute and the picker opens unfiltered (the server's validator
+ * still refuses a wrong file), while a desktop keeps the `.vtbackup,.zip`
+ * filter.
  */
 
-import { afterAll, afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { useDomEnv } from "../../../../test/dom-env.js";
 
 useDomEnv({ failOnNetwork: true });
 
 const { render, fireEvent, waitFor, act } = await import("@testing-library/react");
+// OF-12: the phone/desktop split — the flippable useIsMobile mock (the
+// RecoveryRestoreDialog.test.tsx pattern; a DOM test cannot drive real
+// viewports). Registered BEFORE the section import so the restore block's
+// input resolves the mocked hook. The default false is what the real hook
+// evaluates to in this environment (happy-dom: a desktop viewport, and its
+// UA carries no mobile token), so every test outside the OF-12 describe
+// keeps today's behavior.
+const realMobileHook = await import("../../../hooks/use-mobile.js");
+let __isMobile = false;
+mock.module("../../../hooks/use-mobile.js", () => ({
+  ...realMobileHook,
+  useIsMobile: () => __isMobile,
+}));
 const { DataSettingsSection, registerDataSettingsSection } = await import("./data-settings-section.js");
 const { SettingsModal } = await import("../../modals/SettingsModal.js");
 const { TooltipProvider } = await import("../../shared/Tooltip.js");
@@ -1083,6 +1103,36 @@ describe("restore flow", () => {
     } finally {
       dispose();
     }
+  });
+});
+
+// OF-12: the file picker the Restore block opens follows the device. A
+// phone's system picker cannot map `.vtbackup` to a file type it knows — the
+// owner's phone test (2026-12-16) reached the downloaded backup only through
+// the photos-and-videos entry — so there the input carries no accept
+// attribute and the picker opens the way an unfiltered one does, where a
+// downloaded backup lies; the server's validator still refuses a wrong file.
+// A desktop browser filters by the backup extensions as before.
+describe("the restore picker's accept filter (OF-12)", () => {
+  afterEach(() => {
+    __isMobile = false;
+  });
+
+  test("on a phone the picker opens unfiltered — the input carries no accept attribute", async () => {
+    __isMobile = true;
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    expect(input.hasAttribute("accept")).toBe(false);
+  });
+
+  test("on a desktop the picker keeps the backup extensions' filter", async () => {
+    const view = render(<DataSettingsSection />);
+    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    expect(input.getAttribute("accept")).toBe(".vtbackup,.zip");
   });
 });
 
