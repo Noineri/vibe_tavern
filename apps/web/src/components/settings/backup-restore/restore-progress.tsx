@@ -34,7 +34,9 @@
  * else. The running time moves every second between two poll answers (a
  * local ticker over the record's server-clock base) and is set right by
  * every answer. The share renders on the RUNNING step only, and only while
- * its own loop counts.
+ * its own loop counts; its two numbers carry the interface language's digit
+ * grouping (`formatGroupedNumber` — the separators belong to the language,
+ * not to the code).
  *
  * Assistive technology: the running step is announced once per step, not
  * every second — the live region holds the step list alone; the time stands
@@ -48,6 +50,7 @@ import { useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
 import type { RestoreProgressWireResponse } from "@vibe-tavern/api";
+import { formatGroupedNumber } from "../../../lib/format-grouped-number.js";
 import { Icons } from "../../shared/icons.js";
 
 /**
@@ -107,7 +110,7 @@ function formatElapsed(ms: number): string {
  * the caller decides when a wait is on at all.
  */
 export function RestoreProgressDetail({ progress }: { progress: RestoreProgressWireResponse | null }) {
-	const { t } = useT();
+	const { t, locale } = useT();
 	const running = progress !== null && progress.active;
 	// The running time between two answers: a local one-second ticker over
 	// the record's server-clock base — every answer resets the base (and the
@@ -182,7 +185,10 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 								</span>
 								{entry.state === "running" && entry.share !== null && (
 									<span aria-hidden="true" className="shrink-0 tabular-nums text-[calc(var(--ui-fs)-3px)] text-t3">
-										{t("settings_data_restore_progress_files", { done: entry.share.done, count: entry.share.total })}
+										{t("settings_data_restore_progress_files", {
+											done: formatGroupedNumber(entry.share.done, locale),
+											count: formatGroupedNumber(entry.share.total, locale),
+										})}
 									</span>
 								)}
 							</li>

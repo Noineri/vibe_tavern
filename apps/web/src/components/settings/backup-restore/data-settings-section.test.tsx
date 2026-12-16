@@ -60,6 +60,11 @@
  * accept attribute and the picker opens unfiltered (the server's validator
  * still refuses a wrong file), while a desktop keeps the `.vtbackup,.zip`
  * filter.
+ * The OF-13 round-3 pin: the share sentence's two numbers carry the
+ * interface language's digit grouping — the EN/RU sentence test builds the
+ * expected share sentences through the same formatter the display formats
+ * with (`formatGroupedNumber`, for the same five-digit numbers), so a
+ * bare-digits regression cannot pass and no separator is hand-written here.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
@@ -86,6 +91,10 @@ const { SettingsModal } = await import("../../modals/SettingsModal.js");
 const { TooltipProvider } = await import("../../shared/Tooltip.js");
 const { LocaleProvider } = await import("../../../i18n/context.js");
 const { i18next, initI18n } = await import("../../../i18n/i18n.js");
+// The share sentence's digit grouping (OF-13 round 3): the expected sentences
+// below are built THROUGH the same formatter the display formats with, for
+// the same numbers — never a hand-written separator.
+const { formatGroupedNumber } = await import("../../../lib/format-grouped-number.js");
 // Deterministic language base for the EN/RU sentence tests (`initI18n` is
 // once-only; a locale switch goes through `i18next.changeLanguage`, the
 // image-description-settings-section pattern).
@@ -2545,10 +2554,16 @@ describe("the preparation's steps display (OF-13)", () => {
       { step: "marker", state: "waiting", repeated: false, share: null },
     ],
   };
-  /** The staging's restore-point step counting through its packing loop. */
+  /** The staging's restore-point step counting through its packing loop. The
+   *  numbers are five digits on purpose (OF-13 round 3 — the owner's live
+   *  defect read five bare digits in a row): bare digits and the language's
+   *  grouped form differ, so the sentence test below pins the grouping, not
+   *  just the sentence. */
+  const SHARE_DONE = 12_345;
+  const SHARE_TOTAL = 67_890;
   const PROGRESS_WITH_SHARE = {
     ...PROGRESS_STAGING,
-    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, share: { done: 3, total: 40 } } : entry)),
+    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, share: { done: SHARE_DONE, total: SHARE_TOTAL } } : entry)),
   };
   const PROGRESS_STAGED = { active: false, staged: true, operation: null, mode: null, phase: null, elapsedMs: null, steps: [] };
 
@@ -2806,7 +2821,10 @@ describe("the preparation's steps display (OF-13)", () => {
     await waitFor(() => expect(en.getByText("Preparing the restore — it runs in the application itself; the page can be closed and the phone locked.")).toBeTruthy(), { timeout: 3000 });
     expect(en.queryByText("Preparing the restore…")).toBeNull();
     expect(en.getByText("Writing the restore point")).toBeTruthy();
-    expect(en.getByText("3 of 40 files")).toBeTruthy();
+    // The share's two numbers carry the interface language's digit grouping —
+    // the expected sentence is built with the SAME formatter the display
+    // formats with, for the SAME numbers (no hand-written separator).
+    expect(en.getByText(`${formatGroupedNumber(SHARE_DONE, "en")} of ${formatGroupedNumber(SHARE_TOTAL, "en")} files`)).toBeTruthy();
     expect(en.getByText("When everything is ready, Vibe Tavern closes by itself — start it again, and the restore applies.")).toBeTruthy();
     expect(en.getByText("If you stop now, nothing is applied — the data stays as it is.")).toBeTruthy();
     en.unmount();
@@ -2822,7 +2840,16 @@ describe("the preparation's steps display (OF-13)", () => {
     await waitFor(() => expect(ru.getByText("Готовлю восстановление — это идёт в самом приложении, страницу можно закрыть, а телефон заблокировать.")).toBeTruthy(), { timeout: 3000 });
     expect(ru.queryByText("Готовлю восстановление…")).toBeNull();
     expect(ru.getByText("Создаю точку восстановления")).toBeTruthy();
-    expect(ru.getByText("3 из 40 файлов")).toBeTruthy();
+    // The Russian groups the way the Russian formatter groups (the no-break
+    // space between the digit groups) — same formatter, same numbers. The
+    // identity normalizer keeps the comparison raw: RTL's default matcher
+    // collapses whitespace on the ELEMENT side only, which would erase the
+    // no-break spaces from the rendered sentence while the needle keeps
+    // them — the raw comparison pins that the DOM carries exactly the
+    // separator the formatter produces.
+    expect(
+      ru.getByText(`${formatGroupedNumber(SHARE_DONE, "ru")} из ${formatGroupedNumber(SHARE_TOTAL, "ru")} файлов`, { normalizer: (text) => text }),
+    ).toBeTruthy();
     expect(ru.getByText("Когда всё будет готово, Vibe Tavern закроется сам — запустите его заново, и восстановление применится.")).toBeTruthy();
     expect(ru.getByText("Если остановить сейчас, ничего не применится — данные останутся как есть.")).toBeTruthy();
     ru.unmount();
