@@ -442,6 +442,15 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
       },
     };
     expect(chatOpenRouterQuotaRecordSchema.parse(valid)).toEqual(valid);
+    const intent = { actionId: "123e4567-e89b-42d3-a456-426614174000", requestId: "req_1", branchId: "brnch_1", profileId: "prov_1", model: "model", route: "route" };
+    for (const cachedTokens of [null, 0, 123]) {
+      const manualWarm = { status: "ready", intent, lastResult: { outcome: "hit", costUsd: "0", cachedTokens } } as const;
+      expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm }).manualWarm).toEqual(manualWarm);
+    }
+    for (const cachedTokens of [-1, 0.5]) {
+      expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent, lastResult: { outcome: "hit", costUsd: "0", cachedTokens } } }).success).toBe(false);
+    }
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "settled", intent, outcome: "hit", costUsd: null } }).success).toBe(true);
     expect(chatOpenRouterQuotaQuerySchema.parse({ branchId: "brnch_1" })).toEqual({ branchId: "brnch_1" });
     expect(chatOpenRouterQuotaQuerySchema.safeParse({ branchId: "" }).success).toBe(false);
 

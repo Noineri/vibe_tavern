@@ -20,7 +20,7 @@ import type { ProviderProfileRecord } from "../../api/types.js";
 import type { ChatOpenRouterManualWarmState } from "@vibe-tavern/api-contracts";
 
 useDomEnv();
-installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint", "quota_chat_warm_now_cost"] });
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint", "quota_chat_warm_now_cost", "quota_chat_warm_now_cached"] });
 
 async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
   const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -278,12 +278,14 @@ describe("One-shot warming in both Quota hosts", () => {
     seedStores(profile);
     const fallback = globalThis.fetch;
     const posted: unknown[] = [];
-    const post = Promise.withResolvers<Response>();
+    const posts: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
     let manualWarm = state;
     globalThis.fetch = testFetch((input, init) => {
       const path = String(input);
       if (path.endsWith("/warming-once")) {
         posted.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+        const post = Promise.withResolvers<Response>();
+        posts.push(post);
         return post.promise;
       }
       if (path.includes("/chats/") && path.includes("/quota")) return Promise.resolve(Response.json({ ...chat, manualWarm }));
@@ -292,7 +294,7 @@ describe("One-shot warming in both Quota hosts", () => {
     if (host === "mobile") browser.happyDOM.setWindowSize({ width: 360 });
     const view = host === "desktop" ? renderDesktop() : renderMobile(profile);
     if (host === "desktop") fireEvent.click(view.getByRole("button"));
-    return { view, posted, post, update: async (state: ChatOpenRouterManualWarmState) => {
+    return { view, posted, posts, update: async (state: ChatOpenRouterManualWarmState) => {
       manualWarm = state;
       await act(() => chatQuotaModel.invalidate("chat-1"));
     } };
@@ -306,19 +308,27 @@ describe("One-shot warming in both Quota hosts", () => {
     fireEvent.click(button);
     expect(h.posted).toEqual([{ method: "POST", body: intent }]);
     expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
-    await act(async () => h.post.resolve(Response.json({ actionId: intent.actionId }, { status: 202 })));
+    await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intent.actionId }, { status: 202 })));
     await h.update({ status: "pending", intent });
     expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
-    await h.update({ status: "settled", intent, outcome: "hit", costUsd: "0.0009" });
+    const nextIntent = { ...intent, actionId: "next-action" };
+    await h.update({ status: "ready", intent: nextIntent, lastResult: { outcome: "hit", costUsd: "0.0009", cachedTokens: 1234 } });
     expect(h.view.getByText("quota_chat_warm_now_hit")).toBeTruthy();
     expect(h.view.getByText("Reported warming charge: $0.0009")).toBeTruthy();
     expect(warmingSwitch(h.view).getAttribute("aria-checked")).toBe("false");
     expect(setWarmingIntentApi).not.toHaveBeenCalled();
-    expect(button.hasAttribute("disabled")).toBe(true);
-    expect(h.posted).toHaveLength(1);
+    expect(h.view.getByText("Cached tokens: 1,234")).toBeTruthy();
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }, { method: "POST", body: nextIntent }]);
+    await act(async () => h.posts[1]!.resolve(Response.json({ actionId: nextIntent.actionId }, { status: 202 })));
+    await h.update({ status: "ready", intent: { ...intent, actionId: "third-action" }, lastResult: { outcome: "miss", costUsd: "0", cachedTokens: 0 } });
+    expect(h.view.getByText("Cached tokens: 0")).toBeTruthy();
+    await h.update({ status: "ready", intent: { ...intent, actionId: "fourth-action" }, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
+    expect(h.view.getByText("Cached tokens: quota_chat_unknown")).toBeTruthy();
   });
 
-  test("requires a fresh eligible reply and ignores a receipt for a stale selection", async () => {
+  test("ignores a receipt for a stale selection and supports legacy settled results", async () => {
     const h = fixture("desktop", { status: "settled", intent: { ...intent, route: "different" }, outcome: "hit", costUsd: "1" });
     const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
     expect(await h.view.findByText("quota_chat_warm_now_new_reply")).toBeTruthy();

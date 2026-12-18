@@ -56,7 +56,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
       : current?.status === "settled" ? t("quota_chat_warm_now_new_reply")
         : !scope.route ? t("quota_chat_warming_needs_route")
           : !current ? t("quota_chat_warm_now_new_reply") : null;
-  const result = current?.status === "settled" ? current : null;
+  const result = current?.status === "settled" ? current : current?.status === "ready" ? current.lastResult : undefined;
   return (
     <div className="mt-2 flex min-w-0 flex-col items-start gap-1.5 border-t border-border pt-2">
       <button type="button" className="flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1 disabled:cursor-default disabled:opacity-50"
@@ -71,6 +71,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
         {result && <div>{result.outcome === "hit" ? t("quota_chat_warm_now_hit") : result.outcome === "miss" ? t("quota_chat_warm_now_miss")
           : result.outcome === "not-sent" ? t("quota_chat_warm_now_not_sent") : t("quota_chat_warm_now_unknown")}</div>}
         {result && result.outcome !== "not-sent" && <div>{t("quota_chat_warm_now_cost", { cost: formatLocalizedChatQuotaCharge(result.costUsd, locale) ?? t("quota_chat_unknown") })}</div>}
+        {result && "cachedTokens" in result && <div>{t("quota_chat_warm_now_cached", { tokens: result.cachedTokens === null ? t("quota_chat_unknown") : result.cachedTokens.toLocaleString(locale) })}</div>}
         {reason && <div>{reason}</div>}
       </div>}
     </div>

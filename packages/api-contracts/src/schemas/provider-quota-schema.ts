@@ -339,12 +339,15 @@ export const chatOpenRouterManualWarmIntentSchema = z.object({
 }).strict();
 export type ChatOpenRouterManualWarmIntent = z.infer<typeof chatOpenRouterManualWarmIntentSchema>;
 
+const manualWarmOutcomeSchema = z.enum(["hit", "miss", "unknown", "not-sent"]);
 const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("ready"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
+  z.object({ status: z.literal("ready"), intent: chatOpenRouterManualWarmIntentSchema, lastResult: z.object({
+    outcome: manualWarmOutcomeSchema, costUsd: openRouterNonNegativeUsdSchema.nullable(), cachedTokens: z.number().int().min(0).nullable(),
+  }).strict().optional() }).strict(),
   z.object({ status: z.literal("busy") }).strict(),
   z.object({ status: z.literal("pending"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
   z.object({ status: z.literal("settled"), intent: chatOpenRouterManualWarmIntentSchema,
-    outcome: z.enum(["hit", "miss", "unknown", "not-sent"]), costUsd: openRouterNonNegativeUsdSchema.nullable() }).strict(),
+    outcome: manualWarmOutcomeSchema, costUsd: openRouterNonNegativeUsdSchema.nullable() }).strict(),
 ]);
 export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
 
