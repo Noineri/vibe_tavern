@@ -116,6 +116,43 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
   return isWarmCount(bound) ? bound : null;
 }
 
+/** Price the entire freshly assembled input; a manual request has no foreground receipt. */
+export function decideOpenRouterManual(input: {
+  now: number;
+  binding: OpenRouterReplayAdmissionInput["binding"];
+  route: OpenRouterReplayAdmissionInput["route"];
+  settings: OpenRouterPreparedReplay["settings"];
+  inputTokensUpperBound: number;
+  allowance: OpenRouterWarmAllowance;
+}): OpenRouterReplayDecision {
+  const { now, binding, route, settings, inputTokensUpperBound, allowance } = input;
+  const tag = binding.preference?.routeTag;
+  if (!tag) return deny("invalid-preference");
+  const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag, connection: binding.connection });
+  if (!pin) return deny("unverified-route");
+  if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return deny("unmatched-replay");
+  if (!isWarmCount(inputTokensUpperBound) || inputTokensUpperBound === 0) return deny("unbounded-input");
+  const outputTokensUpperBound = estimateOutputBound(settings);
+  if (!pin.endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return deny("unsupported-body");
+  const reservationUsd = replayReservation(pin.endpoint, inputTokensUpperBound, outputTokensUpperBound);
+  if (reservationUsd === null) return deny("unknown-price");
+  const denial = warmReservationDenial(allowance, null, reservationUsd);
+  return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound, outputTokensUpperBound };
+}
+
+function replayReservation(endpoint: OpenRouterEndpoint, inputTokens: number, outputTokensUpperBound: number): string | null {
+  const quote = highestPrices(endpoint, inputTokens);
+  if (!isOpenRouterMoney(endpoint.pricing.prompt) || !isOpenRouterMoney(endpoint.pricing.completion) || !quote.prompt || !quote.completion) return null;
+  const maxOutputRate = quote.internal_reasoning && compareOpenRouterMoney(quote.internal_reasoning, quote.completion) > 0 ? quote.internal_reasoning : quote.completion;
+  const defaultWrite = quote.input_cache_write ?? "0";
+  const longWrite = quote.input_cache_write_1h ?? "0";
+  const possibleWrite = compareOpenRouterMoney(defaultWrite, longWrite) >= 0 ? defaultWrite : longWrite;
+  // Budget the full uncached input and a possible additional write surcharge. A missing flat fee on a
+  // token-priced quote is not a reason to synthesize a request rate in the catalogue or a charge in the ledger.
+  return sumOpenRouterMoney([multiplyOpenRouterMoney(sumOpenRouterMoney([quote.prompt, possibleWrite]), inputTokens),
+    multiplyOpenRouterMoney(maxOutputRate, outputTokensUpperBound), quote.request ?? "0"]);
+}
+
 /** Observational replay admission is about authority and budget, not proof of an existing cache entry. */
 export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, origin: "auto" | "manual" = "auto"): OpenRouterReplayDecision {
   const { now, binding, capture, captureRequestId, foreground, route, allowance } = input;
@@ -140,16 +177,8 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, or
     || (limits && !warmFitsTime(now, allowance.foregroundCompletedAt, limits.minutes, allowance.requestTimeUpperBoundMs))) return deny("time-limit");
   if (limits && (!isWarmCount(allowance.attemptsUsed) || (limits.caps.attempts !== null && allowance.attemptsUsed >= limits.caps.attempts))) return deny("attempt-limit");
 
-  const quote = highestPrices(endpoint, inputTokens);
-  if (!isOpenRouterMoney(endpoint.pricing.prompt) || !isOpenRouterMoney(endpoint.pricing.completion) || !quote.prompt || !quote.completion) return deny("unknown-price");
-  const maxOutputRate = quote.internal_reasoning && compareOpenRouterMoney(quote.internal_reasoning, quote.completion) > 0 ? quote.internal_reasoning : quote.completion;
-  const defaultWrite = quote.input_cache_write ?? "0";
-  const longWrite = quote.input_cache_write_1h ?? "0";
-  const possibleWrite = compareOpenRouterMoney(defaultWrite, longWrite) >= 0 ? defaultWrite : longWrite;
-  // Budget the full uncached input and a possible additional write surcharge. A missing flat fee on a
-  // token-priced quote is not a reason to synthesize a request rate in the catalogue or a charge in the ledger.
-  const reservationUsd = sumOpenRouterMoney([multiplyOpenRouterMoney(sumOpenRouterMoney([quote.prompt, possibleWrite]), inputTokens),
-    multiplyOpenRouterMoney(maxOutputRate, outputTokensUpperBound), quote.request ?? "0"]);
+  const reservationUsd = replayReservation(endpoint, inputTokens, outputTokensUpperBound);
+  if (reservationUsd === null) return deny("unknown-price");
   const denial = warmReservationDenial(allowance, limits?.caps.usd ?? null, reservationUsd);
   return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound: inputTokens, outputTokensUpperBound };
 }

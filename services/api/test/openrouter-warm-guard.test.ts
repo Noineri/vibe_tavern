@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createStoreContainer } from "@vibe-tavern/db";
 import { COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
 import { estimateOpenRouterCache } from "../src/domain/chat/openrouter-cache-state.js";
 import { decideOpenRouterWarm, type OpenRouterWarmDecision, type OpenRouterWarmGuardInput } from "../src/domain/chat/openrouter-warm-guard.js";
-import { decideOpenRouterReplay, type OpenRouterReplayAdmissionInput } from "../src/domain/chat/openrouter-replay-admission.js";
+import { decideOpenRouterManual, decideOpenRouterReplay, type OpenRouterReplayAdmissionInput } from "../src/domain/chat/openrouter-replay-admission.js";
 import { deriveOpenRouterCachePolicy } from "../src/domain/providers/openrouter-cache-policy.js";
 import { OPENROUTER_ENDPOINTS_REFRESH, type OpenRouterEndpointsRefresh } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
+import { prepareManualDispatch } from "../src/domain/chat/openrouter-manual-dispatch.js";
+import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 
 const now = Date.parse("2026-12-09T12:04:30.000Z");
 const model = "anthropic/claude-sonnet-5";
@@ -254,6 +260,50 @@ function replayInput(pricing: object = carbonRates, model = "google/gemini-4-car
       settledWarmChargesUsd: "0", outstandingReservationsUsd: "0", keySpendLimit: null },
   };
 }
+
+test("manual admission uses the new request bound and current key limit without foreground evidence", () => {
+  const ctx = replayInput();
+  const manual = { now: ctx.now, binding: ctx.binding, route: ctx.route, settings: ctx.capture.settings,
+    inputTokensUpperBound: 5000, allowance: ctx.allowance };
+  expect(decideOpenRouterManual(manual)).toMatchObject({ admissible: true, reservationUsd: "0.0110975" });
+  expect(decideOpenRouterManual({ ...manual, inputTokensUpperBound: 0 })).toMatchObject({ reason: "unbounded-input" });
+  expect(decideOpenRouterManual({ ...manual, allowance: { ...manual.allowance,
+    keySpendLimit: { state: "limited", remainingUsd: "0.001", limitUsd: "1", reset: null } } })).toMatchObject({ reason: "key-limit" });
+});
+
+test("manual dispatch prepares offline and uses the final authority and key allowance", async () => {
+  const ctx = replayInput();
+  const stores = await createStoreContainer(":memory:", await mkdtemp(join(tmpdir(), "vt-manual-dispatch-")));
+  await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
+  const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
+  const created = await runtime.character.createFromScratch({ name: "Fixture", description: "Fixture", firstMessage: "Hello" });
+  const chatId = created.activeChatId;
+  const chat = await stores.chats.getById(chatId);
+  if (!chat?.activeBranchId) throw new Error("Missing fixture branch");
+  const row = await stores.providers.create({ name: "Fixture", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1",
+    apiKey: "fixture", defaultModel: ctx.binding.model, openRouterModelPreferences: { [ctx.binding.model]: ctx.binding.preference! } });
+  const profile = await stores.providers.getById(row.id);
+  if (!profile) throw new Error("Missing fixture profile");
+  await runtime.chatRuntime.prepareLiveTurn(chatId, "Unicode: café", ctx.binding.model);
+  const reply = await runtime.chatRuntime.appendAssistantReply(chatId, "excluded", 1);
+  const base = { chatId, branchId: chat.activeBranchId, messageId: reply.messageId, profile, chatRuntime: runtime.chatRuntime,
+    route: ctx.route, now, revalidate: async () => ({ now, allowance: ctx.allowance }) };
+  const approved = await prepareManualDispatch(base);
+  expect(approved).toBeDefined();
+  if (!approved) throw new Error("Expected admitted manual dispatch");
+  const count = JSON.parse(approved.candidate.messagesBytes).length;
+  expect(approved.decision.inputTokensUpperBound).toBe(Buffer.byteLength(approved.candidate.messagesBytes, "utf8") + 64 * (count + 1));
+  expect(approved.candidate.messagesBytes).not.toContain("excluded");
+  expect(await prepareManualDispatch({ ...base, revalidate: async () => null })).toBeUndefined();
+  expect(await prepareManualDispatch({ ...base, revalidate: async () => ({ now, allowance: { ...ctx.allowance,
+    keySpendLimit: { state: "limited", remainingUsd: "0", limitUsd: "1", reset: null } } }) })).toBeUndefined();
+  let revalidated = false;
+  expect(await prepareManualDispatch({ ...base, route: { ...ctx.route, pricesFreshSince: now + 1 }, revalidate: async () => {
+    revalidated = true;
+    return { now, allowance: ctx.allowance };
+  } })).toBeUndefined();
+  expect(revalidated).toBe(false);
+});
 
 test("first Carbon Flex replay needs no TTL, prior cache hit, write, or request fee", () => {
   const ctx = replayInput();
