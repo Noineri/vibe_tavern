@@ -4957,7 +4957,7 @@
   "quota_chat_warm_now_unknown": "Cache result unknown.",
   "quota_chat_warm_now_not_sent": "The warming request wasn’t sent.",
   "quota_chat_warm_now_cost": "Reported warming charge: {cost}",
-  "quota_chat_warm_now_cached": "Cached tokens: {tokens}",
+  "quota_chat_warm_now_cached": "Cached tokens: {value}",
   "quota_openrouter_balance": "OpenRouter balance",
   "quota_openrouter_balance_unavailable": "Unavailable",
   "quota_openrouter_balance_stale": "Last known balance · {checkedAt}",
@@ -4979,7 +4979,5 @@
   "quota_chat_cache_minutes_one": "≈ {count} min left",
   "quota_chat_cache_minutes_other": "≈ {count} min left",
   "quota_chat_unknown_count_one": "Charges unknown: {count}",
-  "quota_chat_unknown_count_other": "Charges unknown: {count}",
-  "quota_chat_warm_now_cached_one": "quota_chat_warm_now_cached",
-  "quota_chat_warm_now_cached_other": "quota_chat_warm_now_cached"
+  "quota_chat_unknown_count_other": "Charges unknown: {count}"
 }

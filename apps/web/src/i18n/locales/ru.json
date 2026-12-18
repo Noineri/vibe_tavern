@@ -5091,7 +5091,7 @@
   "quota_chat_warm_now_unknown": "Результат прогрева неизвестен.",
   "quota_chat_warm_now_not_sent": "Запрос прогрева не отправлен.",
   "quota_chat_warm_now_cost": "Стоимость прогрева по данным провайдера: {cost}",
-  "quota_chat_warm_now_cached": "Токенов из кеша: {tokens}",
+  "quota_chat_warm_now_cached": "Токенов из кэша: {value}",
   "quota_openrouter_balance": "Баланс OpenRouter",
   "quota_openrouter_balance_unavailable": "Недоступен",
   "quota_openrouter_balance_stale": "Последний известный баланс · {checkedAt}",
@@ -5119,9 +5119,5 @@
   "quota_chat_unknown_count_few": "Неизвестных списаний: {count}",
   "quota_chat_unknown_count_many": "Неизвестных списаний: {count}",
   "quota_chat_unknown_count_one": "Неизвестных списаний: {count}",
-  "quota_chat_unknown_count_other": "Неизвестных списаний: {count}",
-  "quota_chat_warm_now_cached_few": "",
-  "quota_chat_warm_now_cached_many": "",
-  "quota_chat_warm_now_cached_one": "",
-  "quota_chat_warm_now_cached_other": ""
+  "quota_chat_unknown_count_other": "Неизвестных списаний: {count}"
 }

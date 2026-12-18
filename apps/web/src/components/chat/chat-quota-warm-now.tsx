@@ -71,7 +71,7 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
         {result && <div>{result.outcome === "hit" ? t("quota_chat_warm_now_hit") : result.outcome === "miss" ? t("quota_chat_warm_now_miss")
           : result.outcome === "not-sent" ? t("quota_chat_warm_now_not_sent") : t("quota_chat_warm_now_unknown")}</div>}
         {result && result.outcome !== "not-sent" && <div>{t("quota_chat_warm_now_cost", { cost: formatLocalizedChatQuotaCharge(result.costUsd, locale) ?? t("quota_chat_unknown") })}</div>}
-        {result && "cachedTokens" in result && <div>{t("quota_chat_warm_now_cached", { tokens: result.cachedTokens === null ? t("quota_chat_unknown") : result.cachedTokens.toLocaleString(locale) })}</div>}
+        {result && result.outcome !== "not-sent" && "cachedTokens" in result && <div>{t("quota_chat_warm_now_cached", { value: result.cachedTokens === null ? t("quota_chat_unknown") : result.cachedTokens.toLocaleString(locale) })}</div>}
         {reason && <div>{reason}</div>}
       </div>}
     </div>

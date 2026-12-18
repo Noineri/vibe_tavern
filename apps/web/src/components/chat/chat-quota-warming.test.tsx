@@ -326,6 +326,9 @@ describe("One-shot warming in both Quota hosts", () => {
     expect(h.view.getByText("Cached tokens: 0")).toBeTruthy();
     await h.update({ status: "ready", intent: { ...intent, actionId: "fourth-action" }, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
     expect(h.view.getByText("Cached tokens: quota_chat_unknown")).toBeTruthy();
+    await h.update({ status: "ready", intent: { ...intent, actionId: "fifth-action" }, lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null } });
+    expect(h.view.getByText("quota_chat_warm_now_not_sent")).toBeTruthy();
+    expect(h.view.queryByText(/Cached tokens:/)).toBeNull();
   });
 
   test("ignores a receipt for a stale selection and supports legacy settled results", async () => {
