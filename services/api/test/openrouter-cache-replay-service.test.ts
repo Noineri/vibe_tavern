@@ -16,6 +16,7 @@ import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp
 import { testFetch } from "./test-fetch-seam.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
+import { DomainError } from "../src/shared/errors.js";
 
 guardModelDiscovery("openrouter.ai");
 
@@ -124,11 +125,12 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
   };
   const manualIntent = async () => {
     const capture = await service.getManualReplay(chatId, branchId);
-    if (!capture || "intent" in capture) throw new Error("Missing local manual replay capture");
-    return manualReplayIntent(capture);
+    if (!capture) throw new Error("Missing local manual replay capture");
+    return "intent" in capture ? capture.intent : manualReplayIntent(capture);
   };
   const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
     openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
+  app.onError((error, c) => error instanceof DomainError && error.kind === "Conflict" ? c.json({ error: error.message }, 409) : c.json({ error: error.message }, 500));
   return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events, stores,
     current: () => stores.providers.getById(profile.id),
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
@@ -190,6 +192,35 @@ test("cold manual click prepares the current swipe without a previous capture", 
     expect(await h.stores.traces.getTracesByChat(chatId)).toEqual(before);
     expect(await h.stores.messages.getVariants(target.id)).toHaveLength(1);
   } finally { notifications.abort(); h.service.dispose(); }
+});
+
+test("fresh actions reject stale swipes, edits and duplicate claims without losing a valid branch action", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    const target = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    const first = await h.manualIntent();
+    expect(await h.service.getManualReplay(chatId, "wrong-branch")).toBeUndefined();
+    expect(await h.service.startManualReplay(chatId, { ...first, branchId: "wrong-branch" })).toBeUndefined();
+    expect((await h.manualIntent()).actionId).toBe(first.actionId);
+    await h.stores.messages.addVariant(target.id, "Answer");
+    expect((await h.postManual(first)).status).toBe(409);
+    const swipe = await h.manualIntent();
+    expect(swipe.actionId).not.toBe(first.actionId);
+    await h.stores.messages.editMessage(target.id, "Edited answer");
+    expect((await h.postManual(swipe)).status).toBe(409);
+    const edited = await h.manualIntent();
+    expect(edited.actionId).not.toBe(swipe.actionId);
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const [one, two] = await Promise.all([h.postManual(edited), h.postManual(edited)]);
+    expect([one.status, two.status].sort()).toEqual([202, 409]);
+    await posted.promise;
+    parked.resolve(h.reply("duplicate-check"));
+    await h.service.waitForWarm(chatId);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
 });
 
 test.each(routes)("runs and settles one replay on $tag without inventing expiry", async (route) => {
@@ -281,12 +312,14 @@ test.each([false, true])("manual sends once on Carbon Flex even with auto off or
 });
 
 test.each([0, 4500])("manual result %s stops or defers an already scheduled observational replay", async (cached) => {
-  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 1 } });
+  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 1 } }, true);
   try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
     h.lease(); await h.send(); await h.visibleThrough(0, 260_000);
     h.onWarm(() => h.reply("manual", cached));
     const action = await h.service.startManualReplay(chatId, await h.manualIntent());
-    expect(await action?.done).toEqual({ outcome: cached > 0 ? "hit" : "miss", costUsd: "0.0009" });
+    expect(await action?.done).toMatchObject({ outcome: cached > 0 ? "hit" : "miss", costUsd: "0.0009", cachedTokens: cached });
     await h.visibleThrough(260_000, 529_999);
     expect(h.warms).toHaveLength(1);
     h.onWarm(() => h.reply("automatic"));
@@ -297,8 +330,10 @@ test.each([0, 4500])("manual result %s stops or defers an already scheduled obse
 });
 
 test("OFF does not abort an accepted manual shot, but foreground cancels it and preserves a late observed charge", async () => {
-  const h = await setup();
+  const h = await setup(routes[0], {}, true);
   try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
     h.lease(); await h.send();
     const pending = Promise.withResolvers<Response>();
     const posted = Promise.withResolvers<void>();
@@ -311,7 +346,7 @@ test("OFF does not abort an accepted manual shot, but foreground cancels it and 
     expect(h.warms[0]?.signal?.aborted).toBe(false);
     const next = h.foreground(() => undefined);
     expect(h.warms[0]?.signal?.aborted).toBe(true);
-    expect(await action.done).toEqual({ outcome: "unknown", costUsd: null });
+    expect(await action.done).toMatchObject({ outcome: "unknown", costUsd: null, cachedTokens: null });
     pending.resolve(h.reply("late-manual"));
     await next;
     expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheEventAt: null })]);

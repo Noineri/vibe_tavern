@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { brandId, GENERATION_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type MessageId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
 import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
@@ -21,6 +21,7 @@ export interface OpenRouterManualActionsDeps {
   resolveCurrent(scope: { chatId: string; branchId: string }): Promise<Current | null>;
   authority(chatId: string): Promise<string | null>;
   lastMessage(branchId: string): Promise<Message | null>;
+  selectedVariant(messageId: string): Promise<{ id: string } | null>;
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
@@ -28,10 +29,12 @@ export interface OpenRouterManualActionsDeps {
   dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
     decision: ApprovedReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
     Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
-  changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult): void;
+  changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult, intent?: ManualReplayIntent): void;
 }
-type Entry = { intent: ManualReplayIntent; binding: string; message: Message; state?: "pending"; lastResult?: ManualActionResult };
+type Entry = { intent: ManualReplayIntent; binding: string; state?: "pending"; lastResult?: ManualActionResult };
 const notSent: ManualActionResult = { outcome: "not-sent", costUsd: null, cachedTokens: null };
+const sameIntent = (a: ManualReplayIntent, b: ManualReplayIntent) => a.actionId === b.actionId && a.requestId === b.requestId
+  && a.branchId === b.branchId && a.profileId === b.profileId && a.model === b.model && a.route === b.route;
 
 /** Process-local, single-use actions bound to the current assistant turn and prompt authority. */
 export class OpenRouterManualActions {
@@ -45,7 +48,7 @@ export class OpenRouterManualActions {
     this.pending.get(chatId)?.abort();
     const entry = this.entries.get(chatId);
     this.entries.delete(chatId);
-    if (entry) this.deps.changed(chatId, entry.intent.branchId, entry.intent.profileId);
+    if (entry) this.deps.changed(chatId, entry.intent.branchId, entry.intent.profileId, undefined, entry.intent);
   }
   dispose(): void { this.disposed = true; for (const controller of this.pending.values()) controller.abort(); this.entries.clear(); }
 
@@ -58,18 +61,32 @@ export class OpenRouterManualActions {
     if (!current || !profile || !authority || !message || message.role !== "assistant" || message.chatId !== chatId || message.branchId !== branchId
       || !model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
       || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return undefined;
-    const binding = JSON.stringify([branchId, message, authority, profile, model, route]);
+    const variant = await this.deps.selectedVariant(message.id);
+    const { apiKey: _apiKey, updatedAt: _updatedAt, openRouterModelPreferences: preferences, ...settings } = profile;
+    const preference = preferences?.[model];
+    const manualPreference = preference && Object.fromEntries(Object.entries(preference).filter(([key]) => !key.startsWith("warming")));
+    const binding = createHash("sha256").update(JSON.stringify([branchId, message, variant?.id, authority, settings, manualPreference])).digest("hex");
     return { current, message, binding, model, route, revision };
   }
 
   async getManualReplay(chatId: string, branchId: string) {
     if (this.disposed || this.deps.blocked(chatId)) return undefined;
+    const previous = this.entries.get(chatId);
     const scope = await this.scope(chatId, branchId);
-    if (this.disposed || this.deps.blocked(chatId) || !scope) { this.entries.delete(chatId); return undefined; }
+    if (this.disposed || this.deps.blocked(chatId) || this.entries.get(chatId) !== previous) return undefined;
+    if (!scope) {
+      if (previous?.intent.branchId === branchId && !this.pending.has(chatId)) this.entries.delete(chatId);
+      return undefined;
+    }
     let entry = this.entries.get(chatId);
     if (!entry || entry.binding !== scope.binding) {
       if (this.pending.has(chatId)) return undefined;
-      entry = { binding: scope.binding, message: scope.message, intent: { actionId: randomUUID(), requestId: scope.message.id, branchId,
+      if (!entry && this.entries.size >= 24) {
+        const evict = [...this.entries.keys()].find((key) => !this.pending.has(key));
+        if (!evict) return undefined;
+        this.entries.delete(evict);
+      }
+      entry = { binding: scope.binding, intent: { actionId: randomUUID(), requestId: scope.message.id, branchId,
         profileId: scope.current.profile.id, model: scope.model, route: scope.route } };
       this.entries.set(chatId, entry);
     }
@@ -77,13 +94,15 @@ export class OpenRouterManualActions {
   }
 
   async startManualReplay(chatId: string, intent: ManualReplayIntent) {
-    const offered = await this.getManualReplay(chatId, intent.branchId);
     const entry = this.entries.get(chatId);
-    if (!offered || !entry || this.disposed || this.busy(chatId) || JSON.stringify(offered.intent) !== JSON.stringify(intent)) return undefined;
+    if (!entry || !sameIntent(entry.intent, intent) || this.disposed || this.busy(chatId)) return undefined;
+    const current = await this.scope(chatId, intent.branchId);
+    if (!current || current.binding !== entry.binding || this.entries.get(chatId) !== entry || !sameIntent(entry.intent, intent)
+      || this.disposed || this.busy(chatId)) return undefined;
     const controller = new AbortController();
     this.pending.set(chatId, controller);
     entry.state = "pending";
-    this.deps.changed(chatId, intent.branchId, intent.profileId);
+    this.deps.changed(chatId, intent.branchId, intent.profileId, undefined, intent);
     const deadline = this.deps.clock.now() + FLEX_BUDGET_MS;
     const completion = Promise.withResolvers<ManualActionResult>();
     let dispatched = false;
@@ -103,7 +122,7 @@ export class OpenRouterManualActions {
       const refresh = await this.deps.refresh(intent.model, transport, controller.signal);
       const current = await valid();
       if (!current) return notSent;
-      const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, messageId: brandId<MessageId>(entry.message.id),
+      const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, messageId: brandId<MessageId>(intent.requestId),
         profile: current.current.profile, chatRuntime: this.deps.chatRuntime, route: { refresh, pricesFreshSince }, now: this.deps.clock.now(),
         revalidate: async () => {
           const latest = await valid();
@@ -120,20 +139,23 @@ export class OpenRouterManualActions {
     const running = run().catch(() => dispatched ? { ...notSent, outcome: "unknown" as const } : notSent);
     const done = Promise.race([completion.promise, running]).then((result) => {
       cancelTimer();
+      if (!dispatched && this.pending.get(chatId) === controller) this.pending.delete(chatId);
       if (this.entries.get(chatId) === entry) {
         entry.state = undefined;
         entry.intent = { ...entry.intent, actionId: randomUUID() };
         entry.lastResult = result;
-        this.deps.changed(chatId, intent.branchId, intent.profileId, result);
+        this.deps.changed(chatId, intent.branchId, intent.profileId, result, intent);
       }
+      else if (!dispatched) this.deps.changed(chatId, intent.branchId, intent.profileId, undefined, intent);
       return result;
     });
     void running.then((result) => {
-      this.pending.delete(chatId);
+      if (this.pending.get(chatId) === controller) this.pending.delete(chatId);
       if (controller.signal.aborted && this.entries.get(chatId) === entry && (result.costUsd !== null || result.cachedTokens !== null)) {
         entry.lastResult = result;
-        this.deps.changed(chatId, intent.branchId, intent.profileId, result);
+        this.deps.changed(chatId, intent.branchId, intent.profileId, result, intent);
       }
+      else if (controller.signal.aborted) this.deps.changed(chatId, intent.branchId, intent.profileId, undefined, intent);
     });
     return { actionId: intent.actionId, done };
   }

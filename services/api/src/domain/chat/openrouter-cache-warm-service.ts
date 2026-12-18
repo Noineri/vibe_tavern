@@ -67,7 +67,7 @@ interface WarmDeps {
   authority?(chatId: string): Promise<string | null>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
-  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage">;
+  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant"> & { notify(chatId: string): void };
 }
 
 interface Capture<Candidate = OpenRouterPreparedWarmCandidate> {
@@ -132,6 +132,7 @@ export class OpenRouterCacheWarmService {
   private readonly manualCaptures = new OpenRouterManualCaptures();
   private readonly manualRuns = new OpenRouterManualRuns();
   private readonly manualActions?: OpenRouterManualActions;
+  private readonly manualEpisodes = new Map<string, { actionId: string; episode: ActiveEpisode }>();
   private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
@@ -156,12 +157,24 @@ export class OpenRouterCacheWarmService {
         this.dispatchWarm({ lane: "manual", chatId, branchId, capture: { candidate, requestId: "" },
           foreground: { providerProfileId: candidate.providerProfileId, keyRevision: candidate.keyRevision }, attempts: 0, controller },
         transport, profile, decision, now, timeoutMs, classify),
-      changed: (chatId, branchId, profileId, result) => {
+      changed: (chatId, branchId, profileId, result, intent) => {
         this.deps.meter.notifyManualWarmState(chatId, branchId, profileId);
         const auto = this.episodes.get(chatId);
-        if (!auto) return;
-        if (result && result.outcome !== "not-sent") this.stopEpisode(auto);
-        else this.schedule(auto);
+        if (!auto) { if (result && this.manualEpisodes.get(chatId)?.actionId === intent?.actionId) this.manualEpisodes.delete(chatId); return; }
+        if (!result && intent && this.manualActions?.ownPending(chatId) && !this.manualEpisodes.has(chatId)
+          && auto.branchId === branchId && auto.foreground.providerProfileId === profileId
+          && episodeModel(auto) === intent.model && auto.capture.candidate.routeTag === intent.route) {
+          this.manualEpisodes.set(chatId, { actionId: intent.actionId, episode: auto });
+        }
+        const claimed = this.manualEpisodes.get(chatId);
+        if (result && intent && claimed?.actionId === intent.actionId) {
+          this.manualEpisodes.delete(chatId);
+          if (claimed.episode === auto && auto.lane === "replay" && result.outcome !== "not-sent") {
+            if (result.outcome !== "hit" || !auto.limits) return this.stopEpisode(auto);
+            auto.nextAt = this.clock.now() + auto.limits.intervalSeconds * 1_000;
+          }
+        }
+        this.schedule(auto);
       },
     });
     this.detachCapture = deps.meter.observeForegroundDispatch((chatId, requestId, candidate) => {
@@ -182,6 +195,7 @@ export class OpenRouterCacheWarmService {
       if (this.disposed || owner.kind !== "chat" || !("mode" in owner)) return;
       const { chatId } = owner;
       if (state === "started") {
+        this.manualEpisodes.delete(chatId);
         this.manualActions?.cancel(chatId);
         this.manualRuns.cancel(chatId);
         const discarded = this.manualCaptures.get(chatId);
@@ -189,16 +203,18 @@ export class OpenRouterCacheWarmService {
         this.foreground.set(chatId, { count: 0 });
         this.notifyManualState(chatId, discarded);
         this.invalidate(chatId);
+        this.deps.manual?.notify(chatId);
       } else {
         const turn = this.foreground.get(chatId);
         this.foreground.delete(chatId);
         const capture = state === "finished" ? turn?.capture : undefined;
         const replay = capture && ("replayIdentity" in capture.candidate ? capture.candidate : capture.candidate.manualReplay);
-        if (capture && replay) {
+        if (!this.manualActions && capture && replay) {
           const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
           this.manualCaptures.keep(chatId, replay, row, capture.authority);
           this.notifyManualState(chatId);
         }
+        this.deps.manual?.notify(chatId);
         if (capture && !("replayIdentity" in capture.candidate)) this.completed(chatId, { ...capture, candidate: capture.candidate });
         else {
           this.lineages.delete(chatId);
@@ -350,7 +366,9 @@ export class OpenRouterCacheWarmService {
   }
 
   invalidateChat(chatId: string): void {
+    this.manualEpisodes.delete(chatId);
     this.manualActions?.cancel(chatId);
+    this.deps.manual?.notify(chatId);
     this.manualRuns.cancel(chatId);
     const discarded = this.manualCaptures.get(chatId);
     this.manualCaptures.discard(chatId);
@@ -381,6 +399,7 @@ export class OpenRouterCacheWarmService {
     this.manualCaptures.clear();
     this.manualRuns.dispose();
     this.manualActions?.dispose();
+    this.manualEpisodes.clear();
     for (const chatId of this.episodes.keys()) this.invalidate(chatId);
     this.leases.clear();
     this.leaseUpdates.clear();
@@ -756,7 +775,12 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
   options: { clock?: WarmClock; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"] } = {}) {
   return new OpenRouterCacheWarmService({
     meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
-    manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId) } : undefined,
+    manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
+      selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId), notify: (chatId) => {
+        void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
+          if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
+        }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));
+      } } : undefined,
     resolveFetch: options.resolveFetch ?? resolveProviderFetchForProfile,
     refresh: (model, transport, signal) => refreshOpenRouterEndpoints(endpoints, model, transport, signal),
     async resolveCurrent({ chatId, branchId }) {

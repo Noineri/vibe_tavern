@@ -7,6 +7,7 @@ import { OpenRouterManualActions, type OpenRouterManualActionsDeps } from "../sr
 import { OPENROUTER_ENDPOINTS_REFRESH } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
+import { snapshotOpenRouterWarmAuthority } from "../src/domain/chat/openrouter-warm-authority.js";
 
 const now = Date.parse("2026-12-09T12:04:30Z");
 const model = "google/gemini-4-carbon";
@@ -32,12 +33,12 @@ async function setup() {
   const deps: OpenRouterManualActionsDeps = {
     chatRuntime: runtime.chatRuntime, clock: { now: () => now, schedule: () => () => {} },
     resolveCurrent: async (scope) => scope.branchId === branchId ? { profile: (await stores.providers.getById(profile.id))!, keySpendLimit: null } : null,
-    authority: async () => authority, lastMessage: (id) => stores.messages.getLastMessage(id), blocked: () => blocked,
+    authority: async () => authority, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id), blocked: () => blocked,
     resolveFetch: async () => undefined, refresh: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), reservations: () => "0", changed: () => {},
     dispatch: async () => ({ outcome: "hit", row: { cost: "0.001", cacheReadTokens: 42 } as OpenRouterRequest }),
   };
-  return { chatId, branchId, deps, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
+  return { chatId, branchId, deps, stores, profile, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
 }
 
 test("offers a stable cold action, dispatches fresh preparation, reports charges and rotates its id", async () => {
@@ -108,5 +109,81 @@ test("abort settles promptly but keeps the flight busy until a late charged disp
   await Promise.resolve();
   await Promise.resolve();
   expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "hit", costUsd: "0.002", cachedTokens: 7 });
+  actions.dispose();
+});
+
+test("preparation timeout releases the claim and notifies without waiting for a stuck refresh", async () => {
+  const h = await setup();
+  const entered = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<Awaited<ReturnType<typeof h.deps.refresh>>>();
+  let abort: (() => void) | undefined;
+  let notifications = 0;
+  h.deps.changed = () => { notifications++; };
+  h.deps.clock.schedule = (_at, run) => { abort = run; return () => {}; };
+  h.deps.refresh = async () => { entered.resolve(); return parked.promise; };
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  await entered.promise;
+  abort?.();
+  expect((await started.done).outcome).toBe("not-sent");
+  expect(actions.ownPending(h.chatId)).toBe(false);
+  expect(notifications).toBeGreaterThanOrEqual(2);
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
+  actions.dispose();
+});
+
+test("an OFF change during preparation leaves the accepted action valid", async () => {
+  const h = await setup();
+  const refresh = h.deps.refresh;
+  h.deps.refresh = async (...args) => {
+    await h.stores.providers.update(h.profile.id, { openRouterModelPreferences: { [model]: { routeTag: tag, warmingEnabled: false } } });
+    return refresh(...args);
+  };
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  expect((await started.done).outcome).toBe("hit");
+  actions.dispose();
+});
+
+test("editing the selected persona changes prompt authority and invalidates the action", async () => {
+  const h = await setup();
+  h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const persona = (await h.stores.personas.listAll()).find((item) => item.defaultForNewChats);
+  if (!persona) throw new Error("Expected default persona");
+  await h.stores.personas.update(persona.id, { description: "Changed persona" });
+  expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
+  actions.dispose();
+});
+
+test("bounded action storage evicts idle entries, never a pending entry", async () => {
+  const h = await setup();
+  const message = await h.stores.messages.getLastMessage(h.branchId);
+  const current = await h.deps.resolveCurrent({ chatId: h.chatId, branchId: h.branchId });
+  if (!message || !current) throw new Error("Expected fixture scope");
+  h.deps.resolveCurrent = async () => current;
+  h.deps.lastMessage = async (branchId) => ({ ...message, branchId, chatId: branchId });
+  const parked = Promise.withResolvers<Awaited<ReturnType<typeof h.deps.refresh>>>();
+  h.deps.refresh = () => parked.promise;
+  const actions = new OpenRouterManualActions(h.deps);
+  const pending = await actions.getManualReplay("chat-0", "chat-0");
+  if (!pending) throw new Error("Expected action");
+  const started = await actions.startManualReplay("chat-0", pending.intent);
+  if (!started) throw new Error("Expected start");
+  const idle = await actions.getManualReplay("chat-1", "chat-1");
+  for (let i = 2; i <= 24; i++) expect(await actions.getManualReplay(`chat-${i}`, `chat-${i}`)).toBeDefined();
+  expect((await actions.getManualReplay("chat-0", "chat-0"))?.intent.actionId).toBe(pending.intent.actionId);
+  expect((await actions.getManualReplay("chat-1", "chat-1"))?.intent.actionId).not.toBe(idle?.intent.actionId);
+  actions.cancel("chat-0");
+  expect((await started.done).outcome).toBe("not-sent");
   actions.dispose();
 });

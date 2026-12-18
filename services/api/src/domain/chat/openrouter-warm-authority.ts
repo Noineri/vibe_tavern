@@ -16,5 +16,5 @@ export async function snapshotOpenRouterWarmAuthority(stores: AuthorityStores, c
   const preset = presetId ? await stores.presets.getById(presetId) : null;
   const lorebooks = await stores.lorebooks.listAllActiveForChat(chat.characterId, personaId || null, chatId);
   // A turn may override the chat preset, and the default preset supplies fallback layers even for another selection.
-  return createHash("sha256").update(JSON.stringify({ character, personaId, presetId, preset, presets, lorebooks })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ character, persona: personas.find((item) => item.id === personaId), presetId, preset, presets, lorebooks })).digest("hex");
 }
