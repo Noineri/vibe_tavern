@@ -120,10 +120,16 @@ async function readChatOpenRouterQuota(
   if (branchId && branchId === chat.activeBranchId) {
     const capture = await deps.warm?.getManualReplay?.(chatId, branchId);
     if (capture) {
-      const intent = manualReplayIntent(capture);
-      manualWarm = capture.state === "pending" ? { status: "pending", intent }
-        : capture.state ? { status: "settled", intent, ...capture.state }
-          : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" } : { status: "ready", intent };
+      if ("intent" in capture) {
+        manualWarm = capture.state === "pending" ? { status: "pending", intent: capture.intent }
+          : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" }
+            : { status: "ready", intent: capture.intent, ...(capture.lastResult ? { lastResult: capture.lastResult } : {}) };
+      } else {
+        const intent = manualReplayIntent(capture);
+        manualWarm = capture.state === "pending" ? { status: "pending", intent }
+          : capture.state ? { status: "settled", intent, ...capture.state }
+            : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" } : { status: "ready", intent };
+      }
     } else if (deps.warm?.manualReplayBusy?.(chatId)) {
       manualWarm = { status: "busy" };
     }

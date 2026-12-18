@@ -379,7 +379,8 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events);
 	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
 	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).
-	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile);
+	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile,
+		{ chatRuntime: sessionRuntime.chatRuntime });
 	addRuntimeTeardown(() => openRouterWarm?.dispose());
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,

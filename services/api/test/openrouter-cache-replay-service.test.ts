@@ -14,6 +14,10 @@ import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../s
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
 import { testFetch } from "./test-fetch-seam.js";
+import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
+import { guardModelDiscovery } from "./model-discovery-guard.js";
+
+guardModelDiscovery("openrouter.ai");
 
 const previous = getOpenRouterEndpointsMirror();
 beforeEach(() => setOpenRouterEndpointsMirror(previous));
@@ -49,16 +53,18 @@ class ReplayClock {
   }
 }
 
-async function setup(route: typeof routes[number] = routes[0], options: Partial<OpenRouterModelPreference> = {}) {
+async function setup(route: typeof routes[number] = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false) {
   const { model, tag, provider, tier } = route;
   const root = await mkdtemp(join(tmpdir(), "vt-replay-service-"));
   const stores = await createStoreContainer(":memory:", root);
+  if (freshManual) await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const timestamp = new Date(origin).toISOString();
   stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
   stores.db.insert(chats).values({ id: chatId, characterId: "character", activeBranchId: branchId, title: "Replay", createdAt: timestamp, updatedAt: timestamp }).run();
   stores.db.insert(chatBranches).values({ id: branchId, chatId, label: "Branch", createdAt: timestamp }).run();
   const create = { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null }, ...options };
   const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: api, apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: create } });
+  if (freshManual) await stores.providers.saveCachedModels(profile.id, [{ modelSlug: model, modelName: "Fixture", capabilities: { vision: false } }]);
   const keyRevision = profile.keyRevision;
   if (!keyRevision) throw new Error("Missing fixture credential revision");
   let settings = create;
@@ -84,13 +90,16 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
       service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
       pricing: { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } }] } });
     expect(url).toBe(`${api}/chat/completions`);
+    expect(init?.method).toBe("POST");
     const bytes = String(init?.body);
     const body = JSON.parse(bytes);
     if (body.max_tokens !== 1) return reply(`foreground-${++foregroundCount}`, 0, "0.01");
     warms.push({ body, bytes, signal: init?.signal, at: clock.now() - origin });
     return onWarm();
   });
-  const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock, resolveFetch: async () => transport });
+  const runtime = freshManual ? new SessionRuntime(stores, { getActiveProviderProfile: async () => null }) : undefined;
+  const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock,
+    resolveFetch: async () => transport, chatRuntime: runtime?.chatRuntime });
   service.bindForegroundRuns(registry);
   const lease = (id = "tab", visible = true) => service.setVisible(chatId, branchId, id, visible);
   const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
@@ -115,12 +124,12 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
   };
   const manualIntent = async () => {
     const capture = await service.getManualReplay(chatId, branchId);
-    if (!capture) throw new Error("Missing local manual replay capture");
+    if (!capture || "intent" in capture) throw new Error("Missing local manual replay capture");
     return manualReplayIntent(capture);
   };
   const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
     openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events,
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events, stores,
     current: () => stores.providers.getById(profile.id),
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
     rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
@@ -130,6 +139,58 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
     }),
   };
 }
+
+test("cold manual click prepares the current swipe without a previous capture", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  const notifications = new AbortController();
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
+    const target = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    const before = await h.stores.traces.getTracesByChat(chatId);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(h.warms).toHaveLength(0);
+    expect(quota.manualWarm?.status).toBe("ready");
+    if (quota.manualWarm?.status !== "ready") throw new Error("Cold chat must offer a manual action");
+    const settled = (previousActionId: string) => {
+      const done = Promise.withResolvers<ReturnType<typeof chatOpenRouterQuotaRecordSchema.parse>>();
+      h.events.on("chat.notification", (event) => {
+        if (event.kind !== "openrouter.quota.updated" || event.purpose !== "warm") return;
+        void Promise.resolve(h.quota()).then((response) => response.json()).then((value: unknown) => {
+          const current = chatOpenRouterQuotaRecordSchema.parse(value);
+          if (current.manualWarm?.status === "ready" && current.manualWarm.lastResult && current.manualWarm.intent.actionId !== previousActionId) done.resolve(current);
+        }).catch(done.reject);
+      }, { signal: notifications.signal });
+      return done.promise;
+    };
+    const firstSettled = settled(quota.manualWarm.intent.actionId);
+    const pending = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    expect((await h.postManual(quota.manualWarm.intent)).status).toBe(202);
+    await posted.promise;
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toEqual({ status: "pending", intent: quota.manualWarm.intent });
+    pending.resolve(h.reply("warm-1"));
+    const first = await firstSettled;
+    expect(first.manualWarm).toMatchObject({ status: "ready", lastResult: { costUsd: "0.0009", cachedTokens: 4500 } });
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, max_tokens: 1, stream: false });
+    expect(h.warms[0]?.bytes).not.toContain("Selected answer");
+    expect(h.warms[0]?.bytes).toContain("Current question");
+    expect(h.rows()).toHaveLength(1);
+    expect(h.rows()[0]).toMatchObject({ purpose: "warm", chatId, branchId, generationId: "warm-1", cost: "0.0009", cacheReadTokens: 4500 });
+    if (first.manualWarm?.status !== "ready") throw new Error("Expected next action");
+    expect(first.manualWarm.intent.actionId).not.toBe(quota.manualWarm.intent.actionId);
+    const secondSettled = settled(first.manualWarm.intent.actionId);
+    h.onWarm(() => h.reply("warm-2"));
+    expect((await h.postManual(first.manualWarm.intent)).status).toBe(202);
+    expect((await secondSettled).manualWarm).toMatchObject({ status: "ready", lastResult: { costUsd: "0.0009", cachedTokens: 4500 } });
+    expect(h.warms).toHaveLength(2);
+    expect(h.rows()).toHaveLength(2);
+    expect(h.rows()[1]).toMatchObject({ purpose: "warm", chatId, branchId, generationId: "warm-2", cost: "0.0009", cacheReadTokens: 4500 });
+    expect(await h.stores.traces.getTracesByChat(chatId)).toEqual(before);
+    expect(await h.stores.messages.getVariants(target.id)).toHaveLength(1);
+  } finally { notifications.abort(); h.service.dispose(); }
+});
 
 test.each(routes)("runs and settles one replay on $tag without inventing expiry", async (route) => {
   const h = await setup(route);
@@ -158,6 +219,7 @@ test("keeps a local exact Carbon capture with auto OFF and no lease, then discar
   try {
     await h.send();
     const retained = await h.service.getManualReplay(chatId, branchId);
+    if (!retained || "intent" in retained) throw new Error("Expected a retained request");
     expect(retained?.candidate).toMatchObject({ model: routes[0].model, routeTag: routes[0].tag, serviceTier: "flex", messagesBytes: JSON.stringify(messages) });
     expect(retained?.foreground).toMatchObject({ generationId: "foreground-1", cost: "0.01" });
     expect(await h.service.getManualReplay(chatId, "other-branch")).toBeUndefined();
@@ -184,7 +246,7 @@ test("the capture buffer rejects mismatched receipts and evicts old prompts with
   try {
     await h.send();
     const retained = await h.service.getManualReplay(chatId, branchId);
-    if (!retained) throw new Error("Expected a retained request");
+    if (!retained || "intent" in retained) throw new Error("Expected a retained request");
     const { candidate, foreground, authority } = retained;
     const tooSmall = new OpenRouterManualCaptures(10, 4);
     tooSmall.keep(chatId, candidate, foreground, authority);

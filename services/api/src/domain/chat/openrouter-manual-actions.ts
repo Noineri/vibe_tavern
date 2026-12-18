@@ -25,7 +25,7 @@ export interface OpenRouterManualActionsDeps {
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
   reservations(profileId: string, keyRevision: string): string;
-  dispatch(candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
+  dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
     decision: ApprovedReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
     Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
   changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult): void;
@@ -39,8 +39,14 @@ export class OpenRouterManualActions {
   private readonly pending = new Map<string, AbortController>();
   private disposed = false;
   constructor(private readonly deps: OpenRouterManualActionsDeps) {}
+  ownPending(chatId: string): boolean { return this.pending.has(chatId); }
   busy(chatId: string): boolean { return this.pending.has(chatId) || this.deps.blocked(chatId); }
-  cancel(chatId: string): void { this.pending.get(chatId)?.abort(); this.entries.delete(chatId); }
+  cancel(chatId: string): void {
+    this.pending.get(chatId)?.abort();
+    const entry = this.entries.get(chatId);
+    this.entries.delete(chatId);
+    if (entry) this.deps.changed(chatId, entry.intent.branchId, entry.intent.profileId);
+  }
   dispose(): void { this.disposed = true; for (const controller of this.pending.values()) controller.abort(); this.entries.clear(); }
 
   private async scope(chatId: string, branchId: string) {
@@ -108,7 +114,7 @@ export class OpenRouterManualActions {
       const now = this.deps.clock.now();
       if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
       dispatched = true;
-      const result = await this.deps.dispatch(prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
+      const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
       return result ? { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null } : notSent;
     };
     const running = run().catch(() => dispatched ? { ...notSent, outcome: "unknown" as const } : notSent);
