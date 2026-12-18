@@ -630,7 +630,9 @@ export class ChatRuntime {
        *  wire) and the appended variant must keep its model/preset
        *  attribution via the normal consume-at-append path. Only the continue
        *  fallback paths pass this. */
-      setPendingTrace?: boolean },
+      setPendingTrace?: boolean;
+      /** Assemble a regeneration without leaving generation trace state behind. */
+      readOnly?: boolean },
   ): Promise<AssemblePromptResponse & { tools?: ToolSet; maxSteps?: number; coauthorModuleId?: string; coauthorSkillId?: string | null }> {
     const { assemblePrompt } = this.deps;
     const assembled = await assemblePrompt(chatId, this.generationBranch(chatId), {
@@ -640,8 +642,9 @@ export class ChatRuntime {
       responseReserve: options.responseReserve,
       presetId: options.presetId,
       requestInstruction: options.requestInstruction,
+      dryRun: options.readOnly,
     });
-    if (options.excludeMessageId || options.setPendingTrace) {
+    if (!options.readOnly && (options.excludeMessageId || options.setPendingTrace)) {
       this.pendingPromptTraceByChat.set(chatId, {
         branchId: assembled.branchId,
         draft: assembled.promptTraceDraft,

@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import type { ChatId } from "@vibe-tavern/domain";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
+import { prepareOpenRouterManualWarm } from "../src/domain/chat/openrouter-manual-warm-prepare.js";
 
 /**
  * SC-23b characterization: every prompt trace names the swipe it produced.
@@ -94,6 +95,53 @@ describe("prompt traces link the swipe they produced (SC-23b)", () => {
 		expect(swipeTrace.variantId).toBe(added.id);
 		const greetingTrace = traces.find((t) => t.model !== "test-model")!;
 		expect(greetingTrace.variantId).toBeNull();
+	});
+
+	it("read-only swipe assembly excludes the target without parking a trace", async () => {
+		const ctx = await createTestRuntime();
+		const { runtime, chatId, stores } = ctx;
+		cleanups.push(ctx.cleanup);
+		const greeting = (await runtime.getSnapshot(chatId)).messages.find((m) => m.role === "assistant")!;
+		await stores.scripts.create({ name: "counter", scriptKind: "prompt", scopeType: "global", enabled: true,
+			code: "context.state.set('turns', context.state.get('turns', 0) + 1); context.chat.injectMessage('read-only injection');" });
+		const chatBefore = await stores.chats.getById(chatId);
+		const before = await stores.traces.getTracesByChat(chatId, undefined, greeting.id);
+		const prompt = await runtime.chatRuntime.assemblePromptPreview(chatId, { model: "test-model", excludeMessageId: greeting.id, readOnly: true });
+		expect(JSON.stringify(prompt.finalPayload)).toContain("read-only injection");
+		expect((await stores.chats.getById(chatId))?.scriptState).toEqual(chatBefore?.scriptState);
+		await runtime.chatRuntime.appendMessageVariant(chatId, greeting.id, { content: "Untraced variant", latencyMs: 1 });
+		const after = await stores.traces.getTracesByChat(chatId, undefined, greeting.id);
+		expect(after).toHaveLength(before.length);
+	});
+
+	it("prepares the current swipe offline with scripts and without state or trace changes", async () => {
+		const ctx = await createTestRuntime();
+		const { runtime, chatId, stores } = ctx;
+		cleanups.push(ctx.cleanup);
+		const profile = await stores.providers.create({ name: "Offline", providerPreset: "openrouter",
+			endpoint: "https://openrouter.ai/api/v1", apiKey: "fixture", defaultModel: "example/model" });
+		await runtime.chatRuntime.prepareLiveTurn(chatId, "current user content", "example/model");
+		const reply = await runtime.chatRuntime.appendAssistantReply(chatId, "selected answer excluded", 1);
+		const chat = (await stores.chats.getById(chatId))!;
+		const lorebook = await stores.lorebooks.createLorebook({ name: "Warm lore", scopeType: "entity" });
+		await stores.lorebooks.addLink(lorebook.id, "character", chat.characterId);
+		await stores.lorebooks.createEntry(lorebook.id, { title: "Current", content: "activated lore content", keys: ["current"] });
+		await stores.scripts.create({ name: "counter", scriptKind: "prompt", scopeType: "global", enabled: true,
+			code: "context.state.set('turns', context.state.get('turns', 0) + 1); context.chat.injectMessage('script injection');" });
+		const beforeChat = await stores.chats.getById(chatId);
+		const beforeTraces = await stores.traces.getTracesByChat(chatId);
+		const candidate = await prepareOpenRouterManualWarm({ chatId, messageId: reply.messageId, profile,
+			wire: { model: "example/model", provider: { only: ["route"], allow_fallbacks: false }, service_tier: "default" },
+			chatRuntime: runtime.chatRuntime });
+		expect(candidate?.messagesBytes).toContain("current user content");
+		expect(candidate?.messagesBytes).toContain("script injection");
+		expect(candidate?.messagesBytes).toContain("activated lore content");
+		expect(candidate?.messagesBytes).not.toContain("selected answer excluded");
+		expect(candidate?.routeTag).toBe("route");
+		expect((await stores.chats.getById(chatId))?.scriptState).toEqual(beforeChat?.scriptState);
+		expect(await stores.traces.getTracesByChat(chatId)).toEqual(beforeTraces);
+		await runtime.chatRuntime.appendMessageVariant(chatId, reply.messageId, { content: "untraced", latencyMs: 1 });
+		expect(await stores.traces.getTracesByChat(chatId)).toEqual(beforeTraces);
 	});
 
 	it("greeting trace stays null (no model wrote it)", async () => {

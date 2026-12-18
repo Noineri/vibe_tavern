@@ -1,0 +1,61 @@
+import { createHash } from "node:crypto";
+import { COAUTHOR_TRANSPORT, GENERATION_MODE, isRecord, normalizeProviderType } from "@vibe-tavern/domain";
+import type { AssemblePromptResponse, ChatId, MessageId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import { generateText } from "ai";
+import type { ToolSet } from "ai";
+import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
+import type { OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
+import { prepareSdkMessages, resolveCompletionFormatHandoff, resolveModel, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
+import { buildSamplerConfig } from "../../infrastructure/ai/sampler-mapper.js";
+import { reusableWarmText, warmRequestSettings } from "../../infrastructure/ai/openrouter-warm-request.js";
+import { resolveEffectivePrefill } from "./continue-fallback.js";
+import { regenerationPromptOptions, type RegenerationPromptOptions } from "./live-chat-regeneration-prompt.js";
+import { withTokenContext } from "./live-chat-token-context.js";
+
+/** Prepare a text-only swipe with the real provider serializer, never a network transport. */
+export async function prepareOpenRouterManualWarm(input: {
+  chatId: ChatId;
+  messageId: MessageId;
+  profile: StoredProviderProfileRecord & { keyRevision?: string | null };
+  wire: OpenRouterPinWire;
+  chatRuntime: { assemblePromptPreview(chatId: ChatId, options: RegenerationPromptOptions & { readOnly: true }):
+    Promise<AssemblePromptResponse & { tools?: ToolSet; coauthorModuleId?: string }> };
+}): Promise<OpenRouterPreparedReplay | undefined> {
+  const { chatId, messageId, profile, wire, chatRuntime } = input;
+  const model = profile.defaultModel;
+  if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
+    || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat) return undefined;
+  const provider = { profile, model };
+  const prompt = await withTokenContext(provider, () => chatRuntime.assemblePromptPreview(chatId, {
+    ...regenerationPromptOptions({ chatId, messageId, profile, model }, provider), readOnly: true,
+  }));
+  const prefill = resolveEffectivePrefill(profile, prompt.prefill ?? undefined);
+  const messages = toSdkMessages(prompt);
+  if (prefill || prompt.tools && Object.keys(prompt.tools).length > 0 || prompt.coauthorModuleId
+    || messages.some((message) => message.attachments?.length || message.role === "tool"
+      || message.role === "assistant" && message.toolCalls?.length)) return undefined;
+  const { conversationMessages } = await prepareSdkMessages(messages, { prefill, providerType: normalizeProviderType(profile.providerPreset) });
+  let body: string | undefined;
+  const capture: typeof fetch = Object.assign(async (_url: string | URL | Request, init?: RequestInit) => {
+    if (typeof init?.body !== "string") throw new Error("Expected serialized chat request");
+    body = init.body;
+    throw new Error("Offline request captured");
+  }, { preconnect: () => { throw new Error("Offline transport cannot preconnect"); } });
+  const format = resolveCompletionFormatHandoff(profile, prompt.completionFormat);
+  const sdkModel = resolveModel(profile, model, COAUTHOR_TRANSPORT.chatCompletions, capture, format);
+  try {
+    await generateText({ model: sdkModel, messages: conversationMessages, allowSystemInMessages: true,
+      maxRetries: 0, ...buildSamplerConfig(profile, model) });
+  } catch (error) {
+    if (body === undefined) throw error;
+  }
+  if (body === undefined) throw new Error("Provider did not serialize a chat request");
+  const request: unknown = JSON.parse(body);
+  if (!isRecord(request) || !reusableWarmText(request, true)) return undefined;
+  const messagesBytes = JSON.stringify(request.messages);
+  const settings = warmRequestSettings(request);
+  const identity = { providerProfileId: profile.id, keyRevision: profile.keyRevision, model,
+    routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
+  const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
+  return { ...identity, replayIdentity, messagesBytes, settings, manualOnly: true };
+}
