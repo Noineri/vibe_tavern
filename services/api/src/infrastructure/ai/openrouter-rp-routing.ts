@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { COAUTHOR_TRANSPORT, isRecord, resolveOpenRouterWarmingLimits } from "@vibe-tavern/domain";
 import { deriveOpenRouterCachePolicy } from "../../domain/providers/openrouter-cache-policy.js";
 import { getOpenRouterEndpointsMirror } from "../../domain/providers/openrouter-endpoints-lookup.js";
@@ -9,6 +8,7 @@ import { observeOpenRouterResponse } from "./openrouter-observation.js";
 import { prepareOpenRouterReplay, reusableWarmText, warmRequestSettings } from "./openrouter-warm-request.js";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import { extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
+import { applyOpenRouterCacheMarkers } from "./openrouter-cache-markers.js";
 
 async function isFreeCompletion(request: Record<string, unknown> | null, wire?: OpenRouterPinWire): Promise<boolean> {
   const model = request?.model;
@@ -90,63 +90,13 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
     }
     let cache: Pick<OpenRouterObservation, "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag"> | undefined;
     let warmCandidate: OpenRouterForegroundCandidate | undefined;
-    // Cache markers (owner-settled boundary 2026-12-09): the current turn's input is the last
-    // user-role message; everything before it is the stable multi-turn prefix. Claude explicit
-    // routes use the doc-recommended automatic mode — one top-level cache_control whose
-    // breakpoint the provider advances as the conversation grows. Gemini gets a block marker on
-    // the boundary message's last content block — the doc states only the LAST breakpoint is
-    // effective for Gemini. Prefill (trailing assistant) and continuation (trailing user) stay
-    // outside the cached prefix by construction; sliding depth injections and preset edits
-    // yield ordinary cache misses (the user's own configuration). A missing preceding message
-    // or an unmarkable tail fails closed — and only a TEXT tail block is markable (owner
-    // 2026-12-09): the OpenRouter cache doc places cache_control on text blocks only, so a
-    // media-tailed boundary ships unmarked and byte-identical with no cache binding (a
-    // marker on a media part risks a silent cache miss or an upstream 4xx). The prefix
-    // identity hashes CONTENT ONLY — messages up
-    // to the boundary plus tools/reasoning/thinking config; cache_control markers and TTLs are
-    // policy, excluded, so a TTL preference change keeps the hash stable.
-    if (wire && request && preference?.enabled && policy.kind === "explicit" && policy.ttls.includes(preference.ttl)) {
-      const messages = request.messages;
-      if (Array.isArray(messages) && !JSON.stringify(request).includes('"cache_control"')) {
-        let finalUser = messages.length - 1;
-        while (finalUser >= 0 && (!isRecord(messages[finalUser]) || messages[finalUser].role !== "user")) finalUser--;
-        const boundary = finalUser - 1;
-        const last = messages[boundary];
-        const marker = preference.ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
-        let markedMessages = messages;
-        let applied = false;
-        if (policy.mode === "request-level") {
-          request = { ...request, cache_control: marker };
-          applied = true;
-        } else if (isRecord(last)) {
-          const content = typeof last.content === "string" ? [{ type: "text", text: last.content }] : last.content;
-          if (Array.isArray(content) && content.length > 0) {
-            const tail = content[content.length - 1]!;
-            if (isRecord(tail) && tail.type === "text") {
-              const blocks = content.slice();
-              blocks[blocks.length - 1] = { ...blocks[blocks.length - 1], cache_control: marker };
-              markedMessages = messages.slice();
-              markedMessages[boundary] = { ...last, content: blocks };
-              request = { ...request, messages: markedMessages };
-              applied = true;
-            }
-          }
-        }
-        if (applied) {
-          const identity = {
-            messages: messages.slice(0, Math.max(0, boundary + 1)),
-            tools: request.tools,
-            reasoning: request.reasoning,
-            reasoning_effort: request.reasoning_effort,
-            thinking: request.thinking,
-          };
-          const prefixIdentity = createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-          cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: prefixIdentity };
-          init = { ...init, body: JSON.stringify(request) };
-          if (meterDispatch && policy.mode === "request-level" && policy.sliding && preference.ttl === "5m") {
-            warmCandidate = prepareWarmCandidate(input, request, messages, boundary, prefixIdentity, wire);
-          }
-        }
+    const marked = wire && request ? applyOpenRouterCacheMarkers(request, policy, preference) : undefined;
+    if (marked && wire && preference && policy.kind === "explicit") {
+      request = marked.request;
+      cache = { cachePolicy: policy.provider, cacheRequestTtl: preference.ttl, cacheRouteTag: wire.provider.only[0], cachePrefixIdentity: marked.prefixIdentity };
+      init = { ...init, body: JSON.stringify(request) };
+      if (meterDispatch && policy.mode === "request-level" && policy.sliding && preference.ttl === "5m") {
+        warmCandidate = prepareWarmCandidate(input, request, marked.messages, marked.boundary, marked.prefixIdentity, wire);
       }
     }
     if (meterDispatch && wire && request && policy.replayReadBenefit) {

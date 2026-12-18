@@ -6,6 +6,7 @@ import type { ChatId } from "@vibe-tavern/domain";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { prepareOpenRouterManualWarm } from "../src/domain/chat/openrouter-manual-warm-prepare.js";
+import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 
 /**
  * SC-23b characterization: every prompt trace names the swipe it produced.
@@ -132,6 +133,7 @@ describe("prompt traces link the swipe they produced (SC-23b)", () => {
 		const beforeTraces = await stores.traces.getTracesByChat(chatId);
 		const candidate = await prepareOpenRouterManualWarm({ chatId, messageId: reply.messageId, profile,
 			wire: { model: "example/model", provider: { only: ["route"], allow_fallbacks: false }, service_tier: "default" },
+			endpoint: parseOpenRouterEndpoints({ data: { id: "example/model", endpoints: [{ tag: "route", provider_name: "Fixture", pricing: {} }] } }).endpoints[0]!,
 			chatRuntime: runtime.chatRuntime });
 		expect(candidate?.messagesBytes).toContain("current user content");
 		expect(candidate?.messagesBytes).toContain("script injection");

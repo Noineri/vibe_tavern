@@ -17,6 +17,9 @@ import type { OpenRouterForegroundCandidate } from "../src/infrastructure/ai/pro
 import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { estimateOpenRouterCache, type OpenRouterCacheFact } from "../src/domain/chat/openrouter-cache-state.js";
+import { prepareManualDispatch } from "../src/domain/chat/openrouter-manual-dispatch.js";
+import { prepareOpenRouterManualWarm } from "../src/domain/chat/openrouter-manual-warm-prepare.js";
+import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 
 test("cache estimate rejects legacy bindings and anchors proven writes to observed time", () => {
   const legacy: OpenRouterCacheFact = { requestId: "write", sentAt: new Date(0).toISOString(), branchId: "branch", providerProfileId: "profile", keyRevision: "key", cacheModel: "model", cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "prefix", cacheRouteTag: "route", cacheReadTokens: 0, cacheWriteTokens: 2048, cacheEventAt: null };
@@ -249,6 +252,62 @@ const originalFetch = globalThis.fetch;
 const originalMirror = getOpenRouterEndpointsMirror();
 beforeEach(() => { globalThis.fetch = originalFetch; setOpenRouterEndpointsMirror(originalMirror); });
 afterAll(() => { globalThis.fetch = originalFetch; setOpenRouterEndpointsMirror(originalMirror); });
+
+test.each([
+  { model: "anthropic/test", tag: "anthropic", ttl: "5m", enabled: true, expected: "request" },
+  { model: "anthropic/test", tag: "anthropic", ttl: "1h", enabled: true, expected: "request" },
+  { model: "anthropic/test", tag: "anthropic", ttl: "5m", enabled: false, expected: "none" },
+  { model: "google/gemini-3-test", tag: "google-ai-studio", ttl: "5m", enabled: true, expected: "block" },
+  { model: "google/gemini-3-test", tag: "google-ai-studio", ttl: "1h", enabled: true, expected: "none" },
+  { model: "google/gemini-4-neon", tag: "google-ai-studio", ttl: "5m", enabled: true, expected: "none" },
+] as const)("fresh manual and foreground cache markers match for $model $ttl enabled=$enabled", async ({ model, tag, ttl, enabled, expected }) => {
+  const root = await mkdtemp(join(tmpdir(), "vt-manual-marker-parity-"));
+  const stores = await createStoreContainer(":memory:", root);
+  await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
+  const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
+  const created = await runtime.character.createFromScratch({ name: "Fixture", description: "Fixture", firstMessage: "Hello" });
+  const chatId = created.activeChatId;
+  const chat = await stores.chats.getById(chatId);
+  if (!chat?.activeBranchId) throw new Error("Missing fixture branch");
+  const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: "https://openrouter.ai/api/v1",
+    apiKey: "fixture", defaultModel: model, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled, ttl } } } });
+  await runtime.chatRuntime.prepareLiveTurn(chatId, "Question", model);
+  const answer = await runtime.chatRuntime.appendAssistantReply(chatId, "Selected answer", 1);
+  const mirror = new OpenRouterEndpointsMirror(root);
+  setOpenRouterEndpointsMirror(mirror);
+  const payload = { data: { id: model, endpoints: [{ tag, provider_name: "Fixture", service_tier: null, supports_implicit_caching: false,
+    supported_parameters: ["max_tokens"], pricing: { prompt: "0.000002", completion: "0.00001", input_cache_write: "0.000001", input_cache_write_1h: "0.000002" } }] } };
+  const refresh = await mirror.refresh(model, async () => payload);
+  const endpoint = refresh.snapshot?.catalog.endpoints[0];
+  if (!endpoint || !refresh.snapshot) throw new Error("Missing endpoint");
+  const now = Date.now();
+  const route = { refresh, pricesFreshSince: Date.parse(refresh.snapshot.lastSuccessAt) };
+  const manual = await prepareManualDispatch({ chatId, branchId: chat.activeBranchId, messageId: answer.messageId, profile,
+    chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now, allowance: { foregroundCompletedAt: now,
+      settledWarmChargesUsd: "0", outstandingReservationsUsd: "0", keySpendLimit: null } }) });
+  if (!manual) throw new Error("Expected manual admission");
+  const unmarked = await prepareOpenRouterManualWarm({ chatId, messageId: answer.messageId, wire: manual.decision.wire, endpoint,
+    profile: { ...profile, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: false, ttl } } } }, chatRuntime: runtime.chatRuntime });
+  if (!unmarked) throw new Error("Expected unmarked preparation");
+  let foreground: Record<string, unknown> | undefined;
+  const transport = testFetch((url, init) => {
+    if (String(url).endsWith("/endpoints")) return Response.json(payload);
+    foreground = JSON.parse(String(init?.body));
+    return Response.json({ id: "fixture", choices: [], usage: {} });
+  });
+  const wrapped = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true,
+    prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} } }, transport);
+  if (!wrapped.fetch) throw new Error("Missing foreground transport");
+  await (await wrapped.fetch("https://openrouter.ai/api/v1/chat/completions", { method: "POST",
+    body: serializeOpenRouterWarmRequest(unmarked, manual.decision.wire) })).text();
+  const prepared = JSON.parse(serializeOpenRouterWarmRequest(manual.candidate, manual.decision.wire));
+  expect(prepared).toEqual(foreground);
+  expect(JSON.stringify(prepared)).not.toContain("Selected answer");
+  if (expected === "request") expect(prepared.cache_control).toEqual(ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" });
+  else expect(prepared.cache_control).toBeUndefined();
+  if (expected === "block") expect(JSON.stringify(prepared.messages)).toContain('"cache_control":{"type":"ephemeral"}');
+  if (expected === "none") expect(JSON.stringify(prepared)).not.toContain("cache_control");
+});
 
 test("Claude caches the growing prefix at request level and records its binding", async () => {
   const root = await mkdtemp(join(tmpdir(), "vt-cache-wire-"));

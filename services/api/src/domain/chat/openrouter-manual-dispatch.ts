@@ -23,7 +23,7 @@ export async function prepareManualDispatch(input: {
     authKind: resolveProviderAuthorization(profile.authorization).authKind };
   const pin = resolvePaidWarmRoute({ ...route, now: input.now, model, tag: preference.routeTag, connection });
   if (!pin) return undefined;
-  const candidate = await prepareOpenRouterManualWarm({ chatId, messageId: input.messageId, profile, wire: pin.wire, chatRuntime: input.chatRuntime });
+  const candidate = await prepareOpenRouterManualWarm({ chatId, messageId: input.messageId, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime });
   if (!candidate) return undefined;
   const final = await input.revalidate();
   if (!final) return undefined;

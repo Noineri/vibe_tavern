@@ -8,6 +8,9 @@ import type { OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-
 import { prepareSdkMessages, resolveCompletionFormatHandoff, resolveModel, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
 import { buildSamplerConfig } from "../../infrastructure/ai/sampler-mapper.js";
 import { reusableWarmText, warmRequestSettings } from "../../infrastructure/ai/openrouter-warm-request.js";
+import { applyOpenRouterCacheMarkers } from "../../infrastructure/ai/openrouter-cache-markers.js";
+import { deriveOpenRouterCachePolicy } from "../providers/openrouter-cache-policy.js";
+import type { OpenRouterEndpoint } from "../providers/openrouter-endpoints-parser.js";
 import { resolveEffectivePrefill } from "./continue-fallback.js";
 import { regenerationPromptOptions, type RegenerationPromptOptions } from "./live-chat-regeneration-prompt.js";
 import { withTokenContext } from "./live-chat-token-context.js";
@@ -18,10 +21,11 @@ export async function prepareOpenRouterManualWarm(input: {
   messageId: MessageId;
   profile: StoredProviderProfileRecord & { keyRevision?: string | null };
   wire: OpenRouterPinWire;
+  endpoint: OpenRouterEndpoint;
   chatRuntime: { assemblePromptPreview(chatId: ChatId, options: RegenerationPromptOptions & { readOnly: true }):
     Promise<AssemblePromptResponse & { tools?: ToolSet; coauthorModuleId?: string }> };
 }): Promise<OpenRouterPreparedReplay | undefined> {
-  const { chatId, messageId, profile, wire, chatRuntime } = input;
+  const { chatId, messageId, profile, wire, endpoint, chatRuntime } = input;
   const model = profile.defaultModel;
   if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
     || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat) return undefined;
@@ -52,8 +56,11 @@ export async function prepareOpenRouterManualWarm(input: {
   if (body === undefined) throw new Error("Provider did not serialize a chat request");
   const request: unknown = JSON.parse(body);
   if (!isRecord(request) || !reusableWarmText(request, true)) return undefined;
-  const messagesBytes = JSON.stringify(request.messages);
-  const settings = warmRequestSettings(request);
+  const policy = deriveOpenRouterCachePolicy({ model, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions });
+  const marked = applyOpenRouterCacheMarkers(request, policy, profile.openRouterModelPreferences?.[model]?.cache);
+  const output = marked?.request ?? request;
+  const messagesBytes = JSON.stringify(output.messages);
+  const settings = warmRequestSettings(output);
   const identity = { providerProfileId: profile.id, keyRevision: profile.keyRevision, model,
     routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
   const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
