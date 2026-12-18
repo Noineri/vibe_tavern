@@ -8,7 +8,7 @@ import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { prepareManualDispatch } from "./openrouter-manual-dispatch.js";
 import type { ManualReplayIntent } from "./openrouter-manual-replay.js";
-import type { OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
+import { warmReservationDenial, type OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
 import type { ApprovedReplay, ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
 
 export type ManualActionResult = { outcome: ObservedReplayOutcome | "not-sent"; costUsd: string | null; cachedTokens: number | null };
@@ -73,7 +73,8 @@ export class OpenRouterManualActions {
     if (this.disposed || this.deps.blocked(chatId)) return undefined;
     const previous = this.entries.get(chatId);
     const scope = await this.scope(chatId, branchId);
-    if (this.disposed || this.deps.blocked(chatId) || this.entries.get(chatId) !== previous) return undefined;
+    if (this.disposed || this.deps.blocked(chatId)) return undefined;
+    if (this.entries.get(chatId) !== previous && (!scope || this.entries.get(chatId)?.binding !== scope.binding)) return undefined;
     if (!scope) {
       if (previous?.intent.branchId === branchId && !this.pending.has(chatId)) this.entries.delete(chatId);
       return undefined;
@@ -122,16 +123,21 @@ export class OpenRouterManualActions {
       const refresh = await this.deps.refresh(intent.model, transport, controller.signal);
       const current = await valid();
       if (!current) return notSent;
+      let lastAllowance: OpenRouterWarmAllowance | undefined;
       const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, messageId: brandId<MessageId>(intent.requestId),
         profile: current.current.profile, chatRuntime: this.deps.chatRuntime, route: { refresh, pricesFreshSince }, now: this.deps.clock.now(),
         revalidate: async () => {
           const latest = await valid();
           const now = this.deps.clock.now();
           if (!latest || now >= deadline) return null;
-          return { now, allowance: { foregroundCompletedAt: now, settledWarmChargesUsd: "0", outstandingReservationsUsd: this.deps.reservations(intent.profileId, latest.revision), keySpendLimit: latest.current.keySpendLimit } };
+          lastAllowance = { foregroundCompletedAt: now, settledWarmChargesUsd: "0", outstandingReservationsUsd: this.deps.reservations(intent.profileId, latest.revision), keySpendLimit: latest.current.keySpendLimit };
+          return { now, allowance: lastAllowance };
         } });
       const now = this.deps.clock.now();
-      if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
+      if (!prepared || !lastAllowance || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
+      // Re-read shared reservations synchronously; dispatch registers the flight before yielding.
+      if (warmReservationDenial({ ...lastAllowance, outstandingReservationsUsd: this.deps.reservations(intent.profileId, current.revision) },
+        null, prepared.decision.reservationUsd)) return notSent;
       dispatched = true;
       const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
       return result ? { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null } : notSent;

@@ -350,8 +350,8 @@ Read the local OpenRouter request journal for this chat; this route makes no ups
 - `cacheEstimate`, when present, gives an approximate `warmUntil` and its provenance; it is not an upstream expiry guarantee.
 - A positive cached-token count alone does not establish a deadline; an unknown estimate is omitted and cannot drive an alert.
 - Credential revisions and cached-prefix identities stay server-side; rotating the originating key or deleting its profile retires the estimate without erasing charges.
-- Optional `manualWarm` is a local active-branch projection: `ready`, `busy`, `pending`, or `settled`.
-- Settled one-shot actions report `hit`, `miss`, `unknown`, or `not-sent` and a canonical `costUsd` or `null`; only a compatible, settled provider receipt proves a hit or miss.
+- Optional `manualWarm` is a local active-branch projection: `ready`, `busy`, or `pending`.
+- After a one-shot action settles, `ready.lastResult` reports `hit`, `miss`, `unknown`, or `not-sent`, a canonical `costUsd` or `null`, and `cachedTokens` or `null`; only a compatible, settled provider receipt proves a hit or miss.
 
 ### `POST /api/chats/:chatId/warming-lease`
 
@@ -367,12 +367,13 @@ Separate tabs have separate client IDs; an accepted lease never makes an unprove
 
 ### `POST /api/chats/:chatId/warming-once`
 
-Claim one paid replay of the retained RP request, using the existing app/mobile authorization.
+Claim one paid request freshly assembled as a swipe of the active branch's latest assistant message, using the existing app/mobile authorization.
 **Body:** strict `chatOpenRouterManualWarmIntentSchema`, containing `actionId`, `requestId`, `branchId`, `profileId`, `model`, and `route` from Quota's current `manualWarm.intent`.
+For this action, `requestId` identifies the target assistant message, not a prior provider request.
 **Response:** HTTP 202 `{ actionId }` on claim, not a provider receipt; malformed requests are rejected and consumed or stale actions cannot be re-submitted.
 
 The server rechecks the exact pin, current prompt authority, tariffs and key allowance before sending; it owns the bounded attempt and settlement independently of the HTTP connection.
-No auto opt-in, visibility lease or remaining automatic allowance is needed; there is no fallback, automatic retry or persistence of the prepared prompt.
+No previous provider receipt, auto opt-in, visibility lease or remaining automatic allowance is needed; there is no fallback, automatic retry or persistence of the prepared prompt.
 Read progress and result through chat Quota: local `openrouter.quota.updated` invalidations refresh the projection, and a new connection can read existing state without starting another request.
 The provider receipt contributes to `byPurpose.warm`; this action never replaces `lastReply` or establishes a cache-expiry estimate.
 

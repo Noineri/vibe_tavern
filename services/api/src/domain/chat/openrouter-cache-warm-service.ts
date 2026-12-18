@@ -312,6 +312,7 @@ export class OpenRouterCacheWarmService {
   }
 
   private notifyManualState(chatId: string, captured = this.manualCaptures.get(chatId)): void {
+    if (this.manualActions) return this.deps.manual?.notify(chatId);
     if (captured) this.deps.meter.notifyManualWarmState(chatId, captured.foreground.branchId, captured.foreground.providerProfileId);
   }
 

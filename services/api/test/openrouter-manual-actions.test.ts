@@ -38,8 +38,65 @@ async function setup() {
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), reservations: () => "0", changed: () => {},
     dispatch: async () => ({ outcome: "hit", row: { cost: "0.001", cacheReadTokens: 42 } as OpenRouterRequest }),
   };
-  return { chatId, branchId, deps, stores, profile, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
+  return { chatId, branchId, deps, stores, profile, runtime, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
 }
+
+test("concurrent first reads share the same action", async () => {
+  const h = await setup();
+  const actions = new OpenRouterManualActions(h.deps);
+  const reads = await Promise.all(Array.from({ length: 8 }, () => actions.getManualReplay(h.chatId, h.branchId)));
+  expect(reads.every((item) => item?.intent.actionId === reads[0]?.intent.actionId && !!item)).toBe(true);
+  actions.dispose();
+});
+
+test("concurrent chats recheck shared key reservations immediately before dispatch", async () => {
+  const h = await setup();
+  const second = await h.runtime.character.createFromScratch({ name: "Second", description: "Fixture", firstMessage: "Hello" });
+  const secondChat = await h.stores.chats.getById(second.activeChatId);
+  if (!secondChat?.activeBranchId) throw new Error("Missing second branch");
+  await h.runtime.chatRuntime.prepareLiveTurn(second.activeChatId, "Question", model);
+  await h.runtime.chatRuntime.appendAssistantReply(second.activeChatId, "Answer", 1);
+  const current = await h.deps.resolveCurrent({ chatId: h.chatId, branchId: h.branchId });
+  if (!current) throw new Error("Missing profile");
+  h.deps.resolveCurrent = async () => ({ ...current, keySpendLimit: { state: "limited", remainingUsd: "0.01", limitUsd: "1", reset: null } });
+  const selectedVariant = h.deps.selectedVariant;
+  const visits = new Map<string, number>();
+  const bothFinalReads = Promise.withResolvers<void>();
+  let finalReads = 0;
+  h.deps.selectedVariant = async (id) => {
+    const variant = await selectedVariant(id);
+    const count = (visits.get(id) ?? 0) + 1;
+    visits.set(id, count);
+    if (count === 6) {
+      if (++finalReads === 2) bothFinalReads.resolve();
+      await bothFinalReads.promise;
+    }
+    return variant;
+  };
+  let reserved = "0";
+  const reads: string[] = [];
+  let dispatches = 0;
+  let readsAtDispatch = 0;
+  const entered = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<{ outcome: "hit" }>();
+  h.deps.reservations = () => { reads.push(reserved); return reserved; };
+  h.deps.dispatch = async () => { dispatches++; readsAtDispatch = reads.length; reserved = "0.01"; entered.resolve(); return parked.promise; };
+  const actions = new OpenRouterManualActions(h.deps);
+  const first = await actions.getManualReplay(h.chatId, h.branchId);
+  const other = await actions.getManualReplay(second.activeChatId, secondChat.activeBranchId);
+  if (!first || !other) throw new Error("Expected both actions");
+  const [a, b] = await Promise.all([actions.startManualReplay(h.chatId, first.intent), actions.startManualReplay(second.activeChatId, other.intent)]);
+  if (!a || !b) throw new Error("Expected both claims");
+  await entered.promise;
+  const declined = await Promise.race([a.done, b.done]);
+  expect(declined.outcome).toBe("not-sent");
+  expect(dispatches).toBe(1);
+  expect(reads.slice(0, 2)).toEqual(["0", "0"]);
+  expect(readsAtDispatch).toBeGreaterThanOrEqual(3);
+  parked.resolve({ outcome: "hit" });
+  await Promise.all([a.done, b.done]);
+  actions.dispose();
+});
 
 test("offers a stable cold action, dispatches fresh preparation, reports charges and rotates its id", async () => {
   const h = await setup();

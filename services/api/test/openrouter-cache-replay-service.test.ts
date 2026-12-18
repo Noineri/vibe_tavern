@@ -35,6 +35,7 @@ const routes = [
   { model: "google/gemini-4-carbon", tag: "google-vertex/global", provider: "Google", tier: "default", prompt: "0.000004", completion: "0.00002", read: "0.0000002", write: "0.000000375" },
   { model: "openai/gpt-5.6", tag: "openai", provider: "OpenAI", tier: "default", prompt: "0.000005", completion: "0.00003", read: "0.0000005", write: "0.00000625" },
 ] as const;
+const neon = { ...routes[0], model: "google/gemini-4-neon" } as const;
 
 class ReplayClock {
   private at = 0;
@@ -54,7 +55,7 @@ class ReplayClock {
   }
 }
 
-async function setup(route: typeof routes[number] = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false) {
+async function setup(route: typeof routes[number] | typeof neon = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false) {
   const { model, tag, provider, tier } = route;
   const root = await mkdtemp(join(tmpdir(), "vt-replay-service-"));
   const stores = await createStoreContainer(":memory:", root);
@@ -143,7 +144,7 @@ async function setup(route: typeof routes[number] = routes[0], options: Partial<
 }
 
 test("cold manual click prepares the current swipe without a previous capture", async () => {
-  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  const h = await setup(neon, { warmingEnabled: false }, true);
   const notifications = new AbortController();
   try {
     await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
@@ -175,7 +176,9 @@ test("cold manual click prepares the current swipe without a previous capture", 
     const first = await firstSettled;
     expect(first.manualWarm).toMatchObject({ status: "ready", lastResult: { costUsd: "0.0009", cachedTokens: 4500 } });
     expect(h.warms).toHaveLength(1);
-    expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, max_tokens: 1, stream: false });
+    expect(h.warms[0]?.body).toMatchObject({ model: neon.model, provider: { only: [neon.tag], allow_fallbacks: false },
+      service_tier: "flex", max_tokens: 1, stream: false });
+    expect(h.warms[0]?.bytes).not.toContain("cache_control");
     expect(h.warms[0]?.bytes).not.toContain("Selected answer");
     expect(h.warms[0]?.bytes).toContain("Current question");
     expect(h.rows()).toHaveLength(1);
@@ -312,7 +315,8 @@ test.each([false, true])("manual sends once on Carbon Flex even with auto off or
 });
 
 test.each([0, 4500])("manual result %s stops or defers an already scheduled observational replay", async (cached) => {
-  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 1 } }, true);
+  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 2 } }, true);
+  const notifications = new AbortController();
   try {
     await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
     await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
@@ -323,10 +327,16 @@ test.each([0, 4500])("manual result %s stops or defers an already scheduled obse
     await h.visibleThrough(260_000, 529_999);
     expect(h.warms).toHaveLength(1);
     h.onWarm(() => h.reply("automatic"));
+    const free = Promise.withResolvers<void>();
+    h.events.on("chat.notification", (event) => {
+      if (event.kind === "openrouter.quota.updated" && event.purpose === "warm" && h.rows().length === 2
+        && h.rows()[1]?.cost !== null && !h.service.manualReplayBusy(chatId)) free.resolve();
+    }, { signal: notifications.signal });
     await h.clock.jump(530_000);
-    await h.visibleThrough(530_000, 850_000);
+    if (cached > 0) await free.promise;
+    await h.visibleThrough(530_000, 799_999);
     expect(h.warms.map(({ at }) => at)).toEqual(cached > 0 ? [260_000, 530_000] : [260_000]);
-  } finally { h.service.dispose(); }
+  } finally { notifications.abort(); h.service.dispose(); }
 });
 
 test("OFF does not abort an accepted manual shot, but foreground cancels it and preserves a late observed charge", async () => {
