@@ -360,6 +360,25 @@ const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
 ]);
 export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
 
+/** Body of `POST /api/chats/:chatId/warming-once`'s 202: the claimed action id plus the number of
+ * milliseconds the server waits before it frees the action by itself — the same constant the
+ * server's manual deadline is armed with, so the client arms its backstop cancel from the wire
+ * and no deadline number is copied into the web application (owner ruling 2026-12-18). */
+export const chatOpenRouterManualWarmStartSchema = z.object({
+  actionId: z.string().uuid(),
+  deadlineMs: z.number().int().positive(),
+}).strict();
+export type ChatOpenRouterManualWarmStart = z.infer<typeof chatOpenRouterManualWarmStartSchema>;
+
+/** Body of `POST /api/chats/:chatId/warming-once/stop`'s 202: the ended action's id and how it
+ * ended — `not-sent` before dispatch (no charge) or `cancelled` after one (a charge the provider
+ * still reports stays in the ledger under the original request). */
+export const chatOpenRouterManualWarmStopSchema = z.object({
+  actionId: z.string().uuid(),
+  outcome: z.enum(["not-sent", "cancelled"]),
+}).strict();
+export type ChatOpenRouterManualWarmStop = z.infer<typeof chatOpenRouterManualWarmStopSchema>;
+
 export const chatOpenRouterQuotaRecordSchema = z.object({
   chatId: z.string().min(1),
   branchId: z.string().min(1),

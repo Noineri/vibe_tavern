@@ -19,6 +19,8 @@ import {
 import {
   canonicalDecimalSchema,
   canonicalUtcInstantSchema,
+  chatOpenRouterManualWarmStartSchema,
+  chatOpenRouterManualWarmStopSchema,
   chatOpenRouterQuotaQuerySchema,
   chatOpenRouterQuotaRecordSchema,
   openRouterLocalFreeAttemptsSchema,
@@ -476,5 +478,24 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
       ...valid,
       lastReply: { ...valid.lastReply, keyRevision: "rev_1" },
     }).success).toBe(false);
+  });
+
+  // The start route's 202 carries the server's own manual deadline (owner ruling 2026-12-18): the
+  // client arms its backstop cancel from the wire instead of a copied number, so the number must be
+  // a positive whole millisecond count beside the claimed action id — nothing else on the body.
+  test("the manual warm start response parses with its server deadline", () => {
+    const start = { actionId: "123e4567-e89b-42d3-a456-426614174000", deadlineMs: 600_000 } as const;
+    expect(chatOpenRouterManualWarmStartSchema.parse(start)).toEqual(start);
+    expect(chatOpenRouterManualWarmStartSchema.safeParse({ actionId: start.actionId, deadlineMs: 0 }).success).toBe(false);
+    expect(chatOpenRouterManualWarmStartSchema.safeParse({ actionId: start.actionId, deadlineMs: -1 }).success).toBe(false);
+    expect(chatOpenRouterManualWarmStartSchema.safeParse({ actionId: start.actionId, deadlineMs: 1.5 }).success).toBe(false);
+    expect(chatOpenRouterManualWarmStartSchema.safeParse({ actionId: "not-a-uuid", deadlineMs: 600_000 }).success).toBe(false);
+    expect(chatOpenRouterManualWarmStartSchema.safeParse({ actionId: start.actionId, deadlineMs: 600_000, providerError: null }).success).toBe(false);
+    // The stop route's 202 answers how the ended action finished — only the two end shapes.
+    const stop = { actionId: start.actionId, outcome: "cancelled" } as const;
+    expect(chatOpenRouterManualWarmStopSchema.parse(stop)).toEqual(stop);
+    expect(chatOpenRouterManualWarmStopSchema.parse({ actionId: start.actionId, outcome: "not-sent" }).outcome).toBe("not-sent");
+    expect(chatOpenRouterManualWarmStopSchema.safeParse({ actionId: start.actionId, outcome: "hit" }).success).toBe(false);
+    expect(chatOpenRouterManualWarmStopSchema.safeParse({ actionId: start.actionId, outcome: "cancelled", deadlineMs: 1 }).success).toBe(false);
   });
 });

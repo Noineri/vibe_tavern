@@ -67,6 +67,20 @@ describe("ChatQuotaDetails", () => {
     const view = render(<TooltipProvider><ChatQuotaDetails chat={null} cachedInputTokens={null} /></TooltipProvider>);
     expect(view.getAllByText("quota_chat_unknown").length).toBeGreaterThan(0);
   });
+  test("a failed refresh is marked: the stale line sits above the figures and never fakes currency", () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails chat={chat} cachedInputTokens={{ input: 10, cached: 2 }} stale /></TooltipProvider>);
+    const marker = view.getByText("quota_chat_stale");
+    // The marker is the details block's FIRST line, above every figure row (owner ruling 2026-12-18).
+    const container = marker.parentElement;
+    expect(container?.firstElementChild).toBe(marker);
+    // The figures still render under it — the last known ones, not blanks.
+    expect(view.getByText("actual")).toBeTruthy();
+    expect(view.getByText("<$0.0001")).toBeTruthy();
+  });
+  test("a healthy refresh shows no stale marker", () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails chat={chat} cachedInputTokens={{ input: 10, cached: 2 }} /></TooltipProvider>);
+    expect(view.queryByText("quota_chat_stale")).toBeNull();
+  });
   test("cache time label carries no native title attribute", () => {
     const view = render(<TooltipProvider><ChatQuotaDetails chat={null} cachedInputTokens={null} /></TooltipProvider>);
     const label = view.getByText("quota_chat_cache_time");

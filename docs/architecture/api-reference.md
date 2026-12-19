@@ -351,7 +351,7 @@ Read the local OpenRouter request journal for this chat; this route makes no ups
 - A positive cached-token count alone does not establish a deadline; an unknown estimate is omitted and cannot drive an alert.
 - Credential revisions and cached-prefix identities stay server-side; rotating the originating key or deleting its profile retires the estimate without erasing charges.
 - Optional `manualWarm` is a local active-branch projection: `ready`, `busy`, or `pending`.
-- After a one-shot action settles, `ready.lastResult` reports `hit`, `miss`, `unknown`, or `not-sent`, a canonical `costUsd` or `null`, and `cachedTokens` or `null`; only a compatible, settled provider receipt proves a hit or miss.
+- After a one-shot action settles, `ready.lastResult` reports `hit`, `miss`, `provider-error` (with the provider's own `status` and `message`), `cancelled`, `unknown`, or `not-sent`, a canonical `costUsd` or `null`, and `cachedTokens` or `null`; only a compatible, settled provider receipt proves a hit or miss.
 
 ### `POST /api/chats/:chatId/warming-lease`
 
@@ -370,7 +370,7 @@ Separate tabs have separate client IDs; an accepted lease never makes an unprove
 Claim one paid request freshly assembled as a swipe of the active branch's latest assistant message, using the existing app/mobile authorization.
 **Body:** strict `chatOpenRouterManualWarmIntentSchema`, containing `actionId`, `requestId`, `branchId`, `profileId`, `model`, and `route` from Quota's current `manualWarm.intent`.
 For this action, `requestId` identifies the target assistant message, not a prior provider request.
-**Response:** HTTP 202 `{ actionId }` on claim, not a provider receipt; malformed requests are rejected and consumed or stale actions cannot be re-submitted.
+**Response:** HTTP 202 `{ actionId, deadlineMs }` (`chatOpenRouterManualWarmStartSchema`) on claim — `deadlineMs` is the number of milliseconds the server waits before it frees the action by itself, the same constant its manual deadline is armed with, so the client arms its backstop cancel from the wire instead of a copied number; not a provider receipt; malformed requests are rejected and consumed or stale actions cannot be re-submitted.
 
 The server rechecks the exact pin, current prompt authority, tariffs and key allowance before sending; it owns the bounded attempt and settlement independently of the HTTP connection.
 No previous provider receipt, auto opt-in, visibility lease or remaining automatic allowance is needed; there is no fallback, automatic retry or persistence of the prepared prompt.
@@ -381,7 +381,7 @@ The provider receipt contributes to `byPurpose.warm`; this action never replaces
 
 End the chat's pending one-shot warm at the user's request.
 **Body:** strict `chatOpenRouterManualWarmIntentSchema`, the same intent Quota's `manualWarm` offered and the start route claimed.
-**Response:** HTTP 202 `{ actionId, outcome }` on cancel, with `outcome` `not-sent` (ended before dispatch, no charge) or `cancelled` (dispatched, transport aborted); malformed requests are rejected and HTTP 409 answers a cancel that matches no pending action, leaving every running action untouched.
+**Response:** HTTP 202 `{ actionId, outcome }` (`chatOpenRouterManualWarmStopSchema`) on cancel, with `outcome` `not-sent` (ended before dispatch, no charge) or `cancelled` (dispatched, transport aborted); malformed requests are rejected and HTTP 409 answers a cancel that matches no pending action, leaving every running action untouched.
 
 A charge the provider still reports after a `cancelled` dispatch stays in the ledger under the original request and branch and is shown on no action.
 The pending action frees at once in both cases and its entry rotates its action id, so the result is read back through chat Quota and the next click is accepted while the transport may still be settling.

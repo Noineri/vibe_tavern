@@ -13,6 +13,8 @@
 import type {
   ChatOpenRouterQuotaRecord,
   ChatOpenRouterManualWarmIntent,
+  ChatOpenRouterManualWarmStart,
+  ChatOpenRouterManualWarmStop,
   ProviderQuotaCapabilityRecord,
   ProviderQuotaRecord,
 } from "@vibe-tavern/api-contracts";
@@ -48,12 +50,42 @@ export function fetchChatQuota(chatId: string, branchId: string): Promise<ChatOp
   );
 }
 
-export function postChatManualWarm(chatId: string, intent: ChatOpenRouterManualWarmIntent): Promise<{ actionId: string }> {
+export function postChatManualWarm(chatId: string, intent: ChatOpenRouterManualWarmIntent): Promise<ChatOpenRouterManualWarmStart> {
   return requestJson(`/api/chats/${encodeURIComponent(chatId)}/warming-once`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(intent),
   });
+}
+
+/**
+ * The user's (or the deadline's) cancel of a pending manual warm. A 202 answers how the action
+ * ended and a 409 means the server already ended it — both end the waiting state, so the conflict
+ * is returned instead of thrown; every other failure still throws (owner ruling 2026-12-18).
+ */
+export async function postChatManualWarmStop(
+  chatId: string,
+  intent: ChatOpenRouterManualWarmIntent,
+): Promise<ChatOpenRouterManualWarmStop | { conflict: true }> {
+  const response = await fetch(`${getGatewayBaseUrl()}/api/chats/${encodeURIComponent(chatId)}/warming-once/stop`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(intent),
+  });
+  if (response.status === 409) return { conflict: true };
+  if (!response.ok) {
+    // The error body is the app's standard `{ error, kind }`; fall back to the
+    // status when the response is not JSON at all (proxy error pages).
+    let message = `Request failed with ${response.status}`;
+    try {
+      const body = await response.json() as { error?: string };
+      if (body?.error) message = body.error;
+    } catch {
+      // Keep the status-based message.
+    }
+    throw new Error(message);
+  }
+  return await response.json() as ChatOpenRouterManualWarmStop;
 }
 
 export function fetchQuotaCapability(providerProfileId: string): Promise<ProviderQuotaCapabilityRecord> {

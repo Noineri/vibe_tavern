@@ -741,6 +741,8 @@ export {
   chatOpenRouterQuotaQuerySchema,
   chatOpenRouterQuotaRecordSchema,
   chatOpenRouterManualWarmIntentSchema,
+  chatOpenRouterManualWarmStartSchema,
+  chatOpenRouterManualWarmStopSchema,
   manualWarmOutcomeSchema,
   manualWarmProviderErrorSchema,
 } from "./provider-quota-schema.js";
@@ -751,6 +753,8 @@ export type {
   ChatOpenRouterQuotaQuery,
   ChatOpenRouterQuotaRecord,
   ChatOpenRouterManualWarmIntent,
+  ChatOpenRouterManualWarmStart,
+  ChatOpenRouterManualWarmStop,
   ChatOpenRouterManualWarmState,
   ChatOpenRouterManualWarmOutcome,
   ChatOpenRouterManualWarmProviderError,

@@ -22,6 +22,10 @@ interface ChatQuotaDetailsProps {
   cacheEstimate?: ChatCacheEstimate | null;
   cacheSelection?: CacheEstimateSelection | null;
   nowMs?: number;
+  /** The model's chat quota could not be refreshed: the figures below are the last known ones,
+   *  never passed off as current (owner ruling 2026-12-18). Both Quota hosts show the line, since
+   *  they mount the same details. */
+  stale?: boolean;
 }
 
 /** Chat facts are already scoped and composed by the chat quota model. */
@@ -30,7 +34,7 @@ interface ChatQuotaDetailsProps {
  *  the could-have-expired state once spent, an accented seconds countdown
  *  inside the last minute, minutes above it. Depends only on the estimate
  *  + identity match. */
-export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cacheSelection, nowMs }: ChatQuotaDetailsProps) {
+export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cacheSelection, nowMs, stale }: ChatQuotaDetailsProps) {
   const { t, locale } = useT();
   const charge = (amount: string | null) => formatLocalizedChatQuotaCharge(amount, locale) ?? t("quota_chat_unknown");
   const last = chat?.lastReply;
@@ -50,6 +54,7 @@ export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cache
   const expiryState = expiry.kind === "seconds" ? "soon" : expiry.kind === "minutes" ? "running" : "unknown";
   return (
     <div className="mt-2 space-y-1.5 border-t border-border pt-1.5 text-[calc(var(--ui-fs)-2px)] leading-snug">
+      {stale && <div className="break-words text-t3">{t("quota_chat_stale")}</div>}
       {rows.map(([label, value]) => (
         <div key={label} className="min-w-0">
           <div className="break-words text-t2">{label}</div>
@@ -94,6 +99,7 @@ export function ChatQuotaDetailsForProfile({ providerProfileId }: { providerProf
         cacheEstimate={data.chat?.cacheEstimate}
         cacheSelection={selection}
         nowMs={nowMs}
+        stale={data.chatError ?? false}
       />
       {model ? <ChatQuotaWarmingToggle providerProfileId={providerProfileId} model={model} /> : null}
       {scope && profile && model && isOfficialOpenRouterChatRoute(profile) && (

@@ -11,6 +11,7 @@ import {
 } from "@vibe-tavern/api-contracts";
 import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
 import { GENERATION_MODE, PROVIDER_AUTH_KIND, normalizeOpenRouterMoney, resolveProviderAuthorization, sumOpenRouterMoney, type ChatNotification, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import { conflict, notFound, validation } from "../../shared/errors.js";
 import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
@@ -192,7 +193,10 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
     if (!parsed.success) throw validation("Invalid one-shot warming intent.");
     const action = await deps.warm?.startManualReplay?.(c.req.param("chatId"), parsed.data);
     if (!action) throw conflict("One-shot warming is unavailable for this request.");
-    return c.json({ actionId: action.actionId }, 202);
+    // The same number the manual action's deadline is armed with (openrouter-manual-actions.ts
+    // clock.now() + FLEX_BUDGET_MS), so the client arms its backstop cancel from the wire — no
+    // deadline number is copied into the web application (owner ruling 2026-12-18).
+    return c.json({ actionId: action.actionId, deadlineMs: FLEX_BUDGET_MS }, 202);
   }).post("/api/chats/:chatId/warming-once/stop", async (c) => {
     const parsed = chatOpenRouterManualWarmIntentSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw validation("Invalid one-shot warming stop intent.");

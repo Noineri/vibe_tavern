@@ -9,7 +9,7 @@
  * while ON stays gated with a Cache-settings pointer; a failed save reports
  * honestly with the switch unmoved.
  */
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, jest, mock, test } from "bun:test";
 import { PROVIDER_QUOTA_KIND, brandId, type ChatId } from "@vibe-tavern/domain";
 import { testFetch } from "@vibe-tavern/test-fetch";
 import type { DetachedWindowAPI } from "happy-dom";
@@ -20,7 +20,7 @@ import type { ProviderProfileRecord } from "../../api/types.js";
 import type { ChatOpenRouterManualWarmState } from "@vibe-tavern/api-contracts";
 
 useDomEnv();
-installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint", "quota_chat_warm_now_cost", "quota_chat_warm_now_cached"] });
+installI18nContextSeam({ interpolateKeys: ["quota_chat_warming_duration", "quota_chat_warming_spend", "quota_chat_warming_request_cap", "openrouter_warming_enabled_hint", "quota_chat_warm_now_cost", "quota_chat_warm_now_cached", "quota_chat_warm_now_provider_error"] });
 
 async function warmingIntentStub(profileId: string, model: string, warmingEnabled: boolean): Promise<ProviderProfileRecord> {
   const { useProviderDataStore } = await import("../../stores/provider-data-store.js");
@@ -268,37 +268,56 @@ describe("ChatQuotaWarmingToggle", () => {
   });
 });
 
-describe("One-shot warming in both Quota hosts", () => {
-  const intent = { actionId: "one-use-action", requestId: "foreground-request", branchId: "b1", profileId: "p", model: "model", route: "anthropic" };
+const intent = { actionId: "one-use-action", requestId: "foreground-request", branchId: "b1", profileId: "p", model: "model", route: "anthropic" };
 
-  function fixture(host: "desktop" | "mobile", state?: ChatOpenRouterManualWarmState) {
-    const profile = eligibleProfile();
-    profile.endpoint = "https://openrouter.ai/api/v1";
-    profile.openRouterModelPreferences!.model = { routeTag: "anthropic", warmingEnabled: false };
-    seedStores(profile);
-    const fallback = globalThis.fetch;
-    const posted: unknown[] = [];
-    const posts: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
-    let manualWarm = state;
-    globalThis.fetch = testFetch((input, init) => {
-      const path = String(input);
-      if (path.endsWith("/warming-once")) {
-        posted.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
-        const post = Promise.withResolvers<Response>();
-        posts.push(post);
-        return post.promise;
-      }
-      if (path.includes("/chats/") && path.includes("/quota")) return Promise.resolve(Response.json({ ...chat, manualWarm }));
-      return fallback(input, init);
-    });
-    if (host === "mobile") browser.happyDOM.setWindowSize({ width: 360 });
-    const view = host === "desktop" ? renderDesktop() : renderMobile(profile);
-    if (host === "desktop") fireEvent.click(view.getByRole("button"));
-    return { view, posted, posts, update: async (state: ChatOpenRouterManualWarmState) => {
+/** One-shot warming fixture shared by the receipt pins, the cancel pins, the deadline pins and the
+ *  fallback-refresh pins: the start and stop POSTs park so each test scripts their answers, the
+ *  chat quota GET answers immediately from a mutable server state, and `chatReads` counts the
+ *  model's chat-quota reads (the free local route) without asserting on the key fetch. */
+function fixture(host: "desktop" | "mobile", state?: ChatOpenRouterManualWarmState) {
+  const profile = eligibleProfile();
+  profile.endpoint = "https://openrouter.ai/api/v1";
+  profile.openRouterModelPreferences!.model = { routeTag: "anthropic", warmingEnabled: false };
+  seedStores(profile);
+  const fallback = globalThis.fetch;
+  const posted: unknown[] = [];
+  const posts: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
+  const stops: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
+  const stopBodies: unknown[] = [];
+  let chatReads = 0;
+  let manualWarm = state;
+  globalThis.fetch = testFetch((input, init) => {
+    const path = String(input);
+    if (path.endsWith("/warming-once/stop")) {
+      stopBodies.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+      const stop = Promise.withResolvers<Response>();
+      stops.push(stop);
+      return stop.promise;
+    }
+    if (path.endsWith("/warming-once")) {
+      posted.push({ method: init?.method, body: JSON.parse(String(init?.body)) });
+      const post = Promise.withResolvers<Response>();
+      posts.push(post);
+      return post.promise;
+    }
+    if (path.includes("/chats/") && path.includes("/quota")) {
+      chatReads++;
+      return Promise.resolve(Response.json({ ...chat, manualWarm }));
+    }
+    return fallback(input, init);
+  });
+  if (host === "mobile") browser.happyDOM.setWindowSize({ width: 360 });
+  const view = host === "desktop" ? renderDesktop() : renderMobile(profile);
+  if (host === "desktop") fireEvent.click(view.getByRole("button"));
+  return { view, posted, posts, stops, stopBodies, chatReads: () => chatReads,
+    setServerState: (next: ChatOpenRouterManualWarmState) => { manualWarm = next; },
+    update: async (state: ChatOpenRouterManualWarmState) => {
       manualWarm = state;
       await act(() => chatQuotaModel.invalidate("chat-1"));
     } };
-  }
+}
+
+describe("One-shot warming in both Quota hosts", () => {
 
   test.each(["desktop", "mobile"] as const)("%s submits once and renders the receipt without enabling auto", async (host) => {
     const h = fixture(host, { status: "ready", intent });
@@ -325,6 +344,10 @@ describe("One-shot warming in both Quota hosts", () => {
     await h.update({ status: "ready", intent: { ...intent, actionId: "third-action" }, lastResult: { outcome: "miss", costUsd: "0", cachedTokens: 0 } });
     expect(h.view.getByText("Cached tokens: 0")).toBeTruthy();
     await h.update({ status: "ready", intent: { ...intent, actionId: "fourth-action" }, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
+    // The retired `unknown` line is gone: an answer with no statistics names that instead, and the
+    // charge and cached lines keep their honest unknown words.
+    expect(h.view.getByText("quota_chat_warm_now_no_statistics")).toBeTruthy();
+    expect(h.view.getByText("Reported warming charge: quota_chat_unknown")).toBeTruthy();
     expect(h.view.getByText("Cached tokens: quota_chat_unknown")).toBeTruthy();
     await h.update({ status: "ready", intent: { ...intent, actionId: "fifth-action" }, lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null } });
     expect(h.view.getByText("quota_chat_warm_now_not_sent")).toBeTruthy();
@@ -345,7 +368,257 @@ describe("One-shot warming in both Quota hosts", () => {
     await h.update({ status: "ready", intent, lastResult: { outcome: "miss", costUsd: "0.003", cachedTokens: 0 } });
     expect(h.view.getByText("quota_chat_warm_now_miss")).toBeTruthy();
     await h.update({ status: "ready", intent, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
-    expect(h.view.getByText("quota_chat_warm_now_unknown")).toBeTruthy();
+    expect(h.view.getByText("quota_chat_warm_now_no_statistics")).toBeTruthy();
     expect(h.view.getByText("Reported warming charge: quota_chat_unknown")).toBeTruthy();
+    expect(h.view.getByText("Cached tokens: quota_chat_unknown")).toBeTruthy();
+  });
+});
+
+describe("The warm result block", () => {
+  test.each([
+    { name: "hit", lastResult: { outcome: "hit", costUsd: "0.0009", cachedTokens: 1234 }, result: "quota_chat_warm_now_hit", cost: "Reported warming charge: $0.0009", cached: "Cached tokens: 1,234" },
+    { name: "miss with a zero against the unknown word", lastResult: { outcome: "miss", costUsd: "0", cachedTokens: 0 }, result: "quota_chat_warm_now_miss", cost: "Reported warming charge: $0.00", cached: "Cached tokens: 0" },
+    { name: "the provider's own message", lastResult: { outcome: "provider-error", costUsd: "0", cachedTokens: 0, providerError: { status: 429, message: "Rate limited" } }, result: "OpenRouter error: Rate limited", cost: "Reported warming charge: $0.00", cached: "Cached tokens: 0" },
+    { name: "an empty provider message lets the status stand in", lastResult: { outcome: "provider-error", costUsd: null, cachedTokens: null, providerError: { status: 503, message: "" } }, result: "OpenRouter error: 503", cost: "Reported warming charge: quota_chat_unknown", cached: "Cached tokens: quota_chat_unknown" },
+    { name: "not sent", lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null }, result: "quota_chat_warm_now_not_sent", cost: null, cached: null },
+    { name: "cancelled with reported statistics", lastResult: { outcome: "cancelled", costUsd: "0.0009", cachedTokens: 4500 }, result: "quota_chat_warm_now_cancelled", cost: "Reported warming charge: $0.0009", cached: "Cached tokens: 4,500" },
+    { name: "cancelled without statistics", lastResult: { outcome: "cancelled", costUsd: null, cachedTokens: null }, result: "quota_chat_warm_now_cancelled", cost: "Reported warming charge: quota_chat_unknown", cached: "Cached tokens: quota_chat_unknown" },
+    { name: "unconfirmed route with a reported cost", lastResult: { outcome: "unknown", costUsd: "0.0009", cachedTokens: null }, result: null, cost: "Reported warming charge: $0.0009", cached: "Cached tokens: quota_chat_unknown" },
+    { name: "unconfirmed route with a positive reported cached count", lastResult: { outcome: "unknown", costUsd: null, cachedTokens: 4500 }, result: null, cost: "Reported warming charge: quota_chat_unknown", cached: "Cached tokens: 4,500" },
+    { name: "no statistics at all", lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null }, result: "quota_chat_warm_now_no_statistics", cost: "Reported warming charge: quota_chat_unknown", cached: "Cached tokens: quota_chat_unknown" },
+  ] as const)("shows the $name outcome's own lines", async ({ lastResult, result, cost, cached }) => {
+    const h = fixture("desktop", { status: "ready", intent, lastResult });
+    await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    if (result === null) {
+      expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
+      expect(h.view.queryByText("quota_chat_warm_now_miss")).toBeNull();
+      expect(h.view.queryByText("quota_chat_warm_now_cancelled")).toBeNull();
+      expect(h.view.queryByText("quota_chat_warm_now_no_statistics")).toBeNull();
+    } else {
+      expect(h.view.getByText(result)).toBeTruthy();
+    }
+    if (cost === null || cached === null) {
+      expect(h.view.queryByText(/^Reported warming charge:/)).toBeNull();
+      expect(h.view.queryByText(/^Cached tokens:/)).toBeNull();
+    } else {
+      expect(h.view.getByText(cost)).toBeTruthy();
+      expect(h.view.getByText(cached)).toBeTruthy();
+    }
+  });
+
+  test("a zero amount and an unknown amount never read the same, and the old line is gone", async () => {
+    const h = fixture("desktop", { status: "ready", intent, lastResult: { outcome: "miss", costUsd: "0", cachedTokens: 0 } });
+    await h.view.findByText("Reported warming charge: $0.00");
+    expect(h.view.getByText("Cached tokens: 0")).toBeTruthy();
+    await h.update({ status: "ready", intent: { ...intent, actionId: "second-action" }, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
+    expect(h.view.getByText("Reported warming charge: quota_chat_unknown")).toBeTruthy();
+    expect(h.view.getByText("Cached tokens: quota_chat_unknown")).toBeTruthy();
+    expect(h.view.queryByText("Reported warming charge: $0.00")).toBeNull();
+    expect(h.view.queryByText("Cached tokens: 0")).toBeNull();
+    expect(h.view.queryByText("quota_chat_warm_now_unknown")).toBeNull();
+  });
+});
+
+describe("The waiting line's cancel", () => {
+  test("before the acknowledgement a 202 stop clears the waiting state and the re-read brings the outcome", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+    expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
+    const reads = h.chatReads();
+    const cancel = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(cancel);
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }]);
+    // The server has long ended it not sent; the re-read the cancel triggers serves that state.
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null } });
+    await act(async () => h.stops[0]!.resolve(Response.json({ actionId: intent.actionId, outcome: "not-sent" }, { status: 202 })));
+    await waitFor(() => expect(h.view.queryByRole("button", { name: "quota_chat_warm_now_cancel" })).toBeNull());
+    expect(h.view.queryByText("quota_chat_warm_now_pending")).toBeNull();
+    expect(h.view.getByText("quota_chat_warm_now_not_sent")).toBeTruthy();
+    expect(h.chatReads()).toBeGreaterThan(reads);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+    // The cancelled request's hung transport finally dies: the stale error must not surface
+    // against the rotated action id, and the failure line stays off.
+    await act(async () => h.posts[0]!.reject(new Error("fixture: connection reset")));
+    expect(h.view.queryByText("quota_chat_warm_now_failed")).toBeNull();
+    expect(h.view.getByText("quota_chat_warm_now_not_sent")).toBeTruthy();
+  });
+
+  test("on a server-reported pending state the cancel ends it and asks for no confirmation", async () => {
+    const h = fixture("desktop", { status: "pending", intent });
+    await h.view.findByText("quota_chat_warm_now_pending");
+    expect(h.posted).toEqual([]);
+    const cancel = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(cancel);
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }]);
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "cancelled", costUsd: "0.0009", cachedTokens: 4500 } });
+    await act(async () => h.stops[0]!.resolve(Response.json({ actionId: intent.actionId, outcome: "cancelled" }, { status: 202 })));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_cancelled")).toBeTruthy());
+    expect(h.view.getByText("Reported warming charge: $0.0009")).toBeTruthy();
+    expect(h.view.getByText("Cached tokens: 4,500")).toBeTruthy();
+    expect(h.view.queryByRole("button", { name: "quota_chat_warm_now_cancel" })).toBeNull();
+    expect(h.posted).toEqual([]);
+  });
+
+  test("a 409 stop clears the waiting state too: the server already ended the request", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intent.actionId, deadlineMs: 600_000 }, { status: 202 })));
+    const cancel = await h.view.findByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(cancel);
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "miss", costUsd: "0", cachedTokens: 0 } });
+    await act(async () => h.stops[0]!.resolve(Response.json({ error: { kind: "Conflict", message: "No pending one-shot warming matches this intent." } }, { status: 409 })));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_miss")).toBeTruthy());
+    expect(h.view.queryByRole("button", { name: "quota_chat_warm_now_cancel" })).toBeNull();
+    expect(h.view.queryByText("quota_chat_warm_now_failed")).toBeNull();
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+  });
+
+  test("a failed stop keeps the waiting line and the cancel, shows the failure line, and can be retried", async () => {
+    const h = fixture("desktop", { status: "pending", intent });
+    await h.view.findByText("quota_chat_warm_now_pending");
+    const cancel = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(cancel);
+    await act(async () => h.stops[0]!.reject(new Error("fixture: network gone")));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_failed")).toBeTruthy());
+    expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
+    const retry = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(retry);
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }, { method: "POST", body: intent }]);
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "cancelled", costUsd: null, cachedTokens: null } });
+    await act(async () => h.stops[1]!.resolve(Response.json({ actionId: intent.actionId, outcome: "cancelled" }, { status: 202 })));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_cancelled")).toBeTruthy());
+    expect(h.view.queryByText("quota_chat_warm_now_failed")).toBeNull();
+  });
+
+  test("one stop per action id is in flight at a time", async () => {
+    const h = fixture("desktop", { status: "pending", intent });
+    await h.view.findByText("quota_chat_warm_now_pending");
+    const cancel = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    fireEvent.click(cancel);
+    fireEvent.click(cancel);
+    fireEvent.click(cancel);
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }]);
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "not-sent", costUsd: null, cachedTokens: null } });
+    await act(async () => h.stops[0]!.resolve(Response.json({ actionId: intent.actionId, outcome: "not-sent" }, { status: 202 })));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_not_sent")).toBeTruthy());
+    // The ended action needs no further stop; nothing posts by itself.
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }]);
+  });
+
+  test("the busy line without an intent carries no cancel", async () => {
+    const h = fixture("desktop", { status: "busy" });
+    await h.view.findByText("quota_chat_warm_now_busy");
+    expect(h.view.queryByRole("button", { name: "quota_chat_warm_now_cancel" })).toBeNull();
+    const button = h.view.getByRole("button", { name: "quota_chat_warm_now" });
+    expect(button.hasAttribute("disabled")).toBe(true);
+  });
+});
+
+describe("The client's deadline", () => {
+  test("a still-waiting acknowledged request is cancelled once at the deadline and the quota is re-read", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+    // The acknowledgement carries the server's own deadline; the client arms one timer for it.
+    await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intent.actionId, deadlineMs: 50 }, { status: 202 })));
+    const cancel = await h.view.findByRole("button", { name: "quota_chat_warm_now_cancel" });
+    expect(cancel).toBeTruthy();
+    const stopArrived = Promise.withResolvers<void>();
+    const stopWatch = setInterval(() => { if (h.stopBodies.length > 0) stopArrived.resolve(); }, 10);
+    try {
+      await stopArrived.promise;
+    } finally {
+      clearInterval(stopWatch);
+    }
+    expect(h.stopBodies).toEqual([{ method: "POST", body: intent }]);
+    h.setServerState({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "cancelled", costUsd: null, cachedTokens: null } });
+    await act(async () => h.stops[0]!.resolve(Response.json({ actionId: intent.actionId, outcome: "cancelled" }, { status: 202 })));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_cancelled")).toBeTruthy());
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+  });
+
+  test("the deadline timer clears when the block stops waiting", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intent.actionId, deadlineMs: 60 }, { status: 202 })));
+    // The settlement lands through the free re-read before the deadline: the timer must disarm.
+    await h.update({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 } });
+    await h.view.findByText("quota_chat_warm_now_hit");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(h.stopBodies).toEqual([]);
+    expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+  });
+
+  test("without an acknowledgement there is no number: no timer, the fallback refresh recovers", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(h.stopBodies).toEqual([]);
+    expect(h.view.getByText("quota_chat_warm_now_pending")).toBeTruthy();
+    const cancel = h.view.getByRole("button", { name: "quota_chat_warm_now_cancel" });
+    expect(cancel).toBeTruthy();
+    // The hung transport finally dies: the honest failure line shows, the button re-arms —
+    // nothing of the client's ever cancelled by itself without the acknowledged number.
+    await act(async () => h.posts[0]!.reject(new Error("fixture: network gone")));
+    await waitFor(() => expect(h.view.getByText("quota_chat_warm_now_failed")).toBeTruthy());
+    expect(h.stopBodies).toEqual([]);
+  });
+});
+
+describe("The fallback refresh", () => {
+  test("while waiting the block re-reads the free local quota every 10 seconds", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    // The fake clock is installed BEFORE the click, so the waiting interval it arms belongs to it.
+    jest.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      expect(h.posted).toEqual([{ method: "POST", body: intent }]);
+      const reads = h.chatReads();
+      await act(async () => { jest.advanceTimersByTime(9_999); });
+      expect(h.chatReads()).toBe(reads);
+      await act(async () => { jest.advanceTimersByTime(1); });
+      expect(h.chatReads()).toBe(reads + 1);
+      await act(async () => { jest.advanceTimersByTime(10_000); });
+      expect(h.chatReads()).toBe(reads + 2);
+      // The hung transport finally dies so no action id stays in flight past this test.
+      await act(async () => h.posts[0]!.reject(new Error("fixture: network gone")));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("the refresh stops when the block stops waiting or the host unmounts", async () => {
+    const h = fixture("desktop", { status: "ready", intent });
+    const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    jest.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      await act(async () => { jest.advanceTimersByTime(10_000); });
+      // The settlement lands through the model: waiting ends, the interval is gone.
+      await act(async () => h.posts[0]!.resolve(Response.json({ actionId: intent.actionId, deadlineMs: 600_000 }, { status: 202 })));
+      await h.update({ status: "ready", intent: { ...intent, actionId: "rotated-action" }, lastResult: { outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 } });
+      const settledReads = h.chatReads();
+      await act(async () => { jest.advanceTimersByTime(30_000); });
+      expect(h.chatReads()).toBe(settledReads);
+      h.view.unmount();
+      await act(async () => { jest.advanceTimersByTime(30_000); });
+      expect(h.chatReads()).toBe(settledReads);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

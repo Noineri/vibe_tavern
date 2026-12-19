@@ -18,6 +18,7 @@ import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../s
 import { OPENROUTER_ENDPOINTS_REFRESH, OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 import type { OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
+import { FLEX_BUDGET_MS } from "../src/infrastructure/ai/openrouter-flex-retry.js";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
@@ -1032,7 +1033,9 @@ test.each(["off", "expired", "active"] as const)("Carbon Flex Quota action is sc
     h.onWarm(() => pending.promise);
     const response = await h.postManual(ready.intent);
     expect(response.status).toBe(202);
-    expect(await response.json()).toEqual({ actionId: ready.intent.actionId });
+    // The 202 carries the server's own manual deadline (owner ruling 2026-12-18): the client arms
+    // its backstop cancel from the wire, so the body is the action id plus FLEX_BUDGET_MS.
+    expect(await response.json()).toEqual({ actionId: ready.intent.actionId, deadlineMs: FLEX_BUDGET_MS });
     expect((await read()).manualWarm).toEqual({ status: "pending", intent: ready.intent });
     const result = Promise.withResolvers<Awaited<ReturnType<typeof read>>>();
     h.events.on("chat.notification", (event) => {
