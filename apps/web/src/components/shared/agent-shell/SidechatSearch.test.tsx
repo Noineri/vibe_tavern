@@ -231,7 +231,7 @@ function controller(): AgentController {
     confirmDeleteTurn: mock(async () => {}), cancelDeleteTurn: mock() };
 }
 const context: CopilotContextController = { metrics: null, autoCompact: false, isCompacting: false,
-  applyMetrics: () => {}, compact: async () => {}, setAutoCompact: async () => {} };
+  applyMetrics: () => {}, compact: async () => {}, cancelCompact: () => {}, setAutoCompact: async () => {} };
 
 it.each([false, true])("real pane/sidechat host/typed API reveals unloaded history and preserves the %s mobile composer on close", async (mobile) => {
   useAgentTurnStore.setState({ turnsByThread: {}, feedByThread: {} });

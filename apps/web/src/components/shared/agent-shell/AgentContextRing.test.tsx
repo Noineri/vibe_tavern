@@ -80,6 +80,7 @@ function renderRing(over: Partial<Parameters<typeof AgentContextRing>[0]> = {}) 
     isCompacting: false,
     isSending: false,
     onCompact: mock(),
+    onCancelCompact: mock(),
     onToggleAutoCompact: mock(),
     ...over,
   };
@@ -221,5 +222,37 @@ describe("AgentContextRing mobile arm (BottomSheet)", () => {
 
     expect(getByTestId("copilot-context-meter")).toBeDefined();
     expect(getByText("copilot_context_unmetered")).toBeDefined();
+  });
+});
+
+describe("AgentContextRing cancel mode (the compact button IS the cancel while compacting)", () => {
+  it("desktop popover: the footer button reads the cancel text, stays enabled, and forwards onCancelCompact", () => {
+    const onCompact = mock();
+    const onCancelCompact = mock();
+    const { getByTestId } = renderRing({ isCompacting: true, onCompact, onCancelCompact });
+
+    fireEvent.click(getByTestId("copilot-context-ring"));
+    const btn = getByTestId("copilot-context-compact-btn") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    expect(btn.textContent).toContain("copilot_context_compact_cancel");
+
+    fireEvent.click(btn);
+    expect(onCancelCompact).toHaveBeenCalledTimes(1);
+    expect(onCompact).not.toHaveBeenCalled();
+  });
+
+  it("mobile sheet: the SAME cancel control forwards through the sheet body", () => {
+    const onCompact = mock();
+    const onCancelCompact = mock();
+    const { getByTestId } = renderRing({ mobile: true, isCompacting: true, onCompact, onCancelCompact });
+
+    fireEvent.click(getByTestId("copilot-context-ring"));
+    const btn = getByTestId("copilot-context-compact-btn") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    expect(btn.textContent).toContain("copilot_context_compact_cancel");
+
+    fireEvent.click(btn);
+    expect(onCancelCompact).toHaveBeenCalledTimes(1);
+    expect(onCompact).not.toHaveBeenCalled();
   });
 });

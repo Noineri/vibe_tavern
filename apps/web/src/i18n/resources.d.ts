@@ -781,6 +781,7 @@ export default interface Resources {
     "copilot_context_auto_aria": "Compact automatically at 80% of budget",
     "copilot_context_auto_toggle_error": "Couldn't update the auto-compact setting.",
     "copilot_context_compact": "Compact",
+    "copilot_context_compact_cancel": "Cancel",
     "copilot_context_compact_error": "Couldn't compact the context.",
     "copilot_context_digest_caption": "covers {n} messages",
     "copilot_context_digest_caption_one": "{n} message",

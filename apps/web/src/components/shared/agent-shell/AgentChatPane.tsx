@@ -372,6 +372,9 @@ export function AgentChatPane({
                     toast.error(message || t("copilot_context_compact_error"));
                   })
                 }
+                // The cancel resolves (never rejects — a cancel is not a failure,
+                // the hook swallows its own abort), so no toast path here.
+                onCancelCompact={() => copilotContext.cancelCompact()}
                 onToggleAutoCompact={(enabled) =>
                   void copilotContext.setAutoCompact(enabled).catch(() => {
                     toast.error(t("copilot_context_auto_toggle_error"));

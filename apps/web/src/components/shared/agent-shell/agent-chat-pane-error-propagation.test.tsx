@@ -216,6 +216,7 @@ const COPILOT_CONTEXT: CopilotContextController = {
   isCompacting: false,
   applyMetrics: () => {},
   compact: async () => {},
+  cancelCompact: () => {},
   setAutoCompact: async () => {},
 };
 

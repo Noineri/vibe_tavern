@@ -18,11 +18,14 @@
  * (shared `Toggle`, no hand-rolled switch — §9).
  *
  * Segmented fill: system / digest / history against `budgetTokens` (or the
- * kind-provided `metrics.segments`), the response reserve hatched at the
- * tail. Unmetered (the profile has no explicit context budget —
+ * kind-provided `metrics.segments`), the response reserve hatched at the tail.
+ * Unmetered (the profile has no explicit context budget —
  * `budgetTokens === 0`) shows a label instead of a misleading zero bar; no
  * metrics yet shows its own label. The compact button turns urgent at >= 80%
- * and is inert while a turn streams or a compact is already running.
+ * and is inert while a turn streams. While a manual compaction runs
+ * (`isCompacting`) the SAME button becomes the cancel: enabled, the
+ * `copilot_context_compact_cancel` label, the pulse kept — cancelling is not a
+ * compact, so it stays available even mid-stream; only STARTING one is gated.
  */
 
 import { cn } from "../../../lib/cn.js";
@@ -41,6 +44,9 @@ export interface AgentContextMeterProps {
   /** True while a turn streams → the compact button is inert (no mid-stream compact). */
   isSending: boolean;
   onCompact: () => void;
+  /** Cancel the running manual compaction — the footer button IS the cancel
+   *  while `isCompacting` (see the header). */
+  onCancelCompact: () => void;
   onToggleAutoCompact: (enabled: boolean) => void;
   /** SC-0j: the host descriptor's `meterSegmentLabels` — existing i18n keys
    *  for the kind-provided `metrics.segments`. Absent (or metrics without
@@ -107,6 +113,7 @@ export function AgentContextMeter({
   isCompacting,
   isSending,
   onCompact,
+  onCancelCompact,
   onToggleAutoCompact,
   segmentLabels,
   showHeading = false,
@@ -114,7 +121,10 @@ export function AgentContextMeter({
   const { t } = useT();
   const segments = meterSegments(metrics);
   const urgent = isMeterUrgent(metrics);
-  const compactDisabled = isSending || isCompacting;
+  // Start-compact gate (unchanged): inert while a turn streams or a compact is
+  // already running. In cancel mode (`isCompacting`) the button frees — it is
+  // enabled even when a turn streams, because cancelling is not a compact.
+  const compactDisabled = isCompacting ? false : isSending;
 
   // SC-0j: the kind-provided path renders when `segments` is a non-empty
   // array. An empty array falls back to the fixed rows. A key missing from
@@ -194,7 +204,7 @@ export function AgentContextMeter({
           data-testid="copilot-context-compact-btn"
           data-urgent={urgent ? "true" : "false"}
           disabled={compactDisabled}
-          onClick={onCompact}
+          onClick={isCompacting ? onCancelCompact : onCompact}
           className={cn(
             "flex h-7 cursor-pointer items-center gap-1.5 rounded-md border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] transition-all hover:bg-s2",
             urgent ? "border-warning/60 text-warning-text" : "border-border text-t2 hover:text-t1",
@@ -202,7 +212,13 @@ export function AgentContextMeter({
           )}
         >
           <Icons.Stack className={cn("h-3 w-3 shrink-0", isCompacting && "animate-pulse")} />
-          <span>{t("copilot_context_compact")}</span>
+          {/* Footer width budget: the desktop popover is a fixed 280 px (250 px
+              of content) and this row holds this button + the Auto toggle, so
+              the cancel label must stay short — a 16-character label measured
+              255.6 px at UI font size 18 on 2026-12-19 and overflowed the row.
+              The shipped EN/RU pair for `copilot_context_compact_cancel` fits
+              at every size; reword it only with this arithmetic redone. */}
+          <span>{t(isCompacting ? "copilot_context_compact_cancel" : "copilot_context_compact")}</span>
         </button>
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">

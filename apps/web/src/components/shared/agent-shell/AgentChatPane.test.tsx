@@ -217,6 +217,7 @@ const COPILOT_CONTEXT: CopilotContextController = {
   isCompacting: false,
   applyMetrics: () => {},
   compact: async () => {},
+  cancelCompact: () => {},
   setAutoCompact: async () => {},
 };
 
@@ -615,6 +616,21 @@ describe("AgentChatPane — meter row moved into the header ring (AP-14)", () =>
 
     expect(getByTestId("copilot-context-ring").textContent).toContain("40%");
     expect(queryByTestId("copilot-context-meter")).toBeNull();
+  });
+
+  it("while compacting the ring's footer button is the cancel and calls copilotContext.cancelCompact", () => {
+    const cancelCompact = mock();
+    const { getByTestId } = renderPane({
+      copilotContext: { ...meteredContext(), isCompacting: true, cancelCompact },
+    });
+
+    fireEvent.click(getByTestId("copilot-context-ring"));
+    const btn = getByTestId("copilot-context-compact-btn") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    expect(btn.textContent).toContain("copilot_context_compact_cancel");
+
+    fireEvent.click(btn);
+    expect(cancelCompact).toHaveBeenCalledTimes(1);
   });
 });
 

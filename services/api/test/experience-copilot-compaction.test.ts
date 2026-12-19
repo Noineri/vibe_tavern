@@ -36,6 +36,7 @@ import {
 } from "../src/infrastructure/ai/provider-execution-types.js";
 import { ExperienceCopilotCompactionService } from "../src/domain/interactive/copilot/experience-copilot-compaction.js";
 import { getServicePromptAssetFile } from "../src/domain/service-prompts/service-prompt-registry.js";
+import { cancelled } from "../src/shared/errors.js";
 import { loadPromptAsset } from "../src/shared/prompt-asset-loader.js";
 import {
   COPILOT_COMPACT_MAX_OUTPUT_TOKENS,
@@ -384,6 +385,59 @@ describe("ExperienceCopilotCompactionService — manual compact (CM-5)", () => {
 
     expect(error).toBeInstanceOf(ProviderExecutionError);
     expect((error as Error).message).toBe("upstream 502");
+  });
+
+  it("an aborted signal ends the run with no digest and frees the lock (the next compact runs normally)", async () => {
+    // The web's cancel (CONTEXT_COMPACT_CANCEL_REPORT step 1): the meter's
+    // cancel aborts the request, the route forwards the signal into the
+    // executor, and the digest is written only after the model answers — so an
+    // abort during the model call must leave the thread as it was AND release
+    // the per-thread lock (the next compact must not meet a 409).
+    const { store, appended, metricsCalls } = makeStore(makeTurnSequence(20));
+    const controller = new AbortController();
+    const calls: ProviderExecutionInput[] = [];
+    // The fake honours the input signal the way the real executor does
+    // (nonstreaming-provider-executor.ts: `cancelled()` when the signal is
+    // aborted): it parks on the abort event like a slow model call, then
+    // throws. A call WITHOUT a signal (the follow-up compact) succeeds.
+    const execute = async (input: ProviderExecutionInput): Promise<GenerationResult> => {
+      calls.push(input);
+      const signal = input.signal;
+      if (signal) {
+        if (!signal.aborted) {
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+        }
+        throw cancelled();
+      }
+      return { text: "after-cancel", providerResponse: { mode: "nonstream", steps: [] } };
+    };
+    const service = new ExperienceCopilotCompactionService(store, makeProviderProfiles(), execute);
+
+    // Start the manual compact; the executor is parked in-flight when the
+    // cancel lands.
+    const run = service.compact({ threadId: "thread_1", signal: controller.signal });
+    await until(() => calls.length === 1);
+    controller.abort();
+
+    const error = await run.then(
+      () => null,
+      (e) => e,
+    );
+    expect(error).not.toBeNull();
+    expect((error as Error).message).toBe("Operation was cancelled");
+    // Nothing was written: no digest message appended, no metrics update
+    // (the thread's `contextMetrics` is untouched).
+    expect(appended).toHaveLength(0);
+    expect(metricsCalls).toHaveLength(0);
+
+    // The lock was released: a following compact runs normally.
+    const result = await service.compact({ threadId: "thread_1" });
+    expect(result.digest.content).toBe("after-cancel");
+    expect(appended).toHaveLength(1);
+    expect(metricsCalls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it("a keyless provider profile compacts — no VT-side key preflight (owner ruling: internal features never gate provider profiles)", async () => {

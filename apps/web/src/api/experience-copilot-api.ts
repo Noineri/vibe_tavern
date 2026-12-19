@@ -243,15 +243,23 @@ export async function setExperienceCopilotContextLinks(
 /** Manually compact a thread (LLM summarize-and-replace). The digest message is
  *  appended at the end with its anchor in `toolCallId`; the caller refetches
  *  messages so the digest card appears at the boundary. Rejects with a 400 when
- *  there is nothing to compact, 409 when in-flight, 502 on provider error. */
+ *  there is nothing to compact, 409 when in-flight, 502 on provider error.
+ *  `signal` (the context meter's per-run cancel controller) rides the request
+ *  init — the route forwards it into the compaction executor, which throws
+ *  `cancelled()` on an aborted signal, so an aborted request leaves the thread
+ *  as it was (no digest, no metrics write). */
 export async function compactExperienceCopilot(
   threadId: string,
   body?: { providerProfileId?: string; model?: string },
+  signal?: AbortSignal,
 ): Promise<ExperienceCopilotCompactResult> {
-  const response = await client.api["experience-copilot"][":threadId"].compact.$post({
-    param: { threadId },
-    json: body ?? {},
-  });
+  const response = await client.api["experience-copilot"][":threadId"].compact.$post(
+    {
+      param: { threadId },
+      json: body ?? {},
+    },
+    { init: { signal } },
+  );
   return unwrapRpc(response);
 }
 

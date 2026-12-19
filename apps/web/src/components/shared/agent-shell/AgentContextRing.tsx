@@ -18,6 +18,9 @@ export interface AgentContextRingProps {
   /** True while a turn streams → the compact button is inert (no mid-stream compact). */
   isSending: boolean;
   onCompact: () => void;
+  /** Cancel the running manual compaction — forwarded to the meter body
+   *  (the footer button IS the cancel while `isCompacting`). */
+  onCancelCompact: () => void;
   onToggleAutoCompact: (enabled: boolean) => void;
   /** The host descriptor's `meterSegmentLabels` — forwarded to the meter body. */
   segmentLabels?: Record<string, AgentI18nKey>;
@@ -52,6 +55,7 @@ export function AgentContextRing({
   isCompacting,
   isSending,
   onCompact,
+  onCancelCompact,
   onToggleAutoCompact,
   segmentLabels,
   mobile = false,
@@ -88,6 +92,7 @@ export function AgentContextRing({
       isCompacting={isCompacting}
       isSending={isSending}
       onCompact={onCompact}
+      onCancelCompact={onCancelCompact}
       onToggleAutoCompact={onToggleAutoCompact}
     />
   );

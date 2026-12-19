@@ -45,6 +45,7 @@ function renderMeter(over: Partial<Parameters<typeof AgentContextMeter>[0]> = {}
     isCompacting: false,
     isSending: false,
     onCompact: mock(),
+    onCancelCompact: mock(),
     onToggleAutoCompact: mock(),
     ...over,
   };
@@ -115,21 +116,44 @@ describe("ExperienceContextMeter", () => {
     calm.unmount();
   });
 
-  it("disables the compact button while sending or already compacting", () => {
+  it("disables the compact button while a turn streams (no mid-stream compact)", () => {
     const sending = renderMeter({ isSending: true });
     expect((sending.getByTestId("copilot-context-compact-btn") as HTMLButtonElement).disabled).toBe(true);
     sending.unmount();
-
-    const compacting = renderMeter({ isCompacting: true });
-    expect((compacting.getByTestId("copilot-context-compact-btn") as HTMLButtonElement).disabled).toBe(true);
-    compacting.unmount();
   });
 
-  it("fires onCompact when the button is clicked", () => {
+  it("while compacting the SAME button becomes the cancel: enabled, cancel label, click routed to onCancelCompact", () => {
+    const onCancelCompact = mock();
+    const onCompact = mock();
+    const { getByTestId } = renderMeter({ isCompacting: true, onCompact, onCancelCompact });
+
+    const btn = getByTestId("copilot-context-compact-btn") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    // The label is the cancel text (exact — "compact" is a prefix of "compact_cancel").
+    expect(btn.querySelector("span")?.textContent).toBe("copilot_context_compact_cancel");
+    // NOT asserted: a rendered `animate-pulse` on the icon. The source keeps
+    // the pulse expression (`isCompacting && "animate-pulse"`), but the raw
+    // `stack` icon (icons.tsx) takes no props and drops `className`, so the
+    // pulse never reaches the DOM today — "keeps the pulse it has today" keeps
+    // that source expression unchanged without pinning the accident.
+
+    fireEvent.click(btn);
+    expect(onCancelCompact).toHaveBeenCalledTimes(1);
+    expect(onCompact).not.toHaveBeenCalled();
+  });
+
+  it("the cancel stays available while a turn streams (only STARTING a compact is gated)", () => {
+    const { getByTestId } = renderMeter({ isCompacting: true, isSending: true });
+    expect((getByTestId("copilot-context-compact-btn") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("fires onCompact when the button is clicked (the compact label, not the cancel)", () => {
     const onCompact = mock();
     const { getByTestId } = renderMeter({ onCompact });
 
-    fireEvent.click(getByTestId("copilot-context-compact-btn"));
+    const btn = getByTestId("copilot-context-compact-btn");
+    expect(btn.querySelector("span")?.textContent).toBe("copilot_context_compact");
+    fireEvent.click(btn);
     expect(onCompact).toHaveBeenCalledTimes(1);
   });
 

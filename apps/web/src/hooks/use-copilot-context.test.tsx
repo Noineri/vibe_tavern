@@ -1,8 +1,11 @@
 /**
  * useCopilotContext tests (CM-8) — pins the per-thread context state contract:
  * fetch on mount + thread switch (reset first), live `applyMetrics`, compact
- * flow (POST → metrics + onCompacted, error propagates, re-entrancy guard), and
- * the auto-compact toggle (optimistic PATCH, revert + rethrow on failure).
+ * flow (POST → metrics + onCompacted, error propagates, re-entrancy guard), the
+ * manual-compaction cancel (`cancelCompact` aborts the run's request, frees the
+ * state synchronously, resolves instead of rejecting, ignores the late settle,
+ * and restores the re-entrancy guard), and the auto-compact toggle (optimistic
+ * PATCH, revert + rethrow on failure).
  *
  * The API boundary is mocked at the FETCH level (the same `fetchRouter`
  * pattern as ExperienceCopilotShell.test.tsx), NOT via `mock.module`: module
@@ -47,6 +50,13 @@ const router = {
   contextFor: (_threadId: string): ContextState => ({ metrics: null, autoCompact: true }),
   compactError: null as { status: number; message: string } | null,
   patchError: null as { status: number; message: string } | null,
+  /** When N > 0, the Nth compact POST parks until its `init.signal` aborts,
+   *  then rejects with an AbortError — the way a real fetch rejects an aborted
+   *  request (the cancel path's stand-in for a slow model call). */
+  compactHangsOnCall: 0,
+  compactCalls: 0,
+  /** Total tokens the success compact response reports (distinguishes runs). */
+  compactTotal: 500,
 };
 
 function jsonResponse(value: unknown): Response {
@@ -79,8 +89,19 @@ const fetchRouter = mock(async (input: RequestInfo | URL, init?: RequestInit): P
   }
   if (method === "POST" && /\/api\/experience-copilot\/([^/]+)\/compact$/.test(path)) {
     if (router.compactError) return errorResponse(router.compactError);
+    router.compactCalls += 1;
+    if (router.compactCalls === router.compactHangsOnCall) {
+      // Park like a slow model, then reject the way real fetch rejects an
+      // aborted request — the signal rides `init` (hono → apiFetch → fetch).
+      const signal = init?.signal ?? null;
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
     const threadId = path.match(/\/api\/experience-copilot\/([^/]+)\/compact$/)?.[1] ?? "";
-    return jsonResponse({ digest: makeDigest(threadId), metrics: metrics(500) });
+    return jsonResponse({ digest: makeDigest(threadId), metrics: metrics(router.compactTotal) });
   }
   return errorResponse({ status: 404, message: `unrouted ${method} ${path}` });
 });
@@ -107,6 +128,9 @@ beforeEach(() => {
   router.contextFor = () => ({ metrics: null, autoCompact: true });
   router.compactError = null;
   router.patchError = null;
+  router.compactHangsOnCall = 0;
+  router.compactCalls = 0;
+  router.compactTotal = 500;
 });
 
 describe("useCopilotContext", () => {
@@ -205,6 +229,98 @@ describe("useCopilotContext", () => {
 
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe("Nothing to compact");
+    expect(result.current.isCompacting).toBe(false);
+  });
+
+  it("cancelCompact aborts the in-flight request and frees the state synchronously (no toast path)", async () => {
+    router.compactHangsOnCall = 1;
+    const onCompacted = mock();
+    const { result } = renderHook(() => useCopilotContext({ threadId: "t1", onCompacted }));
+    await waitFor(() => expect(apiCalls("GET", /\/context$/)).toHaveLength(1));
+
+    let compactPromise: Promise<void> | undefined;
+    act(() => {
+      compactPromise = result.current.compact();
+    });
+    await waitFor(() => expect(apiCalls("POST", /\/compact$/)).toHaveLength(1));
+    expect(result.current.isCompacting).toBe(true);
+
+    // Freed AT ONCE — not when the aborted request settles.
+    act(() => result.current.cancelCompact());
+    expect(result.current.isCompacting).toBe(false);
+
+    // A cancel is not a failure: the run RESOLVES (the caller's .catch toast
+    // in the pane never fires).
+    await act(async () => {
+      await compactPromise;
+    });
+
+    // The signal reached the request and is aborted (the server stops on it).
+    const posts = apiCalls("POST", /\/api\/experience-copilot\/t1\/compact$/);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]![1]?.signal?.aborted ?? false).toBe(true);
+    // The late settle changed nothing: no metrics, no onCompacted.
+    expect(result.current.metrics).toBeNull();
+    expect(onCompacted).not.toHaveBeenCalled();
+  });
+
+  it("a cancel restores the re-entrancy guard: the next compact starts normally and the stale run's late settle is ignored", async () => {
+    router.compactHangsOnCall = 1;
+    const onCompacted = mock();
+    const { result } = renderHook(() => useCopilotContext({ threadId: "t1", onCompacted }));
+    await waitFor(() => expect(apiCalls("GET", /\/context$/)).toHaveLength(1));
+
+    let first!: Promise<void>;
+    act(() => {
+      first = result.current.compact();
+    });
+    await waitFor(() => expect(apiCalls("POST", /\/compact$/)).toHaveLength(1));
+
+    act(() => result.current.cancelCompact());
+    expect(result.current.isCompacting).toBe(false);
+
+    // The double-click guard is restored: the second run starts right away.
+    router.compactTotal = 777;
+    let second!: Promise<void>;
+    act(() => {
+      second = result.current.compact();
+    });
+    expect(result.current.isCompacting).toBe(true);
+    await act(async () => {
+      await second;
+    });
+    const posts = apiCalls("POST", /\/compact$/);
+    expect(posts).toHaveLength(2);
+    // The new run carries its own (unaborted) signal.
+    expect(posts[1]![1]?.signal?.aborted ?? false).toBe(false);
+    expect(result.current.metrics).toEqual(metrics(777));
+    expect(onCompacted).toHaveBeenCalledTimes(1);
+
+    // The cancelled run's late settle (its request rejects aborted) is ignored:
+    // no metrics rewrite, no extra onCompacted, no state override.
+    await act(async () => {
+      await first;
+    });
+    expect(result.current.metrics).toEqual(metrics(777));
+    expect(onCompacted).toHaveBeenCalledTimes(1);
+    expect(result.current.isCompacting).toBe(false);
+  });
+
+  it("a compact that completed before the cancel keeps its result (the later cancel is a no-op)", async () => {
+    const onCompacted = mock();
+    const { result } = renderHook(() => useCopilotContext({ threadId: "t1", onCompacted }));
+    await waitFor(() => expect(apiCalls("GET", /\/context$/)).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.compact();
+    });
+    expect(result.current.metrics).toEqual(metrics(500));
+    expect(onCompacted).toHaveBeenCalledTimes(1);
+
+    // No run in flight — cancelling does nothing.
+    act(() => result.current.cancelCompact());
+    expect(result.current.metrics).toEqual(metrics(500));
+    expect(onCompacted).toHaveBeenCalledTimes(1);
     expect(result.current.isCompacting).toBe(false);
   });
 

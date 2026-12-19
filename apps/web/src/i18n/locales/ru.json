@@ -3453,6 +3453,7 @@
   "copilot_context_auto_aria": "Автоматически сжимать при 80% бюджета",
   "copilot_context_auto_toggle_error": "Не удалось обновить настройку автокомпакции.",
   "copilot_context_compact": "Сжать",
+  "copilot_context_compact_cancel": "Отмена",
   "copilot_context_compact_error": "Не удалось сжать контекст.",
   "copilot_context_digest_caption": "покрывает {n} сообщ.",
   "copilot_context_digest_title": "Контекст сжат",
