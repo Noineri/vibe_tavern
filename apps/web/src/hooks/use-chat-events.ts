@@ -95,6 +95,11 @@ export function useChatEvents(activeChatId: string | null): void {
           return;
         }
         if (!payload?.summaryId) return;
+        // A landed summary is a prompt input the warm action's authority reads (owner
+        // ruling 2026-12-18): refresh the shared chat quota model beside the events that
+        // already do, so the warm button shows its rotated action without the panel
+        // being reopened. No-op for every chat whose quota is not on screen.
+        void chatQuotaModel.invalidate(chatId);
         setReady(chatId, payload.summaryId, payload.label ?? "");
         publishChatSummaryEvent({ chatId, kind: "summary.generated", summaryId: payload.summaryId, label: payload.label ?? "", source: payload.source });
         if (payload.source === "manual" && useChatStore.getState().activeChatId === chatId && useModalStore.getState().isContextMemoryOpen) return;

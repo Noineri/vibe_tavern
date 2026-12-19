@@ -47,7 +47,7 @@ export interface WarmDeps {
   authority?(chatId: string): Promise<string | null>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
-  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "branchHasAttachments"> & { notify(chatId: string): void };
+  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "branchHasAttachments" | "historyStamp"> & { notify(chatId: string): void };
 }
 
 function rowEcho(row: Pick<OpenRouterRequest, "provider" | "serviceTier" | "endpointTag" | "pinMismatch">): Echo {

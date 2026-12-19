@@ -1698,3 +1698,243 @@ test.each(deliberateCases)("B1.12 a deliberate warm: $name", async ({ name, arra
     if (name === "text prefill") expect(h.warms[0]!.bytes).toContain(" Prefilled continuation");
   } finally { h.service.dispose(); }
 });
+
+// ─── B3 on the runtime path: what the action's freshness follows ────────────
+//
+// The authority hash covers only the prompt inputs the chat's own assembly reads
+// (owner ruling 2026-12-18): an unrelated preset or persona edit leaves the action
+// as it was, while a summary, a script or the chat's own preset rotating it is the
+// other half of the same ruling. A stale intent is answered 409 with nothing sent,
+// and a change landing during a parked preparation sends nothing stale.
+
+// B3.14 rewritten (research row B3.14; owner ruling 2026-12-18): an unrelated
+// preset — neither the chat's own nor the default fallback — and an unrelated
+// persona — not the selected one — added and then edited leave the SAME action
+// ready with the same action id, and that action still starts and dispatches.
+test("B3.14 an unrelated preset or persona edit leaves the same action ready and starting", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const first = await h.manualIntent();
+    const unrelatedPreset = await h.stores.presets.create({ name: "Unrelated preset" });
+    await h.stores.presets.update(unrelatedPreset.id, { systemPrompt: "Unrelated preset prompt" });
+    expect((await h.manualIntent()).actionId).toBe(first.actionId);
+    const unrelatedPersona = await h.stores.personas.create({ name: "Unrelated persona" });
+    await h.stores.personas.update(unrelatedPersona.id, { description: "Unrelated persona prompt" });
+    const third = await h.manualIntent();
+    expect(third.actionId).toBe(first.actionId);
+    // The untouched action still starts and dispatches exactly one warm.
+    h.onWarm(() => h.reply("warm-b314"));
+    expect((await h.postManual(third)).status).toBe(202);
+    await h.waitFor(async () => h.rows().length === 1 && h.rows()[0]?.cost !== null);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()[0]).toMatchObject({ purpose: "warm", chatId, branchId, cost: "0.0009", cacheReadTokens: 4500 });
+  } finally { h.service.dispose(); }
+});
+
+// B2.7/B3.6/B2.8 rewritten (research rows; owner ruling 2026-12-18): the inputs the
+// assembly reads but the old hash missed — a branch summary created, an enabled
+// prompt script created, the chat's own preset edited — each rotate the action, and
+// the stale intent is answered 409 with zero completion requests and no ledger row.
+test.each(["summary", "script", "chat preset"] as const)("B3.6 a $name change rotates the action and the stale intent is answered 409 with nothing sent", async (kind) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    if (kind === "chat preset") {
+      const own = await h.stores.presets.create({ name: "Chat preset" });
+      await h.stores.chats.setPromptPreset(chatId, own.id);
+    }
+    await h.seedSwipe();
+    const first = await h.manualIntent();
+    if (kind === "summary") await h.stores.chatSummaries.create({ chatId, branchId, content: "Summary of earlier turns", summarizedFrom: 0, summarizedTo: 0, includeInContext: true, excludeSummarized: true });
+    if (kind === "script") await h.stores.scripts.create({ name: "late", scriptKind: "prompt", scopeType: "global", enabled: true,
+      code: "context.chat.injectMessage('late script injection');" });
+    if (kind === "chat preset") {
+      const presetId = await h.stores.chats.getById(chatId).then((chat) => chat?.promptPresetId);
+      if (!presetId) throw new Error("Missing chat preset");
+      await h.stores.presets.update(presetId, { systemPrompt: "Edited chat preset" });
+    }
+    expect((await h.postManual(first)).status).toBe(409);
+    const fresh = await h.manualIntent();
+    expect(fresh.actionId).not.toBe(first.actionId);
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// B2/B3 (owner ruling 2026-12-18, "a change during a preparation sends no stale
+// request"): a change that lands while the preparation is parked at its
+// catalogue lookup — a summary created, a script created, an earlier message edited
+// — ends the request not sent: the post-lookup revalidation reads the moved binding,
+// so zero completion requests leave and the action reports not sent with a rotated id.
+test.each(["summary", "script", "earlier message"] as const)("B3.1 a $name change while the preparation is parked ends the request not sent", async (kind) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const first = await h.manualIntent();
+    await h.clock.jump(OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS + 1); // force a real lookup the gate can park
+    const gate = h.holdLookups();
+    expect((await h.postManual(first)).status).toBe(202);
+    await gate.waited; // parked at the catalogue lookup, before any dispatch
+    if (kind === "summary") await h.stores.chatSummaries.create({ chatId, branchId, content: "Summary of earlier turns", summarizedFrom: 0, summarizedTo: 0, includeInContext: true, excludeSummarized: true });
+    if (kind === "script") await h.stores.scripts.create({ name: "late", scriptKind: "prompt", scopeType: "global", enabled: true,
+      code: "context.chat.injectMessage('late script injection');" });
+    if (kind === "earlier message") {
+      const history = await h.stores.messages.getMessages(branchId);
+      const earlier = history.find((message) => message.id !== first.requestId);
+      if (!earlier) throw new Error("Expected an earlier message to edit");
+      await h.stores.messages.editMessage(earlier.id, "Edited while parked");
+    }
+    gate.open();
+    // The click must end and re-offer a fresh action. After a moved binding every
+    // quota read re-mints the entry, and the re-minted offer carries no lastResult —
+    // so the settled not-sent value itself is pinned at the unit level
+    // (openrouter-manual-actions.test.ts); here the runtime path pins what the
+    // acceptance cares about: the click ended, nothing left, the offer rotated.
+    await h.waitFor(async () => {
+      const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+      return quota.manualWarm?.status === "ready" && quota.manualWarm.intent.actionId !== first.actionId
+        && (quota.manualWarm.lastResult === undefined || quota.manualWarm.lastResult.outcome === "not-sent");
+    });
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+    await h.clock.jump(1_800_000); // nothing resubmitted afterwards
+    expect(h.warms).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// B2.4 freshness parity: two clicks with a lore change between them send two
+// different bodies, and each body equals the swipe's body of its own moment.
+test("B2.4 two clicks around a lore change send two different bodies, each equal to the swipe of its moment", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    const chat = await h.stores.chats.getById(chatId);
+    if (!chat) throw new Error("Missing fixture chat");
+    const book = await h.stores.lorebooks.createLorebook({ name: "Parity lore", scopeType: "entity" });
+    await h.stores.lorebooks.addLink(book.id, "character", chat.characterId);
+    await h.stores.lorebooks.createEntry(book.id, { title: "Lore", content: "first lore content", keys: ["Question"] });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    const target = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    // Click 1 under the first lore, then the swipe of that same moment.
+    const firstIntent = await h.manualIntent();
+    const firstPosted = Promise.withResolvers<void>();
+    const firstPending = Promise.withResolvers<Response>();
+    h.onWarm(() => { firstPosted.resolve(); return firstPending.promise; });
+    expect((await h.postManual(firstIntent)).status).toBe(202);
+    await firstPosted.promise;
+    const firstBytes = h.warms[0]?.bytes;
+    expect(firstBytes).toContain("first lore content");
+    firstPending.resolve(h.reply("warm-lore-1"));
+    await h.waitFor(async () => h.rows().length === 1 && h.rows()[0]?.cost !== null);
+    const swipeOne = await ordinarySwipeBody(h, target.id);
+    expect(JSON.parse(firstBytes!)).toMatchObject({ messages: swipeOne.messages });
+    // The lore change rotates the action; click 2 carries the changed body.
+    const entries = await h.stores.lorebooks.listAllActiveForChat(chat.characterId, null, chatId);
+    const entry = entries.flatMap((set) => set.entries)[0];
+    if (!entry) throw new Error("Missing fixture lore entry");
+    await h.stores.lorebooks.updateEntry(entry.id, { content: "CHANGED lore content" });
+    expect((await h.manualIntent()).actionId).not.toBe(firstIntent.actionId);
+    h.onWarm(() => h.reply("warm-lore-2"));
+    expect((await h.postManual(await h.manualIntent())).status).toBe(202);
+    await h.waitFor(async () => h.rows().length === 2 && h.rows()[1]?.cost !== null);
+    expect(h.warms).toHaveLength(2);
+    const secondBytes = h.warms[1]?.bytes;
+    expect(secondBytes).toContain("CHANGED lore content");
+    expect(secondBytes).not.toBe(firstBytes);
+    // The second body equals the swipe of the changed moment.
+    const swipeTwo = await ordinarySwipeBody(h, target.id);
+    expect(JSON.parse(secondBytes!)).toMatchObject({ messages: swipeTwo.messages });
+    expect(JSON.stringify(swipeTwo.messages)).not.toBe(JSON.stringify(swipeOne.messages));
+  } finally { h.service.dispose(); }
+});
+
+// B2.4–B2.7 pinned (research rows, accepted by the owner as they are; owner ruling
+// 2026-12-18): after a dispatched warm a change — a lore edit, a clock move, a
+// random macro, a new summary — brings no warning, no notification and no second
+// request through a long clock move. The next click re-prepares fresh; nothing does
+// it for the user and nothing corrects or re-offers the spent warm.
+test.each(["lore edit", "clock move", "random macro", "new summary"] as const)("B2.4-B2.7 after a dispatched warm a $name change brings no notification and no second request", async (kind) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  const originalRandom = Math.random;
+  try {
+    const chat = await h.stores.chats.getById(chatId);
+    if (!chat) throw new Error("Missing fixture chat");
+    await h.seedSwipe();
+    if (kind === "lore edit") {
+      const book = await h.stores.lorebooks.createLorebook({ name: "Parity lore", scopeType: "entity" });
+      await h.stores.lorebooks.addLink(book.id, "character", chat.characterId);
+      await h.stores.lorebooks.createEntry(book.id, { title: "Lore", content: "lore content", keys: ["Question"] });
+    }
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    expect((await h.postManual(first)).status).toBe(202);
+    await posted.promise;
+    parked.resolve(h.reply("warm-pinned"));
+    // The settlement emits two warm-purposed notifications (the receipt write, then
+    // the action state): waiting for the rotated lastResult the SECOND one sets
+    // guarantees both have fired before the counter below starts.
+    await h.waitFor(async () => {
+      const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+      return quota.manualWarm?.status === "ready" && !!quota.manualWarm.lastResult
+        && quota.manualWarm.intent.actionId !== first.actionId;
+    });
+    // Everything below runs after the settled warm: no quota notification may fire,
+    // no second request may leave, whatever changes and however long the clock moves.
+    let warmNotifications = 0;
+    const notifications = new AbortController();
+    h.events.on("chat.notification", (event) => {
+      if (event.kind === "openrouter.quota.updated" && event.purpose === "warm") warmNotifications++;
+    }, { signal: notifications.signal });
+    try {
+      if (kind === "random macro") Math.random = () => 0.9; // the drift a {{random}} macro would produce is accepted
+      if (kind === "lore edit") {
+        const entries = await h.stores.lorebooks.listAllActiveForChat(chat.characterId, null, chatId);
+        const entry = entries.flatMap((set) => set.entries)[0];
+        if (!entry) throw new Error("Missing fixture lore entry");
+        await h.stores.lorebooks.updateEntry(entry.id, { content: "CHANGED lore content" });
+      }
+      if (kind === "new summary") await h.stores.chatSummaries.create({ chatId, branchId, content: "Summary of earlier turns", summarizedFrom: 0, summarizedTo: 0, includeInContext: true, excludeSummarized: true });
+      await h.clock.jump(1_800_000);
+      expect(warmNotifications).toBe(0);
+      expect(h.warms).toHaveLength(1);
+      expect(h.rows()).toHaveLength(1);
+    } finally {
+      Math.random = originalRandom;
+      notifications.abort();
+    }
+  } finally {
+    Math.random = originalRandom;
+    h.service.dispose();
+  }
+});
+
+// C2.8 pinned on the runtime path (research row C2.8; owner ruling 2026-12-18):
+// switching automatic warming off during a parked preparation — and revoking the
+// profile's episodes — leaves the accepted manual warm running to its hit.
+test("C2.8 automatic warming switched off during a parked preparation leaves the manual warm running", async () => {
+  const h = await setup(routes[0], {}, true);
+  try {
+    await h.seedSwipe();
+    const first = await h.manualIntent();
+    await h.clock.jump(OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS + 1); // force a real lookup the gate can park
+    const gate = h.holdLookups();
+    expect((await h.postManual(first)).status).toBe(202);
+    await gate.waited; // parked at the catalogue lookup, before any dispatch
+    await h.edit({ warmingEnabled: false });
+    h.service.revoke(h.profile.id, routes[0].model);
+    gate.open();
+    await h.waitFor(async () => h.rows().length === 1 && h.rows()[0]?.cost !== null);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready" || !quota.manualWarm.lastResult) throw new Error("Expected the manual warm to settle ready");
+    expect(quota.manualWarm.lastResult).toEqual(hit);
+    // No automatic warm follows through a long clock move: warming is off.
+    await h.clock.jump(600_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});

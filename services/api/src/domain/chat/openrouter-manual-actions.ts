@@ -39,6 +39,11 @@ export interface OpenRouterManualActionsDeps {
    *  attachment anywhere on the branch withholds the action before the click —
    *  the warm could not reproduce it, and no upload runs. */
   branchHasAttachments(branchId: string): Promise<boolean>;
+  /** The branch's history stamp (branchHistoryStamp over its message rows): a change
+   *  to any earlier message, to any variant, to the branch or to the history's shape
+   *  moves the binding, so a mutation during a preparation ends the request not sent
+   *  and a readiness read after one re-mints the action (owner ruling 2026-12-18). */
+  historyStamp(branchId: string): Promise<string>;
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   /** Where one manual click's catalogue comes from: the local snapshot while valid, otherwise exactly one
@@ -58,6 +63,17 @@ type CancelAnswer = { actionId: string; outcome: "not-sent" | "cancelled" };
 type CancelStop = () => CancelAnswer | undefined;
 const sameIntent = (a: ManualReplayIntent, b: ManualReplayIntent) => a.actionId === b.actionId && a.requestId === b.requestId
   && a.branchId === b.branchId && a.profileId === b.profileId && a.model === b.model && a.route === b.route;
+
+/** The binding's stamp of the branch's history (owner ruling 2026-12-18): the id,
+ * position and update time of every message row on the branch. The store bumps a
+ * message row's `updatedAt` on every content, variant and attachment write to it
+ * (editMessage, addVariant, selectVariant, deleteVariant, updateMessageAttachments)
+ * and a write that adds or removes rows changes the id set — so this list moves on
+ * every history mutation, including the store-level paths that reach neither the
+ * adapter's invalidation nor the binding's other inputs. */
+export function branchHistoryStamp(messages: ReadonlyArray<Pick<Message, "id" | "position" | "updatedAt">>): string {
+  return createHash("sha256").update(JSON.stringify(messages.map(({ id, position, updatedAt }) => [id, position, updatedAt]))).digest("hex");
+}
 
 /** Process-local, single-use actions bound to the current assistant turn and prompt authority. */
 export class OpenRouterManualActions {
@@ -92,8 +108,8 @@ export class OpenRouterManualActions {
   }
 
   private async scope(chatId: string, branchId: string) {
-    const [current, authority, message, attachments] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
-      this.deps.lastMessage(branchId), this.deps.branchHasAttachments(branchId)]);
+    const [current, authority, message, attachments, history] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
+      this.deps.lastMessage(branchId), this.deps.branchHasAttachments(branchId), this.deps.historyStamp(branchId)]);
     const profile = current?.profile;
     const model = profile?.defaultModel;
     const route = model && profile?.openRouterModelPreferences?.[model]?.routeTag;
@@ -105,7 +121,7 @@ export class OpenRouterManualActions {
     const { apiKey: _apiKey, updatedAt: _updatedAt, openRouterModelPreferences: preferences, ...settings } = profile;
     const preference = preferences?.[model];
     const manualPreference = preference && Object.fromEntries(Object.entries(preference).filter(([key]) => !key.startsWith("warming")));
-    const binding = createHash("sha256").update(JSON.stringify([branchId, message, variant?.id, authority, settings, manualPreference])).digest("hex");
+    const binding = createHash("sha256").update(JSON.stringify([branchId, message, variant?.id, authority, settings, manualPreference, history])).digest("hex");
     return { current, message, binding, model, route, revision };
   }
 

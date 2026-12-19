@@ -3,7 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, type OpenRouterRequest } from "@vibe-tavern/db";
-import { OpenRouterManualActions, type OpenRouterManualActionsDeps } from "../src/domain/chat/openrouter-manual-actions.js";
+import { branchHistoryStamp, OpenRouterManualActions, type OpenRouterManualActionsDeps } from "../src/domain/chat/openrouter-manual-actions.js";
 import { OPENROUTER_ENDPOINTS_REFRESH } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
@@ -39,6 +39,9 @@ async function setup() {
     resolveFetch: async () => undefined, catalogue: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), changed: () => {},
     branchHasAttachments: async () => false,
+    // Fixed stamp: the tests below pin the authority/profile/message inputs; the stamp tests override
+    // this with the real store derivation to pin the history input alone.
+    historyStamp: async () => "fixture-stamp",
     dispatch: async () => ({ outcome: "hit", row: { cost: "0.001", cacheReadTokens: 42 } as OpenRouterRequest }),
   };
   return { chatId, branchId, deps, stores, profile, runtime, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
@@ -369,5 +372,60 @@ test("bounded action storage evicts idle entries, never a pending entry", async 
   expect((await actions.getManualReplay("chat-1", "chat-1"))?.intent.actionId).not.toBe(idle?.intent.actionId);
   actions.cancel("chat-0");
   expect((await started.done).outcome).toBe("not-sent");
+  actions.dispose();
+});
+
+// The binding's history stamp (owner ruling 2026-12-18): a store-level write to an
+// EARLIER message — the path the adapter's invalidation never sees — re-mints the
+// action, while an unrelated preset or persona edit through the real authority
+// leaves the same action standing.
+test("an earlier-message edit re-mints through the history stamp; an unrelated preset edit does not", async () => {
+  const h = await setup();
+  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getMessages(branchId));
+  h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const history = await h.stores.messages.getMessages(h.branchId);
+  const greeting = history.find((message) => message.id !== offer.intent.requestId && message.role !== "user");
+  const earlier = greeting ?? history[0];
+  if (!earlier || earlier.id === offer.intent.requestId) throw new Error("Expected an earlier message to edit");
+  await h.stores.messages.editMessage(earlier.id, "Edited earlier message");
+  expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
+  const reminted = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!reminted) throw new Error("Expected the re-minted action");
+  expect(reminted.intent.actionId).not.toBe(offer.intent.actionId);
+  // An unrelated preset create + edit touches no input the chat's assembly reads.
+  const unrelated = await h.stores.presets.create({ name: "Unrelated preset" });
+  await h.stores.presets.update(unrelated.id, { systemPrompt: "Unrelated preset prompt" });
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).toBe(reminted.intent.actionId);
+  actions.dispose();
+});
+
+// A mutation that lands while a preparation is parked at its catalogue lookup ends
+// the request not sent: the post-lookup revalidation reads the moved binding and
+// dispatches nothing (owner ruling 2026-12-18).
+test("an earlier-message edit while the preparation is parked ends the request not sent", async () => {
+  const h = await setup();
+  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getMessages(branchId));
+  let dispatches = 0;
+  h.deps.dispatch = async () => { dispatches++; return undefined; };
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const catalogue = h.deps.catalogue;
+  h.deps.catalogue = async (...args) => { entered.resolve(); await gate.promise; return catalogue(...args); };
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  await entered.promise; // the preparation is parked at its catalogue lookup
+  const history = await h.stores.messages.getMessages(h.branchId);
+  const earlier = history.find((message) => message.id !== offer.intent.requestId);
+  if (!earlier) throw new Error("Expected an earlier message to edit");
+  await h.stores.messages.editMessage(earlier.id, "Edited while parked");
+  gate.resolve();
+  expect(await started.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+  expect(dispatches).toBe(0);
   actions.dispose();
 });

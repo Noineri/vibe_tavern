@@ -4,7 +4,7 @@ import { refreshOpenRouterEndpoints, resolveManualWarmCatalogue } from "../provi
 import type { OpenRouterEndpointsMirror } from "../providers/openrouter-endpoints-mirror.js";
 import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
 import { OpenRouterCacheWarmService, type WarmDeps } from "./openrouter-cache-warm-service.js";
-import type { OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
+import { branchHistoryStamp, type OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
 import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
 
@@ -12,7 +12,7 @@ import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js"
  * transport. Extracted from the service module when the file hit the 800-line ratchet — this is the
  * composition root alone; the class owns the lanes. */
 export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
-  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks" | "messages">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
+  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks" | "messages" | "chatSummaries" | "scripts">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
   options: { clock?: WarmDeps["clock"]; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"];
     /** Validity of the local route catalogue for a manual warm; required — no hidden default that could differ from the application. */
     manualCatalogueValidMs: number } ) {
@@ -23,7 +23,8 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
       { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),
     manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
       selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId),
-      branchHasAttachments: (branchId) => stores.messages.branchHasAttachments(branchId), notify: (chatId) => {
+      branchHasAttachments: (branchId) => stores.messages.branchHasAttachments(branchId),
+      historyStamp: (branchId) => stores.messages.getMessages(branchId).then(branchHistoryStamp), notify: (chatId) => {
         void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
           if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
         }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));

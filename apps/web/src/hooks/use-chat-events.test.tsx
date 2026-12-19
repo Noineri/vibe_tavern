@@ -102,6 +102,37 @@ it("ready refreshes queue state missed during reconnect and ignores callbacks fr
 	unmount();
 });
 
+// A landed summary is a prompt input the warm action's authority reads (owner ruling
+// 2026-12-18): the generated-summary event must refresh the shared chat quota model
+// beside the events that already do, so the warm button shows its rotated action
+// without the panel being reopened.
+it("a generated summary refreshes the chat quota model for its chat", async () => {
+	const { chatQuotaModel } = await import("./chat-quota-model.js");
+	const invalidate = spyOn(chatQuotaModel, "invalidate");
+	try {
+		renderHook(() => useChatEvents("chat-1"));
+		const source = MockEventSource.instances[0]!;
+		expect(invalidate).not.toHaveBeenCalled();
+		await act(async () => { source.emit("summary.generated", { summaryId: "summary-1", label: "One" }); });
+		expect(invalidate).toHaveBeenCalledWith("chat-1");
+	} finally {
+		invalidate.mockRestore();
+	}
+});
+
+it("a failed summary does not refresh the chat quota model", async () => {
+	const { chatQuotaModel } = await import("./chat-quota-model.js");
+	const invalidate = spyOn(chatQuotaModel, "invalidate");
+	try {
+		renderHook(() => useChatEvents("chat-1"));
+		const source = MockEventSource.instances[0]!;
+		await act(async () => { source.emit("summary.failed", { source: "manual" }); });
+		expect(invalidate).not.toHaveBeenCalled();
+	} finally {
+		invalidate.mockRestore();
+	}
+});
+
 describe("useChatEvents — SPC-7b", () => {
 	it("opens an EventSource for the active chat and closes it on unmount", () => {
 		const { unmount } = renderHook(({ id }) => useChatEvents(id), {
