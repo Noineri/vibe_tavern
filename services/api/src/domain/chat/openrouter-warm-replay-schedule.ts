@@ -85,7 +85,10 @@ function replayClassifier(shape: (value: unknown) => boolean, inputTokensUpperBo
 }
 
 export function classifyReplay(decision: ApprovedReplay, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
-  return replayClassifier((value) => boundedWarmCompletion(value, decision.outputTokensUpperBound, true), decision.inputTokensUpperBound, pin);
+  // A locally estimated input bound is never grounds to reject the provider's reliable statistics
+  // (owner ruling 2026-12-18): only a reported bound may reject a receipt that exceeds it.
+  const inputBound = decision.inputTokensEstimated ? null : decision.inputTokensUpperBound;
+  return replayClassifier((value) => boundedWarmCompletion(value, decision.outputTokensUpperBound, true), inputBound, pin);
 }
 
 /** The manual lane classifies on the answer's shape and the reported counts only (owner ruling

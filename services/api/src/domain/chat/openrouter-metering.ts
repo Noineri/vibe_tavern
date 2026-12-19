@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { OpenRouterDispatch, OpenRouterRequestStore } from "@vibe-tavern/db";
+import type { OpenRouterDispatch, OpenRouterRequest, OpenRouterRequestStore } from "@vibe-tavern/db";
 import { log, type ChatBranchId, type ChatId, type EventBus } from "@vibe-tavern/domain";
 import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterReceiptSink, ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 
@@ -41,6 +41,17 @@ export class OpenRouterMetering {
   }
 
   cacheReceipts(chatId: string) { return this.requests.listByChat(chatId); }
+
+  /** Warm rows of the given credential revisions across every chat — the key-pooled view the
+   * automatic warming limits read (owner ruling 2026-12-18). */
+  warmCharges(keyRevisions: readonly string[]): OpenRouterRequest[] {
+    return this.requests.listWarmCharges(keyRevisions);
+  }
+
+  /** One ledger row by id — the actual input tokens of a previous dispatch are read back from it. */
+  receipt(requestId: string): OpenRouterRequest | null {
+    return this.requests.get(requestId);
+  }
 
   /** A request belongs to a profile credential and purpose, never to a generated message. */
   dispatch(attempt: MeteredDispatch): OpenRouterReceiptSink {

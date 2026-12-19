@@ -78,7 +78,9 @@ function withoutWireKeys(settings: Readonly<Record<string, unknown>>): Record<st
   return Object.fromEntries(Object.entries(settings).filter(([key]) => !WIRE_SETTINGS_KEYS.has(key)));
 }
 
-function sameSettingsEntries(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+/** Equality of two settings records: same keys, same values — the entry-level half of
+ * openRouterWarmPromptBodyEquals, shared with the previous-identical-body token source. */
+export function sameSettingsEntries(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
   const keysA = Object.keys(a).sort();
   const keysB = Object.keys(b).sort();
   return keysA.length === keysB.length && keysA.every((key, index) => key === keysB[index] && JSON.stringify(a[key]) === JSON.stringify(b[key]));
@@ -108,11 +110,18 @@ export interface ReplayEpisode extends WarmEpisode<OpenRouterPreparedReplay> {
 }
 export type ActiveEpisode = Episode | ReplayEpisode;
 export type ManualDispatch = Pick<ReplayEpisode, "chatId" | "branchId" | "capture" | "attempts" | "controller"> & { lane: "manual"; foreground: Pick<OpenRouterRequest, "providerProfileId" | "keyRevision"> };
+/** The model a dispatch sends: the sliding lane reads the cache receipt's model, a replay or
+ * manual dispatch the capture's candidate model. */
+export const episodeModel = (episode: ActiveEpisode | ManualDispatch): string | null =>
+  episode.lane === "sliding" ? episode.foreground.cacheModel : episode.capture.candidate.model;
 export interface Flight {
   lane: "sliding" | "replay" | "manual";
   profileId: string;
   keyRevision: string;
   reservation: string | null;
+  /** The dispatch's ledger row id, set once the metered request began: while the flight is
+   * unsettled its row is not a settled charge and must not enter the key's settled spend. */
+  requestId: string;
   wait: Promise<void>;
   deadline: number;
 }

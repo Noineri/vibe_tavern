@@ -18,7 +18,11 @@ export interface OpenRouterWarmAllowance {
   /** Confirmed warm charges for this episode. Null if unresolved without a reservation. */
   settledWarmChargesUsd: string | null;
   outstandingReservationsUsd: string | null;
-  /** Current key revision only. Unknown is not a zero cap. */
+  /** The settled warm charges of the key the reading does not yet reflect, pooled across every
+   * chat and profile sharing the credential (owner ruling 2026-12-18). Null when one of them has
+   * no cost — unknown spend is not counted as zero. Absent with no key budget at all. */
+  settledKeySpendUsd?: string | null;
+  /** The freshest reading of the key among the profiles sharing it. Unknown is not a zero cap. */
   keySpendLimit: OpenRouterKeySpendLimit | null;
 }
 
@@ -57,12 +61,19 @@ export function matchesPaidWarmEcho(echo: OpenRouterWarmRouteEcho | null, route:
 }
 
 export function warmReservationDenial(allowance: OpenRouterWarmAllowance, capUsd: string | null, reservationUsd: string): "unknown-spend" | "spend-limit" | "key-limit" | null {
-  const { settledWarmChargesUsd, outstandingReservationsUsd, keySpendLimit } = allowance;
+  const { settledWarmChargesUsd, outstandingReservationsUsd, settledKeySpendUsd, keySpendLimit } = allowance;
   if (!isOpenRouterMoney(settledWarmChargesUsd) || !isOpenRouterMoney(outstandingReservationsUsd)) return "unknown-spend";
   const unsettledUsd = sumOpenRouterMoney([outstandingReservationsUsd, reservationUsd]);
   if (capUsd !== null && compareOpenRouterMoney(sumOpenRouterMoney([settledWarmChargesUsd, unsettledUsd]), capUsd) > 0) return "spend-limit";
-  if (keySpendLimit?.state === OPENROUTER_KEY_LIMIT_STATE.limited && (!isPositiveOpenRouterDecimal(keySpendLimit.remainingUsd)
-    || compareOpenRouterMoney(unsettledUsd, keySpendLimit.remainingUsd) > 0)) return "key-limit";
+  // The key check counts the key's own settled spend between readings (owner ruling 2026-12-18):
+  // a settled charge with no cost makes the sum unknown, and an unknown sum refuses the automatic
+  // request — unknown spend is never counted as zero. With no reading of the key at all the key
+  // check stays silent (the absent-balance ruling was given for the manual request; A1.5).
+  if (keySpendLimit?.state === OPENROUTER_KEY_LIMIT_STATE.limited) {
+    if (!isOpenRouterMoney(settledKeySpendUsd)) return "unknown-spend";
+    if (!isPositiveOpenRouterDecimal(keySpendLimit.remainingUsd)
+      || compareOpenRouterMoney(sumOpenRouterMoney([settledKeySpendUsd ?? "0", unsettledUsd]), keySpendLimit.remainingUsd) > 0) return "key-limit";
+  }
   return null;
 }
 
@@ -76,10 +87,18 @@ export interface OpenRouterReplayAdmissionInput {
     | "generationId" | "purpose" | "cost" | "inputTokens">;
   route: { refresh: OpenRouterRoutingInput["refresh"]; pricesFreshSince: number };
   allowance: OpenRouterWarmAllowance & { attemptsUsed: number; requestTimeUpperBoundMs: number };
+  /** The resolved fallback for the input-token number (owner ruling 2026-12-18): the actual input
+   * tokens of the previous identical prepared body, or the server tokenizer pre-estimate with the
+   * context budget's margin. Consulted only when the foreground receipt reports no number; a
+   * local estimate never overrides a reported one. */
+  inputTokensFallback?: { tokens: number; estimated: boolean } | null;
 }
 
 export type OpenRouterReplayDecision =
-  | { admissible: true; reservationUsd: string; wire: OpenRouterPinWire; inputTokensUpperBound: number; outputTokensUpperBound: number }
+  | { admissible: true; reservationUsd: string; wire: OpenRouterPinWire; inputTokensUpperBound: number; outputTokensUpperBound: number;
+      /** True when the input bound is the local pre-estimate: the classification must then never
+       * reject the provider's reported counts for exceeding it (owner ruling 2026-12-18). */
+      inputTokensEstimated: boolean }
   | { admissible: false; reason: "invalid-preference" | "unverified-route" | "unsupported-cache-policy" | "unmatched-replay" | "unsupported-body"
     | "unbounded-input" | "time-limit" | "attempt-limit" | "unknown-price" | "unknown-spend" | "spend-limit" | "key-limit" };
 
@@ -167,7 +186,7 @@ function replayReservation(endpoint: OpenRouterEndpoint, inputTokens: number, ou
 
 /** Observational replay admission is about authority and budget, not proof of an existing cache entry. */
 export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, origin: "auto" | "manual" = "auto"): OpenRouterReplayDecision {
-  const { now, binding, capture, captureRequestId, foreground, route, allowance } = input;
+  const { now, binding, capture, captureRequestId, foreground, route, allowance, inputTokensFallback } = input;
   const preference = binding.preference;
   const limits = origin === "auto" ? resolveOpenRouterWarmingLimits(preference) : undefined;
   if (!preference?.routeTag || (origin === "auto" && (preference.warmingEnabled !== true || !limits))) return deny("invalid-preference");
@@ -183,8 +202,17 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, or
   if (!deriveOpenRouterCachePolicy({ model: binding.model, endpoint, transport: COAUTHOR_TRANSPORT.chatCompletions }).replayReadBenefit) return deny("unsupported-cache-policy");
   const outputTokensUpperBound = estimateOutputBound(capture.settings);
   if (!endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return deny("unsupported-body");
-  const inputTokens = foreground.inputTokens;
-  if (!isWarmCount(inputTokens) || inputTokens === 0) return deny("unbounded-input");
+  // The input-token number in the owner's order (owner ruling 2026-12-18): the foreground receipt's
+  // own statistics first; when they are missing, the resolved fallback (the previous identical
+  // prepared body's reported count, then the tokenizer pre-estimate with the context margin).
+  const reportedInputTokens = foreground.inputTokens;
+  const inputBound = isWarmCount(reportedInputTokens) && reportedInputTokens > 0
+    ? { tokens: reportedInputTokens, estimated: false }
+    : inputTokensFallback && isWarmCount(inputTokensFallback.tokens) && inputTokensFallback.tokens > 0
+      ? inputTokensFallback
+      : null;
+  if (!inputBound) return deny("unbounded-input");
+  const inputTokens = inputBound.tokens;
   if (!isWarmCount(allowance.requestTimeUpperBoundMs) || allowance.requestTimeUpperBoundMs === 0
     || (limits && !warmFitsTime(now, allowance.foregroundCompletedAt, limits.minutes, allowance.requestTimeUpperBoundMs))) return deny("time-limit");
   if (limits && (!isWarmCount(allowance.attemptsUsed) || (limits.caps.attempts !== null && allowance.attemptsUsed >= limits.caps.attempts))) return deny("attempt-limit");
@@ -192,5 +220,5 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, or
   const reservationUsd = replayReservation(endpoint, inputTokens, outputTokensUpperBound);
   if (reservationUsd === null) return deny("unknown-price");
   const denial = warmReservationDenial(allowance, limits?.caps.usd ?? null, reservationUsd);
-  return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound: inputTokens, outputTokensUpperBound };
+  return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound: inputTokens, outputTokensUpperBound, inputTokensEstimated: inputBound.estimated };
 }

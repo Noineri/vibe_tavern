@@ -6,13 +6,14 @@ import { resolveProviderFetchForProfile } from "../providers/provider-fetch-fact
 import { OpenRouterCacheWarmService, type WarmDeps } from "./openrouter-cache-warm-service.js";
 import { branchHistoryStamp, type OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
+import { readOpenRouterSharedKeyBudget, type OpenRouterKeyReading } from "./openrouter-key-budget.js";
 import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
 
 /** Production admission uses observed receipt facts; absent or contradictory proof never opens a paid
  * transport. Extracted from the service module when the file hit the 800-line ratchet — this is the
  * composition root alone; the class owns the lanes. */
 export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
-  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks" | "messages" | "chatSummaries" | "scripts">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
+  stores: Pick<StoreContainer, "chats" | "quota" | "providers" | "characters" | "presets" | "personas" | "lorebooks" | "messages" | "chatSummaries" | "scripts">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
   options: { clock?: WarmDeps["clock"]; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"];
     /** Validity of the local route catalogue for a manual warm; required — no hidden default that could differ from the application. */
     manualCatalogueValidMs: number } ) {
@@ -47,7 +48,20 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
       const snapshot = stored?.snapshot;
       const keySpendLimit = "keyRevision" in profile && stored?.transitionState?.keyRevision === profile.keyRevision
         && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" ? snapshot.openRouterKey?.spendLimit ?? null : null;
-      return { profile, keySpendLimit };
+      // The shared key budget (owner ruling 2026-12-18): one credential, one budget — the freshest
+      // reading among the profiles sharing the key material, and the key's own settled warm spend
+      // since that reading. The profile-scoped keySpendLimit above keeps serving the legacy lane.
+      const keyBudget = await readOpenRouterSharedKeyBudget({
+        listProfiles: async () => (await stores.providers.listAll()).map((row) => ({ id: row.id, apiKey: row.apiKey ?? null, keyRevision: row.keyRevision ?? "rev_legacy" })),
+        readKeyReading: async (row) => {
+          const rowStored = await stores.quota.getSnapshot(row.id);
+          const rowSnapshot = rowStored?.snapshot;
+          return rowStored?.transitionState?.keyRevision === row.keyRevision && rowSnapshot?.kind === "windowed" && rowSnapshot.capabilityId === "openrouter" && rowSnapshot.openRouterKey
+            ? { observedAtMs: Date.parse(rowSnapshot.observedAt), spendLimit: rowSnapshot.openRouterKey.spendLimit } satisfies OpenRouterKeyReading : null;
+        },
+        warmCharges: async (keyRevisions) => meter.warmCharges(keyRevisions),
+      }, { apiKey: profile.apiKey ?? null });
+      return { profile, keySpendLimit, keyBudget };
     },
   });
 }

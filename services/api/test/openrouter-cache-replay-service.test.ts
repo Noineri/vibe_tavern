@@ -13,6 +13,7 @@ import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { branchHistoryStamp } from "../src/domain/chat/openrouter-manual-actions.js";
 import { manualReplayIntent, OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
+import { readOpenRouterSharedKeyBudget } from "../src/domain/chat/openrouter-key-budget.js";
 import { snapshotOpenRouterWarmAuthority } from "../src/domain/chat/openrouter-warm-authority.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OPENROUTER_ENDPOINTS_REFRESH, OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
@@ -124,7 +125,14 @@ class ReplayClock {
  * moves on. A foreground completion's continuation only settles a few awaits after `send`. */
 const drain = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-async function setup(route: typeof routes[number] | typeof neon = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false) {
+/** Extra fixture scope: a second profile bound to the SAME apiKey string (one key, one budget),
+ * and a second chat whose foreground can run while the first chat's flight is parked (A1.8). */
+interface SetupExtra {
+  secondProfile?: boolean;
+  secondChat?: boolean;
+}
+
+async function setup(route: typeof routes[number] | typeof neon = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false, extra: SetupExtra = {}) {
   const { model, tag, provider, tier } = route;
   const root = await mkdtemp(join(tmpdir(), "vt-replay-service-"));
   const stores = await createStoreContainer(":memory:", root);
@@ -135,9 +143,26 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   stores.db.insert(chatBranches).values({ id: branchId, chatId, label: "Branch", createdAt: timestamp }).run();
   const create = { routeTag: tag, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null }, ...options };
   const profile = await stores.providers.create({ name: "Cache", providerPreset: "openrouter", endpoint: api, apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: create } });
-  if (freshManual) await stores.providers.saveCachedModels(profile.id, [{ modelSlug: model, modelName: "Fixture", capabilities: { vision: false } }]);
+  if (freshManual || extra.secondProfile) await stores.providers.saveCachedModels(profile.id, [{ modelSlug: model, modelName: "Fixture", capabilities: { vision: false } }]);
   const keyRevision = profile.keyRevision;
   if (!keyRevision) throw new Error("Missing fixture credential revision");
+  // The active profile is a fixture seam (A1.8): the same key string under another profile id must
+  // reach the same pooled budget, so the click's scope can flip between the two profiles.
+  let activeProfileId = profile.id;
+  let profileB: Awaited<ReturnType<typeof stores.providers.create>> | undefined;
+  let keyRevisionB: string | undefined;
+  if (extra.secondProfile) {
+    profileB = await stores.providers.create({ name: "Cache B", providerPreset: "openrouter", endpoint: api, apiKey: "fixture", defaultModel: model, proxyMode: "direct", openRouterModelPreferences: { [model]: create } });
+    await stores.providers.saveCachedModels(profileB.id, [{ modelSlug: model, modelName: "Fixture", capabilities: { vision: false } }]);
+    keyRevisionB = profileB.keyRevision;
+    if (!keyRevisionB) throw new Error("Missing fixture credential revision for the second profile");
+  }
+  if (extra.secondChat) {
+    stores.db.insert(chats).values({ id: "chat-b", characterId: "character", activeBranchId: "branch-b", title: "chat-b", createdAt: timestamp, updatedAt: timestamp }).run();
+    stores.db.insert(chatBranches).values({ id: "branch-b", chatId: "chat-b", label: "Branch B", createdAt: timestamp }).run();
+    await stores.messages.addMessage({ chatId: "chat-b", branchId: "branch-b", role: "user", authorType: "user", content: "Question B" });
+    await stores.messages.addMessage({ chatId: "chat-b", branchId: "branch-b", role: "assistant", authorType: "character", content: "Selected answer B" });
+  }
   let settings = create;
   const edit = async (patch: Partial<OpenRouterModelPreference>) => {
     settings = { ...settings, ...patch };
@@ -156,6 +181,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   }
   let onWarm = (): Response | Promise<Response> => reply(`warm-${warms.length}`);
   let foregroundCount = 0;
+  let onForeground = (): Response => reply(`foreground-${++foregroundCount}`, 0, "0.01");
   let completionsPosts = 0;
   // Every keyless catalogue lookup through the transport, with its clock offset and Authorization header.
   const lookups: { at: number; authorization: string | null }[] = [];
@@ -189,7 +215,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     completionsPosts++;
     const bytes = String(init?.body);
     const body = JSON.parse(bytes);
-    if (body.max_tokens !== 1) return reply(`foreground-${++foregroundCount}`, 0, "0.01");
+    if (body.max_tokens !== 1) return onForeground();
     warms.push({ body, bytes, signal: init?.signal, at: clock.now() - origin });
     return onWarm();
   });
@@ -206,34 +232,40 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     fetchGate = gate.promise;
     return { waited: arrived.promise, open: () => { fetchGate = undefined; gate.resolve(); } };
   };
-  const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock,
+  const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(activeProfileId), { clock,
     resolveFetch: async () => {
       if (fetchGate) { const proceed = fetchArrived!; fetchArrived = undefined; proceed(); await fetchGate; }
       return transport;
     },
     chatRuntime: runtime?.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   service.bindForegroundRuns(registry);
-  const lease = (id = "tab", visible = true) => service.setVisible(chatId, branchId, id, visible);
-  const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
-    await service.waitForWarm(chatId);
-    await service.prepareForegroundAuthority(chatId, branchId);
+  const leaseOn = (scope: { chatId: string; branchId: string }, id = "tab", visible = true) => service.setVisible(scope.chatId, scope.branchId, id, visible);
+  const lease = (id = "tab", visible = true) => leaseOn({ chatId, branchId }, id, visible);
+  const runForeground = (scope: { chatId: string; branchId: string }, run: () => void | Promise<void>) => registry.start(`chat:${scope.chatId}`, { kind: "chat", chatId: scope.chatId, mode: "rp" }, async function* () {
+    await service.waitForWarm(scope.chatId);
+    await service.prepareForegroundAuthority(scope.chatId, scope.branchId);
     await run();
   }, { kind: "rp", title: "Fixture" }).done;
-  const send = async (finishAt = 0, body: unknown = { model, messages, reasoning, max_tokens: 80 }) => foreground(async () => {
-    const current = await stores.providers.getById(profile.id);
+  const foreground = (run: () => void | Promise<void>) => runForeground({ chatId, branchId }, run);
+  /** A foreground generation in an explicit scope under an explicit profile credential: the replay
+   * capture binds providerProfileId/keyRevision from here, so chat B's episode carries profile B. */
+  const sendOn = async (scope: { chatId: string; branchId: string }, profileId: string, revision: string, finishAt = 0, body: unknown = { model, messages, reasoning, max_tokens: 80 }) => runForeground(scope, async () => {
+    const current = await stores.providers.getById(profileId);
     if (!current) throw new Error("Missing profile");
     const prepared = await prepareOpenRouterRpFetch({ profile: current, model, rpRouting: true,
       prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: ["lore"], scriptInjections: [], retrievedMemories: [], finalPayload: {} },
-      openRouterDispatch: (attempt) => meter.dispatch({ ...attempt, chatId, branchId, providerProfileId: profile.id, keyRevision, model, purpose: "chat" }),
+      openRouterDispatch: (attempt) => meter.dispatch({ ...attempt, chatId: scope.chatId, branchId: scope.branchId, providerProfileId: profileId, keyRevision: revision, model, purpose: "chat" }),
     }, transport);
     await (await prepared.fetch!(`${api}/chat/completions`, { method: "POST", body: JSON.stringify(body) })).text();
     if (finishAt) await clock.jump(finishAt);
   });
-  const visibleThrough = async (from: number, to: number) => {
-    for (let at = from + 20_000; at < to; at += 20_000) { await clock.jump(at); lease(); }
+  const send = async (finishAt = 0, body: unknown = { model, messages, reasoning, max_tokens: 80 }) => sendOn({ chatId, branchId }, activeProfileId, keyRevision, finishAt, body);
+  const visibleThroughOn = async (scope: { chatId: string; branchId: string }, from: number, to: number) => {
+    for (let at = from + 20_000; at < to; at += 20_000) { await clock.jump(at); leaseOn(scope); }
     await clock.jump(to);
-    lease();
+    leaseOn(scope);
   };
+  const visibleThrough = async (from: number, to: number) => visibleThroughOn({ chatId, branchId }, from, to);
   const intentFor = async (id: string, branch: string) => {
     const capture = await service.getManualReplay(id, branch);
     if (!capture) throw new Error(`Missing local manual replay capture for ${id}`);
@@ -258,8 +290,25 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     check();
     return done.promise.finally(() => ac.abort());
   };
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores, runtime,
+  const seedKeyLimitFor = async (profileId: string, revision: string, remainingUsd: string, observedAt = new Date(clock.now()).toISOString()) => {
+    await stores.quota.upsertSnapshot(profileId, {
+      snapshot: {
+        kind: PROVIDER_QUOTA_KIND.windowed,
+        providerProfileId: profileId,
+        capabilityId: "openrouter",
+        capabilityVersion: 2,
+        observedAt,
+        windows: [],
+        openRouterKey: { spendLimit: { state: OPENROUTER_KEY_LIMIT_STATE.limited, remainingUsd, limitUsd: "1", reset: null } },
+      },
+      transitionState: { capabilityId: "openrouter", capabilityVersion: 2, keyRevision: revision, thresholdPercent: 20, lowQuotaEnabled: false, observedAt, windows: {} },
+      lastError: null,
+    });
+  };
+  return { clock, lease, leaseOn, send, sendOn, runForeground, service, edit, profile, profileB, keyRevisionB, setActive: (id: string) => { activeProfileId = id; },
+    warms, visibleThrough, visibleThroughOn, foreground, reply, manualIntent, intentFor, events, stores, runtime,
     lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, holdFetch, waitFor, completionsPosts: () => completionsPosts,
+    onForeground: (fn: typeof onForeground) => { onForeground = fn; },
     quotaFor: (branch: string) => app.request(`/api/chats/${chatId}/quota?branchId=${branch}`),
     quotaForChat: (id: string, branch: string) => app.request(`/api/chats/${id}/quota?branchId=${branch}`),
     postStop: (body: unknown) => app.request(`/api/chats/${chatId}/warming-once/stop`, {
@@ -276,23 +325,8 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
       await stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: userContent });
       await stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     },
-    seedKeyLimit: async (remainingUsd: string, observedAt = new Date(clock.now()).toISOString()) => {
-      const revision = profile.keyRevision;
-      if (!revision) throw new Error("Missing fixture credential revision");
-      await stores.quota.upsertSnapshot(profile.id, {
-        snapshot: {
-          kind: PROVIDER_QUOTA_KIND.windowed,
-          providerProfileId: profile.id,
-          capabilityId: "openrouter",
-          capabilityVersion: 2,
-          observedAt,
-          windows: [],
-          openRouterKey: { spendLimit: { state: OPENROUTER_KEY_LIMIT_STATE.limited, remainingUsd, limitUsd: "1", reset: null } },
-        },
-        transitionState: { capabilityId: "openrouter", capabilityVersion: 2, keyRevision: revision, thresholdPercent: 20, lowQuotaEnabled: false, observedAt, windows: {} },
-        lastError: null,
-      });
-    },
+    seedKeyLimitFor,
+    seedKeyLimit: (remainingUsd: string, observedAt?: string) => seedKeyLimitFor(profile.id, keyRevision, remainingUsd, observedAt),
     seedChat: async (id: string, branch: string, userContent: string) => {
       stores.db.insert(chats).values({ id, characterId: "character", activeBranchId: branch, title: id, createdAt: timestamp, updatedAt: timestamp }).run();
       stores.db.insert(chatBranches).values({ id: branch, chatId: id, label: "Branch", createdAt: timestamp }).run();
@@ -2323,6 +2357,7 @@ interface SlideFixture {
   clock: ReplayClock;
   service: OpenRouterCacheWarmService;
   stores: Awaited<ReturnType<typeof createStoreContainer>>;
+  profileId: string;
   lease(): void;
   visibleThrough(from: number, to: number): Promise<void>;
   manualIntent(): Promise<ChatOpenRouterManualWarmIntent>;
@@ -2330,9 +2365,16 @@ interface SlideFixture {
   onWarm(fn: (isManual: boolean) => Response | Promise<Response>): void;
   slideReply(id: string): Response;
   manualReply(id: string): Response;
+  /** Seeds a windowed OpenRouter key reading for the fixture profile; the default observation time
+   * sits before the wall-clock settlement of every later warm row, so the charges count against it. */
+  seedKeyLimit(remainingUsd: string, observedAt?: string): Promise<void>;
+  /** Completes a foreground turn carrying an explicit prepared sliding candidate, so a fixture can
+   * extend the built-in foreground's lineage (a strict message extension re-arms the series). */
+  slideForeground(spec: { candidate: OpenRouterPreparedWarmCandidate; generationId: string;
+    inputTokens?: number; cacheReadTokens: number; cacheWriteTokens: number; cost?: string }): Promise<void>;
 }
 
-async function setupSliding(): Promise<SlideFixture> {
+async function setupSliding(options: { prove?: boolean } = {}): Promise<SlideFixture> {
   const root = await mkdtemp(join(tmpdir(), "vt-replay-slide-"));
   const stores = await createStoreContainer(":memory:", root);
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
@@ -2344,6 +2386,7 @@ async function setupSliding(): Promise<SlideFixture> {
     openRouterModelPreferences: { [slideModel]: { routeTag: slideRoute, cache: { enabled: true, ttl: "5m" }, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } } } });
   await stores.providers.saveCachedModels(profile.id, [{ modelSlug: slideModel, modelName: "Fixture", capabilities: { vision: false } }]);
   if (!profile.keyRevision) throw new Error("Missing fixture credential revision");
+  const keyRevision = profile.keyRevision;
   await stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
   await stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
   const clock = new ReplayClock();
@@ -2378,7 +2421,19 @@ async function setupSliding(): Promise<SlideFixture> {
     meter, clock,
     // The application's window; this construction has no catalogue deps, so the value is inert here.
     manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
-    resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))!, keySpendLimit: null }),
+    // The real pooled key-budget derivation over the fixture's stores and ledger, so the sliding
+    // lane's allowance reads the same key check the production factory resolves.
+    resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))!, keySpendLimit: null,
+      keyBudget: await readOpenRouterSharedKeyBudget({
+        listProfiles: async () => [{ id: profile.id, apiKey: "fixture", keyRevision }],
+        readKeyReading: async (row) => {
+          const stored = await stores.quota.getSnapshot(row.id);
+          const snapshot = stored?.snapshot;
+          return stored?.transitionState?.keyRevision === row.keyRevision && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" && snapshot.openRouterKey
+            ? { observedAtMs: Date.parse(snapshot.observedAt), spendLimit: snapshot.openRouterKey.spendLimit } : null;
+        },
+        warmCharges: async (keyRevisions) => meter.warmCharges(keyRevisions),
+      }, { apiKey: "fixture" }) }),
     authority: (chat) => snapshotOpenRouterWarmAuthority(stores, chat),
     historyStamp: async (branch) => {
       const rows = await stores.messages.getMessages(branch);
@@ -2389,8 +2444,10 @@ async function setupSliding(): Promise<SlideFixture> {
     refresh: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
       snapshot: { lastSuccessAt: new Date(clock.now()).toISOString(), catalog: parseOpenRouterEndpoints(slideCatalog) } }),
     resolveFetch: async () => transport,
-    prove: () => ({ billingAuthScheme: "openrouter", priceBasis: "openrouter-usd-billing-token", hasReasoning: false,
-      reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }),
+    // Omitting the injected proof leaves the sliding lane on its own live lineage proof, so the
+    // input-token bound comes from the resolution under test (the owner's source order).
+    ...(options.prove === false ? {} : { prove: () => ({ billingAuthScheme: "openrouter" as const, priceBasis: "openrouter-usd-billing-token" as const, hasReasoning: false,
+      reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }) }),
     manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id),
       branchHasAttachments: async (id) => stores.messages.branchHasAttachments(id),
       historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
@@ -2406,8 +2463,36 @@ async function setupSliding(): Promise<SlideFixture> {
       cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000, isByok: false });
   }, { kind: "rp", title: "Slide fixture" }).done;
   await foreground;
+  const seedKeyLimit = async (remainingUsd: string, observedAt = new Date(Date.now() - 60_000).toISOString()) => {
+    await stores.quota.upsertSnapshot(profile.id, {
+      snapshot: {
+        kind: PROVIDER_QUOTA_KIND.windowed,
+        providerProfileId: profile.id,
+        capabilityId: "openrouter",
+        capabilityVersion: 2,
+        observedAt,
+        windows: [],
+        openRouterKey: { spendLimit: { state: OPENROUTER_KEY_LIMIT_STATE.limited, remainingUsd, limitUsd: "1", reset: null } },
+      },
+      transitionState: { capabilityId: "openrouter", capabilityVersion: 2, keyRevision: profile.keyRevision, thresholdPercent: 20, lowQuotaEnabled: false, observedAt, windows: {} },
+      lastError: null,
+    });
+  };
+  const slideForeground = async (spec: { candidate: OpenRouterPreparedWarmCandidate; generationId: string;
+    inputTokens?: number; cacheReadTokens: number; cacheWriteTokens: number; cost?: string }) => {
+    const run = registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
+      await service.waitForWarm(chatId);
+      await service.prepareForegroundAuthority(chatId, branchId);
+      const settle = meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: spec.candidate });
+      settle({ cachePolicy: "claude" as const, cacheRequestTtl: "5m" as const, cachePrefixIdentity: spec.candidate.prefixIdentity, cacheRouteTag: slideRoute,
+        sentAt: clock.now(), cacheEventAt: clock.now(), generationId: spec.generationId, provider: "Anthropic", serviceTier: "default",
+        cost: spec.cost ?? "0.13", inputTokens: spec.inputTokens, cacheReadTokens: spec.cacheReadTokens, cacheWriteTokens: spec.cacheWriteTokens, isByok: false });
+    }, { kind: "rp", title: "Slide fixture" }).done;
+    await run;
+    await drain();
+  };
   return {
-    clock, service, stores,
+    clock, service, stores, profileId: profile.id,
     lease: () => service.setVisible(chatId, branchId, "tab", true),
     visibleThrough: async (from: number, to: number) => {
       for (let at = from + 20_000; at < to; at += 20_000) { await clock.jump(at); service.setVisible(chatId, branchId, "tab", true); }
@@ -2423,6 +2508,8 @@ async function setupSliding(): Promise<SlideFixture> {
     onWarm: (fn) => { onWarm = fn; },
     slideReply: slideReplyOf,
     manualReply: manualReplyOf,
+    seedKeyLimit,
+    slideForeground,
   };
 }
 
@@ -2492,5 +2579,311 @@ test("C2.2 an append beyond the sliding window does not stop the series", async 
     await h.visibleThrough(100_000, 300_000);
     expect(h.warms.map(({ at }) => at)).toEqual([280_000]);
     expect(h.warms[0]?.bytes).toContain("original");
+  } finally { h.service.dispose(); }
+});
+
+// ─── Automatic warming keeps its money limits (owner rulings 2026-12-18; research rows A1) ───
+// The key check counts, beside the outstanding reservations, the warm charges of the key that
+// settled after the key's reading was observed — every chat, every profile on that key — and the
+// reservations pool by a hash of the key material (keyRevision is a per-profile random id, so two
+// profiles on one key never share a revision). The fixture clock sits in 2040 and no quota poll
+// ever lands, so the seeded readings stay frozen; the warm rows settle at the real wall clock,
+// which is after the seeded observation times. Replay-lane arithmetic for routes[0] with the
+// default 5000-token foreground: reservation (prompt+write)*5000 + completion*16 = 0.0110975.
+
+/** A reading observed one minute before the fixture ran: every later charge settles after it. */
+const pastObservation = (): string => new Date(Date.now() - 60_000).toISOString();
+/** A reading observed an hour before the fixture ran: stale, but still the freshest one. */
+const staleObservation = (): string => new Date(Date.now() - 7_200_000).toISOString();
+
+async function seedReplaySeries(h: Awaited<ReturnType<typeof setup>>, observedAt: () => string): Promise<void> {
+  await h.seedSwipe();
+  await h.seedKeyLimit("0.02", observedAt());
+  h.lease();
+  await h.send(10_000);
+  await drain();
+  h.lease();
+}
+
+test("A1.3 a frozen key reading counts the key's settled automatic charges: the attempt that would pass the remaining credit is refused", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`a1-3-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000); // attempt 1: the 0.0111 reservation alone fits 0.02
+    await h.visibleThrough(70_000, 130_000); // attempt 2: 0.006 settled + 0.0111 reservation still fits
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000, 130_000]);
+    await h.visibleThrough(130_000, 190_000); // attempt 3: 0.012 settled + 0.0111 reservation passes the credit
+    await h.visibleThrough(190_000, 400_000); // the series is stopped: nothing dispatches beyond it
+    expect(h.warms).toHaveLength(2);
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.006", "0.006"]);
+  } finally { h.service.dispose(); }
+});
+
+test("A1.4 a stale key reading counts the key's settled automatic charges the same way", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, false);
+  try {
+    await seedReplaySeries(h, staleObservation);
+    h.onWarm(() => h.reply(`a1-4-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000);
+    await h.visibleThrough(70_000, 130_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000, 130_000]);
+    await h.visibleThrough(130_000, 190_000);
+    await h.visibleThrough(190_000, 400_000);
+    expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+test("A1.9 a fresh reading that already reflects a settled charge does not count it again: the affordable attempt is admitted", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`a1-9-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000);
+    expect(h.warms).toHaveLength(1);
+    // A poll lands after the 0.006 settled and rewrites the reading: remaining 0.02 - 0.006 = 0.014.
+    await h.seedKeyLimit("0.014", new Date(Date.now()).toISOString());
+    await h.visibleThrough(70_000, 130_000); // the settled charge is reflected: only the 0.0111 reservation counts
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000, 130_000]);
+  } finally { h.service.dispose(); }
+});
+
+test("A1.6 a settled warm charge of unknown cost refuses the next automatic attempt as unknown spend", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await h.seedSwipe();
+    await h.seedKeyLimit("1", pastObservation());
+    // A manual warm settles with a cost the provider never priced: the ledger row keeps cost null.
+    h.onWarm(() => h.reply("a1-6-unknown", 4500, "unknown"));
+    const manual = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await manual?.done).toMatchObject({ costUsd: null });
+    expect(h.rows()[0]?.cost).toBeNull();
+    h.lease();
+    await h.send(10_000);
+    await drain();
+    h.lease();
+    h.onWarm(() => h.reply(`a1-6-${h.warms.length}`));
+    await h.visibleThrough(10_000, 70_000); // the unknown charge sits in the window: nothing may dispatch
+    await h.visibleThrough(70_000, 400_000);
+    expect(h.warms).toHaveLength(1); // only the manual click's own warm; no automatic attempt joins it
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("A1.8 two profiles on one key share one budget: one profile's reservation and settled charge count against the other", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, false, { secondProfile: true, secondChat: true });
+  const chatB = { chatId: "chat-b", branchId: "branch-b" };
+  // Both chats' episodes live on one shared clock: every step renews both leases, since an
+  // episode whose lease dies mid-drive stops instead of attempting.
+  const stepTo = async (from: number, to: number): Promise<void> => {
+    for (let at = from; at < to; at += 20_000) { await h.clock.jump(at); h.lease(); h.leaseOn(chatB); }
+    await h.clock.jump(to);
+    h.lease();
+    h.leaseOn(chatB);
+  };
+  try {
+    await h.seedSwipe();
+    if (!h.profileB || !h.keyRevisionB) throw new Error("Missing fixture second profile");
+    // Only profile B carries a reading; on the shared key it is the freshest reading either way.
+    await h.seedKeyLimitFor(h.profileB.id, h.keyRevisionB, "0.02", pastObservation());
+    h.lease();
+    await h.send(10_000); // chat A's episode under profile A
+    await drain();
+    h.lease();
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    await h.visibleThrough(10_000, 50_000); // the lease stays alive; the alarm sits at the interval
+    h.lease();
+    const parkedAttempt = h.clock.jump(70_000); // not awaited: the parked fetch suspends the alarm job inside it
+    await posted.promise;
+    h.lease(); // the parked flight's episode keeps its lease while chat B drives the clock
+    expect(h.warms).toHaveLength(1);
+    h.setActive(h.profileB.id);
+    h.leaseOn(chatB); // chat B's lease precedes its foreground, so the episode arms with a live lease
+    await h.sendOn(chatB, h.profileB.id, h.keyRevisionB, 80_000); // chat B's episode under profile B
+    await drain();
+    h.leaseOn(chatB);
+    h.lease();
+    h.onWarm(() => { throw new Error("no warm may dispatch against the other profile's parked reservation"); });
+    await stepTo(100_000, 140_000); // B's due moment: A's parked 0.0111 + B's own 0.0111 > 0.02
+    expect(h.warms).toHaveLength(1);
+    // Chat A settles 0.006 onto the shared key; chat B stays active long enough to arm its fresh
+    // episode (due off A's phase), then chat A runs its own attempt 2 under its own profile.
+    parked.resolve(h.reply("a1-8-a", 4500, "0.006"));
+    await parkedAttempt;
+    h.onWarm(() => h.reply(`a1-8-${h.warms.length}`, 4500, "0.006"));
+    h.leaseOn(chatB);
+    await h.sendOn(chatB, h.profileB.id, h.keyRevisionB, 160_000); // a fresh chat B episode, due at 220s
+    await drain();
+    h.leaseOn(chatB);
+    h.setActive(h.profile.id); // chat A's attempt 2 runs only under its own active profile
+    h.lease();
+    await stepTo(170_000, 210_000); // A's attempt 2 admits at 200s (0.006 + 0.0111 < 0.02) and settles
+    h.setActive(h.profileB.id);
+    h.onWarm(() => { throw new Error("no warm may dispatch against the key's settled charges"); });
+    h.leaseOn(chatB);
+    await stepTo(230_000, 400_000); // B's fresh attempt at 220s refuses on A's settled 0.012
+    expect(h.warms).toHaveLength(2);
+    expect(h.rowsFor("chat-b")).toHaveLength(0);
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.006", "0.006"]);
+  } finally { h.service.dispose(); }
+});
+
+test("A1.5 with no key reading there is no key check and the user's own cap holds", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: "0.02", attempts: null } }, false);
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send(10_000);
+    await drain();
+    h.lease();
+    expect(await h.stores.quota.getSnapshot(h.profile.id)).toBeNull();
+    h.onWarm(() => h.reply(`a1-5-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000); // no key check: the reservation dispatches
+    await h.visibleThrough(70_000, 130_000); // still no key check: 0.006 + 0.0111 fits the user's own cap
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000, 130_000]);
+    await h.visibleThrough(130_000, 190_000); // the user's cap: 0.012 + 0.0111 > 0.02
+    await h.visibleThrough(190_000, 400_000);
+    expect(h.warms).toHaveLength(2);
+    expect(await h.stores.quota.getSnapshot(h.profile.id)).toBeNull();
+  } finally { h.service.dispose(); }
+});
+
+test("the attempts cap stops the series with a frozen reading", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: null, attempts: 1 } }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`cap-attempts-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000);
+    await h.visibleThrough(70_000, 400_000); // the second attempt is refused on the attempts cap
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.006"]);
+  } finally { h.service.dispose(); }
+});
+
+test("the spend cap refuses a request that fits alone but not with what the episode already spent", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: "0.015", attempts: null } }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`cap-spend-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000); // the reservation 0.0111 fits the 0.015 cap alone
+    expect(h.warms).toHaveLength(1);
+    await h.visibleThrough(70_000, 400_000); // 0.006 spent + 0.0111 reservation > 0.015
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("an unknown settled cost stops the episode's own series", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`cap-unknown-${h.warms.length}`, 4500, "unknown"));
+    await h.visibleThrough(10_000, 70_000); // the attempt dispatches, the cost comes back unpriced
+    await h.visibleThrough(70_000, 400_000); // an unknown episode spend is not spendable again
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()[0]?.cost).toBeNull();
+  } finally { h.service.dispose(); }
+});
+
+test("the time window stays anchored to the foreground completion", async () => {
+  const h = await setup(routes[0], { warmingLimitMinutes: "2", warmingIntervalSeconds: 60 }, false);
+  try {
+    await seedReplaySeries(h, pastObservation);
+    h.onWarm(() => h.reply(`window-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(10_000, 70_000); // inside the window ending at 10s + 2 minutes
+    expect(h.warms).toHaveLength(1);
+    await h.visibleThrough(70_000, 400_000); // 130s is the window end: anchored to the 10s completion,
+    expect(h.warms).toHaveLength(1); // not to the attempt's own completion at 70s
+  } finally { h.service.dispose(); }
+});
+
+// ─── The warm input bound takes the owner's source order (research section 5.5) ───
+// A missing number is reachable only on the sliding lane (a replay capture's foreground row is
+// gated on reported input tokens at capture time), so the three sources run there without the
+// injected proof. The built-in fixture foreground is the lineage base; each slideForeground below
+// strictly extends its messages, which re-arms the series on live lineage. The fixture numbers are
+// one coherent fiction: the prepared bodies tokenize to exactly 25 and 35 role-labelled tokens
+// (the server tokenizer is deterministic), the cache facts put most of that under the reusable
+// prefix, and the echo reports 60,000 prompt tokens at a cost below the tiny estimate reservation -
+// so a reported bound rejects the reply while an estimated one must never reject it, and a
+// reported 60,000-token bound is refused as economically pointless where the estimate would
+// dispatch again (owner ruling 2026-12-18).
+
+const slideSourceBase = `${slidePrefix.slice(0, -1)},{"role":"user","content":"original"}]`;
+const slideSourceTurn = (label: string): string => `{"role":"user","content":"${label} question"},{"role":"assistant","content":"${label} answer"}`;
+const slideExtended = (depth: 2 | 3): string => depth === 2 ? `${slideSourceBase.slice(0, -1)},${slideSourceTurn("second")}]`
+  : `${slideSourceBase.slice(0, -1)},${slideSourceTurn("second")},${slideSourceTurn("third")}]`;
+const slideCandidateOf = (messagesBytes: string, prefixIdentity: string): OpenRouterPreparedWarmCandidate => ({
+  prefixIdentity, prefixBytes: messagesBytes, messagesBytes, boundary: 1, routeTag: slideRoute, serviceTier: "default",
+  limitUsd: null, limitMinutes: "30", limitAttempts: null,
+  settings: { model: slideModel, cache_control: { type: "ephemeral" }, temperature: 0.25, provider: { only: [slideRoute], allow_fallbacks: false }, service_tier: "default" },
+});
+const slideReplyOf60k = (id: string): Response => Response.json({ id, provider: "Anthropic", service_tier: "default",
+  choices: [{ finish_reason: "stop", message: { role: "assistant", content: "." } }],
+  usage: { prompt_tokens: 60_000, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 30_000, cache_write_tokens: 0 }, cost: "0.00001" } });
+
+test("the warm input bound takes the foreground's reported statistics first (sliding)", async () => {
+  const h = await setupSliding({ prove: false });
+  try {
+    h.lease();
+    await h.clock.jump(20_000);
+    h.lease(); // the lease must cover the new episode's life from its own completion onward
+    await h.slideForeground({ candidate: slideCandidateOf(slideExtended(2), "digest-2"), generationId: "fg2",
+      inputTokens: 25, cacheReadTokens: 22, cacheWriteTokens: 2 });
+    h.onWarm(() => slideReplyOf60k(`s1-${h.warms.length}`));
+    await h.visibleThrough(20_000, 300_000); // the reported 25 is the bound
+    await h.visibleThrough(300_000, 620_000); // the reply's 60,000 exceeds it: unknown, series stops
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.bytes).toContain("second question");
+  } finally { h.service.dispose(); }
+});
+
+test("the warm input bound takes the previous identical request's reported tokens next (sliding)", async () => {
+  const h = await setupSliding({ prove: false });
+  try {
+    h.lease();
+    await h.clock.jump(20_000);
+    h.lease(); // the lease must cover the new episode's life from its own completion onward
+    // The foreground row reports no input tokens at all.
+    await h.slideForeground({ candidate: slideCandidateOf(slideExtended(2), "digest-2"), generationId: "fg2",
+      cacheReadTokens: 22, cacheWriteTokens: 2 });
+    h.onWarm(() => slideReplyOf60k(`s2-${h.warms.length}`));
+    // Attempt 1 runs on the local pre-estimate (an estimated bound never rejects the provider's
+    // reply, and the echo's cost sits under its reservation) and its hit renews the window.
+    // Attempt 2 takes the identical body's reported 60,000 - a bound that big is refused as
+    // economically pointless, where the tiny estimate would have dispatched again.
+    await h.visibleThrough(20_000, 300_000);
+    expect(h.warms).toHaveLength(1);
+    await h.visibleThrough(300_000, 620_000);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+test("the warm input bound falls back to the server tokenizer pre-estimate with the context budget's margin (sliding)", async () => {
+  const h = await setupSliding({ prove: false });
+  try {
+    h.lease();
+    await h.seedKeyLimit("0.05");
+    await h.clock.jump(20_000);
+    h.lease(); // the lease must cover the new episode's life from its own completion onward
+    await h.slideForeground({ candidate: slideCandidateOf(slideExtended(2), "digest-2"), generationId: "fg2",
+      cacheReadTokens: 22, cacheWriteTokens: 2 });
+    h.onWarm(() => slideReplyOf60k(`s3-${h.warms.length}`));
+    // No reported number anywhere: the pre-estimate (25 tokens over the prepared messages)
+    // admits the attempt, and its estimated bound accepts the provider's reply.
+    await h.visibleThrough(20_000, 300_000);
+    expect(h.warms).toHaveLength(1);
+    // The context budget's own margin (tokenPadding) enters the estimate: the padded bound passes
+    // the remaining credit by far, so a fresh body's attempt is refused before any send.
+    await h.stores.providers.update(h.profileId, { tokenPadding: 1_000_000 });
+    await h.clock.jump(620_000);
+    h.lease();
+    await h.slideForeground({ candidate: slideCandidateOf(slideExtended(3), "digest-3"), generationId: "fg3",
+      cacheReadTokens: 30, cacheWriteTokens: 2 });
+    h.onWarm(() => slideReplyOf60k(`s3-${h.warms.length}`));
+    await h.visibleThrough(620_000, 920_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.bytes).toContain("second question");
   } finally { h.service.dispose(); }
 });

@@ -98,7 +98,11 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       }) }) : new OpenRouterCacheWarmService({
       // The application's window; this construction has no manual deps, so the value is inert here.
       manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
-      meter, clock, resolveCurrent: async () => ({ profile, keySpendLimit }),
+      meter, clock, resolveCurrent: async () => ({ profile, keySpendLimit,
+        // The direct construction mirrors the factory: the key budget carries the limit the
+        // sliding lane reads, with no settled key rows and no reading time (all rows count).
+        keyBudget: keySpendLimit === null ? null : { poolId: "fixture", revisionPools: new Map([[profile.keyRevision ?? "", "fixture"]]),
+          spendLimit: keySpendLimit, observedAtMs: null, settledRows: [] } }),
       ...(checkAuthority ? { authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId) } : {}),
       refresh: async () => {
         refreshes.push(clock.now());

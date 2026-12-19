@@ -110,9 +110,13 @@ test("uses exact fractional saved limits and refuses unsettled costs instead of 
 test("respects a known key remainder without treating unknown or unlimited as exhausted", () => {
   const ctx = input();
   for (const remainingUsd of ["0", "-0.00001", "0.1126749999999999999999"]) {
-    expect(decideOpenRouterWarm({ ...ctx, allowance: { ...ctx.allowance, keySpendLimit: { state: "limited", remainingUsd, limitUsd: "1", reset: null } } }))
+    expect(decideOpenRouterWarm({ ...ctx, allowance: { ...ctx.allowance, settledKeySpendUsd: "0", keySpendLimit: { state: "limited", remainingUsd, limitUsd: "1", reset: null } } }))
       .toEqual(denied("key-limit"));
   }
+  // The key's own settled spend between readings rides the same check: a charge of unknown cost
+  // in the window refuses as unknown spend, never as zero (owner ruling 2026-12-18).
+  expect(decideOpenRouterWarm({ ...ctx, allowance: { ...ctx.allowance, settledKeySpendUsd: null, keySpendLimit: { state: "limited", remainingUsd: "1", limitUsd: "1", reset: null } } }))
+    .toEqual(denied("unknown-spend"));
   for (const state of ["unknown", "unlimited"] as const) {
     expect(decideOpenRouterWarm({ ...ctx, allowance: { ...ctx.allowance, keySpendLimit: { state, remainingUsd: null, limitUsd: null, reset: null } } }).admissible).toBe(true);
   }
@@ -310,6 +314,7 @@ test("manual dispatch prepares offline and revalidates only the authority", asyn
 test("first Carbon Flex replay needs no TTL, prior cache hit, write, or request fee", () => {
   const ctx = replayInput();
   expect(decideOpenRouterReplay(ctx)).toEqual({ admissible: true, reservationUsd: "0.0110975", inputTokensUpperBound: 5000, outputTokensUpperBound: 16,
+    inputTokensEstimated: false,
     wire: { model: ctx.binding.model, service_tier: "flex", provider: { only: ["google-ai-studio/flex"], allow_fallbacks: false } } });
   const byok = { ...ctx.foreground, isByok: true, cacheReadTokens: 0, cacheWriteTokens: 0 };
   expect(decideOpenRouterReplay({ ...ctx, foreground: byok }).admissible).toBe(true);
@@ -335,7 +340,9 @@ test("replay enforces time and the key limit even with blank local caps", () => 
   expect(decideOpenRouterReplay({ ...ctx, binding: setCaps(null, 1), allowance: { ...ctx.allowance, attemptsUsed: 1 } })).toEqual({ admissible: false, reason: "attempt-limit" });
   expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, attemptsUsed: 99 } }).admissible).toBe(true);
   expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, requestTimeUpperBoundMs: 1_800_000 } })).toEqual({ admissible: false, reason: "time-limit" });
-  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, keySpendLimit: { state: "limited", remainingUsd: "0", limitUsd: "1", reset: null } } })).toEqual({ admissible: false, reason: "key-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, settledKeySpendUsd: "0", keySpendLimit: { state: "limited", remainingUsd: "0", limitUsd: "1", reset: null } } })).toEqual({ admissible: false, reason: "key-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, settledKeySpendUsd: "0.0110975", keySpendLimit: { state: "limited", remainingUsd: "0.0110975", limitUsd: "1", reset: null } } })).toEqual({ admissible: false, reason: "key-limit" });
+  expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, settledKeySpendUsd: null, keySpendLimit: { state: "limited", remainingUsd: "1", limitUsd: "1", reset: null } } })).toEqual({ admissible: false, reason: "unknown-spend" });
   expect(decideOpenRouterReplay({ ...ctx, allowance: { ...ctx.allowance, settledWarmChargesUsd: null } })).toEqual({ admissible: false, reason: "unknown-spend" });
 });
 
@@ -355,7 +362,7 @@ test("manual replay bypasses only automatic limits, not the current key allowanc
   const binding = { ...ctx.binding, preference: { routeTag: ctx.capture.routeTag, warmingEnabled: false } };
   expect(decideOpenRouterReplay({ ...ctx, binding }, "manual").admissible).toBe(true);
   expect(decideOpenRouterReplay({ ...ctx, binding }, "auto")).toEqual({ admissible: false, reason: "invalid-preference" });
-  const allowance = { ...ctx.allowance, keySpendLimit: { state: "limited" as const, remainingUsd: "0", limitUsd: "1", reset: null } };
+  const allowance = { ...ctx.allowance, settledKeySpendUsd: "0", keySpendLimit: { state: "limited" as const, remainingUsd: "0", limitUsd: "1", reset: null } };
   expect(decideOpenRouterReplay({ ...ctx, binding, allowance }, "manual")).toEqual({ admissible: false, reason: "key-limit" });
   expect(decideOpenRouterReplay({ ...ctx, binding, foreground: { ...ctx.foreground, keyRevision: "rotated" } }, "manual"))
     .toEqual({ admissible: false, reason: "unmatched-replay" });

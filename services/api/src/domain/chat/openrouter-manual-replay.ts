@@ -100,6 +100,9 @@ export class OpenRouterManualRuns {
         binding: { chatId, branchId: foreground.branchId, providerProfileId: profile.id, keyRevision: candidate.keyRevision, model: candidate.model,
           connection, preference: profile.openRouterModelPreferences?.[candidate.model] },
         allowance: { foregroundCompletedAt: now, settledWarmChargesUsd: "0", outstandingReservationsUsd: deps.reservations(), keySpendLimit,
+          // The legacy capture lane keeps its own admission untouched (owner ruling 2026-12-18):
+          // its key check counts outstanding reservations only, no settled key spend.
+          settledKeySpendUsd: "0",
           attemptsUsed: 0, requestTimeUpperBoundMs },
       }, "manual");
       const pin = resolvePaidWarmRoute({ ...route, now, model: candidate.model, tag: candidate.routeTag, connection });

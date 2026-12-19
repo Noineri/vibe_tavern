@@ -1,5 +1,5 @@
 import { normalizeOpenRouterMoney, sumOpenRouterMoney } from '@vibe-tavern/domain';
-import { and, eq, gte, lt } from 'drizzle-orm';
+import { and, eq, gte, inArray, lt } from 'drizzle-orm';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { openRouterRequests } from '../db-schema.js';
 
@@ -54,6 +54,14 @@ export class OpenRouterRequestStore {
 
   listByChat(chatId: string): OpenRouterRequest[] {
     return this.db.select().from(openRouterRequests).where(eq(openRouterRequests.chatId, chatId)).all();
+  }
+
+  /** Settled and in-flight warm rows of the given credential revisions, across every chat — the
+   * key-pooled spend view the automatic warming limits read (owner ruling 2026-12-18). */
+  listWarmCharges(keyRevisions: readonly string[]): OpenRouterRequest[] {
+    if (keyRevisions.length === 0) return [];
+    return this.db.select().from(openRouterRequests)
+      .where(and(eq(openRouterRequests.purpose, 'warm'), inArray(openRouterRequests.keyRevision, [...keyRevisions]))).all();
   }
 
   chatTotal(chatId: string): { knownCost: string; unknownCount: number } {
