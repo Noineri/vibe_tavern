@@ -339,10 +339,20 @@ export const chatOpenRouterManualWarmIntentSchema = z.object({
 }).strict();
 export type ChatOpenRouterManualWarmIntent = z.infer<typeof chatOpenRouterManualWarmIntentSchema>;
 
-const manualWarmOutcomeSchema = z.enum(["hit", "miss", "unknown", "not-sent"]);
+/** A manual warm's outcome list. `unknown` means the answer proved no result — statistics absent, the
+ * route not confirmed, or an incomplete or contradictory answer; the absence of statistics is not a
+ * separate value, it is the null cached count and the null cost. `provider-error` is the provider's own
+ * failure answer; `not-sent` is a request that never left. */
+export const manualWarmOutcomeSchema = z.enum(["hit", "miss", "unknown", "provider-error", "not-sent"]);
+export type ChatOpenRouterManualWarmOutcome = z.infer<typeof manualWarmOutcomeSchema>;
+/** The provider's failure answer for a manual warm: the HTTP status and the message the shared
+ * provider-error body reader returned. Carried on `lastResult` only when the outcome is `provider-error`. */
+export const manualWarmProviderErrorSchema = z.object({ status: z.number().int(), message: z.string() }).strict();
+export type ChatOpenRouterManualWarmProviderError = z.infer<typeof manualWarmProviderErrorSchema>;
 const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ready"), intent: chatOpenRouterManualWarmIntentSchema, lastResult: z.object({
     outcome: manualWarmOutcomeSchema, costUsd: openRouterNonNegativeUsdSchema.nullable(), cachedTokens: z.number().int().min(0).nullable(),
+    providerError: manualWarmProviderErrorSchema.optional(),
   }).strict().optional() }).strict(),
   z.object({ status: z.literal("busy") }).strict(),
   z.object({ status: z.literal("pending"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),

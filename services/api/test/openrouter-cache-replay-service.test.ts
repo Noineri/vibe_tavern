@@ -38,6 +38,53 @@ const routes = [
 ] as const;
 const neon = { ...routes[0], model: "google/gemini-4-neon" } as const;
 
+/** A catalogue row served by the fixture transport. An extra row that shares provider and tier with the
+ * pinned endpoint makes a tag-less echo ambiguous (research B4.2/B4.10). */
+interface CatalogueRow {
+  tag: string;
+  provider_name: string;
+  service_tier: string | null;
+  supports_implicit_caching: boolean;
+  supported_parameters: string[];
+  pricing: Record<string, string>;
+}
+
+/** Tunable provider echo for the manual-lane regression rows (research B4): every field a real reply may
+ * omit can be omitted here, so each shape lands on the runtime path exactly as the provider sent it. */
+interface EchoShape {
+  id?: string;
+  omitId?: boolean;
+  provider?: string | null; // null → the field is omitted from the JSON
+  tier?: string | null; // null → service_tier omitted
+  input?: number;
+  cached?: number | null; // null → the cached_tokens key omitted
+  cost?: string | null; // null → usage.cost omitted
+  output?: number;
+  noUsage?: boolean;
+  choices?: unknown[];
+  finish?: string;
+  role?: string;
+  toolCalls?: boolean;
+}
+
+function echo(shape: EchoShape = {}): Response {
+  const usage: Record<string, unknown> = { prompt_tokens: shape.input ?? 5000, completion_tokens: shape.output ?? 5,
+    completion_tokens_details: { reasoning_tokens: shape.output ?? 5 } };
+  if (!shape.noUsage) {
+    const cached = shape.cached === undefined ? 4500 : shape.cached;
+    usage.prompt_tokens_details = cached === null ? {} : { cached_tokens: cached };
+    if (shape.cost !== null) usage.cost = shape.cost ?? "0.0009";
+  }
+  const message: Record<string, unknown> = { role: shape.role ?? "assistant", content: "Reply" };
+  if (shape.toolCalls) message.tool_calls = [{ id: "call-1", type: "function", function: { name: "f", arguments: "{}" } }];
+  const choice: Record<string, unknown> = { finish_reason: shape.finish ?? "length", message };
+  const payload: Record<string, unknown> = { choices: shape.choices ?? [choice], usage };
+  if (!shape.omitId) payload.id = shape.id ?? "warm-echo";
+  if (shape.provider !== null) payload.provider = shape.provider ?? routes[0].provider;
+  if (shape.tier !== null) payload.service_tier = shape.tier ?? routes[0].tier;
+  return Response.json(payload);
+}
+
 class ReplayClock {
   private at = 0;
   private jobs = new Map<number, { at: number; run: () => void | Promise<void> }>();
@@ -92,13 +139,17 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   const lookups: { at: number; authorization: string | null }[] = [];
   let lookupFailure = false;
   let cataloguePricing: Record<string, string> | undefined;
+  // Extra catalogue rows served beside the pinned one. Set before the first lookup that must see them:
+  // inside the catalogue validity window later clicks read the local mirror snapshot, not the transport.
+  let extraCatalogue: CatalogueRow[] | undefined;
   const transport = testFetch((url, init) => {
     if (String(url).endsWith("/endpoints")) {
       lookups.push({ at: clock.now() - origin, authorization: new Headers(init?.headers).get("authorization") });
       if (lookupFailure) return new Response(null, { status: 503 });
       return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: provider,
         service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
-        pricing: cataloguePricing ?? { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } }] } });
+        pricing: cataloguePricing ?? { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } },
+        ...(extraCatalogue ?? [])] } });
     }
     expect(url).toBe(`${api}/chat/completions`);
     expect(init?.method).toBe("POST");
@@ -144,7 +195,12 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   app.onError((error, c) => error instanceof DomainError && error.kind === "Conflict" ? c.json({ error: error.message }, 409) : c.json({ error: error.message }, 500));
   return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores,
     lookups, failLookups: (value: boolean) => { lookupFailure = value; },
+    setExtraCatalogue: (rows: CatalogueRow[] | undefined) => { extraCatalogue = rows; },
     setCataloguePricing: (pricing: Record<string, string> | undefined) => { cataloguePricing = pricing; },
+    seedSwipe: async (userContent = "Question") => {
+      await stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: userContent });
+      await stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    },
     seedKeyLimit: async (remainingUsd: string, observedAt = new Date(clock.now()).toISOString()) => {
       const revision = profile.keyRevision;
       if (!revision) throw new Error("Missing fixture credential revision");
@@ -467,29 +523,267 @@ test("a long context with a key limit between the old quotes dispatches exactly 
   } finally { h.service.dispose(); }
 });
 
-// A4.9: a 402 answer goes out once, is never retried, settles unknown at zero cost, and the seat frees for
-// a rotated action id.
-test("a 402 refusal is not retried, settles unknown with zero cost and frees the action for the next click", async () => {
+// A4.9: a 402 answer goes out once, is never retried, and is the provider's error with the provider's
+// message and an unknown cost — never an invented zero; the seat frees for a rotated action id.
+test("a 402 refusal is the provider's insufficient-funds error, is not retried, and frees the action for the next click", async () => {
   const h = await setup(routes[0], { warmingEnabled: false }, true);
   try {
-    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
-    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
-    h.onWarm(() => new Response(null, { status: 402, headers: { "Retry-After": "1" } }));
+    await h.seedSwipe();
+    h.onWarm(() => Response.json({ error: { message: "Insufficient credits: add more at https://openrouter.ai/credits" } }, { status: 402, headers: { "Retry-After": "1" } }));
     const first = await h.manualIntent();
     const action = await h.service.startManualReplay(chatId, first);
-    const refusal = { outcome: "unknown", costUsd: "0", cachedTokens: null } as const;
+    const refusal = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 402, message: "Insufficient credits: add more at https://openrouter.ai/credits" } } as const;
     expect(await action?.done).toEqual(refusal);
     expect(h.warms).toHaveLength(1);
     expect(h.warms[0]?.body).toMatchObject({ max_tokens: 1, stream: false });
-    await h.clock.jump(600_000);
+    await h.clock.jump(600_000); // past any Retry-After — no resubmission
     expect(h.warms).toHaveLength(1);
-    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", cost: "0", cacheReadTokens: null })]);
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", cost: null, cacheReadTokens: null })]);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 1, knownCount: 0, unknownCount: 1, knownCostUsd: "0" });
+    if (quota.manualWarm?.status !== "ready" || !quota.manualWarm.lastResult) throw new Error("Expected the refused action to project ready with its result");
+    expect(quota.manualWarm.lastResult).toEqual(refusal); // the provider's error reaches the Quota route
     const next = await h.manualIntent();
     expect(next.actionId).not.toBe(first.actionId);
     h.onWarm(() => h.reply("warm-2"));
     const second = await h.service.startManualReplay(chatId, next);
     expect(await second?.done).toMatchObject(hit);
     expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+// B4.1/B4.3 regression rows: an echo that cannot confirm the pinned route — no tier, no provider, another
+// provider, another tier — settles unknown, and the reported cached count and cost stay on the result and
+// in the ledger; the warm row never sets the foreground-only pinMismatch flag.
+test("an unverifiable route echo settles unknown and keeps the reported cached count and cost", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const settle = async () => (await h.service.startManualReplay(chatId, await h.manualIntent()))?.done;
+    // as-const locals: the service's done type also names the capture-path result, and a fresh literal
+    // trips the excess-property check against that union.
+    const kept = { outcome: "unknown", costUsd: "0.0009", cachedTokens: 4500 } as const;
+    h.onWarm(() => echo({ id: "no-tier", tier: null })); // wire pin is flex; the reply carries no tier at all
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ id: "no-provider", provider: null })); // provider omitted as well
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ id: "other-provider", provider: "Google" })); // a real provider name, but not the pinned endpoint's provider_name
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ id: "other-tier", tier: "default" })); // pin is flex; the echoed default tier contradicts it
+    expect(await settle()).toEqual(kept);
+    expect(h.warms).toHaveLength(4); // every dispatch went out exactly once; only the classification degraded
+    expect(h.rows()).toHaveLength(4);
+    for (const row of h.rows()) {
+      expect(row.pinMismatch).toBeNull(); // the pin-mismatch flag is foreground-expectation-only
+      expect(row.cost).toBe("0.0009");
+      expect(row.cacheReadTokens).toBe(4500);
+    }
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 4, knownCount: 4, unknownCount: 0, knownCostUsd: "0.0036" });
+  } finally { h.service.dispose(); }
+});
+
+// B4.2/B4.10 regression rows: a second catalogue endpoint with the same provider and tier makes the
+// tag-less echo ambiguous → unknown, while the known cost survives the unconfirmed route identity in the
+// ledger and the quota sums, and no cache lifetime is invented from it.
+test("an ambiguous tag-less echo settles unknown and the known cost survives in ledger and quota sums", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    h.setExtraCatalogue([{ tag: "google-ai-studio/alt/flex", provider_name: routes[0].provider, service_tier: "flex",
+      supports_implicit_caching: false, supported_parameters: ["max_tokens"], pricing: {} }]);
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const unconfirmed = { outcome: "unknown", costUsd: "0.0009", cachedTokens: 4500 } as const;
+    expect(await action?.done).toEqual(unconfirmed);
+    expect(h.warms).toHaveLength(1); // one dispatch went out; only the classification degraded
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheReadTokens: 4500, cacheEventAt: null, cachePolicy: null })]);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 1, knownCount: 1, unknownCount: 0, knownCostUsd: "0.0009" });
+    expect(quota.cacheEstimate).toBeUndefined();
+  } finally { h.service.dispose(); }
+});
+
+// B4.4 regression row: zero cached tokens is a miss; usage that reports no cached count — or no usage
+// statistics at all — is unknown; a miss is never invented without a reported zero count.
+test("zero cached tokens is a miss; absent usage or an absent cached count is unknown", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const settle = async () => (await h.service.startManualReplay(chatId, await h.manualIntent()))?.done;
+    const miss = { outcome: "miss", costUsd: "0.0009", cachedTokens: 0 } as const;
+    const noStatistics = { outcome: "unknown", costUsd: null, cachedTokens: null } as const;
+    const costWithoutCount = { outcome: "unknown", costUsd: "0.0009", cachedTokens: null } as const;
+    h.onWarm(() => echo({ id: "zero-cached", cached: 0 }));
+    expect(await settle()).toEqual(miss);
+    h.onWarm(() => echo({ id: "no-usage", noUsage: true })); // no usage statistics → no cost either
+    expect(await settle()).toEqual(noStatistics);
+    h.onWarm(() => echo({ id: "no-cached-key", cached: null })); // usage.cost present, cached_tokens key absent
+    expect(await settle()).toEqual(costWithoutCount);
+    expect(h.rows()).toHaveLength(3);
+    expect(h.rows()[1]).toMatchObject({ cost: null, cacheReadTokens: null });
+    expect(h.rows()[2]).toMatchObject({ cost: "0.0009", cacheReadTokens: null });
+  } finally { h.service.dispose(); }
+});
+
+// B4.5/B4.6 regression rows: cached tokens above the reported input and every incomplete completion shape
+// of the probe settle unknown; the reported charge is kept in the ledger in full and none counts as a hit.
+test("impossible token counts and incomplete completion JSON settle unknown with the reported cost kept", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const settle = async () => (await h.service.startManualReplay(chatId, await h.manualIntent()))?.done;
+    const impossible = { outcome: "unknown", costUsd: "0.0009", cachedTokens: 5000 } as const;
+    const kept = { outcome: "unknown", costUsd: "0.0009", cachedTokens: 4500 } as const;
+    h.onWarm(() => echo({ id: "over-input", input: 100, cached: 5000 }));
+    expect(await settle()).toEqual(impossible);
+    expect(h.rows()[0]).toMatchObject({ inputTokens: 100, cacheReadTokens: 5000, cost: "0.0009", cacheEventAt: null });
+    h.onWarm(() => echo({ id: "empty-choices", choices: [] }));
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ id: "wrong-role", finish: "stop", role: "user" }));
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ id: "tool-calls", toolCalls: true }));
+    expect(await settle()).toEqual(kept);
+    h.onWarm(() => echo({ omitId: true })); // no generation id → the answer proved no result
+    expect(await settle()).toEqual(kept);
+    expect(h.warms).toHaveLength(5);
+    expect(h.rows()).toHaveLength(5);
+    for (const row of h.rows()) expect(row.cost).toBe("0.0009");
+  } finally { h.service.dispose(); }
+});
+
+// B4.7 regression row: a 429 answer with Retry-After is the provider's error with its message — exactly
+// one request, never retried after the clock moves on; Retry-After is not read anywhere.
+test("a 429 refusal with Retry-After is a provider error, sent once and never retried", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => Response.json({ error: { message: "Rate limit exceeded for this model" } }, { status: 429, headers: { "Retry-After": "1" } }));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const refusal = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 429, message: "Rate limit exceeded for this model" } } as const;
+    expect(await action?.done).toEqual(refusal);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ max_tokens: 1, stream: false });
+    await h.clock.jump(1_200_000);
+    expect(h.warms).toHaveLength(1); // no automatic resubmission
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: null, cacheReadTokens: null, generationId: null })]);
+  } finally { h.service.dispose(); }
+});
+
+// B4.10/B4.11 regression rows: all five outcomes are distinguishable end to end, each read back through
+// the Quota route; the unknown leg's known cost survives the unconfirmed route identity in the ledger.
+test("all five outcomes settle distinctly and each reads back through the Quota route", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const read = async () => chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    const lastResult = async () => {
+      const quota = await read();
+      if (quota.manualWarm?.status !== "ready" || !quota.manualWarm.lastResult) throw new Error("Expected a ready manual action with lastResult");
+      return quota.manualWarm.lastResult;
+    };
+    const settle = async () => {
+      const done = await (await h.service.startManualReplay(chatId, await h.manualIntent()))?.done;
+      if (!done) throw new Error("The manual action was not accepted");
+      return done;
+    };
+    // not-sent first, on a cold mirror: a failed catalogue lookup sends nothing and records nothing.
+    const notSentResult = { outcome: "not-sent", costUsd: null, cachedTokens: null } as const;
+    const missResult = { outcome: "miss", costUsd: "0.0009", cachedTokens: 0 } as const;
+    const unknownKept = { outcome: "unknown", costUsd: "0.0009", cachedTokens: 4500 } as const;
+    const refusedResult = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 429, message: "Rate limit exceeded for this model" } } as const;
+    h.failLookups(true);
+    const notSent = await settle();
+    expect(notSent).toEqual(notSentResult);
+    expect(await lastResult()).toEqual(notSentResult);
+    h.failLookups(false);
+    h.onWarm(() => echo({ id: "distinct-hit" }));
+    const hitResult = await settle();
+    expect(hitResult).toEqual(hit);
+    expect(await lastResult()).toEqual(hit);
+    h.onWarm(() => echo({ id: "distinct-miss", cached: 0 }));
+    const miss = await settle();
+    expect(miss).toEqual(missResult);
+    expect(await lastResult()).toEqual(missResult);
+    // unknown: a second same-provider endpoint past the catalogue window makes the tag-less echo
+    // ambiguous — the route identity is unconfirmed, the reported cost is kept (B4.10).
+    h.setExtraCatalogue([{ tag: "google-ai-studio/alt/flex", provider_name: routes[0].provider, service_tier: "flex",
+      supports_implicit_caching: false, supported_parameters: ["max_tokens"], pricing: {} }]);
+    await h.clock.jump(OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS + 1);
+    h.onWarm(() => echo({ id: "distinct-unknown" }));
+    const unknownOutcome = await settle();
+    expect(unknownOutcome).toEqual(unknownKept);
+    expect(await lastResult()).toEqual(unknownKept);
+    h.onWarm(() => Response.json({ error: { message: "Rate limit exceeded for this model" } }, { status: 429 }));
+    const refused = await settle();
+    expect(refused).toEqual(refusedResult);
+    expect(await lastResult()).toEqual(refusedResult);
+    const distinct = new Set([hitResult, miss, unknownOutcome, refused, notSent].map((entry) => JSON.stringify(entry)));
+    expect(distinct.size).toBe(5);
+    expect(h.warms).toHaveLength(4); // not-sent never opened the transport
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.0009", "0.0009", "0.0009", null]);
+  } finally { h.service.dispose(); }
+});
+
+// The classification no longer waits on a known cost (owner ruling 2026-12-18): a reported cached count
+// without any reported cost still classifies, and the null cost reaches the result and the ledger — the
+// spend summary counts the request as one of unknown cost, never as zero.
+test("a reported cached count without a reported cost still classifies as a hit", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => echo({ id: "costless", cost: null }));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const costlessHit = { outcome: "hit", costUsd: null, cachedTokens: 4500 } as const;
+    expect(await action?.done).toEqual(costlessHit);
+    expect(h.rows()).toEqual([expect.objectContaining({ cost: null, cacheReadTokens: 4500 })]);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 1, knownCount: 0, unknownCount: 1, knownCostUsd: "0" });
+  } finally { h.service.dispose(); }
+});
+
+// A4.7's runtime-lane half (the research could only demonstrate it on the capture lane): a reasoning
+// burst far above the one-token wire classifies by its reported cached count — no local output estimate
+// rejects the provider's statistics (owner ruling 2026-12-18) — and the ledger carries the charge
+// exactly as the provider reports it. An answer without usage statistics still proves no result.
+test("a reasoning burst classifies by its reported cached count and the ledger keeps the charge in full", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => echo({ id: "reasoning-burst", output: 40 })); // 40 completion tokens far above the old 16-token floor
+    const burst = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await burst?.done).toEqual(hit);
+    h.onWarm(() => echo({ id: "reasoning-in-limit", output: 5 })); // the in-limit control verifies as well
+    const control = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await control?.done).toEqual(hit);
+    h.onWarm(() => echo({ id: "no-usage", noUsage: true })); // no usage block → no reported counts → the answer proves no result
+    const bare = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const noStatistics = { outcome: "unknown", costUsd: null, cachedTokens: null } as const;
+    expect(await bare?.done).toEqual(noStatistics);
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.0009", "0.0009", null]);
+  } finally { h.service.dispose(); }
+});
+
+// A 2xx answer whose JSON carries an `error`, and a failure body that is not JSON, are both the
+// provider's error — the message is what the shared provider-error body reader returns from the body.
+test("a 2xx error envelope and a non-JSON failure body are provider errors with the reader's message", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => Response.json({ error: { code: 503, message: "The upstream provider is temporarily unavailable" } }));
+    const first = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const envelope = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 200, message: "The upstream provider is temporarily unavailable" } } as const;
+    expect(await first?.done).toEqual(envelope);
+    h.onWarm(() => new Response("upstream connect error or timeout", { status: 502, headers: { "content-type": "text/plain" } }));
+    const second = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const rawBody = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 502, message: "upstream connect error or timeout" } } as const;
+    expect(await second?.done).toEqual(rawBody);
+    expect(h.warms).toHaveLength(2);
+    expect(h.rows().map((row) => row.cost)).toEqual([null, null]);
   } finally { h.service.dispose(); }
 });
 
@@ -589,18 +883,30 @@ test("OFF does not abort an accepted manual shot, but foreground cancels it and 
   } finally { h.service.dispose(); }
 });
 
-// Moved from the capture path (it needed a foreground send to mint a capture): the runtime path offers the action cold from live chat state, and a 503 settles with cachedTokens null in the result.
-test("manual capacity refusal is not retried and does not masquerade as a verified miss", async () => {
+// Moved from the capture path (it needed a foreground send to mint a capture): the runtime path offers the action cold from live chat state, and a refusal is the provider's error with an unknown cost.
+test("a manual capacity refusal is the provider's error with an unknown cost and is never retried", async () => {
   const h = await setup(routes[0], { warmingEnabled: false }, true);
   try {
-    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
-    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
-    h.onWarm(() => new Response(null, { status: 503, headers: { "Retry-After": "1" } }));
-    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
-    const refusal = { outcome: "unknown", costUsd: "0", cachedTokens: null } as const;
+    await h.seedSwipe("Current question");
+    h.onWarm(() => Response.json({ error: { message: "Provider capacity exceeded, retry later" } }, { status: 503, headers: { "Retry-After": "1" } }));
+    const first = await h.manualIntent();
+    const action = await h.service.startManualReplay(chatId, first);
+    const refusal = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+      providerError: { status: 503, message: "Provider capacity exceeded, retry later" } } as const;
     expect(await action?.done).toEqual(refusal);
-    await h.clock.jump(600_000);
     expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ max_tokens: 1, stream: false });
+    await h.clock.jump(600_000); // past any Retry-After — no resubmission
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", cost: null, cacheReadTokens: null, generationId: null })]);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 1, knownCount: 0, unknownCount: 1, knownCostUsd: "0" });
+    const next = await h.manualIntent();
+    expect(next.actionId).not.toBe(first.actionId);
+    h.onWarm(() => h.reply("warm-after-refusal"));
+    const second = await h.service.startManualReplay(chatId, next);
+    expect(await second?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(2);
   } finally { h.service.dispose(); }
 });
 

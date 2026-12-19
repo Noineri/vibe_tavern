@@ -261,15 +261,17 @@ function replayInput(pricing: object = carbonRates, model = "google/gemini-4-car
   };
 }
 
-test("manual admission carries the wire and output bound only, without an input bound, allowance or price", () => {
+test("manual admission carries the wire only, without a bound, allowance or price", () => {
   const ctx = replayInput();
   const manual = { now: ctx.now, binding: ctx.binding, route: ctx.route, settings: ctx.capture.settings };
   const decision = decideOpenRouterManual(manual);
   expect(decision).toMatchObject({ admissible: true, wire: { model: ctx.binding.model, service_tier: "flex",
-    provider: { only: ["google-ai-studio/flex"], allow_fallbacks: false } }, outputTokensUpperBound: 16 });
-  // The manual lane reserves nothing (owner ruling 2026-12-18); no key limit, balance or price can deny it.
+    provider: { only: ["google-ai-studio/flex"], allow_fallbacks: false } } });
+  // The manual lane reserves and bounds nothing (owner ruling 2026-12-18); no key limit, balance or
+  // price can deny it, and no local output estimate bounds the provider's answer.
   expect(decision).not.toHaveProperty("reservationUsd");
   expect(decision).not.toHaveProperty("inputTokensUpperBound");
+  expect(decision).not.toHaveProperty("outputTokensUpperBound");
   expect(decideOpenRouterManual({ ...manual, route: { ...ctx.route, pricesFreshSince: now + 1 } })).toEqual({ admissible: false, reason: "unverified-route" });
 });
 
@@ -294,7 +296,8 @@ test("manual dispatch prepares offline and revalidates only the authority", asyn
   expect(approved).toBeDefined();
   if (!approved) throw new Error("Expected admitted manual dispatch");
   expect(approved.candidate.messagesBytes).not.toContain("excluded");
-  expect(approved.decision).toMatchObject({ admissible: true, outputTokensUpperBound: 16 });
+  expect(approved.decision).toMatchObject({ admissible: true, wire: { service_tier: "flex" } });
+  expect(approved.decision).not.toHaveProperty("outputTokensUpperBound");
   expect(await prepareManualDispatch({ ...base, revalidate: async () => null })).toBeUndefined();
   let revalidated = false;
   expect(await prepareManualDispatch({ ...base, route: { ...ctx.route, pricesFreshSince: now + 1 }, revalidate: async () => {

@@ -31,10 +31,13 @@ const route = (refresh: OpenRouterEndpointsRefresh | undefined, pricesFreshSince
 test("admits a priceless endpoint observed inside the window, without an input bound and without an allowance", () => {
   // Prices are absent and the catalogue is hours old — inside the manual warm's local-catalogue window.
   const decision = decideOpenRouterManual({ now, binding: binding(), route: route(catalogue({}, now - 3_600_000)), settings: {} });
-  expect(decision).toEqual({ admissible: true, wire: { model, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" },
-    outputTokensUpperBound: 16 });
+  expect(decision).toEqual({ admissible: true, wire: { model, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" } });
   expect(decision).not.toHaveProperty("reservationUsd");
   expect(decision).not.toHaveProperty("inputTokensUpperBound");
+  // The output estimate leaves admission only as the unsupported-body denial of malformed reasoning
+  // settings; the admissible result carries no bound — the manual lane classifies on the answer's
+  // shape and the reported counts, never on a local output estimate.
+  expect(decision).not.toHaveProperty("outputTokensUpperBound");
 });
 
 test("refuses an unknown tag, a preference without one, an incomplete binding, an unsendable body and an unverified catalogue", () => {

@@ -30,5 +30,5 @@ export async function prepareManualDispatch(input: {
   const decision = decideOpenRouterManual({ now: final.now, binding: { chatId, branchId, providerProfileId: profile.id, keyRevision,
     model, connection, preference }, route, settings: candidate.settings });
   if (!decision.admissible) return undefined;
-  return { candidate, decision, classify: classifyManualReplay(decision, pin) };
+  return { candidate, decision, classify: classifyManualReplay(pin) };
 }

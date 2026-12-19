@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { isOpenRouterMoney, resolveProviderAuthorization, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import type { ChatOpenRouterManualWarmOutcome } from "@vibe-tavern/api-contracts";
 import type { OpenRouterRequest } from "@vibe-tavern/db";
 import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import type { OpenRouterEndpointsRefresh } from "../providers/openrouter-endpoints-mirror.js";
 import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute, type OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
-import { classifyReplay, type ApprovedReplay, type ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
+import { classifyReplay, type ApprovedReplay, type ObservedReplayOutcome, type WarmDispatchResult } from "./openrouter-warm-replay-schedule.js";
 
 export interface ManualReplayCapture {
   readonly actionId: string;
@@ -25,8 +26,11 @@ export interface ManualReplayIntent {
   route: string;
 }
 
+/** The legacy capture lane's settled state: the contract's manual-warm outcome list — `provider-error`
+ * reaches it through the shared manual lane of dispatchWarm, with the provider's message living only on
+ * the runtime result, not on this settled shape. */
 export interface ManualReplayResult {
-  outcome: ObservedReplayOutcome | "not-sent";
+  outcome: ChatOpenRouterManualWarmOutcome;
   costUsd: string | null;
 }
 
@@ -34,7 +38,7 @@ export type ManualReplayScope = { chatId: string; branchId: string };
 type Current = { profile: StoredProviderProfileWithAuthorization; keySpendLimit: OpenRouterWarmAllowance["keySpendLimit"] };
 type Classifier = (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome;
 type ManualTransport = (transport: ProviderFetch, profile: Current["profile"], admission: ApprovedReplay, now: number,
-  timeoutMs: number, classify: Classifier) => Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
+  timeoutMs: number, classify: Classifier) => Promise<WarmDispatchResult | undefined>;
 
 export const manualReplayIntent = ({ actionId, foreground, candidate }: ManualReplayCapture): ManualReplayIntent => ({
   actionId, requestId: foreground.requestId, branchId: foreground.branchId, profileId: candidate.providerProfileId,

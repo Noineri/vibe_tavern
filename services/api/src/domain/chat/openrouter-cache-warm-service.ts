@@ -1,10 +1,11 @@
 import type { OpenRouterRequest } from "@vibe-tavern/db";
-import type { ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
+import type { ChatOpenRouterManualWarmProviderError, ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
 import {
-  COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isPositiveOpenRouterDecimal, log,
+  COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isPositiveOpenRouterDecimal, isRecord, log,
   resolveOpenRouterWarmingLimits, resolveProviderAuthorization, sumOpenRouterMoney, type AgentRunOwner, type StoredProviderProfileWithAuthorization,
 } from "@vibe-tavern/domain";
 import { observeOpenRouterResponse } from "../../infrastructure/ai/openrouter-observation.js";
+import { extractProviderErrorBodyText, readProviderErrorBody } from "../../infrastructure/ai/provider-error-body.js";
 import { serializeOpenRouterWarmRequest } from "../../infrastructure/ai/openrouter-warm-request.js";
 import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterPreparedReplay, OpenRouterPreparedWarmCandidate } from "../../infrastructure/ai/provider-execution-types.js";
 import type { AgentRunRegistry } from "../agent/agent-run-registry.js";
@@ -14,7 +15,8 @@ import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { buildHeaders, isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
-import { decideOpenRouterWarm, type OpenRouterWarmGuardInput } from "./openrouter-warm-guard.js";
+import { realClock, type ActiveEpisode, type Allowance, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
+import { decideOpenRouterWarm } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 import { boundedWarmCompletion, classifyReplay, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type ObservedReplayOutcome, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
@@ -25,33 +27,6 @@ const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
 const LEASE_MS = 30_000;
 const LEAD_MS = 20_000;
 const REQUEST_MS = 5_000;
-
-interface WarmClock {
-  now(): number;
-  schedule(at: number, run: () => void | Promise<void>): () => void;
-}
-const realClock: WarmClock = {
-  now: Date.now,
-  schedule(at, run) {
-    const timer = setTimeout(() => { void run(); }, Math.max(0, at - Date.now()));
-    timer.unref();
-    return () => clearTimeout(timer);
-  },
-};
-
-type Allowance = OpenRouterWarmGuardInput["allowance"];
-type Echo = NonNullable<OpenRouterWarmGuardInput["prefix"]["reportedRoute"]>;
-type Estimate = NonNullable<OpenRouterWarmGuardInput["prefix"]["estimate"]>;
-
-/** A verified, receipt-based interpretation for this prepared body, not a catalogue assertion or a tokenizer guess. */
-interface WarmProof {
-  billingAuthScheme: OpenRouterWarmGuardInput["binding"]["billingAuthScheme"];
-  priceBasis: OpenRouterWarmGuardInput["route"]["priceBasis"];
-  reusablePrefixTokensLowerBound: number | null;
-  inputTokensUpperBound: number | null;
-  hasReasoning: boolean | null;
-  maxPriceSupported: boolean;
-}
 
 /** The warm service's constructor deps; the production assembly lives in openrouter-cache-warm-factory.ts. */
 export interface WarmDeps {
@@ -73,47 +48,6 @@ export interface WarmDeps {
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
   manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant"> & { notify(chatId: string): void };
-}
-
-interface Capture<Candidate = OpenRouterPreparedWarmCandidate> {
-  candidate: Candidate;
-  requestId: string;
-  observation?: OpenRouterObservation;
-  authority?: string | null;
-  lineage?: OpenRouterWarmLineage;
-}
-interface WarmEpisode<Candidate> {
-  chatId: string;
-  branchId: string;
-  capture: Capture<Candidate>;
-  foreground: OpenRouterRequest;
-  foregroundCompletedAt: number;
-  settled: string;
-  attempts: number;
-  attempted: boolean;
-  leaseBound: boolean;
-  controller: AbortController;
-  cancelTimer?: () => void;
-}
-interface Episode extends WarmEpisode<OpenRouterPreparedWarmCandidate> {
-  lane: "sliding";
-  latestReceipt: OpenRouterRequest;
-  estimate: Estimate;
-}
-interface ReplayEpisode extends WarmEpisode<OpenRouterPreparedReplay> {
-  lane: "replay";
-  limits?: SavedWarmLimits;
-  nextAt: number;
-}
-type ActiveEpisode = Episode | ReplayEpisode;
-type ManualDispatch = Pick<ReplayEpisode, "chatId" | "branchId" | "capture" | "attempts" | "controller"> & { lane: "manual"; foreground: Pick<OpenRouterRequest, "providerProfileId" | "keyRevision"> };
-interface Flight {
-  lane: "sliding" | "replay" | "manual";
-  profileId: string;
-  keyRevision: string;
-  reservation: string | null;
-  wait: Promise<void>;
-  deadline: number;
 }
 
 function rowEcho(row: Pick<OpenRouterRequest, "provider" | "serviceTier" | "endpointTag" | "pinMismatch">): Echo {
@@ -736,7 +670,7 @@ export class OpenRouterCacheWarmService {
    * reservation only where one exists, and the cost-against-reservation check applies only then. */
   private async dispatchWarm(episode: ActiveEpisode | ManualDispatch, fetcher: ProviderFetch, profile: StoredProviderProfileWithAuthorization,
     decision: { reservationUsd?: string | null; wire: OpenRouterPinWire }, now: number, timeoutMs: number,
-    classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome) {
+    classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome): Promise<WarmDispatchOutcome | undefined> {
     const { chatId, branchId, capture: { candidate }, foreground: { providerProfileId, keyRevision } } = episode;
     const eligible = () => episode.lane === "manual" ? !this.foreground.has(chatId) && !episode.controller.signal.aborted : this.canAttempt(episode);
     if (!eligible() || this.flights.has(chatId)) return;
@@ -749,16 +683,38 @@ export class OpenRouterCacheWarmService {
         sentAt: now, purpose: "warm", freeAttempt: false });
       let receipt: OpenRouterObservation = { sentAt: now };
       let outcome: ObservedReplayOutcome = "unknown";
+      /** Assigned when the provider's own answer is a failure; the outcome string and the failure answer
+       * live in one value so the settlement's type carries their correlation. */
+      let failure: { outcome: "provider-error"; providerError: ChatOpenRouterManualWarmProviderError } | undefined;
       const signal = episode.controller.signal;
       try {
         episode.attempts++;
         const response = await fetcher(COMPLETIONS, { method: "POST", redirect: "error", headers: buildHeaders(profile.apiKey ?? "", true, COMPLETIONS),
            body: serializeOpenRouterWarmRequest(candidate, decision.wire), signal });
-        if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
+        if (episode.lane === "manual" && !response.ok) {
+          // A refused manual warm is the provider's error with the provider's message (owner ruling
+          // 2026-12-18): no cost is stamped, so the receipt keeps what the provider reported — normally
+          // nothing — the ledger row keeps a null cost and the spend summary counts the request as one
+          // of unknown cost. Never retried; Retry-After is not read.
+          failure = { outcome: "provider-error", providerError: { status: response.status, message: await readProviderErrorBody(response) } };
+        } else if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
           const observed = observeOpenRouterResponse(response, [], now, undefined, { settle: (value) => { receipt = value; } });
-          const value: unknown = await observed.json();
-          if (eligible() && this.clock.now() < deadline && !!receipt.generationId && isOpenRouterMoney(receipt.cost)
-            && (decision.reservationUsd == null || compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0)) outcome = classify(value, receipt);
+          // The body is read once as text: the parsed value classifies, and a 2xx envelope that carries
+          // an `error` gets its message from the shared reader's parsed-envelope half, with the raw body
+          // text as the reader's own fallback message.
+          const body = await observed.text();
+          const value: unknown = JSON.parse(body);
+          if (episode.lane === "manual" && isRecord(value) && value.error) {
+            const message = extractProviderErrorBodyText(value);
+            failure = { outcome: "provider-error", providerError: { status: response.status, message: message === null ? body.trim() : message.trim() } };
+          } else if (eligible() && this.clock.now() < deadline && !!receipt.generationId && (episode.lane === "manual"
+            || (isOpenRouterMoney(receipt.cost) && (decision.reservationUsd == null
+              || compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0)))) {
+            // The manual lane classifies on the reported counts alone (owner ruling 2026-12-18): a known
+            // cost is no longer a precondition and the reservation never gates a manual request; the
+            // automatic lanes keep requiring a money cost under the reservation.
+            outcome = classify(value, receipt);
+          }
         } else {
           if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) receipt.cost = "0";
           await response.body?.cancel();
@@ -766,11 +722,13 @@ export class OpenRouterCacheWarmService {
       } catch {
         // A transport abort or malformed body is not evidence of a cache read; keep any observed spend.
         outcome = "unknown";
+        failure = undefined;
       } finally {
         settle(outcome === "hit" && episode.lane === "sliding" ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m",
           cachePrefixIdentity: episode.capture.candidate.prefixIdentity, cacheRouteTag: candidate.routeTag, cacheEventAt: now } : receipt);
       }
-      return { outcome, receipt, row: this.deps.meter.cacheReceipts(chatId).find((row) => row.requestId === requestId) };
+      const row = this.deps.meter.cacheReceipts(chatId).find((row) => row.requestId === requestId);
+      return failure ? { ...failure, receipt, row } : { outcome, receipt, row };
     } finally {
       timeout?.();
       this.flights.delete(chatId);

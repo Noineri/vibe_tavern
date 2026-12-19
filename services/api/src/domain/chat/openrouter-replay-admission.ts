@@ -116,11 +116,13 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
   return isWarmCount(bound) ? bound : null;
 }
 
-/** The manual warm's admission result: the wire and the output bound only. The manual lane reserves
- * nothing (owner ruling 2026-12-18); OpenRouterReplayDecision's reservationUsd and inputTokensUpperBound
- * keep serving the automatic lane and the legacy capture path. */
+/** The manual warm's admission result: the wire only. The manual lane reserves nothing and bounds
+ * nothing (owner ruling 2026-12-18); OpenRouterReplayDecision's reservationUsd, inputTokensUpperBound
+ * and outputTokensUpperBound keep serving the automatic lane and the legacy capture path. The output
+ * estimate survives inside admission solely as the sanity check on malformed reasoning settings — its
+ * number never leaves, because it never bounds the provider's answer. */
 export type OpenRouterManualDecision =
-  | { admissible: true; wire: OpenRouterPinWire; outputTokensUpperBound: number }
+  | { admissible: true; wire: OpenRouterPinWire }
   | { admissible: false; reason: "invalid-preference" | "unverified-route" | "unmatched-replay" | "unsupported-body" };
 
 const denyManual = (reason: Extract<OpenRouterManualDecision, { admissible: false }>["reason"]): OpenRouterManualDecision =>
@@ -128,8 +130,8 @@ const denyManual = (reason: Extract<OpenRouterManualDecision, { admissible: fals
 
 /** Admit the freshly assembled manual swipe on authority and wire shape alone; a manual request has no
  * foreground receipt. The manual warm is a deliberate paid action of the user, like an ordinary
- * generation (owner ruling 2026-12-18): no input bound, no allowance, no price read — OpenRouter's own
- * error answers insufficient funds, and the metering ledger keeps recording actual charges. */
+ * generation (owner ruling 2026-12-18): no input bound, no output bound, no allowance, no price read —
+ * OpenRouter's own error answers insufficient funds, and the metering ledger keeps recording actual charges. */
 export function decideOpenRouterManual(input: {
   now: number;
   binding: OpenRouterReplayAdmissionInput["binding"];
@@ -142,9 +144,12 @@ export function decideOpenRouterManual(input: {
   const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag, connection: binding.connection });
   if (!pin) return denyManual("unverified-route");
   if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return denyManual("unmatched-replay");
+  // The output estimate stays as the admission-side sanity check on malformed reasoning settings (a
+  // non-numeric budget is unsendable); its number no longer leaves admission and never bounds the
+  // provider's answer — the manual lane classifies on the answer's shape and the reported counts.
   const outputTokensUpperBound = estimateOutputBound(settings);
   if (!pin.endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return denyManual("unsupported-body");
-  return { admissible: true, wire: pin.wire, outputTokensUpperBound };
+  return { admissible: true, wire: pin.wire };
 }
 
 function replayReservation(endpoint: OpenRouterEndpoint, inputTokens: number, outputTokensUpperBound: number): string | null {

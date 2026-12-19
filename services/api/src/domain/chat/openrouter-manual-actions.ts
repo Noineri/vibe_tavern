@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { brandId, GENERATION_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type MessageId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import type { ChatOpenRouterManualWarmOutcome, ChatOpenRouterManualWarmProviderError } from "@vibe-tavern/api-contracts";
 import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
 import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
@@ -9,9 +10,16 @@ import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.
 import { prepareManualDispatch } from "./openrouter-manual-dispatch.js";
 import type { ManualReplayIntent } from "./openrouter-manual-replay.js";
 import type { OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
-import type { ApprovedManualReplay, ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
+import type { ApprovedManualReplay, ObservedReplayOutcome, WarmDispatchResult } from "./openrouter-warm-replay-schedule.js";
 
-export type ManualActionResult = { outcome: ObservedReplayOutcome | "not-sent"; costUsd: string | null; cachedTokens: number | null };
+/** The manual warm's settlement as the Quota route reports it: OpenRouter's statistics alone — the
+ * reported cached count and the reported cost, never a local estimate and never an invented zero.
+ * `provider-error` carries the provider's own failure answer; a request that was not sent carries
+ * no statistics at all. */
+export type ManualActionResult =
+  | { outcome: Exclude<ChatOpenRouterManualWarmOutcome, "provider-error" | "not-sent">; costUsd: string | null; cachedTokens: number | null }
+  | { outcome: "provider-error"; costUsd: string | null; cachedTokens: number | null; providerError: ChatOpenRouterManualWarmProviderError }
+  | { outcome: "not-sent"; costUsd: null; cachedTokens: null };
 type Current = { profile: StoredProviderProfileWithAuthorization; keySpendLimit: OpenRouterWarmAllowance["keySpendLimit"] };
 type PreparedInput = Parameters<typeof prepareManualDispatch>[0];
 type Message = NonNullable<Awaited<ReturnType<StoreContainer["messages"]["getLastMessage"]>>>;
@@ -32,11 +40,11 @@ export interface OpenRouterManualActionsDeps {
   catalogue(model: string, transport: ProviderFetch, signal: AbortSignal, now: number): Promise<OpenRouterEndpointsRefresh | null>;
   dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
     decision: ApprovedManualReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
-    Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
+    Promise<WarmDispatchResult | undefined>;
   changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult, intent?: ManualReplayIntent): void;
 }
 type Entry = { intent: ManualReplayIntent; binding: string; state?: "pending"; lastResult?: ManualActionResult };
-const notSent: ManualActionResult = { outcome: "not-sent", costUsd: null, cachedTokens: null };
+const notSent: Extract<ManualActionResult, { outcome: "not-sent" }> = { outcome: "not-sent", costUsd: null, cachedTokens: null };
 const sameIntent = (a: ManualReplayIntent, b: ManualReplayIntent) => a.actionId === b.actionId && a.requestId === b.requestId
   && a.branchId === b.branchId && a.profileId === b.profileId && a.model === b.model && a.route === b.route;
 
@@ -143,7 +151,11 @@ export class OpenRouterManualActions {
       if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
       dispatched = true;
       const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
-      return result ? { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null } : notSent;
+      // Assembled from the settled row's cost and cacheReadTokens — the provider's statistics; a
+      // provider error additionally carries the provider's own failure answer from the dispatch.
+      return result ? (result.outcome === "provider-error"
+        ? { outcome: "provider-error", costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null, providerError: result.providerError }
+        : { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null }) : notSent;
     };
     const running = run().catch(() => dispatched ? { ...notSent, outcome: "unknown" as const } : notSent);
     const done = Promise.race([completion.promise, running]).then((result) => {

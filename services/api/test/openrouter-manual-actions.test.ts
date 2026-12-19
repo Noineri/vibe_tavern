@@ -130,6 +130,27 @@ test("revalidates authority after the catalogue lookup before preparing or sendi
   actions.dispose();
 });
 
+test("a provider error carries the provider's answer, a request not sent carries no statistics", async () => {
+  const h = await setup();
+  const actions = new OpenRouterManualActions(h.deps);
+  const offered = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offered) throw new Error("Expected action");
+  h.deps.dispatch = async () => ({ outcome: "provider-error", providerError: { status: 503, message: "Provider capacity exceeded" } });
+  const refused = await actions.startManualReplay(h.chatId, offered.intent);
+  if (!refused) throw new Error("Expected start");
+  const refusal = { outcome: "provider-error", costUsd: null, cachedTokens: null,
+    providerError: { status: 503, message: "Provider capacity exceeded" } } as const;
+  expect(await refused.done).toEqual(refusal);
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual(refusal);
+  const next = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!next) throw new Error("Expected the rotated action");
+  h.deps.dispatch = async () => undefined;
+  const unsent = await actions.startManualReplay(h.chatId, next.intent);
+  if (!unsent) throw new Error("Expected start");
+  expect(await unsent.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+  actions.dispose();
+});
+
 test("abort settles promptly but keeps the flight busy until a late charged dispatch completes", async () => {
   const h = await setup();
   const parked = Promise.withResolvers<{ outcome: "hit"; row: OpenRouterRequest }>();
