@@ -24,8 +24,10 @@
  * metrics yet shows its own label. The compact button turns urgent at >= 80%
  * and is inert while a turn streams. While a manual compaction runs
  * (`isCompacting`) the SAME button becomes the cancel: enabled, the
- * `copilot_context_compact_cancel` label, the pulse kept — cancelling is not a
- * compact, so it stays available even mid-stream; only STARTING one is gated.
+ * `copilot_context_compact_cancel` label, and the icon slot shows the MemBadge
+ * loading spinner (loading, not blinking — owner 2026-12-19) — cancelling is
+ * not a compact, so it stays available even mid-stream; only STARTING one is
+ * gated.
  */
 
 import { cn } from "../../../lib/cn.js";
@@ -211,13 +213,19 @@ export function AgentContextMeter({
             "disabled:cursor-default disabled:opacity-50 disabled:hover:bg-s3",
           )}
         >
-          <Icons.Stack className={cn("h-3 w-3 shrink-0", isCompacting && "animate-pulse")} />
+          {isCompacting ? (
+            <CompactingSpinner />
+          ) : (
+            <Icons.Stack className="h-3 w-3 shrink-0" />
+          )}
           {/* Footer width budget: the desktop popover is a fixed 280 px (250 px
               of content) and this row holds this button + the Auto toggle, so
               the cancel label must stay short — a 16-character label measured
               255.6 px at UI font size 18 on 2026-12-19 and overflowed the row.
               The shipped EN/RU pair for `copilot_context_compact_cancel` fits
-              at every size; reword it only with this arithmetic redone. */}
+              at every size; reword it only with this arithmetic redone. The
+              compacting spinner is 12 px where the icon is 13 px — the row
+              gets one pixel shorter in cancel mode, never wider. */}
           <span>{t(isCompacting ? "copilot_context_compact_cancel" : "copilot_context_compact")}</span>
         </button>
 
@@ -231,6 +239,17 @@ export function AgentContextMeter({
         </div>
       </div>
     </div>
+  );
+}
+
+/** The compacting indicator in the footer button's icon slot — the same loading spinner as MemBadge's generating state (owner 2026-12-19: loading, not blinking). */
+function CompactingSpinner() {
+  return (
+    <span
+      data-testid="copilot-context-compacting-spinner"
+      className="block h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-t3 border-t-transparent"
+      aria-hidden="true"
+    />
   );
 }
 

@@ -122,20 +122,19 @@ describe("ExperienceContextMeter", () => {
     sending.unmount();
   });
 
-  it("while compacting the SAME button becomes the cancel: enabled, cancel label, click routed to onCancelCompact", () => {
+  it("while compacting the SAME button becomes the cancel: enabled, cancel label, the MemBadge spinner in the icon slot", () => {
     const onCancelCompact = mock();
     const onCompact = mock();
-    const { getByTestId } = renderMeter({ isCompacting: true, onCompact, onCancelCompact });
+    const { getByTestId, getByText } = renderMeter({ isCompacting: true, onCompact, onCancelCompact });
 
     const btn = getByTestId("copilot-context-compact-btn") as HTMLButtonElement;
     expect(btn.disabled).toBe(false);
     // The label is the cancel text (exact — "compact" is a prefix of "compact_cancel").
-    expect(btn.querySelector("span")?.textContent).toBe("copilot_context_compact_cancel");
-    // NOT asserted: a rendered `animate-pulse` on the icon. The source keeps
-    // the pulse expression (`isCompacting && "animate-pulse"`), but the raw
-    // `stack` icon (icons.tsx) takes no props and drops `className`, so the
-    // pulse never reaches the DOM today — "keeps the pulse it has today" keeps
-    // that source expression unchanged without pinning the accident.
+    expect(getByText("copilot_context_compact_cancel").textContent).toBe("copilot_context_compact_cancel");
+    // The icon slot shows the loading spinner (the MemBadge generating state's
+    // element, owner 2026-12-19) — no Stack icon while compacting.
+    expect(getByTestId("copilot-context-compacting-spinner")).toBeDefined();
+    expect(btn.querySelector("svg")).toBeNull();
 
     fireEvent.click(btn);
     expect(onCancelCompact).toHaveBeenCalledTimes(1);
@@ -147,12 +146,15 @@ describe("ExperienceContextMeter", () => {
     expect((getByTestId("copilot-context-compact-btn") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("fires onCompact when the button is clicked (the compact label, not the cancel)", () => {
+  it("fires onCompact when the button is clicked (the compact label, the Stack icon, no spinner)", () => {
     const onCompact = mock();
-    const { getByTestId } = renderMeter({ onCompact });
+    const { getByTestId, queryByTestId } = renderMeter({ onCompact });
 
     const btn = getByTestId("copilot-context-compact-btn");
     expect(btn.querySelector("span")?.textContent).toBe("copilot_context_compact");
+    // The spinner belongs to the compacting state only.
+    expect(queryByTestId("copilot-context-compacting-spinner")).toBeNull();
+    expect(btn.querySelector("svg")).not.toBeNull();
     fireEvent.click(btn);
     expect(onCompact).toHaveBeenCalledTimes(1);
   });
