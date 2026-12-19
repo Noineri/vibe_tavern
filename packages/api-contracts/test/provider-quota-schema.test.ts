@@ -461,7 +461,9 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: cancelled }).manualWarm).toEqual(cancelled);
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent,
       lastResult: { outcome: "provider-error", costUsd: null, cachedTokens: null, providerError: { status: 503 } } } }).success).toBe(false);
-    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "settled", intent, outcome: "hit", costUsd: null } }).success).toBe(true);
+    // The retired `settled` status no longer parses (owner ruling 2026-12-18): after a warm the state
+    // is `ready` with `lastResult`, and the outcome list lives only on `lastResult`.
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "settled", intent, outcome: "hit", costUsd: null } }).success).toBe(false);
     expect(chatOpenRouterQuotaQuerySchema.parse({ branchId: "brnch_1" })).toEqual({ branchId: "brnch_1" });
     expect(chatOpenRouterQuotaQuerySchema.safeParse({ branchId: "" }).success).toBe(false);
 

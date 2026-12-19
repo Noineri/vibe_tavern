@@ -100,14 +100,14 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       }
     }
     if (meterDispatch && wire && request && policy.replayReadBenefit) {
-      const manualEcho = receiptExpectation?.providerName && endpoint?.supportedParameters?.includes("max_tokens")
-        ? { provider: receiptExpectation.providerName, tagMayBeOmitted: receiptExpectation.providerTierUnambiguous === true } : undefined;
+      // The automatic replay lane's capture: a non-sliding warming-enabled foreground carries its
+      // prepared replay. The manual echo half that fed the retired capture buffer is gone with it
+      // (capture-based manual warm retired, owner ruling 2026-12-18).
       const explicitlySliding = policy.kind === "explicit" && policy.sliding && cache?.cacheRequestTtl === "5m";
       const autoReplay = !explicitlySliding && modelPreference?.warmingEnabled === true && !!resolveOpenRouterWarmingLimits(modelPreference);
-      if (manualEcho || autoReplay) {
-        const replay = prepareOpenRouterReplay(input, request, wire, manualEcho);
-        if (replay && warmCandidate && "prefixIdentity" in warmCandidate) warmCandidate = { ...warmCandidate, manualReplay: replay };
-        else if (replay) warmCandidate = autoReplay ? replay : { ...replay, manualOnly: true };
+      if (autoReplay) {
+        const replay = prepareOpenRouterReplay(input, request, wire);
+        if (replay) warmCandidate = replay;
       }
     }
     const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;

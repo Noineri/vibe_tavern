@@ -8,6 +8,7 @@ import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
+import { branchHistoryStamp } from "../src/domain/chat/openrouter-manual-actions.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
 import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
@@ -63,9 +64,12 @@ function reply(id: string, { cost = "0.008", read = 30_000, write = 0, provider 
     usage: { prompt_tokens: 30_002, completion_tokens: 1, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: write }, cost } });
 }
 
-async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", limitAttempts = 3, echo = "Anthropic", checkAuthority = false, production = false } = {}) {
+async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", limitAttempts = 3, echo = "Anthropic", production = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "vt-openrouter-warm-"));
   const stores = await createStoreContainer(":memory:", root);
+  // Before the fixture's foreground captures prompt authority: with the defaults in place the only
+  // thing that can move the hash afterwards is the mutation a test itself makes.
+  await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const timestamp = new Date(BASE).toISOString();
   stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
   stores.db.insert(chats).values({ id: CHAT, characterId: "character", activeBranchId: BRANCH, title: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
@@ -89,21 +93,28 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
   let handle = (n: number, _signal?: AbortSignal | null): Response | Promise<Response> => reply(`warm-${n}`);
   let refreshParked: { started: () => void; done: Promise<void> } | undefined;
   const makeService = () => {
+    const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
     const service = production ? createOpenRouterCacheWarmService(meter, new OpenRouterEndpointsMirror(root, () => new Date(clock.now())), stores,
-      async () => profile, { clock, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS, resolveFetch: async () => testFetch((url, init) => {
+      async () => profile, { clock, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS, chatRuntime: runtime.chatRuntime,
+      resolveFetch: async () => testFetch((url, init) => {
         if (String(url).endsWith("/endpoints")) { refreshes.push(clock.now()); return Response.json(CATALOG); }
         expect(url).toBe(`${ENDPOINT}/chat/completions`);
         sends.push({ body: String(init?.body), signal: init?.signal });
         return handle(sends.length, init?.signal);
       }) }) : new OpenRouterCacheWarmService({
-      // The application's window; this construction has no manual deps, so the value is inert here.
+      // The application's window.
       manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
-      meter, clock, resolveCurrent: async () => ({ profile, keySpendLimit,
+      meter, clock, resolveCurrent: async () => ({ profile,
         // The direct construction mirrors the factory: the key budget carries the limit the
         // sliding lane reads, with no settled key rows and no reading time (all rows count).
         keyBudget: keySpendLimit === null ? null : { poolId: "fixture", revisionPools: new Map([[profile.keyRevision ?? "", "fixture"]]),
           spendLimit: keySpendLimit, observedAtMs: null, settledRows: [] } }),
-      ...(checkAuthority ? { authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId) } : {}),
+      authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId),
+      manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id),
+        selectedVariant: (id) => stores.messages.getSelectedVariant(id),
+        branchHasAttachments: async (id) => stores.messages.branchHasAttachments(id),
+        historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
+        notify: () => meter.notifyManualWarmState(CHAT, BRANCH, profile.id) },
       refresh: async () => {
         refreshes.push(clock.now());
         if (refreshParked) {
@@ -206,7 +217,11 @@ test("coalesces devices, preserves the prepared prefix on wire, and settles a sl
 
 test("authority fingerprint changes when effective character, preset, or lorebook changes", async () => {
   const h = await setup();
-  const preset = await h.stores.presets.create({ name: "Preset", isDefault: true, systemPrompt: "before" });
+  // The fixture's ensured default preset is the effective one; an edit to it is what must move the fingerprint.
+  const ensured = (await h.stores.presets.listAll()).find((entry) => entry.isDefault);
+  if (!ensured) throw new Error("Missing fixture default preset");
+  const preset = ensured;
+  await h.stores.presets.update(preset.id, { systemPrompt: "before" });
   const lorebook = await h.stores.lorebooks.createLorebook({ name: "Lore", scopeType: "global", enabled: true });
   let previous = await snapshotOpenRouterWarmAuthority(h.stores, CHAT);
   expect(previous).toBeTruthy();
@@ -224,8 +239,12 @@ test("authority fingerprint changes when effective character, preset, or loreboo
 });
 
 test.each(["character", "preset", "lorebook"] as const)("effective %s edits stop warming before refresh", async (kind) => {
-  const h = await setup({ prove: false, limitUsd: "1", checkAuthority: true });
-  const preset = await h.stores.presets.create({ name: "Preset", isDefault: true, systemPrompt: "before" });
+  const h = await setup({ prove: false, limitUsd: "1" });
+  // The fixture's ensured default preset is the effective one; an edit to it is what must move the fingerprint.
+  const ensured = (await h.stores.presets.listAll()).find((entry) => entry.isDefault);
+  if (!ensured) throw new Error("Missing fixture default preset");
+  const preset = ensured;
+  await h.stores.presets.update(preset.id, { systemPrompt: "before" });
   const lorebook = await h.stores.lorebooks.createLorebook({ name: "Lore", scopeType: "global", enabled: true });
   h.lease();
   expect(typeof h.service.prepareForegroundAuthority).toBe("function");
@@ -256,7 +275,7 @@ test("production constructor dispatches only a proven candidate through the synt
 });
 
 test("unchanged authority admits the proven warm", async () => {
-  const h = await setup({ prove: false, limitUsd: "1", checkAuthority: true });
+  const h = await setup({ prove: false, limitUsd: "1" });
   h.lease();
   await h.clock.jump(1_000);
   await h.extendedForeground();
@@ -505,7 +524,6 @@ test.each([false, true])("foreground aborts and joins an in-flight warm only unt
 
 test.each(["edit", "branch", "clear", "delete", "other"])("chat mutation %s only cancels its own warming candidate", async (mutation) => {
   const h = await setup();
-  await Promise.all([h.stores.personas.ensureDefault(), h.stores.presets.ensureDefault(), h.stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(h.stores, { getActiveProviderProfile: () => h.stores.providers.getActive() });
   const adapter = new ChatAdapter(h.stores, runtime, null!, null!, null!, null!, async () => null);
   adapter.bindOpenRouterWarm(h.service);

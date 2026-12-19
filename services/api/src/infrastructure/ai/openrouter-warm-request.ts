@@ -21,8 +21,7 @@ export function warmRequestSettings(request: Record<string, unknown>): Readonly<
   return settings;
 }
 
-export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: Record<string, unknown>, wire: OpenRouterPinWire,
-  manualEcho?: OpenRouterPreparedReplay["manualEcho"]): OpenRouterPreparedReplay | undefined {
+export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: Record<string, unknown>, wire: OpenRouterPinWire): OpenRouterPreparedReplay | undefined {
   const { profile, model } = input;
   const keyRevision = "keyRevision" in profile && typeof profile.keyRevision === "string" ? profile.keyRevision : undefined;
   if (!keyRevision
@@ -33,7 +32,7 @@ export function prepareOpenRouterReplay(input: ProviderExecutionInput, request: 
   const identity = { providerProfileId: profile.id, keyRevision, model, routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
   // The metering dispatch binds this process-local candidate to the server-owned chat and branch.
   const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
-  return { ...identity, replayIdentity, messagesBytes, settings, ...(manualEcho ? { manualEcho } : {}) };
+  return { ...identity, replayIdentity, messagesBytes, settings };
 }
 
 export function serializeOpenRouterWarmRequest(candidate: { settings: Readonly<Record<string, unknown>>; messagesBytes: string }, wire: OpenRouterPinWire): string {

@@ -357,13 +357,7 @@ test("replay refuses stale prices, incomplete or mismatched bindings and receipt
   expect(decideOpenRouterReplay(replayInput({ ...carbonRates, completion: undefined }))).toEqual({ admissible: false, reason: "unknown-price" });
 });
 
-test("manual replay bypasses only automatic limits, not the current key allowance or receipt binding", () => {
-  const ctx = replayInput();
-  const binding = { ...ctx.binding, preference: { routeTag: ctx.capture.routeTag, warmingEnabled: false } };
-  expect(decideOpenRouterReplay({ ...ctx, binding }, "manual").admissible).toBe(true);
-  expect(decideOpenRouterReplay({ ...ctx, binding }, "auto")).toEqual({ admissible: false, reason: "invalid-preference" });
-  const allowance = { ...ctx.allowance, settledKeySpendUsd: "0", keySpendLimit: { state: "limited" as const, remainingUsd: "0", limitUsd: "1", reset: null } };
-  expect(decideOpenRouterReplay({ ...ctx, binding, allowance }, "manual")).toEqual({ admissible: false, reason: "key-limit" });
-  expect(decideOpenRouterReplay({ ...ctx, binding, foreground: { ...ctx.foreground, keyRevision: "rotated" } }, "manual"))
-    .toEqual({ admissible: false, reason: "unmatched-replay" });
-});
+// The capture lane's own admission semantics ("manual" origin bypassing automatic limits while
+// enforcing the key allowance) retired with the capture-based manual warm (owner ruling
+// 2026-12-18); the runtime manual lane is admitted by decideOpenRouterManual with no allowance
+// read at all, pinned in openrouter-manual-admission.test.ts.

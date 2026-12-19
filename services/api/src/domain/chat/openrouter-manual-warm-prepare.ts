@@ -71,5 +71,5 @@ export async function prepareOpenRouterManualWarm(input: {
   const identity = { providerProfileId: profile.id, keyRevision: profile.keyRevision, model,
     routeTag: wire.provider.only[0], serviceTier: wire.service_tier };
   const replayIdentity = createHash("sha256").update(JSON.stringify([identity, messagesBytes, settings])).digest("hex");
-  return { ...identity, replayIdentity, messagesBytes, settings, manualOnly: true };
+  return { ...identity, replayIdentity, messagesBytes, settings };
 }

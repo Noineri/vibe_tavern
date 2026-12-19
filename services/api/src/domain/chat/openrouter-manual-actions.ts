@@ -9,7 +9,6 @@ import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { prepareManualDispatch } from "./openrouter-manual-dispatch.js";
 import type { ManualReplayIntent } from "./openrouter-manual-replay.js";
-import type { OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
 import type { ApprovedManualReplay, ObservedReplayOutcome, WarmDispatchResult } from "./openrouter-warm-replay-schedule.js";
 
 /** The manual warm's settlement as the Quota route reports it: OpenRouter's statistics alone — the
@@ -20,7 +19,7 @@ export type ManualActionResult =
   | { outcome: Exclude<ChatOpenRouterManualWarmOutcome, "provider-error" | "not-sent">; costUsd: string | null; cachedTokens: number | null }
   | { outcome: "provider-error"; costUsd: string | null; cachedTokens: number | null; providerError: ChatOpenRouterManualWarmProviderError }
   | { outcome: "not-sent"; costUsd: null; cachedTokens: null };
-type Current = { profile: StoredProviderProfileWithAuthorization; keySpendLimit: OpenRouterWarmAllowance["keySpendLimit"] };
+type Current = { profile: StoredProviderProfileWithAuthorization };
 type PreparedInput = Parameters<typeof prepareManualDispatch>[0];
 type Message = NonNullable<Awaited<ReturnType<StoreContainer["messages"]["getLastMessage"]>>>;
 export interface OpenRouterManualActionsDeps {

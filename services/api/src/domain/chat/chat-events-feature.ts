@@ -17,7 +17,6 @@ import { logSendDebug } from "../../shared/send-debug-log.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterCacheWarmService } from "./openrouter-cache-warm-service.js";
-import { manualReplayIntent } from "./openrouter-manual-replay.js";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Chat Events Feature — reusable per-chat SSE channel + chat-scoped Quota read
@@ -118,18 +117,11 @@ async function readChatOpenRouterQuota(
 
   let manualWarm: ChatOpenRouterManualWarmState | undefined;
   if (branchId && branchId === chat.activeBranchId) {
-    const capture = await deps.warm?.getManualReplay?.(chatId, branchId);
-    if (capture) {
-      if ("intent" in capture) {
-        manualWarm = capture.state === "pending" ? { status: "pending", intent: capture.intent }
-          : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" }
-            : { status: "ready", intent: capture.intent, ...(capture.lastResult ? { lastResult: capture.lastResult } : {}) };
-      } else {
-        const intent = manualReplayIntent(capture);
-        manualWarm = capture.state === "pending" ? { status: "pending", intent }
-          : capture.state ? { status: "settled", intent, ...capture.state }
-            : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" } : { status: "ready", intent };
-      }
+    const action = await deps.warm?.getManualReplay?.(chatId, branchId);
+    if (action) {
+      manualWarm = action.state === "pending" ? { status: "pending", intent: action.intent }
+        : deps.warm?.manualReplayBusy?.(chatId) ? { status: "busy" }
+          : { status: "ready", intent: action.intent, ...(action.lastResult ? { lastResult: action.lastResult } : {}) };
     } else if (deps.warm?.manualReplayBusy?.(chatId)) {
       manualWarm = { status: "busy" };
     }

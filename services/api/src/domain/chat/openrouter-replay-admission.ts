@@ -137,9 +137,9 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
 
 /** The manual warm's admission result: the wire only. The manual lane reserves nothing and bounds
  * nothing (owner ruling 2026-12-18); OpenRouterReplayDecision's reservationUsd, inputTokensUpperBound
- * and outputTokensUpperBound keep serving the automatic lane and the legacy capture path. The output
- * estimate survives inside admission solely as the sanity check on malformed reasoning settings — its
- * number never leaves, because it never bounds the provider's answer. */
+ * and outputTokensUpperBound keep serving the automatic lane. The output estimate survives inside
+ * admission solely as the sanity check on malformed reasoning settings — its number never leaves,
+ * because it never bounds the provider's answer. */
 export type OpenRouterManualDecision =
   | { admissible: true; wire: OpenRouterPinWire }
   | { admissible: false; reason: "invalid-preference" | "unverified-route" | "unmatched-replay" | "unsupported-body" };
@@ -184,12 +184,13 @@ function replayReservation(endpoint: OpenRouterEndpoint, inputTokens: number, ou
     multiplyOpenRouterMoney(maxOutputRate, outputTokensUpperBound), quote.request ?? "0"]);
 }
 
-/** Observational replay admission is about authority and budget, not proof of an existing cache entry. */
-export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput, origin: "auto" | "manual" = "auto"): OpenRouterReplayDecision {
+/** Observational replay admission is about authority and budget, not proof of an existing cache entry.
+ * It serves the automatic replay lane; the manual warm is admitted by `decideOpenRouterManual`. */
+export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput): OpenRouterReplayDecision {
   const { now, binding, capture, captureRequestId, foreground, route, allowance, inputTokensFallback } = input;
   const preference = binding.preference;
-  const limits = origin === "auto" ? resolveOpenRouterWarmingLimits(preference) : undefined;
-  if (!preference?.routeTag || (origin === "auto" && (preference.warmingEnabled !== true || !limits))) return deny("invalid-preference");
+  const limits = resolveOpenRouterWarmingLimits(preference);
+  if (!preference?.routeTag || preference.warmingEnabled !== true || !limits) return deny("invalid-preference");
   const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag: preference.routeTag, connection: binding.connection });
   if (!pin) return deny("unverified-route");
   if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision || !captureRequestId || !capture.replayIdentity

@@ -16,16 +16,16 @@ import { buildHeaders, isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } 
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterKeyBudget } from "./openrouter-key-budget.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
-import { openRouterWarmPromptBodyEquals, realClock, type ActiveEpisode, type Allowance, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type OpenRouterPreparedReplayBody, type OpenRouterWarmHistoryFreshness, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
+import { openRouterWarmPromptBodyEquals, realClock, type ActiveEpisode, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type OpenRouterPreparedReplayBody, type OpenRouterWarmHistoryFreshness, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
 import { episodeModel } from "./openrouter-warm-episode-types.js";
 import { createOpenRouterWarmTokenSource, type OpenRouterWarmTokenSource } from "./openrouter-warm-token-sources.js";
-import { buildOpenRouterWarmAllowance, profileReservationsUsd, resolveOpenRouterWarmTokenBound } from "./openrouter-warm-allowance.js";
+import { buildOpenRouterWarmAllowance, resolveOpenRouterWarmTokenBound } from "./openrouter-warm-allowance.js";
 import { dispatchWarmFlight } from "./openrouter-warm-dispatch.js";
 import { decideOpenRouterWarm } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 import { boundedWarmCompletion, classifyReplay, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type ObservedReplayOutcome, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
-import { matchingReplayForeground, matchesManualReplayIntent, OpenRouterManualCaptures, OpenRouterManualRuns, type ManualReplayCapture, type ManualReplayIntent } from "./openrouter-manual-replay.js";
+import { matchingReplayForeground, type ManualReplayIntent } from "./openrouter-manual-replay.js";
 import { OpenRouterManualActions, type OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
 
 const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
@@ -39,8 +39,6 @@ export interface WarmDeps {
   clock?: WarmClock;
   resolveCurrent(scope: { chatId: string; branchId: string }): Promise<{
     profile: StoredProviderProfileWithAuthorization;
-    /** The active profile's own revision-gated reading; serves the legacy capture lane unchanged. */
-    keySpendLimit: Allowance["keySpendLimit"];
     /** The key-pooled budget (owner ruling 2026-12-18): the freshest reading among the profiles
      * sharing the credential material, the key's settled warm spend since that reading, and the
      * revision→pool map the in-memory reservations pool through. Null without key material. */
@@ -84,8 +82,6 @@ function compatibleEcho(observed: Echo, expected: Echo, routeTag: string): boole
 export class OpenRouterCacheWarmService {
   private readonly clock: WarmClock;
   private readonly episodes = new Map<string, ActiveEpisode>();
-  private readonly manualCaptures = new OpenRouterManualCaptures();
-  private readonly manualRuns = new OpenRouterManualRuns();
   private readonly manualActions?: OpenRouterManualActions;
   private readonly manualEpisodes = new Map<string, { actionId: string; episode: ActiveEpisode }>();
   private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; freshness?: OpenRouterWarmHistoryFreshness; capture?: Capture<OpenRouterForegroundCandidate> }>();
@@ -113,7 +109,7 @@ export class OpenRouterCacheWarmService {
       resolveCurrent: deps.resolveCurrent, authority: deps.authority,
       catalogue: deps.manualCatalogue ?? (async (model, transport, signal) => deps.refresh(model, transport, signal)),
       catalogueValidMs: deps.manualCatalogueValidMs, resolveFetch: deps.resolveFetch,
-      blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId) || this.manualRuns.busy(chatId)
+      blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId)
         || (this.flights.has(chatId) && this.flights.get(chatId)?.lane !== "manual") || this.episodes.get(chatId)?.attempted === true,
       dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, classify) => {
         this.manualDispatches.set(chatId, candidate);
@@ -167,28 +163,21 @@ export class OpenRouterCacheWarmService {
       if (state === "started") {
         this.manualEpisodes.delete(chatId);
         this.manualActions?.cancel(chatId);
-        this.manualRuns.cancel(chatId);
-        const discarded = this.manualCaptures.get(chatId);
-        this.manualCaptures.discard(chatId);
         this.foreground.set(chatId, { count: 0 });
-        this.notifyManualState(chatId, discarded);
         this.invalidate(chatId);
+        // One notification for the whole start (duplicate-removal ruling 2026-12-18): the action's
+        // cancel already notifies through the manual lane's own changed callback, and a dying
+        // episode notifies through invalidate; a second unconditional event repeated both.
         this.deps.manual?.notify(chatId);
       } else {
         const turn = this.foreground.get(chatId);
         this.foreground.delete(chatId);
         const capture = state === "finished" ? turn?.capture : undefined;
-        const replay = capture && ("replayIdentity" in capture.candidate ? capture.candidate : capture.candidate.manualReplay);
-        if (!this.manualActions && capture && replay) {
-          const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
-          this.manualCaptures.keep(chatId, replay, row, capture.authority);
-          this.notifyManualState(chatId);
-        }
         this.deps.manual?.notify(chatId);
         if (capture && !("replayIdentity" in capture.candidate)) this.completed(chatId, { ...capture, candidate: capture.candidate });
         else {
           this.lineages.delete(chatId);
-          if (capture && "replayIdentity" in capture.candidate && !capture.candidate.manualOnly && !turn?.autoRevoked) {
+          if (capture && "replayIdentity" in capture.candidate && !turn?.autoRevoked) {
             this.completeReplay(chatId, { ...capture, candidate: capture.candidate });
           }
         }
@@ -231,67 +220,23 @@ export class OpenRouterCacheWarmService {
     return Promise.race([flight.wait, bound.promise]).finally(cancel);
   }
 
-  /** Local read only; revalidate the active scope and snapshot before offering a capture. */
+  /** Local read only; revalidate the active scope and snapshot before offering the action. */
   async getManualReplay(chatId: string, branchId: string) {
-    if (this.manualActions) return this.manualActions.getManualReplay(chatId, branchId);
-    const captured = this.manualCaptures.get(chatId);
-    if (!captured || captured.foreground.branchId !== branchId || this.foreground.has(chatId)) return;
-    return await this.resolveManualBinding(chatId, captured) ? captured : undefined;
-  }
-
-  private async resolveManualBinding(chatId: string, captured: ManualReplayCapture) {
-    const { candidate, foreground, authority } = captured;
-    const currentAuthority = await this.deps.authority?.(chatId);
-    const current = await this.deps.resolveCurrent({ chatId, branchId: foreground.branchId });
-    if (this.manualCaptures.get(chatId) !== captured || this.foreground.has(chatId)) return null;
-    if (authority !== currentAuthority || !current || !this.matchesConnection(current.profile, foreground, candidate.model)
-      || current.profile.openRouterModelPreferences?.[candidate.model]?.routeTag !== candidate.routeTag) {
-      this.manualCaptures.discard(chatId);
-      return null;
-    }
-    return current;
+    return this.manualActions?.getManualReplay(chatId, branchId);
   }
 
   manualReplayBusy(chatId: string): boolean {
-    return this.foreground.has(chatId) || this.manualRuns.busy(chatId) || !!this.manualActions?.busy(chatId) || this.flights.has(chatId) || this.episodes.get(chatId)?.attempted === true;
+    return this.foreground.has(chatId) || !!this.manualActions?.busy(chatId) || this.flights.has(chatId) || this.episodes.get(chatId)?.attempted === true;
   }
 
   async startManualReplay(chatId: string, intent: ManualReplayIntent) {
-    if (this.manualActions) return this.manualActions.startManualReplay(chatId, intent);
-    const captured = this.manualCaptures.get(chatId);
-    if (!captured || captured.foreground.branchId !== intent.branchId || !await this.resolveManualBinding(chatId, captured)) return;
-    if (this.disposed || this.deps.liveFailClosed || !captured || captured.state || this.manualReplayBusy(chatId)
-      || this.manualCaptures.get(chatId) !== captured || !matchesManualReplayIntent(captured, intent)) return;
-    const done = this.manualRuns.start(chatId, captured, {
-      now: this.clock.now, schedule: (at, run) => this.clock.schedule(at, run),
-      current: () => this.resolveManualBinding(chatId, captured), refresh: this.deps.refresh, resolveFetch: this.deps.resolveFetch,
-      reservations: () => profileReservationsUsd([...this.flights.values()], captured.foreground),
-      dispatch: (controller) => (fetcher, profile, admission, now, timeoutMs, classify) => this.dispatchWarm({ lane: "manual", chatId,
-        branchId: intent.branchId, capture: { candidate: captured.candidate, requestId: intent.requestId }, foreground: captured.foreground,
-        controller, attempts: 0 }, fetcher, profile, admission, now, timeoutMs, classify),
-      changed: (result) => {
-        this.notifyManualState(chatId, captured);
-        const auto = this.episodes.get(chatId);
-        if (!auto) return;
-        if (result && result.outcome !== "not-sent" && auto.lane === "replay" && auto.capture.requestId === intent.requestId) {
-          if (result.outcome !== "hit" || !auto.limits) return this.stopEpisode(auto);
-          auto.nextAt = this.clock.now() + auto.limits.intervalSeconds * 1_000;
-        }
-        this.schedule(auto);
-      },
-    });
-    return { actionId: captured.actionId, done };
+    return this.manualActions?.startManualReplay(chatId, intent);
   }
 
   /** The user's cancel of the pending manual warm; undefined when no pending action matches. The legacy
    * capture lane has no cancellable pending action, so without the runtime actions it answers nothing. */
   cancelManualReplay(chatId: string, intent: ManualReplayIntent) {
     return this.manualActions?.cancelManualReplay(chatId, intent);
-  }
-
-  private notifyManualState(chatId: string, captured = this.manualCaptures.get(chatId)): void {
-    if (this.manualActions) return this.deps.manual?.notify(chatId);
-    if (captured) this.deps.meter.notifyManualWarmState(chatId, captured.foreground.branchId, captured.foreground.providerProfileId);
   }
 
   /** Server-granted TTL; renewing another device's lease neither admits nor duplicates an attempt. */
@@ -348,10 +293,6 @@ export class OpenRouterCacheWarmService {
     this.manualEpisodes.delete(chatId);
     this.manualActions?.cancel(chatId);
     this.deps.manual?.notify(chatId);
-    this.manualRuns.cancel(chatId);
-    const discarded = this.manualCaptures.get(chatId);
-    this.manualCaptures.discard(chatId);
-    if (discarded) this.notifyManualState(chatId, discarded);
     const turn = this.foreground.get(chatId);
     if (turn) { turn.invalidated = true; turn.capture = undefined; }
     this.lineages.delete(chatId);
@@ -366,7 +307,7 @@ export class OpenRouterCacheWarmService {
     this.episodes.delete(chatId);
     episode.cancelTimer?.();
     episode.controller.abort();
-    this.notifyManualState(chatId);
+    this.deps.manual?.notify(chatId);
   }
 
   dispose(): void {
@@ -375,8 +316,6 @@ export class OpenRouterCacheWarmService {
     this.detachCapture();
     this.detachSettlement();
     this.lineages.clear();
-    this.manualCaptures.clear();
-    this.manualRuns.dispose();
     this.manualActions?.dispose();
     this.manualEpisodes.clear();
     this.manualDispatches.clear();
@@ -442,7 +381,7 @@ export class OpenRouterCacheWarmService {
     if (!limits) return;
     const end = replayExpiresAt(episode.foregroundCompletedAt, limits.minutes);
     if (now >= end || episode.nextAt >= end || warmCountReached(episode.attempts, limits.caps)) return this.stopEpisode(episode);
-    const alarm = Math.min(end, lease, episode.attempted || this.manualRuns.busy(episode.chatId) || this.manualActions?.ownPending(episode.chatId) ? end : Math.max(now, episode.nextAt));
+    const alarm = Math.min(end, lease, episode.attempted || this.manualActions?.ownPending(episode.chatId) ? end : Math.max(now, episode.nextAt));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= episode.nextAt && this.clock.now() < end) {
@@ -523,7 +462,7 @@ export class OpenRouterCacheWarmService {
     if (warmCountReached(episode.attempts, limits.caps) || (limits.caps.usd !== null && compareOpenRouterMoney(episode.settled, limits.caps.usd) >= 0)) return stop();
     episode.nextAt = this.clock.now() + captured.intervalSeconds * 1_000;
     episode.attempted = false;
-    this.notifyManualState(episode.chatId);
+    this.deps.manual?.notify(episode.chatId);
     this.schedule(episode);
   }
 
@@ -552,7 +491,7 @@ export class OpenRouterCacheWarmService {
 
   private canAttempt(episode: ActiveEpisode, ignoreManual = false): boolean {
     return this.episodes.get(episode.chatId) === episode && !this.foreground.has(episode.chatId)
-      && (ignoreManual || !this.manualRuns.busy(episode.chatId) && !this.manualActions?.ownPending(episode.chatId)) && this.clock.now() < this.leaseDeadline(episode);
+      && (ignoreManual || !this.manualActions?.ownPending(episode.chatId)) && this.clock.now() < this.leaseDeadline(episode);
   }
 
   private schedule(episode: ActiveEpisode): void {
@@ -564,7 +503,7 @@ export class OpenRouterCacheWarmService {
     const visible = lease > now;
     if (now >= expiry || (episode.leaseBound && !visible)) return this.invalidate(episode.chatId);
     episode.leaseBound ||= visible;
-    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted || this.manualRuns.busy(episode.chatId) || this.manualActions?.ownPending(episode.chatId) ? expiry : Math.max(now, expiry - LEAD_MS));
+    const alarm = !visible ? expiry : Math.min(expiry, lease, episode.attempted || this.manualActions?.ownPending(episode.chatId) ? expiry : Math.max(now, expiry - LEAD_MS));
     episode.cancelTimer = this.clock.schedule(alarm, async () => {
       if (this.episodes.get(episode.chatId) !== episode) return;
       if (!episode.attempted && this.canAttempt(episode) && this.clock.now() >= expiry - LEAD_MS) {
@@ -703,7 +642,7 @@ export class OpenRouterCacheWarmService {
         episode.capture.observation = receipt;
         episode.estimate = revised;
         episode.attempted = false;
-        this.notifyManualState(episode.chatId);
+        this.deps.manual?.notify(episode.chatId);
         if (warmCountReached(episode.attempts, limits.caps)) stop();
         else this.schedule(episode);
         return;

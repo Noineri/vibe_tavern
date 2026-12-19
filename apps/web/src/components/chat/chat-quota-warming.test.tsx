@@ -331,17 +331,20 @@ describe("One-shot warming in both Quota hosts", () => {
     expect(h.view.queryByText(/Cached tokens:/)).toBeNull();
   });
 
-  test("ignores a receipt for a stale selection and supports legacy settled results", async () => {
-    const h = fixture("desktop", { status: "settled", intent: { ...intent, route: "different" }, outcome: "hit", costUsd: "1" });
+  // Rewritten with the retired `settled` status (owner ruling 2026-12-18): the state after a warm is
+  // `ready` + `lastResult`, so the stale-selection pins run on ready offers and the receipt legs
+  // render through lastResult — the same boundary the old fixture pinned.
+  test("ignores a receipt for a stale selection; the receipt renders through lastResult", async () => {
+    const h = fixture("desktop", { status: "ready", intent: { ...intent, route: "different" } });
     const button = await h.view.findByRole("button", { name: "quota_chat_warm_now" });
     expect(await h.view.findByText("quota_chat_warm_now_new_reply")).toBeTruthy();
     expect(h.view.queryByText("quota_chat_warm_now_hit")).toBeNull();
     expect(button.hasAttribute("disabled")).toBe(true);
     fireEvent.click(button);
     expect(h.posted).toEqual([]);
-    await h.update({ status: "settled", intent, outcome: "miss", costUsd: "0.003" });
+    await h.update({ status: "ready", intent, lastResult: { outcome: "miss", costUsd: "0.003", cachedTokens: 0 } });
     expect(h.view.getByText("quota_chat_warm_now_miss")).toBeTruthy();
-    await h.update({ status: "settled", intent, outcome: "unknown", costUsd: null });
+    await h.update({ status: "ready", intent, lastResult: { outcome: "unknown", costUsd: null, cachedTokens: null } });
     expect(h.view.getByText("quota_chat_warm_now_unknown")).toBeTruthy();
     expect(h.view.getByText("Reported warming charge: quota_chat_unknown")).toBeTruthy();
   });

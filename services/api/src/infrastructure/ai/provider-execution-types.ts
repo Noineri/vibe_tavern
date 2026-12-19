@@ -136,7 +136,6 @@ export interface OpenRouterPreparedWarmCandidate {
   readonly limitUsd: string | null;
   readonly limitMinutes: string;
   readonly limitAttempts: number | null;
-  readonly manualReplay?: OpenRouterPreparedReplay;
 }
 
 /** Observational replay has its own identity and never invents cache-entry metadata. */
@@ -149,8 +148,6 @@ export interface OpenRouterPreparedReplay {
   readonly serviceTier: OpenRouterPinWire["service_tier"];
   readonly messagesBytes: string;
   readonly settings: Readonly<Record<string, unknown>>;
-  readonly manualEcho?: { provider: string; tagMayBeOmitted: boolean };
-  readonly manualOnly?: true;
 }
 
 export type OpenRouterForegroundCandidate = OpenRouterPreparedWarmCandidate | OpenRouterPreparedReplay;

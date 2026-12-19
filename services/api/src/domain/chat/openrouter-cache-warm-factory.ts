@@ -44,13 +44,9 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     async resolveCurrent({ chatId, branchId }) {
       const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
       if (!chat || chat.mode !== "rp" || chat.activeBranchId !== branchId || !profile) return null;
-      const stored = await stores.quota.getSnapshot(profile.id);
-      const snapshot = stored?.snapshot;
-      const keySpendLimit = "keyRevision" in profile && stored?.transitionState?.keyRevision === profile.keyRevision
-        && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" ? snapshot.openRouterKey?.spendLimit ?? null : null;
       // The shared key budget (owner ruling 2026-12-18): one credential, one budget — the freshest
       // reading among the profiles sharing the key material, and the key's own settled warm spend
-      // since that reading. The profile-scoped keySpendLimit above keeps serving the legacy lane.
+      // since that reading.
       const keyBudget = await readOpenRouterSharedKeyBudget({
         listProfiles: async () => (await stores.providers.listAll()).map((row) => ({ id: row.id, apiKey: row.apiKey ?? null, keyRevision: row.keyRevision ?? "rev_legacy" })),
         readKeyReading: async (row) => {
@@ -61,7 +57,7 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
         },
         warmCharges: async (keyRevisions) => meter.warmCharges(keyRevisions),
       }, { apiKey: profile.apiKey ?? null });
-      return { profile, keySpendLimit, keyBudget };
+      return { profile, keyBudget };
     },
   });
 }

@@ -462,13 +462,20 @@ test.each([true, false])("prepares the same Carbon Flex text and thinking withou
   } }, transport);
   const send = async (value: object) => (await prepared!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify(value) })).text();
   await send(body);
-  expect(captured[0]).toMatchObject({ replayIdentity: expect.any(String), messagesBytes: JSON.stringify(messages), settings: { reasoning: body.reasoning }, providerProfileId: profile.id, keyRevision: profile.keyRevision, model, routeTag: tag, serviceTier: "flex" });
-  const candidate = captured[0];
-  if (!candidate || !("replayIdentity" in candidate)) throw new Error("Missing replay capture");
-  expect(candidate.manualOnly).toBe(warmingEnabled ? undefined : true);
-  const replay = serializeOpenRouterWarmRequest(candidate, pin);
-  expect(JSON.parse(replay)).toEqual({ ...pin, reasoning: body.reasoning, max_tokens: 1, stream: false, messages });
-  expect(replay.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);
+  // Rewritten with the retired capture feed (owner ruling 2026-12-18): a warming-enabled
+  // non-sliding foreground still carries its prepared replay; a warming-disabled one now
+  // prepares nothing at all — the manual echo candidate it used to carry fed only the
+  // retired capture buffer.
+  if (!warmingEnabled) {
+    expect(captured[0]).toBeUndefined();
+  } else {
+    expect(captured[0]).toMatchObject({ replayIdentity: expect.any(String), messagesBytes: JSON.stringify(messages), settings: { reasoning: body.reasoning }, providerProfileId: profile.id, keyRevision: profile.keyRevision, model, routeTag: tag, serviceTier: "flex" });
+    const candidate = captured[0];
+    if (!candidate || !("replayIdentity" in candidate)) throw new Error("Missing replay capture");
+    const replay = serializeOpenRouterWarmRequest(candidate, pin);
+    expect(JSON.parse(replay)).toEqual({ ...pin, reasoning: body.reasoning, max_tokens: 1, stream: false, messages });
+    expect(replay.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);
+  }
   expect(sent).toEqual([JSON.stringify({ ...body, ...pin })]);
   await send({ ...body, tools: [{ type: "function" }] });
   await send({ ...body, plugins: [{ id: "web" }] });

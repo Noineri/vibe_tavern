@@ -357,8 +357,6 @@ const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
   }).strict().optional() }).strict(),
   z.object({ status: z.literal("busy") }).strict(),
   z.object({ status: z.literal("pending"), intent: chatOpenRouterManualWarmIntentSchema }).strict(),
-  z.object({ status: z.literal("settled"), intent: chatOpenRouterManualWarmIntentSchema,
-    outcome: manualWarmOutcomeSchema, costUsd: openRouterNonNegativeUsdSchema.nullable() }).strict(),
 ]);
 export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
 
