@@ -296,19 +296,27 @@ test("the capture buffer rejects mismatched receipts and evicts old prompts with
   } finally { h.service.dispose(); }
 });
 
+// Moved from the capture path (it replayed retained foreground bytes; result had no cachedTokens; body equaled the old messages): now drives the runtime-injected path the app runs.
 test.each([false, true])("manual sends once on Carbon Flex even with auto off or unable to afford a replay (auto %s)", async (warmingEnabled) => {
-  const h = await setup(routes[0], { warmingEnabled, warmingLimitMinutes: "1", warmingCaps: { usd: "0.0001", attempts: 1 } });
+  const h = await setup(routes[0], { warmingEnabled, warmingLimitMinutes: "1", warmingCaps: { usd: "0.0001", attempts: 1 } }, true);
   try {
+    // The long user message keeps the fresh input above the receipt's 5000-token echo so the classification is a hit, not unknown.
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     if (warmingEnabled) h.lease();
     await h.send();
     await h.clock.jump(61_000);
     const intent = await h.manualIntent();
     const requests = await Promise.all([h.service.startManualReplay(chatId, intent), h.service.startManualReplay(chatId, intent)]);
     expect(requests.filter(Boolean)).toHaveLength(1);
-    expect(await requests.find(Boolean)?.done).toEqual({ outcome: "hit", costUsd: "0.0009" });
+    // The runtime ManualActionResult; built as a const because the service's done type also names the capture-path result.
+    const hit = { outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 } as const;
+    expect(await requests.find(Boolean)?.done).toEqual(hit);
     expect(await h.service.startManualReplay(chatId, intent)).toBeUndefined();
     expect(h.warms).toHaveLength(1);
-    expect(h.warms[0]?.body).toEqual({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false }, service_tier: "flex", stream: false, max_tokens: 1, messages, reasoning });
+    expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false }, service_tier: "flex", stream: false, max_tokens: 1 });
+    expect(h.warms[0]?.bytes).toContain("Question");
+    expect(h.warms[0]?.bytes).not.toContain("Selected answer");
     expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheEventAt: null })]);
     expect(await (await h.quota()).json()).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
   } finally { h.service.dispose(); }
@@ -363,22 +371,27 @@ test("OFF does not abort an accepted manual shot, but foreground cancels it and 
   } finally { h.service.dispose(); }
 });
 
+// Moved from the capture path (it needed a foreground send to mint a capture): the runtime path offers the action cold from live chat state, and a 503 settles with cachedTokens null in the result.
 test("manual capacity refusal is not retried and does not masquerade as a verified miss", async () => {
-  const h = await setup(routes[0], { warmingEnabled: false });
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
   try {
-    await h.send();
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     h.onWarm(() => new Response(null, { status: 503, headers: { "Retry-After": "1" } }));
     const action = await h.service.startManualReplay(chatId, await h.manualIntent());
-    expect(await action?.done).toEqual({ outcome: "unknown", costUsd: "0" });
+    const refusal = { outcome: "unknown", costUsd: "0", cachedTokens: null } as const;
+    expect(await action?.done).toEqual(refusal);
     await h.clock.jump(600_000);
     expect(h.warms).toHaveLength(1);
   } finally { h.service.dispose(); }
 });
 
+// Moved from the capture path (it needed a foreground send to mint a capture): the runtime path offers the action cold, and its deadline result carries cachedTokens null.
 test("the manual wall deadline settles a stuck flex action without retry", async () => {
-  const h = await setup(routes[0], { warmingEnabled: false });
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
   try {
-    await h.send();
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     const posted = Promise.withResolvers<void>();
     const pending = Promise.withResolvers<Response>();
     h.onWarm(() => { posted.resolve(); return pending.promise; });
@@ -387,18 +400,24 @@ test("the manual wall deadline settles a stuck flex action without retry", async
     await posted.promise;
     await h.clock.jump(600_000);
     expect(h.warms[0]?.signal?.aborted).toBe(true);
-    expect(await action.done).toEqual({ outcome: "unknown", costUsd: null });
+    const deadline = { outcome: "unknown", costUsd: null, cachedTokens: null } as const;
+    expect(await action.done).toEqual(deadline);
     pending.reject(new Error("fixture abort"));
     expect(h.warms).toHaveLength(1);
   } finally { h.service.dispose(); }
 });
 
+// Moved from the capture path (it asserted the settled projection and the retained body): the runtime path projects ready + lastResult with a rotating action id and assembles the current swipe, so the 202/409 HTTP contract is pinned against what the app runs.
 test.each(["off", "expired", "active"] as const)("Carbon Flex Quota action is scoped, prompt, and metered separately with auto %s", async (mode) => {
-  const h = await setup(routes[0], { warmingEnabled: mode !== "off", ...(mode === "expired" ? { warmingLimitMinutes: "1" } : {}) });
+  const h = await setup(routes[0], { warmingEnabled: mode !== "off", ...(mode === "expired" ? { warmingLimitMinutes: "1" } : {}) }, true);
   const notifications = new AbortController();
   try {
+    // The long user message keeps the fresh input above the receipt's 5000-token echo so the classification is a miss, not unknown.
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     const read = async () => chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
-    expect((await read()).manualWarm).toBeUndefined();
+    // The runtime shape offers the action from live chat state alone — readiness exists without a previous generation.
+    expect((await read()).manualWarm).toMatchObject({ status: "ready" });
     if (mode !== "off") h.lease();
     await h.send();
     const before = mode === "expired" ? 61_000 : 0;
@@ -415,15 +434,21 @@ test.each(["off", "expired", "active"] as const)("Carbon Flex Quota action is sc
     const result = Promise.withResolvers<Awaited<ReturnType<typeof read>>>();
     h.events.on("chat.notification", (event) => {
       if (event.kind !== "openrouter.quota.updated" || event.purpose !== "warm") return;
-      void read().then((quota) => { if (quota.manualWarm?.status === "settled") result.resolve(quota); }, result.reject);
+      void read().then((quota) => {
+        if (quota.manualWarm?.status === "ready" && quota.manualWarm.lastResult && quota.manualWarm.intent.actionId !== ready.intent.actionId) result.resolve(quota);
+      }, result.reject);
     }, { signal: notifications.signal });
     pending.resolve(h.reply("manual-miss", 0));
     const quota = await result.promise;
-    expect(quota.manualWarm).toEqual({ status: "settled", intent: ready.intent, outcome: "miss", costUsd: "0.0009" });
+    if (quota.manualWarm?.status !== "ready") throw new Error("Expected the settled action to project as ready");
+    expect(quota.manualWarm.lastResult).toEqual({ outcome: "miss", costUsd: "0.0009", cachedTokens: 0 });
+    expect(quota.manualWarm.intent.actionId).not.toBe(ready.intent.actionId);
     expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
     expect(quota.cacheEstimate).toBeUndefined();
     expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false },
-      service_tier: "flex", max_tokens: 1, stream: false, messages, reasoning });
+      service_tier: "flex", max_tokens: 1, stream: false });
+    expect(h.warms[0]?.bytes).toContain("Question");
+    expect(h.warms[0]?.bytes).not.toContain("Selected answer");
     expect((await h.current())?.openRouterModelPreferences?.[routes[0].model]?.warmingEnabled).toBe(mode !== "off");
     await h.visibleThrough(before, 600_000);
     expect(h.warms).toHaveLength(1);

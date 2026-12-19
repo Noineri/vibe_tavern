@@ -26,7 +26,9 @@ test("warming lease requires authenticated current unexpired scope and rejects s
   const events = new EventBus();
   const features = new FeatureRegistry();
   const requests = new OpenRouterRequestStore(stores.db);
-  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive());
+  // Runtime-injected shape (what the app runs): the 409 below flows through OpenRouterManualActions' guard set, not the capture buffer.
+  const runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => stores.providers.getActive() });
+  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime });
   const service = createProviderProfileService(stores.providers, stores.proxies, undefined, undefined, (id, model) => warm.revoke(id, model));
   let pause: { started: () => void; done: Promise<void> } | undefined;
   features.register(createChatEventsFeature({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests, warm, resolveActive: async () => {
@@ -65,9 +67,10 @@ test("chat mutations invalidate only that chat's warming lease", async () => {
   const root = await mkdtemp(join(tmpdir(), "vt-warming-mutation-"));
   const stores = await createStoreContainer(":memory:", root);
   const requests = new OpenRouterRequestStore(stores.db);
-  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive());
+  // Runtime-injected shape (what the app runs): chat mutations now also flow through OpenRouterManualActions' cancel/notify on invalidateChat.
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => stores.providers.getActive() });
+  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime });
   const adapter = new ChatAdapter(stores, runtime, null!, null!, null!, null!, async () => null);
   adapter.bindOpenRouterWarm(warm);
   const character = await stores.characters.create({ name: "Mutation" });
