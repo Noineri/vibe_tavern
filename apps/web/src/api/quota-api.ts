@@ -2,9 +2,12 @@
  * Provider-quota HTTP client.
  *
  * These endpoints are mounted by a FeatureModule rather than the typed route
- * chain, so they are outside the Hono RPC client's `AppType` and are called
- * with plain `fetch`. The response shapes are still compile-checked: they come
- * from `@vibe-tavern/api-contracts`, the same declarations the backend builds.
+ * chain, so they are outside the Hono RPC client's `AppType`. The response
+ * shapes are still compile-checked: they come from `@vibe-tavern/api-contracts`,
+ * the same declarations the backend builds. Every call goes through the
+ * `apiFetch` seam (api/client.ts), which attaches the mobile Bearer token and
+ * watches for session revocation — scripts/check-bare-api-fetch.ts keeps the
+ * class closed.
  *
  * There is no refresh call here and no endpoint field in any payload — polling
  * is automatic and endpoints live only in backend registry adapters.
@@ -19,7 +22,7 @@ import type {
   ProviderQuotaRecord,
 } from "@vibe-tavern/api-contracts";
 import type { ProviderQuotaConfig } from "@vibe-tavern/domain";
-import { getGatewayBaseUrl, getMobileToken } from "./client.js";
+import { apiFetch, getGatewayBaseUrl, getMobileToken } from "./client.js";
 
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getMobileToken();
@@ -67,9 +70,12 @@ export async function postChatManualWarmStop(
   chatId: string,
   intent: ChatOpenRouterManualWarmIntent,
 ): Promise<ChatOpenRouterManualWarmStop | { conflict: true }> {
-  const response = await fetch(`${getGatewayBaseUrl()}/api/chats/${encodeURIComponent(chatId)}/warming-once/stop`, {
+  // The seam attaches the mobile Bearer token itself (the gateway base origin
+  // is ours), so no hand-rolled Authorization header here — only the POST's
+  // content type.
+  const response = await apiFetch(`${getGatewayBaseUrl()}/api/chats/${encodeURIComponent(chatId)}/warming-once/stop`, {
     method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(intent),
   });
   if (response.status === 409) return { conflict: true };
