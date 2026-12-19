@@ -151,11 +151,16 @@ test("a provider error carries the provider's answer, a request not sent carries
   actions.dispose();
 });
 
-test("abort settles promptly but keeps the flight busy until a late charged dispatch completes", async () => {
+// Rewritten from "abort settles promptly but keeps the flight busy until a late charged dispatch
+// completes" (it pinned busy-until-settle and a late charged result on the action): the deadline now
+// releases ownership whatever the transport does, and a late settlement writes nothing on the action.
+test("the deadline releases ownership while the transport stays parked and a late settlement writes nothing", async () => {
   const h = await setup();
   const parked = Promise.withResolvers<{ outcome: "hit"; row: OpenRouterRequest }>();
   const entered = Promise.withResolvers<void>();
   let abort: (() => void) | undefined;
+  let notifications = 0;
+  h.deps.changed = () => { notifications++; };
   h.deps.clock.schedule = (_at, run) => { abort = run; return () => {}; };
   h.deps.dispatch = async () => { entered.resolve(); return parked.promise; };
   const actions = new OpenRouterManualActions(h.deps);
@@ -166,12 +171,105 @@ test("abort settles promptly but keeps the flight busy until a late charged disp
   await entered.promise;
   abort?.();
   expect((await started.done).outcome).toBe("unknown");
-  expect(actions.busy(h.chatId)).toBe(true);
+  // Ownership released at the deadline although the transport is still parked: the action is free.
+  expect(actions.busy(h.chatId)).toBe(false);
+  expect(actions.ownPending(h.chatId)).toBe(false);
+  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
+  expect(readBack?.lastResult).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
+  const settled = notifications;
   parked.resolve({ outcome: "hit", row: { cost: "0.002", cacheReadTokens: 7 } as OpenRouterRequest });
   await parked.promise;
   await Promise.resolve();
   await Promise.resolve();
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "hit", costUsd: "0.002", cachedTokens: 7 });
+  // The late settlement writes nothing on any action; the ledger keeps the charge alone.
+  expect(notifications).toBe(settled);
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
+  actions.dispose();
+});
+
+test("the user's cancel before dispatch returns not sent at once and nothing is ever sent", async () => {
+  const h = await setup();
+  const entered = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<Awaited<ReturnType<typeof h.deps.catalogue>>>();
+  let dispatches = 0;
+  h.deps.dispatch = async () => { dispatches++; return undefined; };
+  h.deps.catalogue = async () => { entered.resolve(); return parked.promise; };
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  await entered.promise;
+  const answer = actions.cancelManualReplay(h.chatId, offer.intent);
+  expect(answer).toEqual({ actionId: offer.intent.actionId, outcome: "not-sent" });
+  // The button frees at once, before the parked preparation even resumes.
+  expect(actions.busy(h.chatId)).toBe(false);
+  expect(actions.ownPending(h.chatId)).toBe(false);
+  expect(await started.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
+  expect(readBack?.lastResult).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+  parked.resolve(null); // the parked preparation runs on and still dispatches nothing
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(dispatches).toBe(0);
+  actions.dispose();
+});
+
+test("the user's cancel after dispatch returns cancelled at once and a late charge writes nothing on the action", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<{ outcome: "hit"; row: OpenRouterRequest }>();
+  const entered = Promise.withResolvers<void>();
+  let notifications = 0;
+  h.deps.changed = () => { notifications++; };
+  h.deps.dispatch = async () => { entered.resolve(); return parked.promise; };
+  const actions = new OpenRouterManualActions(h.deps);
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  await entered.promise;
+  const answer = actions.cancelManualReplay(h.chatId, offer.intent);
+  expect(answer).toEqual({ actionId: offer.intent.actionId, outcome: "cancelled" });
+  // The button frees at once while the transport is still parked.
+  expect(actions.busy(h.chatId)).toBe(false);
+  expect(actions.ownPending(h.chatId)).toBe(false);
+  expect(await started.done).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
+  const readBack = await actions.getManualReplay(h.chatId, h.branchId);
+  expect(readBack?.intent.actionId).not.toBe(offer.intent.actionId);
+  expect(readBack?.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
+  const settled = notifications;
+  parked.resolve({ outcome: "hit", row: { cost: "0.002", cacheReadTokens: 7 } as OpenRouterRequest });
+  await parked.promise;
+  await Promise.resolve();
+  await Promise.resolve();
+  // The late charge stays in the ledger alone: no write, no notification on the action.
+  expect(notifications).toBe(settled);
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
+  actions.dispose();
+});
+
+test("a cancel whose intent matches nothing leaves the running action untouched", async () => {
+  const h = await setup();
+  const parked = Promise.withResolvers<{ outcome: "hit"; row: OpenRouterRequest }>();
+  const entered = Promise.withResolvers<void>();
+  h.deps.dispatch = async () => { entered.resolve(); return parked.promise; };
+  const actions = new OpenRouterManualActions(h.deps);
+  const stray = { actionId: "no-such-action", requestId: "x", branchId: h.branchId, profileId: h.profile.id, model, route: tag };
+  expect(actions.cancelManualReplay(h.chatId, stray)).toBeUndefined(); // no pending action at all
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  const started = await actions.startManualReplay(h.chatId, offer.intent);
+  if (!started) throw new Error("Expected start");
+  await entered.promise;
+  expect(actions.cancelManualReplay(h.chatId, { ...offer.intent, actionId: "another-action" })).toBeUndefined();
+  expect(actions.cancelManualReplay(h.chatId, { ...offer.intent, branchId: "another-branch" })).toBeUndefined();
+  // The running action is untouched by every mismatched cancel.
+  expect(actions.ownPending(h.chatId)).toBe(true);
+  expect(actions.busy(h.chatId)).toBe(true);
+  expect(actions.cancelManualReplay(h.chatId, offer.intent)).toEqual({ actionId: offer.intent.actionId, outcome: "cancelled" });
+  parked.resolve({ outcome: "hit", row: { cost: "0.002", cacheReadTokens: 7 } as OpenRouterRequest });
   actions.dispose();
 });
 

@@ -377,6 +377,16 @@ No previous provider receipt, auto opt-in, visibility lease or remaining automat
 Read progress and result through chat Quota: local `openrouter.quota.updated` invalidations refresh the projection, and a new connection can read existing state without starting another request.
 The provider receipt contributes to `byPurpose.warm`; this action never replaces `lastReply` or establishes a cache-expiry estimate.
 
+### `POST /api/chats/:chatId/warming-once/stop`
+
+End the chat's pending one-shot warm at the user's request.
+**Body:** strict `chatOpenRouterManualWarmIntentSchema`, the same intent Quota's `manualWarm` offered and the start route claimed.
+**Response:** HTTP 202 `{ actionId, outcome }` on cancel, with `outcome` `not-sent` (ended before dispatch, no charge) or `cancelled` (dispatched, transport aborted); malformed requests are rejected and HTTP 409 answers a cancel that matches no pending action, leaving every running action untouched.
+
+A charge the provider still reports after a `cancelled` dispatch stays in the ledger under the original request and branch and is shown on no action.
+The pending action frees at once in both cases and its entry rotates its action id, so the result is read back through chat Quota and the next click is accepted while the transport may still be settling.
+The 600 s deadline stays as the backstop for when nobody clicks, ending an uncancelled dispatched request as `unknown`.
+
 ### `POST /api/chats/:chatId/messages/:messageId/variants/:variantIndex/select`
 
 Switch the active variant (swipe) for a message.

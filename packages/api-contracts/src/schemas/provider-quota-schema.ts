@@ -342,8 +342,9 @@ export type ChatOpenRouterManualWarmIntent = z.infer<typeof chatOpenRouterManual
 /** A manual warm's outcome list. `unknown` means the answer proved no result — statistics absent, the
  * route not confirmed, or an incomplete or contradictory answer; the absence of statistics is not a
  * separate value, it is the null cached count and the null cost. `provider-error` is the provider's own
- * failure answer; `not-sent` is a request that never left. */
-export const manualWarmOutcomeSchema = z.enum(["hit", "miss", "unknown", "provider-error", "not-sent"]);
+ * failure answer; `not-sent` is a request that never left; `cancelled` is a request that was dispatched
+ * and then ended by the user (owner ruling 2026-12-18). */
+export const manualWarmOutcomeSchema = z.enum(["hit", "miss", "unknown", "provider-error", "not-sent", "cancelled"]);
 export type ChatOpenRouterManualWarmOutcome = z.infer<typeof manualWarmOutcomeSchema>;
 /** The provider's failure answer for a manual warm: the HTTP status and the message the shared
  * provider-error body reader returned. Carried on `lastResult` only when the outcome is `provider-error`. */

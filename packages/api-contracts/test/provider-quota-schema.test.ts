@@ -452,11 +452,13 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     }
     // The manual warm's outcome list: the provider's own error joins it, and its failure answer is an
     // optional field that only that outcome carries; every other result parses without the field.
+    // `cancelled` is a request that was dispatched and then ended by the user; a request ended before
+    // dispatch stays `not-sent`.
     const providerError = { status: 503, message: "Provider capacity exceeded" };
     const refused = { status: "ready", intent, lastResult: { outcome: "provider-error", costUsd: null, cachedTokens: null, providerError } } as const;
     expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: refused }).manualWarm).toEqual(refused);
-    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent,
-      lastResult: { outcome: "cancelled", costUsd: null, cachedTokens: null } } }).success).toBe(false);
+    const cancelled = { status: "ready", intent, lastResult: { outcome: "cancelled", costUsd: null, cachedTokens: null } } as const;
+    expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: cancelled }).manualWarm).toEqual(cancelled);
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent,
       lastResult: { outcome: "provider-error", costUsd: null, cachedTokens: null, providerError: { status: 503 } } } }).success).toBe(false);
     expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "settled", intent, outcome: "hit", costUsd: null } }).success).toBe(true);

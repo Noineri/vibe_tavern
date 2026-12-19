@@ -41,7 +41,7 @@ export interface ChatEventsFeatureDeps {
   readonly chats: Pick<ChatStore, "getById" | "getBranches">;
   readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
-  readonly warm?: Pick<OpenRouterCacheWarmService, "leaseVersion" | "updateLease"> & Partial<Pick<OpenRouterCacheWarmService, "getManualReplay" | "manualReplayBusy" | "startManualReplay">>;
+  readonly warm?: Pick<OpenRouterCacheWarmService, "leaseVersion" | "updateLease"> & Partial<Pick<OpenRouterCacheWarmService, "getManualReplay" | "manualReplayBusy" | "startManualReplay" | "cancelManualReplay">>;
   readonly resolveActive?: () => Promise<StoredProviderProfileWithAuthorization | null>;
 }
 
@@ -201,6 +201,12 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
     const action = await deps.warm?.startManualReplay?.(c.req.param("chatId"), parsed.data);
     if (!action) throw conflict("One-shot warming is unavailable for this request.");
     return c.json({ actionId: action.actionId }, 202);
+  }).post("/api/chats/:chatId/warming-once/stop", async (c) => {
+    const parsed = chatOpenRouterManualWarmIntentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) throw validation("Invalid one-shot warming stop intent.");
+    const stopped = deps.warm?.cancelManualReplay?.(c.req.param("chatId"), parsed.data);
+    if (!stopped) throw conflict("No pending one-shot warming matches this intent.");
+    return c.json(stopped, 202);
   }).get("/api/chats/:chatId/quota", async (c) => {
     const rawBranchId = c.req.query("branchId");
     let branchId: string | undefined;

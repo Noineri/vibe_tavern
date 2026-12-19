@@ -16,7 +16,7 @@ import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp
 import { testFetch } from "./test-fetch-seam.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
-import { DomainError } from "../src/shared/errors.js";
+import { DomainError, httpStatusForDomainError } from "../src/shared/errors.js";
 import { OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS } from "../src/server/server-runtime.js";
 
 guardModelDiscovery("openrouter.ai");
@@ -142,9 +142,20 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   // Extra catalogue rows served beside the pinned one. Set before the first lookup that must see them:
   // inside the catalogue validity window later clicks read the local mirror snapshot, not the transport.
   let extraCatalogue: CatalogueRow[] | undefined;
-  const transport = testFetch((url, init) => {
+  // Parks the next /endpoints lookup before it answers, so a click can be held before any dispatch.
+  let lookupGate: Promise<void> | undefined;
+  let lookupArrived: (() => void) | undefined;
+  const holdLookups = () => {
+    const arrived = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    lookupArrived = arrived.resolve;
+    lookupGate = gate.promise;
+    return { waited: arrived.promise, open: () => { lookupGate = undefined; gate.resolve(); } };
+  };
+  const transport = testFetch(async (url, init) => {
     if (String(url).endsWith("/endpoints")) {
       lookups.push({ at: clock.now() - origin, authorization: new Headers(init?.headers).get("authorization") });
+      if (lookupGate) { const proceed = lookupArrived!; lookupArrived = undefined; proceed(); await lookupGate; }
       if (lookupFailure) return new Response(null, { status: 503 });
       return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: provider,
         service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
@@ -192,9 +203,33 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   const manualIntent = async () => intentFor(chatId, branchId);
   const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
     openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
-  app.onError((error, c) => error instanceof DomainError && error.kind === "Conflict" ? c.json({ error: error.message }, 409) : c.json({ error: error.message }, 500));
+  // The production kind→status mapping; the narrowing is the one app-factory.ts carries because
+  // Hono's contentful status union has no member for the mapped 499.
+  app.onError((error, c) => error instanceof DomainError
+    ? c.json({ error: error.message }, httpStatusForDomainError(error) as 400 | 401 | 404 | 409 | 422 | 500 | 502 | 503 | 507)
+    : c.json({ error: error.message }, 500));
+  /** Event-driven wait: resolves when the predicate first holds, checked on every warm quota event and once at registration. */
+  const waitFor = (read: () => Promise<boolean>): Promise<void> => {
+    const done = Promise.withResolvers<void>();
+    const ac = new AbortController();
+    const check = () => { void read().then((ok) => { if (ok) done.resolve(); }, (error: unknown) => done.reject(error)); };
+    events.on("chat.notification", (event) => {
+      if (event.kind === "openrouter.quota.updated" && event.purpose === "warm") check();
+    }, { signal: ac.signal });
+    check();
+    return done.promise.finally(() => ac.abort());
+  };
   return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores,
-    lookups, failLookups: (value: boolean) => { lookupFailure = value; },
+    lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, waitFor,
+    quotaFor: (branch: string) => app.request(`/api/chats/${chatId}/quota?branchId=${branch}`),
+    postStop: (body: unknown) => app.request(`/api/chats/${chatId}/warming-once/stop`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }),
+    seedBranch: async (branch: string) => {
+      stores.db.insert(chatBranches).values({ id: branch, chatId, label: branch, createdAt: timestamp }).run();
+      await stores.messages.addMessage({ chatId, branchId: branch, role: "user", authorType: "user", content: "Second question" });
+      await stores.messages.addMessage({ chatId, branchId: branch, role: "assistant", authorType: "character", content: "Second answer" });
+    },
     setExtraCatalogue: (rows: CatalogueRow[] | undefined) => { extraCatalogue = rows; },
     setCataloguePricing: (pricing: Record<string, string> | undefined) => { cataloguePricing = pricing; },
     seedSwipe: async (userContent = "Question") => {
@@ -1085,5 +1120,227 @@ test("aborts a Flex transport at the wall-time ceiling without scheduling a retr
     await h.visibleThrough(870_000, 1_300_000);
     expect(h.warms).toHaveLength(1);
     expect(h.rows()).toEqual([expect.objectContaining({ cost: null, cacheEventAt: null })]);
+  } finally { h.service.dispose(); }
+});
+
+// ─── A2 on the runtime path: a hung manual warm owns nothing past its abort ──
+
+const deadlineResult = { outcome: "unknown", costUsd: null, cachedTokens: null } as const;
+
+// A2.1/A2.6/A2.7 (research rows): a transport that ignores abort ends at the 600 s deadline — the
+// action settles unknown, the quota reads ready and not busy, a second click is accepted and
+// dispatches while the first transport is still parked, and the parked reply settles exactly once
+// under the first request and its branch without touching the second click's result. The clock moves
+// on by hours afterwards and nothing is resubmitted (A2.8).
+test("A2.1/A2.6/A2.7 the deadline frees a parked manual warm at once; the late reply settles once and touches no other result", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    expect((await h.postManual(first)).status).toBe(202);
+    await posted.promise;
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toEqual({ status: "pending", intent: first });
+    await h.clock.jump(600_000);
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    // The ledger row exists from dispatch; the action freed at the deadline, transport still parked.
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, cost: null, freeAttempt: false })]);
+    const freed = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (freed.manualWarm?.status !== "ready" || !freed.manualWarm.lastResult) throw new Error("Expected the action to be ready with its deadline result");
+    expect(freed.manualWarm.lastResult).toEqual(deadlineResult);
+    expect(freed.manualWarm.intent.actionId).not.toBe(first.actionId);
+    // A second click is accepted and dispatches while the first transport is still parked.
+    const secondPosted = Promise.withResolvers<void>();
+    h.onWarm(() => { secondPosted.resolve(); return h.reply("warm-second"); });
+    const second = await h.manualIntent();
+    expect((await h.postManual(second)).status).toBe(202);
+    await secondPosted.promise;
+    expect(h.warms).toHaveLength(2);
+    const secondSettled = h.waitFor(async () => h.rows().length === 2 && h.rows()[1]?.cost !== null);
+    await secondSettled;
+    let quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready" || !quota.manualWarm.lastResult) throw new Error("Expected the second click's result");
+    const secondResult = quota.manualWarm.lastResult;
+    expect(secondResult).toEqual({ outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 });
+    // The parked first transport answers late: exactly one charge under the original request and branch.
+    const lateSettled = h.waitFor(async () => h.rows()[0]?.cost !== null);
+    parked.resolve(h.reply("late-first"));
+    await lateSettled;
+    expect(h.warms).toHaveLength(2); // the clock may move on: nothing resubmitted (A2.8)
+    expect(h.rows()).toEqual([
+      expect.objectContaining({ purpose: "warm", chatId, branchId, generationId: "late-first", cost: "0.0009", cacheReadTokens: 4500 }),
+      expect.objectContaining({ purpose: "warm", chatId, branchId, generationId: "warm-second", cost: "0.0009" }),
+    ]);
+    await h.clock.jump(1_800_000);
+    expect(h.warms).toHaveLength(2);
+    quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready" || !quota.manualWarm.lastResult) throw new Error("Expected the second click's result to stand");
+    expect(quota.manualWarm.lastResult).toEqual(secondResult); // the late reply touched no other result
+    expect(quota.byPurpose.warm).toMatchObject({ requestCount: 2, knownCostUsd: "0.0018" });
+  } finally { h.service.dispose(); }
+});
+
+// A2.3 (research row): foreground work takes priority — it ends the parked manual warm and enters
+// without the old five-second join, and once the foreground finishes the quota is not busy while the
+// transport stays parked. The late charge settles once in the ledger.
+test("A2.3 foreground ends a parked manual warm at once and the quota frees when the foreground finishes", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    const action = await h.service.startManualReplay(chatId, first);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    let entered = false;
+    const next = h.foreground(() => { entered = true; }); // no clock jump: the released flight holds nothing
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    expect(await action.done).toEqual(deadlineResult);
+    await next;
+    expect(entered).toBe(true);
+    expect(h.service.manualReplayBusy(chatId)).toBe(false);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready") throw new Error("Expected a fresh ready offer after the foreground");
+    expect(quota.manualWarm.lastResult).toBeUndefined(); // the cancelled entry keeps no receipt line
+    expect(h.warms).toHaveLength(1);
+    const lateSettled = h.waitFor(async () => h.rows()[0]?.cost !== null);
+    parked.resolve(h.reply("late-foreground"));
+    await lateSettled;
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, generationId: "late-foreground", cost: "0.0009" })]);
+    await h.clock.jump(1_800_000); // A2.8: nothing resubmitted
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// A2.4 (research row): a branch switch ends the old branch's parked warm; the new branch's quota is
+// ready at once, and the late charge lands under the original branch's row, never on the new branch's
+// result.
+test("A2.4 a branch switch ends the old branch's parked warm; the new branch frees at once and the late charge stays on the original branch", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const branch2 = "branch-2";
+    await h.seedBranch(branch2);
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    const action = await h.service.startManualReplay(chatId, first);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    await h.stores.chats.activateBranch(chatId, branch2);
+    h.service.invalidateChat(chatId); // the chat adapter wraps activateBranch in invalidateWarm
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    expect(await action.done).toEqual(deadlineResult);
+    expect(h.service.manualReplayBusy(chatId)).toBe(false);
+    const fresh = chatOpenRouterQuotaRecordSchema.parse(await (await h.quotaFor(branch2)).json());
+    if (fresh.manualWarm?.status !== "ready") throw new Error("Expected the new branch's action to be ready at once");
+    expect(fresh.manualWarm.lastResult).toBeUndefined();
+    expect(h.warms).toHaveLength(1);
+    const lateSettled = h.waitFor(async () => h.rows()[0]?.cost !== null);
+    parked.resolve(h.reply("late-branch"));
+    await lateSettled;
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, generationId: "late-branch", cost: "0.0009",
+      cacheReadTokens: 4500, providerProfileId: h.profile.id, freeAttempt: false })]);
+    await h.clock.jump(1_800_000); // A2.8: nothing resubmitted
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+    const after = chatOpenRouterQuotaRecordSchema.parse(await (await h.quotaFor(branch2)).json());
+    if (after.manualWarm?.status !== "ready") throw new Error("Expected the new branch's action to stay ready");
+    expect(after.manualWarm.lastResult).toBeUndefined(); // the late charge is never the new branch's result
+  } finally { h.service.dispose(); }
+});
+
+// The user's cancel before dispatch (owner ruling 2026-12-18): the request ends not sent, nothing
+// leaves, no ledger row, the button is free at once.
+test("the cancel route before dispatch answers not sent: nothing leaves, no ledger row, the button is free", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const first = await h.manualIntent();
+    await h.clock.jump(OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS + 1); // force a real lookup the gate can park
+    const gate = h.holdLookups();
+    expect((await h.postManual(first)).status).toBe(202);
+    await gate.waited; // the click is parked at its catalogue lookup, before any dispatch
+    const stopped = await (await h.postStop(first)).json();
+    expect(stopped).toEqual({ actionId: first.actionId, outcome: "not-sent" });
+    gate.open();
+    await h.clock.jump(600_000);
+    expect(h.warms).toHaveLength(0);
+    expect(h.rows()).toHaveLength(0);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready") throw new Error("Expected the button to be free");
+    expect(quota.manualWarm.lastResult).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+    expect(quota.manualWarm.intent.actionId).not.toBe(first.actionId);
+    await h.clock.jump(1_800_000); // A2.8: nothing resubmitted
+    expect(h.warms).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// The user's cancel after dispatch (owner ruling 2026-12-18): the outcome is cancelled, the button is
+// free at once, and the late charge is in the ledger exactly once and nowhere else.
+test("the cancel route after dispatch answers cancelled, frees the button at once, and the late charge stays in the ledger alone", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    expect((await h.postManual(first)).status).toBe(202);
+    await posted.promise;
+    expect(h.warms[0]?.signal?.aborted).toBe(false);
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, cost: null, freeAttempt: false })]);
+    const stopped = await (await h.postStop(first)).json();
+    expect(stopped).toEqual({ actionId: first.actionId, outcome: "cancelled" });
+    expect(h.warms[0]?.signal?.aborted).toBe(true);
+    const freed = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (freed.manualWarm?.status !== "ready" || !freed.manualWarm.lastResult) throw new Error("Expected the button to be free after the cancel");
+    expect(freed.manualWarm.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null });
+    expect(freed.manualWarm.intent.actionId).not.toBe(first.actionId);
+    expect(h.warms).toHaveLength(1); // the transport is still parked
+    const lateSettled = h.waitFor(async () => h.rows()[0]?.cost !== null);
+    parked.resolve(h.reply("late-cancelled"));
+    await lateSettled;
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, generationId: "late-cancelled", cost: "0.0009",
+      cacheReadTokens: 4500 })]);
+    await h.clock.jump(1_800_000); // A2.8: nothing resubmitted
+    expect(h.warms).toHaveLength(1);
+    const after = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (after.manualWarm?.status !== "ready" || !after.manualWarm.lastResult) throw new Error("Expected the cancel result to stand");
+    expect(after.manualWarm.lastResult).toEqual({ outcome: "cancelled", costUsd: null, cachedTokens: null }); // never shown as another result
+    expect(after.byPurpose.warm).toMatchObject({ requestCount: 1, knownCostUsd: "0.0009" });
+  } finally { h.service.dispose(); }
+});
+
+// A cancel that matches nothing — no pending action, another action id, another branch — answers 409
+// and leaves the running action untouched; a malformed body is a validation error (HTTP 400, the
+// production kind→status mapping this harness mirrors).
+test("a cancel that matches nothing answers 409 and leaves the running action untouched; a malformed body is a validation error", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedSwipe();
+    const stray = { actionId: crypto.randomUUID(), requestId: "absent", branchId, profileId: h.profile.id, model: routes[0].model, route: routes[0].tag };
+    expect((await h.postStop(stray)).status).toBe(409); // no pending action at all
+    expect((await h.postStop({ ...stray, actionId: "not-a-uuid" })).status).toBe(400);
+    expect((await h.postStop({ ...stray, extra: "not allowed" })).status).toBe(400);
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.manualIntent();
+    expect((await h.postManual(first)).status).toBe(202);
+    await posted.promise;
+    expect((await h.postStop({ ...first, actionId: crypto.randomUUID() })).status).toBe(409); // another action id
+    expect((await h.postStop({ ...first, branchId: "another-branch" })).status).toBe(409); // another branch
+    expect(h.warms[0]?.signal?.aborted).toBe(false); // the running action is untouched
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toEqual({ status: "pending", intent: first });
+    const stopped = await (await h.postStop(first)).json();
+    expect(stopped).toEqual({ actionId: first.actionId, outcome: "cancelled" }); // the matching cancel still works
   } finally { h.service.dispose(); }
 });

@@ -251,6 +251,12 @@ export class OpenRouterCacheWarmService {
     return { actionId: captured.actionId, done };
   }
 
+  /** The user's cancel of the pending manual warm; undefined when no pending action matches. The legacy
+   * capture lane has no cancellable pending action, so without the runtime actions it answers nothing. */
+  cancelManualReplay(chatId: string, intent: ManualReplayIntent) {
+    return this.manualActions?.cancelManualReplay(chatId, intent);
+  }
+
   private notifyManualState(chatId: string, captured = this.manualCaptures.get(chatId)): void {
     if (this.manualActions) return this.deps.manual?.notify(chatId);
     if (captured) this.deps.meter.notifyManualWarmState(chatId, captured.foreground.branchId, captured.foreground.providerProfileId);
@@ -676,8 +682,15 @@ export class OpenRouterCacheWarmService {
     if (!eligible() || this.flights.has(chatId)) return;
     const deadline = now + timeoutMs;
     const joined = Promise.withResolvers<void>();
-    this.flights.set(chatId, { lane: episode.lane, profileId: providerProfileId, keyRevision, reservation: decision.reservationUsd ?? null, wait: joined.promise, deadline });
+    const flight: Flight = { lane: episode.lane, profileId: providerProfileId, keyRevision, reservation: decision.reservationUsd ?? null, wait: joined.promise, deadline };
+    this.flights.set(chatId, flight);
     const timeout = episode.lane === "manual" ? undefined : this.clock.schedule(deadline, () => this.stopEpisode(episode));
+    // The manual lane's flight leaves `flights` the moment the lane's signal aborts (owner ruling
+    // 2026-12-18): the deadline and the user's cancel free the chat at once, whatever the transport does
+    // next — the transport promise runs on and settles the ledger row when it answers. The automatic
+    // lanes keep their flights until they settle, as before.
+    const release = () => { if (this.flights.get(chatId) === flight) this.flights.delete(chatId); };
+    if (episode.lane === "manual") episode.controller.signal.addEventListener("abort", release, { once: true });
     try {
       const { requestId, settle } = this.deps.meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
         sentAt: now, purpose: "warm", freeAttempt: false });
@@ -731,7 +744,10 @@ export class OpenRouterCacheWarmService {
       return failure ? { ...failure, receipt, row } : { outcome, receipt, row };
     } finally {
       timeout?.();
-      this.flights.delete(chatId);
+      if (episode.lane === "manual") episode.controller.signal.removeEventListener("abort", release);
+      // A settled transport removes only the flight it registered, never a flight registered later for
+      // the same chat.
+      if (this.flights.get(chatId) === flight) this.flights.delete(chatId);
       joined.resolve();
     }
   }

@@ -45,6 +45,11 @@ export interface OpenRouterManualActionsDeps {
 }
 type Entry = { intent: ManualReplayIntent; binding: string; state?: "pending"; lastResult?: ManualActionResult };
 const notSent: Extract<ManualActionResult, { outcome: "not-sent" }> = { outcome: "not-sent", costUsd: null, cachedTokens: null };
+const deadlineUnknown = { outcome: "unknown", costUsd: null, cachedTokens: null } as const;
+const cancelledAfterDispatch = { outcome: "cancelled", costUsd: null, cachedTokens: null } as const;
+/** The user's cancel's answer: the action id that was cancelled and its outcome, read back at once. */
+type CancelAnswer = { actionId: string; outcome: "not-sent" | "cancelled" };
+type CancelStop = () => CancelAnswer | undefined;
 const sameIntent = (a: ManualReplayIntent, b: ManualReplayIntent) => a.actionId === b.actionId && a.requestId === b.requestId
   && a.branchId === b.branchId && a.profileId === b.profileId && a.model === b.model && a.route === b.route;
 
@@ -52,6 +57,7 @@ const sameIntent = (a: ManualReplayIntent, b: ManualReplayIntent) => a.actionId 
 export class OpenRouterManualActions {
   private readonly entries = new Map<string, Entry>();
   private readonly pending = new Map<string, AbortController>();
+  private readonly cancelStops = new Map<string, CancelStop>();
   private disposed = false;
   constructor(private readonly deps: OpenRouterManualActionsDeps) {}
   ownPending(chatId: string): boolean { return this.pending.has(chatId); }
@@ -62,7 +68,22 @@ export class OpenRouterManualActions {
     this.entries.delete(chatId);
     if (entry) this.deps.changed(chatId, entry.intent.branchId, entry.intent.profileId, undefined, entry.intent);
   }
-  dispose(): void { this.disposed = true; for (const controller of this.pending.values()) controller.abort(); this.entries.clear(); }
+  /** The user's cancel of the pending manual action (owner ruling 2026-12-18). Before dispatch the
+   * request ends not sent, with no charge; after dispatch the transport is aborted and the request
+   * ends as `cancelled` — a charge the provider still reports stays under the original request. The
+   * controller leaves `pending` at once, the entry stays and rotates its action id, so the result is
+   * read back and the button is free. Nothing happens when no pending action matches the intent. */
+  cancelManualReplay(chatId: string, intent: ManualReplayIntent): CancelAnswer | undefined {
+    const entry = this.entries.get(chatId);
+    if (!entry || !sameIntent(entry.intent, intent)) return undefined;
+    return this.cancelStops.get(chatId)?.();
+  }
+  dispose(): void {
+    this.disposed = true;
+    this.cancelStops.clear();
+    for (const controller of this.pending.values()) controller.abort();
+    this.entries.clear();
+  }
 
   private async scope(chatId: string, branchId: string) {
     const [current, authority, message] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId), this.deps.lastMessage(branchId)]);
@@ -119,8 +140,26 @@ export class OpenRouterManualActions {
     const deadline = this.deps.clock.now() + FLEX_BUDGET_MS;
     const completion = Promise.withResolvers<ManualActionResult>();
     let dispatched = false;
+    // The user's cancel goes through this closure so the outcome can be answered at once from the
+    // dispatch state only the running action knows.
+    let cancelResult: ManualActionResult | undefined;
+    const stop: CancelStop = () => {
+      if (this.pending.get(chatId) !== controller) return undefined;
+      const result = dispatched ? cancelledAfterDispatch : notSent;
+      cancelResult = result;
+      controller.abort();
+      return { actionId: intent.actionId, outcome: result.outcome };
+    };
+    this.cancelStops.set(chatId, stop);
     const cancelTimer = this.deps.clock.schedule(deadline, () => controller.abort());
-    controller.signal.addEventListener("abort", () => completion.resolve(dispatched ? { ...notSent, outcome: "unknown" } : notSent), { once: true });
+    // The request stops owning the chat the moment the controller aborts — by the deadline, by the
+    // user's cancel, by foreground work, by a branch change or by dispose — whatever was dispatched
+    // (owner ruling 2026-12-18): the action is free for the next click while the transport may still
+    // run on, and the ledger alone keeps whatever the transport later reports.
+    controller.signal.addEventListener("abort", () => {
+      if (this.pending.get(chatId) === controller) this.pending.delete(chatId);
+      completion.resolve(cancelResult ?? (dispatched ? deadlineUnknown : notSent));
+    }, { once: true });
     const valid = async () => {
       if (controller.signal.aborted || this.disposed || this.deps.blocked(chatId) || this.entries.get(chatId) !== entry) return undefined;
       const current = await this.scope(chatId, intent.branchId);
@@ -157,10 +196,11 @@ export class OpenRouterManualActions {
         ? { outcome: "provider-error", costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null, providerError: result.providerError }
         : { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null }) : notSent;
     };
-    const running = run().catch(() => dispatched ? { ...notSent, outcome: "unknown" as const } : notSent);
+    const running = run().catch(() => dispatched ? deadlineUnknown : notSent);
     const done = Promise.race([completion.promise, running]).then((result) => {
       cancelTimer();
-      if (!dispatched && this.pending.get(chatId) === controller) this.pending.delete(chatId);
+      if (this.cancelStops.get(chatId) === stop) this.cancelStops.delete(chatId);
+      if (this.pending.get(chatId) === controller) this.pending.delete(chatId);
       if (this.entries.get(chatId) === entry) {
         entry.state = undefined;
         entry.intent = { ...entry.intent, actionId: randomUUID() };
@@ -170,14 +210,9 @@ export class OpenRouterManualActions {
       else if (!dispatched) this.deps.changed(chatId, intent.branchId, intent.profileId, undefined, intent);
       return result;
     });
-    void running.then((result) => {
-      if (this.pending.get(chatId) === controller) this.pending.delete(chatId);
-      if (controller.signal.aborted && this.entries.get(chatId) === entry && (result.costUsd !== null || result.cachedTokens !== null)) {
-        entry.lastResult = result;
-        this.deps.changed(chatId, intent.branchId, intent.profileId, result, intent);
-      }
-      else if (controller.signal.aborted) this.deps.changed(chatId, intent.branchId, intent.profileId, undefined, intent);
-    });
+    // No late-settlement handler on `running`: a transport that settles after the abort writes nothing
+    // on any action — the ledger keeps the charge exactly once, under the request and branch that sent
+    // it, and nothing else shows it (owner ruling 2026-12-18).
     return { actionId: intent.actionId, done };
   }
 }
