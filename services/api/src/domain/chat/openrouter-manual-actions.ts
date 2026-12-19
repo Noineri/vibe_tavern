@@ -33,6 +33,12 @@ export interface OpenRouterManualActionsDeps {
   authority(chatId: string): Promise<string | null>;
   lastMessage(branchId: string): Promise<Message | null>;
   selectedVariant(messageId: string): Promise<{ id: string } | null>;
+  /** Whether any message of the branch, or any variant of one, carries a non-empty
+   *  attachment list (owner ruling 2026-12-18). One cheap read that runs where the
+   *  other scope conditions run, so the readiness read and the click agree: an
+   *  attachment anywhere on the branch withholds the action before the click —
+   *  the warm could not reproduce it, and no upload runs. */
+  branchHasAttachments(branchId: string): Promise<boolean>;
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   /** Where one manual click's catalogue comes from: the local snapshot while valid, otherwise exactly one
@@ -86,12 +92,13 @@ export class OpenRouterManualActions {
   }
 
   private async scope(chatId: string, branchId: string) {
-    const [current, authority, message] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId), this.deps.lastMessage(branchId)]);
+    const [current, authority, message, attachments] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
+      this.deps.lastMessage(branchId), this.deps.branchHasAttachments(branchId)]);
     const profile = current?.profile;
     const model = profile?.defaultModel;
     const route = model && profile?.openRouterModelPreferences?.[model]?.routeTag;
     const revision = profile && "keyRevision" in profile ? profile.keyRevision : undefined;
-    if (!current || !profile || !authority || !message || message.role !== "assistant" || message.chatId !== chatId || message.branchId !== branchId
+    if (attachments || !current || !profile || !authority || !message || message.role !== "assistant" || message.chatId !== chatId || message.branchId !== branchId
       || !model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
       || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return undefined;
     const variant = await this.deps.selectedVariant(message.id);

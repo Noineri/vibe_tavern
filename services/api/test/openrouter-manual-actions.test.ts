@@ -38,6 +38,7 @@ async function setup() {
     authority: async () => authority, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id), blocked: () => blocked,
     resolveFetch: async () => undefined, catalogue: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), changed: () => {},
+    branchHasAttachments: async () => false,
     dispatch: async () => ({ outcome: "hit", row: { cost: "0.001", cacheReadTokens: 42 } as OpenRouterRequest }),
   };
   return { chatId, branchId, deps, stores, profile, runtime, authority: (value: string) => { authority = value; }, blocked: (value: boolean) => { blocked = value; } };
@@ -309,6 +310,28 @@ test("an OFF change during preparation leaves the accepted action valid", async 
   const started = await actions.startManualReplay(h.chatId, offer.intent);
   if (!started) throw new Error("Expected start");
   expect((await started.done).outcome).toBe("hit");
+  actions.dispose();
+});
+
+// The attachment scope condition (owner ruling 2026-12-18): one stubbed read — an
+// attachment anywhere on the branch withholds the action on the readiness read and
+// on the click, so the Quota route carries no manualWarm and a crafted intent
+// cannot dispatch; removing it re-offers.
+test("an attachment on the branch withholds the action on read and on click", async () => {
+  const h = await setup();
+  const actions = new OpenRouterManualActions(h.deps);
+  h.deps.branchHasAttachments = async () => true;
+  expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
+  const stray = { actionId: "no-such-action", requestId: "x", branchId: h.branchId, profileId: h.profile.id, model, route: tag };
+  expect(await actions.startManualReplay(h.chatId, stray)).toBeUndefined();
+  h.deps.branchHasAttachments = async () => false;
+  const offer = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!offer) throw new Error("Expected action");
+  h.deps.branchHasAttachments = async () => true;
+  expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
+  expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
+  h.deps.branchHasAttachments = async () => false;
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
   actions.dispose();
 });
 

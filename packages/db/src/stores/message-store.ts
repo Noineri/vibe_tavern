@@ -3,7 +3,7 @@ import { messages, messageVariants, sceneBackfillRuns } from '../db-schema.js';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { extractThinkingTags, type SceneBackfillMode, type SceneBackfillRunStatus } from '@vibe-tavern/domain';
-import { readMessageRows, readSummaryHistory, mapMessageRow } from './message-window.js';
+import { readMessageRows, readSummaryHistory, mapMessageRow, mapRowVariant, branchHasAttachments } from './message-window.js';
 import {
   SelectedVariantContentMismatchError,
   SelectedVariantMismatchError,
@@ -64,6 +64,13 @@ export class MessageStore {
 
   async getMessages(branchId: string): Promise<Message[]> {
     return readMessageRows(this.db, branchId);
+  }
+
+  /** Whether any message of the branch, or any variant of one, carries a non-empty
+   *  attachment list — the manual warm's early availability read (owner ruling
+   *  2026-12-18, query in message-window.ts beside the other row reads). */
+  async branchHasAttachments(branchId: string): Promise<boolean> {
+    return branchHasAttachments(this.db, branchId);
   }
 
   async getSummaryHistory(branchId: string, from: number, to: number) {
@@ -623,7 +630,7 @@ export class MessageStore {
       .from(messageVariants)
       .where(eq(messageVariants.id, id))
       .get();
-    return this.mapRowVariant(row!);
+    return mapRowVariant(row!);
   }
 
   async selectVariant(messageId: string, variantIndex: number): Promise<void> {
@@ -655,7 +662,7 @@ export class MessageStore {
       .where(eq(messageVariants.messageId, messageId))
       .orderBy(asc(messageVariants.variantIndex))
       .all();
-    return rows.map((row) => this.mapRowVariant(row));
+    return rows.map((row) => mapRowVariant(row));
   }
 
   async getVariantsByBranch(branchId: string): Promise<Map<string, MessageVariant[]>> {
@@ -668,7 +675,7 @@ export class MessageStore {
       .all();
     const map = new Map<string, MessageVariant[]>();
     for (const row of rows) {
-      const variant = this.mapRowVariant(row.message_variants);
+      const variant = mapRowVariant(row.message_variants);
       const list = map.get(row.message_variants.messageId);
       if (list) list.push(variant);
       else map.set(row.message_variants.messageId, [variant]);
@@ -687,7 +694,7 @@ export class MessageStore {
         ),
       )
       .get();
-    return row ? this.mapRowVariant(row) : null;
+    return row ? mapRowVariant(row) : null;
   }
 
   async deleteVariant(messageId: string, variantIndex: number): Promise<void> {
@@ -934,28 +941,8 @@ export class MessageStore {
 
   private readonly mapRowMessage = mapMessageRow;
 
-  private mapRowVariant(row: typeof messageVariants.$inferSelect): MessageVariant {
-    return {
-      id: row.id,
-      messageId: row.messageId,
-      variantIndex: row.variantIndex,
-      content: row.content,
-      isSelected: row.isSelected === 1,
-      finishReason: row.finishReason,
-      reasoning: row.reasoning,
-      reasoningDurationMs: row.reasoningDurationMs,
-      modelId: row.modelId,
-      presetName: row.presetName,
-      coauthorModuleId: row.coauthorModuleId,
-      coauthorSkillId: row.coauthorSkillId,
-      toolCalls: row.toolCallsJson ? JSON.parse(row.toolCallsJson) : null,
-      toolCallId: row.toolCallId,
-      sceneTracker: row.sceneTrackerJson ? JSON.parse(row.sceneTrackerJson) : null,
-      ttsAnnotation: row.ttsAnnotation ?? null,
-      attachmentsJson: row.attachmentsJson ?? null,
-      createdAt: row.createdAt,
-    };
-  }
+  // The variant row mapper lives beside mapMessageRow in message-window.ts
+  // (moved for the file-size ratchet); call sites use the imported function.
 
   private mapRowBackfillRun(row: typeof sceneBackfillRuns.$inferSelect): SceneBackfillRun {
     return {

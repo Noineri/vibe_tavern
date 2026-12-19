@@ -4,15 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
 import { chatOpenRouterQuotaRecordSchema, type ChatOpenRouterManualWarmIntent } from "@vibe-tavern/api-contracts";
-import { OPENROUTER_KEY_LIMIT_STATE, PROVIDER_QUOTA_KIND, EventBus, type AgentRunOwner, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { brandId, CHAT_MODE, OPENROUTER_KEY_LIMIT_STATE, PROVIDER_QUOTA_KIND, EventBus, isRecord, type AgentRunOwner, type ChatId, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
+import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { manualReplayIntent, OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
+import { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
+import { reusableWarmText } from "../src/infrastructure/ai/openrouter-warm-request.js";
 import { testFetch } from "./test-fetch-seam.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
@@ -22,8 +26,15 @@ import { OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS } from "../src/server/serv
 guardModelDiscovery("openrouter.ai");
 
 const previous = getOpenRouterEndpointsMirror();
-beforeEach(() => setOpenRouterEndpointsMirror(previous));
-afterAll(() => setOpenRouterEndpointsMirror(previous));
+const previousFetch = globalThis.fetch;
+beforeEach(() => {
+  setOpenRouterEndpointsMirror(previous);
+  globalThis.fetch = previousFetch;
+});
+afterAll(() => {
+  setOpenRouterEndpointsMirror(previous);
+  globalThis.fetch = previousFetch;
+});
 
 const api = "https://openrouter.ai/api/v1";
 const chatId = "chat";
@@ -135,6 +146,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   }
   let onWarm = (): Response | Promise<Response> => reply(`warm-${warms.length}`);
   let foregroundCount = 0;
+  let completionsPosts = 0;
   // Every keyless catalogue lookup through the transport, with its clock offset and Authorization header.
   const lookups: { at: number; authorization: string | null }[] = [];
   let lookupFailure = false;
@@ -164,6 +176,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     }
     expect(url).toBe(`${api}/chat/completions`);
     expect(init?.method).toBe("POST");
+    completionsPosts++;
     const bytes = String(init?.body);
     const body = JSON.parse(bytes);
     if (body.max_tokens !== 1) return reply(`foreground-${++foregroundCount}`, 0, "0.01");
@@ -219,9 +232,10 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     check();
     return done.promise.finally(() => ac.abort());
   };
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores,
-    lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, waitFor,
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores, runtime,
+    lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, waitFor, completionsPosts: () => completionsPosts,
     quotaFor: (branch: string) => app.request(`/api/chats/${chatId}/quota?branchId=${branch}`),
+    quotaForChat: (id: string, branch: string) => app.request(`/api/chats/${id}/quota?branchId=${branch}`),
     postStop: (body: unknown) => app.request(`/api/chats/${chatId}/warming-once/stop`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
     }),
@@ -1342,5 +1356,345 @@ test("a cancel that matches nothing answers 409 and leaves the running action un
     expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toEqual({ status: "pending", intent: first });
     const stopped = await (await h.postStop(first)).json();
     expect(stopped).toEqual({ actionId: first.actionId, outcome: "cancelled" }); // the matching cancel still works
+  } finally { h.service.dispose(); }
+});
+
+// ─── B1 on the runtime path: which prompts a manual warm can reproduce ──────
+//
+// The manual warm sends what an ordinary regeneration of the swipe sends (owner
+// ruling 2026-12-18). A compatible text prefill rides as the trailing assistant
+// message; an attachment anywhere on the branch withholds the action before the
+// click; whatever cannot be reproduced correctly is still refused unsent, with
+// nothing stripped and no tool, extra generation or upload run.
+
+type Harness = Awaited<ReturnType<typeof setup>>;
+
+/** Top-level key diff of two wire bodies (sorted, stable) — the B2 parity reader. */
+function diffKeys(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].filter((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key])).sort();
+}
+
+/** A crafted intent for a chat whose action is withheld: well-formed enough for the
+ *  route's schema, matching no entry — every withheld case must answer 409 for it. */
+function ghostIntentFor(h: Harness): ChatOpenRouterManualWarmIntent {
+  return { actionId: crypto.randomUUID(), requestId: "msg-ghost", branchId, profileId: h.profile.id, model: routes[0].model, route: routes[0].tag };
+}
+
+/** An ordinary non-streaming regeneration from the same state, through the real
+ *  orchestrator and the real executor (the B2 parity harness). The executor
+ *  resolves a direct-proxy transport to the ambient fetch, so the ambient fetch
+ *  is the seam; the file-level beforeEach/afterAll restore it either way. */
+async function ordinarySwipeBody(h: Harness, messageId: string): Promise<Record<string, unknown>> {
+  const runtime = h.runtime;
+  if (!runtime) throw new Error("The parity harness needs the runtime-injected fixture");
+  const profiles = createProviderProfileService(h.stores.providers, h.stores.proxies);
+  const orchestrator = new LiveChatOrchestrator(runtime.chatRuntime, runtime.chatApp, new ProviderOrchestrator(profiles),
+    new EventBus(), (chatId) => runtime.resolveChatModeStrategy(brandId<ChatId>(chatId)));
+  const profile = await h.stores.providers.getById(h.profile.id);
+  if (!profile) throw new Error("Missing fixture profile");
+  const swipes: Record<string, unknown>[] = [];
+  globalThis.fetch = testFetch(async (url, init) => {
+    if (String(url).endsWith("/endpoints")) {
+      return Response.json({ data: { id: routes[0].model, endpoints: [{ tag: routes[0].tag, provider_name: routes[0].provider,
+        service_tier: routes[0].tier, supports_implicit_caching: false,
+        supported_parameters: ["max_tokens", "reasoning"],
+        pricing: { prompt: routes[0].prompt, completion: routes[0].completion, internal_reasoning: routes[0].completion,
+          input_cache_read: routes[0].read, input_cache_write: routes[0].write } }] } });
+    }
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    swipes.push(body);
+    return Response.json({ id: `swipe-${swipes.length}`, provider: routes[0].provider, service_tier: routes[0].tier,
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Fresh reply" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 0 }, cost: "0.0002" } });
+  });
+  try {
+    await orchestrator.regenerateMessage({ chatId: brandId<ChatId>(chatId), profile, model: routes[0].model, messageId });
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+  const body = swipes[0];
+  if (!body) throw new Error("No regeneration request was captured");
+  return body;
+}
+
+// B1.6 rewritten (research row B1.6; owner ruling 2026-12-18): with the preset's
+// assistantPrefix set the action is ready, one click dispatches exactly one warm,
+// its body ends with the trailing assistant message and is byte-identical to the
+// swipe's, and the two bodies differ at top level only by max_tokens and stream.
+// Nothing is removed from the request to make the warm possible.
+test("B1.6 a text prefill rides the warm as the trailing assistant message, byte-identical to the swipe", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    const preset = await h.stores.presets.ensureDefault();
+    await h.stores.presets.update(preset.id, { assistantPrefix: " Prefilled continuation" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
+    const target = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    const offered = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (offered.manualWarm?.status !== "ready") throw new Error("Expected the prefill swipe to offer the action");
+    expect(h.warms).toHaveLength(0);
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    expect((await h.postManual(offered.manualWarm.intent)).status).toBe(202);
+    await posted.promise;
+    expect(h.warms).toHaveLength(1);
+    const warm = h.warms[0]?.body;
+    if (!isRecord(warm) || !Array.isArray(warm.messages) || warm.messages.length === 0) throw new Error("Expected the captured warm body");
+    expect(warm.messages[warm.messages.length - 1]).toEqual({ role: "assistant", content: " Prefilled continuation" });
+    expect(h.warms[0]!.bytes).toContain(" Prefilled continuation");
+    expect(reusableWarmText(warm, true)).toBe(true);
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", chatId, branchId, cost: null, freeAttempt: false })]);
+    const swipe = await ordinarySwipeBody(h, target.id);
+    expect(JSON.stringify(warm.messages)).toBe(JSON.stringify(swipe.messages));
+    expect(diffKeys(warm, swipe)).toEqual(["max_tokens", "stream"]);
+    expect(warm.max_tokens).toBe(1);
+    expect(warm.stream).toBe(false);
+    pending.resolve(h.reply("warm-prefill"));
+    await h.waitFor(async () => h.rows()[0]?.cost !== null);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// B1.8 rewritten (research row B1.8; owner ruling 2026-12-18): an attachment anywhere
+// on the branch — a message row or a variant of one — withholds the action BEFORE any
+// click. The Quota route carries no manualWarm, a crafted intent is answered 409,
+// zero completion requests leave, no upload runs (any transport hit but the pinned
+// completion endpoint fails the fixture's own guard), and no ledger row is written.
+// An attachment added after an action was offered makes it unavailable on the next read.
+test("B1.8 an attachment on the branch leaves the action unavailable before the click", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    const attachment = JSON.stringify([{ id: "att-1", assetId: "asset-1", type: "image", name: "pic.png", mimeType: "image/png", sizeBytes: 8 }]);
+    const user = await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "What is this?", attachmentsJson: attachment });
+    const tail = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    let quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.manualWarm).toBeUndefined();
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+    expect((await h.postManual(ghostIntentFor(h))).status).toBe(409);
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+    // Removing it re-offers; adding it back after an action was offered revokes on the next read.
+    await h.stores.messages.updateMessageAttachments(user.id, null);
+    quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready") throw new Error("Expected the clean branch to offer the action");
+    const offered = quota.manualWarm.intent;
+    await h.stores.messages.updateMessageAttachments(user.id, attachment);
+    quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.manualWarm).toBeUndefined();
+    expect((await h.postManual(offered)).status).toBe(409);
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+    // An attachment on a variant of a branch message withholds the same way.
+    await h.stores.messages.updateMessageAttachments(user.id, null);
+    const variant = await h.stores.messages.getSelectedVariant(tail.id);
+    if (!variant) throw new Error("Missing selected variant");
+    await h.stores.messages.updateVariantAttachments(variant.id, attachment);
+    quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.manualWarm).toBeUndefined();
+    expect((await h.postManual(ghostIntentFor(h))).status).toBe(409);
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// B1.7 pinned (research row B1.7): a stored RP tool history warms deliberately —
+// the assembly drops the tool structure before the guard in BOTH lanes — and the
+// warm body carries no tool role and no tool marker, byte-identical to the next swipe.
+test("B1.7 a tool history warms once with no tool role or marker, identically to the next swipe", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "assistant", content: "",
+      toolCallsJson: JSON.stringify([{ type: "tool-call", toolCallId: "call-1", toolName: "lookup", input: { q: "TOOL_INPUT_MARKER" } }]) });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "tool", authorType: "assistant", toolCallId: "call-1",
+      content: JSON.stringify({ toolName: "lookup", output: "TOOL_OUTPUT_MARKER" }) });
+    const target = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Final answer" });
+    const offered = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (offered.manualWarm?.status !== "ready") throw new Error("Expected the tool history to offer the action");
+    h.onWarm(() => h.reply("warm-tool-history"));
+    expect((await h.postManual(offered.manualWarm.intent)).status).toBe(202);
+    await h.waitFor(async () => h.rows().length === 1 && h.rows()[0]?.cost !== null);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]!.bytes).not.toContain("TOOL_INPUT_MARKER");
+    expect(h.warms[0]!.bytes).not.toContain("TOOL_OUTPUT_MARKER");
+    expect(h.warms[0]!.bytes).not.toContain('"tool"');
+    const warm = h.warms[0]?.body;
+    if (!isRecord(warm)) throw new Error("Expected the captured warm body");
+    const swipe = await ordinarySwipeBody(h, target.id);
+    expect(JSON.stringify(warm.messages)).toBe(JSON.stringify(swipe.messages));
+    expect(reusableWarmText(warm, true)).toBe(true);
+  } finally { h.service.dispose(); }
+});
+
+// B1.10 pinned (research row B1.10): the wire allowlist refuses any unknown request
+// field or multimodal message body outright — a future SDK field or a multimodal
+// message leaves the warm unsent after the click, with nothing stripped and nothing
+// sent partially understood. Thinking settings pass only through the explicit door.
+test("B1.10 the allowlist refuses unknown request fields and multimodal bodies outright", () => {
+  const base = { model: routes[0].model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
+  expect(reusableWarmText(base, true)).toBe(true);
+  expect(reusableWarmText({ ...base, logit_bias: { "x": 1 } }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, new_future_field: {} }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, messages: [{ role: "user", content: "hi", new_future_field: {} }] }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, messages: [{ role: "assistant", content: "hi", reasoning: "thought" }] }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, messages: [{ role: "tool", content: [{ type: "tool-result" }] }] }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, reasoning: { effort: "low" } }, true)).toBe(true);
+  expect(reusableWarmText({ ...base, reasoning: { effort: "low" } }, false)).toBe(false);
+});
+
+// B1.11 pinned (research row B1.11) plus the chat record's own mode: a profile in
+// completion mode and a chat whose record is not the roleplay one each offer no
+// action — both answers are one read the scope already makes, caught before any click.
+test("B1.11 a completion-mode profile and a non-roleplay chat each offer no action; nothing leaves", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm?.status).toBe("ready");
+    const stale = await h.manualIntent();
+    await h.stores.providers.update(h.profile.id, { generationMode: "completion" });
+    expect(chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json()).manualWarm).toBeUndefined();
+    expect((await h.postManual(stale)).status).toBe(409);
+    // The chat record's own kind: a non-roleplay chat is withheld the same way.
+    const coChatId = "chat-co";
+    const coBranchId = "branch-co";
+    const timestamp = new Date(origin).toISOString();
+    h.stores.db.insert(chats).values({ id: coChatId, characterId: "character", activeBranchId: coBranchId, title: coChatId, mode: CHAT_MODE.coauthor, createdAt: timestamp, updatedAt: timestamp }).run();
+    h.stores.db.insert(chatBranches).values({ id: coBranchId, chatId: coChatId, label: "Branch", createdAt: timestamp }).run();
+    await h.stores.messages.addMessage({ chatId: coChatId, branchId: coBranchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId: coChatId, branchId: coBranchId, role: "assistant", authorType: "character", content: "Answer" });
+    const coQuota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quotaForChat(coChatId, coBranchId)).json());
+    expect(coQuota.manualWarm).toBeUndefined();
+    expect(await h.service.getManualReplay(coChatId, coBranchId)).toBeUndefined();
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// B1.12 rewritten into the map it describes (research row B1.12; owner ruling
+// 2026-12-18), with the prefill and the attachment on the sides they are on now:
+// caught before the click — empty branch, pending user turn, deleted tail,
+// completion mode, attachment on the branch; a deliberate warm, refused nowhere —
+// greeting-only, plain tail, reasoning tail, tool history, text prefill; only after
+// the click — a hypothetical future unknown SDK field (unit-proven by the B1.10
+// pin above). Nothing is ever stripped to make a warm possible.
+const withheldCases: { name: string; arrange: (h: Harness) => Promise<void> }[] = [
+  { name: "empty branch", arrange: async () => undefined },
+  {
+    name: "pending user turn",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "New question" });
+    },
+  },
+  {
+    name: "deleted tail",
+    arrange: async (h) => {
+      const user = await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      const tail = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+      await h.stores.messages.deleteMessage(tail.id);
+      await h.stores.messages.deleteMessage(user.id);
+    },
+  },
+  {
+    name: "completion mode",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+      await h.stores.providers.update(h.profile.id, { generationMode: "completion" });
+    },
+  },
+  {
+    name: "attachment on the branch",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "What is this?",
+        attachmentsJson: JSON.stringify([{ id: "att-1", assetId: "asset-1", type: "image", name: "pic.png", mimeType: "image/png", sizeBytes: 8 }]) });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    },
+  },
+];
+
+test.each(withheldCases)("B1.12 withheld before the click: $name", async ({ arrange }) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await arrange(h);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    expect(quota.manualWarm).toBeUndefined();
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+    expect((await h.postManual(ghostIntentFor(h))).status).toBe(409);
+    expect(h.warms).toHaveLength(0);
+    expect(h.completionsPosts()).toBe(0);
+    expect(h.rows()).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+const deliberateCases: { name: string; arrange: (h: Harness) => Promise<void> }[] = [
+  {
+    name: "greeting only",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "assistant", content: "Hello!", variants: ["Hello!"] });
+    },
+  },
+  {
+    name: "plain tail",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    },
+  },
+  {
+    name: "reasoning tail",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer", reasoning: "SECRET_REASONING_MARKER" });
+    },
+  },
+  {
+    name: "tool history",
+    arrange: async (h) => {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "assistant", content: "",
+        toolCallsJson: JSON.stringify([{ type: "tool-call", toolCallId: "call-1", toolName: "lookup", input: { q: "TOOL_INPUT_MARKER" } }]) });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "tool", authorType: "assistant", toolCallId: "call-1",
+        content: JSON.stringify({ toolName: "lookup", output: "TOOL_OUTPUT_MARKER" }) });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Final answer" });
+    },
+  },
+  {
+    name: "text prefill",
+    arrange: async (h) => {
+      const preset = await h.stores.presets.ensureDefault();
+      await h.stores.presets.update(preset.id, { assistantPrefix: " Prefilled continuation" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    },
+  },
+];
+
+test.each(deliberateCases)("B1.12 a deliberate warm: $name", async ({ name, arrange }) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await arrange(h);
+    const quota = chatOpenRouterQuotaRecordSchema.parse(await (await h.quota()).json());
+    if (quota.manualWarm?.status !== "ready") throw new Error(`Expected ${name} to offer the action`);
+    h.onWarm(() => h.reply("warm-map"));
+    expect((await h.postManual(quota.manualWarm.intent)).status).toBe(202);
+    await h.waitFor(async () => h.rows().length === 1 && h.rows()[0]?.cost !== null);
+    expect(h.warms).toHaveLength(1);
+    const warm = h.warms[0]?.body;
+    if (!isRecord(warm)) throw new Error("Expected the captured warm body");
+    expect(reusableWarmText(warm, true)).toBe(true);
+    expect(h.warms[0]!.bytes).not.toContain("SECRET_REASONING_MARKER");
+    expect(h.warms[0]!.bytes).not.toContain("TOOL_INPUT_MARKER");
+    expect(h.warms[0]!.bytes).not.toContain("TOOL_OUTPUT_MARKER");
+    if (name === "greeting only") expect(h.warms[0]!.bytes).not.toContain("Hello!");
+    if (name === "text prefill") expect(h.warms[0]!.bytes).toContain(" Prefilled continuation");
   } finally { h.service.dispose(); }
 });

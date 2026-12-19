@@ -22,7 +22,8 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     manualCatalogue: (model, transport, signal, now) => resolveManualWarmCatalogue(
       { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),
     manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
-      selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId), notify: (chatId) => {
+      selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId),
+      branchHasAttachments: (branchId) => stores.messages.branchHasAttachments(branchId), notify: (chatId) => {
         void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
           if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
         }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));

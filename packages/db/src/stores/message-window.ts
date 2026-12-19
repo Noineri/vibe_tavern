@@ -1,7 +1,7 @@
-import { and, asc, between, count, desc, eq, lt } from 'drizzle-orm';
+import { and, asc, between, count, desc, eq, isNotNull, lt, ne, sql } from 'drizzle-orm';
 import type { AppDb } from '../db-connection.js';
-import { messages } from '../db-schema.js';
-import type { Message } from './message-store-types.js';
+import { messages, messageVariants } from '../db-schema.js';
+import type { Message, MessageVariant } from './message-store-types.js';
 
 export function mapMessageRow(row: typeof messages.$inferSelect): Message {
   return {
@@ -19,6 +19,45 @@ export function mapMessageRow(row: typeof messages.$inferSelect): Message {
     toolCalls: row.toolCallsJson ? JSON.parse(row.toolCallsJson) : null,
     toolCallId: row.toolCallId,
   };
+}
+
+export function mapRowVariant(row: typeof messageVariants.$inferSelect): MessageVariant {
+  return {
+    id: row.id,
+    messageId: row.messageId,
+    variantIndex: row.variantIndex,
+    content: row.content,
+    isSelected: row.isSelected === 1,
+    finishReason: row.finishReason,
+    reasoning: row.reasoning,
+    reasoningDurationMs: row.reasoningDurationMs,
+    modelId: row.modelId,
+    presetName: row.presetName,
+    coauthorModuleId: row.coauthorModuleId,
+    coauthorSkillId: row.coauthorSkillId,
+    toolCalls: row.toolCallsJson ? JSON.parse(row.toolCallsJson) : null,
+    toolCallId: row.toolCallId,
+    sceneTracker: row.sceneTrackerJson ? JSON.parse(row.sceneTrackerJson) : null,
+    ttsAnnotation: row.ttsAnnotation ?? null,
+    attachmentsJson: row.attachmentsJson ?? null,
+    createdAt: row.createdAt,
+  };
+}
+
+/** Whether any message of the branch, or any variant of one, carries a non-empty
+ *  attachment list (owner ruling 2026-12-18): the manual warm's early availability
+ *  read answers with LIMIT-1 probes over the stored JSON columns — no rows
+ *  materialized, no prompt assembly. Stored shape is `parseStoredAttachments`' JSON
+ *  array, so null/empty means none; any other non-empty value counts — withholding
+ *  an action is the safe side, and the preparation keeps its own assembled guard. */
+export function branchHasAttachments(db: AppDb, branchId: string): boolean {
+  const branch = eq(messages.branchId, branchId);
+  const onMessage = and(branch, isNotNull(messages.attachmentsJson), ne(messages.attachmentsJson, ''), ne(messages.attachmentsJson, '[]'));
+  if (db.select({ flag: sql`1` }).from(messages).where(onMessage).limit(1).get() !== undefined) return true;
+  const onVariant = and(branch, isNotNull(messageVariants.attachmentsJson), ne(messageVariants.attachmentsJson, ''), ne(messageVariants.attachmentsJson, '[]'));
+  return db.select({ flag: sql`1` }).from(messageVariants)
+    .innerJoin(messages, eq(messageVariants.messageId, messages.id))
+    .where(onVariant).limit(1).get() !== undefined;
 }
 
 export function readMessageRows(db: AppDb, branchId: string, range?: { from: number; to: number }): Message[] {

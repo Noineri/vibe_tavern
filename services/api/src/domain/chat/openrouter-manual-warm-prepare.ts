@@ -35,7 +35,14 @@ export async function prepareOpenRouterManualWarm(input: {
   }));
   const prefill = resolveEffectivePrefill(profile, prompt.prefill ?? undefined);
   const messages = toSdkMessages(prompt);
-  if (prefill || prompt.tools && Object.keys(prompt.tools).length > 0 || prompt.coauthorModuleId
+  // A compatible text prefill no longer refuses the warm (owner ruling 2026-12-18):
+  // a manual warm matches an ordinary regeneration of the swipe as closely as
+  // possible, and the regeneration sends its prefill — `prepareSdkMessages` below
+  // carries it exactly the way it carries it there, as the trailing assistant
+  // message. Nothing is dropped on the agent's own initiative to make a warm
+  // possible: `reusableWarmText` below stays the arbiter of what may be sent, so
+  // anything the serialized request carries that it refuses leaves the warm unsent.
+  if (prompt.tools && Object.keys(prompt.tools).length > 0 || prompt.coauthorModuleId
     || messages.some((message) => message.attachments?.length || message.role === "tool"
       || message.role === "assistant" && message.toolCalls?.length)) return undefined;
   const { conversationMessages } = await prepareSdkMessages(messages, { prefill, providerType: normalizeProviderType(profile.providerPreset) });
