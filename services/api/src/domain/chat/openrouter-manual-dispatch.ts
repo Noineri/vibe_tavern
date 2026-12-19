@@ -1,9 +1,9 @@
 import { resolveProviderAuthorization, type ChatId, type MessageId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { prepareOpenRouterManualWarm } from "./openrouter-manual-warm-prepare.js";
-import { decideOpenRouterManual, resolvePaidWarmRoute, type OpenRouterReplayAdmissionInput, type OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
-import { classifyReplay } from "./openrouter-warm-replay-schedule.js";
+import { decideOpenRouterManual, resolvePaidWarmRoute, type OpenRouterReplayAdmissionInput } from "./openrouter-replay-admission.js";
+import { classifyManualReplay } from "./openrouter-warm-replay-schedule.js";
 
-/** Prepare offline, then revalidate authority and spend immediately before admission. */
+/** Prepare offline, then revalidate the authority immediately before admission. */
 export async function prepareManualDispatch(input: {
   chatId: ChatId;
   branchId: string;
@@ -12,7 +12,7 @@ export async function prepareManualDispatch(input: {
   chatRuntime: Parameters<typeof prepareOpenRouterManualWarm>[0]["chatRuntime"];
   route: OpenRouterReplayAdmissionInput["route"];
   now: number;
-  revalidate(): Promise<{ now: number; allowance: OpenRouterWarmAllowance } | null>;
+  revalidate(): Promise<{ now: number } | null>;
 }) {
   const { profile, chatId, branchId, route } = input;
   const model = profile.defaultModel;
@@ -27,12 +27,8 @@ export async function prepareManualDispatch(input: {
   if (!candidate) return undefined;
   const final = await input.revalidate();
   if (!final) return undefined;
-  // Every UTF-8 byte is conservatively budgeted as one token, with per-message framing overhead.
-  const messages: unknown = JSON.parse(candidate.messagesBytes);
-  if (!Array.isArray(messages)) return undefined;
-  const inputTokensUpperBound = Buffer.byteLength(candidate.messagesBytes, "utf8") + 64 * (messages.length + 1);
   const decision = decideOpenRouterManual({ now: final.now, binding: { chatId, branchId, providerProfileId: profile.id, keyRevision,
-    model, connection, preference }, route, settings: candidate.settings, inputTokensUpperBound, allowance: final.allowance });
+    model, connection, preference }, route, settings: candidate.settings });
   if (!decision.admissible) return undefined;
-  return { candidate, decision, classify: classifyReplay(decision, pin) };
+  return { candidate, decision, classify: classifyManualReplay(decision, pin) };
 }

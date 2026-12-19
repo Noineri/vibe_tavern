@@ -116,28 +116,35 @@ function estimateOutputBound(settings: OpenRouterPreparedReplay["settings"]): nu
   return isWarmCount(bound) ? bound : null;
 }
 
-/** Price the entire freshly assembled input; a manual request has no foreground receipt. */
+/** The manual warm's admission result: the wire and the output bound only. The manual lane reserves
+ * nothing (owner ruling 2026-12-18); OpenRouterReplayDecision's reservationUsd and inputTokensUpperBound
+ * keep serving the automatic lane and the legacy capture path. */
+export type OpenRouterManualDecision =
+  | { admissible: true; wire: OpenRouterPinWire; outputTokensUpperBound: number }
+  | { admissible: false; reason: "invalid-preference" | "unverified-route" | "unmatched-replay" | "unsupported-body" };
+
+const denyManual = (reason: Extract<OpenRouterManualDecision, { admissible: false }>["reason"]): OpenRouterManualDecision =>
+  ({ admissible: false, reason });
+
+/** Admit the freshly assembled manual swipe on authority and wire shape alone; a manual request has no
+ * foreground receipt. The manual warm is a deliberate paid action of the user, like an ordinary
+ * generation (owner ruling 2026-12-18): no input bound, no allowance, no price read — OpenRouter's own
+ * error answers insufficient funds, and the metering ledger keeps recording actual charges. */
 export function decideOpenRouterManual(input: {
   now: number;
   binding: OpenRouterReplayAdmissionInput["binding"];
   route: OpenRouterReplayAdmissionInput["route"];
   settings: OpenRouterPreparedReplay["settings"];
-  inputTokensUpperBound: number;
-  allowance: OpenRouterWarmAllowance;
-}): OpenRouterReplayDecision {
-  const { now, binding, route, settings, inputTokensUpperBound, allowance } = input;
+}): OpenRouterManualDecision {
+  const { now, binding, route, settings } = input;
   const tag = binding.preference?.routeTag;
-  if (!tag) return deny("invalid-preference");
+  if (!tag) return denyManual("invalid-preference");
   const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag, connection: binding.connection });
-  if (!pin) return deny("unverified-route");
-  if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return deny("unmatched-replay");
-  if (!isWarmCount(inputTokensUpperBound) || inputTokensUpperBound === 0) return deny("unbounded-input");
+  if (!pin) return denyManual("unverified-route");
+  if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision) return denyManual("unmatched-replay");
   const outputTokensUpperBound = estimateOutputBound(settings);
-  if (!pin.endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return deny("unsupported-body");
-  const reservationUsd = replayReservation(pin.endpoint, inputTokensUpperBound, outputTokensUpperBound);
-  if (reservationUsd === null) return deny("unknown-price");
-  const denial = warmReservationDenial(allowance, null, reservationUsd);
-  return denial ? deny(denial) : { admissible: true, reservationUsd, wire: pin.wire, inputTokensUpperBound, outputTokensUpperBound };
+  if (!pin.endpoint.supportedParameters?.includes("max_tokens") || outputTokensUpperBound === null) return denyManual("unsupported-body");
+  return { admissible: true, wire: pin.wire, outputTokensUpperBound };
 }
 
 function replayReservation(endpoint: OpenRouterEndpoint, inputTokens: number, outputTokensUpperBound: number): string | null {

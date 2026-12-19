@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
 import { chatOpenRouterQuotaRecordSchema, type ChatOpenRouterManualWarmIntent } from "@vibe-tavern/api-contracts";
-import { EventBus, type AgentRunOwner, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { OPENROUTER_KEY_LIMIT_STATE, PROVIDER_QUOTA_KIND, EventBus, type AgentRunOwner, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
-import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
+import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { manualReplayIntent, OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
@@ -17,6 +17,7 @@ import { testFetch } from "./test-fetch-seam.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { guardModelDiscovery } from "./model-discovery-guard.js";
 import { DomainError } from "../src/shared/errors.js";
+import { OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS } from "../src/server/server-runtime.js";
 
 guardModelDiscovery("openrouter.ai");
 
@@ -87,10 +88,18 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   }
   let onWarm = (): Response | Promise<Response> => reply(`warm-${warms.length}`);
   let foregroundCount = 0;
+  // Every keyless catalogue lookup through the transport, with its clock offset and Authorization header.
+  const lookups: { at: number; authorization: string | null }[] = [];
+  let lookupFailure = false;
+  let cataloguePricing: Record<string, string> | undefined;
   const transport = testFetch((url, init) => {
-    if (String(url).endsWith("/endpoints")) return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: provider,
-      service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
-      pricing: { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } }] } });
+    if (String(url).endsWith("/endpoints")) {
+      lookups.push({ at: clock.now() - origin, authorization: new Headers(init?.headers).get("authorization") });
+      if (lookupFailure) return new Response(null, { status: 503 });
+      return Response.json({ data: { id: model, endpoints: [{ tag, provider_name: provider,
+        service_tier: tier === "default" ? null : tier, supports_implicit_caching: false, supported_parameters: ["max_tokens", "reasoning"],
+        pricing: cataloguePricing ?? { prompt: route.prompt, completion: route.completion, internal_reasoning: route.completion, input_cache_read: route.read, input_cache_write: route.write } }] } });
+    }
     expect(url).toBe(`${api}/chat/completions`);
     expect(init?.method).toBe("POST");
     const bytes = String(init?.body);
@@ -101,7 +110,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   });
   const runtime = freshManual ? new SessionRuntime(stores, { getActiveProviderProfile: async () => null }) : undefined;
   const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock,
-    resolveFetch: async () => transport, chatRuntime: runtime?.chatRuntime });
+    resolveFetch: async () => transport, chatRuntime: runtime?.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   service.bindForegroundRuns(registry);
   const lease = (id = "tab", visible = true) => service.setVisible(chatId, branchId, id, visible);
   const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
@@ -124,18 +133,45 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     await clock.jump(to);
     lease();
   };
-  const manualIntent = async () => {
-    const capture = await service.getManualReplay(chatId, branchId);
-    if (!capture) throw new Error("Missing local manual replay capture");
+  const intentFor = async (id: string, branch: string) => {
+    const capture = await service.getManualReplay(id, branch);
+    if (!capture) throw new Error(`Missing local manual replay capture for ${id}`);
     return "intent" in capture ? capture.intent : manualReplayIntent(capture);
   };
+  const manualIntent = async () => intentFor(chatId, branchId);
   const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers,
     openRouterRequests: new OpenRouterRequestStore(stores.db), warm: service });
   app.onError((error, c) => error instanceof DomainError && error.kind === "Conflict" ? c.json({ error: error.message }, 409) : c.json({ error: error.message }, 500));
-  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, events, stores,
+  return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores,
+    lookups, failLookups: (value: boolean) => { lookupFailure = value; },
+    setCataloguePricing: (pricing: Record<string, string> | undefined) => { cataloguePricing = pricing; },
+    seedKeyLimit: async (remainingUsd: string, observedAt = new Date(clock.now()).toISOString()) => {
+      const revision = profile.keyRevision;
+      if (!revision) throw new Error("Missing fixture credential revision");
+      await stores.quota.upsertSnapshot(profile.id, {
+        snapshot: {
+          kind: PROVIDER_QUOTA_KIND.windowed,
+          providerProfileId: profile.id,
+          capabilityId: "openrouter",
+          capabilityVersion: 2,
+          observedAt,
+          windows: [],
+          openRouterKey: { spendLimit: { state: OPENROUTER_KEY_LIMIT_STATE.limited, remainingUsd, limitUsd: "1", reset: null } },
+        },
+        transitionState: { capabilityId: "openrouter", capabilityVersion: 2, keyRevision: revision, thresholdPercent: 20, lowQuotaEnabled: false, observedAt, windows: {} },
+        lastError: null,
+      });
+    },
+    seedChat: async (id: string, branch: string, userContent: string) => {
+      stores.db.insert(chats).values({ id, characterId: "character", activeBranchId: branch, title: id, createdAt: timestamp, updatedAt: timestamp }).run();
+      stores.db.insert(chatBranches).values({ id: branch, chatId: id, label: "Branch", createdAt: timestamp }).run();
+      await stores.messages.addMessage({ chatId: id, branchId: branch, role: "user", authorType: "user", content: userContent });
+      await stores.messages.addMessage({ chatId: id, branchId: branch, role: "assistant", authorType: "character", content: "Selected answer" });
+    },
     current: () => stores.providers.getById(profile.id),
     onWarm: (fn: typeof onWarm) => { onWarm = fn; },
     rows: () => meter.cacheReceipts(chatId).filter((row) => row.purpose === "warm"),
+    rowsFor: (id: string) => meter.cacheReceipts(id).filter((row) => row.purpose === "warm"),
     quota: () => app.request(`/api/chats/${chatId}/quota`),
     postManual: (body: ChatOpenRouterManualWarmIntent) => app.request(`/api/chats/${chatId}/warming-once`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -300,8 +336,9 @@ test("the capture buffer rejects mismatched receipts and evicts old prompts with
 test.each([false, true])("manual sends once on Carbon Flex even with auto off or unable to afford a replay (auto %s)", async (warmingEnabled) => {
   const h = await setup(routes[0], { warmingEnabled, warmingLimitMinutes: "1", warmingCaps: { usd: "0.0001", attempts: 1 } }, true);
   try {
-    // The long user message keeps the fresh input above the receipt's 5000-token echo so the classification is a hit, not unknown.
-    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
+    // The echo reports 5000 input tokens against this short prompt: the manual lane no longer bounds
+    // input by a local byte estimate (owner ruling 2026-12-18), so the classification is a hit, not unknown.
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
     await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
     if (warmingEnabled) h.lease();
     await h.send();
@@ -309,8 +346,6 @@ test.each([false, true])("manual sends once on Carbon Flex even with auto off or
     const intent = await h.manualIntent();
     const requests = await Promise.all([h.service.startManualReplay(chatId, intent), h.service.startManualReplay(chatId, intent)]);
     expect(requests.filter(Boolean)).toHaveLength(1);
-    // The runtime ManualActionResult; built as a const because the service's done type also names the capture-path result.
-    const hit = { outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 } as const;
     expect(await requests.find(Boolean)?.done).toEqual(hit);
     expect(await h.service.startManualReplay(chatId, intent)).toBeUndefined();
     expect(h.warms).toHaveLength(1);
@@ -319,6 +354,189 @@ test.each([false, true])("manual sends once on Carbon Flex even with auto off or
     expect(h.warms[0]?.bytes).not.toContain("Selected answer");
     expect(h.rows()).toEqual([expect.objectContaining({ cost: "0.0009", cacheEventAt: null })]);
     expect(await (await h.quota()).json()).toMatchObject({ lastReply: { costUsd: "0.01" }, byPurpose: { warm: { requestCount: 1, knownCostUsd: "0.0009" } } });
+  } finally { h.service.dispose(); }
+});
+
+// The runtime ManualActionResult; built as a const because the service's done type also names the capture-path result.
+const hit = { outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 } as const;
+
+// A1.1/A1.4/A1.5 regression rows: a frozen, stale or absent key snapshot no longer gates a manual click
+// (owner ruling 2026-12-18); two consecutive clicks each dispatch exactly one warm and settle into the ledger.
+test.each([
+  { kind: "frozen", observedAt: new Date(origin).toISOString() },
+  { kind: "stale", observedAt: new Date(origin - 3_600_000).toISOString() },
+  { kind: "absent", observedAt: undefined },
+] as const)("two consecutive clicks each dispatch exactly once when the key snapshot is $kind", async ({ kind, observedAt }) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    if (kind === "absent") expect(await h.stores.quota.getSnapshot(h.profile.id)).toBeNull();
+    else await h.seedKeyLimit("0.0005", observedAt!);
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    for (let click = 1; click <= 2; click++) {
+      h.onWarm(() => h.reply(`warm-${click}`));
+      const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+      expect(await action?.done).toMatchObject(hit);
+    }
+    expect(h.warms).toHaveLength(2);
+    expect(h.rows()).toHaveLength(2);
+    expect(h.rows().map((row) => row.cost)).toEqual(["0.0009", "0.0009"]);
+  } finally { h.service.dispose(); }
+});
+
+// A1.2/A1.10 manual halves: a sibling chat's parked manual flight and a quota poll rewriting the snapshot
+// mid-flight no longer stop another chat's click, whatever the key limit says.
+test("a parked sibling flight and a refreshed key limit do not stop another chat's manual click", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    // The seeded limit lies far below the old byte-based quote of either swipe; both chats share the profile.
+    await h.seedKeyLimit("0.001");
+    await h.seedChat("chat-b", "branch-b", `Question B ${"w".repeat(100_000)}`);
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: `Question A ${"w".repeat(100_000)}` });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    const parked = Promise.withResolvers<Response>();
+    const posted = Promise.withResolvers<void>();
+    h.onWarm(() => { posted.resolve(); return parked.promise; });
+    const first = await h.service.startManualReplay(chatId, await h.manualIntent());
+    await posted.promise;
+    expect(h.warms).toHaveLength(1);
+    // The quota poll lands mid-flight and rewrites the snapshot (A1.10): the click still dispatches.
+    await h.seedKeyLimit("0.0015");
+    h.onWarm(() => h.reply("warm-b"));
+    const second = await h.service.startManualReplay("chat-b", await h.intentFor("chat-b", "branch-b"));
+    expect(await second?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(2);
+    expect(h.rowsFor("chat-b")).toHaveLength(1);
+    parked.resolve(h.reply("warm-a"));
+    expect(await first?.done).toMatchObject(hit);
+  } finally { h.service.dispose(); }
+});
+
+// A4.5 manual half: a catalogue without prices no longer denies admission — OpenRouter's own answer, not a
+// local price read, decides the request.
+test("a catalogue without prices still dispatches exactly one manual warm", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    h.setCataloguePricing({});
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    h.onWarm(() => h.reply("warm-1"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// A4.1–A4.4/A4.10 regression rows: content whose old byte-inflated quote straddled the seeded key limit
+// dispatches anyway, and every warm body keeps the pinned provider and the one-token wire invariants.
+// The Cyrillic and emoji are built from code points so the repository stays Cyrillic-free.
+test.each([
+  { name: "cyrillic", user: String.fromCharCode(0x0410).repeat(400) },
+  { name: "emoji", user: String.fromCodePoint(0x1f600).repeat(150) },
+  { name: "escaped-json", user: JSON.stringify({ quest: "Find the \"north\" gate", note: "line1\nline2\r\nline3" }) },
+] as const)("a $name swipe with a key limit between the old quotes dispatches exactly once", async ({ user }) => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedKeyLimit("0.005");
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: user });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    h.onWarm(() => h.reply("warm-1"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ model: routes[0].model, provider: { only: [routes[0].tag], allow_fallbacks: false },
+      service_tier: "flex", max_tokens: 1, stream: false });
+  } finally { h.service.dispose(); }
+});
+
+test("a long context with a key limit between the old quotes dispatches exactly once", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.seedKeyLimit("0.005");
+    // 40 alternating ASCII turns — the old byte estimate over-quoted this context by ~100x (A4.4).
+    for (let turn = 0; turn < 20; turn++) {
+      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: `plain ascii turn ${turn} `.repeat(10) });
+      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: `plain ascii answer ${turn} `.repeat(10) });
+    }
+    h.onWarm(() => h.reply("warm-1"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ provider: { only: [routes[0].tag], allow_fallbacks: false }, max_tokens: 1, stream: false });
+  } finally { h.service.dispose(); }
+});
+
+// A4.9: a 402 answer goes out once, is never retried, settles unknown at zero cost, and the seat frees for
+// a rotated action id.
+test("a 402 refusal is not retried, settles unknown with zero cost and frees the action for the next click", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    h.onWarm(() => new Response(null, { status: 402, headers: { "Retry-After": "1" } }));
+    const first = await h.manualIntent();
+    const action = await h.service.startManualReplay(chatId, first);
+    const refusal = { outcome: "unknown", costUsd: "0", cachedTokens: null } as const;
+    expect(await action?.done).toEqual(refusal);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ max_tokens: 1, stream: false });
+    await h.clock.jump(600_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ purpose: "warm", cost: "0", cacheReadTokens: null })]);
+    const next = await h.manualIntent();
+    expect(next.actionId).not.toBe(first.actionId);
+    h.onWarm(() => h.reply("warm-2"));
+    const second = await h.service.startManualReplay(chatId, next);
+    expect(await second?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+// C4.5/C4.8: one click costs one keyless catalogue lookup (no Authorization header) plus one billed
+// completion on a cold mirror; inside the runtime's window the local snapshot serves the pin with no
+// lookup at all; past the window the lookup returns.
+test("a click uses the local catalogue inside the window and one keyless lookup outside it", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    h.onWarm(() => h.reply("warm-1"));
+    const first = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await first?.done).toMatchObject(hit);
+    expect(h.lookups).toEqual([{ at: 0, authorization: null }]);
+    expect(h.warms).toHaveLength(1);
+    const secondIntent = await h.manualIntent();
+    h.onWarm(() => h.reply("warm-2"));
+    const second = await h.service.startManualReplay(chatId, secondIntent);
+    expect(await second?.done).toMatchObject(hit);
+    // Inside the window the second click costs exactly one request in total: the completion, no lookup.
+    expect(h.warms).toHaveLength(2);
+    expect(h.lookups).toHaveLength(1);
+    await h.clock.jump(OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS + 1);
+    const thirdIntent = await h.manualIntent();
+    h.onWarm(() => h.reply("warm-3"));
+    const third = await h.service.startManualReplay(chatId, thirdIntent);
+    expect(await third?.done).toMatchObject(hit);
+    expect(h.warms).toHaveLength(3);
+    expect(h.lookups).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+// C4.8: a failed catalogue lookup on a cold mirror verifies nothing — no paid request leaves.
+test("a failed catalogue lookup on a cold mirror settles the manual action not sent", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+    h.failLookups(true);
+    h.onWarm(() => { throw new Error("no warm may be sent"); });
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    const notSent = { outcome: "not-sent", costUsd: null, cachedTokens: null } as const;
+    expect(await action?.done).toEqual(notSent);
+    expect(h.warms).toHaveLength(0);
+    expect(h.lookups).toHaveLength(1);
+    expect(h.rows()).toHaveLength(0);
   } finally { h.service.dispose(); }
 });
 

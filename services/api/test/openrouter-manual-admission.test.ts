@@ -1,0 +1,63 @@
+import { expect, test } from "bun:test";
+import { GENERATION_MODE, PROVIDER_AUTH_KIND } from "@vibe-tavern/domain";
+import { decideOpenRouterManual, type OpenRouterReplayAdmissionInput } from "../src/domain/chat/openrouter-replay-admission.js";
+import { OPENROUTER_ENDPOINTS_REFRESH, type OpenRouterEndpointsRefresh } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
+
+// Pure unit tests for the manual warm decision alone (owner ruling 2026-12-18): no input bound, no
+// allowance, no price read — the catalogue verifies the pin, and the wire must be sendable with one
+// token. The catalogue objects are plain branded literals built through the real parser; no doubles.
+const now = Date.parse("2026-12-18T12:00:00Z");
+const windowMs = 24 * 60 * 60 * 1000;
+const model = "google/gemini-4-carbon";
+const tag = "google-ai-studio/flex";
+
+function catalogue(pricing: Record<string, string>, observedAt: number, supportedParameters: string[] = ["max_tokens"]): OpenRouterEndpointsRefresh {
+  return { [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
+    snapshot: { lastSuccessAt: new Date(observedAt).toISOString(),
+      catalog: parseOpenRouterEndpoints({ data: { id: model, endpoints: [{ tag, provider_name: "Google AI Studio", service_tier: "flex",
+        supports_implicit_caching: false, supported_parameters: supportedParameters, pricing }] } }) } };
+}
+
+const binding = (preference: OpenRouterReplayAdmissionInput["binding"]["preference"] = { routeTag: tag }): OpenRouterReplayAdmissionInput["binding"] => ({
+  chatId: "chat", branchId: "branch", providerProfileId: "profile", keyRevision: "rev", model,
+  connection: { endpoint: "https://openrouter.ai/api/v1", providerPreset: "openai_compat", generationMode: GENERATION_MODE.chat, authKind: PROVIDER_AUTH_KIND.apiKey },
+  preference,
+});
+
+const route = (refresh: OpenRouterEndpointsRefresh | undefined, pricesFreshSince = now - windowMs): OpenRouterReplayAdmissionInput["route"] =>
+  ({ refresh, pricesFreshSince });
+
+test("admits a priceless endpoint observed inside the window, without an input bound and without an allowance", () => {
+  // Prices are absent and the catalogue is hours old — inside the manual warm's local-catalogue window.
+  const decision = decideOpenRouterManual({ now, binding: binding(), route: route(catalogue({}, now - 3_600_000)), settings: {} });
+  expect(decision).toEqual({ admissible: true, wire: { model, provider: { only: [tag], allow_fallbacks: false }, service_tier: "flex" },
+    outputTokensUpperBound: 16 });
+  expect(decision).not.toHaveProperty("reservationUsd");
+  expect(decision).not.toHaveProperty("inputTokensUpperBound");
+});
+
+test("refuses an unknown tag, a preference without one, an incomplete binding, an unsendable body and an unverified catalogue", () => {
+  const verified = catalogue({}, now - 3_600_000);
+  // A tag the catalogue does not know cannot be verified as a pin.
+  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: "google-vertex/global" }), route: route(verified), settings: {} }))
+    .toEqual({ admissible: false, reason: "unverified-route" });
+  expect(decideOpenRouterManual({ now, binding: binding({ routeTag: undefined }), route: route(verified), settings: {} }))
+    .toEqual({ admissible: false, reason: "invalid-preference" });
+  // Incomplete binding: no key revision identifies the credential the charge belongs to.
+  expect(decideOpenRouterManual({ now, binding: { ...binding(), keyRevision: "" }, route: route(verified), settings: {} }))
+    .toEqual({ admissible: false, reason: "unmatched-replay" });
+  // The wire pins max_tokens: an endpoint without it, or an output that cannot be bounded, is unsendable.
+  expect(decideOpenRouterManual({ now, binding: binding(), route: route(catalogue({}, now - 3_600_000, ["reasoning"])), settings: {} }))
+    .toEqual({ admissible: false, reason: "unsupported-body" });
+  expect(decideOpenRouterManual({ now, binding: binding(), route: route(verified), settings: { reasoning: "high" } }))
+    .toEqual({ admissible: false, reason: "unsupported-body" });
+  // Unverified catalogue: observed before the window, a failed refresh, or none at all.
+  expect(decideOpenRouterManual({ now, binding: binding(), route: route(catalogue({}, now - windowMs - 1)), settings: {} }))
+    .toEqual({ admissible: false, reason: "unverified-route" });
+  expect(decideOpenRouterManual({ now, binding: binding(),
+    route: route({ ...catalogue({}, now - 3_600_000), error: "fetch-failed" }), settings: {} }))
+    .toEqual({ admissible: false, reason: "unverified-route" });
+  expect(decideOpenRouterManual({ now, binding: binding(), route: route(undefined), settings: {} }))
+    .toEqual({ admissible: false, reason: "unverified-route" });
+});

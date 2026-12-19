@@ -1,11 +1,12 @@
 import { compareOpenRouterMoney, isRecord, resolveOpenRouterWarmingLimits, type OpenRouterWarmingCaps } from "@vibe-tavern/domain";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import type { OpenRouterObservation } from "../../infrastructure/ai/provider-execution-types.js";
-import { isWarmCount, matchesPaidWarmEcho, type OpenRouterReplayDecision, type resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
+import { isWarmCount, matchesPaidWarmEcho, type OpenRouterManualDecision, type OpenRouterReplayDecision, type resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 
 export type SavedWarmLimits = NonNullable<ReturnType<typeof resolveOpenRouterWarmingLimits>>;
 export type ObservedReplayOutcome = "hit" | "miss" | "unknown";
 export type ApprovedReplay = Extract<OpenRouterReplayDecision, { admissible: true }>;
+export type ApprovedManualReplay = Extract<OpenRouterManualDecision, { admissible: true }>;
 type EpisodeLimits = Pick<SavedWarmLimits, "minutes" | "caps">;
 
 /** Tightening is effective before dispatch; loosening never enlarges the original episode. */
@@ -46,12 +47,26 @@ export function boundedWarmCompletion(value: unknown, outputBound: number, allow
     : !message.reasoning && !message.reasoning_details && (reasoning == null || reasoning === 0);
 }
 
-export function classifyReplay(decision: ApprovedReplay, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
+/** Shared receipt interpretation: one bounded completion whose cache echo matches the verified pin.
+ * `inputTokensUpperBound` is the only lane difference — null means the lane has no local input estimate. */
+function replayClassifier(outputTokensUpperBound: number, inputTokensUpperBound: number | null, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
   return (value: unknown, receipt: OpenRouterObservation): ObservedReplayOutcome => {
-    if (!boundedWarmCompletion(value, decision.outputTokensUpperBound, true) || !isWarmCount(receipt.cacheReadTokens)
-      || !isWarmCount(receipt.inputTokens) || receipt.cacheReadTokens > receipt.inputTokens || receipt.inputTokens > decision.inputTokensUpperBound
+    if (!boundedWarmCompletion(value, outputTokensUpperBound, true) || !isWarmCount(receipt.cacheReadTokens)
+      || !isWarmCount(receipt.inputTokens) || receipt.cacheReadTokens > receipt.inputTokens
+      || (inputTokensUpperBound !== null && receipt.inputTokens > inputTokensUpperBound)
       || !matchesPaidWarmEcho({ provider: receipt.provider ?? null, serviceTier: receipt.serviceTier ?? null,
         endpointTag: receipt.endpointTag ?? null, pinMismatch: receipt.pinMismatch ?? null }, pin)) return "unknown";
     return receipt.cacheReadTokens > 0 ? "hit" : "miss";
   };
+}
+
+export function classifyReplay(decision: ApprovedReplay, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
+  return replayClassifier(decision.outputTokensUpperBound, decision.inputTokensUpperBound, pin);
+}
+
+/** The manual lane keeps every check of classifyReplay except the input-token bound, which was the byte
+ * estimate deleted with the manual money gates (owner ruling 2026-12-18): a provider statistic is no
+ * longer rejected because a local estimate says otherwise. The output bound stays. */
+export function classifyManualReplay(decision: ApprovedManualReplay, pin: NonNullable<ReturnType<typeof resolvePaidWarmRoute>>) {
+  return replayClassifier(decision.outputTokensUpperBound, null, pin);
 }

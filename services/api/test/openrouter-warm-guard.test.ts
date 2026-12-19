@@ -261,17 +261,19 @@ function replayInput(pricing: object = carbonRates, model = "google/gemini-4-car
   };
 }
 
-test("manual admission uses the new request bound and current key limit without foreground evidence", () => {
+test("manual admission carries the wire and output bound only, without an input bound, allowance or price", () => {
   const ctx = replayInput();
-  const manual = { now: ctx.now, binding: ctx.binding, route: ctx.route, settings: ctx.capture.settings,
-    inputTokensUpperBound: 5000, allowance: ctx.allowance };
-  expect(decideOpenRouterManual(manual)).toMatchObject({ admissible: true, reservationUsd: "0.0110975" });
-  expect(decideOpenRouterManual({ ...manual, inputTokensUpperBound: 0 })).toMatchObject({ reason: "unbounded-input" });
-  expect(decideOpenRouterManual({ ...manual, allowance: { ...manual.allowance,
-    keySpendLimit: { state: "limited", remainingUsd: "0.001", limitUsd: "1", reset: null } } })).toMatchObject({ reason: "key-limit" });
+  const manual = { now: ctx.now, binding: ctx.binding, route: ctx.route, settings: ctx.capture.settings };
+  const decision = decideOpenRouterManual(manual);
+  expect(decision).toMatchObject({ admissible: true, wire: { model: ctx.binding.model, service_tier: "flex",
+    provider: { only: ["google-ai-studio/flex"], allow_fallbacks: false } }, outputTokensUpperBound: 16 });
+  // The manual lane reserves nothing (owner ruling 2026-12-18); no key limit, balance or price can deny it.
+  expect(decision).not.toHaveProperty("reservationUsd");
+  expect(decision).not.toHaveProperty("inputTokensUpperBound");
+  expect(decideOpenRouterManual({ ...manual, route: { ...ctx.route, pricesFreshSince: now + 1 } })).toEqual({ admissible: false, reason: "unverified-route" });
 });
 
-test("manual dispatch prepares offline and uses the final authority and key allowance", async () => {
+test("manual dispatch prepares offline and revalidates only the authority", async () => {
   const ctx = replayInput();
   const stores = await createStoreContainer(":memory:", await mkdtemp(join(tmpdir(), "vt-manual-dispatch-")));
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
@@ -287,20 +289,17 @@ test("manual dispatch prepares offline and uses the final authority and key allo
   await runtime.chatRuntime.prepareLiveTurn(chatId, "Unicode: café", ctx.binding.model);
   const reply = await runtime.chatRuntime.appendAssistantReply(chatId, "excluded", 1);
   const base = { chatId, branchId: chat.activeBranchId, messageId: reply.messageId, profile, chatRuntime: runtime.chatRuntime,
-    route: ctx.route, now, revalidate: async () => ({ now, allowance: ctx.allowance }) };
+    route: ctx.route, now, revalidate: async () => ({ now }) };
   const approved = await prepareManualDispatch(base);
   expect(approved).toBeDefined();
   if (!approved) throw new Error("Expected admitted manual dispatch");
-  const count = JSON.parse(approved.candidate.messagesBytes).length;
-  expect(approved.decision.inputTokensUpperBound).toBe(Buffer.byteLength(approved.candidate.messagesBytes, "utf8") + 64 * (count + 1));
   expect(approved.candidate.messagesBytes).not.toContain("excluded");
+  expect(approved.decision).toMatchObject({ admissible: true, outputTokensUpperBound: 16 });
   expect(await prepareManualDispatch({ ...base, revalidate: async () => null })).toBeUndefined();
-  expect(await prepareManualDispatch({ ...base, revalidate: async () => ({ now, allowance: { ...ctx.allowance,
-    keySpendLimit: { state: "limited", remainingUsd: "0", limitUsd: "1", reset: null } } }) })).toBeUndefined();
   let revalidated = false;
   expect(await prepareManualDispatch({ ...base, route: { ...ctx.route, pricesFreshSince: now + 1 }, revalidate: async () => {
     revalidated = true;
-    return { now, allowance: ctx.allowance };
+    return { now };
   } })).toBeUndefined();
   expect(revalidated).toBe(false);
 });

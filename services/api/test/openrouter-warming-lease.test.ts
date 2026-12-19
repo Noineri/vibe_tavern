@@ -9,11 +9,12 @@ import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
 import { createChatEventsFeature } from "../src/domain/chat/chat-events-feature.js";
-import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
+import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { createApp } from "../src/server/app-factory.js";
+import { OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS } from "../src/server/server-runtime.js";
 import { FeatureRegistry } from "../src/shared/feature-registry.js";
 
 test("warming lease requires authenticated current unexpired scope and rejects stale updates", async () => {
@@ -28,7 +29,8 @@ test("warming lease requires authenticated current unexpired scope and rejects s
   const requests = new OpenRouterRequestStore(stores.db);
   // Runtime-injected shape (what the app runs): the 409 below flows through OpenRouterManualActions' guard set, not the capture buffer.
   const runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => stores.providers.getActive() });
-  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime });
+  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime,
+    manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   const service = createProviderProfileService(stores.providers, stores.proxies, undefined, undefined, (id, model) => warm.revoke(id, model));
   let pause: { started: () => void; done: Promise<void> } | undefined;
   features.register(createChatEventsFeature({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests, warm, resolveActive: async () => {
@@ -70,7 +72,8 @@ test("chat mutations invalidate only that chat's warming lease", async () => {
   // Runtime-injected shape (what the app runs): chat mutations now also flow through OpenRouterManualActions' cancel/notify on invalidateChat.
   await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
   const runtime = new SessionRuntime(stores, { getActiveProviderProfile: () => stores.providers.getActive() });
-  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime });
+  const warm = createOpenRouterCacheWarmService(new OpenRouterMetering(requests), new OpenRouterEndpointsMirror(root), stores, () => stores.providers.getActive(), { chatRuntime: runtime.chatRuntime,
+    manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   const adapter = new ChatAdapter(stores, runtime, null!, null!, null!, null!, async () => null);
   adapter.bindOpenRouterWarm(warm);
   const character = await stores.characters.create({ name: "Mutation" });

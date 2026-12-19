@@ -1,0 +1,42 @@
+import type { StoreContainer } from "@vibe-tavern/db";
+import { log, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { refreshOpenRouterEndpoints, resolveManualWarmCatalogue } from "../providers/openrouter-endpoints-lookup.js";
+import type { OpenRouterEndpointsMirror } from "../providers/openrouter-endpoints-mirror.js";
+import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
+import { OpenRouterCacheWarmService, type WarmDeps } from "./openrouter-cache-warm-service.js";
+import type { OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
+import type { OpenRouterMetering } from "./openrouter-metering.js";
+import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
+
+/** Production admission uses observed receipt facts; absent or contradictory proof never opens a paid
+ * transport. Extracted from the service module when the file hit the 800-line ratchet — this is the
+ * composition root alone; the class owns the lanes. */
+export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
+  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks" | "messages">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
+  options: { clock?: WarmDeps["clock"]; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"];
+    /** Validity of the local route catalogue for a manual warm; required — no hidden default that could differ from the application. */
+    manualCatalogueValidMs: number } ) {
+  return new OpenRouterCacheWarmService({
+    meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
+    manualCatalogueValidMs: options.manualCatalogueValidMs,
+    manualCatalogue: (model, transport, signal, now) => resolveManualWarmCatalogue(
+      { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),
+    manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
+      selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId), notify: (chatId) => {
+        void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
+          if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
+        }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));
+      } } : undefined,
+    resolveFetch: options.resolveFetch ?? resolveProviderFetchForProfile,
+    refresh: (model, transport, signal) => refreshOpenRouterEndpoints(endpoints, model, transport, signal),
+    async resolveCurrent({ chatId, branchId }) {
+      const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
+      if (!chat || chat.mode !== "rp" || chat.activeBranchId !== branchId || !profile) return null;
+      const stored = await stores.quota.getSnapshot(profile.id);
+      const snapshot = stored?.snapshot;
+      const keySpendLimit = "keyRevision" in profile && stored?.transitionState?.keyRevision === profile.keyRevision
+        && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" ? snapshot.openRouterKey?.spendLimit ?? null : null;
+      return { profile, keySpendLimit };
+    },
+  });
+}

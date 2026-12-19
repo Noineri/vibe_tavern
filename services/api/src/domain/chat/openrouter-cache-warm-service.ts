@@ -1,4 +1,4 @@
-import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
+import type { OpenRouterRequest } from "@vibe-tavern/db";
 import type { ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
 import {
   COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isPositiveOpenRouterDecimal, log,
@@ -9,15 +9,13 @@ import { serializeOpenRouterWarmRequest } from "../../infrastructure/ai/openrout
 import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterPreparedReplay, OpenRouterPreparedWarmCandidate } from "../../infrastructure/ai/provider-execution-types.js";
 import type { AgentRunRegistry } from "../agent/agent-run-registry.js";
 import { deriveOpenRouterCachePolicy } from "../providers/openrouter-cache-policy.js";
-import { refreshOpenRouterEndpoints } from "../providers/openrouter-endpoints-lookup.js";
-import type { OpenRouterEndpointsMirror, OpenRouterEndpointsRefresh } from "../providers/openrouter-endpoints-mirror.js";
-import { resolveProviderFetchForProfile, type ProviderFetch } from "../providers/provider-fetch-factory.js";
+import type { OpenRouterEndpointsRefresh } from "../providers/openrouter-endpoints-mirror.js";
+import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { buildHeaders, isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
 import { decideOpenRouterWarm, type OpenRouterWarmGuardInput } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
-import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 import { boundedWarmCompletion, classifyReplay, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type ObservedReplayOutcome, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
 import { matchingReplayForeground, matchesManualReplayIntent, OpenRouterManualCaptures, OpenRouterManualRuns, type ManualReplayCapture, type ManualReplayIntent } from "./openrouter-manual-replay.js";
@@ -55,7 +53,8 @@ interface WarmProof {
   maxPriceSupported: boolean;
 }
 
-interface WarmDeps {
+/** The warm service's constructor deps; the production assembly lives in openrouter-cache-warm-factory.ts. */
+export interface WarmDeps {
   meter: OpenRouterMetering;
   clock?: WarmClock;
   resolveCurrent(scope: { chatId: string; branchId: string }): Promise<{
@@ -63,6 +62,12 @@ interface WarmDeps {
     keySpendLimit: Allowance["keySpendLimit"];
   } | null>;
   refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
+  /** Where one manual click's catalogue comes from (resolveManualWarmCatalogue). When a direct
+   * construction gives none, the class wraps the construction's `refresh` dep — one keyless lookup
+   * before every click, the behaviour the owner ruling of 2026-12-18 replaced with the local-catalogue window. */
+  manualCatalogue?: OpenRouterManualActionsDeps["catalogue"];
+  /** Validity of the local route catalogue for a manual warm; the pin accepts observations from now minus this window. */
+  manualCatalogueValidMs: number;
   resolveFetch(profile: StoredProviderProfileWithAuthorization): Promise<ProviderFetch | undefined>;
   authority?(chatId: string): Promise<string | null>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
@@ -106,7 +111,7 @@ interface Flight {
   lane: "sliding" | "replay" | "manual";
   profileId: string;
   keyRevision: string;
-  reservation: string;
+  reservation: string | null;
   wait: Promise<void>;
   deadline: number;
 }
@@ -149,10 +154,11 @@ export class OpenRouterCacheWarmService {
   constructor(private readonly deps: WarmDeps) {
     this.clock = deps.clock ?? realClock;
     if (deps.manual && deps.authority) this.manualActions = new OpenRouterManualActions({ ...deps.manual, clock: this.clock,
-      resolveCurrent: deps.resolveCurrent, authority: deps.authority, refresh: deps.refresh, resolveFetch: deps.resolveFetch,
+      resolveCurrent: deps.resolveCurrent, authority: deps.authority,
+      catalogue: deps.manualCatalogue ?? (async (model, transport, signal) => deps.refresh(model, transport, signal)),
+      catalogueValidMs: deps.manualCatalogueValidMs, resolveFetch: deps.resolveFetch,
       blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId) || this.manualRuns.busy(chatId)
         || (this.flights.has(chatId) && this.flights.get(chatId)?.lane !== "manual") || this.episodes.get(chatId)?.attempted === true,
-      reservations: (providerProfileId, keyRevision) => this.reservations({ providerProfileId, keyRevision }),
       dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, classify) =>
         this.dispatchWarm({ lane: "manual", chatId, branchId, capture: { candidate, requestId: "" },
           foreground: { providerProfileId: candidate.providerProfileId, keyRevision: candidate.keyRevision }, attempts: 0, controller },
@@ -716,8 +722,9 @@ export class OpenRouterCacheWarmService {
   }
 
   private reservations({ providerProfileId, keyRevision }: Pick<OpenRouterRequest, "providerProfileId" | "keyRevision">) {
-    return sumOpenRouterMoney([...this.flights.values()].filter((flight) => flight.profileId === providerProfileId
-      && flight.keyRevision === keyRevision).map((flight) => flight.reservation));
+    return sumOpenRouterMoney([...this.flights.values()].filter((flight): flight is Flight & { reservation: string } =>
+      flight.profileId === providerProfileId && flight.keyRevision === keyRevision && flight.reservation !== null)
+      .map((flight) => flight.reservation));
   }
 
   private allowance(episode: ActiveEpisode, keySpendLimit: Allowance["keySpendLimit"]) {
@@ -725,15 +732,17 @@ export class OpenRouterCacheWarmService {
       outstandingReservationsUsd: this.reservations(episode.foreground), keySpendLimit };
   }
 
+  /** A manual lane decision carries no reservation (owner ruling 2026-12-18): the flight record keeps a
+   * reservation only where one exists, and the cost-against-reservation check applies only then. */
   private async dispatchWarm(episode: ActiveEpisode | ManualDispatch, fetcher: ProviderFetch, profile: StoredProviderProfileWithAuthorization,
-    decision: { reservationUsd: string; wire: OpenRouterPinWire }, now: number, timeoutMs: number,
+    decision: { reservationUsd?: string | null; wire: OpenRouterPinWire }, now: number, timeoutMs: number,
     classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome) {
     const { chatId, branchId, capture: { candidate }, foreground: { providerProfileId, keyRevision } } = episode;
     const eligible = () => episode.lane === "manual" ? !this.foreground.has(chatId) && !episode.controller.signal.aborted : this.canAttempt(episode);
     if (!eligible() || this.flights.has(chatId)) return;
     const deadline = now + timeoutMs;
     const joined = Promise.withResolvers<void>();
-    this.flights.set(chatId, { lane: episode.lane, profileId: providerProfileId, keyRevision, reservation: decision.reservationUsd, wait: joined.promise, deadline });
+    this.flights.set(chatId, { lane: episode.lane, profileId: providerProfileId, keyRevision, reservation: decision.reservationUsd ?? null, wait: joined.promise, deadline });
     const timeout = episode.lane === "manual" ? undefined : this.clock.schedule(deadline, () => this.stopEpisode(episode));
     try {
       const { requestId, settle } = this.deps.meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
@@ -749,7 +758,7 @@ export class OpenRouterCacheWarmService {
           const observed = observeOpenRouterResponse(response, [], now, undefined, { settle: (value) => { receipt = value; } });
           const value: unknown = await observed.json();
           if (eligible() && this.clock.now() < deadline && !!receipt.generationId && isOpenRouterMoney(receipt.cost)
-            && compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0) outcome = classify(value, receipt);
+            && (decision.reservationUsd == null || compareOpenRouterMoney(receipt.cost, decision.reservationUsd) <= 0)) outcome = classify(value, receipt);
         } else {
           if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) receipt.cost = "0";
           await response.body?.cancel();
@@ -768,30 +777,4 @@ export class OpenRouterCacheWarmService {
       joined.resolve();
     }
   }
-}
-
-/** Production admission uses observed receipt facts; absent or contradictory proof never opens a paid transport. */
-export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
-  stores: Pick<StoreContainer, "chats" | "quota" | "characters" | "presets" | "personas" | "lorebooks" | "messages">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
-  options: { clock?: WarmClock; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"] } = {}) {
-  return new OpenRouterCacheWarmService({
-    meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
-    manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
-      selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId), notify: (chatId) => {
-        void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
-          if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
-        }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));
-      } } : undefined,
-    resolveFetch: options.resolveFetch ?? resolveProviderFetchForProfile,
-    refresh: (model, transport, signal) => refreshOpenRouterEndpoints(endpoints, model, transport, signal),
-    async resolveCurrent({ chatId, branchId }) {
-      const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
-      if (!chat || chat.mode !== "rp" || chat.activeBranchId !== branchId || !profile) return null;
-      const stored = await stores.quota.getSnapshot(profile.id);
-      const snapshot = stored?.snapshot;
-      const keySpendLimit = "keyRevision" in profile && stored?.transitionState?.keyRevision === profile.keyRevision
-        && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" ? snapshot.openRouterKey?.spendLimit ?? null : null;
-      return { profile, keySpendLimit };
-    },
-  });
 }

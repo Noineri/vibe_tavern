@@ -8,8 +8,8 @@ import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { prepareManualDispatch } from "./openrouter-manual-dispatch.js";
 import type { ManualReplayIntent } from "./openrouter-manual-replay.js";
-import { warmReservationDenial, type OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
-import type { ApprovedReplay, ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
+import type { OpenRouterWarmAllowance } from "./openrouter-replay-admission.js";
+import type { ApprovedManualReplay, ObservedReplayOutcome } from "./openrouter-warm-replay-schedule.js";
 
 export type ManualActionResult = { outcome: ObservedReplayOutcome | "not-sent"; costUsd: string | null; cachedTokens: number | null };
 type Current = { profile: StoredProviderProfileWithAuthorization; keySpendLimit: OpenRouterWarmAllowance["keySpendLimit"] };
@@ -18,16 +18,20 @@ type Message = NonNullable<Awaited<ReturnType<StoreContainer["messages"]["getLas
 export interface OpenRouterManualActionsDeps {
   chatRuntime: PreparedInput["chatRuntime"];
   clock: { now(): number; schedule(at: number, run: () => void): () => void };
+  /** Validity of the local route catalogue for a manual warm; the pin accepts a catalogue observed
+   * no earlier than now minus this window. */
+  catalogueValidMs: number;
   resolveCurrent(scope: { chatId: string; branchId: string }): Promise<Current | null>;
   authority(chatId: string): Promise<string | null>;
   lastMessage(branchId: string): Promise<Message | null>;
   selectedVariant(messageId: string): Promise<{ id: string } | null>;
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
-  refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
-  reservations(profileId: string, keyRevision: string): string;
+  /** Where one manual click's catalogue comes from: the local snapshot while valid, otherwise exactly one
+   * keyless lookup; null when no verified catalogue is available, so nothing is sent. */
+  catalogue(model: string, transport: ProviderFetch, signal: AbortSignal, now: number): Promise<OpenRouterEndpointsRefresh | null>;
   dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
-    decision: ApprovedReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
+    decision: ApprovedManualReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
     Promise<{ outcome: ObservedReplayOutcome; row?: OpenRouterRequest } | undefined>;
   changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult, intent?: ManualReplayIntent): void;
 }
@@ -119,25 +123,24 @@ export class OpenRouterManualActions {
       if (!before) return notSent;
       const transport = await this.deps.resolveFetch(before.current.profile) ?? fetch;
       if (!await valid()) return notSent;
-      const pricesFreshSince = this.deps.clock.now();
-      const refresh = await this.deps.refresh(intent.model, transport, controller.signal);
+      const catalogue = await this.deps.catalogue(intent.model, transport, controller.signal, this.deps.clock.now());
       const current = await valid();
-      if (!current) return notSent;
-      let lastAllowance: OpenRouterWarmAllowance | undefined;
+      // No verified catalogue, no paid request: the pin is never asserted against an unverified view.
+      if (!current || !catalogue) return notSent;
+      // One clock reading after the catalogue step dates the pin's verification and bounds how old the
+      // catalogue may be: the pin accepts it as an observation no older than the local-catalogue window.
+      const catalogueAt = this.deps.clock.now();
       const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, messageId: brandId<MessageId>(intent.requestId),
-        profile: current.current.profile, chatRuntime: this.deps.chatRuntime, route: { refresh, pricesFreshSince }, now: this.deps.clock.now(),
+        profile: current.current.profile, chatRuntime: this.deps.chatRuntime,
+        route: { refresh: catalogue, pricesFreshSince: catalogueAt - this.deps.catalogueValidMs }, now: catalogueAt,
         revalidate: async () => {
           const latest = await valid();
           const now = this.deps.clock.now();
           if (!latest || now >= deadline) return null;
-          lastAllowance = { foregroundCompletedAt: now, settledWarmChargesUsd: "0", outstandingReservationsUsd: this.deps.reservations(intent.profileId, latest.revision), keySpendLimit: latest.current.keySpendLimit };
-          return { now, allowance: lastAllowance };
+          return { now };
         } });
       const now = this.deps.clock.now();
-      if (!prepared || !lastAllowance || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
-      // Re-read shared reservations synchronously; dispatch registers the flight before yielding.
-      if (warmReservationDenial({ ...lastAllowance, outstandingReservationsUsd: this.deps.reservations(intent.profileId, current.revision) },
-        null, prepared.decision.reservationUsd)) return notSent;
+      if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
       dispatched = true;
       const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
       return result ? { outcome: result.outcome, costUsd: result.row?.cost ?? null, cachedTokens: result.row?.cacheReadTokens ?? null } : notSent;

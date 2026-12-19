@@ -283,8 +283,7 @@ test.each([
   const now = Date.now();
   const route = { refresh, pricesFreshSince: Date.parse(refresh.snapshot.lastSuccessAt) };
   const manual = await prepareManualDispatch({ chatId, branchId: chat.activeBranchId, messageId: answer.messageId, profile,
-    chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now, allowance: { foregroundCompletedAt: now,
-      settledWarmChargesUsd: "0", outstandingReservationsUsd: "0", keySpendLimit: null } }) });
+    chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now }) });
   if (!manual) throw new Error("Expected manual admission");
   const unmarked = await prepareOpenRouterManualWarm({ chatId, messageId: answer.messageId, wire: manual.decision.wire, endpoint,
     profile: { ...profile, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: false, ttl } } } }, chatRuntime: runtime.chatRuntime });
@@ -403,12 +402,12 @@ test("Gemini block-array boundary: text tail is marked, non-text tail fails clos
   const { fetch: rpFetch } = await prepareOpenRouterRpFetch({ profile, model, rpRouting: true, prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: [], scriptInjections: [], retrievedMemories: [], finalPayload: {} } }, transport);
   expect(rpFetch).toBeDefined();
   const send = (messages: unknown[]) => rpFetch!("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body: JSON.stringify({ model, messages }) });
-  // (а) pre-existing block array ending in text: the marker lands on the last text block only.
+  // (a) pre-existing block array ending in text: the marker lands on the last text block only.
   const textBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two" }] }, { role: "user", content: "Continue" }];
   await send(textBlocks);
   expect(body?.cache_control).toBeUndefined();
   expect(body?.messages).toEqual([textBlocks[0], textBlocks[1], { role: "assistant", content: [{ type: "text", text: "Part one" }, { type: "text", text: "Part two", cache_control: { type: "ephemeral" } }] }, textBlocks[3]]);
-  // (б) block array ending in a non-text block (media): fail closed — no marker anywhere,
+  // (b) block array ending in a non-text block (media): fail closed — no marker anywhere,
   // byte-identical messages, no cache binding on the observation.
   const mediaBlocks = [{ role: "system", content: "Stable" }, { role: "user", content: "Earlier" }, { role: "user", content: [{ type: "text", text: "Look at this" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA" } }] }, { role: "user", content: "Continue" }];
   await send(mediaBlocks);

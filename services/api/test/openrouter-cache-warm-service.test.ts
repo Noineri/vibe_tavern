@@ -8,7 +8,8 @@ import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { ChatAdapter } from "../src/api/adapters/chat-adapter.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
-import { createOpenRouterCacheWarmService, OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
+import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
+import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { snapshotOpenRouterWarmAuthority } from "../src/domain/chat/openrouter-warm-authority.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
@@ -18,6 +19,7 @@ import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-end
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
 import { observeOpenRouterResponse } from "../src/infrastructure/ai/openrouter-observation.js";
 import type { OpenRouterForegroundCandidate, OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
+import { OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS } from "../src/server/server-runtime.js";
 import { testFetch } from "./test-fetch-seam.js";
 
 const originalMirror = getOpenRouterEndpointsMirror();
@@ -88,12 +90,14 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
   let refreshParked: { started: () => void; done: Promise<void> } | undefined;
   const makeService = () => {
     const service = production ? createOpenRouterCacheWarmService(meter, new OpenRouterEndpointsMirror(root, () => new Date(clock.now())), stores,
-      async () => profile, { clock, resolveFetch: async () => testFetch((url, init) => {
+      async () => profile, { clock, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS, resolveFetch: async () => testFetch((url, init) => {
         if (String(url).endsWith("/endpoints")) { refreshes.push(clock.now()); return Response.json(CATALOG); }
         expect(url).toBe(`${ENDPOINT}/chat/completions`);
         sends.push({ body: String(init?.body), signal: init?.signal });
         return handle(sends.length, init?.signal);
       }) }) : new OpenRouterCacheWarmService({
+      // The application's window; this construction has no manual deps, so the value is inert here.
+      manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
       meter, clock, resolveCurrent: async () => ({ profile, keySpendLimit }),
       ...(checkAuthority ? { authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId) } : {}),
       refresh: async () => {

@@ -20,7 +20,7 @@ import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
 import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
-import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-service.js";
+import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-factory.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
 import { FeatureRegistry } from "../shared/feature-registry.js";
 import { MobileAccessService } from "../domain/mobile-access/mobile-access-service.js";
@@ -122,6 +122,9 @@ import { runOneTimeDataMigrations } from "./startup-data-migrations.js";
 
 /** Planned daily freshness; injected into the owned oracle, never a UI cadence. */
 export const MODEL_CATALOG_FRESHNESS_MS = 24 * 60 * 60 * 1000;
+/** Owner ruling 2026-12-18: a manual warm takes its route from the local catalogue within its validity
+ * period — no catalogue request before every click; the term is the one the local model catalogue already has. */
+export const OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS = 24 * 60 * 60 * 1000;
 /** Same keepalive cadence as the source agent-run events transport. */
 export const MODEL_ORACLE_HEARTBEAT_MS = 15_000;
 
@@ -380,7 +383,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
 	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).
 	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile,
-		{ chatRuntime: sessionRuntime.chatRuntime });
+		{ chatRuntime: sessionRuntime.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
 	addRuntimeTeardown(() => openRouterWarm?.dispose());
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,
