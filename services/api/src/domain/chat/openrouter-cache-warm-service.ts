@@ -15,7 +15,7 @@ import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { buildHeaders, isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
-import { realClock, type ActiveEpisode, type Allowance, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
+import { openRouterWarmPromptBodyEquals, realClock, type ActiveEpisode, type Allowance, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type OpenRouterPreparedReplayBody, type OpenRouterWarmHistoryFreshness, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
 import { decideOpenRouterWarm } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
@@ -45,6 +45,14 @@ export interface WarmDeps {
   manualCatalogueValidMs: number;
   resolveFetch(profile: StoredProviderProfileWithAuthorization): Promise<ProviderFetch | undefined>;
   authority?(chatId: string): Promise<string | null>;
+  /** The branch's history freshness (owner ruling 2026-12-18), one derivation shared with the
+   * manual binding; read once per foreground capture. Undefined when the branch has no rows.
+   * Absent dep: the staleness check skips the history half. */
+  historyStamp?(branchId: string): Promise<OpenRouterWarmHistoryFreshness | undefined>;
+  /** Re-stamps exactly the first `rows` rows of the branch (the same derivation); the dispatch-
+   * time comparison against a sliding capture's prefix stamp, so an append beyond the covered
+   * window moves nothing. */
+  historyStampThrough?(branchId: string, rows: number): Promise<string>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
   manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "branchHasAttachments" | "historyStamp"> & { notify(chatId: string): void };
@@ -72,7 +80,10 @@ export class OpenRouterCacheWarmService {
   private readonly manualRuns = new OpenRouterManualRuns();
   private readonly manualActions?: OpenRouterManualActions;
   private readonly manualEpisodes = new Map<string, { actionId: string; episode: ActiveEpisode }>();
-  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; capture?: Capture<OpenRouterForegroundCandidate> }>();
+  private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; freshness?: OpenRouterWarmHistoryFreshness; capture?: Capture<OpenRouterForegroundCandidate> }>();
+  /** The prepared body each manual dispatch sent; the deferral compares it against the claimed
+   * replay episode's saved prompt until the action's result is reported (owner ruling 2026-12-18). */
+  private readonly manualDispatches = new Map<string, OpenRouterPreparedReplayBody>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
   private leaseGeneration = 0;
@@ -93,10 +104,12 @@ export class OpenRouterCacheWarmService {
       catalogueValidMs: deps.manualCatalogueValidMs, resolveFetch: deps.resolveFetch,
       blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId) || this.manualRuns.busy(chatId)
         || (this.flights.has(chatId) && this.flights.get(chatId)?.lane !== "manual") || this.episodes.get(chatId)?.attempted === true,
-      dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, classify) =>
-        this.dispatchWarm({ lane: "manual", chatId, branchId, capture: { candidate, requestId: "" },
+      dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, classify) => {
+        this.manualDispatches.set(chatId, candidate);
+        return this.dispatchWarm({ lane: "manual", chatId, branchId, capture: { candidate, requestId: "" },
           foreground: { providerProfileId: candidate.providerProfileId, keyRevision: candidate.keyRevision }, attempts: 0, controller },
-        transport, profile, decision, now, timeoutMs, classify),
+        transport, profile, decision, now, timeoutMs, classify);
+      },
       changed: (chatId, branchId, profileId, result, intent) => {
         this.deps.meter.notifyManualWarmState(chatId, branchId, profileId);
         const auto = this.episodes.get(chatId);
@@ -109,8 +122,14 @@ export class OpenRouterCacheWarmService {
         const claimed = this.manualEpisodes.get(chatId);
         if (result && intent && claimed?.actionId === intent.actionId) {
           this.manualEpisodes.delete(chatId);
+          const dispatched = this.manualDispatches.get(chatId);
+          this.manualDispatches.delete(chatId);
           if (claimed.episode === auto && auto.lane === "replay" && result.outcome !== "not-sent") {
             if (result.outcome !== "hit" || !auto.limits) return this.stopEpisode(auto);
+            // The deferral compares prompts (owner ruling 2026-12-18): a hit defers the series only
+            // while the manual warm sent the prompt the episode saved — equal prepared bodies; a
+            // stale saved prompt stops the series instead of spending on a prefix nothing will read.
+            if (!dispatched || !openRouterWarmPromptBodyEquals(dispatched, auto.capture.candidate)) return this.stopEpisode(auto);
             auto.nextAt = this.clock.now() + auto.limits.intervalSeconds * 1_000;
           }
         }
@@ -121,7 +140,7 @@ export class OpenRouterCacheWarmService {
       const turn = this.foreground.get(chatId);
       if (!turn) return;
       turn.count++;
-      turn.capture = !turn.invalidated && turn.count === 1 && candidate ? { requestId, candidate, authority: turn.authority } : undefined;
+      turn.capture = !turn.invalidated && turn.count === 1 && candidate ? { requestId, candidate, authority: turn.authority, freshness: turn.freshness } : undefined;
     });
     this.detachSettlement = deps.meter.observeForegroundSettlement((chatId, requestId, observation) => {
       const capture = this.foreground.get(chatId)?.capture;
@@ -178,11 +197,13 @@ export class OpenRouterCacheWarmService {
         const profile = current?.profile;
         if (!profile?.defaultModel || !profile.openRouterModelPreferences?.[profile.defaultModel]?.routeTag
           || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat
-          || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return null;
+          || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return [null, undefined] as const;
       }
-      return authority(chatId);
+      return Promise.all([authority(chatId), this.deps.historyStamp?.(branchId)] as const);
     };
-    return snapshot().then((value) => { if (this.foreground.get(chatId) === turn) turn.authority = value; }, (error: unknown) => {
+    return snapshot().then(([value, freshness]) => {
+      if (this.foreground.get(chatId) === turn) { turn.authority = value; turn.freshness = freshness; }
+    }, (error: unknown) => {
       log.tag("openrouter-warm").error("Failed to capture prompt authority: %s", error instanceof Error ? error.message : String(error));
       if (this.foreground.get(chatId) === turn) turn.authority = null;
     });
@@ -347,6 +368,7 @@ export class OpenRouterCacheWarmService {
     this.manualRuns.dispose();
     this.manualActions?.dispose();
     this.manualEpisodes.clear();
+    this.manualDispatches.clear();
     for (const chatId of this.episodes.keys()) this.invalidate(chatId);
     this.leases.clear();
     this.leaseUpdates.clear();
@@ -431,10 +453,24 @@ export class OpenRouterCacheWarmService {
     return !this.deps.authority || (!!episode.capture.authority && await this.deps.authority(episode.chatId) === episode.capture.authority);
   }
 
+  /** The history half of the staleness check (owner ruling 2026-12-18): the branch rows the capture
+   * covered must be unchanged — a replay capture covers the whole branch, so any row change stales
+   * it; a sliding capture covers its prefix, so an append beyond the covered window moves neither
+   * stamp. A read that fails counts as stale: an old prompt is never sent on doubt. */
+  private async historyStale(episode: ActiveEpisode): Promise<boolean> {
+    const { freshness } = episode.capture;
+    if (!this.deps.historyStamp || !this.deps.historyStampThrough || !freshness) return false;
+    try {
+      if (episode.lane === "sliding") return await this.deps.historyStampThrough(episode.branchId, freshness.prefixRowsCount) !== freshness.prefixRows;
+      const current = await this.deps.historyStamp(episode.branchId);
+      return !current || current.allRows !== freshness.allRows;
+    } catch { return true; }
+  }
+
   private async attemptReplay(episode: ReplayEpisode, captured: SavedWarmLimits): Promise<void> {
     const stop = () => this.stopEpisode(episode);
     const { candidate, requestId } = episode.capture;
-    if (this.deps.liveFailClosed || !(await this.authorityMatches(episode))) return stop();
+    if (this.deps.liveFailClosed || !(await this.authorityMatches(episode)) || (await this.historyStale(episode))) return stop();
     const before = await this.deps.resolveCurrent(episode);
     const configured = before && this.currentReplayLimits(before.profile, episode);
     if (!before || !configured || !this.canAttempt(episode) || this.flights.has(episode.chatId)) return stop();
@@ -445,7 +481,7 @@ export class OpenRouterCacheWarmService {
     if (!this.canAttempt(episode)) return stop();
     const pricesFreshSince = this.clock.now();
     const refresh = await this.deps.refresh(candidate.model, fetcher, episode.controller.signal);
-    if (!(await this.authorityMatches(episode))) return stop();
+    if (!(await this.authorityMatches(episode)) || (await this.historyStale(episode))) return stop();
     const current = await this.deps.resolveCurrent(episode);
     if (!current || !this.canAttempt(episode) || !this.sameProxy(profile, current.profile)) return stop();
     const saved = this.currentReplayLimits(current.profile, episode);
@@ -555,7 +591,7 @@ export class OpenRouterCacheWarmService {
     // attempt stops before catalogue I/O or transport; the guard then checks
     // route, price, budget and timing, so an unproven warm read never dispatches.
     if (this.deps.liveFailClosed) return stop();
-    if (!(await this.authorityMatches(episode))) return stop();
+    if (!(await this.authorityMatches(episode)) || (await this.historyStale(episode))) return stop();
     const injectedProof = this.deps.prove?.(candidate, foreground);
     const liveBound = episode.capture.lineage && openRouterSharedPrefixLowerBound(episode.capture.lineage,
       episode.latestReceipt.cacheReadTokens, episode.latestReceipt.cacheWriteTokens);
@@ -573,7 +609,7 @@ export class OpenRouterCacheWarmService {
     if (!this.canAttempt(episode)) return stop();
     const pricesFreshSince = this.clock.now();
     const refresh = await this.deps.refresh(model, fetcher, signal);
-    if (!(await this.authorityMatches(episode))) return stop();
+    if (!(await this.authorityMatches(episode)) || (await this.historyStale(episode))) return stop();
     const current = await this.deps.resolveCurrent(episode);
     if (!current || !this.canAttempt(episode) || !this.matchesCurrent(current.profile, foreground, candidate, model)
       || !this.sameProxy(profile, current.profile)) return stop();

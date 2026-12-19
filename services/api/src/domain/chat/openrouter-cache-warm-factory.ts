@@ -18,6 +18,15 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     manualCatalogueValidMs: number } ) {
   return new OpenRouterCacheWarmService({
     meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
+    // The automatic lanes' staleness half (owner ruling 2026-12-18): the same branchHistoryStamp
+    // derivation the manual binding reads, over all rows and over a sliding capture's covered
+    // prefix, from one store read per capture.
+    historyStamp: async (branchId) => {
+      const rows = await stores.messages.getMessages(branchId);
+      if (!rows.length) return undefined;
+      return { allRows: branchHistoryStamp(rows), prefixRows: branchHistoryStamp(rows.slice(0, -1)), prefixRowsCount: rows.length - 1 };
+    },
+    historyStampThrough: async (branchId, rows) => branchHistoryStamp((await stores.messages.getMessages(branchId)).slice(0, Math.max(0, rows))),
     manualCatalogueValidMs: options.manualCatalogueValidMs,
     manualCatalogue: (model, transport, signal, now) => resolveManualWarmCatalogue(
       { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),

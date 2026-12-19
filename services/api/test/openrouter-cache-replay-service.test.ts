@@ -9,10 +9,15 @@ import { AgentRunRegistry } from "../src/domain/agent/agent-run-registry.js";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { LiveChatOrchestrator } from "../src/domain/chat/live-chat-orchestrator.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
+import { OpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-service.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { branchHistoryStamp } from "../src/domain/chat/openrouter-manual-actions.js";
 import { manualReplayIntent, OpenRouterManualCaptures } from "../src/domain/chat/openrouter-manual-replay.js";
+import { snapshotOpenRouterWarmAuthority } from "../src/domain/chat/openrouter-warm-authority.js";
 import { getOpenRouterEndpointsMirror, setOpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-lookup.js";
-import { OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { OPENROUTER_ENDPOINTS_REFRESH, OpenRouterEndpointsMirror } from "../src/domain/providers/openrouter-endpoints-mirror.js";
+import { parseOpenRouterEndpoints } from "../src/domain/providers/openrouter-endpoints-parser.js";
+import type { OpenRouterPreparedWarmCandidate } from "../src/infrastructure/ai/provider-execution-types.js";
 import { createProviderProfileService } from "../src/domain/providers/provider-profile-service.js";
 import { ProviderOrchestrator } from "../src/domain/providers/provider-orchestrator.js";
 import { prepareOpenRouterRpFetch } from "../src/infrastructure/ai/openrouter-rp-routing.js";
@@ -114,6 +119,11 @@ class ReplayClock {
   }
 }
 
+/** One macrotask of separation: drains every pending microtask — the store reads and the episode
+ * continuation's resolveCurrent chain — so an episode's alarm stands before the injected clock
+ * moves on. A foreground completion's continuation only settles a few awaits after `send`. */
+const drain = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 async function setup(route: typeof routes[number] | typeof neon = routes[0], options: Partial<OpenRouterModelPreference> = {}, freshManual = false) {
   const { model, tag, provider, tier } = route;
   const root = await mkdtemp(join(tmpdir(), "vt-replay-service-"));
@@ -184,8 +194,24 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     return onWarm();
   });
   const runtime = freshManual ? new SessionRuntime(stores, { getActiveProviderProfile: async () => null }) : undefined;
+  // Parks the next resolveFetch call — the manual preparation's first transport resolution, ahead of
+  // its catalogue step — so a click can be held before any dispatch; the automatic lanes reach this
+  // seam only after their due alarm, so a one-shot gate lands on the intended caller.
+  let fetchGate: Promise<void> | undefined;
+  let fetchArrived: (() => void) | undefined;
+  const holdFetch = () => {
+    const arrived = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    fetchArrived = arrived.resolve;
+    fetchGate = gate.promise;
+    return { waited: arrived.promise, open: () => { fetchGate = undefined; gate.resolve(); } };
+  };
   const service = createOpenRouterCacheWarmService(meter, mirror, stores, () => stores.providers.getById(profile.id), { clock,
-    resolveFetch: async () => transport, chatRuntime: runtime?.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
+    resolveFetch: async () => {
+      if (fetchGate) { const proceed = fetchArrived!; fetchArrived = undefined; proceed(); await fetchGate; }
+      return transport;
+    },
+    chatRuntime: runtime?.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
   service.bindForegroundRuns(registry);
   const lease = (id = "tab", visible = true) => service.setVisible(chatId, branchId, id, visible);
   const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
@@ -193,14 +219,14 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     await service.prepareForegroundAuthority(chatId, branchId);
     await run();
   }, { kind: "rp", title: "Fixture" }).done;
-  const send = async (finishAt = 0) => foreground(async () => {
+  const send = async (finishAt = 0, body: unknown = { model, messages, reasoning, max_tokens: 80 }) => foreground(async () => {
     const current = await stores.providers.getById(profile.id);
     if (!current) throw new Error("Missing profile");
     const prepared = await prepareOpenRouterRpFetch({ profile: current, model, rpRouting: true,
       prompt: { layers: [], tokenAccounting: {}, activatedLoreEntries: ["lore"], scriptInjections: [], retrievedMemories: [], finalPayload: {} },
       openRouterDispatch: (attempt) => meter.dispatch({ ...attempt, chatId, branchId, providerProfileId: profile.id, keyRevision, model, purpose: "chat" }),
     }, transport);
-    await (await prepared.fetch!(`${api}/chat/completions`, { method: "POST", body: JSON.stringify({ model, messages, reasoning, max_tokens: 80 }) })).text();
+    await (await prepared.fetch!(`${api}/chat/completions`, { method: "POST", body: JSON.stringify(body) })).text();
     if (finishAt) await clock.jump(finishAt);
   });
   const visibleThrough = async (from: number, to: number) => {
@@ -233,7 +259,7 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
     return done.promise.finally(() => ac.abort());
   };
   return { clock, lease, send, service, edit, profile, warms, visibleThrough, foreground, reply, manualIntent, intentFor, events, stores, runtime,
-    lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, waitFor, completionsPosts: () => completionsPosts,
+    lookups, failLookups: (value: boolean) => { lookupFailure = value; }, holdLookups, holdFetch, waitFor, completionsPosts: () => completionsPosts,
     quotaFor: (branch: string) => app.request(`/api/chats/${chatId}/quota?branchId=${branch}`),
     quotaForChat: (id: string, branch: string) => app.request(`/api/chats/${id}/quota?branchId=${branch}`),
     postStop: (body: unknown) => app.request(`/api/chats/${chatId}/warming-once/stop`, {
@@ -883,29 +909,48 @@ test("a failed catalogue lookup on a cold mirror settles the manual action not s
   } finally { h.service.dispose(); }
 });
 
-test.each([0, 4500])("manual result %s stops or defers an already scheduled observational replay", async (cached) => {
+// C2.2 rewritten (research row C2.2; owner ruling 2026-12-18: "with a matching current prompt, a
+// successful manual warm defers the next automatic one; when the saved automatic prompt goes stale,
+// the series it belongs to stops"): the manual warm regenerates the CURRENT swipe, whose prepared
+// body differs from the prompt the replay series saved — a hit on that different prompt stops the
+// claimed series instead of deferring it, and nothing is ever dispatched on the captured prefix.
+test("C2.2 a manual hit on a changed prefix stops the claimed series instead of deferring it", async () => {
   const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 2 } }, true);
-  const notifications = new AbortController();
   try {
     await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
     await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
     h.lease(); await h.send(); await h.visibleThrough(0, 260_000);
-    h.onWarm(() => h.reply("manual", cached));
+    h.onWarm(() => h.reply("manual", 4500));
     const action = await h.service.startManualReplay(chatId, await h.manualIntent());
-    expect(await action?.done).toMatchObject({ outcome: cached > 0 ? "hit" : "miss", costUsd: "0.0009", cachedTokens: cached });
-    await h.visibleThrough(260_000, 529_999);
-    expect(h.warms).toHaveLength(1);
+    expect(await action?.done).toMatchObject({ outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 });
+    // The premise: the manual warm sent the current swipe, not the prompt the series saved.
+    const manualBody = h.warms[0]?.body;
+    if (!isRecord(manualBody)) throw new Error("Expected the manual warm body");
+    expect(manualBody.messages).not.toEqual(messages);
     h.onWarm(() => h.reply("automatic"));
-    const free = Promise.withResolvers<void>();
-    h.events.on("chat.notification", (event) => {
-      if (event.kind === "openrouter.quota.updated" && event.purpose === "warm" && h.rows().length === 2
-        && h.rows()[1]?.cost !== null && !h.service.manualReplayBusy(chatId)) free.resolve();
-    }, { signal: notifications.signal });
-    await h.clock.jump(530_000);
-    if (cached > 0) await free.promise;
-    await h.visibleThrough(530_000, 799_999);
-    expect(h.warms.map(({ at }) => at)).toEqual(cached > 0 ? [260_000, 530_000] : [260_000]);
-  } finally { notifications.abort(); h.service.dispose(); }
+    await h.visibleThrough(260_000, 800_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms.map(({ at }) => at)).toEqual([260_000]);
+  } finally { h.service.dispose(); }
+});
+
+// C2.4 pinned on the runtime path (research row C2.4; owner ruling 2026-12-18): a manual miss stops
+// the claimed series — no further attempt, no new series — and the manual row stays unstamped.
+test("C2.4 a manual miss stops an already scheduled observational replay", async () => {
+  const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 2 } }, true);
+  try {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    h.lease(); await h.send(); await h.visibleThrough(0, 260_000);
+    h.onWarm(() => h.reply("manual", 0));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject({ outcome: "miss", costUsd: "0.0009", cachedTokens: 0 });
+    h.onWarm(() => h.reply("automatic"));
+    await h.visibleThrough(260_000, 800_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms.map(({ at }) => at)).toEqual([260_000]);
+    expect(h.rows()[0]).toMatchObject({ generationId: "manual", cacheEventAt: null });
+  } finally { h.service.dispose(); }
 });
 
 test("OFF does not abort an accepted manual shot, but foreground cancels it and preserves a late observed charge", async () => {
@@ -1936,5 +1981,516 @@ test("C2.8 automatic warming switched off during a parked preparation leaves the
     await h.clock.jump(600_000);
     expect(h.warms).toHaveLength(1);
     expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// ─── C2 on the runtime path: manual and automatic warming leave each other alone ──
+//
+// The correction's deferral rule (owner ruling 2026-12-18): with a matching current
+// prompt a successful manual warm defers the next automatic one; a saved prompt that
+// has gone stale stops its series; no automatic request ever sends an old prompt
+// after the context changed. The "same prompt" arrangements click once to learn the
+// assembled body, generate the foreground on that very body, and click again — the
+// replay capture and the second click then carry equal prepared bodies.
+
+// C2.3 pinned with the prompts equal (research row C2.3): the hit defers the series,
+// the episode's own single attempt runs at completion+interval on that same prompt,
+// and the series stops at its own cap — the manual neither consumed nor reset it.
+test("C2.3 with the same prompt a manual hit defers the series once, which then stops at its own cap", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: null, attempts: 1 } }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => h.reply("same-prompt-probe"));
+    const probe = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await probe?.done).toMatchObject(hit);
+    const assembled = h.warms[0]?.body;
+    if (!isRecord(assembled)) throw new Error("Expected the assembled manual body");
+    h.lease();
+    await h.send(10_000, { ...assembled, max_tokens: 80 });
+    h.lease();
+    h.onWarm(() => h.reply("same-prompt-manual"));
+    const posted = Promise.withResolvers<void>();
+    const pendingC23 = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pendingC23.promise; });
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    await posted.promise;
+    pendingC23.resolve(h.reply("same-prompt-manual"));
+    expect(await action?.done).toMatchObject(hit);
+    // Both clicks sent the same prepared body — the deferral premise.
+    expect(h.warms[1]?.bytes).toBe(h.warms[0]?.bytes);
+    h.onWarm(() => h.reply("same-prompt-automatic"));
+    await h.visibleThrough(10_000, 90_000);
+    // The manual hit deferred the series one full interval past its own completion.
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 10_000, 70_000]);
+    // The deferred attempt warmed the prompt both clicks sent — not some other prefix.
+    const automatic = h.warms[2]?.body;
+    if (!isRecord(automatic)) throw new Error("Expected the automatic warm body");
+    expect(automatic.messages).toEqual(assembled.messages);
+    // The episode stopped at its own single-attempt cap: no reset, no new series.
+    await h.visibleThrough(90_000, 250_000);
+    expect(h.warms).toHaveLength(3);
+    expect(h.rows().map((row) => row.cacheEventAt)).toEqual([null, null, null]);
+  } finally { h.service.dispose(); }
+});
+
+// The staleness matrix (owner ruling 2026-12-18: "an old prompt is never sent automatically after
+// the context changed"): one change at a time between the capture and the due timer — each row
+// dispatches nothing and the series is stopped, with no next attempt. The message rows are the
+// half the authority hash never covered; the rest arrive through the chat's own prompt inputs.
+const staleInputs: { name: string; prepare: (h: Harness) => Promise<void>; change: (h: Harness) => Promise<void> }[] = [
+  {
+    name: "an earlier message edited",
+    prepare: async () => undefined,
+    change: async (h) => {
+      const earlier = (await h.stores.messages.getMessages(branchId))[0];
+      if (!earlier) throw new Error("Expected an earlier message to edit");
+      await h.stores.messages.editMessage(earlier.id, "Edited earlier message");
+    },
+  },
+  {
+    name: "a variant switched on an earlier message",
+    prepare: async () => undefined,
+    change: async (h) => {
+      const earlier = (await h.stores.messages.getMessages(branchId))[0];
+      if (!earlier) throw new Error("Expected an earlier message");
+      await h.stores.messages.addVariant(earlier.id, "Variant answer");
+      await h.stores.messages.selectVariant(earlier.id, 1);
+    },
+  },
+  {
+    name: "a summary created",
+    prepare: async () => undefined,
+    change: async (h) => {
+      await h.stores.chatSummaries.create({ chatId, branchId, content: "Summary of earlier turns", summarizedFrom: 0, summarizedTo: 0, includeInContext: true, excludeSummarized: true });
+    },
+  },
+  {
+    name: "a script edited",
+    prepare: async (h) => {
+      await h.stores.scripts.create({ name: "early", scriptKind: "prompt", scopeType: "global", enabled: true,
+        code: "context.chat.injectMessage('early script injection');" });
+    },
+    change: async (h) => {
+      const script = (await h.stores.scripts.listAll()).find((entry) => entry.name === "early");
+      if (!script) throw new Error("Expected the fixture script");
+      await h.stores.scripts.update(script.id, { code: "context.chat.injectMessage('changed script injection');" });
+    },
+  },
+  {
+    name: "a lore entry changed",
+    prepare: async (h) => {
+      const chat = await h.stores.chats.getById(chatId);
+      if (!chat) throw new Error("Missing fixture chat");
+      const book = await h.stores.lorebooks.createLorebook({ name: "Matrix lore", scopeType: "entity" });
+      await h.stores.lorebooks.addLink(book.id, "character", chat.characterId);
+      await h.stores.lorebooks.createEntry(book.id, { title: "Lore", content: "first lore content", keys: ["Question"] });
+    },
+    change: async (h) => {
+      const chat = await h.stores.chats.getById(chatId);
+      if (!chat) throw new Error("Missing fixture chat");
+      const entries = await h.stores.lorebooks.listAllActiveForChat(chat.characterId, null, chatId);
+      const entry = entries.flatMap((set) => set.entries)[0];
+      if (!entry) throw new Error("Missing fixture lore entry");
+      await h.stores.lorebooks.updateEntry(entry.id, { content: "CHANGED lore content" });
+    },
+  },
+  {
+    name: "the persona changed",
+    prepare: async () => undefined,
+    change: async (h) => {
+      const persona = (await h.stores.personas.listAll()).find((item) => item.defaultForNewChats);
+      if (!persona) throw new Error("Expected the default persona");
+      await h.stores.personas.update(persona.id, { description: "Changed persona" });
+    },
+  },
+];
+
+test.each(staleInputs)("the replay series stops when $name changes before the due timer", async ({ prepare, change }) => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await prepare(h);
+    await h.seedSwipe();
+    h.lease();
+    await h.send(10_000);
+    h.lease();
+    await change(h);
+    h.onWarm(() => { throw new Error("no automatic warm may leave on a stale saved prompt"); });
+    await h.visibleThrough(10_000, 300_000);
+    expect(h.warms).toHaveLength(0);
+    expect(h.rows()).toHaveLength(0);
+    await h.clock.jump(400_000); // no next attempt either: the series itself is stopped
+    h.lease();
+    expect(h.warms).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// The second generation, characterized on the runtime path (owner ruling 2026-12-18: "the possible
+// scheduling problem after a second generation is checked in this batch"): the first foreground's
+// episode is scheduled and runs; a second foreground completes with the same settings; the clock
+// moves past the interval. Recorded outcome: the replacement episode is scheduled by the same rule
+// as the first and runs — the research probe's unscheduled-episode observation does not reproduce
+// on the runtime path.
+test("C2.9 the second foreground's replacement episode is scheduled by the same rule and runs", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send(10_000);
+    await drain(); // the replacement episode's limits and alarm stand before the clock moves on
+    h.lease();
+    h.onWarm(() => h.reply("first-generation"));
+    await h.visibleThrough(10_000, 75_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000]);
+    h.lease();
+    await h.send(80_000);
+    await drain();
+    h.lease();
+    h.onWarm(() => h.reply("second-generation"));
+    await h.visibleThrough(80_000, 160_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([70_000, 140_000]);
+  } finally { h.service.dispose(); }
+});
+
+// C2.1 pinned on the runtime path (research row C2.1): a due automatic timer defers while a manual
+// action owns the chat — here parked from its dispatch through its settlement, the same ownPending
+// the schedule defers on while a preparation runs — then the deferred attempt fires one full
+// interval after the manual completion, on the prompt the series saved.
+test("C2.1 the due automatic timer defers while a manual action owns the chat, then attempts after its hit", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => h.reply("defer-probe"));
+    const probe = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await probe?.done).toMatchObject(hit);
+    const assembled = h.warms[0]?.body;
+    if (!isRecord(assembled)) throw new Error("Expected the assembled manual body");
+    h.lease();
+    await h.send(0, { ...assembled, max_tokens: 80 });
+    await drain();
+    h.lease();
+    const intent = await h.manualIntent();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const action = await h.service.startManualReplay(chatId, intent);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    h.onWarm(() => { throw new Error("no automatic warm may dispatch while the manual action owns the chat"); });
+    await h.visibleThrough(0, 50_000); // the lease stays alive; the due alarm sits deferred at the window end
+    h.lease();
+    await h.clock.jump(60_000); // the due moment: deferred, nothing sent
+    h.lease();
+    expect(h.warms).toHaveLength(2); // the probe click and the parked manual — no automatic warm
+    pending.resolve(h.reply("defer-manual-hit"));
+    expect(await action.done).toMatchObject(hit);
+    h.onWarm(() => h.reply("defer-automatic"));
+    await h.visibleThrough(60_000, 130_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 0, 120_000]);
+    const automatic = h.warms[2]?.body;
+    if (!isRecord(automatic)) throw new Error("Expected the automatic warm body");
+    expect(automatic.messages).toEqual(assembled.messages);
+  } finally { h.service.dispose(); }
+});
+
+// C2.1b pinned on the runtime path (research row C2.1's complement): an in-flight automatic
+// attempt refuses a manual start with 409.
+test("C2.1b an in-flight automatic attempt refuses a manual start with 409", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send();
+    await drain();
+    const intent = await h.manualIntent();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    await h.clock.jump(20_000); h.lease();
+    await h.clock.jump(40_000); h.lease();
+    const run = h.clock.jump(60_000);
+    await posted.promise;
+    expect(await h.service.getManualReplay(chatId, branchId)).toBeUndefined();
+    expect((await h.postManual(intent)).status).toBe(409);
+    pending.resolve(h.reply("auto-hit"));
+    await run;
+    await h.visibleThrough(60_000, 90_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toMatchObject({ messages });
+  } finally { h.service.dispose(); }
+});
+
+// C2.5 pinned on the runtime path (research row C2.5): an ambiguous manual result stops the
+// claimed series — never an automatic re-send after an uncertain answer. The unknown here is the
+// answer without usage statistics (the manual lane classifies on the reported counts, so a
+// cost-less reply with counts would classify, not stay unknown).
+test("C2.5 an unknown manual result stops the claimed automatic series", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send();
+    await drain();
+    const intent = await h.manualIntent();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const action = await h.service.startManualReplay(chatId, intent);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    pending.resolve(echo({ id: "manual-unclear", noUsage: true }));
+    expect(await action.done).toEqual({ outcome: "unknown", costUsd: null, cachedTokens: null });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()[0]).toMatchObject({ cost: null, cacheEventAt: null });
+  } finally { h.service.dispose(); }
+});
+
+// C2.6 pinned on the runtime path (research row C2.6): a not-sent manual result leaves the
+// automatic series at its ORIGINAL schedule — the claim neither stops nor defers it. The not-sent
+// here is the user's cancel before any dispatch (the parked fetch seam holds the preparation
+// before the catalogue step): the probe's own arrangement — a binding change landing inside a
+// preparation parked at its catalogue lookup — cannot be reproduced deterministically here,
+// because the local-catalogue window (24h) outlasts every series interval, so the click cannot
+// reach a real lookup before the series' due timer without the lease or the alarm intervening.
+test("C2.6 a not-sent manual result leaves the automatic series at its original schedule", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 }, true);
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send();
+    await drain();
+    const intent = await h.manualIntent();
+    const gate = h.holdFetch(); // the preparation parks before its catalogue step, nothing dispatched
+    const action = await h.service.startManualReplay(chatId, intent);
+    if (!action) throw new Error("The manual action was not accepted");
+    await gate.waited;
+    const stopped = await (await h.postStop(intent)).json(); // the user's cancel: not sent
+    expect(stopped).toEqual({ actionId: intent.actionId, outcome: "not-sent" });
+    gate.open();
+    expect(await action.done).toEqual({ outcome: "not-sent", costUsd: null, cachedTokens: null });
+    expect(h.warms).toHaveLength(0);
+    h.onWarm(() => h.reply("automatic"));
+    await h.visibleThrough(0, 70_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([60_000]);
+    expect(h.warms[0]?.body).toMatchObject({ messages });
+  } finally { h.service.dispose(); }
+});
+
+// C2.10 pinned with the prompts equal (research row C2.10's window half): the window is anchored
+// to the foreground completion and never moved by a manual hit — a deferral past the original end
+// stops the episode instead of extending it.
+test("C2.10 a same-prompt manual hit does not extend the original automatic window", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 80, warmingLimitMinutes: "2" }, true);
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => h.reply("window-probe"));
+    const probe = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await probe?.done).toMatchObject(hit);
+    const assembled = h.warms[0]?.body;
+    if (!isRecord(assembled)) throw new Error("Expected the assembled manual body");
+    h.lease();
+    await h.send(0, { ...assembled, max_tokens: 80 });
+    h.lease();
+    const intent = await h.manualIntent();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm(() => { posted.resolve(); return pending.promise; });
+    const action = await h.service.startManualReplay(chatId, intent);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    await h.visibleThrough(0, 50_000);
+    pending.resolve(h.reply("window-manual-hit"));
+    expect(await action.done).toMatchObject({ outcome: "hit" });
+    // nextAt = 50s + 80s = 130s, beyond the original window end at 120s (capture + 2 minutes).
+    h.onWarm(() => { throw new Error("no automatic warm may run past the original window"); });
+    await h.visibleThrough(50_000, 200_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 0]);
+  } finally { h.service.dispose(); }
+});
+
+// ─── The explicit-sliding lane (the archived C2 probe's fixture): a Claude episode through the
+// direct-deps shape with a prove() stub, so the sliding lane's own pins can run ───
+
+const slideModel = "anthropic/claude-sonnet-5";
+const slideRoute = "anthropic";
+const slidePrefix = '[{"role":"system","content":"first line\\nsecond line"},{"content":"history","role":"assistant"}]';
+const slideCatalog = { data: { id: slideModel, endpoints: [{ tag: slideRoute, provider_name: "Anthropic", service_tier: null,
+  supports_implicit_caching: false, supported_parameters: ["max_tokens"],
+  pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.0000003", input_cache_write: "0.00000375", request: "0.00001" } }] } };
+const slideCache = { cachePolicy: "claude", cacheRequestTtl: "5m", cachePrefixIdentity: "digest", cacheRouteTag: slideRoute } as const;
+
+interface SlideFixture {
+  clock: ReplayClock;
+  service: OpenRouterCacheWarmService;
+  stores: Awaited<ReturnType<typeof createStoreContainer>>;
+  lease(): void;
+  visibleThrough(from: number, to: number): Promise<void>;
+  manualIntent(): Promise<ChatOpenRouterManualWarmIntent>;
+  warms: { body: Record<string, unknown>; bytes: string; at: number }[];
+  onWarm(fn: (isManual: boolean) => Response | Promise<Response>): void;
+  slideReply(id: string): Response;
+  manualReply(id: string): Response;
+}
+
+async function setupSliding(): Promise<SlideFixture> {
+  const root = await mkdtemp(join(tmpdir(), "vt-replay-slide-"));
+  const stores = await createStoreContainer(":memory:", root);
+  await Promise.all([stores.personas.ensureDefault(), stores.presets.ensureDefault(), stores.uiSettings.ensureDefaults()]);
+  const timestamp = new Date(origin).toISOString();
+  stores.db.insert(characters).values({ id: "character", name: "Cache", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chats).values({ id: chatId, characterId: "character", activeBranchId: branchId, title: "Slide", createdAt: timestamp, updatedAt: timestamp }).run();
+  stores.db.insert(chatBranches).values({ id: branchId, chatId, label: "Branch", createdAt: timestamp }).run();
+  const profile = await stores.providers.create({ name: "Slide", providerPreset: "openrouter", endpoint: api, apiKey: "fixture", defaultModel: slideModel, proxyMode: "direct",
+    openRouterModelPreferences: { [slideModel]: { routeTag: slideRoute, cache: { enabled: true, ttl: "5m" }, warmingEnabled: true, warmingLimitMinutes: "30", warmingCaps: { usd: null, attempts: null } } } });
+  await stores.providers.saveCachedModels(profile.id, [{ modelSlug: slideModel, modelName: "Fixture", capabilities: { vision: false } }]);
+  if (!profile.keyRevision) throw new Error("Missing fixture credential revision");
+  await stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Current question" });
+  await stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Selected answer" });
+  const clock = new ReplayClock();
+  const events = new EventBus();
+  const meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db), events);
+  const registry = new AgentRunRegistry<AgentRunOwner>({ nowMs: clock.now });
+  const candidate: OpenRouterPreparedWarmCandidate = {
+    prefixIdentity: "digest", prefixBytes: slidePrefix, messagesBytes: `${slidePrefix.slice(0, -1)},{"role":"user","content":"original"}]`, boundary: 1,
+    routeTag: slideRoute, serviceTier: "default", limitUsd: null, limitMinutes: "30", limitAttempts: null,
+    settings: { model: slideModel, cache_control: { type: "ephemeral" }, temperature: 0.25, provider: { only: [slideRoute], allow_fallbacks: false }, service_tier: "default" },
+  };
+  const warms: SlideFixture["warms"] = [];
+  // Manual POSTs (the regenerated current swipe) get a small echo; sliding attempts (the captured
+  // "original" prefix) get the large-cache echo.
+  let onWarm = (isManual: boolean): Response | Promise<Response> => isManual ? manualReplyOf(`slide-manual-${warms.length}`) : slideReplyOf(`slide-warm-${warms.length}`);
+  const manualReplyOf = (id: string) => Response.json({ id, provider: "Anthropic", service_tier: "default",
+    choices: [{ finish_reason: "stop", message: { role: "assistant", content: "." } }],
+    usage: { prompt_tokens: 300, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 250 }, cost: "0.0005" } });
+  const slideReplyOf = (id: string) => Response.json({ id, provider: "Anthropic", service_tier: "default",
+    choices: [{ finish_reason: "stop", message: { role: "assistant", content: "." } }],
+    usage: { prompt_tokens: 30_002, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 30_000, cache_write_tokens: 0 }, cost: "0.008" } });
+  const transport = testFetch((url, init) => {
+    expect(url).toBe(`${api}/chat/completions`);
+    expect(init?.method).toBe("POST");
+    const bytes = String(init?.body);
+    const isManual = bytes.includes("Current question");
+    warms.push({ body: JSON.parse(bytes) as Record<string, unknown>, bytes, at: clock.now() - origin });
+    return onWarm(isManual);
+  });
+  const runtime = new SessionRuntime(stores, { getActiveProviderProfile: async () => null });
+  const service = new OpenRouterCacheWarmService({
+    meter, clock,
+    // The application's window; this construction has no catalogue deps, so the value is inert here.
+    manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
+    resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))!, keySpendLimit: null }),
+    authority: (chat) => snapshotOpenRouterWarmAuthority(stores, chat),
+    historyStamp: async (branch) => {
+      const rows = await stores.messages.getMessages(branch);
+      if (!rows.length) return undefined;
+      return { allRows: branchHistoryStamp(rows), prefixRows: branchHistoryStamp(rows.slice(0, -1)), prefixRowsCount: rows.length - 1 };
+    },
+    historyStampThrough: async (branch, rows) => branchHistoryStamp((await stores.messages.getMessages(branch)).slice(0, Math.max(0, rows))),
+    refresh: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
+      snapshot: { lastSuccessAt: new Date(clock.now()).toISOString(), catalog: parseOpenRouterEndpoints(slideCatalog) } }),
+    resolveFetch: async () => transport,
+    prove: () => ({ billingAuthScheme: "openrouter", priceBasis: "openrouter-usd-billing-token", hasReasoning: false,
+      reusablePrefixTokensLowerBound: 30_000, inputTokensUpperBound: 30_040, maxPriceSupported: true }),
+    manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id),
+      branchHasAttachments: async (id) => stores.messages.branchHasAttachments(id),
+      historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
+      notify: () => meter.notifyManualWarmState(chatId, branchId, profile.id) },
+  });
+  service.bindForegroundRuns(registry);
+  const attempt = { chatId, branchId, providerProfileId: profile.id, keyRevision: profile.keyRevision, model: slideModel, freeAttempt: false };
+  const foreground = registry.start(`chat:${chatId}`, { kind: "chat", chatId, mode: "rp" }, async function* () {
+    await service.waitForWarm(chatId);
+    await service.prepareForegroundAuthority(chatId, branchId);
+    const settle = meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate });
+    settle({ ...slideCache, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: "foreground", provider: "Anthropic", serviceTier: "default",
+      cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000, isByok: false });
+  }, { kind: "rp", title: "Slide fixture" }).done;
+  await foreground;
+  return {
+    clock, service, stores,
+    lease: () => service.setVisible(chatId, branchId, "tab", true),
+    visibleThrough: async (from: number, to: number) => {
+      for (let at = from + 20_000; at < to; at += 20_000) { await clock.jump(at); service.setVisible(chatId, branchId, "tab", true); }
+      await clock.jump(to);
+      service.setVisible(chatId, branchId, "tab", true);
+    },
+    manualIntent: async () => {
+      const capture = await service.getManualReplay(chatId, branchId);
+      if (!capture || !("intent" in capture)) throw new Error("Missing runtime manual action offer");
+      return capture.intent;
+    },
+    warms,
+    onWarm: (fn) => { onWarm = fn; },
+    slideReply: slideReplyOf,
+    manualReply: manualReplyOf,
+  };
+}
+
+// C2.7 pinned on the runtime path (research row C2.7): a manual hit neither stops nor defers the
+// explicit-sliding automatic series; the sliding attempts run on their own schedule and renew it.
+test("C2.7 a manual hit neither stops nor defers the explicit-sliding automatic series", async () => {
+  const h = await setupSliding();
+  try {
+    h.lease();
+    const intent = await h.manualIntent();
+    const posted = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<Response>();
+    h.onWarm((isManual) => {
+      if (!isManual) return h.slideReply(`slide-early-${h.warms.length}`);
+      posted.resolve();
+      return pending.promise;
+    });
+    const action = await h.service.startManualReplay(chatId, intent);
+    if (!action) throw new Error("The manual action was not accepted");
+    await posted.promise;
+    await h.visibleThrough(0, 50_000);
+    expect(h.warms).toHaveLength(1);
+    // The manual body is regenerated from the current swipe (the assistant swipe itself is the
+    // warm's OUTPUT, so its text does not appear in the body — see the cold replay test's pin).
+    expect(h.warms[0]?.bytes).toContain("Current question");
+    pending.resolve(h.manualReply("manual-hit"));
+    expect(await action.done).toMatchObject({ outcome: "hit", costUsd: "0.0005", cachedTokens: 250 });
+    // The sliding series fires on its own schedule (expiry - lead at 280s), untouched by the manual hit.
+    h.onWarm(() => h.slideReply("slide-hit-1"));
+    await h.visibleThrough(50_000, 280_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 280_000]);
+    expect(h.warms[1]?.bytes).toContain("original");
+    // The sliding hit renews its own window: the next attempt fires 300s later minus lead.
+    h.onWarm(() => h.slideReply("slide-hit-2"));
+    await h.visibleThrough(280_000, 560_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 280_000, 560_000]);
+  } finally { h.service.dispose(); }
+});
+
+// The sliding half of the staleness matrix (owner ruling 2026-12-18): a sliding candidate covers a
+// prefix of the conversation and is stale when an input it covers changed — an edit inside the
+// covered window stops the series before anything is dispatched.
+test("C2.2 the sliding series stops when an input its prefix covers changes before the attempt", async () => {
+  const h = await setupSliding();
+  try {
+    h.lease();
+    await h.visibleThrough(0, 100_000);
+    const earlier = (await h.stores.messages.getMessages(branchId))[0];
+    if (!earlier) throw new Error("Expected a covered message to edit");
+    await h.stores.messages.editMessage(earlier.id, "Edited covered message");
+    h.onWarm(() => { throw new Error("no sliding warm may dispatch on a stale covered prefix"); });
+    await h.visibleThrough(100_000, 300_000);
+    expect(h.warms).toHaveLength(0);
+  } finally { h.service.dispose(); }
+});
+
+// The sliding window rule (owner ruling 2026-12-18): an append beyond the window does not make a
+// prefix stale — the covered rows are untouched, so the sliding series still fires on schedule.
+test("C2.2 an append beyond the sliding window does not stop the series", async () => {
+  const h = await setupSliding();
+  try {
+    h.lease();
+    await h.visibleThrough(0, 100_000);
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Later question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Later answer" });
+    h.onWarm(() => h.slideReply("slide-after-append"));
+    await h.visibleThrough(100_000, 300_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([280_000]);
+    expect(h.warms[0]?.bytes).toContain("original");
   } finally { h.service.dispose(); }
 });

@@ -41,7 +41,47 @@ export interface Capture<Candidate = OpenRouterPreparedWarmCandidate> {
   requestId: string;
   observation?: OpenRouterObservation;
   authority?: string | null;
+  /** The branch history the capture covered (owner ruling 2026-12-18); a dispatch re-reads the
+   * same ranges and stops the series when a covered input moved. */
+  freshness?: OpenRouterWarmHistoryFreshness;
   lineage?: OpenRouterWarmLineage;
+}
+
+/** The branch's history freshness inputs, read once per capture (owner ruling 2026-12-18): the
+ * stamp over every message row of the branch, and the stamp over the rows a sliding capture's
+ * prefix covers — every row except the newest — with the count that locates them. One store read,
+ * the same branchHistoryStamp derivation the manual binding reads. */
+export interface OpenRouterWarmHistoryFreshness {
+  allRows: string;
+  prefixRows: string;
+  prefixRowsCount: number;
+}
+
+/** The prompt half of a prepared replay candidate: the two fields the deferral compares. */
+export type OpenRouterPreparedReplayBody = Pick<OpenRouterPreparedReplay, "messagesBytes" | "settings">;
+
+/** The route pin's request fields: the automatic capture's settings carry them (the pin is merged
+ * into the request before capture) while the manual candidate's do not (the pin is applied only at
+ * serialization) — the comparison normalizes them out; the wire itself is pinned by the claim
+ * (model and route) and re-verified at every dispatch admission. */
+const WIRE_SETTINGS_KEYS = new Set(["provider", "service_tier"]);
+
+/** Equality of two prepared warm bodies — the messages and the settings, compared as the bytes
+ * and entries they already are; no new prompt assembly (owner ruling 2026-12-18). Equal bodies
+ * mean a manual warm already warmed the prefix the series would send, which is the only case a
+ * manual hit defers an automatic series for. */
+export function openRouterWarmPromptBodyEquals(a: OpenRouterPreparedReplayBody, b: OpenRouterPreparedReplayBody): boolean {
+  return a.messagesBytes === b.messagesBytes && sameSettingsEntries(withoutWireKeys(a.settings), withoutWireKeys(b.settings));
+}
+
+function withoutWireKeys(settings: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(settings).filter(([key]) => !WIRE_SETTINGS_KEYS.has(key)));
+}
+
+function sameSettingsEntries(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  return keysA.length === keysB.length && keysA.every((key, index) => key === keysB[index] && JSON.stringify(a[key]) === JSON.stringify(b[key]));
 }
 export interface WarmEpisode<Candidate> {
   chatId: string;
