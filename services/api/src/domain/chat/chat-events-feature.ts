@@ -43,8 +43,9 @@ export interface ChatEventsFeatureDeps {
   readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
   /** The observation store of the implicit-cache report's step 3 — the quota read model reads
-   *  the branch's latest observation and its pool from it for the learned cache window (step 5). */
-  readonly cacheObservations?: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "getPairObservation" | "listPoolObservations">;
+   *  the branch's latest observation row and, off it, the pool for the learned cache window
+   *  (step 5). */
+  readonly cacheObservations?: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "listPoolObservations">;
   readonly warm?: Pick<OpenRouterCacheWarmService, "leaseVersion" | "updateLease"> & Partial<Pick<OpenRouterCacheWarmService, "getManualReplay" | "manualReplayBusy" | "startManualReplay" | "cancelManualReplay">>;
   readonly resolveActive?: () => Promise<StoredProviderProfileWithAuthorization | null>;
 }
@@ -103,33 +104,42 @@ function toLastReply(row: OpenRouterRequest): ChatOpenRouterLastReply {
 
 /**
  * The learned cache window (implicit-cache report step 5): what the step-4 estimator says
- * about the pool of the branch's latest observation, with the completion of the branch's
- * latest hit from the row step 3 keeps per branch as the display's anchor. The caller computes
- * it only when no evidence-backed `cacheEstimate` is shown — the estimate stays authoritative
- * and alone. A rotated key or a deleted profile retires it exactly as they retire the estimate
- * (`undefined`: the field is left out); with no observation of the pool at all the field is
- * `null`. The time origin is the learner's own — a gap counts from a completion to the next
- * dispatch, so the time a reply spent generating is never lent to the cache.
+ * about the pool of the branch's last eligible pair — named on the row itself, which the
+ * learner persists at EVERY settle, so the branch's latest observation need not be a pair's
+ * later member for its pool to be found — with the completion of the branch's actual latest
+ * request as the display's anchor: it reports a hit, the anchor is its completion; it does
+ * not, the anchor is null (a miss after a hit counts down from nothing, never from an older
+ * hit). The caller computes it only when no evidence-backed `cacheEstimate` is shown — the
+ * estimate stays authoritative and alone. A rotated key or a deleted profile retires it
+ * exactly as they retire the estimate (`undefined`: the field is left out); with no
+ * observation of the branch at all the field is `null`. The time origin is the learner's
+ * own — a gap counts from a completion to the next dispatch, so the time a reply spent
+ * generating is never lent to the cache.
  */
 async function readLearnedCacheWindow(
-  cacheObservations: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "getPairObservation" | "listPoolObservations">,
+  cacheObservations: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "listPoolObservations">,
   providers: Pick<ProviderStore, "getById">,
   branchId: string,
 ): Promise<ChatOpenRouterQuotaRecord["cacheWindow"]> {
   const latest = cacheObservations.getLatestObservation(branchId);
   if (!latest) return null;
-  // The pool of the branch's latest observation: its own eligible pair's row names it. A
-  // latest observation that never was a comparable pair's later member has no pool.
-  const pair = cacheObservations.getPairObservation(latest.requestId);
-  if (!pair) return null;
-  const estimate = estimateOpenRouterLearnedWindow(cacheObservations.listPoolObservations(pair.poolKey), Date.now());
-  if (!estimate) return null;
+  // The branch's pool comes off the row — the pool key of its last eligible pair, carried
+  // across the settles that were not pair members (the learner keeps it fresh). Null: no
+  // eligible pair ever landed — learning has begun and there is nothing to count yet.
+  const poolKey = latest.lastPairPoolKey;
+  const estimate = poolKey === null
+    ? null
+    : estimateOpenRouterLearnedWindow(cacheObservations.listPoolObservations(poolKey), Date.now());
+  // The estimator's own null — every row of the pool outside the ageing horizon — leaves the
+  // field null, exactly like a pool with no observation at all.
+  if (poolKey !== null && !estimate) return null;
   // The credential revision stays internal — only the match is read, never sent on the wire.
   const profile = await providers.getById(latest.providerProfileId);
   if (profile?.keyRevision !== latest.keyRevision) return undefined;
   // The estimator's union is shaped by what it can promise: a supported window carries the
-  // window and the pooled rate, a collecting one only the count so far.
-  const supported = "windowMs" in estimate ? estimate : null;
+  // window and the pooled rate, a collecting one only the count so far. No pool reads as the
+  // collecting state with a zero sample.
+  const supported = estimate !== null && "windowMs" in estimate ? estimate : null;
   return {
     providerProfileId: latest.providerProfileId,
     model: latest.model,
@@ -138,7 +148,7 @@ async function readLearnedCacheWindow(
     // zeros, and the row shows the compact collecting state instead of a countdown.
     windowMs: supported?.windowMs ?? 0,
     hitRatePercent: supported?.hitRatePercent ?? 0,
-    sampleCount: estimate.sampleCount,
+    sampleCount: estimate?.sampleCount ?? 0,
     lastHitCompletedAt: (latest.cacheReadTokens ?? 0) > 0 ? new Date(latest.completedAt).toISOString() : null,
     collecting: !supported,
   };

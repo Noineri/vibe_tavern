@@ -176,6 +176,13 @@ describe("learned cache window row", () => {
     expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learning:{"count":7}');
   });
 
+  test("a collecting window with a zero count — learning begun, nothing to count — shows Unknown and the learning tooltip with 0", async () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ collecting: true, windowMs: 0, hitRatePercent: 0, sampleCount: 0 })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(view.container.querySelector('[data-state="running"]')).toBeNull();
+    expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learning:{"count":0}');
+  });
+
   test("a supported window whose latest request reported no hit stays Unknown with the learned tooltip", async () => {
     const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ lastHitCompletedAt: null })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
     expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();

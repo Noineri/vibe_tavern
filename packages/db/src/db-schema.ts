@@ -2649,6 +2649,12 @@ export const openrouterCacheLatestObservations = sqliteTable('openrouter_cache_l
   provider: text('provider'),
   serviceTier: text('service_tier'),
   pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
+  /** The pool key of the last eligible pair whose later member belonged to
+   *  this branch. The row persists at EVERY settle, so the latest observation
+   *  is often not itself an eligible pair's later member (a miss, a failed
+   *  request) — this carried key is what names the pool the branch was
+   *  learning from. Null until a first eligible pair lands. */
+  lastPairPoolKey: text('last_pair_pool_key'),
   /** The keyed prefix fingerprint — format version, truncated hashes and byte counts, no text. */
   fingerprintJson: text('fingerprint_json', { mode: 'json' }).$type<OpenRouterCacheFingerprintData>().notNull(),
 }, (table) => ({

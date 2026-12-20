@@ -31,8 +31,9 @@ import { RETIRED_FOLDER_COLUMNS } from "./retired-folder-columns.js";
  * entry of another branch newer than these two would silently skip both.
  *
  * The three parts pin: (A) the journal carries this branch's migration tail
- * — originally the pair alone, since the implicit-cache step-3 store
- * migration (0152_nappy_norman_osborn) grew it to three — by tag tail, as
+ * — originally the pair alone; the implicit-cache step-3 store migration
+ * (0152_nappy_norman_osborn) grew it to three, and the learned-cache-window
+ * pool-key column (0153_fresh_spencer_smythe) to four — by tag tail, as
  * the journal's last entries, each stamped after EVERY entry outside the
  * tail — that is the check that catches a collision on a merged journal;
  * (B) the folder agrees with the journal (every entry has its .sql and its
@@ -68,6 +69,11 @@ const DROP_TAG_TAIL = "_confused_deathstrike";
  *  third member of this branch's tail, generated after the merge, stamped
  *  newest. Named by tag tail like the pair: the number is the generator's. */
 const STORE_TAG_TAIL = "_nappy_norman_osborn";
+
+/** The learned-cache-window pool-key column's tag tail — the fourth member
+ *  of this branch's tail, generated after the step-3 tables, stamped newest
+ *  of all. Named by tag tail like the rest: the number is the generator's. */
+const LATEST_TAG_TAIL = "_fresh_spencer_smythe";
 
 /** The three columns the add migration brings in (SU-2's reconcile targets). */
 const ADDED_COLUMNS: Array<{ table: string; column: string }> = [
@@ -106,10 +112,12 @@ describe("SU-14/B: all of this branch's tail migrations apply above every other 
   let root = "";
   /** The REAL journal, read as a file — parts A and B pin its shape. */
   let journal: JournalFile;
-  /** The add, the drop and the step-3 store migration, found by tag tail (never by number). */
+  /** The add, the drop, the step-3 store migration and the pool-key column
+   *  migration, found by tag tail (never by number). */
   let add: JournalEntry;
   let drop: JournalEntry;
   let store: JournalEntry;
+  let latest: JournalEntry;
   /** The database reopened through the REAL migrations folder (part C). */
   let reopened: AppDb;
 
@@ -119,18 +127,20 @@ describe("SU-14/B: all of this branch's tail migrations apply above every other 
     // Part A/B input: the committed journal, as a file, from the real folder.
     journal = JSON.parse(await readFile(join(REAL_DRIZZLE_DIR, "meta", "_journal.json"), "utf8")) as JournalFile;
 
-    // The pair, by NAME — the tail of the tags, never the number.
+    // The tail's members, by NAME — the tags' tails, never the numbers.
     const addIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
     const dropIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
     const storeIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(STORE_TAG_TAIL));
-    if (addIdx < 0 || dropIdx < 0 || storeIdx < 0) {
+    const latestIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(LATEST_TAG_TAIL));
+    if (addIdx < 0 || dropIdx < 0 || storeIdx < 0 || latestIdx < 0) {
       throw new Error(
-        `journal has no ${ADD_TAG_TAIL} / ${DROP_TAG_TAIL} / ${STORE_TAG_TAIL} tail — this test locates the tail migrations by these tag tails`,
+        `journal has no ${ADD_TAG_TAIL} / ${DROP_TAG_TAIL} / ${STORE_TAG_TAIL} / ${LATEST_TAG_TAIL} tail — this test locates the tail migrations by these tag tails`,
       );
     }
     add = journal.entries[addIdx];
     drop = journal.entries[dropIdx];
     store = journal.entries[storeIdx];
+    latest = journal.entries[latestIdx];
 
     // Part C: a database at the journal entry right BEFORE the add — its tag
     // is read from the journal at run time, so the cut follows a merge without
@@ -175,27 +185,31 @@ describe("SU-14/B: all of this branch's tail migrations apply above every other 
 
   // ─── Part A — the journal, as a file ────────────────────────────────────
 
-  test("exactly one add, one drop and one store migration, as the journal's tail, stamped after every entry outside the tail", () => {
+  test("exactly one add, one drop, one store migration and one pool-key migration, as the journal's tail, stamped after every entry outside the tail", () => {
     const entries = journal.entries;
     const adds = entries.filter((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
     const drops = entries.filter((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
     const storeEntries = entries.filter((entry) => entry.tag.endsWith(STORE_TAG_TAIL));
+    const latestEntries = entries.filter((entry) => entry.tag.endsWith(LATEST_TAG_TAIL));
     expect(adds.length, "exactly one *_youthful_white_tiger entry (the add)").toBe(1);
     expect(drops.length, "exactly one *_confused_deathstrike entry (the drop)").toBe(1);
     expect(storeEntries.length, "exactly one *_nappy_norman_osborn entry (the step-3 store)").toBe(1);
+    expect(latestEntries.length, "exactly one *_fresh_spencer_smythe entry (the pool-key column)").toBe(1);
     // The branch's tail, contiguous at the journal's end in journal order:
     // the pair first (the drop's SQL assumes the add ran), the newest member
     // last. A foreign entry merged in above the tail breaks the contiguity
     // and the stamp rules below — the collision this part exists to catch.
-    expect(entries.slice(-3), "the tail is the journal's last three entries").toEqual([add, drop, store]);
+    expect(entries.slice(-4), "the tail is the journal's last four entries").toEqual([add, drop, store, latest]);
     const newestOutside = Math.max(
-      ...entries.filter((entry) => entry !== add && entry !== drop && entry !== store).map((entry) => entry.when),
+      ...entries.filter((entry) => entry !== add && entry !== drop && entry !== store && entry !== latest).map((entry) => entry.when),
     );
     expect(add.when, "the add is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
     expect(drop.when, "the drop is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
     expect(store.when, "the store migration is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
+    expect(latest.when, "the pool-key migration is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
     expect(drop.when, "the drop stamps after the add").toBeGreaterThan(add.when);
     expect(store.when, "the store migration stamps after the drop").toBeGreaterThan(drop.when);
+    expect(latest.when, "the pool-key migration stamps after the store migration").toBeGreaterThan(store.when);
   });
 
   // ─── Part B — the folder agrees with the journal ─────────────────────────

@@ -90,9 +90,9 @@ export class OpenRouterCacheObservationStore {
 	}
 
 	/** One pair row by its pair id — the later request's id — or null when that request was
-	 *  never the later member of an eligible pair. The quota read model finds the pool of the
-	 *  branch's latest observation through it (implicit-cache report step 5): a latest
-	 *  observation that never was a comparable pair's later member has no pool. */
+	 *  never the later member of an eligible pair. (The quota read model names a branch's pool
+	 *  from the latest row's carried `lastPairPoolKey` instead: the row persists at every
+	 *  settle, so its own request need not be a pair member.) */
 	getPairObservation(requestId: string): OpenRouterCachePairObservationRow | null {
 		return (
 			this.db

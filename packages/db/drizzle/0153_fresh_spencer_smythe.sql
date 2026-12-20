@@ -1,0 +1,1 @@
+ALTER TABLE `openrouter_cache_latest_observations` ADD `last_pair_pool_key` text;

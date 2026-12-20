@@ -14,7 +14,10 @@ import { decideOpenRouterPair, type OpenRouterEligiblePairVerdict, type OpenRout
 // the collector also restores persisted latest observations (`restore`) so a pair can span a
 // restart, and hands each eligible pair to registered listeners (`onEligiblePair`) — the seam
 // the step-3 learner records through, isolated exactly like the settlement observers so a
-// failed write never fails a request. This unit captures (step 1) and, since step 2, decides
+// failed write never fails a request. The latest-observation unit adds the second seam,
+// `onObservationSettled`: every settled observation is handed to its listeners, under the same
+// isolation, so the branch's latest-observation row persists at EVERY settle — not only at
+// eligible pairs. This unit captures (step 1) and, since step 2, decides
 // each settled observation's pair verdict against the settled observation before it in the same
 // chat and branch, as a settle-time fact.
 
@@ -54,6 +57,11 @@ export class OpenRouterCacheObservationCollector {
   /** The listeners each eligible pair is handed to — the step-3 learner registers one; every
    * listener is isolated so a failed write never fails a request (report step 3). */
   private readonly pairListeners = new Set<(pair: OpenRouterCacheEligiblePair) => void>();
+  /** The listeners every settled observation is handed to — the step-3 learner registers one so
+   * the branch's latest-observation row persists at EVERY settle, not only at eligible pairs
+   * (the row anchors the quota display and pairs a post-restart request with the branch's actual
+   * last request). Isolated exactly like the pair listeners. */
+  private readonly settleListeners = new Set<(observation: OpenRouterCacheObservation) => void>();
   private next = 0;
 
   constructor(fingerprintKey: string = randomBytes(32).toString("hex")) {
@@ -82,6 +90,9 @@ export class OpenRouterCacheObservationCollector {
     record.receipt = receipt;
     record.completedAt = Date.now();
     this.recordPairVerdict(record);
+    // The settle persist runs before the pair recording, so for an eligible pair's later member
+    // the pair's own write — the one that also names the pool — is the row's final state.
+    this.notifySettled(record);
     this.notifyEligiblePair(record);
   }
 
@@ -93,13 +104,26 @@ export class OpenRouterCacheObservationCollector {
     return () => { this.pairListeners.delete(listener); };
   }
 
+  /** Register a listener every settled observation is handed to — the step-3 learner persists
+   * the branch's latest observation through it, at EVERY settle of a request of a branch (a
+   * miss, a failed request, a cold start included — the row must carry the branch's actual
+   * last request, not only its last eligible pair's). Returns the unsubscribe. Listeners are
+   * isolated exactly like the pair listeners: a throwing listener is logged and skipped, never
+   * fails the request. A restored observation never fires this — it was persisted before the
+   * restart, and its row is already in the store. */
+  onObservationSettled(listener: (observation: OpenRouterCacheObservation) => void): () => void {
+    this.settleListeners.add(listener);
+    return () => { this.settleListeners.delete(listener); };
+  }
+
   /** Load a persisted observation so a pair can span a restart (report step 3): the persisted
    * latest observations are restored at startup, before any dispatch, and the first request
    * after the restart pairs with the last observation before it. Idempotent: a request id
    * already retained is left exactly as it is. A restored observation carries its own receipt
    * and fingerprint and is paired against, but its own pair is never re-counted — it was
    * persisted before the restart, and the counts are derived from the rows, so no pair verdict
-   * is (re)computed and no listener fires for it. The fingerprint format is the learner's
+   * is (re)computed and no listener fires for it (neither seam — the settle persist would
+   * only rewrite the very row that came from). The fingerprint format is the learner's
    * gate, not this one: restoredObservations drops a persisted observation whose fingerprint
    * carries another format version, so everything handed here is comparable under the
    * process's key and format. */
@@ -176,6 +200,20 @@ export class OpenRouterCacheObservationCollector {
   /** Hand the newly decided pair, if it is eligible, to every registered listener — isolated so
    * a failed write (the step-3 learner's store) is logged and skipped, never fails the request
    * or the ledger write. */
+  /** Hand every settled observation to the registered listeners — isolated so a failed write
+   * (the step-3 learner's store) is logged and skipped, never fails the request or the ledger
+   * write. Runs for every settle, whatever the pair verdict said. */
+  private notifySettled(record: OpenRouterCacheObservation): void {
+    if (this.settleListeners.size === 0) return;
+    for (const listener of this.settleListeners) {
+      try {
+        listener(record);
+      } catch (error) {
+        log.tag("openrouter-cache-observations").error("Cache observation learner failed: %s", error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+
   private notifyEligiblePair(record: OpenRouterCacheObservation): void {
     if (this.pairListeners.size === 0) return;
     const stored = this.pairVerdicts.get(record.requestId);

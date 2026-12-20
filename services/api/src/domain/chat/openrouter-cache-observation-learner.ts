@@ -123,17 +123,20 @@ export class OpenRouterCacheObservationLearner {
   }
 
   /** Record one eligible pair: the observation row (idempotent by pair id), the pool's bounds
-   * (cap and horizon hold when the pool is written), and the branch's latest observation.
-   * Runs outside the request's hot path — the collector's listener isolation makes a failed
-   * write a logged skip, never a failed request. */
+   * (cap and horizon hold when the pool is written), and the branch's latest observation —
+   * carrying this pair's pool key on the row (the branch's last pair whose later member
+   * belonged to it). Runs outside the request's hot path — the collector's listener isolation
+   * makes a failed write a logged skip, never a failed request. */
   recordPair(pair: OpenRouterCacheEligiblePair): void {
     const { next, verdict } = pair;
     const row: OpenRouterCachePairObservationInsert = {
       requestId: next.requestId,
       poolKey: openRouterPoolKey({
         model: next.model,
-        // An eligible verdict proves the route: rule 4 refuses a missing reported provider or
-        // tier, so these are always present — the fallbacks only keep the function total.
+        // An eligible verdict proves the reported provider — rule 4 refuses a missing or
+        // mismatched one as ambiguous-route — but not the tier: rule 4 refuses only a
+        // MISMATCH there, so an absent tier on both sides stays eligible and pools under
+        // the empty string. The fallbacks keep the function total.
         provider: next.receipt?.provider ?? "",
         serviceTier: next.receipt?.serviceTier ?? "",
         kind: verdict.kind,
@@ -150,7 +153,20 @@ export class OpenRouterCacheObservationLearner {
     };
     this.store.recordPairObservation(row);
     this.store.prunePoolObservations(row.poolKey, { nowMs: this.now(), horizonMs: OPENROUTER_CACHE_HORIZON_MS, maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS });
-    this.recordLatest(next);
+    this.recordLatest(next, row.poolKey);
+  }
+
+  /** Persist the branch's latest settled observation at EVERY settle of one of its requests —
+   * the settle seam the collector hands each settled observation through
+   * (onObservationSettled; server-runtime registers it beside the pair listener). A miss, a
+   * failed request, a usage-less request or a cold start persists exactly like an eligible
+   * pair's later member: the row anchors the quota display to the branch's ACTUAL latest
+   * request, and the first request after a restart pairs with that actual last observation —
+   * in memory a failed request between two hits refuses the next pair, so after a restart it
+   * must refuse it too, never pool across the gap. Recording a pair does more (the pair row);
+   * this only keeps the latest-observation row fresh. */
+  recordSettled(observation: OpenRouterCacheObservation): void {
+    this.recordLatest(observation);
   }
 
   /** Per-band counts for one pool, in band order — hits, eligible totals and token reuse kept
@@ -189,20 +205,22 @@ export class OpenRouterCacheObservationLearner {
   /** The latest settled observation of the observation's branch, kept fresh: an observation
    * only replaces the stored one when it is not older (sentAt is the recency key — sequence
    * numbers reset across a restart, wall time does not), so a late-settling older request
-   * never rolls the branch's latest back. The persisted row carries the fingerprint's own
-   * facts — its format version, head hashes truncated to OPENROUTER_FINGERPRINT_HASH_BYTES
-   * (16, enough for equality under a local key), counts and byte lengths, never text — so
-   * the row stays kilobytes even at the 1024-message head. An eligible pair's chat and
-   * branch are never null: pairing walks a chat's retained observations, so a chatless
-   * request has no previous member and refuses as cold-start; the guard only keeps the
-   * mapping total. */
-  private recordLatest(next: OpenRouterCacheObservation): void {
+   * never rolls the branch's latest back. `pairPoolKey` rides only from recordPair — the pool
+   * key of the eligible pair this observation is the later member of; every other settle
+   * carries the stored row's key forward, so the row keeps naming the branch's last pair even
+   * when its latest observation was not a pair member (null until a first pair lands). The
+   * persisted row carries the fingerprint's own facts — its format version, head hashes
+   * truncated to OPENROUTER_FINGERPRINT_HASH_BYTES (16, enough for equality under a local
+   * key), counts and byte lengths, never text — so the row stays kilobytes even at the
+   * 1024-message head. A settled request's chat and branch are null only where the ledger's
+   * dispatch contract allows none; the guard only keeps the mapping total. */
+  private recordLatest(next: OpenRouterCacheObservation, pairPoolKey?: string): void {
     if (next.chatId === null || next.branchId === null) return;
     const stored = this.store.getLatestObservation(next.branchId);
     if (stored && next.sentAt < stored.sentAt) return;
-    // An eligible pair's fingerprint is proven present by rule 5; without one there is no
-    // persisted observation to pair a restart against, so the write is skipped (unreachable in
-    // production — the guard keeps the mapping total).
+    // Production dispatches always compute a fingerprint (the observation contract treats an
+    // absent one as a store-level caller outside the request boundary); without one there is
+    // no persisted observation to pair a restart against, so the write is skipped.
     const fingerprint = next.fingerprint;
     if (!fingerprint) return;
     const receipt = next.receipt;
@@ -224,6 +242,7 @@ export class OpenRouterCacheObservationLearner {
       provider: receipt?.provider ?? null,
       serviceTier: receipt?.serviceTier ?? null,
       pinMismatch: receipt?.pinMismatch ?? null,
+      lastPairPoolKey: pairPoolKey ?? stored?.lastPairPoolKey ?? null,
       fingerprintJson: fingerprint,
     });
   }

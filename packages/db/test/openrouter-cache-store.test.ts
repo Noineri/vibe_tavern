@@ -1,7 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createDb } from "../src/db-connection.js";
 import { chatBranches, characters, chats } from "../src/db-schema.js";
 import { OpenRouterCacheObservationStore, type OpenRouterCachePairObservationInsert, type OpenRouterCacheLatestObservationInsert } from "../src/stores/openrouter-cache-store.js";
@@ -150,6 +147,42 @@ describe("OpenRouterCacheObservationStore — fingerprint secret", () => {
 });
 
 describe("OpenRouterCacheLatestObservations — branch-keyed latest observation", () => {
+  test("the row holds ids, numbers, band names and fingerprint hashes only — nothing prompt-shaped", async () => {
+    const { db, store } = await setup();
+    await seedChat(db);
+    const row = latestRow({
+      requestId: "shape-1",
+      lastPairPoolKey: "model|Anthropic|default|growing-history|16k-32k|4k-16k",
+    });
+    store.upsertLatestObservation(row);
+    const stored = store.getLatestObservation("branch");
+    // The exact shape: identity ids, receipt numbers, the carried pool key (band names and
+    // the model string the pool derives from) and the truncated fingerprint hashes — no text
+    // field a prompt could leak into.
+    expect(stored).toEqual({
+      branchId: "branch",
+      chatId: "chat",
+      requestId: "shape-1",
+      purpose: "chat",
+      warmKind: null,
+      model: "anthropic/test",
+      providerProfileId: "profile",
+      keyRevision: "rev-1",
+      routeTag: null,
+      sentAt: row.sentAt,
+      completedAt: row.completedAt,
+      ok: true,
+      inputTokens: 16_000,
+      cacheReadTokens: 4_000,
+      provider: "Anthropic",
+      serviceTier: "default",
+      pinMismatch: false,
+      lastPairPoolKey: "model|Anthropic|default|growing-history|16k-32k|4k-16k",
+      fingerprintJson: { version: 2, head: ["a".repeat(32)], messages: 2, headBytes: 4_096, headMessageBytes: [4_096, 12], settings: "b".repeat(64) },
+    });
+    expect(JSON.stringify(stored)).not.toContain("PROMPT");
+  });
+
   test("upserted per branch and listed for the restore set", async () => {
     const { db, store } = await setup();
     await seedChat(db);

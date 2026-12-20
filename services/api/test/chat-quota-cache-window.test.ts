@@ -91,6 +91,9 @@ async function setup(options: { dbPath?: string; dataDir?: string; seed?: boolea
   // first request of the new process pairs with the last one of the old (report step 3).
   if (options.restore) for (const observation of learner.restoredObservations()) collector.restore(observation);
   collector.onEligiblePair((pair) => learner.recordPair(pair));
+  // The second seam server-runtime runs: the branch's latest observation persists at EVERY
+  // settle, so the row carries the branch's actual last request, not only eligible pairs'.
+  collector.onObservationSettled((observation) => learner.recordSettled(observation));
   const meter = new OpenRouterMetering(requests, undefined, collector);
   const app = new Hono().route("/", createChatQuotaRoutes({
     chats: stores.chats, openRouterRequests: requests, providers: stores.providers, cacheObservations: stores.openRouterCache,
@@ -211,7 +214,7 @@ describe("learned cache window — the report Diagnosis's three examples, as ste
 });
 
 describe("learned cache window — the verification list", () => {
-  test("a changed early injection leaves the window untouched", async () => {
+  test("a changed early injection leaves the window's evidence untouched — the anchor follows the branch's actual latest request", async () => {
     const fixture = await setup();
     let previousCompletedAt = Date.now();
     for (let index = 0; index <= 20; index++) {
@@ -230,7 +233,11 @@ describe("learned cache window — the verification list", () => {
       receipt: { ok: true, inputTokens: 18_734, cacheReadTokens: 16_465 },
     });
     expect(fixture.cache.getPairObservation(changed.requestId)).toBeNull();
-    expect(await readQuota(fixture.app).then((quota) => quota.cacheWindow)).toEqual(before);
+    // The pooled answer is untouched — the same pool, the same counts — while the anchor moved
+    // to the branch's ACTUAL latest request: the changed one, which itself reported a hit.
+    const after = await readQuota(fixture.app).then((quota) => quota.cacheWindow);
+    expect(after).toMatchObject({ windowMs: 60_000, hitRatePercent: 100, sampleCount: 20, collecting: false });
+    expect(after?.lastHitCompletedAt).toBe(new Date(completedAtOf(fixture, changed.requestId)).toISOString());
     expect(transportCalls).toBe(0);
   });
 
@@ -246,6 +253,48 @@ describe("learned cache window — the verification list", () => {
     const unsettled = send(fixture, { sentAt: Date.now() + 2 * EXAMPLE_3_GAP_MS, fingerprint: promptFingerprint(fixture, 19) });
     expect(fixture.cache.getPairObservation(unsettled.requestId)).toBeNull();
     expect(await readQuota(fixture.app).then((quota) => quota.cacheWindow)).toEqual(before);
+    expect(transportCalls).toBe(0);
+  });
+
+  test("a miss after a hit leaves the pool's counts and gives no anchor", async () => {
+    const fixture = await setup();
+    const cold = send(fixture, { sentAt: Date.now(), fingerprint: promptFingerprint(fixture, 19), receipt: { ok: true, inputTokens: 18_734, cacheReadTokens: 16_465 } });
+    const hit = send(fixture, {
+      sentAt: completedAtOf(fixture, cold.requestId) + EXAMPLE_3_GAP_MS,
+      fingerprint: promptFingerprint(fixture, 19), receipt: { ok: true, inputTokens: 18_734, cacheReadTokens: 16_465 },
+    });
+    // The one pair the pool holds; the row is the hit — the anchor is live so far.
+    expect(fixture.cache.listPoolObservations(fixture.cache.getLatestObservation(BRANCH)!.lastPairPoolKey!)).toHaveLength(1);
+    expect(fixture.cache.getLatestObservation(BRANCH)!.requestId).toBe(hit.requestId);
+    // A later miss whose own pair refuses (a changed early injection): nothing counts, and the
+    // anchor is NOT the older hit — the branch's actual latest request reported no hit.
+    const refusedMiss = send(fixture, {
+      sentAt: completedAtOf(fixture, hit.requestId) + EXAMPLE_3_GAP_MS,
+      fingerprint: promptFingerprint(fixture, 19, undefined, { reasoning: { effort: "high" } }),
+      receipt: { ok: true, inputTokens: 18_734, cacheReadTokens: 0 },
+    });
+    expect(fixture.cache.getPairObservation(refusedMiss.requestId)).toBeNull();
+    const quota = await readQuota(fixture.app);
+    expect(quota.cacheWindow).toEqual({
+      providerProfileId: fixture.profile.id, model: MODEL, routeTag: ROUTE,
+      windowMs: 0, hitRatePercent: 0, sampleCount: 1,
+      lastHitCompletedAt: null, collecting: true,
+    });
+    expect(transportCalls).toBe(0);
+  });
+
+  test("a branch with observations and no pair yet gives the collecting field with a zero count", async () => {
+    const fixture = await setup();
+    const only = send(fixture, { sentAt: Date.now(), fingerprint: promptFingerprint(fixture, 19), receipt: { ok: true, inputTokens: 18_734, cacheReadTokens: 16_465 } });
+    // Learning has begun — the settle persisted the branch's first observation, a cold start
+    // that never headed a pair — but there is nothing to count: no pool key on the row.
+    expect(fixture.cache.getLatestObservation(BRANCH)).toMatchObject({ requestId: only.requestId, lastPairPoolKey: null });
+    const quota = await readQuota(fixture.app);
+    expect(quota.cacheWindow).toEqual({
+      providerProfileId: fixture.profile.id, model: MODEL, routeTag: ROUTE,
+      windowMs: 0, hitRatePercent: 0, sampleCount: 0,
+      lastHitCompletedAt: new Date(completedAtOf(fixture, only.requestId)).toISOString(), collecting: true,
+    });
     expect(transportCalls).toBe(0);
   });
 

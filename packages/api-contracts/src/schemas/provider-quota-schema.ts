@@ -420,7 +420,9 @@ export const chatOpenRouterQuotaRecordSchema = z.object({
     /** The completion of the branch's latest request that reported a hit; null when that
      *  request reported none. */
     lastHitCompletedAt: canonicalUtcInstantSchema.nullable(),
-    /** True while the pool has observations but too few to support a window. */
+    /** True while nothing is promised yet: the branch has no eligible pool at all (learning
+     *  has begun, nothing to count), or the pool has observations but too few to support a
+     *  window. */
     collecting: z.boolean(),
   }).strict().nullable().optional(),
 }).strict();
