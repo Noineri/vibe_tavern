@@ -4,10 +4,14 @@
  * These endpoints are mounted by a FeatureModule rather than the typed route
  * chain, so they are outside the Hono RPC client's `AppType`. The response
  * shapes are still compile-checked: they come from `@vibe-tavern/api-contracts`,
- * the same declarations the backend builds. Every call goes through the
+ * the same declarations the backend builds.
+ *
+ * Two call paths live here: `postChatManualWarmStop` goes through the
  * `apiFetch` seam (api/client.ts), which attaches the mobile Bearer token and
- * watches for session revocation — scripts/check-bare-api-fetch.ts keeps the
- * class closed.
+ * watches for session revocation; every other call runs through `requestJson`,
+ * which calls bare `fetch` and attaches the mobile Bearer token itself via
+ * `authHeaders()` — those call targets carry no `/api` literal, so
+ * scripts/check-bare-api-fetch.ts does not flag them.
  *
  * There is no refresh call here and no endpoint field in any payload — polling
  * is automatic and endpoints live only in backend registry adapters.
@@ -64,7 +68,8 @@ export function postChatManualWarm(chatId: string, intent: ChatOpenRouterManualW
 /**
  * The user's (or the deadline's) cancel of a pending manual warm. A 202 answers how the action
  * ended and a 409 means the server already ended it — both end the waiting state, so the conflict
- * is returned instead of thrown; every other failure still throws (owner ruling 2026-12-18).
+ * is returned instead of thrown; every other failure still throws (the supervisor's acceptance
+ * reading, 2026-12-18).
  */
 export async function postChatManualWarmStop(
   chatId: string,

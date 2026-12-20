@@ -1,9 +1,10 @@
-import { eq, and, desc, asc, inArray } from 'drizzle-orm';
-import { messages, messageVariants, sceneBackfillRuns } from '../db-schema.js';
+import { eq, and, desc, asc } from 'drizzle-orm';
+import { messages, messageVariants } from '../db-schema.js';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
-import { extractThinkingTags, type SceneBackfillMode, type SceneBackfillRunStatus } from '@vibe-tavern/domain';
-import { readMessageRows, readSummaryHistory, mapMessageRow, mapRowVariant, branchHasAttachments } from './message-window.js';
+import { extractThinkingTags } from '@vibe-tavern/domain';
+import { SceneBackfillRunStore } from './scene-backfill-run-store.js';
+import { readMessageRows, readSummaryHistory, mapMessageRow, mapRowVariant, branchHasAttachments, readBranchHistoryStamps } from './message-window.js';
 import {
   SelectedVariantContentMismatchError,
   SelectedVariantMismatchError,
@@ -43,12 +44,14 @@ export class MessageStore {
   private readonly db: AppDb;
   private readonly clock: StoreClock;
   private readonly idGen: StoreIdGenerator;
+  private readonly backfillRuns: SceneBackfillRunStore;
 
   constructor(db: AppDb, options?: { clock?: StoreClock; idGenerator?: StoreIdGenerator }) {
     this.db = db;
     const runtime = resolveStoreRuntime(options);
     this.clock = runtime.clock;
     this.idGen = runtime.idGenerator;
+    this.backfillRuns = new SceneBackfillRunStore(db, this.clock, this.idGen);
   }
 
   // ─── Messages ──────────────────────────────────────────────────────────────
@@ -64,6 +67,13 @@ export class MessageStore {
 
   async getMessages(branchId: string): Promise<Message[]> {
     return readMessageRows(this.db, branchId);
+  }
+
+  /** The branch's history-stamp rows (see readBranchHistoryStamps): exactly the three columns the
+   *  warm binding's stamp hashes, with no content and no variants — the light read the manual
+   *  binding's stamp and the automatic lanes' capture-time stamp run on every scope read. */
+  async getBranchHistoryStamps(branchId: string): Promise<Array<Pick<Message, "id" | "position" | "updatedAt">>> {
+    return readBranchHistoryStamps(this.db, branchId);
   }
 
   /** Whether any message of the branch, or any variant of one, carries a non-empty
@@ -868,73 +878,24 @@ export class MessageStore {
   }
 
   // ─── Scene backfill runs (durable job state) ──────────────────────────────
-  // Tracks the backfill JOB only; never authoritative for Scene data. The run
-  // row lets Wave 7 resume/retry/report progress across reload and restart.
+  // The job-state store lives in scene-backfill-run-store.ts (moved for the
+  // file-size ratchet, methods and comments verbatim); these facade methods
+  // keep every consumer on stores.messages.* unchanged.
 
-  async createSceneBackfillRun(input: {
-    chatId: string;
-    mode?: SceneBackfillMode;
-    manifestJson: string;
-    totalItems: number;
-  }): Promise<SceneBackfillRun> {
-    const id = this.idGen.next('sbr');
-    const now = this.clock.now();
-    await this.db.insert(sceneBackfillRuns).values({
-      id,
-      chatId: input.chatId,
-      mode: input.mode ?? 'fill-missing',
-      status: 'pending',
-      manifestJson: input.manifestJson,
-      totalItems: input.totalItems,
-      cursor: 0,
-      errorsJson: '[]',
-      cancelRequested: 0,
-      summaryJson: null,
-      createdAt: now,
-      updatedAt: now,
-    }).run();
-    const row = await this.db.select().from(sceneBackfillRuns)
-      .where(eq(sceneBackfillRuns.id, id)).get();
-    return this.mapRowBackfillRun(row!);
+  createSceneBackfillRun(input: Parameters<SceneBackfillRunStore["createSceneBackfillRun"]>[0]): Promise<SceneBackfillRun> {
+    return this.backfillRuns.createSceneBackfillRun(input);
   }
 
-  async getSceneBackfillRun(id: string): Promise<SceneBackfillRun | null> {
-    const row = await this.db.select().from(sceneBackfillRuns)
-      .where(eq(sceneBackfillRuns.id, id)).get();
-    return row ? this.mapRowBackfillRun(row) : null;
+  getSceneBackfillRun(id: string): Promise<SceneBackfillRun | null> {
+    return this.backfillRuns.getSceneBackfillRun(id);
   }
 
-  /** The chat's most recent non-terminal (pending/running) backfill run, or null
-   *  (SCN-14). Start uses this to reattach to an in-flight run instead of
-   *  starting a duplicate; status uses it for reload reattachment. A run that
-   *  crashed mid-flight is still 'running' here — the service detects stale
-   *  'running' (no in-memory handle) and resumes it. */
-  async getActiveSceneBackfillRun(chatId: string): Promise<SceneBackfillRun | null> {
-    const row = await this.db.select().from(sceneBackfillRuns)
-      .where(and(
-        eq(sceneBackfillRuns.chatId, chatId),
-        inArray(sceneBackfillRuns.status, ['pending', 'running']),
-      ))
-      .orderBy(desc(sceneBackfillRuns.createdAt))
-      .limit(1).get();
-    return row ? this.mapRowBackfillRun(row) : null;
+  getActiveSceneBackfillRun(chatId: string): Promise<SceneBackfillRun | null> {
+    return this.backfillRuns.getActiveSceneBackfillRun(chatId);
   }
 
-  async updateSceneBackfillRun(id: string, patch: {
-    status?: SceneBackfillRunStatus;
-    cursor?: number;
-    errorsJson?: string;
-    cancelRequested?: boolean;
-    summaryJson?: string | null;
-  }): Promise<void> {
-    const update: Record<string, unknown> = { updatedAt: this.clock.now() };
-    if (patch.status !== undefined) update.status = patch.status;
-    if (patch.cursor !== undefined) update.cursor = patch.cursor;
-    if (patch.errorsJson !== undefined) update.errorsJson = patch.errorsJson;
-    if (patch.cancelRequested !== undefined) update.cancelRequested = patch.cancelRequested ? 1 : 0;
-    if (patch.summaryJson !== undefined) update.summaryJson = patch.summaryJson;
-    await this.db.update(sceneBackfillRuns).set(update)
-      .where(eq(sceneBackfillRuns.id, id)).run();
+  updateSceneBackfillRun(id: string, patch: Parameters<SceneBackfillRunStore["updateSceneBackfillRun"]>[1]): Promise<void> {
+    return this.backfillRuns.updateSceneBackfillRun(id, patch);
   }
 
   // ─── Row mappers ──────────────────────────────────────────────────────────
@@ -943,21 +904,5 @@ export class MessageStore {
 
   // The variant row mapper lives beside mapMessageRow in message-window.ts
   // (moved for the file-size ratchet); call sites use the imported function.
-
-  private mapRowBackfillRun(row: typeof sceneBackfillRuns.$inferSelect): SceneBackfillRun {
-    return {
-      id: row.id,
-      chatId: row.chatId,
-      mode: row.mode,
-      status: row.status,
-      manifestJson: row.manifestJson,
-      totalItems: row.totalItems,
-      cursor: row.cursor,
-      errorsJson: row.errorsJson,
-      cancelRequested: row.cancelRequested === 1,
-      summaryJson: row.summaryJson,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
+  // The backfill-run row mapper moved with its store (scene-backfill-run-store.ts).
 }

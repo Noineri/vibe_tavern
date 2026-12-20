@@ -37,13 +37,16 @@ const REQUEST_MS = 5_000;
 export interface WarmDeps {
   meter: OpenRouterMetering;
   clock?: WarmClock;
-  resolveCurrent(scope: { chatId: string; branchId: string }): Promise<{
-    profile: StoredProviderProfileWithAuthorization;
-    /** The key-pooled budget (owner ruling 2026-12-18): the freshest reading among the profiles
-     * sharing the credential material, the key's settled warm spend since that reading, and the
-     * revision→pool map the in-memory reservations pool through. Null without key material. */
-    keyBudget: OpenRouterKeyBudget | null;
-  } | null>;
+  /** The cheap scope read every lane and every Quota readiness read runs — the chat/profile check
+   * alone; the key budget never rides it. */
+  resolveCurrent(scope: { chatId: string; branchId: string }): Promise<{ profile: StoredProviderProfileWithAuthorization } | null>;
+  /** The key-pooled budget of the automatic limits (owner ruling 2026-12-18: one credential, one
+   * budget) — a dependency of its own, resolved only where an automatic lane admits an attempt;
+   * the manual lane has no money gate. The limit rides the freshest reading among the profiles
+   * sharing the credential material (the supervisor's acceptance reading, 2026-12-18 batch
+   * report), with the key's settled warm spend since that reading and the revision→pool map the
+   * in-memory reservations pool through. Null without key material. */
+  resolveKeyBudget(profile: StoredProviderProfileWithAuthorization): Promise<OpenRouterKeyBudget | null>;
   refresh(model: string, transport: ProviderFetch, signal: AbortSignal): Promise<OpenRouterEndpointsRefresh>;
   /** Where one manual click's catalogue comes from (resolveManualWarmCatalogue). When a direct
    * construction gives none, the class wraps the construction's `refresh` dep — one keyless lookup
@@ -445,16 +448,21 @@ export class OpenRouterCacheWarmService {
     const connection = { endpoint: current.profile.endpoint, generationMode: current.profile.generationMode, providerPreset: current.profile.providerPreset,
       authKind: resolveProviderAuthorization(current.profile.authorization).authKind };
     const gate = { ...route, now, model: candidate.model, tag: candidate.routeTag, connection };
+    // The key budget (the owner's ruling of 2026-12-18: one credential, one budget) is read only
+    // here, where the replay lane admits an attempt — the supervisor's acceptance moved it off the
+    // cheaper scope reads (2026-12-18 batch report) — through its own dependency.
+    const keyBudget = await this.deps.resolveKeyBudget(current.profile);
     const decision = decideOpenRouterReplay({ now, route, capture: candidate, captureRequestId: requestId, foreground: episode.foreground,
       binding: { chatId: episode.chatId, branchId: episode.branchId, providerProfileId: candidate.providerProfileId, keyRevision: candidate.keyRevision,
         model: candidate.model, connection, preference: { ...preference, warmingLimitMinutes: limits.minutes, warmingCaps: limits.caps } },
-      allowance: { ...this.allowance(episode, current.keyBudget), requestTimeUpperBoundMs },
+      allowance: { ...this.allowance(episode, keyBudget), requestTimeUpperBoundMs },
       inputTokensFallback: this.warmInputTokenBound(candidate, candidate.model, current.profile),
     });
     const pin = resolvePaidWarmRoute(gate);
     if (!decision.admissible || !pin) return stop();
-    // Admission and reservation are synchronous after the final authority/profile read. No other flight
-    // can slip in between the key-budget calculation and the single POST.
+    // Admission and reservation stay synchronous around the final reads: the key budget is read
+    // where the lane admits an attempt, and no other flight can slip in between that read and
+    // the single POST.
     const settled = await this.dispatchWarm(episode, fetcher, current.profile, decision, now, requestTimeUpperBoundMs, classifyReplay(decision, pin));
     if (settled?.outcome !== "hit" || !isOpenRouterMoney(settled.row?.cost) || !this.canAttempt(episode)) return stop();
     episode.settled = sumOpenRouterMoney([episode.settled, settled.row.cost]);
@@ -599,6 +607,10 @@ export class OpenRouterCacheWarmService {
     // The usage facts read the resolved number: the estimate only sizes the reservation and the
     // sanity checks, it never claims receipt authority (owner ruling 2026-12-18).
     const inputTokens = tokenBound?.tokens ?? episode.latestReceipt.inputTokens;
+    // The key budget (the owner's ruling of 2026-12-18: one credential, one budget) is read only
+    // here, where the sliding lane admits an attempt — the supervisor's acceptance moved it off
+    // the cheaper scope reads (2026-12-18 batch report) — through its own dependency.
+    const keyBudget = await this.deps.resolveKeyBudget(current.profile);
     const { providerProfileId, keyRevision } = foreground;
     const decision = decideOpenRouterWarm({
       now,
@@ -617,7 +629,7 @@ export class OpenRouterCacheWarmService {
       warmBody: { transport: COAUTHOR_TRANSPORT.chatCompletions, cacheTtl: "5m", maxTokens: 1, outputTokensUpperBound: 1,
         inputTokensUpperBound: injectedProof ? injectedProof.inputTokensUpperBound : tokenBound?.tokens ?? null, requestTimeUpperBoundMs: REQUEST_MS,
         hasTools: false, hasMedia: false, hasReasoning: proof?.hasReasoning ?? null },
-      allowance: this.allowance(episode, current.keyBudget),
+      allowance: this.allowance(episode, keyBudget),
     });
     if (!decision.admissible || decision.wire.service_tier !== candidate.serviceTier || !facts.echo || !proof || !this.canAttempt(episode)) return stop();
     const withoutTagIsUnambiguous = !refresh.snapshot?.catalog.endpoints.some((endpoint) => endpoint.tag !== candidate.routeTag
@@ -668,8 +680,9 @@ export class OpenRouterCacheWarmService {
   }
 
   /** The allowance an automatic admission reads: the episode's own facts, the key-pooled
-   * reservations and the key's settled spend since its freshest reading (owner ruling
-   * 2026-12-18); the assembly itself lives in openrouter-warm-allowance.ts. */
+   * reservations and the key's settled spend since its reading — the shared budget is the owner's
+   * ruling (2026-12-18), the freshest-reading window is the supervisor's acceptance reading
+   * (2026-12-18 batch report); the assembly itself lives in openrouter-warm-allowance.ts. */
   private allowance(episode: ActiveEpisode, key: OpenRouterKeyBudget | null) {
     return buildOpenRouterWarmAllowance({ episode, foreground: episode.foreground, flights: [...this.flights.values()], key });
   }

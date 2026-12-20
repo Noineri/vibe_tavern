@@ -1,5 +1,5 @@
 import { normalizeOpenRouterMoney, sumOpenRouterMoney } from '@vibe-tavern/domain';
-import { and, eq, gte, inArray, lt } from 'drizzle-orm';
+import { and, eq, gt, gte, inArray, isNull, lt, or } from 'drizzle-orm';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import { openRouterRequests } from '../db-schema.js';
 
@@ -57,11 +57,19 @@ export class OpenRouterRequestStore {
   }
 
   /** Settled and in-flight warm rows of the given credential revisions, across every chat — the
-   * key-pooled spend view the automatic warming limits read (owner ruling 2026-12-18). */
-  listWarmCharges(keyRevisions: readonly string[]): OpenRouterRequest[] {
+   * key-pooled spend view the automatic warming limits read (owner ruling 2026-12-18). With an
+   * observation time, only the rows a reading does not yet reflect come back: a row's own
+   * settlement time is the clock for the between-readings window — the moment the provider's
+   * answer with its cost arrived — so rows settled at or before the observation already reflect
+   * in it and stay out, and a row without a settlement time (an error answer that still carried a
+   * cost) has no provable settlement time and counts against every reading, because undercounting
+   * risks the owner's money while overcounting costs one deferred automatic warm. */
+  listWarmCharges(keyRevisions: readonly string[], unreflectedSinceMs?: number): OpenRouterRequest[] {
     if (keyRevisions.length === 0) return [];
     return this.db.select().from(openRouterRequests)
-      .where(and(eq(openRouterRequests.purpose, 'warm'), inArray(openRouterRequests.keyRevision, [...keyRevisions]))).all();
+      .where(and(eq(openRouterRequests.purpose, 'warm'), inArray(openRouterRequests.keyRevision, [...keyRevisions]),
+        unreflectedSinceMs === undefined ? undefined
+          : or(isNull(openRouterRequests.firstResponseAt), gt(openRouterRequests.firstResponseAt, unreflectedSinceMs)))).all();
   }
 
   chatTotal(chatId: string): { knownCost: string; unknownCount: number } {

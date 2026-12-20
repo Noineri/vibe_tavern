@@ -194,8 +194,9 @@ export function createChatQuotaRoutes(deps: ChatEventsFeatureDeps) {
     const action = await deps.warm?.startManualReplay?.(c.req.param("chatId"), parsed.data);
     if (!action) throw conflict("One-shot warming is unavailable for this request.");
     // The same number the manual action's deadline is armed with (openrouter-manual-actions.ts
-    // clock.now() + FLEX_BUDGET_MS), so the client arms its backstop cancel from the wire — no
-    // deadline number is copied into the web application (owner ruling 2026-12-18).
+    // clock.now() + FLEX_BUDGET_MS). The client arms its backstop cancel from this acknowledged
+    // number, and no deadline number is copied into the web application — the supervisor's
+    // acceptance reading (2026-12-18 batch report).
     return c.json({ actionId: action.actionId, deadlineMs: FLEX_BUDGET_MS }, 202);
   }).post("/api/chats/:chatId/warming-once/stop", async (c) => {
     const parsed = chatOpenRouterManualWarmIntentSchema.safeParse(await c.req.json().catch(() => null));

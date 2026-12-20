@@ -2375,19 +2375,21 @@ async function setupSliding(options: { prove?: boolean } = {}): Promise<SlideFix
     meter, clock,
     // The application's window; this construction has no catalogue deps, so the value is inert here.
     manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
-    // The real pooled key-budget derivation over the fixture's stores and ledger, so the sliding
-    // lane's allowance reads the same key check the production factory resolves.
-    resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))!, keySpendLimit: null,
-      keyBudget: await readOpenRouterSharedKeyBudget({
-        listProfiles: async () => [{ id: profile.id, apiKey: "fixture", keyRevision }],
-        readKeyReading: async (row) => {
-          const stored = await stores.quota.getSnapshot(row.id);
-          const snapshot = stored?.snapshot;
-          return stored?.transitionState?.keyRevision === row.keyRevision && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" && snapshot.openRouterKey
-            ? { observedAtMs: Date.parse(snapshot.observedAt), spendLimit: snapshot.openRouterKey.spendLimit } : null;
-        },
-        warmCharges: async (keyRevisions) => meter.warmCharges(keyRevisions),
-      }, { apiKey: "fixture" }) }),
+    // The real pooled key-budget derivation over the fixture's stores and ledger, resolved where
+    // the sliding lane admits an attempt through its own dependency (the supervisor's acceptance
+    // moved it off the scope reads), so the allowance reads the same key check the production
+    // factory resolves.
+    resolveCurrent: async () => ({ profile: (await stores.providers.getById(profile.id))! }),
+    resolveKeyBudget: async (budgetProfile) => readOpenRouterSharedKeyBudget({
+      listProfiles: async () => [{ id: profile.id, apiKey: "fixture", keyRevision }],
+      readKeyReading: async (row) => {
+        const stored = await stores.quota.getSnapshot(row.id);
+        const snapshot = stored?.snapshot;
+        return stored?.transitionState?.keyRevision === row.keyRevision && snapshot?.kind === "windowed" && snapshot.capabilityId === "openrouter" && snapshot.openRouterKey
+          ? { observedAtMs: Date.parse(snapshot.observedAt), spendLimit: snapshot.openRouterKey.spendLimit } : null;
+      },
+      warmCharges: async (keyRevisions, unreflectedSinceMs) => meter.warmCharges(keyRevisions, unreflectedSinceMs),
+    }, { apiKey: budgetProfile.apiKey ?? null }),
     authority: (chat) => snapshotOpenRouterWarmAuthority(stores, chat),
     historyStamp: async (branch) => {
       const rows = await stores.messages.getMessages(branch);

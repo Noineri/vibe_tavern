@@ -43,9 +43,10 @@ export class OpenRouterMetering {
   cacheReceipts(chatId: string) { return this.requests.listByChat(chatId); }
 
   /** Warm rows of the given credential revisions across every chat — the key-pooled view the
-   * automatic warming limits read (owner ruling 2026-12-18). */
-  warmCharges(keyRevisions: readonly string[]): OpenRouterRequest[] {
-    return this.requests.listWarmCharges(keyRevisions);
+   * automatic warming limits read (owner ruling 2026-12-18). With an observation time only the
+   * rows a reading does not yet reflect come back; the query owns the between-readings predicate. */
+  warmCharges(keyRevisions: readonly string[], unreflectedSinceMs?: number): OpenRouterRequest[] {
+    return this.requests.listWarmCharges(keyRevisions, unreflectedSinceMs);
   }
 
   /** One ledger row by id — the actual input tokens of a previous dispatch are read back from it. */

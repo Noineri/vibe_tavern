@@ -104,11 +104,12 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       }) }) : new OpenRouterCacheWarmService({
       // The application's window.
       manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
-      meter, clock, resolveCurrent: async () => ({ profile,
-        // The direct construction mirrors the factory: the key budget carries the limit the
-        // sliding lane reads, with no settled key rows and no reading time (all rows count).
-        keyBudget: keySpendLimit === null ? null : { poolId: "fixture", revisionPools: new Map([[profile.keyRevision ?? "", "fixture"]]),
-          spendLimit: keySpendLimit, observedAtMs: null, settledRows: [] } }),
+      meter, clock, resolveCurrent: async () => ({ profile }),
+      // The direct construction mirrors the factory: the key budget is a dependency of its own,
+      // resolved where the sliding lane admits an attempt; it carries the limit that lane reads,
+      // with no settled key rows and no reading time (all rows count).
+      resolveKeyBudget: async () => keySpendLimit === null ? null : { poolId: "fixture", revisionPools: new Map([[profile.keyRevision ?? "", "fixture"]]),
+        spendLimit: keySpendLimit, observedAtMs: null, settledRows: [] },
       authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId),
       manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id),
         selectedVariant: (id) => stores.messages.getSelectedVariant(id),
@@ -161,7 +162,14 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
     const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests });
     return (await app.request(`/api/chats/${CHAT}/quota`)).json();
   };
-  return { root, stores, profile, meter, service, foreground, lease, clock, registry, agentRegistry, reachFirst, keepVisible, quota, refreshes, sends, makeService,
+  // The readiness read: the same Quota route with the warm service mounted, so the manual action's
+  // scope() runs — the path the supervisor's acceptance findings 1 and 2 measure.
+  const readinessQuota = async () => {
+    const app = createChatQuotaRoutes({ chats: stores.chats, providers: stores.providers, openRouterRequests: requests,
+      warm: service, resolveActive: async () => profile });
+    return app.request(`/api/chats/${CHAT}/quota`);
+  };
+  return { root, stores, profile, meter, service, foreground, lease, clock, registry, agentRegistry, reachFirst, keepVisible, quota, readinessQuota, refreshes, sends, makeService,
     newForeground: () => foreground(() => meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate })({
       ...CACHE, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: `foreground-${clock.now()}`, provider: echo, serviceTier: TIER,
       cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
@@ -272,6 +280,46 @@ test("production constructor dispatches only a proven candidate through the synt
   expect(h.refreshes).toHaveLength(1);
   expect(h.sends).toHaveLength(1);
   expect(h.warmRows()).toHaveLength(1);
+});
+
+// The supervisor's acceptance (2026-12-18 batch report): the shared key budget is resolved only
+// where the automatic lanes admit an attempt — the manual lane has no money gate — so a Quota
+// readiness read, which runs the manual action's scope() on every poll, lists no provider profiles
+// with their key material and reads no warm ledger.
+test("a Quota readiness read lists no profiles and reads no warm ledger", async () => {
+  const h = await setup({ production: true });
+  // The manual action's scope read ran: its lastMessage read is counted below.
+  const lastMessageReads: string[] = [];
+  const realLastMessage = h.stores.messages.getLastMessage.bind(h.stores.messages);
+  h.stores.messages.getLastMessage = async (branchId) => { lastMessageReads.push(branchId); return realLastMessage(branchId); };
+  const listAllReads: string[] = [];
+  const realListAll = h.stores.providers.listAll.bind(h.stores.providers);
+  h.stores.providers.listAll = async () => { listAllReads.push("listAll"); return realListAll(); };
+  const ledgerReads: string[][] = [];
+  const realWarmCharges = h.meter.warmCharges.bind(h.meter);
+  h.meter.warmCharges = (keyRevisions, unreflectedSinceMs) => { ledgerReads.push([...keyRevisions]); return realWarmCharges(keyRevisions, unreflectedSinceMs); };
+  const response = await h.readinessQuota();
+  expect(response.status).toBe(200);
+  expect(lastMessageReads.length).toBeGreaterThanOrEqual(1); // the readiness read ran the scope
+  expect(listAllReads).toEqual([]); // no profile listing with key material
+  expect(ledgerReads).toEqual([]); // no warm ledger read
+});
+
+// The supervisor's acceptance (2026-12-18 batch report): the binding's history stamp reads only the
+// three columns it hashes — a Quota readiness read loads no message records with their content.
+test("a Quota readiness read loads no message content", async () => {
+  const h = await setup({ production: true });
+  await h.stores.messages.addMessage({ chatId: CHAT, branchId: BRANCH, role: "user", authorType: "user", content: "branch body a full read would load" });
+  const fullReads: string[] = [];
+  const realGetMessages = h.stores.messages.getMessages.bind(h.stores.messages);
+  h.stores.messages.getMessages = async (branchId) => { fullReads.push(branchId); return realGetMessages(branchId); };
+  const stampReads: string[] = [];
+  const realStamps = h.stores.messages.getBranchHistoryStamps.bind(h.stores.messages);
+  h.stores.messages.getBranchHistoryStamps = async (branchId) => { stampReads.push(branchId); return realStamps(branchId); };
+  const response = await h.readinessQuota();
+  expect(response.status).toBe(200);
+  expect(stampReads.length).toBeGreaterThanOrEqual(1); // the readiness read ran the scope's stamp read
+  expect(fullReads).toEqual([]); // and loaded no message records with their content
 });
 
 test("unchanged authority admits the proven warm", async () => {

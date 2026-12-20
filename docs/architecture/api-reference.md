@@ -372,7 +372,8 @@ Claim one paid request freshly assembled as a swipe of the active branch's lates
 For this action, `requestId` identifies the target assistant message, not a prior provider request.
 **Response:** HTTP 202 `{ actionId, deadlineMs }` (`chatOpenRouterManualWarmStartSchema`) on claim — `deadlineMs` is the number of milliseconds the server waits before it frees the action by itself, the same constant its manual deadline is armed with, so the client arms its backstop cancel from the wire instead of a copied number; not a provider receipt; malformed requests are rejected and consumed or stale actions cannot be re-submitted.
 
-The server rechecks the exact pin, current prompt authority, tariffs and key allowance before sending; it owns the bounded attempt and settlement independently of the HTTP connection.
+The server rechecks the exact pin (model and saved route against the verified local route catalogue), current prompt authority, and the fresh binding — branch, latest assistant message, its selected variant, and the history stamp — before sending; it owns the bounded attempt and settlement independently of the HTTP connection.
+The manual warm carries no money test: its admission is authority and wire shape alone, and OpenRouter's own error answers insufficient funds.
 No previous provider receipt, auto opt-in, visibility lease or remaining automatic allowance is needed; there is no fallback, automatic retry or persistence of the prepared prompt.
 Read progress and result through chat Quota: local `openrouter.quota.updated` invalidations refresh the projection, and a new connection can read existing state without starting another request.
 The provider receipt contributes to `byPurpose.warm`; this action never replaces `lastReply` or establishes a cache-expiry estimate.

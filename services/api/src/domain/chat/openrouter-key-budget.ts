@@ -21,8 +21,9 @@ export interface OpenRouterKeyReading {
   spendLimit: OpenRouterKeySpendLimit;
 }
 
-/** The freshest reading of the key among the profiles that share it (owner ruling 2026-12-18:
- * the limit is read from the freshest reading of that key among the profiles that share it). */
+/** The freshest reading of the key among the profiles that share it — the supervisor's acceptance
+ * reading (2026-12-18 batch report); the owner's ruling covers the shared budget itself (one
+ * credential, one budget between two readings). */
 export function freshestOpenRouterKeyReading(readings: readonly OpenRouterKeyReading[]): OpenRouterKeyReading | null {
   let freshest: OpenRouterKeyReading | null = null;
   for (const reading of readings) {
@@ -31,9 +32,9 @@ export function freshestOpenRouterKeyReading(readings: readonly OpenRouterKeyRea
   return freshest;
 }
 
-/** The key-level budget one admission reads, resolved once per scope read. The settled spend is
- * derived at admission time (the allowance builder), so in-flight rows — represented by their
- * outstanding reservations — can be excluded from it. */
+/** The key-level budget one admission reads, resolved only where the automatic lanes admit an
+ * attempt. The settled spend is derived at admission time (the allowance builder), so in-flight
+ * rows — represented by their outstanding reservations — can be excluded from it. */
 export interface OpenRouterKeyBudget {
   /** Hash-pooled identity of the shared credential material. */
   poolId: string;
@@ -43,30 +44,22 @@ export interface OpenRouterKeyBudget {
   spendLimit: OpenRouterKeySpendLimit | null;
   /** That reading's observation time in epoch ms; null with no reading at all. */
   observedAtMs: number | null;
-  /** The warm rows of the key's revisions, across every chat and profile sharing it — settled and
-   * in-flight alike; the admission derives the settled sum, excluding in-flight rows. */
-  settledRows: readonly Pick<OpenRouterRequest, "requestId" | "keyRevision" | "cost" | "firstResponseAt">[];
+  /** The warm rows of the key's revisions, across every chat and profile sharing it, that the
+   * reading does not yet reflect — settled after its observation time, or without a settlement
+   * time; none at all without a reading. The admission derives the settled sum, excluding
+   * in-flight rows by their outstanding reservations. */
+  settledRows: readonly Pick<OpenRouterRequest, "requestId" | "keyRevision" | "cost">[];
 }
 
-/** The ledger row's own settlement time is the clock for the between-readings window: the moment
- * the provider's answer with its cost arrived. A row without one (an error answer that still
- * carried a cost) has no provable settlement time — it counts against every reading, because
- * undercounting risks the owner's money while overcounting costs one deferred automatic warm. */
-function settledAtMs(row: Pick<OpenRouterRequest, "firstResponseAt">): number | null {
-  return typeof row.firstResponseAt === "number" && Number.isSafeInteger(row.firstResponseAt) ? row.firstResponseAt : null;
-}
-
-/** The settled warm charges of the key pool that the reading does not yet reflect, summed. A
- * counted charge with no cost makes the sum unknown (null). A charge settled after the reading
- * counts; a reading observed after a charge settled already reflects it, so it does not. */
-export function openRouterKeySettledSpendUsd(rows: readonly Pick<OpenRouterRequest, "keyRevision" | "cost" | "firstResponseAt">[],
-  poolOfRevision: (keyRevision: string) => string | null, poolId: string, observedAtMs: number | null): string | null {
+/** The settled warm charges of the key pool that the reading does not yet reflect, summed. The
+ * ledger query returns exactly the unreflected rows — settled after the reading's observation
+ * time, or without a settlement time — and reads nothing when there is no reading at all. A
+ * counted charge with no cost makes the sum unknown (null). */
+export function openRouterKeySettledSpendUsd(rows: readonly Pick<OpenRouterRequest, "keyRevision" | "cost">[],
+  poolOfRevision: (keyRevision: string) => string | null, poolId: string): string | null {
   let sum: string | null = "0";
   for (const row of rows) {
     if (poolOfRevision(row.keyRevision) !== poolId) continue;
-    const settledAt = settledAtMs(row);
-    // A charge whose settlement cannot be dated may still be unreflected: count it.
-    if (observedAtMs !== null && settledAt !== null && settledAt <= observedAtMs) continue;
     if (row.cost === null) return null;
     sum = sumOpenRouterMoney([sum, row.cost]);
   }
@@ -84,12 +77,14 @@ export function openRouterKeyReservationsUsd(flights: readonly { keyRevision: st
 }
 
 /** The store-reading derivation behind one key budget: every profile sharing the admission's key
- * material contributes its revision-gated reading; the warm charges of all their revisions are
- * read once. Null when the profile carries no key material at all. */
+ * material contributes its revision-gated reading, and the warm charges their revisions settled
+ * after that reading — or without a settlement time — are read once. With no reading at all
+ * nothing is read and the budget carries no rows. Null when the profile carries no key material
+ * at all. */
 export async function readOpenRouterSharedKeyBudget(deps: {
   listProfiles(): Promise<readonly { id: string; apiKey: string | null; keyRevision: string }[]>;
   readKeyReading(profile: { id: string; keyRevision: string }): Promise<OpenRouterKeyReading | null>;
-  warmCharges(keyRevisions: readonly string[]): Promise<readonly Pick<OpenRouterRequest, "requestId" | "keyRevision" | "cost" | "firstResponseAt">[]>;
+  warmCharges(keyRevisions: readonly string[], unreflectedSinceMs: number): Promise<readonly Pick<OpenRouterRequest, "requestId" | "keyRevision" | "cost">[]>;
 }, profile: { apiKey: string | null }): Promise<OpenRouterKeyBudget | null> {
   if (profile.apiKey === null || profile.apiKey === "") return null;
   const poolId = openRouterKeyPoolId(profile.apiKey);
@@ -99,13 +94,13 @@ export async function readOpenRouterSharedKeyBudget(deps: {
   const readings = (await Promise.all(siblings.map((row) => deps.readKeyReading(row))))
     .filter((reading): reading is OpenRouterKeyReading => reading !== null);
   const reading = freshestOpenRouterKeyReading(readings);
-  const observedAtMs = reading?.observedAtMs ?? null;
-  const settledRows = await deps.warmCharges([...revisionPools.keys()]);
+  if (!reading) return { poolId, revisionPools, spendLimit: null, observedAtMs: null, settledRows: [] };
+  const settledRows = await deps.warmCharges([...revisionPools.keys()], reading.observedAtMs);
   return {
     poolId,
     revisionPools,
-    spendLimit: reading?.spendLimit ?? null,
-    observedAtMs,
+    spendLimit: reading.spendLimit,
+    observedAtMs: reading.observedAtMs,
     settledRows,
   };
 }

@@ -21,43 +21,49 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
     meter, clock: options.clock, authority: (chatId) => snapshotOpenRouterWarmAuthority(stores, chatId),
     // The automatic lanes' staleness half (owner ruling 2026-12-18): the same branchHistoryStamp
     // derivation the manual binding reads, over all rows and over a sliding capture's covered
-    // prefix, from one store read per capture.
+    // prefix, from one store read per capture — the light stamp read (exactly the three hashed
+    // columns, no message content; the supervisor's acceptance, 2026-12-18 batch report).
     historyStamp: async (branchId) => {
-      const rows = await stores.messages.getMessages(branchId);
+      const rows = await stores.messages.getBranchHistoryStamps(branchId);
       if (!rows.length) return undefined;
       return { allRows: branchHistoryStamp(rows), prefixRows: branchHistoryStamp(rows.slice(0, -1)), prefixRowsCount: rows.length - 1 };
     },
-    historyStampThrough: async (branchId, rows) => branchHistoryStamp((await stores.messages.getMessages(branchId)).slice(0, Math.max(0, rows))),
+    historyStampThrough: async (branchId, rows) => branchHistoryStamp((await stores.messages.getBranchHistoryStamps(branchId)).slice(0, Math.max(0, rows))),
     manualCatalogueValidMs: options.manualCatalogueValidMs,
     manualCatalogue: (model, transport, signal, now) => resolveManualWarmCatalogue(
       { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),
     manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
       selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId),
       branchHasAttachments: (branchId) => stores.messages.branchHasAttachments(branchId),
-      historyStamp: (branchId) => stores.messages.getMessages(branchId).then(branchHistoryStamp), notify: (chatId) => {
+      historyStamp: (branchId) => stores.messages.getBranchHistoryStamps(branchId).then(branchHistoryStamp), notify: (chatId) => {
         void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
           if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
         }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));
       } } : undefined,
     resolveFetch: options.resolveFetch ?? resolveProviderFetchForProfile,
     refresh: (model, transport, signal) => refreshOpenRouterEndpoints(endpoints, model, transport, signal),
+    // The cheap scope read every lane and every Quota readiness read runs: the chat/profile check
+    // alone. The shared key budget never rides it — the manual lane has no money gate, and the
+    // automatic lanes resolve the budget only where they admit an attempt, through the
+    // resolveKeyBudget dependency below.
     async resolveCurrent({ chatId, branchId }) {
       const [chat, profile] = await Promise.all([stores.chats.getById(chatId), resolveActive()]);
       if (!chat || chat.mode !== "rp" || chat.activeBranchId !== branchId || !profile) return null;
-      // The shared key budget (owner ruling 2026-12-18): one credential, one budget — the freshest
-      // reading among the profiles sharing the key material, and the key's own settled warm spend
-      // since that reading.
-      const keyBudget = await readOpenRouterSharedKeyBudget({
-        listProfiles: async () => (await stores.providers.listAll()).map((row) => ({ id: row.id, apiKey: row.apiKey ?? null, keyRevision: row.keyRevision ?? "rev_legacy" })),
-        readKeyReading: async (row) => {
-          const rowStored = await stores.quota.getSnapshot(row.id);
-          const rowSnapshot = rowStored?.snapshot;
-          return rowStored?.transitionState?.keyRevision === row.keyRevision && rowSnapshot?.kind === "windowed" && rowSnapshot.capabilityId === "openrouter" && rowSnapshot.openRouterKey
-            ? { observedAtMs: Date.parse(rowSnapshot.observedAt), spendLimit: rowSnapshot.openRouterKey.spendLimit } satisfies OpenRouterKeyReading : null;
-        },
-        warmCharges: async (keyRevisions) => meter.warmCharges(keyRevisions),
-      }, { apiKey: profile.apiKey ?? null });
-      return { profile, keyBudget };
+      return { profile };
     },
+    // The shared key budget (owner ruling 2026-12-18): one credential, one budget. The limit rides
+    // the freshest reading among the profiles sharing the key material (the supervisor's
+    // acceptance reading, 2026-12-18 batch report), and the key's own settled warm spend since
+    // that reading; with no reading at all nothing is read.
+    resolveKeyBudget: (profile) => readOpenRouterSharedKeyBudget({
+      listProfiles: async () => (await stores.providers.listAll()).map((row) => ({ id: row.id, apiKey: row.apiKey ?? null, keyRevision: row.keyRevision ?? "rev_legacy" })),
+      readKeyReading: async (row) => {
+        const rowStored = await stores.quota.getSnapshot(row.id);
+        const rowSnapshot = rowStored?.snapshot;
+        return rowStored?.transitionState?.keyRevision === row.keyRevision && rowSnapshot?.kind === "windowed" && rowSnapshot.capabilityId === "openrouter" && rowSnapshot.openRouterKey
+          ? { observedAtMs: Date.parse(rowSnapshot.observedAt), spendLimit: rowSnapshot.openRouterKey.spendLimit } satisfies OpenRouterKeyReading : null;
+      },
+      warmCharges: async (keyRevisions, unreflectedSinceMs) => meter.warmCharges(keyRevisions, unreflectedSinceMs),
+    }, { apiKey: profile.apiKey ?? null }),
   });
 }

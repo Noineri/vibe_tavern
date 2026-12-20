@@ -9,17 +9,17 @@ import { useSnapshotStore } from "../../stores/snapshot-store.js";
 import { isOfficialOpenRouterChatRoute } from "../modals/provider-profile-to-form.js";
 
 const pendingPosts = new Set<string>();
-/** One stop per action id in flight at a time (owner ruling 2026-12-18). */
+/** One stop per action id in flight at a time (the supervisor's acceptance reading, 2026-12-18). */
 const pendingStops = new Set<string>();
 
-/** The manual warm's fallback refresh cadence (owner ruling 2026-12-18): while the block waits it
- *  re-reads the free local quota route every 10 s, so a lost completion event recovers by itself
- *  and closing and reopening the panel is never required. */
+/** The manual warm's fallback refresh cadence (the supervisor's acceptance reading, 2026-12-18):
+ *  while the block waits it re-reads the free local quota route every 10 s, so a lost completion
+ *  event recovers by itself and closing and reopening the panel is never required. */
 export const WARM_FALLBACK_REFRESH_MS = 10_000;
 
 /** One button shape for the block's own actions — the Warm-now click and the waiting line's cancel
- *  carry the same classes (owner ruling 2026-12-18). The Warm-now button appends its disabled
- *  extensions; the cancel never disables through them. */
+ *  carry the same classes (the supervisor's acceptance reading, 2026-12-18). The Warm-now button
+ *  appends its disabled extensions; the cancel never disables through them. */
 const warmButtonCls = "flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-s3 px-2.5 font-ui text-[calc(var(--ui-fs)-3px)] text-t2 transition-all hover:bg-s2 hover:text-t1";
 
 function matchesScope(scope: ChatQuotaScope, intent: ChatOpenRouterManualWarmIntent): boolean {
@@ -44,16 +44,17 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
   const hintId = useId();
   const [local, setLocal] = useState<{ actionId: string; status: "pending" | "error"; deadlineMs?: number }>();
   // A stop that never reached an answer: the waiting line stays and the failure line reports until
-  // a stop succeeds or the projection rotates past the action id (owner ruling 2026-12-18).
+  // a stop succeeds or the projection rotates past the action id (the supervisor's acceptance
+  // reading, 2026-12-18).
   const [stopFailedFor, setStopFailedFor] = useState<string>();
   const current = state && (state.status === "busy" || matchesScope(scope, state.intent)) ? state : undefined;
   const intent = current && "intent" in current ? current.intent : undefined;
   const actionId = intent?.actionId;
   const pending = current?.status === "pending" || (current?.status === "ready" && local?.actionId === actionId && local?.status === "pending");
   const failed = (local?.actionId === actionId && local?.status === "error") || (pending && stopFailedFor === actionId);
-  // The client's deadline backstop (owner ruling 2026-12-18): only an acknowledged start carries
-  // the number, so only this panel's own request arms the timer — without an acknowledgement the
-  // fallback refresh recovers the state instead.
+  // The client's deadline backstop (the supervisor's acceptance reading, 2026-12-18): only an
+  // acknowledged start carries the number, so only this panel's own request arms the timer —
+  // without an acknowledgement the fallback refresh recovers the state instead.
   const deadlineMs = pending && local !== undefined && local.actionId === actionId ? local.deadlineMs : undefined;
   // The timer reads the state as it is when it fires, not the arming render's closures.
   const intentRef = useRef(intent);
@@ -77,7 +78,8 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
       return;
     }
     // 202 and 409 alike end the waiting state here — a 409 only means the server already ended
-    // the request — and the free re-read brings the outcome (owner ruling 2026-12-18).
+    // the request — and the free re-read brings the outcome (the supervisor's acceptance reading,
+    // 2026-12-18).
     setLocal(undefined);
     setStopFailedFor(undefined);
     void chatQuotaModel.invalidate(scope.chatId);
@@ -101,19 +103,19 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
     }
   };
 
-  // The fallback refresh (owner ruling 2026-12-18): every WARM_FALLBACK_REFRESH_MS while the block
-  // waits, gone when it stops waiting or the host unmounts. Keyed on the chat id, so unrelated
-  // projections never restart the interval.
+  // The fallback refresh (the supervisor's acceptance reading, 2026-12-18): every
+  // WARM_FALLBACK_REFRESH_MS while the block waits, gone when it stops waiting or the host
+  // unmounts. Keyed on the chat id, so unrelated projections never restart the interval.
   useEffect(() => {
     if (!pending) return;
     const timer = setInterval(() => void chatQuotaModel.invalidate(scope.chatId), WARM_FALLBACK_REFRESH_MS);
     return () => clearInterval(timer);
   }, [pending, scope.chatId]);
 
-  // The client's deadline backstop (owner ruling 2026-12-18): one timer for the acknowledged
-  // start's number; when it fires and the block still waits, the client cancels that intent itself
-  // and re-reads — a 409 then only means the server already ended it. Keyed on the action id and
-  // the number, so unrelated projections never re-arm it midway.
+  // The client's deadline backstop (the supervisor's acceptance reading, 2026-12-18): one timer
+  // for the acknowledged start's number; when it fires and the block still waits, the client
+  // cancels that intent itself and re-reads — a 409 then only means the server already ended it.
+  // Keyed on the action id and the number, so unrelated projections never re-arm it midway.
   useEffect(() => {
     if (!pending || deadlineMs === undefined || actionId === undefined) return;
     const timer = setTimeout(() => {

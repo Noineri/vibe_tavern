@@ -29,7 +29,7 @@ export function buildOpenRouterWarmAllowance(input: {
     outstandingReservationsUsd: key === null || poolOfRevision === undefined ? profileReservationsUsd(flights, foreground)
       : openRouterKeyReservationsUsd(flights, poolOfRevision, key.poolId),
     settledKeySpendUsd: key === null || poolOfRevision === undefined ? null
-      : openRouterKeySettledSpendUsd(key.settledRows.filter((row) => !inFlightRequestIds.has(row.requestId)), poolOfRevision, key.poolId, key.observedAtMs),
+      : openRouterKeySettledSpendUsd(key.settledRows.filter((row) => !inFlightRequestIds.has(row.requestId)), poolOfRevision, key.poolId),
     keySpendLimit: key?.spendLimit ?? null };
 }
 

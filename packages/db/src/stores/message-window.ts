@@ -66,6 +66,17 @@ export function readMessageRows(db: AppDb, branchId: string, range?: { from: num
     .orderBy(asc(messages.position)).all().map(mapMessageRow);
 }
 
+/** The branch's history-stamp rows: exactly the three columns the warm binding's stamp hashes
+ *  (branchHistoryStamp — the id, position and update time of every message row; owner ruling
+ *  2026-12-18) and nothing else — no content, no variants. The supervisor's acceptance (2026-12-18
+ *  batch report) put the manual binding's and the automatic lanes' capture-time stamps on this
+ *  read, so a readiness read never loads message bodies. Ordered by position, as the full row read
+ *  it replaces was. */
+export function readBranchHistoryStamps(db: AppDb, branchId: string): Array<Pick<Message, "id" | "position" | "updatedAt">> {
+  return db.select({ id: messages.id, position: messages.position, updatedAt: messages.updatedAt })
+    .from(messages).where(eq(messages.branchId, branchId)).orderBy(asc(messages.position)).all();
+}
+
 /** Range bodies plus the whole-branch clock and idle anchor, without reading
  * excluded text. Positions in this store are zero-based and inclusive. */
 export function readSummaryHistory(db: AppDb, branchId: string, from: number, to: number) {
