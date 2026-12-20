@@ -929,3 +929,32 @@ Nothing else moves, and the choice is offered only while the live database file 
 **Evidence:** the access table named above, the pending-restore suite `services/api/test/pending-restore.test.ts`, the start-anyway suite `services/api/test/recovery-start-anyway.test.ts`, the staging, hold and prior-install tests beside them, and the plan repo's `DATA_BACKUP_RESTORE_PLAN.md` execution log with the live probes on disposable installs.
 
 **Revisit trigger:** a backup route that must answer differently per device; a second path that writes the pending marker; a sweep that may remove a prior install by itself.
+
+## AD-035: The Learned Cache Window Stops at the First Unsupported Band
+
+**Context:** The implicit-cache report's step 4 (`IMPLICIT_CACHE_HIT_WINDOW_REPORT.md`) estimates, per pool, how long after a hit comparable prompts still get cache hits, from per-band pair observations (`services/api/src/domain/chat/openrouter-cache-window-estimator.ts`). The display of step 5 counts the window down from the branch's latest hit's completion, so the window must be a delay the pool has actually measured — a wrong estimate costs the user a full-price miss on a request she expected to be cheap. The report's own agent note records why this matters: a lifetime estimate built only on long gaps was rejected because a lower bound measured at fifteen minutes is not a lifetime.
+
+**Options considered:**
+
+| Approach | Description | Problem |
+|----------|-------------|---------|
+| Best contiguous run of supported bands, wherever it starts | A pool strong only at 5–30 minute gaps would promise a 30-minute window | The pool never measured the first minutes after a hit — exactly the interval the countdown covers first; the promise would rest on gaps the traffic rarely produces |
+| One flat hit rate over all bands | Simple, one number | Mixes timescales: a 100% rate under a minute would carry a 20% rate at two hours; the report forbids averaging bands |
+| **Unbroken run from the first band; the first unsupported band ends it** | Bands pool in rising order; a band counts only when its own sample reaches the minimum and the pooled Wilson lower bound up to it clears the floor | Conservative by construction — the window can only grow where every earlier delay is proven too |
+
+**Decision:** The window is the end of the last supported band in an unbroken run starting at the first (under-1m) band; the first unsupported band ends the run and later bands are not looked at, however strong they are (the agent's reading of the report's step-4 rules, named so the supervisor can overrule it). Three corollaries ride along:
+
+- The open-ended top band (over-3h) never extends a window: a countdown needs a finite end, and nothing observed says where that band stops. Its observations count toward the pool's totals but the window ends at the last finite edge (180 minutes).
+- A pool with observations but no supported band reports `collecting`, with the pool's whole in-horizon count — including late bands the walk never reached, because that count is what the tooltip shows as "learning … so far".
+- The estimator re-applies the learner's ageing horizon at read time (`now − horizon`): the store prunes a pool only when the pool is written, so an idle pool still holds rows the write-side policy already calls expired; filtering here keeps what the estimator counts identical to what the learner retains.
+
+**Rationale:**
+- The countdown runs from the last hit's completion through the delays the pool actually observed in sequence; skipping an early band would lend the cache time nobody measured.
+- The minimum and the Wilson floor are checked per band (own sample) and on the pooled rate (running total) respectively, so one lucky band cannot carry a window and one bad band ends it — the pinned tests name the removal each assertion would fail.
+- The seeded validation (`scripts/validate-cache-window-estimator.ts`) judged this walk conservative on held-out halves and chose the shipped z (one-sided 95%, 1.645) over the two-sided starting figure; the runs are named in the constants' comments of the estimator module.
+
+**Trade-off:** Pools whose traffic rarely lands inside a minute stay `collecting` — silent even with hundreds of late-band observations. That is the honest state: the pool has no measured answer for the first minute, and the display says so instead of extrapolating.
+
+**Evidence:** `services/api/test/openrouter-cache-window-estimator.test.ts` (each rule pinned with the removal that would fail it), `scripts/validate-cache-window-estimator.ts` and its test (the held-out validation), `services/api/test/openrouter-cache-observation-learner.test.ts` (the bands and the pool key the walk reads).
+
+**Revisit trigger:** real observations gathered (re-threshold via the validation command's database path); the learner's band edges changed; step 5's display needing a window shape the walk cannot express.

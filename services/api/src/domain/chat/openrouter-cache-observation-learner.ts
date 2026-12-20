@@ -48,7 +48,10 @@ export const OPENROUTER_CACHE_POOL_MAX_ROWS = 200;
  * written. */
 export const OPENROUTER_CACHE_HORIZON_DAYS = 14;
 
-const HORIZON_MS = OPENROUTER_CACHE_HORIZON_DAYS * 86_400_000;
+/** The horizon in milliseconds — the same figure the write-side pruning and the step-4
+ * estimator's read (openrouter-cache-window-estimator.ts) apply, so what the learner counts
+ * as current is what the estimator counts as current. */
+export const OPENROUTER_CACHE_HORIZON_MS = OPENROUTER_CACHE_HORIZON_DAYS * 86_400_000;
 
 /** The band a gap lands in: the last band whose lower edge (in minutes) the gap reaches. */
 export function openRouterElapsedTimeBand(gapMs: number): string {
@@ -145,7 +148,7 @@ export class OpenRouterCacheObservationLearner {
       observedAt: next.sentAt,
     };
     this.store.recordPairObservation(row);
-    this.store.prunePoolObservations(row.poolKey, { nowMs: this.now(), horizonMs: HORIZON_MS, maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS });
+    this.store.prunePoolObservations(row.poolKey, { nowMs: this.now(), horizonMs: OPENROUTER_CACHE_HORIZON_MS, maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS });
     this.recordLatest(next);
   }
 
