@@ -598,6 +598,7 @@ export const NON_ENTITY_ID_COLUMNS: readonly NonEntityIdColumn[] = [
 	{ table: "openrouter_cache_pair_observations", column: "request_id", reason: "the pair id — the later request's dispatch identity" },
 	{ table: "openrouter_cache_pair_observations", column: "pool_key", reason: "the pool's own derived key (model+route+tier+kind+bands) — never a reference" },
 	{ table: "openrouter_cache_latest_observations", column: "request_id", reason: "the observation's dispatch identity" },
+	{ table: "openrouter_cache_latest_observations", column: "last_pair_pool_key", reason: "the branch's carried last-pair pool key (model+route+tier+kind+bands) — never a reference" },
 	{ table: "builtin_experience_dismissals", column: "builtin_id", reason: "built-in experience catalog id (code-defined, no table)" },
 	{ table: "copilot_profiles", column: "source_builtin_id", reason: "built-in seed provenance (code-defined)" },
 	{ table: "dice_rolls", column: "request_id", reason: "snapshot column — deliberately self-contained" },
