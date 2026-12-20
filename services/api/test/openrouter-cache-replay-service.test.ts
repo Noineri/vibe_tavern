@@ -181,7 +181,10 @@ async function setup(route: typeof routes[number] | typeof neon = routes[0], opt
   }
   let onWarm = (): Response | Promise<Response> => reply(`warm-${warms.length}`);
   let foregroundCount = 0;
-  let onForeground = (): Response => reply(`foreground-${++foregroundCount}`, 0, "0.01");
+  // Fix step 6 (owner ruling 2026-12-20): a Gemini 4 series starts only from the reply's reported
+  // hit, so the default foreground receipt reports one (cached_tokens 4500); the tests that pin the
+  // miss override onForeground with a zero-cached reply.
+  let onForeground = (): Response => reply(`foreground-${++foregroundCount}`, 4500, "0.01");
   let completionsPosts = 0;
   // Every keyless catalogue lookup through the transport, with its clock offset and Authorization header.
   const lookups: { at: number; authorization: string | null }[] = [];
@@ -428,9 +431,40 @@ test("fresh actions reject stale swipes, edits and duplicate claims without losi
   } finally { h.service.dispose(); }
 });
 
-test.each(routes)("runs and settles one replay on $tag without inventing expiry", async (route) => {
+// Fix step 6 (owner ruling 2026-12-20): a reported hit starts the Gemini 4 series — the automatic
+// read leaves at the replay delay, and its own hit schedules the next one. The foreground receipt is
+// the fixture's default hit; the wire stays the pinned route's one-token replay, byte-equal to the
+// prepared body. (Replaces the gemini rows of the old "runs and settles one replay without inventing
+// expiry" pin, whose first read ran without a prior hit.)
+test.each([routes[0], routes[1]])("a reported hit starts the Gemini 4 series on $tag at the replay delay and its own hit schedules the next", async (route) => {
   const h = await setup(route);
   try {
+    h.lease(); h.lease("second");
+    await h.send(10_000);
+    await drain();
+    h.lease();
+    await h.visibleThrough(10_000, 279_999);
+    expect(h.warms).toHaveLength(0);
+    await h.clock.jump(280_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.warms[0]?.body).toEqual({ model: route.model, provider: { only: [route.tag], allow_fallbacks: false }, service_tier: route.tier, stream: false, max_tokens: 1, messages, reasoning });
+    expect(h.warms[0]?.bytes.endsWith(`,"messages":${JSON.stringify(messages)}}`)).toBe(true);
+    expect(h.rows()).toEqual([expect.objectContaining({ branchId, generationId: "warm-1", cost: "0.0009", cacheReadTokens: 4500, cacheEventAt: null })]);
+    await h.visibleThrough(280_000, 549_999);
+    expect(h.warms).toHaveLength(1);
+    await h.clock.jump(550_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([280_000, 550_000]);
+  } finally { h.service.dispose(); }
+});
+
+// The non-Gemini replay route keeps its old boundary (the hit rule scopes to Gemini 4): a first
+// replay does not require a prior hit, and no expiry is invented from the settled receipt. The
+// foreground receipt is pinned to the miss the fixture used to default to.
+test("runs and settles one replay on the OpenAI route without a prior hit, without inventing expiry", async () => {
+  const route = routes[2];
+  const h = await setup(route);
+  try {
+    h.onForeground(() => h.reply("foreground-miss", 0, "0.01"));
     h.lease(); h.lease("second");
     h.onWarm(() => h.reply("miss", 0));
     await h.send(10_000);
@@ -447,6 +481,78 @@ test.each(routes)("runs and settles one replay on $tag without inventing expiry"
     expect(quota).toMatchObject({ lastReply: { costUsd: "0.01" } });
     await h.visibleThrough(280_000, 600_000);
     expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// Fix step 6 (owner ruling 2026-12-20), rewritten from the pre-change characterization ("today a
+// Gemini 4 reply that misses is still followed by one automatic read at the replay delay"): a reply
+// that misses starts no series and no request leaves, and a later generation whose receipt reports a
+// hit starts the series at the replay delay.
+test.each([routes[0], routes[1]])("a Gemini 4 reply that misses starts no series on $tag; a later generation's hit starts one", async (route) => {
+  const h = await setup(route);
+  try {
+    h.onForeground(() => h.reply("foreground-miss", 0, "0.01"));
+    h.lease(); h.lease("second");
+    await h.send(10_000);
+    await drain();
+    h.lease();
+    h.onWarm(() => { throw new Error("no warm may leave without a reported hit"); });
+    await h.visibleThrough(10_000, 600_000);
+    expect(h.warms).toHaveLength(0);
+    expect(h.rows()).toHaveLength(0);
+    h.onForeground(() => h.reply("foreground-hit", 4500, "0.01"));
+    h.lease();
+    await h.send(620_000);
+    await drain();
+    h.lease();
+    h.onWarm(() => h.reply("after-hit"));
+    await h.visibleThrough(620_000, 889_999);
+    expect(h.warms).toHaveLength(0);
+    await h.clock.jump(890_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([890_000]);
+    expect(h.rows()[0]).toMatchObject({ generationId: "after-hit", cost: "0.0009", cacheReadTokens: 4500 });
+  } finally { h.service.dispose(); }
+});
+
+// A receipt without a cached-token count is not a hit (fix step 6): usage that omits cached_tokens
+// settles the foreground row with no count, and the series starts nothing.
+test("a Gemini 4 receipt without a cached-token count is not a hit and starts no series", async () => {
+  const h = await setup(routes[0]);
+  try {
+    h.onForeground(() => Response.json({ id: "fg-no-count", provider: routes[0].provider, service_tier: routes[0].tier,
+      choices: [{ finish_reason: "length", message: { role: "assistant", content: "Reply" } }],
+      usage: { prompt_tokens: 5000, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 5 }, cost: "0.01" } }));
+    h.lease(); h.lease("second");
+    await h.send(10_000);
+    await drain();
+    h.lease();
+    h.onWarm(() => { throw new Error("no warm may leave without a reported hit"); });
+    await h.visibleThrough(10_000, 600_000);
+    expect(h.warms).toHaveLength(0);
+    const foregroundRow = new OpenRouterRequestStore(h.stores.db).listByChat(chatId).find((row) => row.purpose === "chat");
+    expect(foregroundRow).toMatchObject({ generationId: "fg-no-count", cost: "0.01", cacheReadTokens: null });
+  } finally { h.service.dispose(); }
+});
+
+// A new generation still ends the running series at its start (fix step 6 keeps the rule, Gemini 4
+// as on any route): the old episode's pending alarm never fires, and the replacing generation's own
+// miss starts nothing.
+test("a new generation still ends a running Gemini 4 series at its start", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    await h.send(10_000); // the hit receipt arms the series, due at 70_000
+    await drain();
+    h.lease();
+    h.onWarm(() => { throw new Error("the old series' alarm must not fire past the new generation's start"); });
+    h.onForeground(() => h.reply("foreground-miss-2", 0, "0.01"));
+    await h.send(40_000); // starts while series 1 runs: it ends here; its own receipt misses
+    await drain();
+    h.lease();
+    await h.visibleThrough(40_000, 600_000);
+    expect(h.warms).toHaveLength(0);
+    expect(h.rows()).toHaveLength(0);
   } finally { h.service.dispose(); }
 });
 

@@ -1,5 +1,5 @@
 import type { OpenRouterRequest } from "@vibe-tavern/db";
-import { isImplicitOnlyGemini } from "../providers/openrouter-cache-policy.js";
+import { isImplicitOnlyGemini } from "@vibe-tavern/domain";
 
 export type OpenRouterCacheFact = Pick<OpenRouterRequest, "requestId" | "sentAt" | "branchId" | "providerProfileId" | "keyRevision" | "cacheModel" | "cachePolicy" | "cacheRequestTtl" | "cachePrefixIdentity" | "cacheRouteTag" | "cacheReadTokens" | "cacheWriteTokens" | "cacheEventAt">;
 

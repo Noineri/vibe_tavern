@@ -1,7 +1,7 @@
 import type { OpenRouterRequest } from "@vibe-tavern/db";
 import type { ChatOpenRouterManualWarmProviderError, ChatOpenRouterWarmingLease } from "@vibe-tavern/api-contracts";
 import {
-  COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isOpenRouterMoney, isPositiveOpenRouterDecimal, isRecord, log,
+  COAUTHOR_TRANSPORT, GENERATION_MODE, PROVIDER_AUTH_KIND, compareOpenRouterMoney, isImplicitOnlyGemini, isOpenRouterMoney, isPositiveOpenRouterDecimal, isRecord, log,
   resolveOpenRouterWarmingLimits, resolveProviderAuthorization, sumOpenRouterMoney, type AgentRunOwner, type StoredProviderProfileWithAuthorization,
 } from "@vibe-tavern/domain";
 import { observeOpenRouterResponse } from "../../infrastructure/ai/openrouter-observation.js";
@@ -358,6 +358,14 @@ export class OpenRouterCacheWarmService {
     const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === capture.requestId);
     const { candidate } = capture;
     if (!matchingReplayForeground(candidate, row) || (this.deps.authority && !capture.authority)) return;
+    // Owner, 2026-12-20 (implicit cache report, fix step 6): on an implicit-only Gemini route a
+    // warming series starts only from a reported hit — an unread cache write there lives only
+    // minutes, so the first automatic read after an ordinary reply would be a full-price miss, and
+    // the owner chose zero establishing reads. A receipt without the count is not a hit; no episode
+    // means no request. A miss, an unusable receipt, a limit or the end of the visible chat still
+    // stops a running series below, with no retry; attemptReplay, the limits, the staleness checks
+    // and the lease are unchanged.
+    if (isImplicitOnlyGemini(candidate.model) && !((row.cacheReadTokens ?? 0) > 0)) return;
     const episode: ReplayEpisode = { lane: "replay", chatId, branchId: row.branchId, capture, foreground: row, foregroundCompletedAt: this.clock.now(),
       nextAt: 0, settled: "0", attempts: 0, attempted: false, leaseBound: true, controller: new AbortController() };
     if (this.leaseDeadline(episode) <= this.clock.now()) return;

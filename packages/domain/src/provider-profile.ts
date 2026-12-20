@@ -61,6 +61,13 @@ export const OPENROUTER_CACHE_TTL = {
 
 export type OpenRouterCacheTtl = typeof OPENROUTER_CACHE_TTL[keyof typeof OPENROUTER_CACHE_TTL];
 
+/** Google's Gemini 4 cache is implicit only, including when a route quotes cache writes.
+ *  One predicate for the server and the settings pane: the cache policy (services/api) and the
+ *  warming surfaces read this module, never a local copy of the model-family match. */
+export function isImplicitOnlyGemini(model: string): boolean {
+  return /^google\/gemini-4(?:[.:-]|$)/.test(model);
+}
+
 // Older saved preferences omit the count; their effective limit is the default.
 export const OPENROUTER_WARMING_DEFAULT_ATTEMPTS = 3;
 export const OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS = 270;

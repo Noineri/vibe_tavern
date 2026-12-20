@@ -67,8 +67,10 @@ The time window starts when the ordinary reply finishes; a warm request never re
 When Vibe Tavern can verify a cache entry whose expiry slides, warming can try to renew it shortly before the estimated deadline.
 On compatible pinned routes without a reliable sliding deadline, Vibe Tavern can replay the same prepared text request on the exact route with `max_tokens: 1`.
 The editable **Replay delay** defaults to **4 minutes 30 seconds** after the ordinary reply finishes, then starts again only after a compatible settled cache hit.
-The delay is not a cache lifetime: a first replay does not require a prior hit, and a new hit does not create a countdown on a route with unknown expiry.
+The delay is not a cache lifetime: a first replay does not require a prior hit on routes other than Gemini 4, and a new hit does not create a countdown on a route with unknown expiry.
 A miss, an unusable or missing receipt, a limit, or the end of the eligible visible chat stops the series; there is no automatic retry after a warm failure.
+Gemini 4 caches implicitly only, and an unread cache write there lives only minutes: a Gemini 4 warming series starts only when the ordinary reply's own receipt reports a cache hit.
+A Gemini 4 reply that misses starts nothing, and no request leaves until something reports a hit; establishing the cache is the user's with **Warm now**.
 Both kinds of warming can cost money without producing another chat message or changing the last reply in Quota.
 Neither a hit nor a saving is guaranteed.
 For BYOK, catalogue rates are an approximation used for the warming cost arithmetic.
