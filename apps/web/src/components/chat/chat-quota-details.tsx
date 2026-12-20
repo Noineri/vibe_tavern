@@ -6,7 +6,7 @@ import { isOfficialOpenRouterChatRoute } from "../modals/provider-profile-to-for
 import { ChatQuotaWarmNow } from "./chat-quota-warm-now.js";
 import { formatWarmingUsdForLocale } from "../../lib/openrouter-warming-limits.js";
 import { saveOpenRouterWarmingIntentAction } from "../../stores/api-actions/provider-actions.js";
-import { cacheCountdown, isCacheEstimateForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate } from "../../hooks/use-cache-expiry.js";
+import { cacheCountdown, cacheWindowCountdown, isCacheEstimateForSelection, isCacheWindowForSelection, useCacheExpiryNow, type CacheEstimateSelection, type ChatCacheEstimate, type ChatCacheWindow } from "../../hooks/use-cache-expiry.js";
 import { useT } from "../../i18n/context.js";
 import { cn } from "../../lib/cn.js";
 import { useChatStore } from "../../stores/chat-store.js";
@@ -20,6 +20,7 @@ interface ChatQuotaDetailsProps {
   chat: ChatOpenRouterQuotaRecord | null;
   cachedInputTokens: { input: number; cached: number } | null;
   cacheEstimate?: ChatCacheEstimate | null;
+  cacheWindow?: ChatCacheWindow | null;
   cacheSelection?: CacheEstimateSelection | null;
   nowMs?: number;
   /** The model's chat quota could not be refreshed: the figures below are the last known ones,
@@ -34,7 +35,7 @@ interface ChatQuotaDetailsProps {
  *  the could-have-expired state once spent, an accented seconds countdown
  *  inside the last minute, minutes above it. Depends only on the estimate
  *  + identity match. */
-export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cacheSelection, nowMs, stale }: ChatQuotaDetailsProps) {
+export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cacheWindow, cacheSelection, nowMs, stale }: ChatQuotaDetailsProps) {
   const { t, locale } = useT();
   const charge = (amount: string | null) => formatLocalizedChatQuotaCharge(amount, locale) ?? t("quota_chat_unknown");
   const last = chat?.lastReply;
@@ -45,13 +46,31 @@ export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cache
     [t("quota_chat_tier"), last?.serviceTier ?? t("quota_chat_unknown")],
     [t("quota_chat_cache"), cachedInputTokens ? `${cachedInputTokens.cached.toLocaleString(locale)} / ${cachedInputTokens.input.toLocaleString(locale)}` : t("quota_chat_unknown")],
   ];
+  const now = nowMs ?? Date.now();
   const cacheMatched = isCacheEstimateForSelection(cacheEstimate ?? null, cacheSelection ?? null);
-  const expiry = cacheMatched && cacheEstimate ? cacheCountdown(cacheEstimate.warmUntil, nowMs ?? Date.now()) : { kind: "unknown" as const };
+  // The learned window (implicit-cache report step 5) shows in this same row only when the
+  // evidence-backed estimate is not shown — the estimate stays authoritative and alone even if
+  // a record ever carried both (the server keeps them exclusive). A mismatched selection
+  // renders the honest unknown, exactly like a mismatched estimate.
+  const windowCandidate = cacheWindow ?? null;
+  const learned = !cacheMatched && isCacheWindowForSelection(windowCandidate, cacheSelection ?? null) ? windowCandidate : null;
+  const expiry = cacheMatched && cacheEstimate
+    ? cacheCountdown(cacheEstimate.warmUntil, now)
+    : learned ? cacheWindowCountdown(learned, now)
+    : { kind: "unknown" as const };
   const expiryText = expiry.kind === "unknown" ? t("quota_chat_cache_unknown")
     : expiry.kind === "expired" ? t("quota_chat_cache_expired")
     : expiry.kind === "seconds" ? t("quota_chat_cache_seconds", { count: expiry.seconds })
     : t("quota_chat_cache_minutes", { count: expiry.minutes });
   const expiryState = expiry.kind === "seconds" ? "soon" : expiry.kind === "minutes" ? "running" : "unknown";
+  // The row's one tooltip names what the value rests on: today's evidence-backed hint, the
+  // learned figure's own (count and pooled rate), or the compact collecting state's. No new
+  // line, no new element — the owner's 2026-12-20 ruling.
+  const cacheHint = learned
+    ? learned.collecting
+      ? t("quota_chat_cache_hint_learning", { count: learned.sampleCount })
+      : t("quota_chat_cache_hint_learned", { count: learned.sampleCount, percent: learned.hitRatePercent })
+    : t("quota_chat_cache_hint");
   return (
     <div className="mt-2 space-y-1.5 border-t border-border pt-1.5 text-[calc(var(--ui-fs)-2px)] leading-snug">
       {stale && <div className="break-words text-t3">{t("quota_chat_stale")}</div>}
@@ -62,7 +81,7 @@ export function ChatQuotaDetails({ chat, cachedInputTokens, cacheEstimate, cache
         </div>
       ))}
       <div className="min-w-0">
-        <CustomTooltip content={t("quota_chat_cache_hint")}>
+        <CustomTooltip content={cacheHint}>
           <div className="break-words text-t2">{t("quota_chat_cache_time")}</div>
         </CustomTooltip>
         <div
@@ -97,6 +116,7 @@ export function ChatQuotaDetailsForProfile({ providerProfileId }: { providerProf
         chat={data.chat}
         cachedInputTokens={data.cachedInputTokens}
         cacheEstimate={data.chat?.cacheEstimate}
+        cacheWindow={data.chat?.cacheWindow}
         cacheSelection={selection}
         nowMs={nowMs}
         stale={data.chatError ?? false}

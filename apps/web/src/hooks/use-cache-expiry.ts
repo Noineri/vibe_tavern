@@ -25,6 +25,8 @@ export type CacheExpiryCountdown =
 
 export type ChatCacheEstimate = NonNullable<ChatOpenRouterQuotaRecord["cacheEstimate"]>;
 
+export type ChatCacheWindow = NonNullable<ChatOpenRouterQuotaRecord["cacheWindow"]>;
+
 export interface CacheEstimateSelection {
   providerProfileId: string;
   model: string;
@@ -57,6 +59,23 @@ export function cacheCountdown(warmUntil: string | null | undefined, nowMs: numb
 }
 
 /**
+ * The learned window's countdown for the row (implicit-cache report step 5): the same clock,
+ * the same states and the same value strings as the evidence-backed estimate's, but anchored
+ * to `lastHitCompletedAt + windowMs` — the learner's own time origin, so the time a reply
+ * spent generating is never lent to the cache. Collecting evidence and a latest request that
+ * reported no hit have nothing to anchor to: the honest unknown. Past the window the value is
+ * the unknown too — never the could-have-expired verdict, which the clock alone cannot prove
+ * for a learned figure.
+ */
+export function cacheWindowCountdown(cacheWindow: ChatCacheWindow, nowMs: number): CacheExpiryCountdown {
+  if (cacheWindow.collecting || cacheWindow.lastHitCompletedAt === null) return { kind: "unknown" };
+  const completedAt = Date.parse(cacheWindow.lastHitCompletedAt);
+  if (!Number.isFinite(completedAt)) return { kind: "unknown" };
+  const countdown = cacheCountdown(new Date(completedAt + cacheWindow.windowMs).toISOString(), nowMs);
+  return countdown.kind === "expired" ? { kind: "unknown" } : countdown;
+}
+
+/**
  * ORR-52's assigned identity rule: the estimate belongs to the current
  * selection only when every wire-visible provenance component matches —
  * profile (a profile switch is a credential switch), model, route pin, and
@@ -75,6 +94,25 @@ export function isCacheEstimateForSelection(
     && provenance.model === selection.model
     && provenance.routeTag === selection.routeTag
     && provenance.branchId === selection.branchId;
+}
+
+/**
+ * The learned cache window's sibling of `isCacheEstimateForSelection` (implicit-cache report
+ * step 5): the same identity rule over the window's wire-visible components — profile, model
+ * and route. A mismatched window renders the honest unknown, exactly like a mismatched
+ * estimate. The window's `routeTag` is the route the branch's latest request pinned; `null` is
+ * an unpinned request, and the selection's empty string is an unpinned preference — the same
+ * "no pin", so the two match. The branch needs no comparison here: the quota record itself is
+ * fetched per active branch, so the window it carries is that branch's.
+ */
+export function isCacheWindowForSelection(
+  cacheWindow: ChatCacheWindow | null | undefined,
+  selection: CacheEstimateSelection | null,
+): boolean {
+  if (!cacheWindow || !selection) return false;
+  return cacheWindow.providerProfileId === selection.providerProfileId
+    && cacheWindow.model === selection.model
+    && (cacheWindow.routeTag ?? "") === selection.routeTag;
 }
 
 /** Ticks `clock.now()` on an interval; tests pass `nowOverride` to step time by rerender instead. */

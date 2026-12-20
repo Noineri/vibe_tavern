@@ -34,7 +34,7 @@ Open **Provider quota** by the desktop composer, or tap **Model** by the mobile 
 | Known spend for this chat | The sum of observed USD charges Vibe Tavern has recorded across this chat's branches. Unknown charges are counted separately, not priced from the catalogue. |
 | Last reply charge, provider, tier | Evidence from the most recent foreground request with reported reply details in the selected branch. The provider and tier are what OpenRouter reported, not what the pin requested. An exact endpoint tag is not necessarily reported. |
 | Cached / input tokens | Reported cache-read and input counts for that receipt, where both are present. A positive read count is not evidence of when the cache expires. |
-| Cache lifetime | Vibe Tavern's estimate for the current selection based on cache-write and qualifying read evidence, not a deadline returned by OpenRouter. |
+| Cache lifetime | Vibe Tavern's estimate for the current selection based on cache-write and qualifying read evidence, not a deadline returned by OpenRouter. On a route with no provider expiry, the row can show a learned, approximate time pooled from earlier comparable requests on that route. |
 
 A reported zero charge, an unknown charge, and a positive charge below display precision are distinct.
 Amounts are rounded only for display.
@@ -52,6 +52,8 @@ Implicit caching can report hits without a reliable lifetime.
 Changing a route, credential, or prompt content can change which cache an answer uses.
 Treat the timer as an estimate for an observed entry, not a guarantee that the next send will hit it.
 **Unknown** means there is no usable estimate for this selection; **May have expired** means the estimate has elapsed.
+On a route with no provider expiry, the learned estimate shows an approximate time pooled from earlier comparable requests, with the count and share it rests on in the row's tooltip.
+A learned window reads **Unknown** once past — never **May have expired** — and stays **Unknown**, with its own tooltip, while the observations are still too sparse to promise a window.
 
 **Warn before expiry** is separate from caching and warming.
 For a matching estimate it shows one advisory per observed expiry in the open, visible RP chat during the final minute, even with Quota closed.

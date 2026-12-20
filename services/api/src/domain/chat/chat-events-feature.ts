@@ -9,7 +9,7 @@ import {
   type ChatOpenRouterQuotaRecord,
   type ChatOpenRouterSpendSummary,
 } from "@vibe-tavern/api-contracts";
-import type { ChatStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
+import type { ChatStore, OpenRouterCacheObservationStore, OpenRouterRequest, OpenRouterRequestStore, ProviderStore } from "@vibe-tavern/db";
 import { GENERATION_MODE, PROVIDER_AUTH_KIND, normalizeOpenRouterMoney, resolveProviderAuthorization, sumOpenRouterMoney, type ChatNotification, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { FLEX_BUDGET_MS } from "../../infrastructure/ai/openrouter-flex-retry.js";
 import { conflict, notFound, validation } from "../../shared/errors.js";
@@ -17,6 +17,7 @@ import type { FeatureModule, FeatureDeps } from "../../shared/feature-module.js"
 import { logSendDebug } from "../../shared/send-debug-log.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
+import { estimateOpenRouterLearnedWindow } from "./openrouter-cache-window-estimator.js";
 import type { OpenRouterCacheWarmService } from "./openrouter-cache-warm-service.js";
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -41,6 +42,9 @@ export interface ChatEventsFeatureDeps {
   readonly chats: Pick<ChatStore, "getById" | "getBranches">;
   readonly providers: Pick<ProviderStore, "getById">;
   readonly openRouterRequests: Pick<OpenRouterRequestStore, "listByChat">;
+  /** The observation store of the implicit-cache report's step 3 — the quota read model reads
+   *  the branch's latest observation and its pool from it for the learned cache window (step 5). */
+  readonly cacheObservations?: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "getPairObservation" | "listPoolObservations">;
   readonly warm?: Pick<OpenRouterCacheWarmService, "leaseVersion" | "updateLease"> & Partial<Pick<OpenRouterCacheWarmService, "getManualReplay" | "manualReplayBusy" | "startManualReplay" | "cancelManualReplay">>;
   readonly resolveActive?: () => Promise<StoredProviderProfileWithAuthorization | null>;
 }
@@ -94,6 +98,49 @@ function toLastReply(row: OpenRouterRequest): ChatOpenRouterLastReply {
     cacheReadTokens: row.cacheReadTokens,
     cacheWriteTokens: row.cacheWriteTokens,
     pinMismatch: row.pinMismatch === true,
+  };
+}
+
+/**
+ * The learned cache window (implicit-cache report step 5): what the step-4 estimator says
+ * about the pool of the branch's latest observation, with the completion of the branch's
+ * latest hit from the row step 3 keeps per branch as the display's anchor. The caller computes
+ * it only when no evidence-backed `cacheEstimate` is shown — the estimate stays authoritative
+ * and alone. A rotated key or a deleted profile retires it exactly as they retire the estimate
+ * (`undefined`: the field is left out); with no observation of the pool at all the field is
+ * `null`. The time origin is the learner's own — a gap counts from a completion to the next
+ * dispatch, so the time a reply spent generating is never lent to the cache.
+ */
+async function readLearnedCacheWindow(
+  cacheObservations: Pick<OpenRouterCacheObservationStore, "getLatestObservation" | "getPairObservation" | "listPoolObservations">,
+  providers: Pick<ProviderStore, "getById">,
+  branchId: string,
+): Promise<ChatOpenRouterQuotaRecord["cacheWindow"]> {
+  const latest = cacheObservations.getLatestObservation(branchId);
+  if (!latest) return null;
+  // The pool of the branch's latest observation: its own eligible pair's row names it. A
+  // latest observation that never was a comparable pair's later member has no pool.
+  const pair = cacheObservations.getPairObservation(latest.requestId);
+  if (!pair) return null;
+  const estimate = estimateOpenRouterLearnedWindow(cacheObservations.listPoolObservations(pair.poolKey), Date.now());
+  if (!estimate) return null;
+  // The credential revision stays internal — only the match is read, never sent on the wire.
+  const profile = await providers.getById(latest.providerProfileId);
+  if (profile?.keyRevision !== latest.keyRevision) return undefined;
+  // The estimator's union is shaped by what it can promise: a supported window carries the
+  // window and the pooled rate, a collecting one only the count so far.
+  const supported = "windowMs" in estimate ? estimate : null;
+  return {
+    providerProfileId: latest.providerProfileId,
+    model: latest.model,
+    routeTag: latest.routeTag,
+    // While collecting the estimator promises nothing: the two figures it has not earned are
+    // zeros, and the row shows the compact collecting state instead of a countdown.
+    windowMs: supported?.windowMs ?? 0,
+    hitRatePercent: supported?.hitRatePercent ?? 0,
+    sampleCount: estimate.sampleCount,
+    lastHitCompletedAt: (latest.cacheReadTokens ?? 0) > 0 ? new Date(latest.completedAt).toISOString() : null,
+    collecting: !supported,
   };
 }
 
@@ -155,6 +202,12 @@ async function readChatOpenRouterQuota(
     const profile = await deps.providers.getById(provenance.providerProfileId);
     if (profile?.keyRevision === keyRevision) cacheEstimate = { ...estimate, provenance };
   }
+  // The learned window is computed only where no evidence-backed estimate is shown: the
+  // estimate stays authoritative and alone. A retired estimate retires it too.
+  let cacheWindow: ChatOpenRouterQuotaRecord["cacheWindow"];
+  if (!cacheEstimate && deps.cacheObservations) {
+    cacheWindow = await readLearnedCacheWindow(deps.cacheObservations, deps.providers, branchId);
+  }
   return {
     chatId,
     branchId,
@@ -166,6 +219,7 @@ async function readChatOpenRouterQuota(
     lastReply: latest ? toLastReply(latest) : null,
     ...(manualWarm ? { manualWarm } : {}),
     ...(cacheEstimate ? { cacheEstimate } : {}),
+    ...(cacheWindow !== undefined ? { cacheWindow } : {}),
   };
 }
 

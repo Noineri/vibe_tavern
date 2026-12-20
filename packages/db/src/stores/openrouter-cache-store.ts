@@ -89,6 +89,20 @@ export class OpenRouterCacheObservationStore {
 			.all();
 	}
 
+	/** One pair row by its pair id — the later request's id — or null when that request was
+	 *  never the later member of an eligible pair. The quota read model finds the pool of the
+	 *  branch's latest observation through it (implicit-cache report step 5): a latest
+	 *  observation that never was a comparable pair's later member has no pool. */
+	getPairObservation(requestId: string): OpenRouterCachePairObservationRow | null {
+		return (
+			this.db
+				.select()
+				.from(openrouterCachePairObservations)
+				.where(eq(openrouterCachePairObservations.requestId, requestId))
+				.get() ?? null
+		);
+	}
+
 	/** Apply the pool's bounds when the pool is written: drop rows older than
 	 *  the horizon, then keep only the newest `maxRows` (oldest go first; the
 	 *  request id breaks observedAt ties so the trim is deterministic). */

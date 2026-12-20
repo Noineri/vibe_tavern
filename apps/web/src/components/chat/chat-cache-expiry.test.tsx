@@ -65,8 +65,9 @@ afterEach(restore);
 const summary = { requestCount: 1, knownCount: 1, unknownCount: 0, knownCostUsd: "0.000001" };
 const receipt = { requestId: "r", providerProfileId: "p", sentAt: "2026-01-01T00:00:00.000Z", firstResponseAt: null, generationId: null, provider: "actual", serviceTier: "flex", endpointTag: null, costUsd: "0", inputTokens: 10, cacheReadTokens: 2, cacheWriteTokens: null, pinMismatch: false };
 type CacheEstimate = NonNullable<ChatOpenRouterQuotaRecord["cacheEstimate"]>;
-function quotaRecord(chatId: string, branchId: string, cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"]) {
-  return { chatId, branchId, totals: summary, byPurpose: { chat: summary, warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" } }, lastReply: receipt, cacheEstimate };
+type CacheWindow = NonNullable<ChatOpenRouterQuotaRecord["cacheWindow"]>;
+function quotaRecord(chatId: string, branchId: string, cacheEstimate: ChatOpenRouterQuotaRecord["cacheEstimate"], cacheWindow: ChatOpenRouterQuotaRecord["cacheWindow"] = undefined) {
+  return { chatId, branchId, totals: summary, byPurpose: { chat: summary, warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" } }, lastReply: receipt, cacheEstimate, cacheWindow };
 }
 function estimateFor(warmUntil: string, over: Partial<CacheEstimate["provenance"]> = {}): CacheEstimate {
   return {
@@ -82,6 +83,14 @@ function estimateFor(warmUntil: string, over: Partial<CacheEstimate["provenance"
 const selection = { providerProfileId: "p", model: "m", routeTag: "route", branchId: "b1" };
 const NOW = Date.parse("2026-01-01T00:00:00.000Z");
 const isoIn = (ms: number) => new Date(NOW + ms).toISOString();
+function windowFor(over: Partial<CacheWindow> = {}): CacheWindow {
+  return {
+    providerProfileId: "p", model: "m", routeTag: "route",
+    windowMs: 300_000, hitRatePercent: 100, sampleCount: 20,
+    lastHitCompletedAt: isoIn(-20_000), collecting: false,
+    ...over,
+  };
+}
 
 function Harness({ estimate, warn, chatId, nowMs, visible }: {
   estimate: CacheEstimate | null; warn: boolean; chatId: string; nowMs: number; visible: boolean;
@@ -129,6 +138,74 @@ describe("cache expiry timer row", () => {
     const minutes = render(<TooltipProvider><ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(178_000))} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
     expect(minutes.getByText('quota_chat_cache_minutes:{"count":3}')).toBeTruthy();
     expect(minutes.container.querySelector('[data-state="running"]')).toBeTruthy();
+  });
+});
+
+// The learned cache window (implicit-cache report step 5): the same row, the same value
+// strings, the selection check as the estimate's sibling — and never a could-have-expired
+// verdict, never an advisory.
+describe("learned cache window row", () => {
+  const props = { chat: quotaRecord("chat-1", "b1", null), cachedInputTokens: { input: 10, cached: 2 } };
+  /** Opens the row label's tooltip the way the Radix trigger does and reads its content. */
+  async function tooltipOf(view: { getByText: (text: string) => HTMLElement; findByRole: (role: string) => Promise<HTMLElement> }) {
+    fireEvent.pointerMove(view.getByText("quota_chat_cache_time"), { pointerType: "mouse" });
+    return (await view.findByRole("tooltip")).textContent;
+  }
+
+  test("a learned window counts down in the existing row with the learned tooltip", async () => {
+    // The window runs from the latest hit's completion: NOW-20s + 300s leaves 280s → 5 minutes.
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor()} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText('quota_chat_cache_minutes:{"count":5}')).toBeTruthy();
+    expect(view.container.querySelector('[data-state="running"]')).toBeTruthy();
+    expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learned:{"count":20,"percent":100}');
+  });
+
+  test("past the learned window the value is Unknown, never May have expired", async () => {
+    // NOW-90s + 60s is 30 s in the past: the clock alone cannot prove an expiry.
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ windowMs: 60_000, lastHitCompletedAt: isoIn(-90_000) })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(view.container.querySelector('[data-state="unknown"]')).toBeTruthy();
+    expect(view.queryByText("quota_chat_cache_expired")).toBeNull();
+    expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learned:{"count":20,"percent":100}');
+  });
+
+  test("a collecting window shows the compact Unknown with the learning tooltip", async () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ collecting: true, windowMs: 0, hitRatePercent: 0, sampleCount: 7 })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(view.container.querySelector('[data-state="running"]')).toBeNull();
+    expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learning:{"count":7}');
+  });
+
+  test("a supported window whose latest request reported no hit stays Unknown with the learned tooltip", async () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ lastHitCompletedAt: null })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(await tooltipOf(view)).toBe('quota_chat_cache_hint_learned:{"count":20,"percent":100}');
+  });
+
+  test("a window for another selection is no window: Unknown with today's tooltip", async () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ model: "other" })} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    expect(await tooltipOf(view)).toBe("quota_chat_cache_hint");
+  });
+
+  test("the evidence-backed estimate shows alone when both exist", async () => {
+    const view = render(<TooltipProvider><ChatQuotaDetails {...props} cacheEstimate={estimateFor(isoIn(45_000))} cacheWindow={windowFor()} cacheSelection={selection} nowMs={NOW} /></TooltipProvider>);
+    expect(view.getByText('quota_chat_cache_seconds:{"count":45}')).toBeTruthy();
+    expect(view.container.querySelector('[data-state="soon"]')).toBeTruthy();
+    expect(await tooltipOf(view)).toBe("quota_chat_cache_hint");
+  });
+
+  test("the window's route check reads an unpinned request and an unpinned preference as the same no pin", async () => {
+    const unpinned = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ routeTag: null })} cacheSelection={{ ...selection, routeTag: "" }} nowMs={NOW} /></TooltipProvider>);
+    expect(unpinned.getByText('quota_chat_cache_minutes:{"count":5}')).toBeTruthy();
+    cleanup();
+    const pinned = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ routeTag: "other/pin" })} cacheSelection={{ ...selection, routeTag: "" }} nowMs={NOW} /></TooltipProvider>);
+    expect(pinned.getByText("quota_chat_cache_unknown")).toBeTruthy();
+    cleanup();
+    // A changed route retires the field for the selection: the window the observations pinned
+    // no longer answers for the route the preference names now.
+    const rerouted = render(<TooltipProvider><ChatQuotaDetails {...props} cacheWindow={windowFor({ routeTag: "route" })} cacheSelection={{ ...selection, routeTag: "other/pin" }} nowMs={NOW} /></TooltipProvider>);
+    expect(rerouted.getByText("quota_chat_cache_unknown")).toBeTruthy();
   });
 });
 
@@ -254,6 +331,27 @@ describe("cache expiry advisory toast", () => {
     await waitFor(() => expect(chatQuotaModel.getState().chat).not.toBeNull());
     view.rerender(<ActiveChatCacheExpiryToast advisories={advisories} />);
     expect(toastFire).not.toHaveBeenCalled();
+  });
+  test("a learned cache window never fires the advisory — the watch reads the estimate alone", async () => {
+    // The window sits INSIDE the advisory budget (30 s of it left), so a watch that read the
+    // window would fire; the host carries no estimate at all.
+    useChatStore.setState({ activeChatId: brandId<ChatId>("chat-1") });
+    useSnapshotStore.setState({ activeChat: wireChat(), activeBranch: wireBranch() });
+    useProviderDataStore.getState().setProfiles([wireProviderProfile({
+      id: "p", isActive: true, providerPreset: "openrouter", defaultModel: "m",
+      openRouterModelPreferences: { m: { routeTag: "route", expiryWarningEnabled: true } },
+    })]);
+    globalThis.fetch = testFetch((input) => {
+      if (String(input).includes("/chats/")) {
+        return Promise.resolve(Response.json(quotaRecord("chat-1", "b1", null, windowFor({ windowMs: 60_000, lastHitCompletedAt: new Date(Date.now() - 30_000).toISOString() }))));
+      }
+      return Promise.resolve(Response.json({ providerProfileId: "p" }));
+    });
+    const view = render(<ActiveChatCacheExpiryToast />);
+    await waitFor(() => expect(chatQuotaModel.getState().chat).not.toBeNull());
+    view.rerender(<ActiveChatCacheExpiryToast />);
+    expect(toastFire).not.toHaveBeenCalled();
+    view.unmount();
   });
   test("ORR-67: desktop advisory carries the measured composer lift under the same id", async () => {
     const warm = new Date(Date.now() + 45_000).toISOString();

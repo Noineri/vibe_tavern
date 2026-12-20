@@ -4937,6 +4937,8 @@
   "quota_chat_unknown_count": "Charges unknown: {count}",
   "quota_chat_cache_time": "Cache lifetime",
   "quota_chat_cache_hint": "Estimate from the last write or an extending read",
+  "quota_chat_cache_hint_learned": "Learned from {count} earlier requests on this route: {percent}% still hit within this time. An estimate, not a provider expiry.",
+  "quota_chat_cache_hint_learning": "Learning the cache lifetime from earlier requests on this route — {count} so far.",
   "quota_chat_cache_unknown": "Unknown",
   "quota_chat_cache_expired": "May have expired",
   "quota_chat_cache_seconds": "≈ {count} s left",
@@ -4986,5 +4988,9 @@
   "quota_chat_cache_minutes_one": "≈ {count} min left",
   "quota_chat_cache_minutes_other": "≈ {count} min left",
   "quota_chat_unknown_count_one": "Charges unknown: {count}",
-  "quota_chat_unknown_count_other": "Charges unknown: {count}"
+  "quota_chat_unknown_count_other": "Charges unknown: {count}",
+  "quota_chat_cache_hint_learned_one": "Learned from {count} earlier requests on this route: {percent}% still hit within this time. An estimate, not a provider expiry.",
+  "quota_chat_cache_hint_learned_other": "Learned from {count} earlier requests on this route: {percent}% still hit within this time. An estimate, not a provider expiry.",
+  "quota_chat_cache_hint_learning_one": "Learning the cache lifetime from earlier requests on this route — {count} so far.",
+  "quota_chat_cache_hint_learning_other": "Learning the cache lifetime from earlier requests on this route — {count} so far."
 }

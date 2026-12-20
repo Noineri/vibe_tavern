@@ -418,7 +418,7 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	const features = new FeatureRegistry();
 	features.register(createChatSummaryFeature({ stores, sessionRuntime, providerProfileService, events, assetLoader: summaryAssetLoader }));
 	features.register(createChatEventsFeature({ chats: stores.chats, openRouterRequests, providers: stores.providers,
-		warm: openRouterWarm, resolveActive: providerProfileService.resolveActiveProviderProfile }));
+		cacheObservations: stores.openRouterCache, warm: openRouterWarm, resolveActive: providerProfileService.resolveActiveProviderProfile }));
 	features.register(createInsightsFeature({ objectiveService, trackerService }));
 
 	const mobileAccessService = await MobileAccessService.create(config.dataDir);

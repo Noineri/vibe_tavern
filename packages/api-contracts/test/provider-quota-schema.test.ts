@@ -480,6 +480,50 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     }).success).toBe(false);
   });
 
+  // The learned cache window (implicit-cache report step 5): optional and nullable like the
+  // estimate, strict, and honest about what it promises — a collecting window carries zeros
+  // for the window and the rate, a supported one carries the estimator's figures.
+  test("validates the learned cacheWindow: absent, null, collecting zeros, supported figures, strict keys", () => {
+    const valid = {
+      chatId: "chat_1",
+      branchId: "brnch_1",
+      totals: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+      byPurpose: {
+        chat: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+        warm: { requestCount: 0, knownCount: 0, unknownCount: 0, knownCostUsd: "0" },
+      },
+      lastReply: null,
+    };
+    // Absent parses and stays absent; an explicit null parses as null.
+    expect(chatOpenRouterQuotaRecordSchema.parse(valid).cacheWindow).toBeUndefined();
+    expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, cacheWindow: null }).cacheWindow).toBeNull();
+    const collecting = {
+      providerProfileId: "prov_1", model: "google/gemini-4-neon", routeTag: null,
+      windowMs: 0, hitRatePercent: 0, sampleCount: 7, lastHitCompletedAt: null, collecting: true,
+    } as const;
+    expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, cacheWindow: collecting }).cacheWindow).toEqual(collecting);
+    const supported = {
+      providerProfileId: "prov_1", model: "google/gemini-4-neon", routeTag: "google-ai-studio/flex",
+      windowMs: 60_000, hitRatePercent: 100, sampleCount: 20,
+      lastHitCompletedAt: "2026-12-20T10:00:00.000Z", collecting: false,
+    } as const;
+    expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, cacheWindow: supported }).cacheWindow).toEqual(supported);
+    // Strict keys and honest ranges: an extra key, a negative window, a rate over 100 and a
+    // non-instant completion all refuse.
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, cacheWindow: { ...supported, keyRevision: "rev_1" } }).success).toBe(false);
+    for (const broken of [
+      { ...supported, windowMs: -1 },
+      { ...supported, windowMs: 60_000.5 },
+      { ...supported, hitRatePercent: 101 },
+      { ...supported, hitRatePercent: -1 },
+      { ...supported, sampleCount: -1 },
+      { ...supported, lastHitCompletedAt: "2026-12-20T10:00:00" },
+      { ...supported, collecting: "no" },
+    ]) {
+      expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, cacheWindow: broken }).success).toBe(false);
+    }
+  });
+
   // The start route's 202 carries the server's own manual deadline, and the client arms its
   // backstop cancel from the wire instead of a copied number (the supervisor's acceptance reading,
   // 2026-12-18 batch report; the owner ruled a hung request cancelled from the client side,

@@ -401,6 +401,28 @@ export const chatOpenRouterQuotaRecordSchema = z.object({
       policy: z.enum(["claude", "gemini"]), ttl: z.enum(["5m", "1h"]),
     }).strict(),
   }).strict().nullable().optional(),
+  /** The learned cache window (implicit-cache report step 5): an approximation pooled from
+   *  comparable local observations on this route — never an upstream expiry and never an
+   *  alert's source. Present only where no evidence-backed `cacheEstimate` is shown; a rotated
+   *  key or a deleted profile retires it exactly as they retire the estimate. `windowMs` and
+   *  `hitRatePercent` are 0 while `collecting` — the pool has observations but too few to
+   *  support a window yet. */
+  cacheWindow: z.object({
+    providerProfileId: z.string(),
+    model: z.string(),
+    routeTag: z.string().nullable(),
+    /** The estimator's window after a hit, in milliseconds. 0 while collecting. */
+    windowMs: z.number().int().min(0),
+    /** The pooled share of eligible requests that hit within it, 0 to 100. 0 while collecting. */
+    hitRatePercent: z.number().min(0).max(100),
+    /** The observations inside it. */
+    sampleCount: z.number().int().min(0),
+    /** The completion of the branch's latest request that reported a hit; null when that
+     *  request reported none. */
+    lastHitCompletedAt: canonicalUtcInstantSchema.nullable(),
+    /** True while the pool has observations but too few to support a window. */
+    collecting: z.boolean(),
+  }).strict().nullable().optional(),
 }).strict();
 
 export type ChatOpenRouterQuotaRecord = z.infer<typeof chatOpenRouterQuotaRecordSchema>;

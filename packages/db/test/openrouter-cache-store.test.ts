@@ -100,6 +100,15 @@ describe("OpenRouterCacheObservationStore — pair observations", () => {
     expect(store.listPoolObservations(inPoolB.poolKey).map((row) => row.requestId)).toEqual([inPoolB.requestId]);
   });
 
+  test("one pair row comes back by its pair id — the later request's id — and absent otherwise", async () => {
+    const { store } = await setup();
+    const row = pairRow();
+    store.recordPairObservation(row);
+    expect(store.getPairObservation(row.requestId)).toEqual(row);
+    // A request that never was a comparable pair's later member has no pool row.
+    expect(store.getPairObservation(`never-paired-${row.requestId}`)).toBeNull();
+  });
+
   test("recording the same pair twice counts once — the idempotency the replays and backfills ride", async () => {
     const { store } = await setup();
     const row = pairRow();
