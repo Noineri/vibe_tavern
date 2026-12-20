@@ -16,7 +16,7 @@ import { buildHeaders, isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } 
 import { estimateOpenRouterCache } from "./openrouter-cache-state.js";
 import type { OpenRouterKeyBudget } from "./openrouter-key-budget.js";
 import type { OpenRouterMetering } from "./openrouter-metering.js";
-import { openRouterWarmPromptBodyEquals, realClock, type ActiveEpisode, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type OpenRouterPreparedReplayBody, type OpenRouterWarmHistoryFreshness, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
+import { openRouterWarmPromptBodyEquals, realClock, type ActiveEpisode, type Capture, type Echo, type Episode, type Estimate, type Flight, type ManualDispatch, type ManualDispatchRecord, type OpenRouterPreparedReplayBody, type OpenRouterWarmHistoryFreshness, type ReplayEpisode, type WarmClock, type WarmDispatchOutcome, type WarmProof } from "./openrouter-warm-episode-types.js";
 import { episodeModel } from "./openrouter-warm-episode-types.js";
 import { createOpenRouterWarmTokenSource, type OpenRouterWarmTokenSource } from "./openrouter-warm-token-sources.js";
 import { buildOpenRouterWarmAllowance, resolveOpenRouterWarmTokenBound } from "./openrouter-warm-allowance.js";
@@ -25,7 +25,7 @@ import { decideOpenRouterWarm } from "./openrouter-warm-guard.js";
 import { nextOpenRouterWarmLineage, openRouterSharedPrefixLowerBound, type OpenRouterWarmLineage } from "./openrouter-warm-lineage.js";
 import { decideOpenRouterReplay, resolvePaidWarmRoute } from "./openrouter-replay-admission.js";
 import { boundedWarmCompletion, classifyReplay, replayExpiresAt, replayRequestBudget, tightenWarmLimits, warmCountReached, type ObservedReplayOutcome, type SavedWarmLimits } from "./openrouter-warm-replay-schedule.js";
-import { matchingReplayForeground, type ManualReplayIntent } from "./openrouter-manual-replay.js";
+import { matchingManualWarmForeground, matchingReplayForeground, type ManualReplayIntent } from "./openrouter-manual-replay.js";
 import { OpenRouterManualActions, type OpenRouterManualActionsDeps } from "./openrouter-manual-actions.js";
 
 const COMPLETIONS = "https://openrouter.ai/api/v1/chat/completions";
@@ -88,9 +88,11 @@ export class OpenRouterCacheWarmService {
   private readonly manualActions?: OpenRouterManualActions;
   private readonly manualEpisodes = new Map<string, { actionId: string; episode: ActiveEpisode }>();
   private readonly foreground = new Map<string, { count: number; invalidated?: boolean; autoRevoked?: boolean; authority?: string | null; freshness?: OpenRouterWarmHistoryFreshness; capture?: Capture<OpenRouterForegroundCandidate> }>();
-  /** The prepared body each manual dispatch sent; the deferral compares it against the claimed
-   * replay episode's saved prompt until the action's result is reported (owner ruling 2026-12-18). */
-  private readonly manualDispatches = new Map<string, OpenRouterPreparedReplayBody>();
+  /** The identity of each manual dispatch (the record type carries the whole list); the deferral
+   * compares its body against the claimed replay episode's saved prompt until the action's result
+   * is reported (owner ruling 2026-12-18), and a manual hit's new series anchors on it (the
+   * report's step 7). */
+  private readonly manualDispatches = new Map<string, ManualDispatchRecord>();
   private readonly leases = new Map<string, Map<string, { branchId: string; expiresAt: number; profileId?: string; model?: string; route?: string }>>();
   private readonly leaseUpdates = new Map<string, { issuedAt: number; expiresAt: number }>();
   private leaseGeneration = 0;
@@ -114,16 +116,32 @@ export class OpenRouterCacheWarmService {
       catalogueValidMs: deps.manualCatalogueValidMs, resolveFetch: deps.resolveFetch,
       blocked: (chatId) => !!deps.liveFailClosed || this.foreground.has(chatId)
         || (this.flights.has(chatId) && this.flights.get(chatId)?.lane !== "manual") || this.episodes.get(chatId)?.attempted === true,
-      dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, classify) => {
-        this.manualDispatches.set(chatId, candidate);
+      dispatch: (chatId, branchId, candidate, controller, transport, profile, decision, now, timeoutMs, authority, history, classify) => {
+        // The action's authority hash and history stamp ride the dispatch (the report's step 7), so
+        // a series started from the click reads its staleness against the inputs the dispatched
+        // prompt was bound to; the ledger row id joins the record when the flight settles.
+        const record: ManualDispatchRecord = { candidate, authority, history, requestId: "" };
+        this.manualDispatches.set(chatId, record);
         return this.dispatchWarm({ lane: "manual", chatId, branchId, capture: { candidate, requestId: "" },
           foreground: { providerProfileId: candidate.providerProfileId, keyRevision: candidate.keyRevision }, attempts: 0, controller },
-        transport, profile, decision, now, timeoutMs, classify);
+        transport, profile, decision, now, timeoutMs, classify).then((outcome) => {
+          if (outcome?.row) record.requestId = outcome.row.requestId;
+          return outcome;
+        });
       },
       changed: (chatId, branchId, profileId, result, intent) => {
         this.deps.meter.notifyManualWarmState(chatId, branchId, profileId);
         const auto = this.episodes.get(chatId);
-        if (!auto) { if (result && this.manualEpisodes.get(chatId)?.actionId === intent?.actionId) this.manualEpisodes.delete(chatId); return; }
+        if (!auto) {
+          if (result && this.manualEpisodes.get(chatId)?.actionId === intent?.actionId) this.manualEpisodes.delete(chatId);
+          // With no series running, a manual hit starts one for the prompt the click warmed (the
+          // report's step 7); every other outcome starts nothing.
+          if (result && intent) {
+            const record = this.takeManualDispatch(chatId);
+            if (record && result.outcome === "hit") this.manualHitSeries(chatId, branchId, record);
+          }
+          return;
+        }
         if (!result && intent && this.manualActions?.ownPending(chatId) && !this.manualEpisodes.has(chatId)
           && auto.branchId === branchId && auto.foreground.providerProfileId === profileId
           && episodeModel(auto) === intent.model && auto.capture.candidate.routeTag === intent.route) {
@@ -132,14 +150,19 @@ export class OpenRouterCacheWarmService {
         const claimed = this.manualEpisodes.get(chatId);
         if (result && intent && claimed?.actionId === intent.actionId) {
           this.manualEpisodes.delete(chatId);
-          const dispatched = this.manualDispatches.get(chatId);
-          this.manualDispatches.delete(chatId);
+          const dispatched = this.takeManualDispatch(chatId);
           if (claimed.episode === auto && auto.lane === "replay" && result.outcome !== "not-sent") {
             if (result.outcome !== "hit" || !auto.limits) return this.stopEpisode(auto);
             // The deferral compares prompts (owner ruling 2026-12-18): a hit defers the series only
             // while the manual warm sent the prompt the episode saved — equal prepared bodies; a
-            // stale saved prompt stops the series instead of spending on a prefix nothing will read.
-            if (!dispatched || !openRouterWarmPromptBodyEquals(dispatched, auto.capture.candidate)) return this.stopEpisode(auto);
+            // stale saved prompt stops the series instead of spending on a prefix nothing will
+            // read, and on an implicit-only Gemini route the hit then starts a new series for the
+            // prompt the click warmed, in the stopped one's place (the report's step 7).
+            if (!dispatched || !openRouterWarmPromptBodyEquals(dispatched.candidate, auto.capture.candidate)) {
+              this.stopEpisode(auto);
+              this.manualHitSeries(chatId, branchId, dispatched);
+              return;
+            }
             auto.nextAt = this.clock.now() + auto.limits.intervalSeconds * 1_000;
           }
         }
@@ -366,6 +389,15 @@ export class OpenRouterCacheWarmService {
     // stops a running series below, with no retry; attemptReplay, the limits, the staleness checks
     // and the lease are unchanged.
     if (isImplicitOnlyGemini(candidate.model) && !((row.cacheReadTokens ?? 0) > 0)) return;
+    this.armReplay(chatId, capture, row);
+  }
+
+  /** The arming tail both replay starts share (a foreground completion's capture and the report's
+   * step-7 manual hit): the episode is lease-bound, its time limit counts from the anchor's
+   * completion, its limits resolve through the preference as for any episode, and its first read is
+   * due one interval after that completion. Without a live lease or resolved limits it stops at
+   * once; the resolveCurrent continuation re-checks liveness before it arms anything. */
+  private armReplay(chatId: string, capture: Capture<OpenRouterPreparedReplay>, row: OpenRouterRequest & { branchId: string }): void {
     const episode: ReplayEpisode = { lane: "replay", chatId, branchId: row.branchId, capture, foreground: row, foregroundCompletedAt: this.clock.now(),
       nextAt: 0, settled: "0", attempts: 0, attempted: false, leaseBound: true, controller: new AbortController() };
     if (this.leaseDeadline(episode) <= this.clock.now()) return;
@@ -378,6 +410,35 @@ export class OpenRouterCacheWarmService {
       episode.nextAt = episode.foregroundCompletedAt + limits.intervalSeconds * 1_000;
       this.schedule(episode);
     }).catch(() => this.stopEpisode(episode));
+  }
+
+  /** Fix step 7 of the implicit cache report (the supervisor's recorded reading, 2026-12-20): on an
+   * implicit-only Gemini route a manual hit starts a warming series for the prompt the click
+   * warmed, so a cache established by hand does not expire while the user writes the next reply.
+   * The click's own ledger row is the series' foreground, checked on the identity fields
+   * matchingReplayForeground demands of a chat row; the action's authority hash and history stamp
+   * ride the capture, so every later read is staleness-checked as any replay read is — an old
+   * prompt never leaves after the context changed. The click itself is never repeated: the series'
+   * first read is one interval after the hit, and the manual warm stays one request per click. */
+  private manualHitSeries(chatId: string, branchId: string, record: ManualDispatchRecord | undefined): void {
+    if (!record || this.episodes.has(chatId) || !isImplicitOnlyGemini(record.candidate.model)) return;
+    const row = this.deps.meter.cacheReceipts(chatId).find((receipt) => receipt.requestId === record.requestId);
+    if (!matchingManualWarmForeground(record.candidate, row) || (this.deps.authority && !record.authority)) return;
+    if (!((row.cacheReadTokens ?? 0) > 0)) return;
+    const capture: Capture<OpenRouterPreparedReplay> = { candidate: record.candidate, requestId: record.requestId, authority: record.authority,
+      // The replay lane's staleness half reads the all-rows stamp alone (historyStale); the manual
+      // binding covers every row of the branch and carries no prefix window, so the prefix fields
+      // stay empty.
+      freshness: { allRows: record.history, prefixRows: "", prefixRowsCount: 0 } };
+    this.armReplay(chatId, capture, row);
+  }
+
+  /** The dispatched record the reported action consumed (owner ruling 2026-12-18: the body is kept
+   * until the action's result is reported); a record of no live action is dropped. */
+  private takeManualDispatch(chatId: string): ManualDispatchRecord | undefined {
+    const record = this.manualDispatches.get(chatId);
+    this.manualDispatches.delete(chatId);
+    return record;
   }
 
   private stopEpisode(episode: ActiveEpisode): void {

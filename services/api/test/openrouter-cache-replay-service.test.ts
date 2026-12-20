@@ -1003,10 +1003,11 @@ test("a failed catalogue lookup on a cold mirror settles the manual action not s
 
 // C2.2 rewritten (research row C2.2; owner ruling 2026-12-18: "with a matching current prompt, a
 // successful manual warm defers the next automatic one; when the saved automatic prompt goes stale,
-// the series it belongs to stops"): the manual warm regenerates the CURRENT swipe, whose prepared
-// body differs from the prompt the replay series saved — a hit on that different prompt stops the
-// claimed series instead of deferring it, and nothing is ever dispatched on the captured prefix.
-test("C2.2 a manual hit on a changed prefix stops the claimed series instead of deferring it", async () => {
+// the series it belongs to stops"; the report's step 7 adds the replacement): the manual warm
+// regenerates the CURRENT swipe, whose prepared body differs from the prompt the replay series
+// saved — a hit on that different prompt stops the claimed series, and on an implicit-only Gemini
+// route starts a new series for the prompt the click warmed, in the stopped one's place.
+test("C2.2 a manual hit on a changed prefix stops the claimed series and starts its own series", async () => {
   const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 2 } });
   try {
     await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question ".repeat(1000) });
@@ -1015,19 +1016,232 @@ test("C2.2 a manual hit on a changed prefix stops the claimed series instead of 
     h.onWarm(() => h.reply("manual", 4500));
     const action = await h.service.startManualReplay(chatId, await h.manualIntent());
     expect(await action?.done).toMatchObject({ outcome: "hit", costUsd: "0.0009", cachedTokens: 4500 });
+    await drain(); // the replacement series' limits continuation stands before the clock moves on
     // The premise: the manual warm sent the current swipe, not the prompt the series saved.
     const manualBody = h.warms[0]?.body;
     if (!isRecord(manualBody)) throw new Error("Expected the manual warm body");
     expect(manualBody.messages).not.toEqual(messages);
-    h.onWarm(() => h.reply("automatic"));
-    await h.visibleThrough(260_000, 800_000);
+    // The stale saved prompt stopped the claimed series; the hit's new series carries the manual
+    // prompt — its first read leaves one interval after the hit and its body is the click's body.
+    h.onWarm(() => h.reply("after-manual-hit"));
+    await h.visibleThrough(260_000, 529_999);
     expect(h.warms).toHaveLength(1);
-    expect(h.warms.map(({ at }) => at)).toEqual([260_000]);
+    await h.clock.jump(530_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([260_000, 530_000]);
+    expect(h.warms[1]?.bytes).toBe(h.warms[0]?.bytes);
+    // The old prompt never returned: nothing was ever dispatched on the captured prefix.
+    const restarted = h.warms[1]?.body;
+    if (!isRecord(restarted)) throw new Error("Expected the restarted warm body");
+    expect(restarted.messages).not.toEqual(messages);
   } finally { h.service.dispose(); }
 });
 
 // C2.4 pinned on the runtime path (research row C2.4; owner ruling 2026-12-18): a manual miss stops
 // the claimed series — no further attempt, no new series — and the manual row stays unstamped.
+// ─── Fix step 7: a manual hit starts the Gemini 4 series ─────────────────────
+//
+// The report's step 7 (the supervisor's recorded reading): a cache established by hand must not
+// expire while the user writes the next reply — on an implicit-only Gemini route a manual hit
+// starts a series for the prompt the click warmed. The click itself is never repeated; every later
+// read goes through attemptReplay with the carried authority hash and history stamp, the limits,
+// the lease and the stop rule.
+
+// Rewritten from the pre-change characterization ("today a manual hit with no series running
+// starts nothing"): the hit starts the series — the click is never followed by a second request,
+// the first read leaves one replay delay after the hit, and that read is a hit.
+test("a manual hit with no series running starts the Gemini 4 series one interval after the hit", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    expect(h.warms).toHaveLength(1);
+    h.onWarm(() => h.reply("automatic"));
+    await h.visibleThrough(0, 59_999);
+    expect(h.warms).toHaveLength(1); // the click itself is never followed by a second request
+    await h.clock.jump(60_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 60_000]);
+    expect(h.rows().map((row) => row.generationId)).toEqual(["manual-hit", "automatic"]);
+    expect(h.rows()[1]).toMatchObject({ purpose: "warm", cost: "0.0009", cacheReadTokens: 4500, cacheEventAt: null });
+  } finally { h.service.dispose(); }
+});
+
+// The staleness checks ride the carried authority hash and history stamp (the report's step 7):
+// a history change between the hit and the first read ends the new series with no request.
+test("a history change between the manual hit and the first read ends the new series with no request", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    const earlier = (await h.stores.messages.getMessages(branchId))[0];
+    if (!earlier) throw new Error("Expected an earlier message to edit");
+    await h.stores.messages.editMessage(earlier.id, "Edited after the hit");
+    h.onWarm(() => { throw new Error("no automatic warm may leave on a stale history stamp"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+    await h.clock.jump(400_000); // no next attempt either: the series itself is stopped
+    h.lease();
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// The same for a change of the prompt inputs the authority covers (the report's step 7): the
+// carried hash goes stale and the new series ends before anything is sent.
+test("a prompt-input change between the manual hit and the first read ends the new series with no request", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    const persona = (await h.stores.personas.listAll()).find((item) => item.defaultForNewChats);
+    if (!persona) throw new Error("Expected the default persona");
+    await h.stores.personas.update(persona.id, { description: "Changed persona after the hit" });
+    h.onWarm(() => { throw new Error("no automatic warm may leave on a stale authority hash"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+    await h.clock.jump(400_000); // no next attempt either: the series itself is stopped
+    h.lease();
+    expect(h.warms).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// The mint requires a live lease (the report's step 7: created only while a lease is live and the
+// limits resolve): without one the click still dispatches but starts no series.
+test("with no live lease a manual hit starts no series", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.onWarm(() => h.reply("manual-hit-no-lease"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    h.onWarm(() => { throw new Error("no series may start without a live lease"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// Warming off does not resolve the limits the mint reads as for any episode: the hit starts no
+// series even with a live lease.
+test("with warming limits that do not resolve a manual hit starts no series", async () => {
+  const h = await setup(routes[0], { warmingEnabled: false, warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit-no-limits"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's own stop (no limits) stands before the injected clock moves on
+    h.onWarm(() => { throw new Error("no series may start with warming off"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// The new series honors the automatic limits (the report's step 7): the request cap counts the
+// series' own reads — the click is the anchor, not an attempt.
+test("the manual-hit series honors its request cap", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: null, attempts: 2 } });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    h.onWarm(() => h.reply(`capped-${h.warms.length}`));
+    await h.visibleThrough(0, 130_000);
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 60_000, 120_000]);
+    await h.visibleThrough(130_000, 400_000);
+    expect(h.warms).toHaveLength(3);
+  } finally { h.service.dispose(); }
+});
+
+// The spend limit refuses a read that fits alone but not with what the series already spent.
+test("the manual-hit series honors its spend limit", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingCaps: { usd: "0.015", attempts: null } });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    h.onWarm(() => h.reply(`spend-${h.warms.length}`, 4500, "0.006"));
+    await h.visibleThrough(0, 70_000); // the 0.0111 reservation fits the 0.015 cap alone
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 60_000]);
+    await h.visibleThrough(70_000, 400_000); // 0.006 spent + 0.0111 reservation > 0.015
+    expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+// The time limit counts from the hit (the report's step 7): a two-minute window from the click
+// admits the one-interval read and nothing at or past the window's end.
+test("the manual-hit series honors its time limit counted from the hit", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60, warmingLimitMinutes: "2" });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    await drain(); // the mint's limits continuation stands before the injected clock moves on
+    h.onWarm(() => h.reply("in-window"));
+    await h.visibleThrough(0, 70_000); // the read at 60s sits inside the window ending at 120s
+    expect(h.warms.map(({ at }) => at)).toEqual([0, 60_000]);
+    h.onWarm(() => { throw new Error("no read may run at or past the window's end"); });
+    await h.visibleThrough(70_000, 400_000); // due at 120s == the window end: the series stops
+    expect(h.warms).toHaveLength(2);
+  } finally { h.service.dispose(); }
+});
+
+// The warm batch's rule stands (the report's step 7): only a hit starts a series — a manual miss
+// with no series running starts nothing.
+test("a manual miss with no series running starts nothing", async () => {
+  const h = await setup(routes[0], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-miss", 0));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject({ outcome: "miss", costUsd: "0.0009", cachedTokens: 0 });
+    h.onWarm(() => { throw new Error("no series may start from a manual miss"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
+// The hit rule scopes to Gemini 4 (fix step 6's rule, kept): on the OpenAI replay route a manual
+// hit with no series running still changes nothing.
+test("a manual hit with no series running changes nothing on the OpenAI replay route", async () => {
+  const h = await setup(routes[2], { warmingIntervalSeconds: 60 });
+  try {
+    await h.seedSwipe();
+    h.lease();
+    h.onWarm(() => h.reply("manual-hit-openai"));
+    const action = await h.service.startManualReplay(chatId, await h.manualIntent());
+    expect(await action?.done).toMatchObject(hit);
+    h.onWarm(() => { throw new Error("no series may start on a non-Gemini replay route"); });
+    await h.visibleThrough(0, 300_000);
+    expect(h.warms).toHaveLength(1);
+    expect(h.rows()).toHaveLength(1);
+  } finally { h.service.dispose(); }
+});
+
 test("C2.4 a manual miss stops an already scheduled observational replay", async () => {
   const h = await setup(routes[0], { warmingCaps: { usd: null, attempts: 2 } });
   try {

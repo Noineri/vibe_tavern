@@ -110,6 +110,17 @@ export interface ReplayEpisode extends WarmEpisode<OpenRouterPreparedReplay> {
 }
 export type ActiveEpisode = Episode | ReplayEpisode;
 export type ManualDispatch = Pick<ReplayEpisode, "chatId" | "branchId" | "capture" | "attempts" | "controller"> & { lane: "manual"; foreground: Pick<OpenRouterRequest, "providerProfileId" | "keyRevision"> };
+/** A manual dispatch's identity, kept beside the service until the action's result is reported: the
+ * prepared body the click sent, the action's authority hash and history stamp as
+ * OpenRouterManualActions.scope() read them (the staleness inputs a series started from the click
+ * rides — the report's step 7), and the ledger row id captured at settle. The deferral compares the
+ * body; a manual hit's new series anchors on all of it. */
+export interface ManualDispatchRecord {
+  candidate: OpenRouterPreparedReplay;
+  authority: string;
+  history: string;
+  requestId: string;
+}
 /** The model a dispatch sends: the sliding lane reads the cache receipt's model, a replay or
  * manual dispatch the capture's candidate model. */
 export const episodeModel = (episode: ActiveEpisode | ManualDispatch): string | null =>

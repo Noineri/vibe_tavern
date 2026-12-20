@@ -194,7 +194,11 @@ export function decideOpenRouterReplay(input: OpenRouterReplayAdmissionInput): O
   const pin = resolvePaidWarmRoute({ ...route, now, model: binding.model, tag: preference.routeTag, connection: binding.connection });
   if (!pin) return deny("unverified-route");
   if (!binding.chatId || !binding.branchId || !binding.providerProfileId || !binding.keyRevision || !captureRequestId || !capture.replayIdentity
-    || foreground.purpose !== "chat" || !foreground.generationId || foreground.requestId !== captureRequestId || foreground.chatId !== binding.chatId
+    // The report's step 7: a manual hit's series anchors on the click's own warm-purpose row — no
+    // generation id, the capture's requestId IS its row id; a chat-purpose foreground still must
+    // carry its generation id.
+    || (foreground.purpose !== "chat" && foreground.purpose !== "warm")
+    || (foreground.purpose === "chat" && !foreground.generationId) || foreground.requestId !== captureRequestId || foreground.chatId !== binding.chatId
     || foreground.branchId !== binding.branchId || foreground.providerProfileId !== binding.providerProfileId || foreground.keyRevision !== binding.keyRevision
     || capture.providerProfileId !== binding.providerProfileId || capture.keyRevision !== binding.keyRevision || capture.model !== binding.model
     || capture.routeTag !== preference.routeTag || capture.serviceTier !== pin.wire.service_tier || !matchesPaidWarmEcho(foreground, pin)) return deny("unmatched-replay");

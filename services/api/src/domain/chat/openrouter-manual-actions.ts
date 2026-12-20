@@ -49,7 +49,7 @@ export interface OpenRouterManualActionsDeps {
    * keyless lookup; null when no verified catalogue is available, so nothing is sent. */
   catalogue(model: string, transport: ProviderFetch, signal: AbortSignal, now: number): Promise<OpenRouterEndpointsRefresh | null>;
   dispatch(chatId: string, branchId: string, candidate: OpenRouterPreparedReplay, controller: AbortController, transport: ProviderFetch, profile: Current["profile"],
-    decision: ApprovedManualReplay, now: number, timeoutMs: number, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
+    decision: ApprovedManualReplay, now: number, timeoutMs: number, authority: string, history: string, classify: (value: unknown, receipt: OpenRouterObservation) => ObservedReplayOutcome):
     Promise<WarmDispatchResult | undefined>;
   changed(chatId: string, branchId: string, profileId: string, result?: ManualActionResult, intent?: ManualReplayIntent): void;
 }
@@ -121,7 +121,10 @@ export class OpenRouterManualActions {
     const preference = preferences?.[model];
     const manualPreference = preference && Object.fromEntries(Object.entries(preference).filter(([key]) => !key.startsWith("warming")));
     const binding = createHash("sha256").update(JSON.stringify([branchId, message, variant?.id, authority, settings, manualPreference, history])).digest("hex");
-    return { current, message, binding, model, route, revision };
+    // The authority hash and the history stamp ride the scope result (the report's step 7): a
+    // series started from the click reads its staleness against the inputs the dispatched prompt
+    // was bound to, so neither leaves the action unused today.
+    return { current, message, binding, model, route, revision, authority, history };
   }
 
   async getManualReplay(chatId: string, branchId: string) {
@@ -211,7 +214,8 @@ export class OpenRouterManualActions {
       const now = this.deps.clock.now();
       if (!prepared || controller.signal.aborted || this.deps.blocked(chatId) || now >= deadline) return notSent;
       dispatched = true;
-      const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now, prepared.classify);
+      const result = await this.deps.dispatch(chatId, intent.branchId, prepared.candidate, controller, transport, current.current.profile, prepared.decision, now, deadline - now,
+        current.authority, current.history, prepared.classify);
       // Assembled from the settled row's cost and cacheReadTokens — the provider's statistics; a
       // provider error additionally carries the provider's own failure answer from the dispatch.
       return result ? (result.outcome === "provider-error"
