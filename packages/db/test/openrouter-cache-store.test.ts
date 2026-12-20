@@ -132,6 +132,34 @@ describe("OpenRouterCacheObservationStore — pair observations", () => {
     const kept = store.listPoolObservations(poolKey);
     expect(kept.map((row) => row.requestId)).toEqual(fresh.slice(1).map((row) => row.requestId));
   });
+
+  test("the per-band share keeps a slow band's rows past the cap", async () => {
+    const { store } = await setup();
+    const poolKey = "model|Anthropic|default|growing-history|16k-32k|4k-16k";
+    const now = BASE + 100_000;
+    // Eight slow rows recorded earlier (under the share of 10 — the whole band fits it),
+    // then a flood of thirty fresh fast rows: 38 rows against a cap of 30.
+    const slow = [0, 1, 2, 3, 4, 5, 6, 7].map((index) =>
+      pairRow({ poolKey, elapsedBand: "1-3h", observedAt: now - 40_000 + index * 1_000 }),
+    );
+    const fast = [0, 1, 2].flatMap((chunk) =>
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((index) =>
+        pairRow({ poolKey, elapsedBand: "under-1m", observedAt: now - 3_000 + chunk * 1_000 + index }),
+      ),
+    );
+    for (const row of [...slow, ...fast]) store.recordPairObservation(row);
+    store.prunePoolObservations(poolKey, { nowMs: now, maxRows: 30, minRowsPerBand: 10 });
+    const kept = store.listPoolObservations(poolKey);
+    expect(kept).toHaveLength(30);
+    // Every slow row survived — a band at or under the share is never trimmed — and the
+    // eight dropped rows are the flood's oldest, not the slow band's.
+    const slowIds = new Set(slow.map((row) => row.requestId));
+    for (const row of kept) {
+      if (row.elapsedBand === "1-3h") expect(slowIds.has(row.requestId)).toBe(true);
+    }
+    expect(kept.filter((row) => row.elapsedBand === "under-1m")).toHaveLength(22);
+    expect(kept[kept.length - 1]?.requestId).toBe(fast[fast.length - 1]?.requestId);
+  });
 });
 
 describe("OpenRouterCacheObservationStore — fingerprint secret", () => {

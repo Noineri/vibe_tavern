@@ -226,6 +226,44 @@ describe("OpenRouterCacheObservationLearner — recording through the collector"
     expect(rows.some((row) => row.requestId === `fill-${OPENROUTER_CACHE_POOL_MAX_ROWS + 4}`)).toBe(true);
   });
 
+  test("a stream of fast pairs cannot wash the slower bands recorded earlier out of the pool", async () => {
+    // The acceptance's pruning finding: the cap used to drop the pool's OLDEST rows, so a
+    // flood of fast pairs erased the rare slow pairs a window needs. Every write now keeps
+    // a per-band share (OPENROUTER_CACHE_POOL_MIN_ROWS_PER_BAND — the estimator's own
+    // minimum band sample), and this band sits under it, so all twelve rows stay.
+    const { learner, stores } = await setup();
+    const slowRows = 12;
+    for (let index = 0; index < slowRows; index++) {
+      const row: OpenRouterCachePairObservationInsert = {
+        requestId: `slow-${index}`, poolKey: POOL_KEY, elapsedBand: "1-3h", gapMs: 90 * 60_000,
+        hit: true, cachedTokens: 1_000, inputTokens: 16_000, observedAt: FIXED_NOW - (slowRows - index) * 60_000,
+      };
+      stores.openRouterCache.recordPairObservation(row);
+    }
+    const flood = OPENROUTER_CACHE_POOL_MAX_ROWS + 30;
+    for (let index = 0; index < flood; index++) {
+      const row: OpenRouterCachePairObservationInsert = {
+        requestId: `fast-${index}`, poolKey: POOL_KEY, elapsedBand: "under-1m", gapMs: 1_000,
+        hit: index % 2 === 0, cachedTokens: 1_000, inputTokens: 16_000, observedAt: FIXED_NOW + index * 1_000,
+      };
+      stores.openRouterCache.recordPairObservation(row);
+    }
+    // The next recorded pair trims: the cap still holds, and the slow band survives whole.
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "trigger-1", sentAt: FIXED_NOW + flood * 1_000 }),
+      laterHit({ requestId: "trigger-2", sentAt: FIXED_NOW + flood * 1_000 + 30_000 }),
+    ));
+    const rows = stores.openRouterCache.listPoolObservations(POOL_KEY);
+    expect(rows).toHaveLength(OPENROUTER_CACHE_POOL_MAX_ROWS);
+    const slow = rows.filter((row) => row.elapsedBand === "1-3h");
+    expect(slow.map((row) => row.requestId)).toEqual(
+      Array.from({ length: slowRows }, (_, index) => `slow-${index}`),
+    );
+    // The trimmed rows were the flood's oldest, never the slow band's.
+    expect(rows.some((row) => row.requestId === `fast-${flood - 1}`)).toBe(true);
+    expect(rows.some((row) => row.requestId === "fast-0")).toBe(false);
+  });
+
   test("a row older than the horizon drops on the next write", async () => {
     const { learner, stores } = await setup();
     stores.openRouterCache.recordPairObservation({

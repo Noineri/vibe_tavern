@@ -98,8 +98,23 @@ describe("the shipped thresholds on held-out halves", () => {
     const result = validateCandidate("shipped", OPENROUTER_WINDOW_THRESHOLDS);
     const strong = result.cells.find((cell) => cell.curve === "no-decay 95%" && cell.sampleSize === 200);
     if (!strong) throw new Error("grid cell missing");
-    // The run it rests on: 24 of 40 held-out runs promised a window (60%).
+    // The run it rests on: 25 of 40 held-out runs promised a window (62.5%).
     expect(strong.promisedShare).toBeGreaterThanOrEqual(0.5);
+  });
+
+  test("the curve whose gaps rarely fall under a minute now promises — the walk starts where the traffic starts", () => {
+    // The acceptance's headline defect: under the superseded run-from-the-first-band walk
+    // this pool shape (no sub-minute rows at all — gapFloorMinutes 1.5) stayed collecting
+    // forever, however many observations its later bands held. The window must appear, and
+    // the pooled evidence must still hold it: at n=50 (a 25-row learn half holds no band of
+    // 20) honest silence stays; at n=200 35 of 40 runs promise a 3-minute window.
+    const result = validateCandidate("shipped", OPENROUTER_WINDOW_THRESHOLDS);
+    const sparse = result.cells.find((cell) => cell.curve === "step 30m, gaps rarely under 1m" && cell.sampleSize === 50);
+    const full = result.cells.find((cell) => cell.curve === "step 30m, gaps rarely under 1m" && cell.sampleSize === 200);
+    if (!sparse || !full) throw new Error("grid cell missing");
+    expect(sparse.promisedShare).toBe(0);
+    expect(full.promisedShare).toBeGreaterThanOrEqual(0.5);
+    expect(full.medianWindowMinutes).toBe(3);
   });
 
   test("a single run's verdict follows its realized rate", () => {

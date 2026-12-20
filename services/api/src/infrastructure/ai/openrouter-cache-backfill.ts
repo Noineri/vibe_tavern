@@ -48,10 +48,13 @@
  * Semantics matched to the live collector where history can prove them:
  *   - a pair is two CONSECUTIVE verified requests of one chat and branch —
  *     and consecutive only when NO other ledger row of that chat and branch
- *     (a warm read, a failed or unverifiable request) sits between them: the
- *     live collector would have paired the later request with that
- *     intervening one, so a pair recorded across it would teach a gap the
- *     live counts never saw;
+ *     (a warm read, a failed or unverifiable request, a row whose sentAt
+ *     cannot be parsed) sits between them: the live collector would have
+ *     paired the later request with that intervening one, so a pair recorded
+ *     across it would teach a gap the live counts never saw; a row whose
+ *     stamp cannot be parsed sits at an unknowable place in the branch's
+ *     order and blocks for exactly that reason — any doubt leaves the pair
+ *     unknown;
  *   - two verified requests sharing one millisecond of `sentAt` stay
  *     unpaired — the ledger's millisecond stamps cannot say which dispatched
  *     first (the collector's sequence order is not recoverable from history);
@@ -82,7 +85,9 @@
  *   reads local tables only.
  * - Per-branch failures are logged and skipped, never fatal: one corrupt
  *   branch (unreadable trace JSON) must not block the marker forever — its
- *   pairs stay unknown, exactly like the live path's unseen history.
+ *   pairs stay unknown, exactly like the live path's unseen history, while
+ *   the chat's OTHER branches still record (the isolation is per branch: the
+ *   catch sits inside the branch loop, and failedBranchIds holds branch ids).
  */
 
 import type { OpenRouterCacheEligiblePair } from "../../domain/chat/openrouter-cache-observation-collector.js";
@@ -161,7 +166,8 @@ export interface OpenRouterCacheBackfillStats {
 	readonly chatsScanned: number;
 	readonly branchesScanned: number;
 	readonly processedBranchIds: readonly string[];
-	/** Branches whose processing threw (logged; their pairs stay unknown). */
+	/** Branches whose processing threw (logged; their pairs stay unknown,
+	 *  while the chat's other branches still record). */
 	readonly failedBranchIds: readonly string[];
 	readonly tracesConsidered: number;
 	/** Traces that verified all the way to a fingerprinted observation. */
@@ -491,12 +497,15 @@ export async function runOpenRouterCacheBackfill(
 			// stamp sits at an unknowable side of it): the live collector would
 			// have paired the later member with that intervening request, so a
 			// pair recorded across it would teach a gap the live counts never
-			// saw.
+			// saw. Any doubt leaves the pair unknown: a row whose stamp cannot
+			// be parsed sits at an unknowable PLACE in the branch's order and
+			// may be between the members — it blocks, never waves the pair
+			// through.
 			const between = rows.some((row) => {
 				if (row.requestId === previous.row.requestId || row.requestId === next.row.requestId) return false;
 				const sentAtMs = sentAtMsByRequestId.get(row.requestId);
-				return sentAtMs !== undefined && Number.isNaN(sentAtMs) === false
-					&& sentAtMs >= previous.sentAtMs && sentAtMs <= next.sentAtMs;
+				if (sentAtMs === undefined || Number.isNaN(sentAtMs)) return true;
+				return sentAtMs >= previous.sentAtMs && sentAtMs <= next.sentAtMs;
 			});
 			if (between) {
 				pairsBlocked += 1;
@@ -518,15 +527,22 @@ export async function runOpenRouterCacheBackfill(
 	const chats = await deps.chats.listAll();
 	for (const chat of chats) {
 		chatsScanned += 1;
-		try {
-			for (const branch of await deps.chats.getBranches(chat.id)) {
+		for (const branch of await deps.chats.getBranches(chat.id)) {
+			try {
 				await processBranch(chat.id, branch.id);
-				await yieldIfDue();
+			} catch (error) {
+				// Per-branch isolation (the acceptance's finding, matching the
+				// module header and the failedBranchIds field): one branch's bad
+				// data must not abandon the chat's other branches forever — the
+				// failure is logged under the BRANCH id the field names and the
+				// walk goes on. A yield/timer failure is infrastructure, not
+				// branch data: passAborted makes it rethrow and abort the whole
+				// pass without the marker.
+				if (passAborted) throw error;
+				failedBranchIds.push(branch.id);
+				console.warn(`[openrouter-cache-backfill] branch ${branch.id} of chat ${chat.id} failed, its pairs stay unknown:`, error);
 			}
-		} catch (error) {
-			if (passAborted) throw error; // infrastructure failure: abort, no marker
-			failedBranchIds.push(chat.id);
-			console.warn(`[openrouter-cache-backfill] chat ${chat.id} failed, its pairs stay unknown:`, error);
+			await yieldIfDue();
 		}
 	}
 
@@ -580,7 +596,7 @@ export function scheduleOpenRouterCacheBackfill(
 					`${stats.pairsRefusedByDecision} refused by the decision, ${stats.pairsBlocked} blocked, ` +
 					`${stats.slices} slice(s), max slice ${Math.round(maxSlice)} ms` +
 					(stats.failedBranchIds.length > 0
-						? `, ${stats.failedBranchIds.length} chat(s) failed (see warnings above)`
+						? `, ${stats.failedBranchIds.length} branch(es) failed (see warnings above)`
 						: "") +
 					".",
 			);

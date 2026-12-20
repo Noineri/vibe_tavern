@@ -1,4 +1,4 @@
-import { and, desc, eq, lt, notInArray } from 'drizzle-orm';
+import { and, eq, inArray, lt } from 'drizzle-orm';
 import type { AppDb, DbTransaction } from '../db-connection.js';
 import {
 	openrouterCacheFingerprintKeys,
@@ -19,12 +19,17 @@ export type OpenRouterCacheLatestObservationInsert = typeof openrouterCacheLates
 export type { OpenRouterCacheFingerprintData };
 
 /** How pruning trims one pool when it is written: rows older than the horizon
- *  go, then everything beyond the newest `maxRows` goes. `nowMs` is the
- *  write-time clock; both limits are the learner's policy, not the store's. */
+ *  go, then everything beyond the newest `maxRows` goes — oldest first, but a
+ *  row whose elapsed band would fall below `minRowsPerBand` stays, so a flood
+ *  of fast pairs cannot wash the slower bands out of the pool. The cap is
+ *  honored in full whenever the per-band floors together fit under it; where
+ *  they cannot, the floors win and the pool sits above the cap. `nowMs` is the
+ *  write-time clock; every limit is the learner's policy, not the store's. */
 export interface PrunePoolOptions {
 	nowMs: number;
 	horizonMs?: number;
 	maxRows?: number;
+	minRowsPerBand?: number;
 }
 
 /**
@@ -104,8 +109,10 @@ export class OpenRouterCacheObservationStore {
 	}
 
 	/** Apply the pool's bounds when the pool is written: drop rows older than
-	 *  the horizon, then keep only the newest `maxRows` (oldest go first; the
-	 *  request id breaks observedAt ties so the trim is deterministic). */
+	 *  the horizon, then trim to the newest `maxRows` — oldest go first (the
+	 *  request id breaks observedAt ties so the trim is deterministic), but a
+	 *  row whose elapsed band would fall below `minRowsPerBand` is skipped, so
+	 *  the rare slow bands survive a flood of fast pairs. */
 	prunePoolObservations(poolKey: string, options: PrunePoolOptions): void {
 		if (options.horizonMs !== undefined) {
 			this.db
@@ -119,21 +126,39 @@ export class OpenRouterCacheObservationStore {
 				.run();
 		}
 		if (options.maxRows !== undefined) {
-			const newest = this.db
-				.select({ requestId: openrouterCachePairObservations.requestId })
+			// The pool's rows oldest first; per-band counts walk beside the trim.
+			const rows = this.db
+				.select({ requestId: openrouterCachePairObservations.requestId, elapsedBand: openrouterCachePairObservations.elapsedBand })
 				.from(openrouterCachePairObservations)
 				.where(eq(openrouterCachePairObservations.poolKey, poolKey))
-				.orderBy(desc(openrouterCachePairObservations.observedAt), desc(openrouterCachePairObservations.requestId))
-				.limit(options.maxRows);
-			this.db
-				.delete(openrouterCachePairObservations)
-				.where(
-					and(
-						eq(openrouterCachePairObservations.poolKey, poolKey),
-						notInArray(openrouterCachePairObservations.requestId, newest),
-					),
-				)
-				.run();
+				.orderBy(openrouterCachePairObservations.observedAt, openrouterCachePairObservations.requestId)
+				.all();
+			const bandCounts = new Map<string, number>();
+			for (const row of rows) bandCounts.set(row.elapsedBand, (bandCounts.get(row.elapsedBand) ?? 0) + 1);
+			// Mark oldest-first deletions until the cap fits, skipping rows whose
+			// band would fall below the share (their bands' rare observations are
+			// what a window needs — the learner's policy, passed per write).
+			const doomed: string[] = [];
+			let remaining = rows.length;
+			for (const row of rows) {
+				if (remaining <= options.maxRows) break;
+				const bandCount = bandCounts.get(row.elapsedBand) ?? 0;
+				if (options.minRowsPerBand !== undefined && bandCount <= options.minRowsPerBand) continue;
+				bandCounts.set(row.elapsedBand, bandCount - 1);
+				doomed.push(row.requestId);
+				remaining -= 1;
+			}
+			if (doomed.length > 0) {
+				this.db
+					.delete(openrouterCachePairObservations)
+					.where(
+						and(
+							eq(openrouterCachePairObservations.poolKey, poolKey),
+							inArray(openrouterCachePairObservations.requestId, doomed),
+						),
+					)
+					.run();
+			}
 		}
 	}
 

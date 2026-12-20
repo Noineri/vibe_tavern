@@ -598,7 +598,10 @@ describe("OpenRouterCacheSection warming hints per model family (implicit cache 
       </LocaleProvider>,
     );
     openDisclosure(view, ru.openrouter_cache_title);
-    // getByText matches the WHOLE string — a clamped or truncated line would not.
+    // getByText matches the whole text node, so a CSS-clamped line would still
+    // match it — what this assertion catches is SHORTENED copy. The line staying
+    // unclamped rests on the component's markup classes (the hint elements carry
+    // no clamp or truncate utilities), not on this query.
     expect(view.getByText(ru.openrouter_warming_enabled_hint_gemini)).toBeTruthy();
     expect(view.getByText(ru.openrouter_gemini_order_hint)).toBeTruthy();
   });

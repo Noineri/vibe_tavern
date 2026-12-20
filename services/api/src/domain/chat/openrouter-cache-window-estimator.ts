@@ -9,52 +9,68 @@ import { OPENROUTER_CACHE_HORIZON_MS, OPENROUTER_ELAPSED_BANDS } from "./openrou
 // the display anchors a window to the completion of the branch's latest hit, and nothing
 // here adds a hit's time to it (a hit extends a cache, not the estimate).
 //
-// The supervisor's design, fixed with step 5 (the packet's seven rules):
+// The supervisor's design, fixed with step 5 and rewritten by the acceptance round, whose
+// walk supersedes the step-5 "unbroken run from the first band" rule (AD-035): the old rule
+// kept a pool whose gaps rarely fall under a minute collecting forever, and reading a reply
+// then writing the next turn minutes later is the owner's normal rhythm. The rules now:
 //   1. pool the pairs band by band in rising order — a running eligible total and a running
 //      hit total;
-//   2. a band is supported when its OWN eligible count reaches the named minimum and the
-//      Wilson lower bound — at the named confidence — of the POOLED rate up to that band
-//      reaches the named floor;
-//   3. the window is the end of the last supported band in an unbroken run from the FIRST
-//      band; the first unsupported band ends the run, and the bands after it are not looked
-//      at (so a pool whose early bands are empty or sparse stays `collecting` no matter how
-//      many observations its late bands hold — the run never starts);
-//   4. no band supported → `collecting`, with the pool's observations so far and the number
+//   2. a band with NO observations is skipped — it neither ends the run nor extends the
+//      window;
+//   3. a band WITH observations but fewer than the named minimum rides along: its rows pool
+//      in for the bands above it, but it can neither support nor contradict the promise (the
+//      agent's reading, named so the supervisor can overrule it — at the shipped floor and z
+//      even ten all-hit observations bound below the floor, so letting sub-minimum bands
+//      contradict would re-create the collecting-forever state this walk replaced);
+//   4. a band whose OWN eligible count reaches the named minimum is decisive: the Wilson
+//      lower bound — at the named confidence — of the POOLED rate up to that band either
+//      clears the named floor (the band is supported and the window extends to its end) or
+//      falls below it (the data contradicts the promise, the run ends there, and no band
+//      after it is looked at);
+//   5. no band supported → `collecting`, with the pool's observations so far and the number
 //      the minimum asks for;
-//   5. `hitRatePercent` is the pooled rate inside the window, rounded down — never the best
+//   6. `hitRatePercent` is the pooled rate inside the window, rounded down — never the best
 //      band, never an average of bands' rates;
-//   6. no extrapolation — the window never runs past the last band that has an observation;
-//   7. never reset on a hit — anchoring is the caller's job, nothing here reads a hit's time.
+//   7. no extrapolation — the window never runs past the last band that has an observation;
+//   8. never reset on a hit — anchoring is the caller's job, nothing here reads a hit's time.
 
-/** The minimum of eligible observations a single band must hold before the walk may call it
- *  supported. PROVISIONAL — the report's step-4 starting figure ("20 observations in a band"),
- *  chosen before any real observation exists (step 1 only starts collecting); the seeded
- *  validation kept it: it refuses pools of 50–120 rows (silent, honest) and, with the floor
- *  below, it is what keeps a 60%-true route unpromised. To be re-chosen from real
- *  observations once the collector has gathered a pool's worth — the validation command
+/** The minimum of eligible observations a single band must hold before the walk may treat it
+ *  as decisive — the band supports a window only at this size, and (the acceptance round's
+ *  ride-along rule) a band below it contradicts nothing either: its rows pool in for the
+ *  bands above, but they can never end the run on their own. PROVISIONAL — the report's
+ *  step-4 starting figure ("20 observations in a band"), chosen before any real observation
+ *  exists (step 1 only starts collecting); the seeded validation kept it, re-run under the
+ *  acceptance's walk: it refuses pools of 50–120 rows (silent, honest — 0.0% promised at
+ *  n=50, 2.5% at n=120 in every curve) and, with the floor below, it is what keeps a
+ *  60%-true route unpromised. To be re-chosen from real observations once the collector has
+ *  gathered a pool's worth — the validation command
  *  (scripts/validate-cache-window-estimator.ts) reads a database path exactly for that day. */
 export const OPENROUTER_WINDOW_MIN_BAND_SAMPLE = 20;
 
 /** The Wilson bound's z: 1.645 is the ONE-SIDED 95% normal quantile — the form a
  *  lower-bound floor needs ("95%-confident that the true rate is at least the floor").
  *  PROVISIONAL — the report's step-4 starting figure was the two-sided 95% z (1.96); the
- *  seeded validation moved the form, not the confidence: at the learner's 200-row pool cap
- *  the learn half's first band holds only ~20 observations, where only near-perfect samples
- *  clear the two-sided floor — every promise carried a ~100% point rate and 35% of promises
- *  broke on held-out halves (candidates "start 20/95%t/0.8", n=200 rows). The one-sided
- *  bound also admits ~95%-rate samples whose promises hold: the violated share stayed 6/40
- *  in every n=200 cell while promises rose 42.5%→60.0% and broken promises fell 35.3%→25.0%
- *  (candidates "shipped 20/95%o/0.8"). Re-chosen from real observations the same way once
+ *  seeded validation moved the form, not the confidence, and the acceptance round re-ran it
+ *  on the new walk: at the learner's 200-row pool cap the learn half's first observed band
+ *  holds only ~20 observations, where only near-perfect samples clear the two-sided floor —
+ *  promises stayed rare and broke often (candidates "start 20/95%t/0.8", n=200 rows:
+ *  40.0–45.0% promised, 12.5–15.0% violated, up to 37.5% of the promising runs broken).
+ *  The one-sided bound admits ~95%-rate samples whose promises hold: under the same walk
+ *  the violated share stayed 5–6 of 40 in every n=200 cell (12.5–15.0%) while promises rose
+ *  to 60.0–62.5% (candidates "shipped 20/95%o/0.8") — and on the validation's new
+ *  rarely-under-a-minute curve the shipped set promises on 87.5% of the n=200 runs the old
+ *  walk would have silenced forever. Re-chosen from real observations the same way once
  *  step 1 has gathered pools. */
 export const OPENROUTER_WINDOW_WILSON_Z = 1.645;
 
 /** The floor the pooled Wilson lower bound must reach for a band to count as supported: the
  *  pool only promises a window where it is at least 95%-confident (one-sided) that at least
  *  80% of comparable requests hit. PROVISIONAL — the report's step-4 starting figure ("a
- *  floor of 0.8"), kept by the seeded validation: lowering it to 0.7 made the estimator
- *  promise on a route whose true rate (60%) sits under the floor itself — 5% of runs, 100%
- *  of them broken (candidate "looser 20/95%t/0.7", below-floor 60m curve, n=200) — exactly
- *  the false promise the report forbids. */
+ *  floor of 0.8"), kept by the seeded validation and re-confirmed under the acceptance's
+ *  walk: lowering it to 0.7 made the estimator promise on a route whose true rate (60%)
+ *  sits under the floor itself — 5% of runs, 100% of them broken (candidate
+ *  "looser 20/95%t/0.7", below-floor 60m curve, n=200) — exactly the false promise the
+ *  report forbids. */
 export const OPENROUTER_WINDOW_HIT_FLOOR = 0.8;
 
 /** The shipped thresholds as one value — what `estimateOpenRouterLearnedWindow` runs with.
@@ -156,18 +172,18 @@ export function estimateOpenRouterLearnedWindowWith(
   }
   if (totalEligible === 0) return null;
 
-  // The walk: bands in rising order, pooled running totals, ending at the FIRST unsupported
-  // band (rule 3). Only bands with a finite end are walked (all but the open-ended last one):
-  // a window needs a finite edge to end at, so the open-ended band's evidence — however
-  // strong — cannot extend the countdown past the last finite edge (rule 6 applied to the
-  // open band; the agent's reading). Its observations still count toward the pool's total
-  // (the collecting count below), just never toward a window.
+  // The walk: bands in rising order, pooled running totals (rules 2–4). Only bands with a
+  // finite end are walked (all but the open-ended last one): a window needs a finite edge to
+  // end at, so the open-ended band's evidence — however strong — cannot extend the countdown
+  // past the last finite edge (rule 7 applied to the open band; the agent's reading). Its
+  // observations still count toward the pool's total (the collecting count below), just
+  // never toward a window.
   let pooledEligible = 0;
   let pooledHits = 0;
   // The windowed totals — the running totals as they stood at the LAST SUPPORTED band.
   // Kept distinct from the running ones on purpose: the band that ends the run has already
   // joined the running totals when it is judged, and its rows lie OUTSIDE the window (rule
-  // 5 — the rate and the count are the window's, not the walk's).
+  // 6 — the rate and the count are the window's, not the walk's).
   let windowedEligible = 0;
   let windowedHits = 0;
   let windowEndMinutes: number | null = null;
@@ -176,27 +192,34 @@ export function estimateOpenRouterLearnedWindowWith(
     const bandEnd = OPENROUTER_ELAPSED_BANDS[index + 1];
     if (band === undefined || bandEnd === undefined) break;
     const own = byBand.get(band.band) ?? { hits: 0, eligible: 0 };
+    // Rule 2: an empty band is skipped — it neither ends the run nor extends the window.
+    // The run starts where the pool's traffic starts and grows through the observed bands.
+    if (own.eligible === 0) continue;
     pooledEligible += own.eligible;
     pooledHits += own.hits;
-    // Rule 2: the band's OWN count reaches the minimum, and the POOLED rate up to here
-    // clears the floor on its Wilson lower bound. Both, always — neither alone.
-    const supported =
-      own.eligible >= thresholds.minBandSample &&
-      wilsonLowerBound(pooledHits, pooledEligible, thresholds.wilsonZ) >= thresholds.hitFloor;
-    if (!supported) break;
+    // Rule 3: below the named minimum a band is not yet decisive evidence. Its rows pool
+    // in for the bands above it (a small band's misses still drag the pooled bound down —
+    // that is how sparse data vetoes a window), but it supports nothing and contradicts
+    // nothing on its own.
+    if (own.eligible < thresholds.minBandSample) continue;
+    // Rule 4: the band's OWN count reaches the minimum — the pooled bound up to here is
+    // decisive. Clearing the floor extends the window; falling below it contradicts the
+    // promise and ends the run, no band after it looked at.
+    const pooledBound = wilsonLowerBound(pooledHits, pooledEligible, thresholds.wilsonZ);
+    if (pooledBound < thresholds.hitFloor) break;
     windowEndMinutes = bandEnd.fromMinutes;
     windowedEligible = pooledEligible;
     windowedHits = pooledHits;
   }
 
   if (windowEndMinutes === null) {
-    // Rule 4: nothing promised. `sampleCount` is the pool's observations so far — every
+    // Rule 5: nothing promised. `sampleCount` is the pool's observations so far — every
     // band's, including late ones the walk never reached (step 5 shows the count as
     // "learning … so far", so it should say what the pool actually holds); `needed` is what
-    // one band must reach for the run to start.
+    // one band must reach to become decisive.
     return { collecting: true, sampleCount: totalEligible, needed: thresholds.minBandSample };
   }
-  // Rule 5: the pooled rate inside the window, rounded down — the windowed totals, which
+  // Rule 6: the pooled rate inside the window, rounded down — the windowed totals, which
   // stop at the last supported band.
   const hitRatePercent = Math.floor((windowedHits / windowedEligible) * 100);
   return { windowMs: windowEndMinutes * 60_000, hitRatePercent, sampleCount: windowedEligible };

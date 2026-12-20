@@ -8,12 +8,14 @@ import {
 } from "../src/domain/chat/openrouter-cache-window-estimator.js";
 
 // The window estimator of the implicit-cache report's step 4, pinned rule by rule: null
-// without observations, `collecting` while the first band's run has not started, the window
-// stopping at the first unsupported band (and at a hole of no observations), no
-// extrapolation past the last observed band (the open-ended band never extends a window),
-// the pooled rate rounded down, a pool's bands never mixing into one flat rate, and the
-// ageing horizon reading only in-horizon rows. Each assertion would fail if its rule were
-// removed from the estimator (the removal is named in the test's comment).
+// without observations, `collecting` while nothing supports a window yet, the walk skipping
+// a band with no observations (it neither ends the run nor extends the window), a band below
+// the named minimum riding along (its rows pool in; it supports and contradicts nothing),
+// a min-sized band's pooled bound below the floor contradicting the promise and ending the
+// run there, no extrapolation past the last observed band (the open-ended band never extends
+// a window), the pooled rate rounded down, a pool's bands never mixing into one flat rate,
+// and the ageing horizon reading only in-horizon rows. Each assertion would fail if its rule
+// were removed from the estimator (the removal is named in the test's comment).
 
 const NOW = Date.parse("2026-03-01T00:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -78,8 +80,9 @@ describe("estimateOpenRouterLearnedWindow", () => {
   });
 
   test("a pool whose first band is supported and whose second is not stops at the first band's end", () => {
-    // Unbroken-run rule: the second band's weakness (its own count is fine, its hits are
-    // not — pooled 25/45) ends the run right there; the window is the first band's end.
+    // Contradiction rule: the second band reaches the minimum, and the pooled bound up to
+    // it (25/45 ≈ 0.45 at the shipped z) falls below the floor — the data contradicts the
+    // promise, the run ends right there, and the window is the first band's end.
     const estimate = estimateOpenRouterLearnedWindow(
       [...bandPairs(0, 20, 20), ...bandPairs(1, 25, 5)],
       NOW,
@@ -87,22 +90,77 @@ describe("estimateOpenRouterLearnedWindow", () => {
     expect(estimate).toEqual({ windowMs: 1 * MINUTE_MS, hitRatePercent: 100, sampleCount: 20 });
   });
 
-  test("a hole of no observations after the first band stops the window there", () => {
-    // Same rule at its sharpest: the second band is EMPTY. A strong late band (40/40 at
-    // 5–10m) may not bridge the hole — bands after the first unsupported one are not looked
-    // at, so they contribute neither window nor rate nor count.
+  test("twenty hits only in 1-3m give a three-minute window", () => {
+    // Empty-band rule: the under-1m band holds no observations and is skipped — it neither
+    // ends the run nor extends the window. The run starts at 1–3m: the band's own count
+    // reaches the minimum and the pooled 20/20 bound (≈ 0.88) clears the floor, so the
+    // window is that band's end (3 minutes). Under the superseded run-from-the-first-band
+    // rule this pool stayed collecting forever — the acceptance replaced that rule.
+    const estimate = estimateOpenRouterLearnedWindow(bandPairs(1, 20, 20), NOW);
+    expect(estimate).toEqual({ windowMs: 3 * MINUTE_MS, hitRatePercent: 100, sampleCount: 20 });
+  });
+
+  test("ten observations under a minute and twenty hits in 1-3m give a three-minute window", () => {
+    // Ride-along rule: the ten sub-minute observations sit below the named minimum, so the
+    // band supports nothing and contradicts nothing — at the shipped floor and z even ten
+    // all-hit observations bound at ≈ 0.787, under the floor, so a sub-minimum band could
+    // never survive a contradicting walk. The run continues to 1–3m, whose pooled bound now
+    // rides over 30/30 observations: the window is three minutes and the count is the
+    // window's 30 — the small band's rows are inside the promise, not discarded.
     const estimate = estimateOpenRouterLearnedWindow(
-      [...bandPairs(0, 20, 20), ...bandPairs(2, 40, 40)],
+      [...bandPairs(0, 10, 10), ...bandPairs(1, 20, 20)],
+      NOW,
+    );
+    expect(estimate).toEqual({ windowMs: 3 * MINUTE_MS, hitRatePercent: 100, sampleCount: 30 });
+  });
+
+  test("misses under a minute that pull the pooled bound below the floor promise nothing", () => {
+    // Contradiction rule, two shapes. A min-sized sub-minute band of misses (5/25 bounds
+    // at ≈ 0.10) contradicts the promise itself and ends the run — collecting. And a small
+    // band of misses (below the minimum, so it contradicts nothing alone) still vetoes a
+    // later strong band through the pooled total: 20/30 bounds at ≈ 0.52, below the floor,
+    // so the run ends at 1–3m and nothing is promised.
+    const minSized = estimateOpenRouterLearnedWindow(bandPairs(0, 25, 5), NOW);
+    expect(minSized).toEqual({ collecting: true, sampleCount: 25, needed: 20 });
+    const riding = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 10, 0), ...bandPairs(1, 20, 20)],
+      NOW,
+    );
+    expect(riding).toEqual({ collecting: true, sampleCount: 30, needed: 20 });
+  });
+
+  test("a hole of no observations after a supported band still ends the window at the last supported band", () => {
+    // Empty-band rule across a hole: the 1–3m band holds nothing and is skipped — it
+    // neither ends the run nor extends the window. The walk resumes at 3–5m, whose own
+    // count reaches the minimum and whose pooled 40/40 bound clears the floor, so the
+    // window ends at the LAST supported band's end (5 minutes) — never past it.
+    const estimate = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 20, 20), ...bandPairs(2, 20, 20)],
+      NOW,
+    );
+    expect(estimate).toEqual({ windowMs: 5 * MINUTE_MS, hitRatePercent: 100, sampleCount: 40 });
+  });
+
+  test("a contradicting band after a hole ends the run — the window stays at the last supported band", () => {
+    // Contradiction rule across a hole: the empty 1–3m band is skipped, and the first
+    // OBSERVING band after it (20 observations, 14 hits — pooled 34/40 ≈ 0.74 at the
+    // shipped z) falls below the floor. The run ends there and no band after it is looked
+    // at, so the window is the last supported band's end (1 minute).
+    const estimate = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 20, 20), ...bandPairs(2, 20, 14)],
       NOW,
     );
     expect(estimate).toEqual({ windowMs: 1 * MINUTE_MS, hitRatePercent: 100, sampleCount: 20 });
   });
 
-  test("many observations only in late bands stay collecting — the run never starts", () => {
-    // Unbroken-run rule from the FIRST band: a well-supported 5–10m band with nothing
-    // before it promises nothing, however many observations it holds.
+  test("observations only in a late band start the run there — the window ends at the late band's end", () => {
+    // Empty-band rule, sharpest shape: nothing before 5–10m holds observations, and under
+    // the superseded run-from-the-first-band rule this pool stayed collecting however many
+    // observations its late band held (the acceptance's headline defect). The run now
+    // starts at the first band that holds observations: 40/40 clears both arms, so the
+    // window is that band's end (10 minutes).
     const estimate = estimateOpenRouterLearnedWindow(bandPairs(3, 40, 40), NOW);
-    expect(estimate).toEqual({ collecting: true, sampleCount: 40, needed: 20 });
+    expect(estimate).toEqual({ windowMs: 10 * MINUTE_MS, hitRatePercent: 100, sampleCount: 40 });
   });
 
   test("hitRatePercent rounds down", () => {
@@ -136,8 +194,10 @@ describe("estimateOpenRouterLearnedWindow", () => {
 
   test("the named minimum bites beyond the Wilson bound", () => {
     // Minimum rule: 16/16 all-hits clears the Wilson floor (≈ 0.855 at the shipped z) but
-    // sits under the minimum of 20 — still collecting. At 20/20 it promises. Removing the
-    // minimum fails the first half; removing the bound fails the 18/20 case below.
+    // sits under the minimum of 20 — the band rides along, supporting and contradicting
+    // nothing, so the pool stays collecting. At 20/20 it promises. Removing the minimum
+    // fails the first half (16/16 would then be decisive and support); removing the bound
+    // fails the 18/20 case below.
     const sparse = estimateOpenRouterLearnedWindow(bandPairs(0, 16, 16), NOW);
     expect(sparse).toEqual({ collecting: true, sampleCount: 16, needed: 20 });
     const enough = estimateOpenRouterLearnedWindow(bandPairs(0, 20, 20), NOW);
@@ -146,8 +206,9 @@ describe("estimateOpenRouterLearnedWindow", () => {
 
   test("the Wilson floor bites beyond the bare rate", () => {
     // Bound rule: 18/20 is a 90% rate — above the 0.8 floor as a point estimate — but its
-    // Wilson lower bound at the shipped z (≈ 0.738) does not clear the floor, so it is not
-    // supported. (19/20, at ≈ 0.804, does clear it — the boundary the validation chose.)
+    // Wilson lower bound at the shipped z (≈ 0.738) does not clear the floor, so the band
+    // contradicts the promise and the run ends: collecting. (19/20, at ≈ 0.804, does clear
+    // it — the boundary the validation chose.)
     const estimate = estimateOpenRouterLearnedWindow(bandPairs(0, 20, 18), NOW);
     expect(estimate).toEqual({ collecting: true, sampleCount: 20, needed: 20 });
   });

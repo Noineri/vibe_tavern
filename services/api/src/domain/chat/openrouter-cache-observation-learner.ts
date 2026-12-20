@@ -40,9 +40,20 @@ export const OPENROUTER_ELAPSED_BANDS = [
 ] as const;
 
 /** The named maximum of observation rows per pool (the agent's figure — generous enough for
- * stable per-band counts, bounded so a hot route cannot grow the table without end); beyond it
- * the oldest rows go on the next write to that pool. */
+ *  stable per-band counts, bounded so a hot route cannot grow the table without end); beyond it
+ *  the oldest rows go on the next write to that pool, except that every elapsed band keeps at
+ *  least OPENROUTER_CACHE_POOL_MIN_ROWS_PER_BAND of its rows. */
 export const OPENROUTER_CACHE_POOL_MAX_ROWS = 200;
+
+/** The named per-band share pruning always keeps (the acceptance round's finding: with only
+ *  the row cap, a stream of fast pairs erases the rare slow pairs a learned window needs, so
+ *  the cap now protects a floor of every band on each write). The figure is the agent's
+ *  reading, named so the supervisor can overrule it: it equals the estimator's
+ *  OPENROUTER_WINDOW_MIN_BAND_SAMPLE, so a band the pool has begun to measure is never washed
+ *  out by faster traffic before it can reach sample size; and nine bands at this floor (180
+ *  rows) fit under the 200-row cap, so the cap stays exactly honorable even when every band
+ *  sits at its floor. */
+export const OPENROUTER_CACHE_POOL_MIN_ROWS_PER_BAND = 20;
 
 /** The named ageing horizon in days (the agent's figure: weeks of history answer "how long do
  * hits tend to last" without keeping stale rows forever); older rows go when the pool is
@@ -152,7 +163,12 @@ export class OpenRouterCacheObservationLearner {
       observedAt: next.sentAt,
     };
     this.store.recordPairObservation(row);
-    this.store.prunePoolObservations(row.poolKey, { nowMs: this.now(), horizonMs: OPENROUTER_CACHE_HORIZON_MS, maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS });
+    this.store.prunePoolObservations(row.poolKey, {
+      nowMs: this.now(),
+      horizonMs: OPENROUTER_CACHE_HORIZON_MS,
+      maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS,
+      minRowsPerBand: OPENROUTER_CACHE_POOL_MIN_ROWS_PER_BAND,
+    });
     this.recordLatest(next, row.poolKey);
   }
 

@@ -142,4 +142,42 @@ describe("i18n count pluralization", () => {
 		expect(String(ruInst.t("copilot_context_digest_caption", { n: 5, count: 5 }))).toBe("5 сообщений");
 		expect(String(ruInst.t("copilot_context_digest_caption", { n: 21, count: 21 }))).toBe("21 сообщение");
 	});
+
+	it("the learned cache-window tooltip declines (the acceptance round: every form carried one text, so 21 read plural)", async () => {
+		const enInst = await makeInstance("en");
+		expect(String(enInst.t("quota_chat_cache_hint_learned", { count: 1, percent: 90 }))).toBe(
+			"Learned from 1 earlier request on this route: 90% still hit within this time. An estimate, not a provider expiry.",
+		);
+		expect(String(enInst.t("quota_chat_cache_hint_learned", { count: 21, percent: 90 }))).toBe(
+			"Learned from 21 earlier requests on this route: 90% still hit within this time. An estimate, not a provider expiry.",
+		);
+
+		const ruInst = await makeInstance("ru");
+		// _one fires for 1 and 21 — dative singular ("по 21 прошлому запросу").
+		expect(String(ruInst.t("quota_chat_cache_hint_learned", { count: 1, percent: 90 }))).toBe(
+			"По 1 прошлому запросу на этом маршруте: в 90% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learned", { count: 21, percent: 90 }))).toBe(
+			"По 21 прошлому запросу на этом маршруте: в 90% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learned", { count: 2, percent: 90 }))).toBe(
+			"По 2 прошлым запросам на этом маршруте: в 90% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learned", { count: 5, percent: 90 }))).toBe(
+			"По 5 прошлым запросам на этом маршруте: в 90% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
+		);
+		// The learning hint declines its noun too ("наблюдение / наблюдения / наблюдений").
+		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 1 }))).toBe(
+			"Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: 1.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 2 }))).toBe(
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдения: 2.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 5 }))).toBe(
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: 5.",
+		);
+		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 21 }))).toBe(
+			"Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: 21.",
+		);
+	});
 });

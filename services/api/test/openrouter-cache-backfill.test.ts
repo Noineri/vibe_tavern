@@ -59,6 +59,8 @@ interface SendOptions {
 	messageId: string;
 	/** Dispatch stamp for the ledger row (epoch ms). */
 	sentAtMs: number;
+	/** The branch the row and trace belong to (the isolation fixtures use a second one). */
+	branchId?: string;
 	/** The response id the trace's steps carry; null = steps carry none. */
 	responseId?: string | null;
 	/** The ledger row's generation id; defaults to the trace's response id. */
@@ -110,6 +112,7 @@ async function setup(): Promise<Fixture> {
 async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 	const {
 		requestId, messageId, sentAtMs, turns,
+		branchId = "branch",
 		responseId = `gen-${requestId}`,
 		generationId = responseId,
 		model = MODEL,
@@ -119,7 +122,7 @@ async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 		purpose = "chat",
 	} = options;
 	fixture.requests.dispatch({
-		requestId, providerProfileId: PROFILE, keyRevision: REV, chatId: "chat", branchId: "branch",
+		requestId, providerProfileId: PROFILE, keyRevision: REV, chatId: "chat", branchId,
 		purpose, sentAt: iso(sentAtMs), freeAttempt: false,
 	});
 	const settlement: OpenRouterSettlement = { provider: PROVIDER, serviceTier: TIER, pinMismatch: false, firstResponseAt: sentAtMs };
@@ -129,7 +132,7 @@ async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 	fixture.requests.settle(requestId, settlement);
 	const trace: PromptTrace = await fixture.stores.traces.saveTrace({
 		chatId: "chat",
-		branchId: "branch",
+		branchId,
 		messageId,
 		model,
 		presetName: "preset",
@@ -247,6 +250,29 @@ describe("runOpenRouterCacheBackfill — the rule-1 refusals", () => {
 		expect(pairRows(fixture)).toHaveLength(0);
 	});
 
+	test("a trace without a final request payload produces none", async () => {
+		const fixture = await setup();
+		const sentAt1 = Date.now() - 30_000;
+		const created1 = await send(fixture, { requestId: "req-1", messageId: "msg-1", sentAtMs: sentAt1, turns: 2 });
+		// The trace exists, its steps carry the response id and the row settles
+		// with usage — but its stored finalPayload carries no `messages` array,
+		// so there is nothing to hash: the trace refuses and the pair stays
+		// unknown.
+		fixture.requests.dispatch({ requestId: "req-2", providerProfileId: PROFILE, keyRevision: REV, chatId: "chat", branchId: "branch", purpose: "chat", sentAt: iso(created1), freeAttempt: false });
+		fixture.requests.settle("req-2", { generationId: "gen-req-2", provider: PROVIDER, serviceTier: TIER, inputTokens: 16_000, cacheReadTokens: 8_000, firstResponseAt: created1, pinMismatch: false });
+		await fixture.stores.traces.saveTrace({
+			chatId: "chat", branchId: "branch", messageId: "msg-2", model: MODEL, presetName: "preset",
+			assembledLayers: [], tokenAccounting: {}, finalPayload: {}, activatedLoreEntries: [],
+			activatedLoreDetail: [], retrievedMemories: [], scriptInjections: [], latencyMs: 60_000,
+			providerResponse: { mode: "stream", steps: [{ response: { id: "gen-req-2" }, usage: { inputTokens: 16 } }] },
+		});
+		const stats = await fixture.run();
+		expect(stats.refusedNoPayload).toBe(1);
+		expect(stats.tracesVerified).toBe(1); // the first request verifies alone — a cold start
+		expect(stats.pairsRecorded).toBe(0);
+		expect(pairRows(fixture)).toHaveLength(0);
+	});
+
 	test("a trace whose payload and row disagree on the model produces none", async () => {
 		const fixture = await setup();
 		const sentAt1 = Date.now() - 30_000;
@@ -320,6 +346,23 @@ describe("runOpenRouterCacheBackfill — the rule-1 refusals", () => {
 		expect(stats.pairsRecorded).toBe(0);
 		expect(pairRows(fixture)).toHaveLength(0);
 	});
+
+	test("an intervening row whose sentAt cannot be parsed blocks the pair — doubt is never a green light", async () => {
+		const fixture = await setup();
+		const sentAt1 = Date.now() - 30_000;
+		const created1 = await send(fixture, { requestId: "req-1", messageId: "msg-1", sentAtMs: sentAt1, turns: 2 });
+		// The row exists between the two members but its dispatch stamp is
+		// unreadable: it cannot be placed inside or outside the pair, so by the
+		// module's own rule (any doubt leaves the pair unknown) it blocks.
+		fixture.requests.dispatch({ requestId: "warm-bad", providerProfileId: PROFILE, keyRevision: REV, chatId: "chat", branchId: "branch", purpose: "warm", sentAt: "not-a-stamp", freeAttempt: false });
+		fixture.requests.settle("warm-bad", { generationId: "gen-warm-bad", provider: PROVIDER, serviceTier: TIER, inputTokens: 16_000, cacheReadTokens: 8_000, pinMismatch: false });
+		await send(fixture, { requestId: "req-2", messageId: "msg-2", sentAtMs: created1, turns: 3 });
+		const stats = await fixture.run();
+		expect(stats.tracesVerified).toBe(2);
+		expect(stats.pairsBlocked).toBe(1);
+		expect(stats.pairsRecorded).toBe(0);
+		expect(pairRows(fixture)).toHaveLength(0);
+	});
 });
 
 describe("runOpenRouterCacheBackfill — once, and idempotent", () => {
@@ -349,6 +392,48 @@ describe("runOpenRouterCacheBackfill — once, and idempotent", () => {
 		expect(second.chatsScanned).toBe(0);
 		expect(second.tracesConsidered).toBe(0);
 		expect(pairRows(fixture)).toHaveLength(1);
+	});
+});
+
+describe("runOpenRouterCacheBackfill — per-branch isolation", () => {
+	test("one branch's failure abandons nothing: the chat's other branches still record, and the stats name the failed branch", async () => {
+		const fixture = await setup();
+		// A second branch of the same chat, with the message rows its traces' FKs hang off.
+		const stamp = new Date(Date.now()).toISOString();
+		fixture.stores.db.insert(chatBranches).values({ id: "branch-2", chatId: "chat", label: "Second", createdAt: stamp }).run();
+		fixture.stores.db.insert(messages).values([
+			{ id: "msg-b2-1", chatId: "chat", branchId: "branch-2", role: "assistant", authorType: "assistant", position: 1, content: "", state: "completed", createdAt: stamp, updatedAt: stamp },
+			{ id: "msg-b2-2", chatId: "chat", branchId: "branch-2", role: "assistant", authorType: "assistant", position: 2, content: "", state: "completed", createdAt: stamp, updatedAt: stamp },
+		]).run();
+		// A verifiable pair on EACH branch — and the first branch's trace read
+		// throws: the corrupt-data shape the per-branch isolation exists for.
+		const sentAt1 = Date.now() - 30_000;
+		const createdF1 = await send(fixture, { requestId: "req-f1", messageId: "msg-1", sentAtMs: sentAt1, turns: 2 });
+		await send(fixture, { requestId: "req-f2", messageId: "msg-2", sentAtMs: createdF1, turns: 3 });
+		const createdG1 = await send(fixture, { requestId: "req-g1", messageId: "msg-b2-1", branchId: "branch-2", sentAtMs: sentAt1, turns: 2 });
+		await send(fixture, { requestId: "req-g2", messageId: "msg-b2-2", branchId: "branch-2", sentAtMs: createdG1, turns: 3 });
+		const traces = fixture.stores.traces;
+		const stats = await runOpenRouterCacheBackfill({
+			chats: fixture.stores.chats,
+			traces: {
+				listTraceResponseMeta: (chatId, branchId, createdAfter) => {
+					if (branchId === "branch") throw new Error("unreadable trace index");
+					return traces.listTraceResponseMeta(chatId, branchId, createdAfter);
+				},
+				getTrace: (id) => traces.getTrace(id),
+			},
+			requests: fixture.requests,
+			learner: fixture.learner,
+			db: fixture.stores.db,
+		});
+		// The failure is named by BRANCH id (the field's own name), the pass went on, and
+		// the second branch's pair recorded through the real decision and learner.
+		expect(stats.failedBranchIds).toEqual(["branch"]);
+		expect(stats.processedBranchIds).toEqual(["branch", "branch-2"]);
+		expect(stats.pairsRecorded).toBe(1);
+		expect(stats.markedComplete).toBe(true);
+		expect(pairRows(fixture)).toHaveLength(1);
+		expect(fixture.learner.counts(POOL_KEY)).toHaveLength(1);
 	});
 });
 

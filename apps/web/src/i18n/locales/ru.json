@@ -5129,12 +5129,12 @@
   "quota_chat_unknown_count_many": "Неизвестных списаний: {count}",
   "quota_chat_unknown_count_one": "Неизвестных списаний: {count}",
   "quota_chat_unknown_count_other": "Неизвестных списаний: {count}",
-  "quota_chat_cache_hint_learned_one": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
+  "quota_chat_cache_hint_learned_one": "По {count} прошлому запросу на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
   "quota_chat_cache_hint_learned_few": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
   "quota_chat_cache_hint_learned_many": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
   "quota_chat_cache_hint_learned_other": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
-  "quota_chat_cache_hint_learning_one": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}.",
-  "quota_chat_cache_hint_learning_few": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}.",
+  "quota_chat_cache_hint_learning_one": "Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: {count}.",
+  "quota_chat_cache_hint_learning_few": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдения: {count}.",
   "quota_chat_cache_hint_learning_many": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}.",
   "quota_chat_cache_hint_learning_other": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}."
 }

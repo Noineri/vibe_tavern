@@ -78,18 +78,27 @@ export interface DecayCurveSpec {
   beforeRate: number;
   /** The hit share after the cache is gone (the decay's floor). */
   afterFloor: number;
+  /** An optional lower clamp on the drawn gaps, in minutes — the traffic shape, not the
+   *  decay: a floor above one minute lifts every shorter draw to the floor, so the
+   *  sub-minute band holds no rows at all. That is the limiting shape of "gaps rarely fall
+   *  under a minute" — the owner's rhythm (reading a reply, then writing the next turn
+   *  minutes later) — the pool shape the superseded run-from-the-first-band walk locked out
+   *  of any window forever. */
+  gapFloorMinutes?: number;
 }
 
 /** The curves the thresholds must survive: no decay (the estimator may promise widely), two
  *  step lifetimes (a hard cliff at 5 and 30 minutes), a smooth exponential decay over two
- *  hours, and a route whose true rate never reaches the 0.8 floor at all (a conservative
- *  estimator must promise nothing there). */
+ *  hours, a route whose true rate never reaches the 0.8 floor at all (a conservative
+ *  estimator must promise nothing there), and a step curve whose gaps rarely fall under a
+ *  minute — the owner's normal rhythm, the pool shape the old walk never promised on. */
 export const VALIDATION_CURVES: DecayCurveSpec[] = [
   { name: "no-decay 95%", lifetimeMinutes: 1e9, shape: "step", beforeRate: 0.95, afterFloor: 0.95 },
   { name: "step 30m", lifetimeMinutes: 30, shape: "step", beforeRate: 0.95, afterFloor: 0.15 },
   { name: "step 5m", lifetimeMinutes: 5, shape: "step", beforeRate: 0.95, afterFloor: 0.15 },
   { name: "exponential 120m", lifetimeMinutes: 120, shape: "exponential", beforeRate: 0.95, afterFloor: 0.15 },
   { name: "below-floor 60m", lifetimeMinutes: 60, shape: "step", beforeRate: 0.6, afterFloor: 0.1 },
+  { name: "step 30m, gaps rarely under 1m", lifetimeMinutes: 30, shape: "step", beforeRate: 0.95, afterFloor: 0.15, gapFloorMinutes: 1.5 },
 ];
 
 /** The true hit probability of one gap under a curve — the generator's only knowledge. */
@@ -117,15 +126,18 @@ export interface ValidationPair extends OpenRouterCachePairSample {
 
 /** `sampleSize` time-ordered pairs from one pool's history under one curve. Gaps are
  *  log-uniform between 0.2 minutes and 6 hours (RP traffic: many fast follow-ups, a long
- *  tail of pauses); observation times advance strictly with the row index, so the split by
- *  index IS the split by time. Deterministic for a fixed seed. */
+ *  tail of pauses), clamped up by the curve's `gapFloorMinutes` when it names one; the
+ *  clamped draws land in the sub-minute or 1–3m band, so the traffic shape shifts while the
+ *  decay curve itself stays the same. Observation times advance strictly with the row index,
+ *  so the split by index IS the split by time. Deterministic for a fixed seed. */
 export function generateObservations(curve: DecayCurveSpec, sampleSize: number, seed: number): ValidationPair[] {
   const rng = mulberry32(seed);
   const minLog = Math.log(MIN_GAP_MINUTES);
   const maxLog = Math.log(MAX_GAP_MINUTES);
   const rows: ValidationPair[] = [];
   for (let index = 0; index < sampleSize; index += 1) {
-    const gapMinutes = Math.exp(minLog + rng() * (maxLog - minLog));
+    const drawnMinutes = Math.exp(minLog + rng() * (maxLog - minLog));
+    const gapMinutes = Math.max(curve.gapFloorMinutes ?? MIN_GAP_MINUTES, drawnMinutes);
     const gapMs = gapMinutes * 60_000;
     const hit = rng() < hitProbability(curve, gapMinutes);
     // Jitter inside the row's slot (never past it), so times are strictly increasing.
