@@ -69,8 +69,6 @@ import { ExperienceModelEffectService } from "../domain/interactive/experience-m
 import { ExperienceTimerEffectService } from "../domain/interactive/experience-timer-effect-service.js";
 import { ExperienceTimerScheduler } from "../domain/interactive/experience-timer-scheduler.js";
 import { generateStructuredActionChoice } from "../domain/interactive/experience-model-effect-structured.js";
-import { scheduleAvatarThumbnailBackfill } from "../domain/asset/avatar-thumbnail-backfill.js";
-import { scheduleTokenCountBackfill } from "../infrastructure/ai/token-count-backfill.js";
 import type { RandomSource } from "@vibe-tavern/domain";
 import { configureLogDir } from "../shared/send-debug-log.js";
 import { createApp } from "./app-factory.js";
@@ -83,7 +81,7 @@ import { serveErrorResponse } from "./serve-error.js";
 import { resolveFrontendSource, resolveStaticDirRoutes } from "./static-frontend.js";
 import { compactTraceStorageOnce, startTraceStorageConversion } from "./trace-storage-maintenance.js";
 // Boot-maintenance passes — extracted at BR-3b (see startup-maintenance.ts).
-import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestoreLeftoverSweep, scheduleStagingSweep, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
+import { scheduleAutomaticStartupBackup, scheduleBootChunkSweep, scheduleRestoreLeftoverSweep, scheduleStagingSweep, scheduleStartupBackfills, swapPendingRestoreBeforeStore } from "./startup-maintenance.js";
 import { ensureStorageReconcileRestorePoint } from "./storage-reconcile-gate.js";
 import { StartupRefusedError, type StartupProgress, type StartupProgressEvent } from "./startup-failure.js";
 import { runtimeRecoveryActions, startRecoveryMode } from "./recovery-mode.js";
@@ -562,23 +560,26 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	const traceConversion = startTraceStorageConversion(stores.db);
 	addRuntimeTeardown(traceConversion.stop);
 
-	// LB-1C: normalize pre-existing avatar thumbnails in the background. Unlike
-	// the awaited one-time migrations above, this is deliberately fire-and-
-	// forget — the pass is idempotent (a second startup is a no-op) and must
-	// never delay server readiness; per-entity failures are logged, not fatal.
-	scheduleAvatarThumbnailBackfill(stores, assetService);
-
-	// TOKEN_COUNT_ONCE_PLAN TC-6: pre-count every stored message/variant and
-	// its history piece forms in ≤ 15 ms background slices, freshest chats
-	// first, then mark the pass complete (app_data_migrations marker — later
-	// boots skip the scan). Started here in createRuntimeApp, so standalone,
-	// android and test-instance boots run it the same way; like the avatar
-	// pass it never delays readiness and never throws into startup.
-	scheduleTokenCountBackfill({
-		chats: stores.chats,
-		messages: stores.messages,
+	// The fire-and-forget boot backfills (LB-1C avatar thumbnails, TC-6 token
+	// counts, IMPLICIT_CACHE_HIT_WINDOW_REPORT step 3b cache observations):
+	// each is idempotent (a second startup is a no-op), never delays readiness
+	// and never throws into startup; per-entity failures are logged, not
+	// fatal. Started here in createRuntimeApp, so standalone, android and
+	// test-instance boots run them the same way. The wiring lives in
+	// startup-maintenance.ts since the step-3b pass (the 800-line cap forced
+	// the extraction; the passes' comments moved with it).
+	scheduleStartupBackfills({
+		conversion: traceConversion.completed,
+		stores,
+		assetService,
 		tokenCounts: tokenCountStore,
-		db: stores.db,
+		cacheBackfill: {
+			chats: stores.chats,
+			traces: stores.traces,
+			requests: openRouterRequests,
+			learner: openRouterCacheLearner,
+			db: stores.db,
+		},
 	});
 
 	// LONG_CHAT_PERFORMANCE_REPORT step 8: the global orphan-chunk sweep moved

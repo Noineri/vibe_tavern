@@ -8,10 +8,66 @@
  * its 800-line cap — the boot passes are one cohesive concern.
  */
 
+import type { StoreContainer } from "@vibe-tavern/db";
+import type { AssetService } from "../domain/asset/asset-service.js";
+import { scheduleAvatarThumbnailBackfill } from "../domain/asset/avatar-thumbnail-backfill.js";
 import type { AutoBackupLog, AutoBackupOutcome } from "../domain/backup/auto-backup-service.js";
 import { readLiveRestoreMarker, type LiveRestoreMarker } from "../domain/backup/pending-restore-marker-live.js";
+import { scheduleOpenRouterCacheBackfill, type OpenRouterCacheBackfillDeps } from "../infrastructure/ai/openrouter-cache-backfill.js";
+import { scheduleTokenCountBackfill, type TokenCountBackfillDeps } from "../infrastructure/ai/token-count-backfill.js";
 import type { ApplyPendingRestoreInput, PendingRestoreOutcome } from "./pending-restore.js";
 import { StartupRefusedError, type StartupProgressEvent } from "./startup-failure.js";
+
+/**
+ * The fire-and-forget boot BACKFILL passes, started as one block from
+ * createRuntimeApp right after «Application ready»:
+ *   - LB-1C: normalize pre-existing avatar thumbnails in the background;
+ *   - TOKEN_COUNT_ONCE_PLAN TC-6: pre-count every stored message/variant and
+ *     its history piece forms in ≤ 15 ms background slices, freshest chats
+ *     first, then mark the pass complete (app_data_migrations marker — later
+ *     boots skip the scan);
+ *   - IMPLICIT_CACHE_HIT_WINDOW_REPORT Fix step 3b: backfill the
+ *     comparable-pair cache observations once from verifiable local history
+ *     (prompt traces + ledger rows joined by an exact response id), missing
+ *     evidence staying unknown.
+ * Each pass is idempotent (a second startup is a no-op), deliberately
+ * fire-and-forget — it never delays server readiness — and never throws into
+ * startup; per-entity failures are logged, not fatal. Extracted here (with
+ * the passes' own comments carried along) when the step-3b wiring pushed
+ * server-runtime.ts against its 800-line cap — the same extraction this file
+ * exists for. The step-3b pass additionally waits for the trace-storage
+ * conversion to finish (the `conversion` promise): a legacy trace mid-repair
+ * would fail its own verification and — the marker being written anyway —
+ * stay unknown forever. Structural deps on purpose (the
+ * TokenCountBackfillDeps discipline): the real StoreContainer satisfies the
+ * shapes; a wiring test passes fakes.
+ */
+export function scheduleStartupBackfills(deps: {
+	/** The trace-storage conversion's completion — the step-3b pass waits for it. */
+	readonly conversion: Promise<unknown>;
+	readonly stores: StoreContainer;
+	readonly assetService: AssetService;
+	readonly tokenCounts: TokenCountBackfillDeps["tokenCounts"];
+	readonly cacheBackfill: OpenRouterCacheBackfillDeps;
+}): void {
+	// LB-1C: per-entity failures are logged inside the pass, never fatal.
+	scheduleAvatarThumbnailBackfill(deps.stores, deps.assetService);
+
+	// TC-6: like the avatar pass it never delays readiness and never throws
+	// into startup; started here so standalone, android and test-instance
+	// boots run it the same way.
+	scheduleTokenCountBackfill({
+		chats: deps.stores.chats,
+		messages: deps.stores.messages,
+		tokenCounts: deps.tokenCounts,
+		db: deps.stores.db,
+	});
+
+	// Step 3b: offline and bounded like the two passes above; the conversion
+	// wait keeps the pass off half-repaired trace storage (see this file's
+	// doc comment), the marker keeps it to one scan per install.
+	scheduleOpenRouterCacheBackfill({ conversion: deps.conversion, ...deps.cacheBackfill });
+}
 
 /**
  * Fire-and-forget wrapper for the boot-time orphan-chunk sweep (called from

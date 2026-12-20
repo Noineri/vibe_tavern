@@ -56,6 +56,30 @@ export class OpenRouterRequestStore {
     return this.db.select().from(openRouterRequests).where(eq(openRouterRequests.chatId, chatId)).all();
   }
 
+  /** One chat and branch's dispatch rows, oldest first — the per-branch walk the
+   *  implicit-cache backfill reads (IMPLICIT_CACHE_HIT_WINDOW_REPORT step 3b).
+   *  `sentAt` is millisecond ISO text from one store clock, so lexicographic
+   *  order is chronological — the same contract as the trace store's createdAt
+   *  reads; requestId breaks same-millisecond ties deterministically. Rows of
+   *  other branches stay out, and null-branch rows (their branch was deleted)
+   *  stay out too: they belong to no surviving branch's request sequence.
+   *  `sentAfter` (inclusive ISO cutoff) bounds the read to the caller's
+   *  lookback window. */
+  listByChatBranch(chatId: string, branchId: string, sentAfter?: string): OpenRouterRequest[] {
+    return this.db
+      .select()
+      .from(openRouterRequests)
+      .where(
+        and(
+          eq(openRouterRequests.chatId, chatId),
+          eq(openRouterRequests.branchId, branchId),
+          sentAfter === undefined ? undefined : gte(openRouterRequests.sentAt, sentAfter),
+        ),
+      )
+      .orderBy(openRouterRequests.sentAt, openRouterRequests.requestId)
+      .all();
+  }
+
   /** Settled and in-flight warm rows of the given credential revisions, across every chat — the
    * key-pooled spend view the automatic warming limits read (owner ruling 2026-12-18). With an
    * observation time, only the rows a reading does not yet reflect come back: a row's own

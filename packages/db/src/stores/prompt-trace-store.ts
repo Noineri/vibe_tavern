@@ -1,4 +1,4 @@
-import { eq, and, desc, inArray, lt, sql } from 'drizzle-orm';
+import { eq, and, desc, gte, inArray, lt, sql } from 'drizzle-orm';
 import { promptTraces, promptTraceChunks, promptTraceChunkRefs } from '../db-schema.js';
 import type { ActivatedLoreDetail, OverflowedLorebook, ProviderResponseTrace } from '@vibe-tavern/domain';
 import type { AppDb } from '../db-connection.js';
@@ -282,6 +282,58 @@ export class PromptTraceStore {
       .get();
     if (!row) return null;
     return this.mapRowTrace(row, await this.hydrateChunkMap([row]));
+  }
+
+  /**
+   * Lean trace listing for the boot backfills (IMPLICIT_CACHE_HIT_WINDOW_
+   * REPORT step 3b): the identity/timing columns plus the DECODED
+   * provider-response column — no payload columns, no chunk hydration.
+   * Strings the chunker moved into `prompt_trace_chunks` stay encoded as
+   * markers in the returned skeleton, so a boot pass can read every trace's
+   * response id without inflating full payloads; only traces that pass the
+   * caller's cheap gates are then loaded whole via `getTrace`. Oldest-first
+   * with the same id tie-break as the reads above (same-millisecond
+   * createdAt ties), so the order is chronological and deterministic;
+   * `createdAfter` (inclusive ISO cutoff) bounds the read to the caller's
+   * lookback window — the (chat_id, branch_id, created_at) index serves it.
+   * The provider-response value is the stored JSON as parsed — shape-checked
+   * by the caller, typed `unknown` because the skeleton may hold chunk
+   * markers where the full value holds strings.
+   */
+  async listTraceResponseMeta(chatId: string, branchId: string, createdAfter?: string): Promise<Array<{
+    id: string;
+    chatId: string;
+    branchId: string;
+    model: string;
+    createdAt: string;
+    latencyMs: number;
+    providerResponse: unknown;
+  }>> {
+    const conditions = [eq(promptTraces.chatId, chatId), eq(promptTraces.branchId, branchId)];
+    if (createdAfter !== undefined) conditions.push(gte(promptTraces.createdAt, createdAfter));
+    const rows = await this.db
+      .select({
+        id: promptTraces.id,
+        chatId: promptTraces.chatId,
+        branchId: promptTraces.branchId,
+        model: promptTraces.model,
+        createdAt: promptTraces.createdAt,
+        latencyMs: promptTraces.latencyMs,
+        providerResponseJson: promptTraces.providerResponseJson,
+      })
+      .from(promptTraces)
+      .where(and(...conditions))
+      .orderBy(promptTraces.createdAt, promptTraces.id)
+      .all();
+    return rows.map((row) => ({
+      id: row.id,
+      chatId: row.chatId,
+      branchId: row.branchId,
+      model: row.model,
+      createdAt: row.createdAt,
+      latencyMs: row.latencyMs,
+      providerResponse: row.providerResponseJson ? JSON.parse(decodeTraceText(row.providerResponseJson)) : null,
+    }));
   }
 
   /** SC-23e: the trace that PRODUCED one swipe — the newest row whose
