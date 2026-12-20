@@ -30,15 +30,27 @@ import { RETIRED_FOLDER_COLUMNS } from "./retired-folder-columns.js";
  * high-water mark — the greatest `created_at` in `__drizzle_migrations`. An
  * entry of another branch newer than these two would silently skip both.
  *
- * The three parts pin: (A) the journal carries exactly one add and one drop
- * by tag tail, as its last two entries, each stamped after EVERY other
- * entry — that is the check that catches a collision on a merged journal;
+ * The three parts pin: (A) the journal carries this branch's migration tail
+ * — originally the pair alone, since the implicit-cache step-3 store
+ * migration (0152_nappy_norman_osborn) grew it to three — by tag tail, as
+ * the journal's last entries, each stamped after EVERY entry outside the
+ * tail — that is the check that catches a collision on a merged journal;
  * (B) the folder agrees with the journal (every entry has its .sql and its
  * snapshot, and no orphan files); (C) the capability — a database built at
  * the journal entry right before the add, through the real journal cut,
  * then reopened through the REAL migrations folder, gains the three
  * columns, loses the thirteen retired ones, and stamps both migrations
  * exactly once at their journal whens.
+ *
+ * Why the tail GROWS instead of the new migration re-dating itself below
+ * the pair: the migrator applies an entry only above the database's
+ * high-water mark, and an install that already applied the drop — this
+ * repository's own live data dir does (its watermark is the drop's stamp)
+ * — would skip a below-the-pair entry forever, and the stores that read
+ * its tables run at every boot. A migration generated on this branch after
+ * the merge therefore belongs to the tail, stamped newest; the merge
+ * reconciliation renumbers the whole tail above the other branch's
+ * entries, as it did on 2026-12-10.
  *
  * Real path per the testing skill: the override folder is the journal cut;
  * the reopen passes the REAL migrations folder on the same file, so
@@ -51,6 +63,11 @@ const ADD_TAG_TAIL = "_youthful_white_tiger";
 
 /** The drop migration's tag tail: the retired-columns drop (SU-7). */
 const DROP_TAG_TAIL = "_confused_deathstrike";
+
+/** The implicit-cache store migration's tag tail (the step-3 tables) — the
+ *  third member of this branch's tail, generated after the merge, stamped
+ *  newest. Named by tag tail like the pair: the number is the generator's. */
+const STORE_TAG_TAIL = "_nappy_norman_osborn";
 
 /** The three columns the add migration brings in (SU-2's reconcile targets). */
 const ADDED_COLUMNS: Array<{ table: string; column: string }> = [
@@ -85,13 +102,14 @@ function columnNames(sqlite: Database, table: string): string[] {
   return (sqlite.query(`PRAGMA table_info('${table}')`).all() as ColumnInfo[]).map((c) => c.name);
 }
 
-describe("SU-14/B: both of this branch's migrations apply above every other journal entry", () => {
+describe("SU-14/B: all of this branch's tail migrations apply above every other journal entry", () => {
   let root = "";
   /** The REAL journal, read as a file — parts A and B pin its shape. */
   let journal: JournalFile;
-  /** The add and the drop, found by tag tail (never by number). */
+  /** The add, the drop and the step-3 store migration, found by tag tail (never by number). */
   let add: JournalEntry;
   let drop: JournalEntry;
+  let store: JournalEntry;
   /** The database reopened through the REAL migrations folder (part C). */
   let reopened: AppDb;
 
@@ -104,13 +122,15 @@ describe("SU-14/B: both of this branch's migrations apply above every other jour
     // The pair, by NAME — the tail of the tags, never the number.
     const addIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
     const dropIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
-    if (addIdx < 0 || dropIdx < 0) {
+    const storeIdx = journal.entries.findIndex((entry) => entry.tag.endsWith(STORE_TAG_TAIL));
+    if (addIdx < 0 || dropIdx < 0 || storeIdx < 0) {
       throw new Error(
-        `journal has no ${ADD_TAG_TAIL} / ${DROP_TAG_TAIL} pair — this test locates the two migrations by these tag tails`,
+        `journal has no ${ADD_TAG_TAIL} / ${DROP_TAG_TAIL} / ${STORE_TAG_TAIL} tail — this test locates the tail migrations by these tag tails`,
       );
     }
     add = journal.entries[addIdx];
     drop = journal.entries[dropIdx];
+    store = journal.entries[storeIdx];
 
     // Part C: a database at the journal entry right BEFORE the add — its tag
     // is read from the journal at run time, so the cut follows a merge without
@@ -155,20 +175,27 @@ describe("SU-14/B: both of this branch's migrations apply above every other jour
 
   // ─── Part A — the journal, as a file ────────────────────────────────────
 
-  test("exactly one add and one drop, as the last two entries, stamped after every other entry", () => {
+  test("exactly one add, one drop and one store migration, as the journal's tail, stamped after every entry outside the tail", () => {
     const entries = journal.entries;
     const adds = entries.filter((entry) => entry.tag.endsWith(ADD_TAG_TAIL));
     const drops = entries.filter((entry) => entry.tag.endsWith(DROP_TAG_TAIL));
+    const storeEntries = entries.filter((entry) => entry.tag.endsWith(STORE_TAG_TAIL));
     expect(adds.length, "exactly one *_youthful_white_tiger entry (the add)").toBe(1);
     expect(drops.length, "exactly one *_confused_deathstrike entry (the drop)").toBe(1);
-    expect(entries[entries.length - 2], "the add is the journal's second-to-last entry").toBe(add);
-    expect(entries[entries.length - 1], "the drop is the journal's last entry").toBe(drop);
-    const newestOther = Math.max(
-      ...entries.filter((entry) => entry !== add && entry !== drop).map((entry) => entry.when),
+    expect(storeEntries.length, "exactly one *_nappy_norman_osborn entry (the step-3 store)").toBe(1);
+    // The branch's tail, contiguous at the journal's end in journal order:
+    // the pair first (the drop's SQL assumes the add ran), the newest member
+    // last. A foreign entry merged in above the tail breaks the contiguity
+    // and the stamp rules below — the collision this part exists to catch.
+    expect(entries.slice(-3), "the tail is the journal's last three entries").toEqual([add, drop, store]);
+    const newestOutside = Math.max(
+      ...entries.filter((entry) => entry !== add && entry !== drop && entry !== store).map((entry) => entry.when),
     );
-    expect(add.when, "the add is newer than every other journal entry").toBeGreaterThan(newestOther);
-    expect(drop.when, "the drop is newer than every other journal entry").toBeGreaterThan(newestOther);
+    expect(add.when, "the add is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
+    expect(drop.when, "the drop is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
+    expect(store.when, "the store migration is newer than every journal entry outside the tail").toBeGreaterThan(newestOutside);
     expect(drop.when, "the drop stamps after the add").toBeGreaterThan(add.when);
+    expect(store.when, "the store migration stamps after the drop").toBeGreaterThan(drop.when);
   });
 
   // ─── Part B — the folder agrees with the journal ─────────────────────────
