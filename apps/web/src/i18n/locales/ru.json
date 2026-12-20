@@ -5072,7 +5072,7 @@
   "quota_chat_cache_time": "Срок кэша",
   "quota_chat_cache_hint": "Оценка по последней записи или продлевающему чтению",
   "quota_chat_cache_hint_learned": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
-  "quota_chat_cache_hint_learning": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}.",
+  "quota_chat_cache_hint_learning": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений.",
   "quota_chat_cache_unknown": "Неизвестен",
   "quota_chat_cache_expired": "Мог истечь",
   "quota_chat_cache_seconds": "ещё ≈ {count} с",
@@ -5133,8 +5133,8 @@
   "quota_chat_cache_hint_learned_few": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
   "quota_chat_cache_hint_learned_many": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
   "quota_chat_cache_hint_learned_other": "По {count} прошлым запросам на этом маршруте: в {percent}% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
-  "quota_chat_cache_hint_learning_one": "Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: {count}.",
-  "quota_chat_cache_hint_learning_few": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдения: {count}.",
-  "quota_chat_cache_hint_learning_many": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}.",
-  "quota_chat_cache_hint_learning_other": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: {count}."
+  "quota_chat_cache_hint_learning_one": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдение.",
+  "quota_chat_cache_hint_learning_few": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдения.",
+  "quota_chat_cache_hint_learning_many": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений.",
+  "quota_chat_cache_hint_learning_other": "Изучаем срок кэша по прошлым запросам на этом маршруте — пока {count} наблюдений."
 }

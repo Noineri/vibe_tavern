@@ -166,18 +166,27 @@ describe("i18n count pluralization", () => {
 		expect(String(ruInst.t("quota_chat_cache_hint_learned", { count: 5, percent: 90 }))).toBe(
 			"По 5 прошлым запросам на этом маршруте: в 90% случаев кэш ещё был жив в течение этого срока. Оценка, а не срок от провайдера.",
 		);
-		// The learning hint declines its noun too ("наблюдение / наблюдения / наблюдений").
+		// The learning hint declines its noun too ("наблюдение / наблюдения / наблюдений")
+		// and carries the count in the clause: _one fires at 1 AND 21 (21 наблюдение —
+		// correct), _few at 2–4, _many at 5–20.
 		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 1 }))).toBe(
-			"Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: 1.",
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока 1 наблюдение.",
 		);
 		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 2 }))).toBe(
-			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдения: 2.",
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока 2 наблюдения.",
 		);
 		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 5 }))).toBe(
-			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока наблюдений: 5.",
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока 5 наблюдений.",
 		);
 		expect(String(ruInst.t("quota_chat_cache_hint_learning", { count: 21 }))).toBe(
-			"Изучаем срок кэша по прошлому запросу на этом маршруте — пока наблюдение: 21.",
+			"Изучаем срок кэша по прошлым запросам на этом маршруте — пока 21 наблюдение.",
+		);
+		// The English learning hint agrees its noun with the count.
+		expect(String(enInst.t("quota_chat_cache_hint_learning", { count: 1 }))).toBe(
+			"Learning the cache lifetime on this route — 1 earlier request so far.",
+		);
+		expect(String(enInst.t("quota_chat_cache_hint_learning", { count: 21 }))).toBe(
+			"Learning the cache lifetime on this route — 21 earlier requests so far.",
 		);
 	});
 });

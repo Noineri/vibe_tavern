@@ -71,7 +71,10 @@ export function isImplicitOnlyGemini(model: string): boolean {
 /** The whole Gemini family — any slug starting with google/gemini, not just
  *  Gemini 4. The Cache settings' injection-order hint reads this; Gemini 4's
  *  cache facts stay with {@link isImplicitOnlyGemini}, the single Gemini 4
- *  source. */
+ *  source. That hint's family-wide scope is the agent's reading of the report's
+ *  step 8 (named so the owner can overrule it), not a documented Gemini
+ *  boundary: moving system instructions to the top is how Gemini treats every
+ *  model. */
 export function isGeminiModel(model: string): boolean {
   return model.startsWith("google/gemini");
 }

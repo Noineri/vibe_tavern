@@ -142,9 +142,12 @@ export function OpenRouterCacheSection({
   // Warming hints follow the model family (implicit cache report fix step 8):
   // on Gemini 4 the switch hint states the implicit-only rule — warming there
   // only extends a cache a reported hit established — so the generic paid-request
-  // hint would mislead; on EVERY Gemini model a second line names where Gemini
-  // puts system-role injections (they move to the top and drag the cached start
-  // with them). Both predicates come from @vibe-tavern/domain; isImplicitOnlyGemini
+  // hint would mislead; a second line names where Gemini puts system-role
+  // injections (they move to the top and drag the cached start with them).
+  // That second line showing on EVERY Gemini model, not only Gemini 4, is the
+  // agent's reading of step 8 (named so the owner can overrule it): moving
+  // system instructions to the top is how Gemini treats every model. Both
+  // predicates come from @vibe-tavern/domain; isImplicitOnlyGemini
   // stays the single Gemini 4 source, so no local family match lives here.
   const geminiWarmingHint = typeof model === "string" && isImplicitOnlyGemini(model);
   const geminiOrderHint = typeof model === "string" && isGeminiModel(model);

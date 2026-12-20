@@ -9,8 +9,8 @@ import { OPENROUTER_CACHE_HORIZON_MS, OPENROUTER_ELAPSED_BANDS } from "./openrou
 // the display anchors a window to the completion of the branch's latest hit, and nothing
 // here adds a hit's time to it (a hit extends a cache, not the estimate).
 //
-// The supervisor's design, fixed with step 5 and rewritten by the acceptance round, whose
-// walk supersedes the step-5 "unbroken run from the first band" rule (AD-035): the old rule
+// The supervisor's design, fixed with step 4 and rewritten by the acceptance round, whose
+// walk supersedes the step-4 "unbroken run from the first band" rule (AD-035): the old rule
 // kept a pool whose gaps rarely fall under a minute collecting forever, and reading a reply
 // then writing the next turn minutes later is the owner's normal rhythm. The rules now:
 //   1. pool the pairs band by band in rising order — a running eligible total and a running
