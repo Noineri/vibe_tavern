@@ -1,5 +1,6 @@
 import type { ChatOpenRouterManualWarmProviderError } from "@vibe-tavern/api-contracts";
-import { compareOpenRouterMoney, isOpenRouterMoney, isRecord, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { compareOpenRouterMoney, isOpenRouterMoney, isRecord, log, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { fingerprintOpenRouterRequest, type OpenRouterPrefixFingerprint } from "./openrouter-prefix-fingerprint.js";
 import { observeOpenRouterResponse } from "../../infrastructure/ai/openrouter-observation.js";
 import { extractProviderErrorBodyText, readProviderErrorBody } from "../../infrastructure/ai/provider-error-body.js";
 import { serializeOpenRouterWarmRequest } from "../../infrastructure/ai/openrouter-warm-request.js";
@@ -56,8 +57,15 @@ export async function dispatchWarmFlight(input: {
   const release = () => { if (flights.get(chatId) === flight) flights.delete(chatId); };
   if (episode.lane === "manual") episode.controller.signal.addEventListener("abort", release, { once: true });
   try {
+    // Serialize before the row begins so the dispatch observation carries the same keyed prefix
+    // fingerprint the foreground boundary computes — over the exact body this flight sends,
+    // through the same function and the collector's key (implicit-cache report step 1; never a
+    // second derivation). A flight without a collector key sends an unfingerprinted observation.
+    const warmBody = serializeOpenRouterWarmRequest(candidate, decision.wire);
+    const fingerprint = warmFlightFingerprint(meter.fingerprintKey, warmBody);
     const { requestId, settle } = meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
-      sentAt: now, purpose: "warm", freeAttempt: false });
+      sentAt: now, purpose: "warm", freeAttempt: false, warmKind: episode.lane === "manual" ? "manual" : "automatic",
+      routeTag: decision.wire.provider.only[0], ...(fingerprint ? { fingerprint } : {}) });
     // The row id rides the flight the moment it exists: an unsettled flight's row is not a settled
     // charge and must not enter the key's settled spend — the no-double-charge rule is the owner's
     // (2026-12-18), and that the in-flight row stays out while its reservation counts once is the
@@ -68,6 +76,10 @@ export async function dispatchWarmFlight(input: {
     input.record(requestId, candidate);
     let receipt: OpenRouterObservation = { sentAt: now };
     let outcome: ObservedReplayOutcome = "unknown";
+    /** Whether the provider answered this flight with a successful HTTP response; a transport
+     * throw leaves it false. Rides the settlement so the observation's receipt is not left to
+     * guess success from a payload. */
+    let ok = false;
     /** Assigned when the provider's own answer is a failure; the outcome string and the failure answer
      * live in one value so the settlement's type carries their correlation. */
     let failure: { outcome: "provider-error"; providerError: ChatOpenRouterManualWarmProviderError } | undefined;
@@ -75,7 +87,8 @@ export async function dispatchWarmFlight(input: {
     try {
       episode.attempts++;
       const response = await fetcher(COMPLETIONS, { method: "POST", redirect: "error", headers: buildHeaders(profile.apiKey ?? "", true, COMPLETIONS),
-         body: serializeOpenRouterWarmRequest(candidate, decision.wire), signal });
+         body: warmBody, signal });
+      ok = response.ok;
       if (episode.lane === "manual" && !response.ok) {
         // A refused manual warm is the provider's error with the provider's message (owner ruling
         // 2026-12-18): no cost is stamped, so the receipt keeps what the provider reported — normally
@@ -110,7 +123,7 @@ export async function dispatchWarmFlight(input: {
       failure = undefined;
     } finally {
       settle(outcome === "hit" && episode.lane === "sliding" ? { ...receipt, cachePolicy: "claude", cacheRequestTtl: "5m",
-        cachePrefixIdentity: episode.capture.candidate.prefixIdentity, cacheRouteTag: candidate.routeTag, cacheEventAt: now } : receipt);
+        cachePrefixIdentity: episode.capture.candidate.prefixIdentity, cacheRouteTag: candidate.routeTag, cacheEventAt: now } : receipt, { ok });
     }
     const row = meter.cacheReceipts(chatId).find((row) => row.requestId === requestId);
     return failure ? { ...failure, receipt, row } : { outcome, receipt, row };
@@ -121,5 +134,20 @@ export async function dispatchWarmFlight(input: {
     // the same chat.
     if (flights.get(chatId) === flight) flights.delete(chatId);
     joined.resolve();
+  }
+}
+
+/** The warm body's fingerprint, computed with the metering collector's key through the one shared
+ * function (implicit-cache report step 1). The body is this module's own serialization, so the
+ * parse cannot fail in practice; a failure is logged and costs the row its fingerprint, never the
+ * request. */
+function warmFlightFingerprint(key: string | undefined, body: string): OpenRouterPrefixFingerprint | undefined {
+  if (!key) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return isRecord(parsed) ? fingerprintOpenRouterRequest(key, parsed) : undefined;
+  } catch (error) {
+    log.tag("openrouter-warm-dispatch").error("Warm flight fingerprint failed: %s", error instanceof Error ? error.message : String(error));
+    return undefined;
   }
 }

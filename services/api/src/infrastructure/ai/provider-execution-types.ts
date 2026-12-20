@@ -10,6 +10,7 @@
 import type { AssemblePromptResponse, CoauthorTransport, ImageDescriptionSetting, ModelCapabilities, ProviderResponseTrace } from "@vibe-tavern/domain";
 import type { ProviderType } from "@vibe-tavern/domain";
 import type { StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import type { OpenRouterPrefixFingerprint } from "../../domain/chat/openrouter-prefix-fingerprint.js";
 import type { ImageDescriptionProfileLookup } from "../../domain/providers/image-description-target.js";
 import type { OpenAiPlanInvocation } from "../../domain/providers/siwc/openai-plan-invocation.js";
 import type { ProviderErrorCategory } from "@vibe-tavern/api-contracts";
@@ -122,7 +123,11 @@ export interface OpenRouterObservation {
   pinMismatch?: boolean;
 }
 
-export type OpenRouterReceiptSink = (observation: OpenRouterObservation) => void;
+/** The optional `outcome` says whether the provider answered the request with a successful HTTP
+ * response — the observation payload alone cannot tell a refusal's synthetic receipt (cost "0")
+ * from a free answer that genuinely cost nothing. Call sites that settle without it (store-level
+ * callers, tests) leave the receipt's success unproven. */
+export type OpenRouterReceiptSink = (observation: OpenRouterObservation, outcome?: { ok: boolean }) => void;
 
 /** An in-memory candidate, not proof of the provider's automatic cache breakpoint. */
 export interface OpenRouterPreparedWarmCandidate {
@@ -261,8 +266,15 @@ export interface ProviderExecutionInput {
   model: string;
   /** Explicit RP-only use of saved OpenRouter routing preferences. */
   rpRouting?: boolean;
-  /** Called at the official OpenRouter transport boundary, once per attempt. */
-  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterForegroundCandidate }) => OpenRouterReceiptSink;
+  /** Called at the official OpenRouter transport boundary, once per attempt. The attempt carries
+   * the keyed prefix fingerprint the boundary computed from the parsed body (implicit-cache
+   * report step 1), plus the route the request pinned. */
+  openRouterDispatch?: (attempt: { sentAt: number; freeAttempt: boolean; warmCandidate?: OpenRouterForegroundCandidate;
+    fingerprint?: OpenRouterPrefixFingerprint; routeTag?: string | null }) => OpenRouterReceiptSink;
+  /** The collector-owned HMAC key the dispatch fingerprint is computed with, set beside
+   * `openRouterDispatch` by `withOpenRouterChatMetering`. Absent — store-level callers without
+   * the boundary — computes no fingerprint. */
+  openRouterFingerprintKey?: string;
   /** Explicit per-call transport. Omitted callers stay on their protocol adapter. */
   transport?: CoauthorTransport;
   /** The authorized ChatGPT-plan transport for THIS call (SO-32): SO-31's

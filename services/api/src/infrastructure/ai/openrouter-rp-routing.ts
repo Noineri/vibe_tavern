@@ -5,6 +5,7 @@ import { resolveOpenRouterProfilePin } from "../../domain/providers/openrouter-r
 import type { ProviderFetch } from "../../domain/providers/provider-fetch-factory.js";
 import type { OpenRouterForegroundCandidate, OpenRouterObservation, OpenRouterPreparedWarmCandidate, OpenRouterReceiptSink, ProviderExecutionInput } from "./provider-execution-types.js";
 import { observeOpenRouterResponse } from "./openrouter-observation.js";
+import { fingerprintOpenRouterRequest } from "../../domain/chat/openrouter-prefix-fingerprint.js";
 import { prepareOpenRouterReplay, reusableWarmText, warmRequestSettings } from "./openrouter-warm-request.js";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../../domain/providers/provider-transport.js";
 import { extendFlexRequestLifetime, fetchOpenRouterFlex, type FlexDispatchEvidence } from "./openrouter-flex-retry.js";
@@ -111,6 +112,14 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
       }
     }
     const freeAttempt = meterDispatch ? await isFreeCompletion(request, wire) : false;
+    // The dispatch observation's fingerprint (implicit-cache report step 1): computed once per
+    // prepared body from the parsed request the boundary already holds — the final request, after
+    // the wire merge and any cache markers — and carried on every attempt this closure makes (a
+    // flex or SDK retry is its own ledger row over the same body). The key is the metering
+    // collector's; without it (store-level callers) no fingerprint is computed.
+    const fingerprint = meterDispatch && input.openRouterFingerprintKey && request
+      ? fingerprintOpenRouterRequest(input.openRouterFingerprintKey, request) : undefined;
+    const routeTag = wire ? wire.provider.only[0] : null;
     let sentAt = 0;
     let settleReceipt: OpenRouterReceiptSink | undefined;
     let signal: AbortSignal | undefined;
@@ -121,14 +130,14 @@ export async function prepareOpenRouterRpFetch(input: ProviderExecutionInput, tr
         signal?.throwIfAborted();
       }
       sentAt = Date.now();
-      settleReceipt = meterDispatch?.({ sentAt, freeAttempt, ...(warmCandidate ? { warmCandidate } : {}) });
+      settleReceipt = meterDispatch?.({ sentAt, freeAttempt, routeTag, ...(fingerprint ? { fingerprint } : {}), ...(warmCandidate ? { warmCandidate } : {}) });
       if (evidence && evidence.outcome !== "accepted") evidence.outcome = "uncertain";
       const response = await baseFetch(target, options);
       if (evidence && evidence.outcome !== "accepted") evidence.outcome = response.status === 503 ? "capacity" : response.ok ? "accepted"
         : response.status === 400 || response.status === 422 ? "refused" : "other-response";
       // OpenRouter's definitive pre-generation refusals. Timeouts, upstream
       // errors and missing receipts remain unknown, not zero.
-      if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) settleReceipt?.({ sentAt, cost: "0" });
+      if ([400, 401, 402, 403, 404, 422, 429, 503].includes(response.status)) settleReceipt?.({ sentAt, cost: "0" }, { ok: false });
       return response;
     }, { preconnect: baseFetch.preconnect });
     const response = evidence ? await fetchOpenRouterFlex(dispatch, url, init) : await dispatch(url, init);

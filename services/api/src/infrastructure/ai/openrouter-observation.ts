@@ -244,7 +244,10 @@ export function observeOpenRouterResponse(
         dispatchReceipt.cacheEventAt = (dispatchReceipt.cacheWriteTokens ?? 0) > 0 && !timingUntrustworthy && firstStreamContentAt !== undefined && firstStreamContentAt >= sentAt
           ? firstStreamContentAt : sentAt;
       }
-      meter.settle(dispatchReceipt);
+      // Only an ok response with a body reaches the observation path (the guard at the top), so
+      // every receipt settled here answers with a successful HTTP response — even when a stream
+      // is aborted before usage arrives.
+      meter.settle(dispatchReceipt, { ok: true });
     }
   };
   if (meter?.signal?.aborted) settle();

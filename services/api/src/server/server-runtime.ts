@@ -19,6 +19,7 @@ import { StoryPlanSync } from "../domain/director/story-plan-sync.js";
 import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
+import { OpenRouterCacheObservationCollector } from "../domain/chat/openrouter-cache-observation-collector.js";
 import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
 import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-factory.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
@@ -379,7 +380,11 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync.advanceByClock(chatId, branchId),
 	);
 	const openRouterRequests = new OpenRouterRequestStore(stores.db);
-	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events);
+	// The observation collector (implicit-cache report step 1): constructed once per process —
+	// its HMAC key is the per-process fingerprint secret until report step 3 persists it — and
+	// injected into the metering, which feeds it from begin/settle in dispatch order.
+	const openRouterCacheObservations = new OpenRouterCacheObservationCollector();
+	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events, openRouterCacheObservations);
 	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
 	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).
 	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile,
