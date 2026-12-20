@@ -88,6 +88,11 @@
  *   pairs stay unknown, exactly like the live path's unseen history, while
  *   the chat's OTHER branches still record (the isolation is per branch: the
  *   catch sits inside the branch loop, and failedBranchIds holds branch ids).
+ *   The branch LISTING is guarded per chat beside that (the final fix unit's
+ *   finding: the listing sat in the loop header outside any try, so one chat
+ *   whose listing threw aborted the whole pass with no marker and every boot
+ *   retried it) — a failed listing logs under the chat id, failedChatIds
+ *   holds the chat, and the pass goes on to the other chats.
  */
 
 import type { OpenRouterCacheEligiblePair } from "../../domain/chat/openrouter-cache-observation-collector.js";
@@ -169,6 +174,9 @@ export interface OpenRouterCacheBackfillStats {
 	/** Branches whose processing threw (logged; their pairs stay unknown,
 	 *  while the chat's other branches still record). */
 	readonly failedBranchIds: readonly string[];
+	/** Chats whose branch listing threw (logged; their branches stay
+	 *  unscanned, while the other chats still record). */
+	readonly failedChatIds: readonly string[];
 	readonly tracesConsidered: number;
 	/** Traces that verified all the way to a fingerprinted observation. */
 	readonly tracesVerified: number;
@@ -277,6 +285,7 @@ export async function runOpenRouterCacheBackfill(
 			branchesScanned: 0,
 			processedBranchIds: [],
 			failedBranchIds: [],
+			failedChatIds: [],
 			tracesConsidered: 0,
 			tracesVerified: 0,
 			refusedMissingResponseId: 0,
@@ -307,6 +316,7 @@ export async function runOpenRouterCacheBackfill(
 	let branchesScanned = 0;
 	const processedBranchIds: string[] = [];
 	const failedBranchIds: string[] = [];
+	const failedChatIds: string[] = [];
 	let tracesConsidered = 0;
 	let tracesVerified = 0;
 	let refusedMissingResponseId = 0;
@@ -527,7 +537,22 @@ export async function runOpenRouterCacheBackfill(
 	const chats = await deps.chats.listAll();
 	for (const chat of chats) {
 		chatsScanned += 1;
-		for (const branch of await deps.chats.getBranches(chat.id)) {
+		// The branch listing is guarded per chat, beside the per-branch catch
+		// below (the final fix unit's finding): it sat in the loop header
+		// OUTSIDE any try, so one chat whose listing threw aborted the whole
+		// pass with no marker — every boot retried it and the other chats'
+		// pairs stayed unrecorded, while the code this pass replaced skipped
+		// the chat and completed. Logged under the chat id, named in
+		// failedChatIds, and the pass goes on.
+		let branches: Array<Pick<ChatBranch, "id">>;
+		try {
+			branches = await deps.chats.getBranches(chat.id);
+		} catch (error) {
+			failedChatIds.push(chat.id);
+			console.warn(`[openrouter-cache-backfill] branch listing of chat ${chat.id} failed, its branches stay unscanned:`, error);
+			continue;
+		}
+		for (const branch of branches) {
 			try {
 				await processBranch(chat.id, branch.id);
 			} catch (error) {
@@ -553,6 +578,7 @@ export async function runOpenRouterCacheBackfill(
 		branchesScanned,
 		processedBranchIds,
 		failedBranchIds,
+		failedChatIds,
 		tracesConsidered,
 		tracesVerified,
 		refusedMissingResponseId,
@@ -597,6 +623,9 @@ export function scheduleOpenRouterCacheBackfill(
 					`${stats.slices} slice(s), max slice ${Math.round(maxSlice)} ms` +
 					(stats.failedBranchIds.length > 0
 						? `, ${stats.failedBranchIds.length} branch(es) failed (see warnings above)`
+						: "") +
+					(stats.failedChatIds.length > 0
+						? `, ${stats.failedChatIds.length} chat(s) failed branch listing (see warnings above)`
 						: "") +
 					".",
 			);

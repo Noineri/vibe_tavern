@@ -158,12 +158,16 @@ export function decideOpenRouterPair(
   // Rule 8 — the kind comes from the fingerprints, never from a label. A warm request as the
   // later member takes its recorded lane's kind, ahead of the fingerprint shapes: step 3 pools
   // warm reads apart from chat traffic even when a warm read re-sent the identical body. Then
-  // an exact replay is the identical fingerprint with the same message count, and every other
-  // eligible shape is a growing history — the shorter request shared in full by the longer, or
-  // all of it but the last message rule 6 lets move (the report's second example, a swipe whose
-  // final dynamic lore block sits in the last message). The packet names only the first two
-  // shapes; the tail-changed shape is eligible by rule 6 and has no other kind to take, so it
-  // lands here — named as the agent's reading for the supervisor to overrule.
+  // an exact replay is the same message count with the hashed prefix shared in full — at or
+  // under the head that is the identical fingerprint; ABOVE the head (exactly head + 1) the
+  // shared-in-full hashed head still reads as the identical body a warm replay sends, because
+  // beyond the head the last message is not hashed — the supervisor's reading, named as one
+  // (2026-12-20). Every other eligible shape is a growing history — the shorter request
+  // shared in full by the longer, or all of it but the last message rule 6 lets move (the
+  // report's second example, a swipe whose final dynamic lore block sits in the last
+  // message). The packet names only the first two shapes; the tail-changed shape is eligible
+  // by rule 6 and has no other kind to take, so it lands here — named as the agent's reading
+  // for the supervisor to overrule.
   if (next.purpose === "warm") {
     return {
       eligible: true,
@@ -173,8 +177,8 @@ export function decideOpenRouterPair(
       prefixBand: bandOf(shared.bytes, OPENROUTER_PREFIX_BANDS),
     };
   }
-  const exactReplay = shared.messages === previous.fingerprint.messages
-    && previous.fingerprint.messages === next.fingerprint.messages;
+  const exactReplay = previous.fingerprint.messages === next.fingerprint.messages
+    && shared.messages === previous.fingerprint.head.length;
   return {
     eligible: true,
     kind: exactReplay ? "exact-replay" : "growing-history",

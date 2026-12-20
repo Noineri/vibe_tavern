@@ -87,6 +87,25 @@ export function openRouterPoolKey(parts: {
   return [parts.model, parts.provider, parts.serviceTier, parts.kind, parts.contextBand, parts.prefixBand].join("|");
 }
 
+/** Whether a settle that did not close a pair may carry the stored row's pool key forward —
+ *  the supervisor's reading, named as one (2026-12-20): the key is carried only while the
+ *  settling observation does not prove another route than the row's pair ran on. The model
+ *  and the route tag are always present and must equal the stored row's; a reported provider
+ *  or tier breaks the carry only when the stored row has one and the two differ — a failed
+ *  or usage-less request reports neither and keeps the pool, so the fix the column exists
+ *  for (the quota read model reading the branch's last pair's pool) keeps working across
+ *  unsettled gaps. A row that loses its key reads as collecting with a zero count — the
+ *  state the read model already gives a branch with no pair yet. */
+function provesSameStoredRoute(stored: OpenRouterCacheLatestObservationRow, next: OpenRouterCacheObservation): boolean {
+  if (next.model !== stored.model) return false;
+  if (next.routeTag !== stored.routeTag) return false;
+  const reportedProvider = next.receipt?.provider;
+  if (stored.provider !== null && reportedProvider !== undefined && reportedProvider !== stored.provider) return false;
+  const reportedTier = next.receipt?.serviceTier;
+  if (stored.serviceTier !== null && reportedTier !== undefined && reportedTier !== stored.serviceTier) return false;
+  return true;
+}
+
 /** Per-band counts derived from the rows — the read the estimator of step 4 consumes. Hits,
  * eligible totals and token reuse are kept distinct by band, never collapsed into one number. */
 export interface OpenRouterCacheBandCounts {
@@ -223,13 +242,17 @@ export class OpenRouterCacheObservationLearner {
    * numbers reset across a restart, wall time does not), so a late-settling older request
    * never rolls the branch's latest back. `pairPoolKey` rides only from recordPair — the pool
    * key of the eligible pair this observation is the later member of; every other settle
-   * carries the stored row's key forward, so the row keeps naming the branch's last pair even
-   * when its latest observation was not a pair member (null until a first pair lands). The
-   * persisted row carries the fingerprint's own facts — its format version, head hashes
-   * truncated to OPENROUTER_FINGERPRINT_HASH_BYTES (16, enough for equality under a local
-   * key), counts and byte lengths, never text — so the row stays kilobytes even at the
-   * 1024-message head. A settled request's chat and branch are null only where the ledger's
-   * dispatch contract allows none; the guard only keeps the mapping total. */
+   * carries the stored row's key forward only while the observation does not prove another
+   * route (provesSameStoredRoute — the model and route tag must equal the stored row's, and a
+   * reported provider or tier breaks the carry only when the stored row has one and the two
+   * differ), so the row keeps naming the branch's last pair until the branch moves to another
+   * route, and a row that loses its key reads as collecting with a zero count (null until a
+   * first pair lands). The persisted row carries the fingerprint's own facts — its format
+   * version, head hashes truncated to OPENROUTER_FINGERPRINT_HASH_BYTES (16, enough for
+   * equality under a local key), counts and byte lengths, never text — so the row stays
+   * kilobytes even at the 1024-message head. A settled request's chat and branch are null
+   * only where the ledger's dispatch contract allows none; the guard only keeps the mapping
+   * total. */
   private recordLatest(next: OpenRouterCacheObservation, pairPoolKey?: string): void {
     if (next.chatId === null || next.branchId === null) return;
     const stored = this.store.getLatestObservation(next.branchId);
@@ -258,7 +281,14 @@ export class OpenRouterCacheObservationLearner {
       provider: receipt?.provider ?? null,
       serviceTier: receipt?.serviceTier ?? null,
       pinMismatch: receipt?.pinMismatch ?? null,
-      lastPairPoolKey: pairPoolKey ?? stored?.lastPairPoolKey ?? null,
+      // A pair's own key always names the pool. Every other settle carries the stored row's
+      // key forward only while the observation does not prove another route (see
+      // provesSameStoredRoute): the old carry rode across EVERY settle, so after a model
+      // switch in a branch the first request on the new model refused the pair and still
+      // rewrote the row — the old route's pool key stood beside the new model's name, and
+      // the quota read model showed the old route's learned window as the new route's until
+      // a pair landed on the new model, although the tooltip says "on this route".
+      lastPairPoolKey: pairPoolKey ?? (stored && provesSameStoredRoute(stored, next) ? stored.lastPairPoolKey : null),
       fingerprintJson: fingerprint,
     });
   }

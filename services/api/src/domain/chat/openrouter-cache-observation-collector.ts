@@ -197,9 +197,6 @@ export class OpenRouterCacheObservationCollector {
     }
   }
 
-  /** Hand the newly decided pair, if it is eligible, to every registered listener — isolated so
-   * a failed write (the step-3 learner's store) is logged and skipped, never fails the request
-   * or the ledger write. */
   /** Hand every settled observation to the registered listeners — isolated so a failed write
    * (the step-3 learner's store) is logged and skipped, never fails the request or the ledger
    * write. Runs for every settle, whatever the pair verdict said. */
@@ -214,6 +211,9 @@ export class OpenRouterCacheObservationCollector {
     }
   }
 
+  /** Hand the newly decided pair, if it is eligible, to every registered listener — isolated so
+   * a failed write (the step-3 learner's store) is logged and skipped, never fails the request
+   * or the ledger write. */
   private notifyEligiblePair(record: OpenRouterCacheObservation): void {
     if (this.pairListeners.size === 0) return;
     const stored = this.pairVerdicts.get(record.requestId);

@@ -208,14 +208,17 @@ test("an exact replay at 300 messages is an exact replay", () => {
 
 // Above the head limit the coverage line refuses, however identical the body: the head
 // (OPENROUTER_FINGERPRINT_HEAD_MESSAGES, 1024) cannot verify the middle. On the line itself
-// the tail allowance still covers the one uncovered message; one past it refuses.
+// the tail allowance still covers the one uncovered message — and a same-count identical
+// body there is an EXACT replay, not a growing history: beyond the head the last message is
+// not hashed, so the shared-in-full hashed head is read as the identical body a warm replay
+// sends (the supervisor's reading, named in rule 8). One past it refuses.
 test("a request above the head limit refuses as changed-early-injection", () => {
   const atLimitPlusOne = Array.from({ length: OPENROUTER_FINGERPRINT_HEAD_MESSAGES + 1 }, () => messageOfBytes(300));
   const withinTailAllowance = pair(
     { fingerprint: fingerprintOf(atLimitPlusOne) },
     { fingerprint: fingerprintOf(atLimitPlusOne) },
   );
-  expect(withinTailAllowance.verdict).toEqual({ eligible: true, kind: "growing-history", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "over-256k" });
+  expect(withinTailAllowance.verdict).toEqual({ eligible: true, kind: "exact-replay", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "over-256k" });
   const aboveLimit = Array.from({ length: OPENROUTER_FINGERPRINT_HEAD_MESSAGES + 2 }, () => messageOfBytes(300));
   const refused = pair(
     { fingerprint: fingerprintOf(aboveLimit) },

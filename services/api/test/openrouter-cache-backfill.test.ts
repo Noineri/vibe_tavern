@@ -59,6 +59,8 @@ interface SendOptions {
 	messageId: string;
 	/** Dispatch stamp for the ledger row (epoch ms). */
 	sentAtMs: number;
+	/** The chat the row and trace belong to (the per-chat fixture uses a second one). */
+	chatId?: string;
 	/** The branch the row and trace belong to (the isolation fixtures use a second one). */
 	branchId?: string;
 	/** The response id the trace's steps carry; null = steps carry none. */
@@ -112,6 +114,7 @@ async function setup(): Promise<Fixture> {
 async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 	const {
 		requestId, messageId, sentAtMs, turns,
+		chatId = "chat",
 		branchId = "branch",
 		responseId = `gen-${requestId}`,
 		generationId = responseId,
@@ -122,7 +125,7 @@ async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 		purpose = "chat",
 	} = options;
 	fixture.requests.dispatch({
-		requestId, providerProfileId: PROFILE, keyRevision: REV, chatId: "chat", branchId,
+		requestId, providerProfileId: PROFILE, keyRevision: REV, chatId, branchId,
 		purpose, sentAt: iso(sentAtMs), freeAttempt: false,
 	});
 	const settlement: OpenRouterSettlement = { provider: PROVIDER, serviceTier: TIER, pinMismatch: false, firstResponseAt: sentAtMs };
@@ -131,7 +134,7 @@ async function send(fixture: Fixture, options: SendOptions): Promise<number> {
 	if (cacheReadTokens !== undefined) settlement.cacheReadTokens = cacheReadTokens;
 	fixture.requests.settle(requestId, settlement);
 	const trace: PromptTrace = await fixture.stores.traces.saveTrace({
-		chatId: "chat",
+		chatId,
 		branchId,
 		messageId,
 		model,
@@ -430,6 +433,50 @@ describe("runOpenRouterCacheBackfill — per-branch isolation", () => {
 		// the second branch's pair recorded through the real decision and learner.
 		expect(stats.failedBranchIds).toEqual(["branch"]);
 		expect(stats.processedBranchIds).toEqual(["branch", "branch-2"]);
+		expect(stats.pairsRecorded).toBe(1);
+		expect(stats.markedComplete).toBe(true);
+		expect(pairRows(fixture)).toHaveLength(1);
+		expect(fixture.learner.counts(POOL_KEY)).toHaveLength(1);
+	});
+});
+
+describe("runOpenRouterCacheBackfill — per-chat isolation of the branch listing", () => {
+	test("a chat whose branch listing throws skips that chat: the pass completes, the marker is written, the other chats' pairs are recorded", async () => {
+		const fixture = await setup();
+		// A second chat with its own branch, message rows and one verifiable pair;
+		// the FIRST chat's branch listing throws — the shape the loop header left
+		// unguarded before the final fix unit: the whole pass aborted with no
+		// marker, so every boot retried it.
+		const stamp = new Date(Date.now()).toISOString();
+		fixture.stores.db.insert(characters).values({ id: "character-chat-2", name: "Backfill 2", createdAt: stamp, updatedAt: stamp }).run();
+		fixture.stores.db.insert(chats).values({ id: "chat-2", characterId: "character-chat-2", activeBranchId: "branch-c2", title: "Backfill 2", createdAt: stamp, updatedAt: stamp }).run();
+		fixture.stores.db.insert(chatBranches).values({ id: "branch-c2", chatId: "chat-2", label: "Second chat", createdAt: stamp }).run();
+		fixture.stores.db.insert(messages).values([
+			{ id: "msg-c2-1", chatId: "chat-2", branchId: "branch-c2", role: "assistant", authorType: "assistant", position: 1, content: "", state: "completed", createdAt: stamp, updatedAt: stamp },
+			{ id: "msg-c2-2", chatId: "chat-2", branchId: "branch-c2", role: "assistant", authorType: "assistant", position: 2, content: "", state: "completed", createdAt: stamp, updatedAt: stamp },
+		]).run();
+		const sentAt1 = Date.now() - 30_000;
+		const created1 = await send(fixture, { requestId: "req-c2-1", messageId: "msg-c2-1", chatId: "chat-2", branchId: "branch-c2", sentAtMs: sentAt1, turns: 2 });
+		await send(fixture, { requestId: "req-c2-2", messageId: "msg-c2-2", chatId: "chat-2", branchId: "branch-c2", sentAtMs: created1, turns: 3 });
+		const chatsSeam = fixture.stores.chats;
+		const stats = await runOpenRouterCacheBackfill({
+			chats: {
+				listAll: () => chatsSeam.listAll(),
+				getBranches: (chatId) => {
+					if (chatId === "chat") return Promise.reject(new Error("branch listing exploded"));
+					return chatsSeam.getBranches(chatId);
+				},
+			},
+			traces: fixture.stores.traces,
+			requests: fixture.requests,
+			learner: fixture.learner,
+			db: fixture.stores.db,
+		});
+		// The failing chat is named by id, the pass went ON — the other chat's pair
+		// recorded through the real decision and learner — and the marker stands,
+		// so no boot retries the pass over one chat's listing.
+		expect(stats.failedChatIds).toEqual(["chat"]);
+		expect(stats.chatsScanned).toBe(2);
 		expect(stats.pairsRecorded).toBe(1);
 		expect(stats.markedComplete).toBe(true);
 		expect(pairRows(fixture)).toHaveLength(1);

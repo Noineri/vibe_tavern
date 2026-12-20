@@ -22,11 +22,14 @@ import { OPENROUTER_CACHE_HORIZON_MS, OPENROUTER_ELAPSED_BANDS } from "./openrou
 //      agent's reading, named so the supervisor can overrule it — at the shipped floor and z
 //      even ten all-hit observations bound below the floor, so letting sub-minimum bands
 //      contradict would re-create the collecting-forever state this walk replaced);
-//   4. a band whose OWN eligible count reaches the named minimum is decisive: the Wilson
-//      lower bound — at the named confidence — of the POOLED rate up to that band either
-//      clears the named floor (the band is supported and the window extends to its end) or
-//      falls below it (the data contradicts the promise, the run ends there, and no band
-//      after it is looked at);
+//   4. a band whose OWN eligible count reaches the named minimum is decisive, and it must
+//      clear the named floor TWICE: on the Wilson lower bound — at the named confidence — of
+//      the POOLED rate up to that band, and on the band's OWN hit rate (hits divided by
+//      eligible, no bound); either arm below the floor contradicts the promise and ends the
+//      run there, no band after it looked at, the window staying at the last supported band;
+//      both at or above the floor extend the window to the band's end (the own-rate arm is
+//      the supervisor's rule of 2026-12-20 — judged by the pooled bound alone, a large
+//      strong band carried a later decisive band that hit only half the time);
 //   5. no band supported → `collecting`, with the pool's observations so far and the number
 //      the minimum asks for;
 //   6. `hitRatePercent` is the pooled rate inside the window, rounded down — never the best
@@ -63,14 +66,20 @@ export const OPENROUTER_WINDOW_MIN_BAND_SAMPLE = 20;
  *  step 1 has gathered pools. */
 export const OPENROUTER_WINDOW_WILSON_Z = 1.645;
 
-/** The floor the pooled Wilson lower bound must reach for a band to count as supported: the
- *  pool only promises a window where it is at least 95%-confident (one-sided) that at least
- *  80% of comparable requests hit. PROVISIONAL — the report's step-4 starting figure ("a
- *  floor of 0.8"), kept by the seeded validation and re-confirmed under the acceptance's
- *  walk: lowering it to 0.7 made the estimator promise on a route whose true rate (60%)
- *  sits under the floor itself — 5% of runs, 100% of them broken (candidate
+/** The floor a decisive band must reach TWICE — on the pooled Wilson lower bound up to it,
+ *  and on the band's own hit rate (hits over eligible, no bound; the supervisor's rule of
+ *  2026-12-20): the pool only promises a window where it is at least 95%-confident
+ *  (one-sided) that at least 80% of comparable requests hit, and no decisive band inside the
+ *  window itself misses a fifth of its own requests. PROVISIONAL — the report's step-4
+ *  starting figure ("a floor of 0.8"), kept by the seeded validation and re-confirmed under
+ *  the acceptance's walk: lowering it to 0.7 made the estimator promise on a route whose
+ *  true rate (60%) sits under the floor itself — 5% of runs, 100% of them broken (candidate
  *  "looser 20/95%t/0.7", below-floor 60m curve, n=200) — exactly the false promise the
- *  report forbids. */
+ *  report forbids. The seeded validation re-run with the own-rate arm in the walk left the
+ *  shipped candidate's every cell unchanged (the pooled bound and the own rate fail on the
+ *  same synthetic bands at these thresholds); the arm's own pin is the masking example in
+ *  the estimator's test — a large strong band carrying a later band that hits half the
+ *  time — which the seeded grid's learn halves are too small to produce. */
 export const OPENROUTER_WINDOW_HIT_FLOOR = 0.8;
 
 /** The shipped thresholds as one value — what `estimateOpenRouterLearnedWindow` runs with.
@@ -202,11 +211,18 @@ export function estimateOpenRouterLearnedWindowWith(
     // that is how sparse data vetoes a window), but it supports nothing and contradicts
     // nothing on its own.
     if (own.eligible < thresholds.minBandSample) continue;
-    // Rule 4: the band's OWN count reaches the minimum — the pooled bound up to here is
-    // decisive. Clearing the floor extends the window; falling below it contradicts the
-    // promise and ends the run, no band after it looked at.
+    // Rule 4: the band's OWN count reaches the minimum — the band is decisive, and it must
+    // clear the floor TWICE. The pooled bound is the pool's whole evidence up to here; the
+    // band's OWN rate (hits over eligible, no bound) is the supervisor's rule of 2026-12-20:
+    // judged by the pooled bound alone, a large strong band carried a later decisive band
+    // that hit only half the time — 100 all-hit sub-minute pairs, then 20 observations with
+    // 10 hits, pool 110/120 whose bound still clears the floor and ran the window to three
+    // minutes although every second request of that band missed. Either arm below the floor
+    // contradicts the promise and ends the run here, no band after it looked at; the window
+    // stays at the last supported band.
     const pooledBound = wilsonLowerBound(pooledHits, pooledEligible, thresholds.wilsonZ);
-    if (pooledBound < thresholds.hitFloor) break;
+    const ownRate = own.hits / own.eligible;
+    if (ownRate < thresholds.hitFloor || pooledBound < thresholds.hitFloor) break;
     windowEndMinutes = bandEnd.fromMinutes;
     windowedEligible = pooledEligible;
     windowedHits = pooledHits;

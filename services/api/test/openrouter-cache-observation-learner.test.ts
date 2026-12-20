@@ -196,6 +196,23 @@ describe("OpenRouterCacheObservationLearner — recording through the collector"
     expect(learner.counts(keyB)).toHaveLength(1);
   });
 
+  test("an eligible pair with no reported tier on either side pools under the empty tier", async () => {
+    const { learner, stores } = await setup();
+    // Rule 4 refuses only a MISMATCHED tier; an absent one on both sides stays eligible and
+    // pools under the empty string — the corrected pool-key comment's claim, pinned: the
+    // row's pool key carries an empty tier part, and nothing mixes into the tiered pool.
+    const tierlessReceipt = { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, pinMismatch: false };
+    const tierlessKey = openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: "", kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" });
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "tl-1", receipt: tierlessReceipt }),
+      laterHit({ requestId: "tl-2", receipt: tierlessReceipt }),
+    ));
+    const rows = stores.openRouterCache.listPoolObservations(tierlessKey);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.poolKey).toBe(`${MODEL}|${PROVIDER}||growing-history|16k-32k|4k-16k`);
+    expect(learner.counts(POOL_KEY)).toHaveLength(0);
+  });
+
   test("recording the same pair twice counts once — in one run", async () => {
     const { learner, stores } = await setup();
     const pair = eligiblePair(settledHit({ requestId: "same-1" }), laterHit({ requestId: "same-2" }));
@@ -485,6 +502,86 @@ describe("OpenRouterCacheObservationLearner — the latest observation at every 
     const latest = stores.openRouterCache.getLatestObservation("branch");
     expect(latest?.fingerprintJson.version).toBe(OPENROUTER_FINGERPRINT_FORMAT_VERSION);
     expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{32}$/.test(hash))).toBe(true);
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — the carried pool key across a route change", () => {
+  /** The fixture's later member's sentAt is the recency key the row carries, so every settle
+   *  below stamps itself strictly AFTER the row it must replace (recordLatest drops an older
+   *  observation instead of writing it). */
+  function after(stored: OpenRouterCacheObservation): { sentAt: number; completedAt: number } {
+    return { sentAt: stored.sentAt + 60_000, completedAt: stored.sentAt + 30_000 };
+  }
+
+  test("a model switch leaves the row without a pool key until a pair lands on the new model", async () => {
+    const { learner, stores } = await setup();
+    // A pair lands on the default model; the row names its pool.
+    const pairMember = laterHit({ requestId: "sw-2" });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "sw-1" }), pairMember));
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "sw-2", lastPairPoolKey: POOL_KEY });
+    // The next settle runs on another model — it proves another route, so the old route's
+    // pool key must not stand beside the new model's name (the quota read model would show
+    // the old route's learned window as the new route's).
+    const switched = observation({ requestId: "sw-3", model: "other/model", ...after(pairMember) });
+    learner.recordSettled(switched);
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "sw-3", model: "other/model", lastPairPoolKey: null });
+    // Until a pair lands ON the new model: another plain settle keeps the key absent...
+    learner.recordSettled(observation({ requestId: "sw-4", model: "other/model", ...after(switched) }));
+    expect(stores.openRouterCache.getLatestObservation("branch")?.lastPairPoolKey).toBeNull();
+    // ...and the new model's first eligible pair names its own pool.
+    const otherPoolKey = openRouterPoolKey({ model: "other/model", provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" });
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "sw-5", model: "other/model", sentAt: switched.sentAt + 120_000 }),
+      laterHit({ requestId: "sw-6", model: "other/model", sentAt: switched.sentAt + 180_000 }),
+    ));
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "sw-6", lastPairPoolKey: otherPoolKey });
+  });
+
+  test("a changed route tag leaves the row without a pool key the same way", async () => {
+    const { learner, stores } = await setup();
+    const pairMember = laterHit({ requestId: "rt-2" });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "rt-1" }), pairMember));
+    expect(stores.openRouterCache.getLatestObservation("branch")?.lastPairPoolKey).toBe(POOL_KEY);
+    // The same model on another route tag proves another route: the key drops until a pair
+    // lands on that route.
+    learner.recordSettled(observation({ requestId: "rt-3", routeTag: "google-2", ...after(pairMember) }));
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "rt-3", routeTag: "google-2", lastPairPoolKey: null });
+  });
+
+  test("a failed request between two hits keeps the pool key", async () => {
+    const { learner, stores } = await setup();
+    const pairMember = laterHit({ requestId: "fk-2" });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "fk-1" }), pairMember));
+    // A failed request reports neither provider nor tier and keeps the model and route —
+    // it proves no other route, so the branch's pool rides through it (the metering-level
+    // pin above drives this same shape through the collector's settle seam).
+    learner.recordSettled(observation({ requestId: "fk-3", ...after(pairMember), receipt: { ok: false } }));
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "fk-3", ok: false, lastPairPoolKey: POOL_KEY });
+  });
+
+  test("a reported tier that differs drops the pool key; an absent tier on the request keeps it", async () => {
+    const { learner, stores } = await setup();
+    const pairMember = laterHit({ requestId: "tr-2" });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "tr-1" }), pairMember));
+    // A DIFFERENT reported tier proves another route of the same model: the key drops.
+    const otherTier = observation({
+      requestId: "tr-3", ...after(pairMember),
+      receipt: { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: "priority" },
+    });
+    learner.recordSettled(otherTier);
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "tr-3", lastPairPoolKey: null });
+    // Back on the stored route via a new pair, then a settle that reports NO tier: absence
+    // breaks nothing — the carry is broken only by a reported, differing value.
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "tr-4", sentAt: otherTier.sentAt + 60_000 }),
+      laterHit({ requestId: "tr-5", sentAt: otherTier.sentAt + 120_000 }),
+    ));
+    expect(stores.openRouterCache.getLatestObservation("branch")?.lastPairPoolKey).toBe(POOL_KEY);
+    learner.recordSettled(observation({
+      requestId: "tr-6", sentAt: otherTier.sentAt + 180_000, completedAt: otherTier.sentAt + 150_000,
+      receipt: { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER },
+    }));
+    expect(stores.openRouterCache.getLatestObservation("branch")).toMatchObject({ requestId: "tr-6", lastPairPoolKey: POOL_KEY });
   });
 });
 

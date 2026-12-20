@@ -12,10 +12,12 @@ import {
 // a band with no observations (it neither ends the run nor extends the window), a band below
 // the named minimum riding along (its rows pool in; it supports and contradicts nothing),
 // a min-sized band's pooled bound below the floor contradicting the promise and ending the
-// run there, no extrapolation past the last observed band (the open-ended band never extends
-// a window), the pooled rate rounded down, a pool's bands never mixing into one flat rate,
-// and the ageing horizon reading only in-horizon rows. Each assertion would fail if its rule
-// were removed from the estimator (the removal is named in the test's comment).
+// run there, a decisive band below the floor on its OWN rate ending it too even when the
+// pooled bound still clears it (the supervisor's rule of 2026-12-20), no extrapolation past
+// the last observed band (the open-ended band never extends a window), the pooled rate
+// rounded down, a pool's bands never mixing into one flat rate, and the ageing horizon
+// reading only in-horizon rows. Each assertion would fail if its rule were removed from the
+// estimator (the removal is named in the test's comment).
 
 const NOW = Date.parse("2026-03-01T00:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -151,6 +153,43 @@ describe("estimateOpenRouterLearnedWindow", () => {
       NOW,
     );
     expect(estimate).toEqual({ windowMs: 1 * MINUTE_MS, hitRatePercent: 100, sampleCount: 20 });
+  });
+
+  test("a decisive band below the floor on its own rate ends the run even when the pooled bound clears it", () => {
+    // Own-rate rule (the supervisor's rule of 2026-12-20): 100 all-hit sub-minute pairs
+    // support the one-minute window; the 1–3m band is decisive (its own count reaches the
+    // minimum) and hits only half of them — its own rate 50% sits below the floor, although
+    // the pooled 110/120 bound still clears it (≈ 0.865 at the shipped z). The run ends
+    // there and the window stays at the last supported band: removing the own-rate arm
+    // extends the window to three minutes on a band every second request of which missed.
+    const estimate = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 100, 100), ...bandPairs(1, 20, 10)],
+      NOW,
+    );
+    expect(estimate).toEqual({ windowMs: 1 * MINUTE_MS, hitRatePercent: 100, sampleCount: 100 });
+  });
+
+  test("a decisive band at the floor on its own rate still extends through the pooled bound", () => {
+    // Own-rate boundary, supported side: the 1–3m band's own 16/20 rate is exactly the
+    // floor — reaching it is enough (the pooled 116/120 bound clears it regardless, ≈ 0.93
+    // at the shipped z). The window extends to that band's end, and the reported rate is the
+    // pooled 96% over 120 — not the best band's 100%.
+    const estimate = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 100, 100), ...bandPairs(1, 20, 16)],
+      NOW,
+    );
+    expect(estimate).toEqual({ windowMs: 3 * MINUTE_MS, hitRatePercent: 96, sampleCount: 120 });
+  });
+
+  test("a later decisive band below the floor on its own rate leaves the figures at the last supported band's", () => {
+    // Own-rate rule, the read model's view: the windowed totals stop at the last supported
+    // band, so `hitRatePercent` and `sampleCount` are that band's pooled figures (39 of 40 →
+    // 97%, on 40) — never the failed band's, never a mix with it.
+    const estimate = estimateOpenRouterLearnedWindow(
+      [...bandPairs(0, 40, 39), ...bandPairs(1, 20, 10)],
+      NOW,
+    );
+    expect(estimate).toEqual({ windowMs: 1 * MINUTE_MS, hitRatePercent: 97, sampleCount: 40 });
   });
 
   test("observations only in a late band start the run there — the window ends at the late band's end", () => {
