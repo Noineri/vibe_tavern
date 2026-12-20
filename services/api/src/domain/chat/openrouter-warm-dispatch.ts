@@ -59,9 +59,11 @@ export async function dispatchWarmFlight(input: {
     const { requestId, settle } = meter.begin({ chatId, branchId, providerProfileId, keyRevision, model: episodeModel(episode) ?? undefined,
       sentAt: now, purpose: "warm", freeAttempt: false });
     // The row id rides the flight the moment it exists: an unsettled flight's row is not a settled
-    // charge and must not enter the key's settled spend (owner ruling 2026-12-18). The dispatched
-    // prepared body rides it too — the previous-identical-request token source reads its reported
-    // input tokens back from the ledger.
+    // charge and must not enter the key's settled spend — the no-double-charge rule is the owner's
+    // (2026-12-18), and that the in-flight row stays out while its reservation counts once is the
+    // supervisor's acceptance reading (2026-12-18 batch report). The dispatched prepared body rides
+    // it too — the previous-identical-request token source reads its reported input tokens back
+    // from the ledger.
     flight.requestId = requestId;
     input.record(requestId, candidate);
     let receipt: OpenRouterObservation = { sentAt: now };

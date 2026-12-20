@@ -131,9 +131,10 @@ export function ChatQuotaWarmNow({ scope, state }: { scope: ChatQuotaScope; stat
         : !current ? t("quota_chat_warm_now_new_reply") : null;
   const result = current?.status === "ready" ? current.lastResult : undefined;
   // A confirmed hit, a confirmed miss, the provider's own failure answer, a request that was not
-  // sent, the user's cancel, and the absence of statistics stay apart (owner ruling 2026-12-18);
-  // an `unknown` whose statistics are present but whose route is not confirmed shows its reported
-  // figures alone, and missing data is never invented.
+  // sent, and the absence of statistics stay apart (owner ruling 2026-12-18); the user's cancel
+  // keeps apart with them, and an `unknown` whose statistics are present but whose route is not
+  // confirmed shows its reported figures alone (the supervisor's acceptance reading, 2026-12-18
+  // batch report). Missing data is never invented.
   const noStatistics = result?.outcome === "unknown" && result.costUsd === null && result.cachedTokens === null;
   const providerError = result?.outcome === "provider-error" ? result.providerError : undefined;
   const providerErrorMessage = providerError && providerError.message !== "" ? providerError.message : providerError ? String(providerError.status) : "";

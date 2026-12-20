@@ -591,9 +591,10 @@ describe("C1 warm now — acknowledgement and UI recovery", () => {
     expect(h.view.getByText(ruCached(RESOURCES.ru.translation.quota_chat_unknown))).toBeTruthy();
     expect(h.view.queryByText(ruCost("$0,00"))).toBeNull();
     // The waiting row: the text and the cancel sit in one wrapping row; the
-    // cancel is the same shape and classes as the Warm-now button (owner
-    // ruling 2026-12-18) and asks for no confirmation. The current offer is
-    // the rotated intentB (the update above); one click is one paid request.
+    // cancel is the same shape and classes as the Warm-now button and asks for
+    // no confirmation (the supervisor's acceptance reading, 2026-12-18 batch
+    // report) — the owner ruled the cancel itself (2026-12-18). The current
+    // offer is the rotated intentB (the update above); one click is one paid request.
     fireEvent.click(button);
     fireEvent.click(button);
     expect(h.postBodies).toEqual([intentB]);

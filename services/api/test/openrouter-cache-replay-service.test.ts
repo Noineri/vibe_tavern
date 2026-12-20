@@ -1033,8 +1033,10 @@ test.each(["off", "expired", "active"] as const)("Carbon Flex Quota action is sc
     h.onWarm(() => pending.promise);
     const response = await h.postManual(ready.intent);
     expect(response.status).toBe(202);
-    // The 202 carries the server's own manual deadline (owner ruling 2026-12-18): the client arms
-    // its backstop cancel from the wire, so the body is the action id plus FLEX_BUDGET_MS.
+    // The 202 carries the server's own manual deadline, and the client arms its backstop cancel
+    // from the wire (the supervisor's acceptance reading, 2026-12-18 batch report; the owner ruled
+    // a hung request cancelled from the client side, 2026-12-18), so the body is the action id
+    // plus FLEX_BUDGET_MS.
     expect(await response.json()).toEqual({ actionId: ready.intent.actionId, deadlineMs: FLEX_BUDGET_MS });
     expect((await read()).manualWarm).toEqual({ status: "pending", intent: ready.intent });
     const result = Promise.withResolvers<Awaited<ReturnType<typeof read>>>();

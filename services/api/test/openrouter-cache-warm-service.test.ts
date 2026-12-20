@@ -90,6 +90,7 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
   const sends: Array<{ body: string; signal?: AbortSignal | null }> = [];
   const refreshes: number[] = [];
   let keySpendLimit: OpenRouterKeySpendLimit | null = null;
+  let keyReadingAtMs: number | null = null;
   let handle = (n: number, _signal?: AbortSignal | null): Response | Promise<Response> => reply(`warm-${n}`);
   let refreshParked: { started: () => void; done: Promise<void> } | undefined;
   const makeService = () => {
@@ -107,9 +108,11 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       meter, clock, resolveCurrent: async () => ({ profile }),
       // The direct construction mirrors the factory: the key budget is a dependency of its own,
       // resolved where the sliding lane admits an attempt; it carries the limit that lane reads,
-      // with no settled key rows and no reading time (all rows count).
+      // with no settled key rows and no reading time (all rows count), until a test seeds a
+      // reading with quotaReading — the budget then carries the real unreflected-rows query.
       resolveKeyBudget: async () => keySpendLimit === null ? null : { poolId: "fixture", revisionPools: new Map([[profile.keyRevision ?? "", "fixture"]]),
-        spendLimit: keySpendLimit, observedAtMs: null, settledRows: [] },
+        spendLimit: keySpendLimit, observedAtMs: keyReadingAtMs,
+        settledRows: keyReadingAtMs === null ? [] : meter.warmCharges([profile.keyRevision ?? ""], keyReadingAtMs) },
       authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId),
       manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id),
         selectedVariant: (id) => stores.messages.getSelectedVariant(id),
@@ -138,12 +141,13 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
     return service;
   };
   const service = makeService();
-  const foreground = (run: () => void | Promise<void>) => registry.start(`chat:${CHAT}`, { kind: "chat", chatId: CHAT, mode: "rp" }, async function* () {
-    const join = service.waitForWarm(CHAT);
+  const foregroundOn = (scope: { chatId: string; branchId: string }, run: () => void | Promise<void>) => registry.start(`chat:${scope.chatId}`, { kind: "chat", chatId: scope.chatId, mode: "rp" }, async function* () {
+    const join = service.waitForWarm(scope.chatId);
     if (join) await join;
-    await service.prepareForegroundAuthority(CHAT, BRANCH);
+    await service.prepareForegroundAuthority(scope.chatId, scope.branchId);
     await run();
   }, { kind: "rp", title: "Fixture" }).done;
+  const foreground = (run: () => void | Promise<void>) => foregroundOn({ chatId: CHAT, branchId: BRANCH }, run);
   await foreground(async () => {
     const settle = meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate });
     if (!production) return settle({ ...CACHE, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: "foreground", provider: echo,
@@ -152,7 +156,8 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       usage: { prompt_tokens: 30_020, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 30_000 }, cost: "0.13", is_byok: false } });
     await observeOpenRouterResponse(response, [], clock.now(), { providerName: "Anthropic", tier: TIER, providerTierUnambiguous: true }, { settle }, CACHE).json();
   });
-  const lease = (id = "phone", branch = BRANCH) => service.setVisible(CHAT, branch, id, true);
+  const leaseOn = (scope: { chatId: string; branchId: string }, id = "phone") => service.setVisible(scope.chatId, scope.branchId, id, true);
+  const lease = (id = "phone", branch = BRANCH) => leaseOn({ chatId: CHAT, branchId: branch }, id);
   const reachFirst = async () => { await clock.jump(275_000); lease(); return clock.jump(280_000); };
   const keepVisible = async (last: number, target: number) => {
     for (let t = last + 25_000; t < target; t += 25_000) { await clock.jump(t); lease(); }
@@ -169,11 +174,15 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       warm: service, resolveActive: async () => profile });
     return app.request(`/api/chats/${CHAT}/quota`);
   };
-  return { root, stores, profile, meter, service, foreground, lease, clock, registry, agentRegistry, reachFirst, keepVisible, quota, readinessQuota, refreshes, sends, makeService,
-    newForeground: () => foreground(() => meter.dispatch({ ...attempt, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate })({
-      ...CACHE, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: `foreground-${clock.now()}`, provider: echo, serviceTier: TIER,
-      cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
-    })),
+  // A foreground generation in an explicit scope: the candidate capture binds providerProfileId/
+  // keyRevision from the attempt, so chat B's episode carries the same credential as chat A's.
+  const newForegroundOn = (scope: { chatId: string; branchId: string }, suffix: string) => foregroundOn(scope, () => meter.dispatch({ ...attempt, chatId: scope.chatId, branchId: scope.branchId, sentAt: clock.now(), purpose: "chat", warmCandidate: candidate })({
+    ...CACHE, sentAt: clock.now(), cacheEventAt: clock.now(), generationId: `foreground-${suffix}`, provider: echo, serviceTier: TIER,
+    cost: "0.13", inputTokens: 30_020, cacheReadTokens: 0, cacheWriteTokens: 30_000,
+  }));
+  return { root, stores, profile, meter, service, foreground, foregroundOn, lease, leaseOn, clock, registry, agentRegistry, reachFirst, keepVisible, quota, readinessQuota, refreshes, sends, makeService,
+    newForeground: () => newForegroundOn({ chatId: CHAT, branchId: BRANCH }, `${clock.now()}`),
+    newForegroundOn,
     extendedForeground: (isByok: boolean | null = false, provider = "Anthropic") => foreground(async () => {
       const messages = JSON.parse(candidate.messagesBytes);
       messages.push({ role: "assistant", content: "reply" }, { role: "user", content: "next" });
@@ -189,6 +198,7 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
     warmRows: () => requests.listByChat(CHAT).filter((row) => row.purpose === "warm"),
     transport: (fn: typeof handle) => { handle = fn; },
     quotaLimit: (limit: OpenRouterKeySpendLimit) => { keySpendLimit = limit; },
+    quotaReading: (observedAtMs: number | null) => { keyReadingAtMs = observedAtMs; },
     parkRefresh: (done: Promise<void>) => {
       const started = Promise.withResolvers<void>();
       refreshParked = { started: started.resolve, done };
@@ -456,6 +466,55 @@ test("actual charge replaces the reservation; later reads never reset the origin
   await duration.reachFirst();
   await duration.keepVisible(275_000, 560_000);
   expect(duration.sends).toHaveLength(1);
+});
+
+// The supervisor's acceptance (2026-12-18 batch report): a request in flight when a reading of the
+// key was taken stays counted once, as its reservation, until it settles. Chat B's attempt on the
+// same key fits the reading's remaining credit only while the parked chat-A flight enters the sum
+// exactly once — as its reservation; counted as its unsettled row too, the sum turns unknown and
+// refuses, and with a tighter remaining a later decision still refuses while the flight is parked.
+test("a parked flight counts once against a reading taken after its dispatch", async () => {
+  const h = await setup({ limitUsd: "1" });
+  const parked = Promise.withResolvers<Response>();
+  const sent = Promise.withResolvers<void>();
+  let parkNext = true;
+  h.transport(() => {
+    if (parkNext) { parkNext = false; sent.resolve(); return parked.promise; }
+    return reply("warm-shared-key-b");
+  });
+  await h.clock.jump(275_000);
+  h.lease();
+  const parkedAttempt = h.clock.jump(280_000); // not awaited: the parked fetch suspends the alarm job inside it
+  await sent.promise;
+  // The poll that reads the key lands right after the dispatch. Warm rows settle on the real wall
+  // clock (the fixture seam the money-limit fixtures document), so the reading is taken on it too:
+  // the parked row has no settlement time, and chat B's later charge settles after this reading.
+  h.quotaReading(Date.now());
+  h.quotaLimit({ state: "limited", remainingUsd: "0.226", limitUsd: "1", reset: null });
+  // Chat B warms the same prepared body under the same key, its episode armed with a live lease.
+  const chatB = { chatId: "chat-b", branchId: "branch-b" };
+  const timestamp = new Date(h.clock.now()).toISOString();
+  h.stores.db.insert(chats).values({ id: chatB.chatId, characterId: "character", activeBranchId: chatB.branchId, title: "Chat B", createdAt: timestamp, updatedAt: timestamp }).run();
+  h.stores.db.insert(chatBranches).values({ id: chatB.branchId, chatId: chatB.chatId, label: "Branch B", createdAt: timestamp }).run();
+  if (!h.profile.keyRevision) throw new Error("Missing fixture credential revision");
+  h.leaseOn(chatB);
+  await h.newForegroundOn(chatB, "b");
+  // Attempt 1 admits: the parked 0.112675 reservation plus chat B's own 0.112675 fit 0.226 — with
+  // the parked request's unsettled row counted too, the sum is unknown and nothing dispatches.
+  for (let t = 300_000; t < 560_000; t += 20_000) { await h.clock.jump(t); h.leaseOn(chatB); }
+  await h.clock.jump(560_000);
+  h.leaseOn(chatB);
+  expect(h.sends).toHaveLength(2);
+  expect(h.warmRows().map((row) => row.cost)).toEqual([null]); // the parked request has not settled
+  // A later poll lowers the remaining credit: the second attempt must refuse while the parked
+  // flight still counts — with its reservation dropped, the smaller sum would admit a third send.
+  h.quotaLimit({ state: "limited", remainingUsd: "0.23", limitUsd: "1", reset: null });
+  for (let t = 580_000; t < 840_000; t += 20_000) { await h.clock.jump(t); h.leaseOn(chatB); }
+  await h.clock.jump(840_000);
+  expect(h.sends).toHaveLength(2);
+  // Release the parked transport so the suspended alarm job settles before the test ends.
+  parked.resolve(reply("warm-shared-key-a-late"));
+  await parkedAttempt;
 });
 
 test.each([

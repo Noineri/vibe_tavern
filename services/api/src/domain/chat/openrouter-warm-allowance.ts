@@ -6,15 +6,17 @@ import { estimateOpenRouterWarmInputTokens, type OpenRouterWarmTokenSource } fro
 
 // The admission-side assembly for the automatic warming lanes (owner rulings 2026-12-18): the
 // allowance an admission reads, with the key-pooled reservation sum and the key's settled warm
-// spend since its freshest reading, and the input-token bound in the owner's source order.
+// spend between two quota readings — taken since the freshest of them (the supervisor's acceptance
+// reading, 2026-12-18 batch report) — and the input-token bound in the owner's source order.
 // Extracted from the service module for the 800-line ratchet; the class owns the lanes, this
 // module owns the shape of what its lanes hand to admission.
 
 /** The allowance an automatic admission reads: the episode's own facts, the pooled reservations,
  * and the key-level budget. With a key budget the reservations pool by the credential's key
- * material across every profile sharing it, and the key's own settled spend since its freshest
- * reading rides along — an in-flight request counts once, as its reservation, never as a settled
- * charge (owner ruling 2026-12-18); without a key budget the profile-scoped fallback keeps the
+ * material across every profile sharing it, and the key's own settled spend between its quota
+ * readings rides along (owner rulings 2026-12-18) — since the freshest reading, with an in-flight
+ * request counted once, as its reservation, never as a settled charge (the supervisor's acceptance
+ * reading, 2026-12-18 batch report); without a key budget the profile-scoped fallback keeps the
  * pre-pooling shape. */
 export function buildOpenRouterWarmAllowance(input: {
   episode: Pick<ActiveEpisodeShape, "foregroundCompletedAt" | "settled" | "attempts">;

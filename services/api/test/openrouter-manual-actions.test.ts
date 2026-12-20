@@ -40,7 +40,9 @@ async function setup() {
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), changed: () => {},
     branchHasAttachments: async () => false,
     // Fixed stamp: the tests below pin the authority/profile/message inputs; the stamp tests override
-    // this with the real store derivation to pin the history input alone.
+    // this with the real store derivation over the light stamp read — the same getBranchHistoryStamps
+    // query the production binding reads, exactly the three hashed columns and no message content —
+    // to pin the history input alone.
     historyStamp: async () => "fixture-stamp",
     dispatch: async () => ({ outcome: "hit", row: { cost: "0.001", cacheReadTokens: 42 } as OpenRouterRequest }),
   };
@@ -381,7 +383,7 @@ test("bounded action storage evicts idle entries, never a pending entry", async 
 // leaves the same action standing.
 test("an earlier-message edit re-mints through the history stamp; an unrelated preset edit does not", async () => {
   const h = await setup();
-  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getMessages(branchId));
+  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getBranchHistoryStamps(branchId));
   h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);
   const actions = new OpenRouterManualActions(h.deps);
   const offer = await actions.getManualReplay(h.chatId, h.branchId);
@@ -407,7 +409,7 @@ test("an earlier-message edit re-mints through the history stamp; an unrelated p
 // dispatches nothing (owner ruling 2026-12-18).
 test("an earlier-message edit while the preparation is parked ends the request not sent", async () => {
   const h = await setup();
-  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getMessages(branchId));
+  h.deps.historyStamp = async (branchId) => branchHistoryStamp(await h.stores.messages.getBranchHistoryStamps(branchId));
   let dispatches = 0;
   h.deps.dispatch = async () => { dispatches++; return undefined; };
   const gate = Promise.withResolvers<void>();

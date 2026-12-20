@@ -361,9 +361,11 @@ const chatOpenRouterManualWarmStateSchema = z.discriminatedUnion("status", [
 export type ChatOpenRouterManualWarmState = z.infer<typeof chatOpenRouterManualWarmStateSchema>;
 
 /** Body of `POST /api/chats/:chatId/warming-once`'s 202: the claimed action id plus the number of
- * milliseconds the server waits before it frees the action by itself — the same constant the
- * server's manual deadline is armed with, so the client arms its backstop cancel from the wire
- * and no deadline number is copied into the web application (owner ruling 2026-12-18). */
+ * milliseconds the server waits before it frees the action by itself. The owner ruled a hung
+ * request cancelled from the client side (2026-12-18); that the client arms its backstop cancel
+ * from the wire — the same constant the server's manual deadline is armed with, and no deadline
+ * number copied into the web application — is the supervisor's acceptance reading (2026-12-18
+ * batch report). */
 export const chatOpenRouterManualWarmStartSchema = z.object({
   actionId: z.string().uuid(),
   deadlineMs: z.number().int().positive(),

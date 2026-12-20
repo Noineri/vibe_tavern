@@ -480,9 +480,11 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     }).success).toBe(false);
   });
 
-  // The start route's 202 carries the server's own manual deadline (owner ruling 2026-12-18): the
-  // client arms its backstop cancel from the wire instead of a copied number, so the number must be
-  // a positive whole millisecond count beside the claimed action id — nothing else on the body.
+  // The start route's 202 carries the server's own manual deadline, and the client arms its
+  // backstop cancel from the wire instead of a copied number (the supervisor's acceptance reading,
+  // 2026-12-18 batch report; the owner ruled a hung request cancelled from the client side,
+  // 2026-12-18), so the number must be a positive whole millisecond count beside the claimed
+  // action id — nothing else on the body.
   test("the manual warm start response parses with its server deadline", () => {
     const start = { actionId: "123e4567-e89b-42d3-a456-426614174000", deadlineMs: 600_000 } as const;
     expect(chatOpenRouterManualWarmStartSchema.parse(start)).toEqual(start);
