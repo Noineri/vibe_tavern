@@ -133,7 +133,7 @@ test("the serialized observation state holds hashes, numbers, ids and model name
   expect(JSON.parse(serialized)).toEqual([{
     requestId: expect.any(String), sequence: 0, chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL,
     providerProfileId: h.profile.id, keyRevision: h.profile.keyRevision, routeTag: TAG, sentAt: expect.any(Number),
-    fingerprint: { head: [expect.stringMatching(/^[0-9a-f]{64}$/), expect.stringMatching(/^[0-9a-f]{64}$/)], messages: 2,
+    fingerprint: { version: expect.any(Number), head: [expect.stringMatching(/^[0-9a-f]{32}$/), expect.stringMatching(/^[0-9a-f]{32}$/)], messages: 2,
       headBytes: expect.any(Number), headMessageBytes: [expect.any(Number), expect.any(Number)], settings: expect.stringMatching(/^[0-9a-f]{64}$/) },
     completedAt: expect.any(Number),
     // The pinned route's tier was verified, so the receipt carries the explicit false.

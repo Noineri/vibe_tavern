@@ -63,7 +63,7 @@ function latestRow(overrides: Partial<OpenRouterCacheLatestObservationInsert> = 
     provider: "Anthropic",
     serviceTier: "default",
     pinMismatch: false,
-    fingerprintJson: { head: ["a".repeat(64)], messages: 2, headBytes: 4_096, headMessageBytes: [4_096, 12], settings: "b".repeat(64) },
+    fingerprintJson: { version: 2, head: ["a".repeat(32)], messages: 2, headBytes: 4_096, headMessageBytes: [4_096, 12], settings: "b".repeat(64) },
     ...overrides,
   };
 }

@@ -2601,12 +2601,16 @@ export const openrouterCachePairObservations = sqliteTable('openrouter_cache_pai
   poolIdx: index('idx_openrouter_cache_pairs_pool').on(table.poolKey, table.observedAt),
 }));
 
-/** The persisted prefix fingerprint — hashes, counts and byte lengths only
- *  (no prompt text by construction, like the in-memory shape it mirrors:
- *  services/api's OpenRouterPrefixFingerprint, which packages/db cannot
- *  import, so the structure is declared here and the learner passes its type
- *  structurally). */
+/** The persisted prefix fingerprint — a format version, truncated hashes,
+ *  counts and byte lengths only (no prompt text by construction, like the
+ *  in-memory shape it mirrors: services/api's OpenRouterPrefixFingerprint,
+ *  which packages/db cannot import, so the structure is declared here and the
+ *  learner passes its type structurally). `version` is the fingerprint format
+ *  the row was written under; the learner ignores a stored observation of
+ *  another version on restore instead of comparing it — hash width and head
+ *  bound are part of the format, so a cross-version comparison is meaningless. */
 export interface OpenRouterCacheFingerprintData {
+  version: number;
   head: string[];
   messages: number;
   headBytes: number;
@@ -2645,7 +2649,7 @@ export const openrouterCacheLatestObservations = sqliteTable('openrouter_cache_l
   provider: text('provider'),
   serviceTier: text('service_tier'),
   pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
-  /** The keyed prefix fingerprint — hashes and byte counts, no text. */
+  /** The keyed prefix fingerprint — format version, truncated hashes and byte counts, no text. */
   fingerprintJson: text('fingerprint_json', { mode: 'json' }).$type<OpenRouterCacheFingerprintData>().notNull(),
 }, (table) => ({
   chatIdIdx: index('idx_openrouter_cache_latest_chat_id').on(table.chatId),

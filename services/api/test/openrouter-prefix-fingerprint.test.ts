@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { fingerprintOpenRouterRequest, OPENROUTER_FINGERPRINT_HEAD_MESSAGES, sharedOpenRouterPrefix } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
+import { fingerprintOpenRouterRequest, OPENROUTER_FINGERPRINT_FORMAT_VERSION, OPENROUTER_FINGERPRINT_HASH_BYTES, OPENROUTER_FINGERPRINT_HEAD_MESSAGES, sharedOpenRouterPrefix } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
 
 // The keyed prefix fingerprint (implicit-cache report step 1): equal requests fingerprint equal;
 // the head moves when a covered message moves; a tail change past the head moves only `messages`
 // or nothing; the prefix-shaping settings hash moves on tools or a reasoning field; different
-// keys hash differently; the head is bounded.
+// keys hash differently; the head is bounded; every fingerprint rides the format version and
+// carries hashes truncated to 16 bytes.
 
 const KEY = "fingerprint-test-key";
 
@@ -118,7 +119,16 @@ describe("fingerprint hygiene", () => {
     const secret = "PROMPT-TEXT-THAT-MUST-NOT-BE-RETAINED";
     const fingerprint = fingerprintOpenRouterRequest(KEY, body([{ role: "user", content: secret }]));
     expect(JSON.stringify(fingerprint)).not.toContain(secret);
-    expect(Object.keys(fingerprint).sort()).toEqual(["head", "headBytes", "headMessageBytes", "messages", "settings"]);
-    for (const hash of fingerprint.head) expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(Object.keys(fingerprint).sort()).toEqual(["head", "headBytes", "headMessageBytes", "messages", "settings", "version"]);
+    for (const hash of fingerprint.head) expect(hash).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  test("every fingerprint rides the current format version and truncates each head hash to 16 bytes", () => {
+    const fingerprint = fingerprintOpenRouterRequest(KEY, body(shortMessages));
+    expect(fingerprint.version).toBe(OPENROUTER_FINGERPRINT_FORMAT_VERSION);
+    const hexChars = OPENROUTER_FINGERPRINT_HASH_BYTES * 2;
+    for (const hash of fingerprint.head) expect(hash).toHaveLength(hexChars);
+    // The settings hash keeps its full width — only the per-message head hashes truncate.
+    expect(fingerprint.settings).toMatch(/^[0-9a-f]{64}$/);
   });
 });

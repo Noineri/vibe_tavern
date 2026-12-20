@@ -18,7 +18,7 @@ import type { OpenRouterCacheObservation } from "../src/domain/chat/openrouter-c
 import { OpenRouterCacheObservationLearner, OPENROUTER_CACHE_POOL_MAX_ROWS, openRouterElapsedTimeBand, openRouterPoolKey, type OpenRouterCacheLearnerStore } from "../src/domain/chat/openrouter-cache-observation-learner.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
 import { decideOpenRouterPair } from "../src/domain/chat/openrouter-pair-eligibility.js";
-import { fingerprintOpenRouterRequest } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
+import { fingerprintOpenRouterRequest, OPENROUTER_FINGERPRINT_FORMAT_VERSION } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
 
 // The observation learner of the implicit-cache report's step 3: the collector hands it each
 // eligible pair, it writes the pair row (idempotent by pair id), keeps the pool's cap and
@@ -291,9 +291,11 @@ describe("OpenRouterCacheObservationLearner — nothing prompt-shaped persists",
     });
     expect(dump).not.toContain(SECRET_PROMPT);
     expect(dump).not.toContain("a later turn");
-    // The latest observation's fingerprint is hashes and byte counts only.
+    // The latest observation's fingerprint is its format version, truncated hashes and byte
+    // counts only.
     const latest = stores.openRouterCache.getLatestObservation("branch");
-    expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{64}$/.test(hash))).toBe(true);
+    expect(latest?.fingerprintJson.version).toBe(OPENROUTER_FINGERPRINT_FORMAT_VERSION);
+    expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{32}$/.test(hash))).toBe(true);
   });
 });
 
@@ -352,6 +354,29 @@ describe("OpenRouterCacheObservationLearner — the restart", () => {
     expect(countsAfter[0]?.hits).toBe((countsBefore[0]?.hits ?? 0) + 1);
     // And the persisted latest observation is now the post-restart one.
     expect(store2.getLatestObservation("branch")?.requestId).toBe(third.requestId);
+  });
+
+  test("a persisted observation of another fingerprint format version is ignored on restore, not compared", async () => {
+    const { learner, stores } = await setup();
+    learner.recordPair(eligiblePair(settledHit({ requestId: "fmt-1" }), laterHit({ requestId: "fmt-2" })));
+    expect(learner.restoredObservations()).toHaveLength(1);
+    const stored = stores.openRouterCache.getLatestObservation("branch");
+    if (!stored) throw new Error("The fixture must persist a latest observation");
+    // A row whose fingerprint carries a different format version — what a differently shaped
+    // fingerprint would persist — restores as nothing: hash width and head bound are part of
+    // the format, so a cross-version prefix comparison would read two different shapes.
+    stores.openRouterCache.upsertLatestObservation({
+      ...stored,
+      fingerprintJson: { ...stored.fingerprintJson, version: OPENROUTER_FINGERPRINT_FORMAT_VERSION + 1 },
+    });
+    expect(learner.restoredObservations()).toHaveLength(0);
+    // A versionless row — the shape the pre-versioning commits could have written — reads as
+    // undefined and refuses the same gate. Written through the client, because the store's
+    // insert type is the current format.
+    stores.db.$client.run("UPDATE openrouter_cache_latest_observations SET fingerprint_json = json_remove(fingerprint_json, '$.version') WHERE branch_id = ?", ["branch"]);
+    expect(learner.restoredObservations()).toHaveLength(0);
+    // Ignoring is a read-side gate: the row itself is left exactly as it is on disk.
+    expect(stores.openRouterCache.getLatestObservation("branch")?.requestId).toBe("fmt-2");
   });
 });
 

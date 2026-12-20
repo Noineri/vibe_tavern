@@ -145,9 +145,13 @@ export function decideOpenRouterPair(
   if (!shared.sameSettings) return { eligible: false, reason: "changed-early-injection" };
   // Rule 6 — the unchanged prefix is long enough, with the tail free to change: the shared
   // leading messages must cover the shorter request except at most its last message. A pair
-  // whose shorter request exceeds the fingerprint head (OPENROUTER_FINGERPRINT_HEAD_MESSAGES)
-  // refuses here too — the fingerprint cannot verify the middle of such a prompt, which is the
-  // supervisor's conservative design, not a defect to work around.
+  // whose shorter request exceeds the fingerprint head — the limit is
+  // OPENROUTER_FINGERPRINT_HEAD_MESSAGES, 1024 messages (raised from 64 by the acceptance
+  // round: the head must cover real chats) — refuses here too, through this same reason: the
+  // fingerprint cannot verify the middle of such a prompt, which is the supervisor's
+  // conservative design, not a defect to work around. With the head at 1024, a request of up
+  // to 1025 messages still pairs (the tail allowance covers its last message); anything longer
+  // refuses however identical its body.
   const shorterMessages = Math.min(previous.fingerprint.messages, next.fingerprint.messages);
   if (shared.messages < shorterMessages - 1) return { eligible: false, reason: "changed-early-injection" };
   if (shared.bytes < OPENROUTER_PAIR_MIN_PREFIX_BYTES) return { eligible: false, reason: "prefix-too-short" };

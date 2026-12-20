@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { OpenRouterCacheObservationCollector } from "../src/domain/chat/openrouter-cache-observation-collector.js";
 import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } from "../src/domain/chat/openrouter-cache-observation.js";
 import { decideOpenRouterPair, OPENROUTER_PAIR_MIN_PREFIX_BYTES, type OpenRouterPairVerdict } from "../src/domain/chat/openrouter-pair-eligibility.js";
+import { OPENROUTER_FINGERPRINT_HEAD_MESSAGES } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
 import { fingerprintOpenRouterRequest, type OpenRouterPrefixFingerprint } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
 
 // The pair-eligibility decision (implicit-cache report step 2). Pure-function tests: one per
@@ -179,6 +180,48 @@ test("the shared prefix must reach the byte floor", () => {
   expect(atFloor).toEqual({ eligible: true, kind: "growing-history", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "4k-16k" });
   const belowFloor = verdictWithEdges(OPENROUTER_PAIR_MIN_PREFIX_BYTES - 1, 18_000);
   expect(belowFloor).toEqual({ eligible: false, reason: "prefix-too-short" });
+});
+
+// Rule 6 over real chat lengths — the head must cover real chats (the acceptance round raised
+// it from 64 to 1024 messages: the owner sends prompts of tens of thousands of tokens), so a
+// long history stays pairable end to end. The 300-byte messages put the shared prefix past the
+// byte floor, so only rule 6's coverage line can decide these.
+
+test("a growing-history pair at 300 messages is eligible", () => {
+  const shared = Array.from({ length: 300 }, () => messageOfBytes(300));
+  const { previous, next } = pair(
+    { fingerprint: fingerprintOf(shared) },
+    { fingerprint: fingerprintOf([...shared, messageOfBytes(310)]) },
+  );
+  expect(decideOpenRouterPair(previous, next))
+    .toEqual({ eligible: true, kind: "growing-history", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "64k-256k" });
+});
+
+test("an exact replay at 300 messages is an exact replay", () => {
+  const messages = Array.from({ length: 300 }, () => messageOfBytes(300));
+  const { verdict } = pair(
+    { fingerprint: fingerprintOf(messages) },
+    { fingerprint: fingerprintOf(messages) },
+  );
+  expect(verdict).toEqual({ eligible: true, kind: "exact-replay", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "64k-256k" });
+});
+
+// Above the head limit the coverage line refuses, however identical the body: the head
+// (OPENROUTER_FINGERPRINT_HEAD_MESSAGES, 1024) cannot verify the middle. On the line itself
+// the tail allowance still covers the one uncovered message; one past it refuses.
+test("a request above the head limit refuses as changed-early-injection", () => {
+  const atLimitPlusOne = Array.from({ length: OPENROUTER_FINGERPRINT_HEAD_MESSAGES + 1 }, () => messageOfBytes(300));
+  const withinTailAllowance = pair(
+    { fingerprint: fingerprintOf(atLimitPlusOne) },
+    { fingerprint: fingerprintOf(atLimitPlusOne) },
+  );
+  expect(withinTailAllowance.verdict).toEqual({ eligible: true, kind: "growing-history", gapMs: 99_000, contextBand: "16k-32k", prefixBand: "over-256k" });
+  const aboveLimit = Array.from({ length: OPENROUTER_FINGERPRINT_HEAD_MESSAGES + 2 }, () => messageOfBytes(300));
+  const refused = pair(
+    { fingerprint: fingerprintOf(aboveLimit) },
+    { fingerprint: fingerprintOf(aboveLimit) },
+  );
+  expect(refused.verdict).toEqual({ eligible: false, reason: "changed-early-injection" });
 });
 
 // Rule 7 — a failed later request refuses as itself.

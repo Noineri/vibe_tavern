@@ -99,7 +99,10 @@ export class OpenRouterCacheObservationCollector {
    * already retained is left exactly as it is. A restored observation carries its own receipt
    * and fingerprint and is paired against, but its own pair is never re-counted — it was
    * persisted before the restart, and the counts are derived from the rows, so no pair verdict
-   * is (re)computed and no listener fires for it. */
+   * is (re)computed and no listener fires for it. The fingerprint format is the learner's
+   * gate, not this one: restoredObservations drops a persisted observation whose fingerprint
+   * carries another format version, so everything handed here is comparable under the
+   * process's key and format. */
   restore(record: OpenRouterCacheObservation): void {
     if (this.byRequest.has(record.requestId)) return;
     const restored: OpenRouterCacheObservation = { ...record, sequence: this.next++ };

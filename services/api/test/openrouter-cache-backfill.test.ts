@@ -14,6 +14,7 @@ import {
 	type StoreContainer,
 } from "@vibe-tavern/db";
 import { OpenRouterCacheObservationLearner, openRouterPoolKey } from "../src/domain/chat/openrouter-cache-observation-learner.js";
+import { OPENROUTER_FINGERPRINT_FORMAT_VERSION } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
 import { runOpenRouterCacheBackfill, type OpenRouterCacheBackfillStats } from "../src/infrastructure/ai/openrouter-cache-backfill.js";
 
 // The step-3b backfill (IMPLICIT_CACHE_HIT_WINDOW_REPORT, Fix step 3): one
@@ -376,10 +377,11 @@ describe("runOpenRouterCacheBackfill — nothing prompt-shaped persists", () => 
 		});
 		expect(dump).not.toContain(SECRET_PROMPT);
 		expect(dump).not.toContain("a later turn");
-		// The persisted latest observation's fingerprint is hashes and byte
-		// counts only.
+		// The persisted latest observation's fingerprint is its format
+		// version, truncated hashes and byte counts only.
 		const latest = fixture.stores.openRouterCache.getLatestObservation("branch");
-		expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{64}$/.test(hash))).toBe(true);
+		expect(latest?.fingerprintJson.version).toBe(OPENROUTER_FINGERPRINT_FORMAT_VERSION);
+		expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{32}$/.test(hash))).toBe(true);
 	});
 });
 

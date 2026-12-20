@@ -9,6 +9,7 @@ import type {
 import type { OpenRouterCacheEligiblePair } from "./openrouter-cache-observation-collector.js";
 import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } from "./openrouter-cache-observation.js";
 import type { OpenRouterPairKind } from "./openrouter-pair-eligibility.js";
+import { OPENROUTER_FINGERPRINT_FORMAT_VERSION } from "./openrouter-prefix-fingerprint.js";
 
 // The observation learner of the implicit-cache report's step 3 (IMPLICIT_CACHE_HIT_WINDOW_
 // REPORT.md, Fix step 3 — this unit is the recording half; the backfill is the next unit's).
@@ -170,17 +171,31 @@ export class OpenRouterCacheObservationLearner {
   }
 
   /** The persisted latest observations as collector records — what a new process loads at
-   * startup so the first request after a restart pairs with the last observation before it. */
+   * startup so the first request after a restart pairs with the last observation before it.
+   * A persisted observation of another fingerprint format version is ignored here rather
+   * than compared (the gate is OPENROUTER_FINGERPRINT_FORMAT_VERSION): hash width and head
+   * bound are part of the format, so a cross-version prefix comparison would read two
+   * different shapes. Ignoring costs the branch one lost pairing — its next recorded
+   * observation re-persists the latest row in the current format. */
   restoredObservations(): OpenRouterCacheObservation[] {
-    return this.store.listLatestObservations().map((row) => this.toObservation(row));
+    const restored: OpenRouterCacheObservation[] = [];
+    for (const row of this.store.listLatestObservations()) {
+      const observation = this.toObservation(row);
+      if (observation) restored.push(observation);
+    }
+    return restored;
   }
 
   /** The latest settled observation of the observation's branch, kept fresh: an observation
    * only replaces the stored one when it is not older (sentAt is the recency key — sequence
    * numbers reset across a restart, wall time does not), so a late-settling older request
-   * never rolls the branch's latest back. An eligible pair's chat and branch are never null:
-   * pairing walks a chat's retained observations, so a chatless request has no previous member
-   * and refuses as cold-start; the guard only keeps the mapping total. */
+   * never rolls the branch's latest back. The persisted row carries the fingerprint's own
+   * facts — its format version, head hashes truncated to OPENROUTER_FINGERPRINT_HASH_BYTES
+   * (16, enough for equality under a local key), counts and byte lengths, never text — so
+   * the row stays kilobytes even at the 1024-message head. An eligible pair's chat and
+   * branch are never null: pairing walks a chat's retained observations, so a chatless
+   * request has no previous member and refuses as cold-start; the guard only keeps the
+   * mapping total. */
   private recordLatest(next: OpenRouterCacheObservation): void {
     if (next.chatId === null || next.branchId === null) return;
     const stored = this.store.getLatestObservation(next.branchId);
@@ -213,7 +228,12 @@ export class OpenRouterCacheObservationLearner {
     });
   }
 
-  private toObservation(row: OpenRouterCacheLatestObservationRow): OpenRouterCacheObservation {
+  private toObservation(row: OpenRouterCacheLatestObservationRow): OpenRouterCacheObservation | null {
+    const fingerprint = row.fingerprintJson;
+    // The format gate: a row of another version — a versionless row of the pre-versioning
+    // commits included, whose version reads as undefined — is dropped, never compared (see
+    // restoredObservations).
+    if (fingerprint.version !== OPENROUTER_FINGERPRINT_FORMAT_VERSION) return null;
     const receipt: OpenRouterCacheObservationReceipt = { ok: row.ok };
     if (row.inputTokens !== null) receipt.inputTokens = row.inputTokens;
     if (row.cacheReadTokens !== null) receipt.cacheReadTokens = row.cacheReadTokens;
@@ -234,7 +254,7 @@ export class OpenRouterCacheObservationLearner {
       routeTag: row.routeTag,
       sentAt: row.sentAt,
       completedAt: row.completedAt,
-      fingerprint: row.fingerprintJson,
+      fingerprint,
       receipt,
     };
   }
