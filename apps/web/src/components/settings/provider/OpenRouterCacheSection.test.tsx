@@ -520,6 +520,90 @@ describe("OpenRouterCacheSection warming controls (ORR-64)", () => {
   });
 });
 
+describe("OpenRouterCacheSection warming hints per model family (implicit cache fix step 8)", () => {
+  function renderForModel(selectedModelId: string | null, over: Partial<CacheRoutes> = {}) {
+    const view = render(
+      <LocaleProvider initialLocale="en">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({ selectedModelId, preference: { routeTag: "anthropic" }, ...over })}
+          onSaveCache={() => {}}
+          onSaveWarming={() => {}}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(view, en.openrouter_cache_title);
+    return view;
+  }
+
+  test("a Gemini 4 route shows the Gemini warming hint and the order hint, never the generic one", () => {
+    const view = renderForModel("google/gemini-4");
+    const section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint_gemini);
+    expect(section.textContent).toContain(en.openrouter_gemini_order_hint);
+    expect(section.textContent).not.toContain(en.openrouter_warming_enabled_hint);
+  });
+
+  test("another Gemini model route keeps the generic hint and adds the order hint", () => {
+    const view = renderForModel("google/gemini-2.5-pro");
+    const section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint);
+    expect(section.textContent).toContain(en.openrouter_gemini_order_hint);
+    expect(section.textContent).not.toContain(en.openrouter_warming_enabled_hint_gemini);
+  });
+
+  test("a route that is not Gemini shows the generic hint alone", () => {
+    const view = renderForModel("anthropic/claude-sonnet-4.5");
+    const section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint);
+    expect(section.textContent).not.toContain(en.openrouter_warming_enabled_hint_gemini);
+    expect(section.textContent).not.toContain(en.openrouter_gemini_order_hint);
+  });
+
+  test("both Gemini lines hold with the switch off and with it on", () => {
+    const panel = (warmingOn: boolean) => (
+      <LocaleProvider initialLocale="en">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({
+            selectedModelId: "google/gemini-4",
+            preference: { routeTag: "anthropic", ...(warmingOn ? { warmingEnabled: true } : {}) },
+          })}
+          onSaveCache={() => {}}
+          onSaveWarming={() => {}}
+        />
+      </LocaleProvider>
+    );
+    const view = render(panel(false));
+    openDisclosure(view, en.openrouter_cache_title);
+    expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked")).toBe("false");
+    let section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint_gemini);
+    expect(section.textContent).toContain(en.openrouter_gemini_order_hint);
+
+    view.rerender(panel(true));
+    expect(view.getByRole("switch", { name: en.openrouter_warming_enabled }).getAttribute("aria-checked")).toBe("true");
+    section = view.getByTestId("openrouter-cache-section");
+    expect(section.textContent).toContain(en.openrouter_warming_enabled_hint_gemini);
+    expect(section.textContent).toContain(en.openrouter_gemini_order_hint);
+  });
+
+  test("the Russian layout renders both Gemini lines whole from the locale resources", async () => {
+    await i18next.changeLanguage("ru");
+    const view = render(
+      <LocaleProvider initialLocale="ru">
+        <OpenRouterCacheSection
+          routes={makeCacheRoutes({ selectedModelId: "google/gemini-4", preference: { routeTag: "anthropic" } })}
+          onSaveCache={() => {}}
+          onSaveWarming={() => {}}
+        />
+      </LocaleProvider>,
+    );
+    openDisclosure(view, ru.openrouter_cache_title);
+    // getByText matches the WHOLE string — a clamped or truncated line would not.
+    expect(view.getByText(ru.openrouter_warming_enabled_hint_gemini)).toBeTruthy();
+    expect(view.getByText(ru.openrouter_gemini_order_hint)).toBeTruthy();
+  });
+});
+
 describe("OpenRouterCacheSection RU/EN parity", () => {
   test("renders the mockup's normative RU copy for the Claude state", async () => {
     await i18next.changeLanguage("ru");

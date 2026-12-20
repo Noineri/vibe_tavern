@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
-import { OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS, isOpenRouterWarmingAttemptCap, isOpenRouterWarmingDuration, isOpenRouterWarmingInterval, openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
+import { OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS, isGeminiModel, isImplicitOnlyGemini, isOpenRouterWarmingAttemptCap, isOpenRouterWarmingDuration, isOpenRouterWarmingInterval, openRouterPricePerMillion, type OpenRouterModelPreference } from "@vibe-tavern/domain";
 import { formatChatQuotaCharge } from "../../../hooks/chat-quota-model.js";
 import { useT, type TFunc } from "../../../i18n/context.js";
 import { cn } from "../../../lib/cn.js";
@@ -139,6 +139,15 @@ export function OpenRouterCacheSection({
   const [delayMinutesText, setDelayMinutesText] = useState(String(savedDelayMinutes));
   const [delaySecondsText, setDelaySecondsText] = useState(String(savedDelaySeconds));
   const model = routes.selectedModelId;
+  // Warming hints follow the model family (implicit cache report fix step 8):
+  // on Gemini 4 the switch hint states the implicit-only rule — warming there
+  // only extends a cache a reported hit established — so the generic paid-request
+  // hint would mislead; on EVERY Gemini model a second line names where Gemini
+  // puts system-role injections (they move to the top and drag the cached start
+  // with them). Both predicates come from @vibe-tavern/domain; isImplicitOnlyGemini
+  // stays the single Gemini 4 source, so no local family match lives here.
+  const geminiWarmingHint = typeof model === "string" && isImplicitOnlyGemini(model);
+  const geminiOrderHint = typeof model === "string" && isGeminiModel(model);
   useEffect(() => setUsdText(savedUsdText), [savedUsdText, model]);
   useEffect(() => setMinutesText(savedMinutes), [savedMinutes, model]);
   useEffect(() => setAttemptsText(String(savedCaps.attempts ?? "")), [savedCaps.attempts, model]);
@@ -269,8 +278,13 @@ export function OpenRouterCacheSection({
             <div>
               <div className="font-ui text-[calc(var(--ui-fs)-1px)] font-medium text-t1">{t("openrouter_warming_enabled")}</div>
               <div className="mt-0.5 text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
-                {t("openrouter_warming_enabled_hint")}
+                {t(geminiWarmingHint ? "openrouter_warming_enabled_hint_gemini" : "openrouter_warming_enabled_hint")}
               </div>
+              {geminiOrderHint && (
+                <p className="mt-1.5 font-ui text-[calc(var(--ui-fs)-3px)] leading-[1.5] text-t3">
+                  {t("openrouter_gemini_order_hint")}
+                </p>
+              )}
             </div>
           </div>
 

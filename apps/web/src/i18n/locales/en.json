@@ -4913,6 +4913,8 @@
   "openrouter_cache_notify_hint": "Notify in the open chat when the lifetime can be estimated. No warming, no extra requests.",
   "openrouter_warming_enabled": "Warm the cache",
   "openrouter_warming_enabled_hint": "Warming can repeat the last prompt as a paid request. A cache hit isn’t guaranteed.",
+  "openrouter_warming_enabled_hint_gemini": "On Gemini, warming only keeps an established cache alive: it starts after a reported cache hit and stops at a miss. Establish the cache with Warm now in Quota; the first presses usually go at the full price.",
+  "openrouter_gemini_order_hint": "Gemini moves system-role injections — lorebook entries at depth, the author's note, the summary — to the top of the prompt. When they change, the cached start of the prompt changes with them. Keep dynamic injections at the end of the prompt to keep the cache stable.",
   "openrouter_warming_limit_attempts": "Max warming requests (optional)",
   "openrouter_warming_invalid_attempts": "Enter a whole number from 1 to 99.",
   "openrouter_warming_limit_usd": "Spend limit (USD, optional)",

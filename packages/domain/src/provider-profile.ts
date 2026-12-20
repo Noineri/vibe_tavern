@@ -68,6 +68,14 @@ export function isImplicitOnlyGemini(model: string): boolean {
   return /^google\/gemini-4(?:[.:-]|$)/.test(model);
 }
 
+/** The whole Gemini family — any slug starting with google/gemini, not just
+ *  Gemini 4. The Cache settings' injection-order hint reads this; Gemini 4's
+ *  cache facts stay with {@link isImplicitOnlyGemini}, the single Gemini 4
+ *  source. */
+export function isGeminiModel(model: string): boolean {
+  return model.startsWith("google/gemini");
+}
+
 // Older saved preferences omit the count; their effective limit is the default.
 export const OPENROUTER_WARMING_DEFAULT_ATTEMPTS = 3;
 export const OPENROUTER_WARMING_DEFAULT_INTERVAL_SECONDS = 270;
