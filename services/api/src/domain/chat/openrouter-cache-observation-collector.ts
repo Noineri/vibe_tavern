@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } from "./openrouter-cache-observation.js";
+import { decideOpenRouterPair, type OpenRouterEligiblePairVerdict, type OpenRouterPairVerdict } from "./openrouter-pair-eligibility.js";
 
 // The bounded in-memory observation collector of the implicit-cache report's step 1 (the agent's
 // reading, named so the owner can overrule it): it numbers the observations in dispatch order —
@@ -8,8 +9,9 @@ import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } fr
 // it from `begin` and `settle` on the hot path, isolated so a collector failure never breaks a
 // request or the ledger write. Bounded: a per-chat window of the latest observations plus a
 // global cap — the rest is forgotten, and a receipt for a forgotten request is dropped with it.
-// Report step 3 persists the fingerprint key (and reads these observations back); this unit only
-// captures.
+// Report step 3 persists the fingerprint key (and reads these observations back); this unit
+// captures (step 1) and, since step 2, decides each settled observation's pair verdict against
+// the settled observation before it in the same chat and branch, as a settle-time fact.
 
 /** How many observations one chat keeps — the latest few of the report's step-1 design (the
  * agent's figure, named so the owner can overrule it). */
@@ -32,6 +34,10 @@ export class OpenRouterCacheObservationCollector {
   private readonly byRequest = new Map<string, OpenRouterCacheObservation>();
   /** Per chat: the retained request ids in sequence order. */
   private readonly byChat = new Map<string, string[]>();
+  /** Per settled request: the step-2 pair verdict, decided once when the receipt settled, plus
+   * the id of the observation it was decided against. Never recomputed: a later settle of an
+   * older request does not rewrite it (report step 3 reads these frozen verdicts). */
+  private readonly pairVerdicts = new Map<string, { previousRequestId: string | undefined; verdict: OpenRouterPairVerdict }>();
   private next = 0;
 
   constructor(fingerprintKey: string = randomBytes(32).toString("hex")) {
@@ -69,6 +75,7 @@ export class OpenRouterCacheObservationCollector {
     if (!record || record.receipt) return;
     record.receipt = receipt;
     record.completedAt = Date.now();
+    this.recordPairVerdict(record);
   }
 
   /** One chat and branch's retained observations, settled or not, in sequence order — the read
@@ -80,6 +87,64 @@ export class OpenRouterCacheObservationCollector {
   /** The same chat and branch's observations still waiting for their receipt. */
   pending(chatId: string, branchId: string | null): OpenRouterCacheObservation[] {
     return this.retained(chatId, branchId).filter((record) => !record.receipt);
+  }
+
+  /** The chat and branch's settled observations with their pair verdicts, in sequence order —
+   * the exposure report step 3 reads. Every settled observation has a verdict (a cold start for
+   * the first one); an observation still waiting for its receipt has none yet. */
+  verdicts(chatId: string, branchId: string | null): Array<{ requestId: string; sequence: number; verdict: OpenRouterPairVerdict }> {
+    const found: Array<{ requestId: string; sequence: number; verdict: OpenRouterPairVerdict }> = [];
+    for (const record of this.retained(chatId, branchId)) {
+      const stored = this.pairVerdicts.get(record.requestId);
+      if (stored) found.push({ requestId: record.requestId, sequence: record.sequence, verdict: stored.verdict });
+    }
+    return found;
+  }
+
+  /** The chat and branch's eligible comparable pairs in sequence order, each with both of its
+   * observations and its verdict — the counting view of step 2's rule 11: an ineligible pair
+   * yields no entry here, whatever its later member reported, so a reported zero can only ever
+   * be counted from a pair that passed every rule. */
+  eligiblePairs(chatId: string, branchId: string | null): Array<{
+    previous: OpenRouterCacheObservation;
+    next: OpenRouterCacheObservation;
+    verdict: OpenRouterEligiblePairVerdict;
+  }> {
+    const pairs: Array<{ previous: OpenRouterCacheObservation; next: OpenRouterCacheObservation; verdict: OpenRouterEligiblePairVerdict }> = [];
+    for (const entry of this.verdicts(chatId, branchId)) {
+      const stored = this.pairVerdicts.get(entry.requestId);
+      if (!stored || !stored.verdict.eligible) continue;
+      const previous = stored.previousRequestId === undefined ? undefined : this.byRequest.get(stored.previousRequestId);
+      const next = this.byRequest.get(entry.requestId);
+      // The retention window can forget the previous half of a recorded pair; the pair is then
+      // no longer readable and drops out of the counting view with it.
+      if (!previous || !next) continue;
+      pairs.push({ previous, next, verdict: stored.verdict });
+    }
+    return pairs;
+  }
+
+  /** The step-2 decision, run once per settled observation against the settled observation
+   * before it in the same chat and branch — the nearest earlier retained observation that
+   * already has its receipt (an intervening warm request is simply that previous member). The
+   * verdict is stored as a settle-time fact and never recomputed, so a receipt settling late
+   * and out of order never rewrites the history already decided. */
+  private recordPairVerdict(record: OpenRouterCacheObservation): void {
+    let previous: OpenRouterCacheObservation | undefined;
+    const ids = record.chatId === null ? undefined : this.byChat.get(record.chatId);
+    if (ids) {
+      const position = ids.indexOf(record.requestId);
+      for (let index = position - 1; index >= 0; index--) {
+        const id = ids[index];
+        if (id === undefined) continue;
+        const candidate = this.byRequest.get(id);
+        if (candidate && candidate.branchId === record.branchId && candidate.receipt) {
+          previous = candidate;
+          break;
+        }
+      }
+    }
+    this.pairVerdicts.set(record.requestId, { previousRequestId: previous?.requestId, verdict: decideOpenRouterPair(previous, record) });
   }
 
   private retained(chatId: string, branchId: string | null): OpenRouterCacheObservation[] {
@@ -96,6 +161,7 @@ export class OpenRouterCacheObservationCollector {
     const record = this.byRequest.get(requestId);
     if (!record) return;
     this.byRequest.delete(requestId);
+    this.pairVerdicts.delete(requestId);
     if (record.chatId === null) return;
     const ids = this.byChat.get(record.chatId);
     if (!ids) return;
