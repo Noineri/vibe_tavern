@@ -20,6 +20,7 @@ import { SceneTrackerService } from "../domain/insights/tracker-service.js";
 import { createInsightsFeature, composeForwardStateWait } from "../domain/insights/insights-feature.js";
 import { LiveChatOrchestrator } from "../domain/chat/live-chat-orchestrator.js";
 import { OpenRouterCacheObservationCollector } from "../domain/chat/openrouter-cache-observation-collector.js";
+import { OpenRouterCacheObservationLearner } from "../domain/chat/openrouter-cache-observation-learner.js";
 import { OpenRouterMetering } from "../domain/chat/openrouter-metering.js";
 import { createOpenRouterCacheWarmService } from "../domain/chat/openrouter-cache-warm-factory.js";
 import { RegexHookService } from "../domain/regex/regex-hook-service.js";
@@ -380,10 +381,21 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		storyPlanSync.advanceByClock(chatId, branchId),
 	);
 	const openRouterRequests = new OpenRouterRequestStore(stores.db);
-	// The observation collector (implicit-cache report step 1): constructed once per process —
-	// its HMAC key is the per-process fingerprint secret until report step 3 persists it — and
+	// The observation learner (implicit-cache report step 3): owns the persisted observations —
+	// the fingerprints' HMAC secret (loaded from the store, generated on first use, so
+	// fingerprints stay comparable across restarts), the restore set of latest observations,
+	// and the recording of each eligible pair the collector hands it.
+	const openRouterCacheLearner = new OpenRouterCacheObservationLearner(stores.openRouterCache);
+	// The observation collector (implicit-cache report step 1): constructed once per process,
+	// keyed by the persisted fingerprint secret (step 3 — no longer a per-process key), and
 	// injected into the metering, which feeds it from begin/settle in dispatch order.
-	const openRouterCacheObservations = new OpenRouterCacheObservationCollector();
+	const openRouterCacheObservations = new OpenRouterCacheObservationCollector(openRouterCacheLearner.ensureFingerprintKey());
+	// Restoring the persisted latest observations before any dispatch lets a pair span a
+	// restart: the first request after the restart pairs with the last observation before it.
+	for (const observation of openRouterCacheLearner.restoredObservations()) openRouterCacheObservations.restore(observation);
+	// Each eligible pair is recorded outside the request's hot path: the collector's listener
+	// isolation (like the settlement observers) makes a failed store write a logged skip.
+	openRouterCacheObservations.onEligiblePair((pair) => openRouterCacheLearner.recordPair(pair));
 	const openRouterMetering = new OpenRouterMetering(openRouterRequests, events, openRouterCacheObservations);
 	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
 	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).

@@ -378,7 +378,7 @@
   "services/api/test/imagegen-routes.test.ts:TS2345:Argument of type '\"upstream\"' is not assignable to parameter of type 'ProviderErrorCategory'.",
   "services/api/test/imagegen-routes.test.ts:TS2571:Object is of type 'unknown'.",
   "services/api/test/imagegen-routes.test.ts:TS2769:No overload matches this call.",
-  "services/api/test/imagegen-stock-set-seed.test.ts:TS2740:Type '{ uiSettings: UiSettingsStore; imageGenSamplerSets: ImageGenSamplerSetStore; }' is missing the following properties from type 'StoreContainer': db, content, characterDirectory, characters, and 41 more.",
+  "services/api/test/imagegen-stock-set-seed.test.ts:TS2740:Type '{ uiSettings: UiSettingsStore; imageGenSamplerSets: ImageGenSamplerSetStore; }' is missing the following properties from type 'StoreContainer': db, content, characterDirectory, characters, and 42 more.",
   "services/api/test/import-batch.test.ts:TS2769:No overload matches this call.",
   "services/api/test/import-lean.test.ts:TS2769:No overload matches this call.",
   "services/api/test/import-vtf-monolith.test.ts:TS2769:No overload matches this call.",

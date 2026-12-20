@@ -1,0 +1,238 @@
+import { randomBytes } from "node:crypto";
+import type {
+  OpenRouterCacheLatestObservationInsert,
+  OpenRouterCacheLatestObservationRow,
+  OpenRouterCachePairObservationInsert,
+  OpenRouterCachePairObservationRow,
+  PrunePoolOptions,
+} from "@vibe-tavern/db";
+import type { OpenRouterCacheEligiblePair } from "./openrouter-cache-observation-collector.js";
+import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } from "./openrouter-cache-observation.js";
+import type { OpenRouterPairKind } from "./openrouter-pair-eligibility.js";
+
+// The observation learner of the implicit-cache report's step 3 (IMPLICIT_CACHE_HIT_WINDOW_
+// REPORT.md, Fix step 3 — this unit is the recording half; the backfill is the next unit's).
+// The supervisor's design, fixed across the report's steps 3–5: eligible pairs pool by a key
+// built from the later request's model, the reported provider, the reported service tier, the
+// pair's kind and its two bands; observations are ROWS (one per pair, counts derived from the
+// rows) in an elapsed-time band; the store bounds each pool by a cap and an ageing horizon on
+// every write; and the latest settled observation of each branch is persisted so a pair can
+// span a restart. Recording is idempotent by pair id — a replayed pair, in one run, across a
+// restart or after the backfill, leaves the counts as they were. Where the design left a
+// figure open, the choice is named as the agent's reading, so the supervisor can overrule it.
+
+/** The elapsed-time bands a pair's gap lands in — the fixed named edges of the report's step 3,
+ * in minutes, open-ended above the last edge. The edges are the packet's example list taken as
+ * given (0, 1, 3, 5, 10, 15, 30, 60, 180 and open-ended), named so the owner can overrule them:
+ * they cover the scales an implicit cache actually lives (seconds to a few hours) without
+ * fragmenting the counts. */
+export const OPENROUTER_ELAPSED_BANDS = [
+  { fromMinutes: 0, band: "under-1m" },
+  { fromMinutes: 1, band: "1-3m" },
+  { fromMinutes: 3, band: "3-5m" },
+  { fromMinutes: 5, band: "5-10m" },
+  { fromMinutes: 10, band: "10-15m" },
+  { fromMinutes: 15, band: "15-30m" },
+  { fromMinutes: 30, band: "30-60m" },
+  { fromMinutes: 60, band: "1-3h" },
+  { fromMinutes: 180, band: "over-3h" },
+] as const;
+
+/** The named maximum of observation rows per pool (the agent's figure — generous enough for
+ * stable per-band counts, bounded so a hot route cannot grow the table without end); beyond it
+ * the oldest rows go on the next write to that pool. */
+export const OPENROUTER_CACHE_POOL_MAX_ROWS = 200;
+
+/** The named ageing horizon in days (the agent's figure: weeks of history answer "how long do
+ * hits tend to last" without keeping stale rows forever); older rows go when the pool is
+ * written. */
+export const OPENROUTER_CACHE_HORIZON_DAYS = 14;
+
+const HORIZON_MS = OPENROUTER_CACHE_HORIZON_DAYS * 86_400_000;
+
+/** The band a gap lands in: the last band whose lower edge (in minutes) the gap reaches. */
+export function openRouterElapsedTimeBand(gapMs: number): string {
+  const minutes = gapMs / 60_000;
+  let band: string = OPENROUTER_ELAPSED_BANDS[0]?.band ?? "";
+  for (const edge of OPENROUTER_ELAPSED_BANDS) if (minutes >= edge.fromMinutes) band = edge.band;
+  return band;
+}
+
+/** The pool key — built in one function, as the design fixes it: one model on one reported
+ * route and tier, one pair kind, one context and prefix band. A coarser pool can come later;
+ * the counts stay keyed by elapsed-time band inside the pool. */
+export function openRouterPoolKey(parts: {
+  model: string;
+  provider: string;
+  serviceTier: string;
+  kind: OpenRouterPairKind;
+  contextBand: string;
+  prefixBand: string;
+}): string {
+  return [parts.model, parts.provider, parts.serviceTier, parts.kind, parts.contextBand, parts.prefixBand].join("|");
+}
+
+/** Per-band counts derived from the rows — the read the estimator of step 4 consumes. Hits,
+ * eligible totals and token reuse are kept distinct by band, never collapsed into one number. */
+export interface OpenRouterCacheBandCounts {
+  band: string;
+  hits: number;
+  eligible: number;
+  cachedTokens: number;
+  inputTokens: number;
+}
+
+/** The store seam the learner writes through — the real store satisfies it structurally, and a
+ * test passes a stub (the throwing-store isolation test does exactly that). */
+export interface OpenRouterCacheLearnerStore {
+  getFingerprintKey(): string | null;
+  setFingerprintKey(secret: string): void;
+  recordPairObservation(row: OpenRouterCachePairObservationInsert): void;
+  prunePoolObservations(poolKey: string, options: PrunePoolOptions): void;
+  upsertLatestObservation(row: OpenRouterCacheLatestObservationInsert): void;
+  getLatestObservation(branchId: string): OpenRouterCacheLatestObservationRow | null;
+  listLatestObservations(): OpenRouterCacheLatestObservationRow[];
+  listPoolObservations(poolKey: string): OpenRouterCachePairObservationRow[];
+}
+
+export interface OpenRouterCacheLearnerOptions {
+  /** The learner's clock, in ms — the horizon reads it. Injectable for tests. */
+  now?: () => number;
+}
+
+export class OpenRouterCacheObservationLearner {
+  private readonly now: () => number;
+
+  constructor(private readonly store: OpenRouterCacheLearnerStore, options: OpenRouterCacheLearnerOptions = {}) {
+    this.now = options.now ?? Date.now;
+  }
+
+  /** The fingerprints' HMAC secret, loaded from the store and created on first use (report
+   * step 3): a fingerprint persisted before a restart stays comparable with one computed after
+   * it. The secret is persisted once — insert-or-ignore in the store means the first write
+   * wins — and read back, so a concurrent first use can only ever converge on one key. */
+  ensureFingerprintKey(): string {
+    const stored = this.store.getFingerprintKey();
+    if (stored) return stored;
+    this.store.setFingerprintKey(randomBytes(32).toString("hex"));
+    return this.store.getFingerprintKey() ?? randomBytes(32).toString("hex");
+  }
+
+  /** Record one eligible pair: the observation row (idempotent by pair id), the pool's bounds
+   * (cap and horizon hold when the pool is written), and the branch's latest observation.
+   * Runs outside the request's hot path — the collector's listener isolation makes a failed
+   * write a logged skip, never a failed request. */
+  recordPair(pair: OpenRouterCacheEligiblePair): void {
+    const { next, verdict } = pair;
+    const row: OpenRouterCachePairObservationInsert = {
+      requestId: next.requestId,
+      poolKey: openRouterPoolKey({
+        model: next.model,
+        // An eligible verdict proves the route: rule 4 refuses a missing reported provider or
+        // tier, so these are always present — the fallbacks only keep the function total.
+        provider: next.receipt?.provider ?? "",
+        serviceTier: next.receipt?.serviceTier ?? "",
+        kind: verdict.kind,
+        contextBand: verdict.contextBand,
+        prefixBand: verdict.prefixBand,
+      }),
+      elapsedBand: openRouterElapsedTimeBand(verdict.gapMs),
+      gapMs: verdict.gapMs,
+      hit: (next.receipt?.cacheReadTokens ?? 0) > 0,
+      cachedTokens: next.receipt?.cacheReadTokens ?? 0,
+      inputTokens: next.receipt?.inputTokens ?? 0,
+      // The later request's dispatch time — deterministic, so a replay reconstructs the same row.
+      observedAt: next.sentAt,
+    };
+    this.store.recordPairObservation(row);
+    this.store.prunePoolObservations(row.poolKey, { nowMs: this.now(), horizonMs: HORIZON_MS, maxRows: OPENROUTER_CACHE_POOL_MAX_ROWS });
+    this.recordLatest(next);
+  }
+
+  /** Per-band counts for one pool, in band order — hits, eligible totals and token reuse kept
+   * apart by band, derived from the rows. */
+  counts(poolKey: string): OpenRouterCacheBandCounts[] {
+    const byBand = new Map<string, OpenRouterCacheBandCounts>();
+    for (const row of this.store.listPoolObservations(poolKey)) {
+      const bucket = byBand.get(row.elapsedBand) ?? { band: row.elapsedBand, hits: 0, eligible: 0, cachedTokens: 0, inputTokens: 0 };
+      bucket.eligible += 1;
+      if (row.hit) bucket.hits += 1;
+      bucket.cachedTokens += row.cachedTokens;
+      bucket.inputTokens += row.inputTokens;
+      byBand.set(row.elapsedBand, bucket);
+    }
+    return OPENROUTER_ELAPSED_BANDS
+      .map((edge) => byBand.get(edge.band))
+      .filter((counts): counts is OpenRouterCacheBandCounts => counts !== undefined);
+  }
+
+  /** The persisted latest observations as collector records — what a new process loads at
+   * startup so the first request after a restart pairs with the last observation before it. */
+  restoredObservations(): OpenRouterCacheObservation[] {
+    return this.store.listLatestObservations().map((row) => this.toObservation(row));
+  }
+
+  /** The latest settled observation of the observation's branch, kept fresh: an observation
+   * only replaces the stored one when it is not older (sentAt is the recency key — sequence
+   * numbers reset across a restart, wall time does not), so a late-settling older request
+   * never rolls the branch's latest back. An eligible pair's chat and branch are never null:
+   * pairing walks a chat's retained observations, so a chatless request has no previous member
+   * and refuses as cold-start; the guard only keeps the mapping total. */
+  private recordLatest(next: OpenRouterCacheObservation): void {
+    if (next.chatId === null || next.branchId === null) return;
+    const stored = this.store.getLatestObservation(next.branchId);
+    if (stored && next.sentAt < stored.sentAt) return;
+    // An eligible pair's fingerprint is proven present by rule 5; without one there is no
+    // persisted observation to pair a restart against, so the write is skipped (unreachable in
+    // production — the guard keeps the mapping total).
+    const fingerprint = next.fingerprint;
+    if (!fingerprint) return;
+    const receipt = next.receipt;
+    this.store.upsertLatestObservation({
+      branchId: next.branchId,
+      chatId: next.chatId,
+      requestId: next.requestId,
+      purpose: next.purpose,
+      warmKind: next.warmKind ?? null,
+      model: next.model,
+      providerProfileId: next.providerProfileId,
+      keyRevision: next.keyRevision,
+      routeTag: next.routeTag,
+      sentAt: next.sentAt,
+      completedAt: next.completedAt ?? next.sentAt,
+      ok: receipt?.ok ?? false,
+      inputTokens: receipt?.inputTokens ?? null,
+      cacheReadTokens: receipt?.cacheReadTokens ?? null,
+      provider: receipt?.provider ?? null,
+      serviceTier: receipt?.serviceTier ?? null,
+      pinMismatch: receipt?.pinMismatch ?? null,
+      fingerprintJson: fingerprint,
+    });
+  }
+
+  private toObservation(row: OpenRouterCacheLatestObservationRow): OpenRouterCacheObservation {
+    const receipt: OpenRouterCacheObservationReceipt = { ok: row.ok };
+    if (row.inputTokens !== null) receipt.inputTokens = row.inputTokens;
+    if (row.cacheReadTokens !== null) receipt.cacheReadTokens = row.cacheReadTokens;
+    if (row.provider !== null) receipt.provider = row.provider;
+    if (row.serviceTier !== null) receipt.serviceTier = row.serviceTier;
+    if (row.pinMismatch !== null) receipt.pinMismatch = row.pinMismatch;
+    return {
+      requestId: row.requestId,
+      // The collector assigns its own sequence on restore.
+      sequence: 0,
+      chatId: row.chatId,
+      branchId: row.branchId,
+      purpose: row.purpose,
+      warmKind: row.warmKind ?? undefined,
+      model: row.model,
+      providerProfileId: row.providerProfileId,
+      keyRevision: row.keyRevision,
+      routeTag: row.routeTag,
+      sentAt: row.sentAt,
+      completedAt: row.completedAt,
+      fingerprint: row.fingerprintJson,
+      receipt,
+    };
+  }
+}

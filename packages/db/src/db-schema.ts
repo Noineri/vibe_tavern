@@ -2568,3 +2568,98 @@ export const openRouterRequests = sqliteTable('openrouter_requests', {
   chatIdIdx: index('idx_openrouter_requests_chat_id').on(table.chatId),
   freeAttemptsIdx: index('idx_openrouter_requests_free_attempts').on(table.providerProfileId, table.keyRevision, table.sentAt),
 }));
+
+// ─── openrouterCachePairObservations ───────────────────────────────────────────
+// The implicit-cache report's step 3: one row per eligible comparable pair
+// (the later request's id is the pair id, so a replayed or backfilled pair
+// conflicts instead of counting twice — idempotency by construction). Hit
+// counts, eligible totals and token reuse per elapsed-time band are DERIVED
+// from these rows, never stored as counters. Rows carry no prompt text and no
+// chat/branch identity: they are anonymous per-pool statistics, bounded by a
+// per-pool cap and an ageing horizon the learner enforces on every write.
+export const openrouterCachePairObservations = sqliteTable('openrouter_cache_pair_observations', {
+  requestId: text('request_id').primaryKey(),
+  /** The pool's own derived key (model + reported provider + reported tier +
+   *  pair kind + context band + prefix band) — never a reference. */
+  poolKey: text('pool_key').notNull(),
+  /** The named elapsed-time band the pair's gap lands in (the learner's
+   *  OPENROUTER_ELAPSED_BANDS edges; the band name is stored, the edges are
+   *  code, so re-banding is a re-derivation and never a migration). */
+  elapsedBand: text('elapsed_band').notNull(),
+  /** Completion of the previous request → dispatch of the later one, in ms. */
+  gapMs: integer('gap_ms').notNull(),
+  /** Whether the later request reported a cache hit (cacheReadTokens > 0). */
+  hit: integer('hit', { mode: 'boolean' }).notNull(),
+  /** The later request's reported cached (reused) and total input tokens. */
+  cachedTokens: integer('cached_tokens').notNull(),
+  inputTokens: integer('input_tokens').notNull(),
+  /** Epoch ms of the later request's dispatch — the pair's deterministic
+   *  observation time, so a replay reconstructs the same row (settlement
+   *  wall-clock would not). */
+  observedAt: integer('observed_at').notNull(),
+}, (table) => ({
+  poolIdx: index('idx_openrouter_cache_pairs_pool').on(table.poolKey, table.observedAt),
+}));
+
+/** The persisted prefix fingerprint — hashes, counts and byte lengths only
+ *  (no prompt text by construction, like the in-memory shape it mirrors:
+ *  services/api's OpenRouterPrefixFingerprint, which packages/db cannot
+ *  import, so the structure is declared here and the learner passes its type
+ *  structurally). */
+export interface OpenRouterCacheFingerprintData {
+  head: string[];
+  messages: number;
+  headBytes: number;
+  headMessageBytes: number[];
+  settings: string;
+}
+
+// ─── openrouterCacheLatestObservations ─────────────────────────────────────────
+// The latest settled observation of each branch — the one step 2 pairs the
+// next request with and the display of step 5 counts from — persisted so a
+// pair can span a restart. One row per branch; both FKs cascade, so deleting
+// a chat leaves nothing behind (no trigger needed, unlike the ledger, whose
+// chat FK predates cascading use). Carries the pair-deciding facts and the
+// fingerprint hashes; no prompt text.
+export const openrouterCacheLatestObservations = sqliteTable('openrouter_cache_latest_observations', {
+  branchId: text('branch_id').primaryKey().references(() => chatBranches.id, { onDelete: 'cascade' }),
+  chatId: text('chat_id').notNull().references(() => chats.id, { onDelete: 'cascade' }),
+  requestId: text('request_id').notNull(),
+  purpose: text('purpose', { enum: ['chat', 'warm'] }).notNull(),
+  /** Set for a warm row: the manual lane's click or an automatic lane's read. */
+  warmKind: text('warm_kind', { enum: ['manual', 'automatic'] }),
+  /** The model the request named in its body ("" where the dispatch had none). */
+  model: text('model').notNull(),
+  providerProfileId: text('provider_profile_id').notNull(),
+  keyRevision: text('key_revision').notNull(),
+  /** The route the request pinned; null on an unpinned request. */
+  routeTag: text('route_tag'),
+  /** Epoch ms: dispatch and completion of the observation (the gap to the
+   *  next request is arithmetic on these). */
+  sentAt: integer('sent_at').notNull(),
+  completedAt: integer('completed_at').notNull(),
+  /** The receipt facts the pair rules read. */
+  ok: integer('ok', { mode: 'boolean' }).notNull(),
+  inputTokens: integer('input_tokens'),
+  cacheReadTokens: integer('cache_read_tokens'),
+  provider: text('provider'),
+  serviceTier: text('service_tier'),
+  pinMismatch: integer('pin_mismatch', { mode: 'boolean' }),
+  /** The keyed prefix fingerprint — hashes and byte counts, no text. */
+  fingerprintJson: text('fingerprint_json', { mode: 'json' }).$type<OpenRouterCacheFingerprintData>().notNull(),
+}, (table) => ({
+  chatIdIdx: index('idx_openrouter_cache_latest_chat_id').on(table.chatId),
+}));
+
+// ─── openrouterCacheFingerprintKeys ────────────────────────────────────────────
+// The prefix fingerprints' HMAC secret, persisted once and generated on first
+// use, so a fingerprint computed before a restart stays comparable with one
+// computed after it (report step 3). Singleton row; install-local telemetry
+// state — NOT a credential, deliberately outside SECRET_COLUMNS, so backups
+// carry it and restored observations remain comparable.
+export const openrouterCacheFingerprintKeys = sqliteTable('openrouter_cache_fingerprint_keys', {
+  id: text('id').primaryKey(),
+  secret: text('secret').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

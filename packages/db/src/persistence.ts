@@ -8,6 +8,7 @@ import { ChatAgentSettingsStore } from './stores/chat-agent-settings-store.js';
 import { AgentProfileModelStore } from './stores/agent-profile-model-store.js';
 import { ContentStore } from './content-store.js';
 import { createFileStore } from './file-store.js';
+import { OpenRouterCacheObservationStore } from './stores/openrouter-cache-store.js';
 import { backfillStoryPlanEnabled } from './stores/story-plan-backfill.js';
 import { CharacterStore, CharacterFolder, CharacterDirectoryRegistry, PersonaStore, ProviderStore, ProxyStore, SkillOrderStore, ChatStore, ChatSummaryStore, PresetStore, UiSettingsStore, LorebookStore, ScriptStore, RegexStore, CharacterAssetStore, MessageStore, PromptTraceStore, VersionStore, CoauthorModuleStore, CoauthorConnectionSettingsStore, CopilotProfileStore, SamplerSetStore, ImageGenSamplerSetStore, ImageGenPromptCapStore, ImageGenListingSnapshotStore, SttListingSnapshotStore, TtsListingSnapshotStore, ImagePromptVariantStore, ImagePromptProfileStore, FormatTemplateStore, AiInstructionTemplateStore, DiceRollStore, ExperienceStore, ExperienceResourceStore, ExperienceCopilotStore, QuotaStore, TtsStore, SttStore, ImageGenStore } from './stores/index.js';
 
@@ -64,6 +65,10 @@ export interface StoreContainer {
   agentReviewRounds: AgentReviewRoundStore;
   chatGenerationJobs: ChatGenerationJobStore;
   quota: QuotaStore;
+  /** The implicit-cache report's step-3 persistence: comparable-pair
+   *  observations, the latest settled observation per branch, and the
+   *  fingerprints' HMAC secret. */
+  openRouterCache: OpenRouterCacheObservationStore;
 }
 
 export async function createStoreContainer(dbPath: string, dataDir?: string, options?: CreateDbRunOptions): Promise<StoreContainer> {
@@ -152,6 +157,7 @@ export async function createStoreContainer(dbPath: string, dataDir?: string, opt
     agentReviewRounds: new AgentReviewRoundStore(db),
     chatGenerationJobs: new ChatGenerationJobStore(db),
     quota: new QuotaStore(db),
+    openRouterCache: new OpenRouterCacheObservationStore(db),
   };
 }
 

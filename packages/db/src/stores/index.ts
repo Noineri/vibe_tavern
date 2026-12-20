@@ -273,3 +273,12 @@ export { StoryDeckStore, StoryCardBindError } from './story-deck-store.js';
 export type { StoryCardBindErrorCode } from './story-deck-store.js';
 
 export { OpenRouterRequestStore, type OpenRouterDispatch, type OpenRouterSettlement, type OpenRouterRequest } from './openrouter-request-store.js';
+
+export { OpenRouterCacheObservationStore, type PrunePoolOptions } from './openrouter-cache-store.js';
+export type {
+  OpenRouterCachePairObservationRow,
+  OpenRouterCachePairObservationInsert,
+  OpenRouterCacheLatestObservationRow,
+  OpenRouterCacheLatestObservationInsert,
+  OpenRouterCacheFingerprintData,
+} from './openrouter-cache-store.js';

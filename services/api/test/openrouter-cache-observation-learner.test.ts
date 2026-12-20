@@ -1,0 +1,390 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  chatBranches,
+  characters,
+  chats,
+  createDb,
+  createStoreContainer,
+  OpenRouterCacheObservationStore,
+  OpenRouterRequestStore,
+  type AppDb,
+  type OpenRouterCachePairObservationInsert,
+} from "@vibe-tavern/db";
+import { OpenRouterCacheObservationCollector } from "../src/domain/chat/openrouter-cache-observation-collector.js";
+import type { OpenRouterCacheObservation } from "../src/domain/chat/openrouter-cache-observation.js";
+import { OpenRouterCacheObservationLearner, OPENROUTER_CACHE_POOL_MAX_ROWS, openRouterElapsedTimeBand, openRouterPoolKey, type OpenRouterCacheLearnerStore } from "../src/domain/chat/openrouter-cache-observation-learner.js";
+import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
+import { decideOpenRouterPair } from "../src/domain/chat/openrouter-pair-eligibility.js";
+import { fingerprintOpenRouterRequest } from "../src/domain/chat/openrouter-prefix-fingerprint.js";
+
+// The observation learner of the implicit-cache report's step 3: the collector hands it each
+// eligible pair, it writes the pair row (idempotent by pair id), keeps the pool's cap and
+// horizon, persists the branch's latest observation, and owns the fingerprint secret. The
+// restart path, the no-text rule and the failed-write isolation are pinned here, on real
+// databases built through createDb / createStoreContainer — never a raw handle.
+
+const MODEL = "anthropic/test";
+const PROFILE = "profile";
+const REV = "rev-1";
+const PROVIDER = "Anthropic";
+const TIER = "default";
+/** Planted prompt text: no stored row may ever carry it. */
+const SECRET_PROMPT = "PROMPT-TEXT-THAT-MUST-NOT-BE-PERSISTED";
+const FIXED_NOW = Date.parse("2026-03-01T00:00:00.000Z");
+/** The pool every default fixture pair lands in (model|provider|tier|kind|contextBand|prefixBand). */
+const POOL_KEY = openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" });
+
+/** A fingerprint over a prompt whose first message shares ~5 KB across the members of a pair —
+ * past the 4,000-byte prefix floor, and carrying the planted marker text that must never persist.
+ * `turns` is the history length: a larger later member is a growing history, an equal one an
+ * exact replay. */
+function sharedFingerprint(key: string, turns: number) {
+  const messages: unknown[] = [];
+  for (let index = 0; index < turns; index++) {
+    messages.push(index === 0
+      ? { role: "user", content: `${SECRET_PROMPT}${"x".repeat(5000)}` }
+      : { role: "user", content: `a later turn ${index}` });
+  }
+  return fingerprintOpenRouterRequest(key, { messages });
+}
+
+let seq = 0;
+
+function observation(overrides: Partial<OpenRouterCacheObservation> = {}): OpenRouterCacheObservation {
+  seq += 1;
+  return {
+    requestId: `obs-${seq}`,
+    sequence: seq,
+    chatId: "chat",
+    branchId: "branch",
+    purpose: "chat",
+    model: MODEL,
+    providerProfileId: PROFILE,
+    keyRevision: REV,
+    routeTag: null,
+    sentAt: FIXED_NOW + seq * 60_000,
+    fingerprint: sharedFingerprint("learner-key", 1),
+    ...overrides,
+  };
+}
+
+/** A settled, cache-reporting observation — the shape an eligible pair's previous member has. */
+function settledHit(overrides: Partial<OpenRouterCacheObservation> = {}): OpenRouterCacheObservation {
+  return observation({
+    completedAt: FIXED_NOW,
+    receipt: { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER, pinMismatch: false },
+    ...overrides,
+  });
+}
+
+/** The default later member of an eligible fixture pair: same identity, a reported hit, and a
+ * one-turn-longer history — a growing history in the default pool. */
+function laterHit(overrides: Partial<OpenRouterCacheObservation> = {}): OpenRouterCacheObservation {
+  return observation({
+    completedAt: FIXED_NOW + 30_000,
+    fingerprint: sharedFingerprint("learner-key", 2),
+    receipt: { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER },
+    ...overrides,
+  });
+}
+
+/** Decide the pair and hand back an eligible pair — failing loudly with the refusal reason when
+ * the fixture is not comparable, so a broken fixture never reads as a green rule. */
+function eligiblePair(previous: OpenRouterCacheObservation, next: OpenRouterCacheObservation) {
+  const verdict = decideOpenRouterPair(previous, next);
+  if (!verdict.eligible) throw new Error(`Fixture pair must be eligible (refused: ${verdict.reason})`);
+  return { previous, next, verdict };
+}
+
+function seedChat(db: AppDb, chatId = "chat", branchId = "branch"): void {
+  const stamp = new Date(FIXED_NOW).toISOString();
+  db.insert(characters).values({ id: `character-${chatId}`, name: "Learner", createdAt: stamp, updatedAt: stamp }).run();
+  db.insert(chats).values({ id: chatId, characterId: `character-${chatId}`, activeBranchId: branchId, title: "Learner", createdAt: stamp, updatedAt: stamp }).run();
+  db.insert(chatBranches).values({ id: branchId, chatId, label: "Branch", createdAt: stamp }).run();
+}
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), "vt-cache-learner-"));
+  const stores = await createStoreContainer(":memory:", root);
+  seedChat(stores.db);
+  const learner = new OpenRouterCacheObservationLearner(stores.openRouterCache, { now: () => FIXED_NOW });
+  return { root, stores, learner };
+}
+
+describe("openRouterElapsedTimeBand", () => {
+  test("fixed named edges, open-ended above the last", () => {
+    expect(openRouterElapsedTimeBand(0)).toBe("under-1m");
+    expect(openRouterElapsedTimeBand(59_999)).toBe("under-1m");
+    expect(openRouterElapsedTimeBand(60_000)).toBe("1-3m");
+    expect(openRouterElapsedTimeBand(3 * 60_000)).toBe("3-5m");
+    expect(openRouterElapsedTimeBand(5 * 60_000)).toBe("5-10m");
+    expect(openRouterElapsedTimeBand(10 * 60_000)).toBe("10-15m");
+    expect(openRouterElapsedTimeBand(15 * 60_000)).toBe("15-30m");
+    expect(openRouterElapsedTimeBand(30 * 60_000)).toBe("30-60m");
+    expect(openRouterElapsedTimeBand(60 * 60_000)).toBe("1-3h");
+    expect(openRouterElapsedTimeBand(180 * 60_000)).toBe("over-3h");
+    expect(openRouterElapsedTimeBand(6 * 3_600_000)).toBe("over-3h");
+  });
+});
+
+describe("openRouterPoolKey", () => {
+  test("one model on one reported route and tier, one kind, one of each band — built in one function", () => {
+    const key = POOL_KEY;
+    expect(key).toBe(`${MODEL}|${PROVIDER}|${TIER}|growing-history|16k-32k|4k-16k`);
+    expect(key).not.toBe(openRouterPoolKey({ model: "other", provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" }));
+    expect(key).not.toBe(openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: "priority", kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" }));
+    expect(key).not.toBe(openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: TIER, kind: "manual-warm", contextBand: "16k-32k", prefixBand: "4k-16k" }));
+    expect(key).not.toBe(openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "8k-16k", prefixBand: "4k-16k" }));
+    expect(key).not.toBe(openRouterPoolKey({ model: MODEL, provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "16k-32k", prefixBand: "16k-64k" }));
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — recording through the collector", () => {
+  test("the collector feeds each eligible pair: it lands in its pool and band, counts derive from the row", async () => {
+    const { learner, stores } = await setup();
+    const collector = new OpenRouterCacheObservationCollector("feed-key");
+    collector.onEligiblePair((pair) => learner.recordPair(pair));
+    const meter = new OpenRouterMetering(new OpenRouterRequestStore(stores.db), undefined, collector);
+    // A hit dispatch, then a comparable one a moment later — a growing history on the same
+    // prefix. sentAt trails the real settle clock, so the pair's gap lands in under-1m.
+    const first = meter.begin({ sentAt: Date.now() - 2_000, freeAttempt: false, providerProfileId: PROFILE, keyRevision: REV,
+      chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL, routeTag: null, fingerprint: sharedFingerprint("feed-key", 1) });
+    first.settle({ sentAt: Date.now(), inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER }, { ok: true });
+    const second = meter.begin({ sentAt: Date.now(), freeAttempt: false, providerProfileId: PROFILE, keyRevision: REV,
+      chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL, routeTag: null, fingerprint: sharedFingerprint("feed-key", 2) });
+    second.settle({ sentAt: Date.now(), inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER }, { ok: true });
+
+    const rows = stores.openRouterCache.listPoolObservations(POOL_KEY);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ requestId: second.requestId, elapsedBand: "under-1m", hit: true, cachedTokens: 8_000, inputTokens: 16_000 });
+    expect(learner.counts(POOL_KEY)).toEqual([{ band: "under-1m", hits: 1, eligible: 1, cachedTokens: 8_000, inputTokens: 16_000 }]);
+    // The branch's latest observation is persisted beside the pair row.
+    expect(stores.openRouterCache.getLatestObservation("branch")?.requestId).toBe(second.requestId);
+  });
+
+  test("hits, eligible totals and token reuse stay distinct by elapsed-time band", async () => {
+    const { learner, stores } = await setup();
+    // Band under-1m: a hit with 8k reused of 16k.
+    learner.recordPair(eligiblePair(settledHit({ requestId: "a1", sentAt: FIXED_NOW - 1_000 }), laterHit({ requestId: "a2", sentAt: FIXED_NOW })));
+    // Band 1-3h: a reported miss (0 cached is what an eligible pair counts) with 17k input.
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "b1", sentAt: FIXED_NOW + 1_000 }),
+      laterHit({ requestId: "b2", sentAt: FIXED_NOW + 90 * 60_000, receipt: { ok: true, inputTokens: 17_000, cacheReadTokens: 0, provider: PROVIDER, serviceTier: TIER } }),
+    ));
+
+    expect(learner.counts(POOL_KEY)).toEqual([
+      { band: "under-1m", hits: 1, eligible: 1, cachedTokens: 8_000, inputTokens: 16_000 },
+      { band: "1-3h", hits: 0, eligible: 1, cachedTokens: 0, inputTokens: 17_000 },
+    ]);
+    expect(stores.openRouterCache.listPoolObservations(POOL_KEY)).toHaveLength(2);
+  });
+
+  test("two pools never mix", async () => {
+    const { learner, stores } = await setup();
+    const keyB = openRouterPoolKey({ model: "other/model", provider: PROVIDER, serviceTier: TIER, kind: "growing-history", contextBand: "16k-32k", prefixBand: "4k-16k" });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "pa1" }), laterHit({ requestId: "pa2" })));
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "pb1", model: "other/model" }),
+      laterHit({ requestId: "pb2", model: "other/model" }),
+    ));
+    expect(stores.openRouterCache.listPoolObservations(POOL_KEY)).toHaveLength(1);
+    expect(stores.openRouterCache.listPoolObservations(keyB)).toHaveLength(1);
+    expect(learner.counts(POOL_KEY)).toHaveLength(1);
+    expect(learner.counts(keyB)).toHaveLength(1);
+  });
+
+  test("recording the same pair twice counts once — in one run", async () => {
+    const { learner, stores } = await setup();
+    const pair = eligiblePair(settledHit({ requestId: "same-1" }), laterHit({ requestId: "same-2" }));
+    learner.recordPair(pair);
+    const before = learner.counts(POOL_KEY);
+    expect(() => learner.recordPair(pair)).not.toThrow();
+    expect(learner.counts(POOL_KEY)).toEqual(before);
+    expect(stores.openRouterCache.listPoolObservations(POOL_KEY)).toHaveLength(1);
+  });
+
+  test("the per-pool cap holds when the pool is written", async () => {
+    const { learner, stores } = await setup();
+    // Fill the pool past its cap with direct rows, oldest first.
+    for (let index = 0; index < OPENROUTER_CACHE_POOL_MAX_ROWS + 5; index++) {
+      const row: OpenRouterCachePairObservationInsert = {
+        requestId: `fill-${index}`, poolKey: POOL_KEY, elapsedBand: "1-3h", gapMs: 2 * 60_000,
+        hit: index % 2 === 0, cachedTokens: 1_000, inputTokens: 16_000, observedAt: FIXED_NOW - (OPENROUTER_CACHE_POOL_MAX_ROWS + 5 - index) * 1_000,
+      };
+      stores.openRouterCache.recordPairObservation(row);
+    }
+    // One more recorded pair — the write trims the pool back to the cap, newest kept.
+    learner.recordPair(eligiblePair(settledHit({ requestId: "cap-1", sentAt: FIXED_NOW }), laterHit({ requestId: "cap-2", sentAt: FIXED_NOW + 120_000 })));
+    const rows = stores.openRouterCache.listPoolObservations(POOL_KEY);
+    expect(rows).toHaveLength(OPENROUTER_CACHE_POOL_MAX_ROWS);
+    expect(rows.some((row) => row.requestId === "cap-2")).toBe(true);
+    // The oldest fills went first.
+    expect(rows.some((row) => row.requestId === "fill-0")).toBe(false);
+    expect(rows.some((row) => row.requestId === `fill-${OPENROUTER_CACHE_POOL_MAX_ROWS + 4}`)).toBe(true);
+  });
+
+  test("a row older than the horizon drops on the next write", async () => {
+    const { learner, stores } = await setup();
+    stores.openRouterCache.recordPairObservation({
+      requestId: "stale", poolKey: POOL_KEY, elapsedBand: "over-3h", gapMs: 4 * 3_600_000, hit: true, cachedTokens: 500, inputTokens: 16_000,
+      observedAt: FIXED_NOW - (14 + 1) * 86_400_000,
+    });
+    learner.recordPair(eligiblePair(settledHit({ requestId: "fresh-1", sentAt: FIXED_NOW }), laterHit({ requestId: "fresh-2", sentAt: FIXED_NOW + 60_000 })));
+    const rows = stores.openRouterCache.listPoolObservations(POOL_KEY);
+    expect(rows.map((row) => row.requestId)).toEqual(["fresh-2"]);
+  });
+
+  test("the branch's latest observation is the newest settled one, not the last to settle", async () => {
+    const { learner, stores } = await setup();
+    learner.recordPair(eligiblePair(settledHit({ requestId: "new-1", sentAt: FIXED_NOW + 60_000 }), laterHit({ requestId: "new-2", sentAt: FIXED_NOW + 120_000 })));
+    // An older request settling late must not roll the branch's latest back.
+    learner.recordPair(eligiblePair(
+      settledHit({ requestId: "old-1", sentAt: FIXED_NOW - 3_600_000, completedAt: FIXED_NOW - 120_000 }),
+      laterHit({ requestId: "old-2", sentAt: FIXED_NOW - 60_000 }),
+    ));
+    expect(stores.openRouterCache.getLatestObservation("branch")?.requestId).toBe("new-2");
+  });
+
+  test("a warm observation persists its lane, and the latest observation restores as a collector record", async () => {
+    const { learner, stores } = await setup();
+    const previous = settledHit({ requestId: "warm-1" });
+    const next = observation({
+      requestId: "warm-2", purpose: "warm", warmKind: "manual", sentAt: FIXED_NOW, completedAt: FIXED_NOW,
+      receipt: { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER },
+    });
+    const verdict = decideOpenRouterPair(previous, next);
+    if (!verdict.eligible || verdict.kind !== "manual-warm") throw new Error(`Fixture must be an eligible manual warm (got: ${verdict.eligible ? verdict.kind : verdict.reason})`);
+    learner.recordPair({ previous, next, verdict });
+    const stored = stores.openRouterCache.getLatestObservation("branch");
+    expect(stored).toMatchObject({ purpose: "warm", warmKind: "manual", requestId: "warm-2" });
+    const restored = learner.restoredObservations();
+    expect(restored).toHaveLength(1);
+    expect(restored[0]).toMatchObject({ requestId: "warm-2", chatId: "chat", branchId: "branch", purpose: "warm", warmKind: "manual", model: MODEL, providerProfileId: PROFILE, keyRevision: REV, sentAt: next.sentAt, completedAt: next.completedAt });
+    // The restored receipt and fingerprint are the observation's own facts.
+    expect(restored[0]?.receipt).toEqual(next.receipt);
+    expect(restored[0]?.fingerprint).toEqual(next.fingerprint);
+    expect(JSON.stringify(restored)).not.toContain(SECRET_PROMPT);
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — the fingerprint secret", () => {
+  test("created on first use, stable across learners over the same store", async () => {
+    const { learner, stores } = await setup();
+    const first = learner.ensureFingerprintKey();
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(learner.ensureFingerprintKey()).toBe(first);
+    const restarted = new OpenRouterCacheObservationLearner(stores.openRouterCache);
+    expect(restarted.ensureFingerprintKey()).toBe(first);
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — nothing prompt-shaped persists", () => {
+  test("a stored pair row and a stored latest observation hold no prompt text", async () => {
+    const { learner, stores } = await setup();
+    learner.recordPair(eligiblePair(settledHit({ requestId: "text-1" }), laterHit({ requestId: "text-2" })));
+    const dump = JSON.stringify({
+      pairs: stores.openRouterCache.listPoolObservations(POOL_KEY),
+      latest: stores.openRouterCache.listLatestObservations(),
+    });
+    expect(dump).not.toContain(SECRET_PROMPT);
+    expect(dump).not.toContain("a later turn");
+    // The latest observation's fingerprint is hashes and byte counts only.
+    const latest = stores.openRouterCache.getLatestObservation("branch");
+    expect(latest?.fingerprintJson.head.every((hash) => /^[0-9a-f]{64}$/.test(hash))).toBe(true);
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — the restart", () => {
+  test("counts survive, the secret survives, and a pair spanning the restart is found", async () => {
+    const root = await mkdtemp(join(tmpdir(), "vt-cache-restart-"));
+    const dbPath = join(root, "vibe-tavern.db");
+
+    // ── before the restart ──
+    const db1 = await createDb(dbPath);
+    seedChat(db1);
+    const store1 = new OpenRouterCacheObservationStore(db1);
+    const learner1 = new OpenRouterCacheObservationLearner(store1, { now: () => FIXED_NOW });
+    const secret = learner1.ensureFingerprintKey();
+    const collector1 = new OpenRouterCacheObservationCollector(secret);
+    collector1.onEligiblePair((pair) => learner1.recordPair(pair));
+    const meter1 = new OpenRouterMetering(new OpenRouterRequestStore(db1), undefined, collector1);
+    // A hit dispatch, then a comparable one — one persisted pair.
+    const first = meter1.begin({ sentAt: Date.now() - 2_000, freeAttempt: false, providerProfileId: PROFILE, keyRevision: REV,
+      chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL, routeTag: null, fingerprint: sharedFingerprint(secret, 1) });
+    first.settle({ sentAt: Date.now(), inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER }, { ok: true });
+    const second = meter1.begin({ sentAt: Date.now(), freeAttempt: false, providerProfileId: PROFILE, keyRevision: REV,
+      chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL, routeTag: null, fingerprint: sharedFingerprint(secret, 2) });
+    second.settle({ sentAt: Date.now(), inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER }, { ok: true });
+    const completedAtBefore = collector1.observations("chat", "branch").find((obs) => obs.requestId === second.requestId)?.completedAt;
+    if (completedAtBefore === undefined) throw new Error("The fixture's second observation must have settled");
+    const countsBefore = learner1.counts(POOL_KEY);
+    expect(countsBefore).toHaveLength(1);
+
+    // ── after the restart: a new service over the same database ──
+    const db2 = await createDb(dbPath);
+    const store2 = new OpenRouterCacheObservationStore(db2);
+    const learner2 = new OpenRouterCacheObservationLearner(store2, { now: () => FIXED_NOW });
+    // The secret is loaded from the store, not generated anew — fingerprints stay comparable.
+    expect(learner2.ensureFingerprintKey()).toBe(secret);
+    const collector2 = new OpenRouterCacheObservationCollector(learner2.ensureFingerprintKey());
+    for (const restored of learner2.restoredObservations()) collector2.restore(restored);
+    collector2.onEligiblePair((pair) => learner2.recordPair(pair));
+    const meter2 = new OpenRouterMetering(new OpenRouterRequestStore(db2), undefined, collector2);
+    // The first request after the restart pairs with the last observation before it.
+    const sentAtAfter = Date.now();
+    const third = meter2.begin({ sentAt: sentAtAfter, freeAttempt: false, providerProfileId: PROFILE, keyRevision: REV,
+      chatId: "chat", branchId: "branch", purpose: "chat", model: MODEL, routeTag: null, fingerprint: sharedFingerprint(secret, 3) });
+    third.settle({ sentAt: sentAtAfter, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER }, { ok: true });
+
+    const rows = store2.listPoolObservations(POOL_KEY);
+    expect(rows).toHaveLength(2);
+    const spanning = rows.find((row) => row.requestId === third.requestId);
+    expect(spanning).toBeDefined();
+    // The gap runs from the PERSISTED completion — proof the previous member is the restored
+    // observation, not a cold start.
+    expect(spanning?.gapMs).toBe(sentAtAfter - completedAtBefore);
+    // The counts survived the restart and gained the spanning pair.
+    const countsAfter = learner2.counts(POOL_KEY);
+    expect(countsAfter[0]?.eligible).toBe((countsBefore[0]?.eligible ?? 0) + 1);
+    expect(countsAfter[0]?.hits).toBe((countsBefore[0]?.hits ?? 0) + 1);
+    // And the persisted latest observation is now the post-restart one.
+    expect(store2.getLatestObservation("branch")?.requestId).toBe(third.requestId);
+  });
+});
+
+describe("OpenRouterCacheObservationLearner — a failed write never fails the request", () => {
+  test("a store that throws is logged and skipped; the verdict stays in memory and later listeners still run", async () => {
+    const throwingStore: OpenRouterCacheLearnerStore = {
+      getFingerprintKey: () => "throw-key",
+      setFingerprintKey: () => undefined,
+      recordPairObservation: () => { throw new Error("store exploded"); },
+      prunePoolObservations: () => { throw new Error("store exploded"); },
+      upsertLatestObservation: () => { throw new Error("store exploded"); },
+      getLatestObservation: () => null,
+      listLatestObservations: () => [],
+      listPoolObservations: () => [],
+    };
+    const learner = new OpenRouterCacheObservationLearner(throwingStore, { now: () => FIXED_NOW });
+    const collector = new OpenRouterCacheObservationCollector(learner.ensureFingerprintKey());
+    collector.onEligiblePair((pair) => learner.recordPair(pair));
+    let reached = 0;
+    collector.onEligiblePair(() => { reached += 1; });
+
+    // Both members fingerprinted under the collector's own key — a shared key is what makes
+    // their prefix comparable.
+    const previous = settledHit({ requestId: "throw-1", fingerprint: sharedFingerprint("throw-key", 1) });
+    // An unsettled later member, exactly what metering feeds at begin.
+    const pending = observation({ requestId: "throw-2", sentAt: FIXED_NOW, fingerprint: sharedFingerprint("throw-key", 2) });
+    // Driven the way metering settles: begin + complete on the collector itself.
+    collector.begin(previous);
+    collector.begin(pending);
+    expect(() => collector.complete(pending.requestId, { ok: true, inputTokens: 16_000, cacheReadTokens: 8_000, provider: PROVIDER, serviceTier: TIER })).not.toThrow();
+    // The pair verdict was decided in memory before the write was attempted.
+    expect(collector.verdicts("chat", "branch").some((entry) => entry.requestId === pending.requestId)).toBe(true);
+    // The throwing listener did not stop the one registered after it.
+    expect(reached).toBe(1);
+  });
+});

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { log } from "@vibe-tavern/domain";
 import type { OpenRouterCacheObservation, OpenRouterCacheObservationReceipt } from "./openrouter-cache-observation.js";
 import { decideOpenRouterPair, type OpenRouterEligiblePairVerdict, type OpenRouterPairVerdict } from "./openrouter-pair-eligibility.js";
 
@@ -9,9 +10,13 @@ import { decideOpenRouterPair, type OpenRouterEligiblePairVerdict, type OpenRout
 // it from `begin` and `settle` on the hot path, isolated so a collector failure never breaks a
 // request or the ledger write. Bounded: a per-chat window of the latest observations plus a
 // global cap — the rest is forgotten, and a receipt for a forgotten request is dropped with it.
-// Report step 3 persists the fingerprint key (and reads these observations back); this unit
-// captures (step 1) and, since step 2, decides each settled observation's pair verdict against
-// the settled observation before it in the same chat and branch, as a settle-time fact.
+// Report step 3 persists the fingerprint key (and reads these observations back): since step 3
+// the collector also restores persisted latest observations (`restore`) so a pair can span a
+// restart, and hands each eligible pair to registered listeners (`onEligiblePair`) — the seam
+// the step-3 learner records through, isolated exactly like the settlement observers so a
+// failed write never fails a request. This unit captures (step 1) and, since step 2, decides
+// each settled observation's pair verdict against the settled observation before it in the same
+// chat and branch, as a settle-time fact.
 
 /** How many observations one chat keeps — the latest few of the report's step-1 design (the
  * agent's figure, named so the owner can overrule it). */
@@ -23,6 +28,14 @@ export const OPENROUTER_CACHE_OBSERVATIONS_MAX = 256;
 /** The `begin` input: an observation without its collector-assigned sequence and without the
  * settlement half. */
 export type OpenRouterCacheObservationBegin = Omit<OpenRouterCacheObservation, "sequence" | "completedAt" | "receipt">;
+
+/** One eligible comparable pair with both of its observations — the shape the collector hands
+ * to registered listeners (the step-3 learner records through this) and `eligiblePairs` returns. */
+export interface OpenRouterCacheEligiblePair {
+  previous: OpenRouterCacheObservation;
+  next: OpenRouterCacheObservation;
+  verdict: OpenRouterEligiblePairVerdict;
+}
 
 export class OpenRouterCacheObservationCollector {
   /** The HMAC key the prefix fingerprints are computed with. Generated once per process here —
@@ -38,6 +51,9 @@ export class OpenRouterCacheObservationCollector {
    * the id of the observation it was decided against. Never recomputed: a later settle of an
    * older request does not rewrite it (report step 3 reads these frozen verdicts). */
   private readonly pairVerdicts = new Map<string, { previousRequestId: string | undefined; verdict: OpenRouterPairVerdict }>();
+  /** The listeners each eligible pair is handed to — the step-3 learner registers one; every
+   * listener is isolated so a failed write never fails a request (report step 3). */
+  private readonly pairListeners = new Set<(pair: OpenRouterCacheEligiblePair) => void>();
   private next = 0;
 
   constructor(fingerprintKey: string = randomBytes(32).toString("hex")) {
@@ -54,17 +70,7 @@ export class OpenRouterCacheObservationCollector {
       if (ids) ids.push(record.requestId);
       else this.byChat.set(record.chatId, [record.requestId]);
     }
-    while (record.chatId !== null && (this.byChat.get(record.chatId)?.length ?? 0) > OPENROUTER_CACHE_OBSERVATIONS_PER_CHAT) {
-      const ids = this.byChat.get(record.chatId);
-      const oldest = ids?.shift();
-      if (oldest === undefined) break;
-      this.forget(oldest);
-    }
-    while (this.byRequest.size > OPENROUTER_CACHE_OBSERVATIONS_MAX) {
-      const oldest = this.byRequest.keys().next();
-      if (oldest.done) break;
-      this.forget(oldest.value);
-    }
+    this.enforceRetention(record);
   }
 
   /** Settle a dispatched request with its own receipt. Idempotent: a second call for one request
@@ -76,6 +82,34 @@ export class OpenRouterCacheObservationCollector {
     record.receipt = receipt;
     record.completedAt = Date.now();
     this.recordPairVerdict(record);
+    this.notifyEligiblePair(record);
+  }
+
+  /** Register a listener every newly decided eligible pair is handed to — the step-3 learner
+   * records the pair through it. Returns the unsubscribe. Listeners are isolated like the
+   * settlement observers: a throwing listener is logged and skipped, never fails the request. */
+  onEligiblePair(listener: (pair: OpenRouterCacheEligiblePair) => void): () => void {
+    this.pairListeners.add(listener);
+    return () => { this.pairListeners.delete(listener); };
+  }
+
+  /** Load a persisted observation so a pair can span a restart (report step 3): the persisted
+   * latest observations are restored at startup, before any dispatch, and the first request
+   * after the restart pairs with the last observation before it. Idempotent: a request id
+   * already retained is left exactly as it is. A restored observation carries its own receipt
+   * and fingerprint and is paired against, but its own pair is never re-counted — it was
+   * persisted before the restart, and the counts are derived from the rows, so no pair verdict
+   * is (re)computed and no listener fires for it. */
+  restore(record: OpenRouterCacheObservation): void {
+    if (this.byRequest.has(record.requestId)) return;
+    const restored: OpenRouterCacheObservation = { ...record, sequence: this.next++ };
+    this.byRequest.set(restored.requestId, restored);
+    if (restored.chatId !== null) {
+      const ids = this.byChat.get(restored.chatId);
+      if (ids) ids.push(restored.requestId);
+      else this.byChat.set(restored.chatId, [restored.requestId]);
+    }
+    this.enforceRetention(restored);
   }
 
   /** One chat and branch's retained observations, settled or not, in sequence order — the read
@@ -105,12 +139,8 @@ export class OpenRouterCacheObservationCollector {
    * observations and its verdict — the counting view of step 2's rule 11: an ineligible pair
    * yields no entry here, whatever its later member reported, so a reported zero can only ever
    * be counted from a pair that passed every rule. */
-  eligiblePairs(chatId: string, branchId: string | null): Array<{
-    previous: OpenRouterCacheObservation;
-    next: OpenRouterCacheObservation;
-    verdict: OpenRouterEligiblePairVerdict;
-  }> {
-    const pairs: Array<{ previous: OpenRouterCacheObservation; next: OpenRouterCacheObservation; verdict: OpenRouterEligiblePairVerdict }> = [];
+  eligiblePairs(chatId: string, branchId: string | null): OpenRouterCacheEligiblePair[] {
+    const pairs: OpenRouterCacheEligiblePair[] = [];
     for (const entry of this.verdicts(chatId, branchId)) {
       const stored = this.pairVerdicts.get(entry.requestId);
       if (!stored || !stored.verdict.eligible) continue;
@@ -122,6 +152,41 @@ export class OpenRouterCacheObservationCollector {
       pairs.push({ previous, next, verdict: stored.verdict });
     }
     return pairs;
+  }
+
+  /** The retention bounds, shared by begin and restore (the per-chat window and the global cap —
+   * the rest is forgotten, and a receipt for a forgotten request is dropped with it). */
+  private enforceRetention(record: OpenRouterCacheObservation): void {
+    while (record.chatId !== null && (this.byChat.get(record.chatId)?.length ?? 0) > OPENROUTER_CACHE_OBSERVATIONS_PER_CHAT) {
+      const ids = this.byChat.get(record.chatId);
+      const oldest = ids?.shift();
+      if (oldest === undefined) break;
+      this.forget(oldest);
+    }
+    while (this.byRequest.size > OPENROUTER_CACHE_OBSERVATIONS_MAX) {
+      const oldest = this.byRequest.keys().next();
+      if (oldest.done) break;
+      this.forget(oldest.value);
+    }
+  }
+
+  /** Hand the newly decided pair, if it is eligible, to every registered listener — isolated so
+   * a failed write (the step-3 learner's store) is logged and skipped, never fails the request
+   * or the ledger write. */
+  private notifyEligiblePair(record: OpenRouterCacheObservation): void {
+    if (this.pairListeners.size === 0) return;
+    const stored = this.pairVerdicts.get(record.requestId);
+    if (!stored || !stored.verdict.eligible) return;
+    const previous = stored.previousRequestId === undefined ? undefined : this.byRequest.get(stored.previousRequestId);
+    if (!previous) return;
+    const pair: OpenRouterCacheEligiblePair = { previous, next: record, verdict: stored.verdict };
+    for (const listener of this.pairListeners) {
+      try {
+        listener(pair);
+      } catch (error) {
+        log.tag("openrouter-cache-observations").error("Cache observation learner failed: %s", error instanceof Error ? error.message : String(error));
+      }
+    }
   }
 
   /** The step-2 decision, run once per settled observation against the settled observation

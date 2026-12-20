@@ -94,6 +94,16 @@ describe("backup inventory guard — live schema", () => {
 		expect(dropped.join(", ")).toBe("");
 	});
 
+	// The implicit-cache report's step 3: the observation tables are anonymous
+	// per-pool statistics, the branch-keyed latest observations, and the
+	// fingerprint secret — all install-local telemetry state that transfers
+	// whole by Replace and never enters merge.
+	it("classes the implicit-cache observation tables install-local", () => {
+		expect(BACKUP_TABLE_CLASSES.openrouter_cache_pair_observations).toBe("local");
+		expect(BACKUP_TABLE_CLASSES.openrouter_cache_latest_observations).toBe("local");
+		expect(BACKUP_TABLE_CLASSES.openrouter_cache_fingerprint_keys).toBe("local");
+	});
+
 	it("declares exactly the five known secret columns, all present", () => {
 		expect(SECRET_COLUMNS).toHaveLength(5);
 		const found = SECRET_COLUMNS.map((s) => {
