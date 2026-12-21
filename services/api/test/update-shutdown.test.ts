@@ -13,7 +13,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
-import { shutdownAfterUpdate } from "../src/domain/update/update-orchestrator.js";
+import { RESTART_REQUESTED_EXIT_CODE, shutdownAfterUpdate } from "../src/domain/update/update-orchestrator.js";
 
 const ORCHESTRATOR_SOURCE = join(
 	import.meta.dir,
@@ -154,6 +154,69 @@ describe("shutdownAfterUpdate — the log names what ended (FIX-V1)", () => {
 		const logs = await captureLog(() => shutdownAfterUpdate(async () => true, () => {}, { outcome: "restore" }));
 		expect(logs.join("\n")).toContain("restore staged — start Vibe Tavern again to apply it.");
 		expect(logs.join("\n")).not.toContain("update complete");
+	});
+});
+
+// ─── RS-1 (the restart-after-restore plan): the exit code is the request ────
+//
+// The server asks for the restart with ONE dedicated exit code; every
+// supervisor — the Android launcher today, Electron later, a container's
+// restart policy — reads that one code and nothing else (no file, no log
+// line, no timer). The code is additive: a supervisor that does not know it
+// sees an ordinary exit. The update's own ending keeps 0; the process never
+// restarts itself (the no-respawn pin below stays).
+
+describe("shutdownAfterUpdate — the exit code asks for the restart (RS-1)", () => {
+	it("pins RESTART_REQUESTED_EXIT_CODE's value in one place — a change of the number is a deliberate edit", () => {
+		// Why 75 — the supervisor's reading: sysexits.h EX_TEMPFAIL, which
+		// service supervisors read as "start me again"; it collides with
+		// nothing this repository exits with (0, 1, 2, 64, 159).
+		expect(RESTART_REQUESTED_EXIT_CODE).toBe(75);
+	});
+
+	it("the update's exit is 0 with outcome \"update\" spoken explicitly", async () => {
+		let exitCode: number | null = null;
+		await shutdownAfterUpdate(
+			async () => true,
+			(code) => {
+				exitCode = code;
+			},
+			{ outcome: "update" },
+		);
+		expect(exitCode).toBe(0);
+	});
+
+	it("a staged restore's exit is the dedicated code — the restart request, once, after the stop", async () => {
+		const calls: string[] = [];
+		await shutdownAfterUpdate(
+			async () => {
+				calls.push("stop");
+				return true;
+			},
+			(code) => {
+				calls.push(`exit:${code}`);
+			},
+			{ outcome: "restore" },
+		);
+		expect(calls).toEqual(["stop", `exit:${RESTART_REQUESTED_EXIT_CODE}`]);
+	});
+
+	it("a bounded stop on the restore path still exits once, with the restore's code", async () => {
+		const exits: number[] = [];
+		const warnings: string[] = [];
+		const originalWarn = console.warn;
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		try {
+			await shutdownAfterUpdate(
+				() => new Promise<boolean>(() => {}), // never resolves — the deadline must win
+				(code) => exits.push(code),
+				{ deadlineMs: 80, outcome: "restore" },
+			);
+		} finally {
+			console.warn = originalWarn;
+		}
+		expect(exits).toEqual([RESTART_REQUESTED_EXIT_CODE]);
+		expect(warnings.join("\n")).toContain("stopServer");
 	});
 });
 

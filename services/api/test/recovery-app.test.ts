@@ -14,6 +14,7 @@ import { pendingRestoreResultPath } from "../src/server/pending-restore.js";
 import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { __resetRestoreProgressForTests } from "../src/domain/backup/restore-progress.js";
+import { RESTART_REQUESTED_EXIT_CODE } from "../src/domain/update/update-orchestrator.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { cancelled, unauthorized, type DomainErrorStatus } from "../src/shared/errors.js";
@@ -626,7 +627,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		expect(body.error.details.cause).toBe("unknown");
 	});
 
-	test("the scheduled function stops the server and then exits 0 — the updater's path, with fakes", async () => {
+	test("the scheduled function stops the server and then exits with the restore's dedicated restart-request code — the updater's path, with fakes", async () => {
 		const { dataDir, dbPath } = await dataDirWithArchive();
 		const order: string[] = [];
 		// A holder, not a bare `let`: the assignment happens inside a callback,
@@ -662,7 +663,7 @@ describe("recovery endpoints — the restore action, its guard, and the exit (SU
 		} finally {
 			console.log = originalLog;
 		}
-		expect(order).toEqual(["stop", "exit:0"]);
+		expect(order).toEqual(["stop", `exit:${RESTART_REQUESTED_EXIT_CODE}`]);
 		expect(lines.join("\n")).toContain("[update-orchestrator]");
 	});
 

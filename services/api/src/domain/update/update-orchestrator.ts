@@ -92,6 +92,26 @@ const EXIT_GRACE_MS = 1_500;
  */
 export const STOP_SERVER_DEADLINE_MS = 10_000;
 
+/**
+ * The one exit code a staged restore leaves the process with — the server's
+ * restart REQUEST, spoken by the exit alone.
+ *
+ * Why 75 — the supervisor's reading (the restart-after-restore plan): it is
+ * the `sysexits.h` value of `EX_TEMPFAIL`, which service supervisors read as
+ * "start me again", and it collides with nothing this repository exits with
+ * (0 the update and ordinary answers, 1 fatal errors, 2 usage errors, 64
+ * db-verify, 159 Android's seccomp kill). Who reads it: the Android launcher
+ * reads that one code and nothing else — no file, no log line, no timer (the
+ * launcher side is the plan's next unit); a container supervisor with
+ * `restart: unless-stopped` comes back on any exit anyway. The code is
+ * additive: a supervisor that does not know it sees an ordinary nonzero exit
+ * and behaves as it does today. The update's own exit keeps 0.
+ *
+ * Declared once, here. The exit derives the code from the outcome alone —
+ * no second constant, no second parameter restating what the outcome says.
+ */
+export const RESTART_REQUESTED_EXIT_CODE = 75;
+
 export interface ShutdownAfterUpdateOptions {
 	/** Overrides {@link STOP_SERVER_DEADLINE_MS} — for the tests. */
 	readonly deadlineMs?: number;
@@ -100,7 +120,9 @@ export interface ShutdownAfterUpdateOptions {
 	 *  update keeps its own line; a restore exit (the backup route's staging
 	 *  answers, the recovery screen's staging) passes `"restore"` and the
 	 *  line says what happened: the restore is staged, start again to apply
-	 *  it. Default `"update"`. */
+	 *  it. The outcome is also the exit code's one source: `"restore"` exits
+	 *  with {@link RESTART_REQUESTED_EXIT_CODE} — the restart request —
+	 *  anything else exits 0. Default `"update"`. */
 	readonly outcome?: "update" | "restore";
 }
 
@@ -121,6 +143,10 @@ export interface ShutdownAfterUpdateOptions {
  * The awaited stop is bounded by {@link STOP_SERVER_DEADLINE_MS} (SU-12/A2):
  * when the bound passes, one log line names the step and the exit continues.
  * The order of the steps does not change.
+ *
+ * The exit code is the restart request (the restart-after-restore plan): a
+ * staged restore exits with {@link RESTART_REQUESTED_EXIT_CODE} and every
+ * other ending of this path — the update — exits 0.
  *
  * Exported for testing: `process.exit` cannot be exercised in-process.
  */
@@ -149,12 +175,18 @@ export async function shutdownAfterUpdate(
 	}
 	// FIX-V1: the line names what ended — a real update's exit is not a
 	// restore's, and a restore's exit is not an update's.
-	if ((options.outcome ?? "update") === "restore") {
+	const outcome = options.outcome ?? "update";
+	if (outcome === "restore") {
 		console.log("[update-orchestrator] restore staged — start Vibe Tavern again to apply it.");
 	} else {
 		console.log("[update-orchestrator] update complete — start Vibe Tavern again to run the new version.");
 	}
-	exit(0);
+	// One request, spoken by this exit alone (the restart-after-restore plan):
+	// a staged restore leaves RESTART_REQUESTED_EXIT_CODE — the one code the
+	// supervisor reads as "start me again"; the update's ending keeps 0, an
+	// ordinary exit for a supervisor that does not know the code. The process
+	// never restarts itself — no detached child, no respawn.
+	exit(outcome === "restore" ? RESTART_REQUESTED_EXIT_CODE : 0);
 }
 
 export class UpdateOrchestrator {

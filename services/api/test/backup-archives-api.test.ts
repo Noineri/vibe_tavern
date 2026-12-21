@@ -29,6 +29,7 @@ import { Hono } from "hono";
 import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
+import { RESTART_REQUESTED_EXIT_CODE } from "../src/domain/update/update-orchestrator.js";
 import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
 import { createMobileAuthMiddleware } from "../src/domain/mobile-access/mobile-auth.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
@@ -289,7 +290,7 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 		expect(body.name).toBe(name);
 		await waitForExit(exitsBefore + 1);
 		expect(stops).toBe(stopsBefore + 1);
-		expect(exits.slice(exitsBefore)).toEqual([0]);
+		expect(exits.slice(exitsBefore)).toEqual([RESTART_REQUESTED_EXIT_CODE]);
 		// The staging ran for real: the original archive untouched, the marker written.
 		expect((await stat(join(backupsDir, name))).size).toBe(bytes.byteLength);
 		const markerNames = await readdir(backupsDir);
@@ -329,7 +330,7 @@ describe("POST /api/backup/archives/restore — stage an archive already in back
 		// Delta counts: the remote peer's staging above already recorded its own
 		// exit — this local staging adds exactly one of each.
 		expect(stops).toBe(stopsBefore + 1);
-		expect(exits.slice(exitsBefore)).toEqual([0]);
+		expect(exits.slice(exitsBefore)).toEqual([RESTART_REQUESTED_EXIT_CODE]);
 		// The original archive is never moved or written by the staging.
 		expect((await stat(join(backupsDir, name))).size).toBe(bytes.byteLength);
 		// The pending marker exists — the swap is the NEXT start's hook.

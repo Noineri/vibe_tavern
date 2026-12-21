@@ -10,7 +10,8 @@
  * 400); the 200 answer after a completed staging is exactly
  * `{ restartRequired: true }` — the non-dismissable restart notice is BR-10's
  * — and ONLY THEN does the route exit through the updater's path: the injected
- * exit pair records exactly ONE exit (code 0) with the server stop before it.
+ * exit pair records exactly ONE exit (the restore's dedicated restart-request
+ * code — RESTART_REQUESTED_EXIT_CODE) with the server stop before it.
  * A staging failure never exits: every refusal surfaces as its named
  * DomainError and the exit pair records nothing. The status route answers the
  * last swap's recorded outcome verbatim — the JSON body is `null` when no
@@ -30,6 +31,7 @@ import { Hono } from "hono";
 import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
+import { RESTART_REQUESTED_EXIT_CODE } from "../src/domain/update/update-orchestrator.js";
 import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { __resetRestoreProgressForTests, readRestoreProgressSnapshot } from "../src/domain/backup/restore-progress.js";
@@ -201,11 +203,12 @@ describe("POST /api/backup/restore — stage, then exit once", () => {
 		expect(exits.length).toBe(0);
 
 		// Only a completed staging exits: exactly one stop, exactly one exit,
-		// code 0 — the updater's ending, never a relaunch. (This is the
-		// file's FIRST staging: the target exit count is 1.)
+		// the restore's dedicated restart-request code (RS-1) — the updater's
+		// ending, never a relaunch. (This is the file's FIRST staging: the
+		// target exit count is 1.)
 		await waitForExit(1);
 		expect(stops).toBe(1);
-		expect(exits).toEqual([0]);
+		expect(exits).toEqual([RESTART_REQUESTED_EXIT_CODE]);
 	});
 
 	it("a second restore while one is in flight answers the named 409 staging_in_progress through this route", async () => {

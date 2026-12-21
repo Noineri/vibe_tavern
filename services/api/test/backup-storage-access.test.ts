@@ -47,6 +47,7 @@ import { createStoreContainer, type StoreContainer } from "@vibe-tavern/db";
 import { BackupAdapter } from "../src/api/adapters/backup-adapter.js";
 import { StorageAdapter } from "../src/api/adapters/storage-adapter.js";
 import { createBackupRoutes, RESTORE_EXIT_GRACE_MS, type RestoreExitDeps } from "../src/api/routes/backup.js";
+import { RESTART_REQUESTED_EXIT_CODE } from "../src/domain/update/update-orchestrator.js";
 import { createStorageRoutes } from "../src/api/routes/storage.js";
 import { createRemoteAddressMiddleware } from "../src/server/remote-address.js";
 import { createMobileAuthMiddleware } from "../src/domain/mobile-access/mobile-auth.js";
@@ -438,7 +439,7 @@ describe("POST /api/backup/restore (BR-6 replace)", () => {
 			// after the route's own grace (the injected pair records it).
 			await waitForExit(exitsBefore + 1);
 			expect(stops, kind).toBe(stopsBefore + 1);
-			expect(exits.slice(exitsBefore), kind).toEqual([0]);
+			expect(exits.slice(exitsBefore), kind).toEqual([RESTART_REQUESTED_EXIT_CODE]);
 			// Between stagings the process-global hold returns to idle and the
 			// staged marker is dropped — otherwise the NEXT session kind's
 			// staging meets the hold still `staged` and answers the named 409
@@ -559,7 +560,7 @@ describe("POST /api/backup/archives/restore (BR-10 stage)", () => {
 
 			await waitForExit(exitsBefore + 1);
 			expect(stops, kind).toBe(stopsBefore + 1);
-			expect(exits.slice(exitsBefore), kind).toEqual([0]);
+			expect(exits.slice(exitsBefore), kind).toEqual([RESTART_REQUESTED_EXIT_CODE]);
 			// The original archive is never moved or written by the staging.
 			expect((await stat(join(backupsDir, name))).size, kind).toBe(bytes.byteLength);
 			// The hold/marker hygiene between stagings (see the replace row).
