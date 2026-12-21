@@ -32,6 +32,15 @@ class ServerService : Service() {
         const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "com.vibetavern.launcher.STOP_SERVER"
 
+        /**
+         * The one exit code a staged restore leaves the server with — its restart request.
+         * Source of the number: RESTART_REQUESTED_EXIT_CODE in
+         * services/api/src/domain/update/update-orchestrator.ts, declared there once; the
+         * service restarts on this code and on no other. MobilePackagingTest reads that
+         * source file and keeps the two constants equal.
+         */
+        const val RESTART_REQUESTED_EXIT_CODE = 75
+
         private const val TAG = "ServerService"
         private const val READINESS_CONNECT_TIMEOUT_MS = 1_000
         private const val READINESS_READ_TIMEOUT_MS = 1_000
@@ -41,6 +50,15 @@ class ServerService : Service() {
         /** The process started by this service, never a process discovered by port probing. */
         @Volatile
         var serverProcess: Process? = null
+            private set
+
+        /**
+         * True from the moment the service decided on an automatic restart until the
+         * readiness loop sees the server ready or the service ends. MainActivity reads
+         * it to keep the screen in the warming state while the server comes back.
+         */
+        @Volatile
+        var automaticRestartWaitingForReadiness: Boolean = false
             private set
 
         private val logWriterLock = Any()
@@ -146,63 +164,95 @@ class ServerService : Service() {
             return
         }
 
-        val launchedServer = try {
-            launchServer()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch native server", e)
-            finishForegroundService()
-            return
-        }
-        val process = launchedServer.process
-
-        if (stopRequested) {
-            process.destroy()
-        }
-
-        var ready = false
-        for (elapsedSeconds in 0..READINESS_TIMEOUT_SECONDS) {
-            if (!process.isAlive) break
-            if (apiReady()) {
-                ready = true
-                break
+        // An automatic restart relaunches on this same thread and appends to the
+        // previous launch's log, so the exit code and the restart decision above it
+        // stay in server.log as the owner's evidence on the phone.
+        var appendPreviousLaunchLog = false
+        while (true) {
+            val launchedServer = try {
+                launchServer(appendPreviousLaunchLog)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to launch native server", e)
+                finishForegroundService()
+                return
             }
-            updateNotification("warming up… ${elapsedSeconds}s")
-            try {
-                Thread.sleep(1_000)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                Log.i(TAG, "Server readiness wait interrupted")
-                break
-            }
-        }
-        if (!stopRequested) {
-            updateNotification(if (ready) "running at $BASE_URL" else "not ready — see server.log")
-        }
+            val process = launchedServer.process
 
-        // This is deliberately the same thread that called ProcessBuilder.start(). Bun's
-        // --no-orphans uses PDEATHSIG, so returning from the forking thread would kill the child.
-        try {
-            val exitCode = process.waitFor()
-            try {
-                launchedServer.logPump.join()
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                Log.i(TAG, "Server log pump join interrupted", e)
+            if (stopRequested) {
+                process.destroy()
             }
-            launchedServer.logWriter.writeLine("server exited with code $exitCode")
+
+            var ready = false
+            for (elapsedSeconds in 0..READINESS_TIMEOUT_SECONDS) {
+                if (!process.isAlive) break
+                if (apiReady()) {
+                    ready = true
+                    break
+                }
+                updateNotification("warming up… ${elapsedSeconds}s")
+                try {
+                    Thread.sleep(1_000)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    Log.i(TAG, "Server readiness wait interrupted")
+                    break
+                }
+            }
+            // The automatic-restart count resets here: the server reported ready, so a
+            // later restart request is a fresh one.
+            if (ready) {
+                automaticRestartWaitingForReadiness = false
+            }
             if (!stopRequested) {
-                updateNotification("server stopped (code $exitCode)")
+                updateNotification(if (ready) "running at $BASE_URL" else "not ready — see server.log")
             }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Log.i(TAG, "Server owner wait interrupted", e)
-        } finally {
-            if (serverProcess === process) {
-                serverProcess = null
+
+            // This is deliberately the same thread that called ProcessBuilder.start(). Bun's
+            // --no-orphans uses PDEATHSIG, so returning from the forking thread would kill the child.
+            var restarting = false
+            try {
+                val exitCode = process.waitFor()
+                try {
+                    launchedServer.logPump.join()
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    Log.i(TAG, "Server log pump join interrupted", e)
+                }
+                launchedServer.logWriter.writeLine("server exited with code $exitCode")
+                if (!stopRequested) {
+                    updateNotification("server stopped (code $exitCode)")
+                }
+                when (decideServerRestart(exitCode, stopRequested, automaticRestartWaitingForReadiness)) {
+                    RestartDecision.Restart -> {
+                        automaticRestartWaitingForReadiness = true
+                        launchedServer.logWriter.writeLine(
+                            "server asked to restart (exit code $exitCode); starting it again on the same thread",
+                        )
+                        restarting = true
+                    }
+                    is RestartDecision.StopWithReason -> {
+                        launchedServer.logWriter.writeLine(
+                            "server asked to restart again before it was ready (exit code $exitCode); not starting it again",
+                        )
+                        updateNotification(decision.notificationText)
+                    }
+                    RestartDecision.Nothing -> Unit
+                }
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                Log.i(TAG, "Server owner wait interrupted", e)
+            } finally {
+                if (serverProcess === process) {
+                    serverProcess = null
+                }
+                launchedServer.logWriter.close()
+                releaseActiveLogWriter(launchedServer.logWriter)
+                // The restart relaunch skips the finish: this same runner thread continues
+                // the loop above and starts the server again.
+                if (!restarting) finishForegroundService()
             }
-            launchedServer.logWriter.close()
-            releaseActiveLogWriter(launchedServer.logWriter)
-            finishForegroundService()
+            if (!restarting) break
+            appendPreviousLaunchLog = true
         }
     }
 
@@ -215,11 +265,11 @@ class ServerService : Service() {
         stopSelf()
     }
 
-    private fun launchServer(): LaunchedServer {
+    private fun launchServer(appendToPreviousLaunch: Boolean): LaunchedServer {
         val binary = File(applicationInfo.nativeLibraryDir, "libvibetavern.so")
         check(binary.exists()) { "libvibetavern.so missing in ${applicationInfo.nativeLibraryDir}" }
 
-        val logWriter = ServerLogWriter(File(filesDir, SERVER_LOG_FILE))
+        val logWriter = ServerLogWriter(File(filesDir, SERVER_LOG_FILE), appendToPreviousLaunch)
         replaceActiveLogWriter(logWriter)
 
         val payloadDir = File(filesDir, "payload")
@@ -345,10 +395,18 @@ class ServerService : Service() {
         }
     }
 
-    private class ServerLogWriter(private val logFile: File) {
+    private class ServerLogWriter(private val logFile: File, appendToPreviousLaunch: Boolean) {
         private val lock = Any()
-        private var stream = FileOutputStream(logFile, false).also {
-            it.write("\n==== launch at ${System.currentTimeMillis()} ====\n".toByteArray())
+        private var stream = FileOutputStream(logFile, appendToPreviousLaunch).also {
+            // An automatic restart appends to the previous launch's log: the exit code
+            // and the restart decision above it are the owner's evidence on the phone,
+            // so the relaunched server must not truncate them away.
+            val banner = if (appendToPreviousLaunch) {
+                "==== automatic restart at ${System.currentTimeMillis()} ===="
+            } else {
+                "==== launch at ${System.currentTimeMillis()} ===="
+            }
+            it.write("\n$banner\n".toByteArray())
             it.flush()
         }
 

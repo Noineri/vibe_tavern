@@ -1,7 +1,9 @@
 package com.vibetavern.launcher
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -203,6 +205,41 @@ class MobilePackagingTest {
         assertTrue(activity.contains("setPositiveButton(tr(\"Download APK\""))
         assertTrue(activity.contains("startLauncherDownload(release)"))
         assertTrue(activity.contains("apkUpdateManager.enqueue(release)"))
+    }
+
+    @Test
+    fun `the launcher's restart exit code equals the server's restart request constant`() {
+        val serverSource = File(repoRoot, "services/api/src/domain/update/update-orchestrator.ts").readText()
+        val serverService = File(
+            repoRoot,
+            "mobile/android/app/src/main/java/com/vibetavern/launcher/ServerService.kt",
+        ).readText()
+
+        val serverCode = Regex("RESTART_REQUESTED_EXIT_CODE\\s*=\\s*(\\d+)").find(serverSource)?.groupValues?.get(1)
+        val launcherCode = Regex("RESTART_REQUESTED_EXIT_CODE\\s*=\\s*(\\d+)").find(serverService)?.groupValues?.get(1)
+
+        assertNotNull("RESTART_REQUESTED_EXIT_CODE declaration not found in update-orchestrator.ts", serverCode)
+        assertNotNull("RESTART_REQUESTED_EXIT_CODE declaration not found in ServerService.kt", launcherCode)
+        assertEquals(serverCode, launcherCode)
+    }
+
+    @Test
+    fun `the server is still started and awaited on the single runner thread`() {
+        val serverService = File(
+            repoRoot,
+            "mobile/android/app/src/main/java/com/vibetavern/launcher/ServerService.kt",
+        ).readText()
+
+        // The forking-thread rule: runServer() is the body of the vt-native-server-owner
+        // thread, and launchServer() has exactly one call site — inside runServer() — so
+        // the automatic restart relaunches there too, never from a helper thread and
+        // never through a second start() of the service. No plain-JVM unit test can
+        // reach an Android Service, so the fact is pinned on the source text.
+        assertTrue(
+            Regex("thread\\(name = \"vt-native-server-owner\"\\)\\s*\\{\\s*runServer\\(\\)\\s*\\}")
+                .containsMatchIn(serverService),
+        )
+        assertEquals(2, Regex("\\blaunchServer\\(").findAll(serverService).count())
     }
 
     private fun findRepoRoot(start: File): File {

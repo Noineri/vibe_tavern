@@ -550,14 +550,17 @@ class MainActivity : AppCompatActivity() {
     private fun startPolling() {
         pollingJob?.cancel()
         pollingJob = mainScope.launch(Dispatchers.IO) {
-            for (seconds in 0..120) {
-                if (!isActive) return@launch
+            var seconds = 0
+            while (isActive) {
                 val owned = ServerService.hasOwnedServerProcess()
                 val ready = ServerService.apiReady()
+                // While an automatic restart is waiting for readiness it reads as the
+                // warming state, never as the failed one (the restart-after-restore plan).
+                val restarting = ServerService.automaticRestartWaitingForReadiness
                 val state = when {
                     ready && owned -> ServerUiState.READY
                     ready -> ServerUiState.FOREIGN
-                    !owned && seconds > 1 -> ServerUiState.FAILED
+                    !owned && seconds > 1 && !restarting -> ServerUiState.FAILED
                     else -> ServerUiState.WARMING
                 }
                 withContext(Dispatchers.Main) {
@@ -581,6 +584,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (state != ServerUiState.WARMING) return@launch
                 delay(1_000)
+                // The 120 s bound ends an ordinary warm-up. While an automatic restart is
+                // pending, polling keeps going until the server is ready — the supervisor's
+                // reading of the restart plan: the launcher has no page to reload, the
+                // browser page reloads by itself, and the screen follows the server.
+                if (seconds >= 120 && !restarting) break
+                seconds++
             }
             withContext(Dispatchers.Main) {
                 setProgress(
@@ -607,10 +616,17 @@ class MainActivity : AppCompatActivity() {
                         ready && owned -> ServerUiState.READY
                         ready -> ServerUiState.FOREIGN
                         owned -> ServerUiState.WARMING
+                        // An automatic restart waiting for readiness reads as warming,
+                        // never as failed or stopped (the restart-after-restore plan).
+                        ServerService.automaticRestartWaitingForReadiness -> ServerUiState.WARMING
                         nativeStartRequested -> ServerUiState.FAILED
                         else -> ServerUiState.STOPPED
                     },
                 )
+                // The restart plan's supervisor reading: the launcher has no page to
+                // reload — the browser page reloads by itself — so while a restart is
+                // in flight the screen follows the server by polling until it is ready.
+                if (ServerService.automaticRestartWaitingForReadiness) startPolling()
             }
         }
     }
