@@ -44,6 +44,17 @@ class PollingVerdictTest {
         )
         assertEquals(
             PollingVerdict.TIMED_OUT,
+            decidePollingVerdict(owned = true, ready = false, seconds = POLLING_BOUND_SECONDS, restartWaiting = false),
+        )
+    }
+
+    @Test
+    fun `a process gone at the bound reads as exited, not timed out, when no restart is waiting`() {
+        // Rule order: the gone-process failure comes before the bound — a process
+        // that is gone for more than a second with no restart waiting is the
+        // "server exited" failure whatever the clock says, never "did not become ready".
+        assertEquals(
+            PollingVerdict.PROCESS_EXITED,
             decidePollingVerdict(owned = false, ready = false, seconds = POLLING_BOUND_SECONDS, restartWaiting = false),
         )
     }
