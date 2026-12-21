@@ -222,7 +222,7 @@ class ServerService : Service() {
                 if (!stopRequested) {
                     updateNotification("server stopped (code $exitCode)")
                 }
-                when (decideServerRestart(exitCode, stopRequested, automaticRestartWaitingForReadiness)) {
+                when (val decision = decideServerRestart(exitCode, stopRequested, automaticRestartWaitingForReadiness)) {
                     RestartDecision.Restart -> {
                         automaticRestartWaitingForReadiness = true
                         launchedServer.logWriter.writeLine(
