@@ -306,6 +306,10 @@ The isolation test is the assertion that survives in CI; the timing improvement 
 The `api` and `db` suites run their files one after another in a single process, and the full suite is the gate for every change, so a slow `beforeEach` is paid by every contributor on every run.
 Heavy per-test work — builds, image encoding, large filesystem trees, a real migration replay — belongs in `beforeAll` or behind a cheaper seam, as long as no mutable state leaks between tests.
 
+**A byte comparison of a store file reads a settled file.**
+A drizzle client's `close()` is deferred: its cached statements keep the SQLite handle open until a garbage-collection cycle finalizes them, and that deferred close is what checkpoints the WAL into the main file — at a moment the test does not choose.
+A test that compares a store's database file before and after an operation runs `PRAGMA wal_checkpoint(TRUNCATE)` through a raw connection first, so the comparison reads a settled file and never races the collector (2026-12-21: a full-suite run saw the checkpoint land between the two reads of the merge rollback test in `services/api/test/backup-merge-apply.test.ts`; `BUN_JSC_forceRAMSize=48` reproduces it every time).
+
 ---
 
 ## Fake generation providers: seed the model cache, guard discovery

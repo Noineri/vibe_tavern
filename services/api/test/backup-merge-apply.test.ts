@@ -904,6 +904,16 @@ describe("merge engine — mutually dependent arrivals (RV-7)", () => {
 		// the byte-stable state the "unchanged" assertion pins.
 		storesCurrent.db.$client.close();
 		storesBackup.db.$client.close();
+		// A drizzle client's close() is deferred: its cached statements keep the
+		// SQLite handle open until a GC cycle finalizes them, and THAT close
+		// checkpoints the WAL into the main file — at a moment the test does not
+		// choose (a full-suite run saw it land between the two reads below; a run
+		// under a small forced heap reproduces it every time). Settle the current
+		// file by hand first, so "byte-identical" compares a settled file and
+		// never races the collector.
+		const settleCurrent = new Database(current.dbPath);
+		settleCurrent.run("PRAGMA wal_checkpoint(TRUNCATE)");
+		settleCurrent.close();
 		// The poison: X's config row names a chat that exists in NEITHER
 		// install. A validated backup is FK-consistent, so no container can
 		// insert this row — it is exactly the genuinely-broken backup the
