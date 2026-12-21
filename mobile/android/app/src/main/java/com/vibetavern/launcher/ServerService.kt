@@ -30,6 +30,14 @@ class ServerService : Service() {
         const val BASE_URL = "http://127.0.0.1:$PORT"
         const val CHANNEL_ID = "vibe_tavern_server"
         const val NOTIFICATION_ID = 1
+
+        /**
+         * The stop-with-reason news posts under its own id, after the foreground
+         * state has ended: posted under the foreground notification's id it would
+         * be removed by the teardown's stopForeground(REMOVE) the moment it
+         * appears (RS-2F).
+         */
+        const val STOP_REASON_NOTIFICATION_ID = 2
         const val ACTION_STOP = "com.vibetavern.launcher.STOP_SERVER"
 
         /**
@@ -53,13 +61,20 @@ class ServerService : Service() {
             private set
 
         /**
+         * The transitions of the restart-wait flag live in [AutomaticRestartWait]
+         * (RS-2F): before them, a stop pressed while a restart waited — or a stop
+         * with a reason — left the flag true forever, and the launcher showed its
+         * warming state until it was restarted itself.
+         */
+        private val automaticRestartWait = AutomaticRestartWait()
+
+        /**
          * True from the moment the service decided on an automatic restart until the
-         * readiness loop sees the server ready or the service ends. MainActivity reads
+         * server is ready, a stop is requested or the service ends. MainActivity reads
          * it to keep the screen in the warming state while the server comes back.
          */
-        @Volatile
-        var automaticRestartWaitingForReadiness: Boolean = false
-            private set
+        val automaticRestartWaitingForReadiness: Boolean
+            get() = automaticRestartWait.waiting
 
         private val logWriterLock = Any()
 
@@ -144,6 +159,9 @@ class ServerService : Service() {
         }
 
         startForeground(NOTIFICATION_ID, buildNotification("starting…"))
+        // A reason notification from a past stop is news of that stop; next to the
+        // fresh start it would contradict the screen (RS-2F).
+        dismissStopReasonNotification()
         startForegroundFlow()
         return START_NOT_STICKY
     }
@@ -152,6 +170,9 @@ class ServerService : Service() {
         synchronized(lifecycleLock) {
             if (runnerThread?.isAlive == true) return
             stopRequested = false
+            // A new flow begins with no restart waiting: the previous flow's wait
+            // ended with that flow (RS-2F).
+            automaticRestartWait.markNewFlowStarted()
             runnerThread = thread(name = "vt-native-server-owner") {
                 runServer()
             }
@@ -201,7 +222,7 @@ class ServerService : Service() {
             // The automatic-restart count resets here: the server reported ready, so a
             // later restart request is a fresh one.
             if (ready) {
-                automaticRestartWaitingForReadiness = false
+                automaticRestartWait.markReady()
             }
             if (!stopRequested) {
                 updateNotification(if (ready) "running at $BASE_URL" else "not ready — see server.log")
@@ -210,6 +231,7 @@ class ServerService : Service() {
             // This is deliberately the same thread that called ProcessBuilder.start(). Bun's
             // --no-orphans uses PDEATHSIG, so returning from the forking thread would kill the child.
             var restarting = false
+            var stopReasonText: String? = null
             try {
                 val exitCode = process.waitFor()
                 try {
@@ -222,9 +244,14 @@ class ServerService : Service() {
                 if (!stopRequested) {
                     updateNotification("server stopped (code $exitCode)")
                 }
-                when (val decision = decideServerRestart(exitCode, stopRequested, automaticRestartWaitingForReadiness)) {
+                when (val decision = decideServerRestart(exitCode, stopRequested, automaticRestartWait.waiting)) {
                     RestartDecision.Restart -> {
-                        automaticRestartWaitingForReadiness = true
+                        // The set re-reads stopRequested under the lifecycle lock — the
+                        // same lock the stop's clear takes — so a stop that landed
+                        // between the decision and here is not overridden (RS-2F).
+                        synchronized(lifecycleLock) {
+                            automaticRestartWait.markRestartRequested(stopRequested = stopRequested)
+                        }
                         launchedServer.logWriter.writeLine(
                             "server asked to restart (exit code $exitCode); starting it again on the same thread",
                         )
@@ -234,7 +261,11 @@ class ServerService : Service() {
                         launchedServer.logWriter.writeLine(
                             "server asked to restart again before it was ready (exit code $exitCode); not starting it again",
                         )
-                        updateNotification(decision.notificationText)
+                        // The reason is held, not posted: posted here it rides the
+                        // foreground notification's id, and finishForegroundService()
+                        // below removes it the moment it appears (RS-2F). It goes out
+                        // after the foreground state has ended, under its own id.
+                        stopReasonText = decision.notificationText
                     }
                     RestartDecision.Nothing -> Unit
                 }
@@ -251,7 +282,13 @@ class ServerService : Service() {
                 // the loop above and starts the server again.
                 if (!restarting) finishForegroundService()
             }
-            if (!restarting) break
+            if (!restarting) {
+                // Posted only now — after finishForegroundService() has ended the
+                // foreground state above: under its own id the reason survives the
+                // teardown and stays until the server is started again (RS-2F).
+                stopReasonText?.let { postStopReasonNotification(it) }
+                break
+            }
             appendPreviousLaunchLog = true
         }
     }
@@ -259,6 +296,8 @@ class ServerService : Service() {
     private fun finishForegroundService() {
         synchronized(lifecycleLock) {
             stopRequested = true
+            // The service ends here — the wait cannot outlive it (RS-2F).
+            automaticRestartWait.markServiceEnded()
             if (runnerThread === Thread.currentThread()) runnerThread = null
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -335,6 +374,12 @@ class ServerService : Service() {
     private fun stopOwnedServer() {
         val process = synchronized(lifecycleLock) {
             stopRequested = true
+            // The stop clears the wait the moment it is requested — long before the
+            // runner thread ends. The activity looks again 500 ms after a stop; with
+            // the flag still true it would answer the warming state and start a
+            // polling that later reports the server as failed after a stop the
+            // person pressed herself (RS-2F).
+            automaticRestartWait.markStopRequested()
             serverProcess
         }
         if (process != null && process.isAlive) {
@@ -347,13 +392,16 @@ class ServerService : Service() {
         super.onDestroy()
     }
 
+    /** Opens the launcher on a tap — shared by the foreground and the reason notification. */
+    private fun launcherOpenIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun buildNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val openIntent = launcherOpenIntent()
         val stopIntent = PendingIntent.getService(
             this,
             1,
@@ -371,6 +419,34 @@ class ServerService : Service() {
             .addAction(0, "Stop", stopIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
+    }
+
+    /**
+     * The stop-with-reason news: not ongoing, no Stop action, dismissed by a tap
+     * that opens the launcher. It posts under its own id only after the foreground
+     * state has ended — under the foreground id the teardown's
+     * stopForeground(REMOVE) would erase it the moment it appears (RS-2F).
+     */
+    private fun buildStopReasonNotification(text: String): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Vibe Tavern")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setContentIntent(launcherOpenIntent())
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+    private fun postStopReasonNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(
+            STOP_REASON_NOTIFICATION_ID,
+            buildStopReasonNotification(text),
+        )
+    }
+
+    private fun dismissStopReasonNotification() {
+        getSystemService(NotificationManager::class.java).cancel(STOP_REASON_NOTIFICATION_ID)
     }
 
     private fun updateNotification(text: String) {

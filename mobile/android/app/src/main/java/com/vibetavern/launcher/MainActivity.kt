@@ -590,43 +590,50 @@ class MainActivity : AppCompatActivity() {
         pollingJob = mainScope.launch(Dispatchers.IO) {
             var seconds = 0
             while (isActive) {
-                val owned = ServerService.hasOwnedServerProcess()
-                val ready = ServerService.apiReady()
-                // While an automatic restart is waiting for readiness it reads as the
-                // warming state, never as the failed one (the restart-after-restore plan).
-                val restarting = ServerService.automaticRestartWaitingForReadiness
-                val state = when {
-                    ready && owned -> ServerUiState.READY
-                    ready -> ServerUiState.FOREIGN
-                    !owned && seconds > 1 && !restarting -> ServerUiState.FAILED
-                    else -> ServerUiState.WARMING
-                }
+                // The screen follows the server while it comes back — the supervisor's
+                // reading of the restart plan: the launcher has no page to reload, the
+                // browser page reloads by itself. A restart waiting for readiness reads
+                // as the warming state, never as the failed one; the bound ends the
+                // wait during a restart exactly as during an ordinary warm-up (RS-2F).
+                val verdict = decidePollingVerdict(
+                    owned = ServerService.hasOwnedServerProcess(),
+                    ready = ServerService.apiReady(),
+                    seconds = seconds,
+                    restartWaiting = ServerService.automaticRestartWaitingForReadiness,
+                )
                 withContext(Dispatchers.Main) {
-                    when (state) {
-                        ServerUiState.READY -> setProgress(
+                    when (verdict) {
+                        PollingVerdict.READY -> setProgress(
                             tr("✅ Server is ready. Tap Open to use Vibe Tavern.", "✅ Сервер готов. Нажмите «Открыть», чтобы перейти в Vibe Tavern."),
                             visible = false,
                         )
-                        ServerUiState.FOREIGN -> setProgress(
+                        PollingVerdict.FOREIGN -> setProgress(
                             tr("⚠️ An old Termux server is using port 8787.", "⚠️ Старый сервер Termux использует порт 8787."),
                             visible = false,
                         )
-                        ServerUiState.FAILED -> setProgress(
+                        PollingVerdict.PROCESS_EXITED -> setProgress(
                             tr("❌ Native server exited. Copy the server log or open Help.", "❌ Нативный сервер завершился. Скопируйте журнал сервера или откройте справку."),
                             visible = false,
                         )
-                        ServerUiState.WARMING -> progressText.text = tr("Warming up… ${seconds}s", "Запуск… ${seconds}с")
-                        ServerUiState.EXTRACTING, ServerUiState.STOPPED -> Unit
+                        PollingVerdict.WARMING -> progressText.text = tr("Warming up… ${seconds}s", "Запуск… ${seconds}с")
+                        PollingVerdict.TIMED_OUT -> Unit
                     }
-                    setServerState(state)
+                    setServerState(
+                        when (verdict) {
+                            PollingVerdict.WARMING -> ServerUiState.WARMING
+                            PollingVerdict.READY -> ServerUiState.READY
+                            PollingVerdict.FOREIGN -> ServerUiState.FOREIGN
+                            PollingVerdict.PROCESS_EXITED, PollingVerdict.TIMED_OUT -> ServerUiState.FAILED
+                        },
+                    )
                 }
-                if (state != ServerUiState.WARMING) return@launch
+                if (verdict != PollingVerdict.WARMING) {
+                    // The bound's end is the ordinary "did not become ready" failure;
+                    // any other end renders its own state's message above.
+                    if (verdict == PollingVerdict.TIMED_OUT) break
+                    return@launch
+                }
                 delay(1_000)
-                // The 120 s bound ends an ordinary warm-up. While an automatic restart is
-                // pending, polling keeps going until the server is ready — the supervisor's
-                // reading of the restart plan: the launcher has no page to reload, the
-                // browser page reloads by itself, and the screen follows the server.
-                if (seconds >= 120 && !restarting) break
                 seconds++
             }
             withContext(Dispatchers.Main) {
