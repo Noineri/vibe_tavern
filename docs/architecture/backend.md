@@ -1067,7 +1067,8 @@ A merge builds two more things before the restore point: the merged database (be
 One staging runs at a time under one hold (`restore-hold.ts`): a staging begun while another is in flight is a `409` `staging_in_progress`, and one begun while a completed staging still awaits the exit is a `409` `restore_already_staged` — a live marker is never replaced and its material is never overtaken (RV-6).
 While a completed staging holds the exit grace, the restore-hold middleware refuses data-changing requests with a named `503`, so no write can land after the snapshot the next start will swap in.
 
-**5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first; the app closes and does not relaunch.
+**5. The exit.** Only after a completed staging does the route end the process through the updater's path (`shutdownAfterUpdate`), after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`) so the answer reaches the client first.
+The process exits with `RESTART_REQUESTED_EXIT_CODE` (75) — the restart request — and never starts itself again (AD-011): the Android launcher reads that code and starts the server once more on the same thread, a container with the shipped `restart: unless-stopped` policy comes back on any exit, and the standalone desktop build waits to be started by hand.
 A refused staging never exits — the server keeps serving so another archive can be picked.
 
 **6. The swap at the next start.** `applyPendingRestore` (`services/api/src/server/pending-restore.ts`) is step 7 of the boot (see [Entry Points](#entry-points)): awaited before any connection to the old database exists and before the staging sweep — which spares what a live marker names (RV-3) — runs after readiness.

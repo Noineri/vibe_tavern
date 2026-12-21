@@ -239,6 +239,13 @@ Height measurement and the list-owned reading-navigation transaction still begin
 
 **Trade-off:** No horizontal scaling. Acceptable — the app is explicitly single-user by design.
 
+**Update (restart after a restore, 2026-12-21 — the owner's decisions of 2026-12-12 and 2026-12-16; the readings are the supervisor's, offered for her veto):** one Bun process still does everything, and it still never starts a successor itself.
+Where something outside it can start it again, the server asks: a staged restore exits with one dedicated code, `RESTART_REQUESTED_EXIT_CODE` (75) in `services/api/src/domain/update/update-orchestrator.ts`, and the update's exit keeps 0.
+The Android launcher reads that one code — no file, no log line, no timer — and starts the server again once on the same thread; a stop the person pressed is never overridden, and a second request with no readiness in between ends the service with a notification that says why.
+A container with the shipped `restart: unless-stopped` policy comes back on any exit.
+The desktop keeps the one process and no launcher until the move to Electron, which the owner decided; Electron's main process takes the supervisor's role then.
+Her words are quoted verbatim in `RESTART_AFTER_RESTORE_PLAN.md` of the plan repository.
+
 ---
 
 ## AD-012: Branded IDs
@@ -920,6 +927,9 @@ Owner decisions (2026-12-12, recorded in `DATA_BACKUP_RESTORE_PLAN.md` in the pl
 - A restore confirmed from another device is finished by a start the confirming device does not see; the outcome is shown in Data after the restart instead.
 - An emergency staging without a restore point has no rollback fallback: a rename back that fails is recorded `recovery_incomplete`, and the next start resumes forward.
 - Removing a prior install cannot be undone; the confirmation says so.
+
+**Update (restart after a restore, 2026-12-21):** where a supervisor exists it makes that next start itself — the Android launcher reads the exit code 75 and starts the server again once, a container with the shipped restart policy comes back — and the open page waits for the server and reloads.
+On a computer nothing restarts the executable, the next start is the person's, and the remote notice's sentence is its instruction there.
 
 **Update (the ninth wave's `RV-3b` — the supervisor's reading of the owner's rule, offered to her for her veto, not an owner decision):** a pending marker the start cannot act on no longer keeps the user out of an install where the disk proves no swap began — the damaged file is set aside and the start is an ordinary one (`services/api/src/server/pending-restore-damaged-marker.ts`).
 

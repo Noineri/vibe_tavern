@@ -1853,7 +1853,8 @@ Routes: `services/api/src/api/routes/backup.ts` and `services/api/src/api/routes
 Every response carries `Cache-Control: no-store` — an archive can hold API keys, so a browser cache is no place for it.
 Every refusal is a `DomainError` through the shared mapping with a stable `error.details.reason`; the web client turns each reason into one sentence (`apps/web/src/api/backup-refusal-key.ts`).
 These are ordinary authenticated routes of the real app: every authorized device gets the same answers on all of them, and none carries a direct-local gate (RV-0); `services/api/test/backup-storage-access.test.ts` pins each route for the app's own device and for a token-bearing remote device (RV-17a).
-A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — the app closes and does not relaunch, and the swap happens at the next start.
+A completed restore staging ends the process: the two restore routes answer first and then exit, after a 1.5 s grace (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`) — with `RESTART_REQUESTED_EXIT_CODE` (75), the restart request a supervisor reads (`services/api/src/domain/update/update-orchestrator.ts`): the Android launcher starts the server again once, a container with a restart policy comes back, and the standalone desktop build is started again by hand.
+The swap happens at the next start.
 While a completed staging holds that grace, data-changing requests are refused with a named `503` `restore_staged_awaiting_restart` (RV-6) — among them `POST /api/backup`, `DELETE /api/backup/prior-installs/:name` and `POST /api/storage/traces/cleanup`; reads such as the status, the progress and the archives list still answer.
 A refused staging never exits: the server keeps serving so another archive can be picked.
 The routes the recovery screen uses instead, while a start is refused, are in the [next section](#recovery-mode-a-refused-or-failed-start).
@@ -1945,7 +1946,7 @@ Stages a restore of a validated upload; nothing live is written — the restore 
 
 `conflictPolicy` (`"keep-current"` | `"take-backup"` | `"keep-both"`) is the ONE choice for every conflict: required for a merge, and refused on a replace instead of being silently dropped.
 
-**Response:** `200 { restartRequired: true }` — then the process stops serving and exits; the client shows a non-dismissable restart notice.
+**Response:** `200 { restartRequired: true }` — then the process stops serving and exits with the restart request code (75); the client shows a non-dismissable restart notice and reloads when the restored server answers.
 
 **Non-2xx:** `400` — a body that is not JSON or fails the schema; `missing_conflict_policy`; `conflict_policy_on_replace`; `unsupported_restore_mode`; `404` `unknown_upload`; `409` `staging_in_progress` (one staging at a time, whichever stager runs) and `restore_already_staged` (a completed staging still awaits the exit — a live marker is never replaced, RV-6); `422` — the validator's named refusals (as for validate), and `merge_apply_failed` (the merge could not be applied; nothing was staged).
 
@@ -2047,7 +2048,7 @@ Any authorized device may call it, like every route of this section (RV-0): stag
 **Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"`.
 On a healthy server a fresh, verified restore point of the current state is written first (RV-4); it is skipped only when it cannot be made, and then the marker carries `restorePoint: null` — what keeps the data safe is the swap's own rule that nothing is deleted (every current item moves into `backups/replaced-<timestamp>/`).
 A `db-and-files` archive (an automatic backup since OF-4) swaps the database and the file roots' content, and a local file inside the roots the copy does not carry moves aside, never deleted; a `db-only` archive (an automatic backup written before OF-4) swaps the database alone.
-Only then does the process schedule its exit, after the same 1.5 s grace as the upload flow's restore.
+Only then does the process schedule its exit — with the restart request code (75) — after the same 1.5 s grace as the upload flow's restore.
 
 **Response:** `{ restartRequired: true, name, kind, createdAt }` — `kind` is `full`, `db-and-files` or `db-only` (`full` for a legacy zip without a manifest); `createdAt` comes from the archive's manifest, `null` for a legacy zip.
 
@@ -2210,9 +2211,9 @@ Guard: local peer + token, then the exit window, then the body, then the staging
 **Body:** `{ "name": "<archive file name, directly in backups/>" }` through `recoveryRestoreRequestSchema` (non-empty, ≤ 255 characters, strict).
 A body that is not JSON or fails the schema → `400 Validation`.
 
-**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path, after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
+**Effect on success:** the archive is validated in full and the pending-restore marker is written last with `origin: "recovery"` and a null restore point (no fresh restore point — there is none to make); only then does the process schedule its own exit through the updater's path — with the restart request code (75), as every staged restore — after a 1.5 s grace window so this answer flushes first (`RESTORE_EXIT_GRACE_MS`, `services/api/src/api/routes/backup.ts`).
 From the completed staging to the exit NOTHING else is accepted: in that window a second restore, a retry or a start-anyway answers `409 Conflict` with `error.details.reason` `exit_scheduled` — a second archive would be killed mid-extraction or overwrite the staged marker, and a retry would run the start while the exit is pending.
-The exit awaits ONE bounded step (SU-12/A2): `shutdownAfterUpdate(actions.stopServer, actions.exit)` — `stopServer` is `stopRuntimeServer`, whose single await runs the listener stop, the runtime teardowns and the SOCKS-bridge cleanup together, all under one ten-second deadline `STOP_SERVER_DEADLINE_MS` (`services/api/src/domain/update/update-orchestrator.ts`); when it passes, one log line names the step and the exit continues, so the screen's "the application will close" stays true.
+The exit awaits ONE bounded step (SU-12/A2): `shutdownAfterUpdate(actions.stopServer, actions.exit, { outcome: "restore" })` — `stopServer` is `stopRuntimeServer`, whose single await runs the listener stop, the runtime teardowns and the SOCKS-bridge cleanup together, all under one ten-second deadline `STOP_SERVER_DEADLINE_MS` (`services/api/src/domain/update/update-orchestrator.ts`); when it passes, one log line names the step and the exit continues, so the screen's "the application will close" stays true.
 The signal-driven shutdown (Ctrl+C, `gracefulShutdown`) bounds each of its two awaited steps the same way through `SHUTDOWN_STEP_DEADLINE_MS`.
 An unreadable CURRENT database no longer refuses by itself (owner decision 2026-12-08): the schema comparison falls back to the application's own migrations — the newest entry's `when` and the entry count of the migrations folder's journal, read through `readApplicationMigrationJournal` (`services/api/src/server/migration-journal-file.ts`).
 A copy newer than the application still refuses with `schema_newer`; `running_journal_unreadable` remains only when the fallback fails too.

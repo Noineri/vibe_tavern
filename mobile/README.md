@@ -77,6 +77,10 @@ The launcher starts `libvibetavern.so` with this frozen local contract:
 - `BUN_OPTIONS=--no-orphans`, `HOME=<filesDir>`, and `TMPDIR=<cacheDir>`.
 
 The foreground service owns the child for its full lifetime: the thread that starts it remains parked on `waitFor()`. Readiness is a successful `GET /api/runtime/version`, not merely an HTTP response from the bind-first web placeholder. The current launch writes `filesDir/server.log`; the launcher can copy or clear it, and records the child exit code.
+Exit code 75 is the server's restart request after a staged restore (`RESTART_REQUESTED_EXIT_CODE` in `services/api/src/domain/update/update-orchestrator.ts`; `MobilePackagingTest` keeps the two constants equal).
+On that code, and only when no stop was requested, the service starts the server again once on the same runner thread and appends to `server.log`.
+The wait for readiness ends when the server reports ready, and a second request with no readiness in between ends the service with a notification that says why — never a restart loop.
+A stop pressed by hand ends the wait at once; the launcher's screen follows a restart for the same 120 seconds it allows an ordinary warm-up.
 
 The service uses Android's `dataSync` foreground-service type. Android notification permission is requested where the platform requires it. The launcher also offers a battery-optimization exemption because a foreground service cannot prevent every OEM battery freezer; users should keep Vibe Tavern in recents and disable aggressive vendor power saving when browser requests lag after app switching.
 

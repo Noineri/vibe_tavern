@@ -240,6 +240,14 @@ All server modes run `runStartupFileChecks()` during Phase 2 initialization — 
 
 The checks are advisory — missing files produce warnings in the log. If a later initialization step (DB open, migration, tokenizer warmup) fails, the loading handler is swapped to a static 500 error page instead of the process crashing. The user sees "Vibe Tavern failed to start" in their browser.
 
+### Restore and restart
+
+A confirmed restore is staged while the server runs and applied at the next start.
+The process then exits with code 75 — its restart request, `RESTART_REQUESTED_EXIT_CODE` in `services/api/src/domain/update/update-orchestrator.ts` — and never starts itself again (AD-011).
+The standalone Windows build has no supervisor, so after a restore the executable is started again by hand.
+Where a supervisor exists it reads that one code: the Android launcher starts the server again once, and a container with the shipped `restart: unless-stopped` policy comes back on any exit.
+The open page waits for the server and reloads by itself.
+
 ## Troubleshooting
 
 ### `bun build --compile` fails

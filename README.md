@@ -341,7 +341,9 @@ What never travels: this device's provider logins and its mobile access token, t
   When later turns diverge after different responses, each continuation keeps the response it followed.
   If the shared tree cannot be verified or settings or other data cannot safely be combined, **Keep both** keeps separate chats instead.
 
-A restore is prepared while the app runs and applied at the next start, so the app closes by itself once you confirm it.
+A restore is prepared while the app runs and applied at the next start, so once you confirm it the app closes by itself.
+On Android and in a Docker container with the shipped restart policy it comes back by itself, and the page you confirmed the restore on reloads when the server is ready.
+On a computer, start Vibe Tavern again by hand.
 The app also saves a copy of the database, themes, skills, and character and persona avatars (thumbnails and originals) once a day at startup and keeps the last few.
 These copies include API keys, but not other media or prompt traces.
 Restoring one leaves other media in place; automatic copies from older versions restore only what their archive label lists.

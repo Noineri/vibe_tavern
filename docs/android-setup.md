@@ -22,6 +22,9 @@ Vibe Tavern for Android is one native ARM64 launcher APK for Android 10 and late
 
 The start button changes to **Stop Server** while Vibe Tavern owns the running server. Stop it there or with the notification action. The browser interface is separate from the launcher, so your browser keeps its usual keyboard, downloads, cookies, and rendering behavior.
 
+After you confirm a restore in **Settings → Data**, the server restarts by itself: the launcher shows it starting, and the browser page comes back when the server is ready.
+A server stopped by hand stays stopped until you tap **Start Server** again.
+
 ## Keeping the server responsive
 
 The launcher offers Android's battery-optimization exemption when you first start the server. Allow it if your device offers the option, especially if the browser UI slows down after you switch apps.
@@ -76,7 +79,9 @@ Keep Termux in your recent-apps list while you use the browser UI; the battery a
 
 This section is only for people who previously used the old Termux-based launcher. Clean native installs never need Termux and should skip this section.
 
-The migration panel appears only when the launcher recognizes the old installation marker and no native database is present. It does not read from or write to the old installation itself.
+The migration panel appears only when the launcher recognizes the old installation marker and no native database is present — above **Start Server**, with **Import from Termux** and **Start fresh instead**.
+The instructions and the exact command appear after **Import from Termux** is tapped.
+It does not read from or write to the old installation itself.
 
 1. Stop the old server first, so it does not keep port 8787 occupied.
 2. In Termux, run `termux-setup-storage` and grant storage access if Android asks.
@@ -106,6 +111,13 @@ Code 159 means Android's system-call filter stopped the server.
 The launcher ships a compatibility layer for this; its lines in the server log start with `seccomp-shim:`, for example `seccomp-shim: syscall 437 trapped, returning ENOSYS` — such lines are expected and harmless: each one means the server handled a restricted call instead of stopping.
 If the server still exits with code 159, copy the server log with **Copy server log** and attach it to a [GitHub issue](https://github.com/Noineri/vibe_tavern/issues) together with your Android version.
 Until it is fixed, the [npm package in Termux](#alternative-the-npm-package-in-termux) is a working alternative.
+
+### The server stopped and the notification says it asked to restart twice
+
+A restore asks the server to restart once, and the launcher does it by itself.
+This notification means the server asked again before it was ready, so the launcher stopped it instead of restarting in a loop; the server log says `server asked to restart again before it was ready`.
+Copy the server log with **Copy server log** and attach it to a [GitHub issue](https://github.com/Noineri/vibe_tavern/issues), then tap **Start Server**.
+The notification goes away when the server is started again.
 
 ### The browser UI lags, hangs, or stops saving after switching apps
 

@@ -101,9 +101,10 @@ export const STOP_SERVER_DEADLINE_MS = 10_000;
  * "start me again", and it collides with nothing this repository exits with
  * (0 the update and ordinary answers, 1 fatal errors, 2 usage errors, 64
  * db-verify, 159 Android's seccomp kill). Who reads it: the Android launcher
- * reads that one code and nothing else — no file, no log line, no timer (the
- * launcher side is the plan's next unit); a container supervisor with
- * `restart: unless-stopped` comes back on any exit anyway. The code is
+ * reads that one code and nothing else — no file, no log line, no timer: its
+ * ServerService starts the server again once on it (RS-2), and
+ * MobilePackagingTest keeps the two constants equal; a container supervisor
+ * with `restart: unless-stopped` comes back on any exit anyway. The code is
  * additive: a supervisor that does not know it sees an ordinary nonzero exit
  * and behaves as it does today. The update's own exit keeps 0.
  *
