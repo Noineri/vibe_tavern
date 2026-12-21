@@ -87,6 +87,93 @@
             android:indeterminateTint="@color/vt_accent"
             android:visibility="gone" />
 
+        <!-- The pending Termux choice: the block stands above the Start button with
+             the explanation and both actions open, while the instructions, the
+             command and the archive picker stay behind the "Import from Termux"
+             press. Same panel background, button styles and text sizes as before;
+             the activity shows it through decideMigrationChoiceUi(). -->
+        <LinearLayout
+            android:id="@+id/migration_choice_block"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/vt_panel_bg"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/migration_choice_explanation"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="3dp"
+                android:textColor="@color/vt_text_primary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_import_from_termux"
+                style="@style/Widget.VibeTavern.Button.Primary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:minHeight="48dp"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btn_start_fresh"
+                style="@style/Widget.VibeTavern.Button.Secondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:minHeight="48dp"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:id="@+id/migration_choice_details"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/migration_instructions_slot"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:lineSpacingExtra="3dp"
+                    android:textColor="@color/vt_text_primary"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/migration_command"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="@color/vt_surface"
+                    android:padding="10dp"
+                    android:textColor="@color/vt_text_secondary"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_copy_migration_command"
+                    style="@style/Widget.VibeTavern.Button.Secondary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:minHeight="48dp"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btn_import_migration_archive"
+                    style="@style/Widget.VibeTavern.Button.Primary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:minHeight="48dp"
+                    android:textSize="14sp" />
+
+            </LinearLayout>
+        </LinearLayout>
+
         <Button
             android:id="@+id/btn_launch_server"
             style="@style/Widget.VibeTavern.Button.Primary"
@@ -147,87 +234,6 @@
             android:minHeight="48dp"
             android:text="@string/clear_server_log"
             android:textSize="14sp" />
-
-        <LinearLayout
-            android:id="@+id/first_time_setup_accordion"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="10dp"
-            android:background="@drawable/vt_panel_bg"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/first_time_setup_header"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="?attr/selectableItemBackground"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:minHeight="52dp"
-                android:paddingHorizontal="16dp"
-                android:text="@string/first_time_setup"
-                android:textColor="@color/vt_text_primary"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:id="@+id/first_time_setup_content"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp"
-                android:paddingBottom="16dp"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/first_time_setup_migration_slot"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:lineSpacingExtra="3dp"
-                    android:textColor="@color/vt_text_primary"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/migration_command"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="@color/vt_surface"
-                    android:padding="10dp"
-                    android:textColor="@color/vt_text_secondary"
-                    android:textSize="12sp" />
-
-                <Button
-                    android:id="@+id/btn_copy_migration_command"
-                    style="@style/Widget.VibeTavern.Button.Secondary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:minHeight="48dp"
-                    android:textSize="14sp" />
-
-                <Button
-                    android:id="@+id/btn_import_migration_archive"
-                    style="@style/Widget.VibeTavern.Button.Primary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:minHeight="48dp"
-                    android:textSize="14sp" />
-
-                <Button
-                    android:id="@+id/btn_start_fresh"
-                    style="@style/Widget.VibeTavern.Button.Secondary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:minHeight="48dp"
-                    android:textSize="14sp" />
-
-            </LinearLayout>
-        </LinearLayout>
 
         <Button
             android:id="@+id/btn_help"

@@ -47,14 +47,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var launchBtn: Button
     private lateinit var uninstallBtn: Button
     private lateinit var languageBtn: Button
-    private lateinit var firstTimeSetupAccordion: View
-    private lateinit var firstTimeSetupHeader: TextView
-    private lateinit var firstTimeSetupContent: View
+    private lateinit var migrationChoiceBlock: View
+    private lateinit var migrationChoiceDetails: View
     private lateinit var launcherUpdateBtn: Button
     private lateinit var launcherVersionText: TextView
     private lateinit var migrationInstructions: TextView
     private lateinit var migrationCommand: TextView
     private lateinit var copyMigrationCommandBtn: Button
+    private lateinit var importFromTermuxBtn: Button
     private lateinit var importMigrationArchiveBtn: Button
     private lateinit var startFreshBtn: Button
 
@@ -183,16 +183,16 @@ class MainActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progress_bar)
         openBtn = findViewById(R.id.btn_open_browser)
         launchBtn = findViewById(R.id.btn_launch_server)
-        migrationInstructions = findViewById(R.id.first_time_setup_migration_slot)
+        migrationChoiceBlock = findViewById(R.id.migration_choice_block)
+        migrationChoiceDetails = findViewById(R.id.migration_choice_details)
+        migrationInstructions = findViewById(R.id.migration_instructions_slot)
         migrationCommand = findViewById(R.id.migration_command)
         copyMigrationCommandBtn = findViewById(R.id.btn_copy_migration_command)
+        importFromTermuxBtn = findViewById(R.id.btn_import_from_termux)
         importMigrationArchiveBtn = findViewById(R.id.btn_import_migration_archive)
         startFreshBtn = findViewById(R.id.btn_start_fresh)
         uninstallBtn = findViewById(R.id.btn_uninstall)
         languageBtn = findViewById(R.id.btn_language)
-        firstTimeSetupAccordion = findViewById(R.id.first_time_setup_accordion)
-        firstTimeSetupHeader = findViewById(R.id.first_time_setup_header)
-        firstTimeSetupContent = findViewById(R.id.first_time_setup_content)
         launcherUpdateBtn = findViewById(R.id.btn_check_launcher_update)
         launcherVersionText = findViewById(R.id.launcher_version_status)
 
@@ -204,9 +204,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_help).setOnClickListener { showHelpDialog() }
         findViewById<Button>(R.id.btn_copy_server_log).setOnClickListener { copyServerLog() }
         findViewById<Button>(R.id.btn_clear_server_log).setOnClickListener { clearServerLog() }
-        firstTimeSetupHeader.setOnClickListener {
-            firstTimeSetupContent.visibility = if (firstTimeSetupContent.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
+        importFromTermuxBtn.setOnClickListener { toggleImportDetails() }
         copyMigrationCommandBtn.setOnClickListener { copyMigrationCommand() }
         importMigrationArchiveBtn.setOnClickListener { chooseMigrationArchive() }
         startFreshBtn.setOnClickListener { startFresh() }
@@ -257,21 +255,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hasLegacyMigrationCandidate(): Boolean =
-        preferences().getBoolean(PREF_LEGACY_INSTALLED_ONCE, false) &&
-            !File(File(filesDir, LegacyMigration.DATA_DIRECTORY), LegacyMigration.DATABASE_NAME).exists() &&
-            !preferences().getBoolean(PREF_MIGRATION_COMPLETED, false) &&
-            !preferences().getBoolean(PREF_MIGRATION_DISMISSED, false)
+    private fun hasLegacyMigrationCandidate(): Boolean = hasPendingLegacyCandidate(
+        legacyInstalledOnce = preferences().getBoolean(PREF_LEGACY_INSTALLED_ONCE, false),
+        nativeDatabaseExists = nativeDatabaseExists(),
+        migrationDecisionRecorded = migrationDecisionRecorded(),
+    )
 
+    private fun nativeDatabaseExists(): Boolean =
+        File(File(filesDir, LegacyMigration.DATA_DIRECTORY), LegacyMigration.DATABASE_NAME).exists()
+
+    private fun migrationDecisionRecorded(): Boolean =
+        preferences().getBoolean(PREF_MIGRATION_COMPLETED, false) || preferences().getBoolean(PREF_MIGRATION_DISMISSED, false)
+
+    private fun importDetailsRequested(): Boolean =
+        preferences().getBoolean(PREF_MIGRATION_DETAILS_SHOWN, false)
+
+    // Renders only what decideMigrationChoiceUi answers. The replaced accordion
+    // collapsed its content on every call and hid the retry after a failed import;
+    // the details now persist behind the import toggle.
     private fun configureMigrationUi() {
-        val eligible = !migrationRecoveryInProgress && !migrationRecoveryFailed && hasLegacyMigrationCandidate()
-        firstTimeSetupAccordion.visibility = if (eligible) View.VISIBLE else View.GONE
-        firstTimeSetupHeader.visibility = if (eligible) View.VISIBLE else View.GONE
-        firstTimeSetupContent.visibility = View.GONE
-        val controlsEnabled = !migrationInProgress && !migrationRecoveryInProgress
-        copyMigrationCommandBtn.isEnabled = controlsEnabled
-        importMigrationArchiveBtn.isEnabled = controlsEnabled
-        startFreshBtn.isEnabled = controlsEnabled
+        val ui = decideMigrationChoiceUi(
+            legacyInstalledOnce = preferences().getBoolean(PREF_LEGACY_INSTALLED_ONCE, false),
+            nativeDatabaseExists = nativeDatabaseExists(),
+            migrationDecisionRecorded = migrationDecisionRecorded(),
+            recoveryInProgress = migrationRecoveryInProgress,
+            recoveryFailed = migrationRecoveryFailed,
+            importInProgress = migrationInProgress,
+            importDetailsRequested = importDetailsRequested(),
+        )
+        migrationChoiceBlock.visibility = if (ui.blockVisible) View.VISIBLE else View.GONE
+        migrationChoiceDetails.visibility = if (ui.detailsVisible) View.VISIBLE else View.GONE
+        importFromTermuxBtn.isEnabled = ui.actionsEnabled
+        copyMigrationCommandBtn.isEnabled = ui.actionsEnabled
+        importMigrationArchiveBtn.isEnabled = ui.actionsEnabled
+        startFreshBtn.isEnabled = ui.actionsEnabled
+    }
+
+    // Pressing "Import from Termux" again hides the details again — the unit's named
+    // choice. The flag persists in preferences so a rotation and a language change
+    // find the block in the same state.
+    private fun toggleImportDetails() {
+        preferences().edit().putBoolean(PREF_MIGRATION_DETAILS_SHOWN, !importDetailsRequested()).apply()
+        configureMigrationUi()
     }
 
     private fun migrationBlocksStart(): Boolean =
@@ -336,11 +361,14 @@ class MainActivity : AppCompatActivity() {
                         false
                     },
                 )
-                preferences().edit().putBoolean(PREF_MIGRATION_COMPLETED, true).apply()
+                preferences().edit()
+                    .putBoolean(PREF_MIGRATION_COMPLETED, true)
+                    .putBoolean(PREF_MIGRATION_DETAILS_SHOWN, false)
+                    .apply()
                 withContext(Dispatchers.Main) {
                     migrationInProgress = false
                     configureMigrationUi()
-                    setProgress(tr("✅ Migration complete. Your native server is ready; Termux data was not changed and can now be removed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись и теперь Termux можно удалить."), visible = false)
+                    setProgress(tr("✅ Migration complete. Your native server is ready; Termux data was not changed.", "✅ Миграция завершена. Нативный сервер готов; данные Termux не изменялись."), visible = false)
                     refreshServerStatus(showChecking = false)
                 }
             } catch (error: Exception) {
@@ -359,7 +387,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startFresh() {
-        preferences().edit().putBoolean(PREF_MIGRATION_DISMISSED, true).apply()
+        preferences().edit()
+            .putBoolean(PREF_MIGRATION_DISMISSED, true)
+            .putBoolean(PREF_MIGRATION_DETAILS_SHOWN, false)
+            .apply()
         configureMigrationUi()
         setProgress(tr("Migration skipped. Termux data was not changed; you can start a fresh native server.", "Миграция пропущена. Данные Termux не изменялись; можно запустить новый нативный сервер."), visible = false)
         refreshServerStatus(showChecking = false)
@@ -380,12 +411,19 @@ class MainActivity : AppCompatActivity() {
             "The launcher manages the embedded local server; Vibe Tavern opens in your browser.",
             "Лаунчер управляет встроенным локальным сервером, а Vibe Tavern открывается в браузере.",
         )
+        // The explanation and both actions the user sees first — the report's texts,
+        // verbatim; no sentence claims Termux files were found or promises a later import.
+        findViewById<TextView>(R.id.migration_choice_explanation).text = tr(
+            "Vibe Tavern can now run without Termux. Import your data from Termux or start fresh.",
+            "Vibe Tavern теперь может работать без Termux. Импортируйте данные из Termux или начните заново.",
+        )
         migrationInstructions.text = tr(
-            "Previously used the old Termux launcher? Stop its server first. In Termux run termux-setup-storage and grant storage access if Android asks. Then run the command below in the Ubuntu guest, select vt-migration.tar.gz, and import it. The Termux data is not modified; after a successful import you may remove Termux.",
-            "Пользовались старым лаунчером Termux? Сначала остановите его сервер. В Termux выполните termux-setup-storage и предоставьте доступ к хранилищу, если Android попросит. Затем выполните команду ниже в Ubuntu-госте, выберите vt-migration.tar.gz и импортируйте его. Данные Termux не изменяются; после успешного импорта Termux можно удалить.",
+            "Previously used the old Termux launcher? Stop its server first. In Termux run termux-setup-storage and grant storage access if Android asks. Then run the command below in the Ubuntu guest, select vt-migration.tar.gz, and import it. The Termux data is not modified.",
+            "Пользовались старым лаунчером Termux? Сначала остановите его сервер. В Termux выполните termux-setup-storage и предоставьте доступ к хранилищу, если Android попросит. Затем выполните команду ниже в Ubuntu-госте, выберите vt-migration.tar.gz и импортируйте его. Данные Termux не изменяются.",
         )
         migrationCommand.text = MIGRATION_COMMAND
         copyMigrationCommandBtn.text = tr("Copy archive command", "Скопировать команду архива")
+        importFromTermuxBtn.text = tr("Import from Termux", "Импортировать из Termux")
         importMigrationArchiveBtn.text = tr("Choose archive and import", "Выбрать архив и импортировать")
         startFreshBtn.text = tr("Start fresh instead", "Начать заново")
         findViewById<TextView>(R.id.management_label).text = tr(
@@ -985,6 +1023,7 @@ class MainActivity : AppCompatActivity() {
         const val PREF_LEGACY_INSTALLED_ONCE = "installed_once"
         const val PREF_MIGRATION_COMPLETED = "legacy_migration_completed"
         const val PREF_MIGRATION_DISMISSED = "legacy_migration_dismissed"
+        const val PREF_MIGRATION_DETAILS_SHOWN = "legacy_migration_details_shown"
         const val PREF_LANGUAGE = "language"
         const val PREF_BATTERY_EXEMPTION_PROMPTED = "battery_exemption_prompted"
         const val PAYLOAD_DIRECTORY = "payload"
