@@ -2,10 +2,13 @@
  * The merge engine (DATA_BACKUP_RESTORE_PLAN BR-8, wave 5 items 3–4).
  *
  * Applies ONE conflict choice to every conflict while merging a validated,
- * schema-upgraded backup snapshot into a COPY of the current database — the
- * live database is only ever read, through `vacuumIntoWithRetry` (the shared
- * consistent-copy core, the same one the backup create side uses). The copy
- * is what the next start swaps in; this module never touches a live file.
+ * schema-upgraded backup snapshot into a destination that is, by default, a
+ * COPY of the current database made through `vacuumIntoWithRetry` (the
+ * shared consistent-copy core, the same one the backup create side uses) —
+ * the copy is what the next start swaps in. The explicit live destination
+ * (`writeIntoLiveDatabase`, BR-13a) instead writes into the WORKING database
+ * through the engine's own connection — no caller passes it yet; it exists
+ * for the merge-without-a-restart path (the plan's follow-up section).
  *
  * The rules, per the plan's merge text:
  * - conflicts are per ROOT ENTITY, never half an entity: an entity is its
@@ -46,7 +49,20 @@
  * The write phase runs in ONE transaction with `PRAGMA defer_foreign_keys`:
  * arriving rows may reference entities inserted later in the same pass, and
  * a missed rewrite surfaces as a COMMIT failure — the merge refuses with
- * `merge_apply_failed` and its copy is removed, never half-installed.
+ * `merge_apply_failed`, never half-installed. The transaction opens with
+ * `BEGIN IMMEDIATE` BEFORE the classification reads, not only the writes:
+ * on the live destination a read that predates the write lock could be
+ * overtaken by another connection's write and classify against a state the
+ * write phase never sees; under the write lock the reads and the writes see
+ * one state (on a copy it changes nothing). A failed run rolls back — a
+ * failed copy is removed, and a failed live run leaves the working file and
+ * its rows exactly as they were.
+ *
+ * The finally's packed-copy rituals are the COPY's, never the live file's:
+ * `PRAGMA journal_mode = DELETE` would take the working database out of WAL,
+ * and the failure removal would delete it. The live connection carries the
+ * app connections' busy_timeout, so its `BEGIN IMMEDIATE` waits out a short
+ * writer the way every other connection does.
  *
  * Identities and skips: a re-id is generated for the kept-both root entity
  * and for every arriving family row whose id collides with a current row of
@@ -155,13 +171,13 @@ import {
 	type RootWork,
 } from "./merge-apply-statements.js";
 import { insertEntityFamily } from "./merge-apply-insert.js";
+import type { MergeApplyResult, MergeMediaAssetEntry, MergeMediaEntityEntry } from "./merge-apply-result.js";
 import {
 	missingFileItemsFromReferences,
 	planMergeFileItems,
 	type MergeConflictPolicy,
 	type MergeFileItemFacts,
 	type MergeFileCurrentIds,
-	type MergeFilePlanEntry,
 } from "./merge-file-plan.js";
 import { resolveArrivalDecisions } from "./merge-apply-skip-pass.js";
 import { collectArrivingOwnersIndex, countLostDependentRows, planDependentRows, restoreReplacedTraces, type ClassifiedRootWork } from "./merge-apply-dependents.js";
@@ -188,12 +204,12 @@ export type { MergeConflictPolicy } from "./merge-file-plan.js";
 export type AssetFileFact = "missing-live" | "identical" | "differs";
 
 export interface ApplyMergePoliciesInput {
-	/** The live SQLite database file path — only ever read (VACUUM INTO). */
+	/** The live SQLite database file path — read through VACUUM INTO for the
+	 *  copy destination; written through the engine's own connection when the
+	 *  live destination is selected. */
 	readonly currentDbPath: string;
 	/** The schema-upgraded backup snapshot copy, ATTACHed as the backup side. */
 	readonly backupDbCopyPath: string;
-	/** The merged copy to create (must not exist — VACUUM INTO refuses). */
-	readonly destinationPath: string;
 	readonly conflictPolicy: MergeConflictPolicy;
 	/** Whether the backup claims to carry the secret columns; when false a
 	 *  «take from backup» root update preserves the CURRENT secret values
@@ -219,74 +235,37 @@ export interface ApplyMergePoliciesInput {
 	readonly fileItemCurrentIds: MergeFileCurrentIds;
 }
 
-/** One arriving media-bearing entity the stager must move a folder for. */
-export interface MergeMediaEntityEntry {
-	readonly kind: "character" | "persona";
-	/** The entity's id in the BACKUP (the staged folder's identity). */
-	readonly backupId: string;
-	/** The id the entity carries after the merge (fresh when re-id'd). */
-	readonly appliedId: string;
-	readonly action: "insert" | "overwrite" | "reid";
-	/** The arriving display name, for the stager's directory-name derivation. */
-	readonly displayName: string;
-}
-
-/** One flat legacy asset the stager must place (`assets/{id}.{ext}`). */
-export interface MergeMediaAssetEntry {
-	readonly attachment?: true;
-	readonly fromAssetId: string;
-	/** Equal to `fromAssetId` for a plain copy; fresh when relocated. */
-	readonly toAssetId: string;
-}
-
-export interface MergeMediaPlan {
-	readonly entities: readonly MergeMediaEntityEntry[];
-	readonly assets: readonly MergeMediaAssetEntry[];
-	/** RV-9: the arriving file-only content — user themes and file-backed
-	 *  skills — under the ONE conflict choice (merge-file-plan.ts's planner;
-	 *  the file operations that place them are RV-10's). */
-	readonly fileItems: readonly MergeFilePlanEntry[];
-}
-
-export interface MergeApplyResult {
-	readonly mediaPlan: MergeMediaPlan;
+/** The copy destination (the default, every caller today): the engine makes
+ *  a fresh `VACUUM INTO` copy at `destinationPath`, merges into it, and
+ *  removes it again on a failure. */
+export interface ApplyMergePoliciesCopyInput extends ApplyMergePoliciesInput {
+	/** The merged copy to create (must not exist — VACUUM INTO refuses). */
 	readonly destinationPath: string;
-	/** How many entities each policy branch applied (diagnostics for the log). */
-	readonly applied: {
-		readonly inserted: number;
-		readonly overwritten: number;
-		readonly keptBoth: number;
-	};
-	/** Arriving entities skipped WHOLE (family included) because a family FK
-	 *  of theirs points into the family of an entity that does not arrive —
-	 *  counted per ROOT table (diagnostics for the log; see the module doc). */
-	readonly skippedEntities: Readonly<Record<string, number>>;
-	/** Arriving family rows skipped because their rewritten identity still
-	 *  collides with a current row (unresolvable keys, content-addressed
-	 *  chunks) — counted per table (diagnostics for the log). */
-	readonly skippedRows: Readonly<Record<string, number>>;
-	/** Arriving JSON documents that could not be parsed and were carried
-	 *  exactly as they came (BR-8b's no-silent-skip rule) — counted per
-	 *  `<table>.<column>`. */
-	readonly skippedJsonDocuments: Readonly<Record<string, number>>;
-	/** Identical dependent entities promoted to arrive because they hang on a
-	 *  parent arriving by replacement or fresh identity, and that actually
-	 *  arrived (skip-decided ones count under `skippedEntities`) — per ROOT
-	 *  table (RV-8; see the module doc). */
-	readonly promotedDependents: Readonly<Record<string, number>>;
-	/** Current-install trace rows written back after a traces-omitted
-	 *  replacement — the resolvable local associations preserved (RV-8) —
-	 *  per table. */
-	readonly restoredTraceRows: Readonly<Record<string, number>>;
-	/** Rows of OTHER entities that a «take from backup» replacement removed
-	 *  and that neither arrived again nor were written back — per table, the
-	 *  replacement's named cost (RV-8's no-silent-loss rule). */
-	readonly lostDependentRows: Readonly<Record<string, number>>;
-	/** File-only content references inside ARRIVING rows that name a file
-	 *  neither side carries — counted and named (RV-9), never a refusal
-	 *  (the owner's rule of 2026-12-12). Deduped per root+id, sorted. */
-	readonly missingFileItems: readonly { readonly root: string; readonly id: string }[];
+	/** The copy is the default; the literal on both variants keeps the union
+	 *  discriminable (a run is one or the other, never both). */
+	readonly writeIntoLiveDatabase?: false;
 }
+
+/** The live destination (BR-13a): the engine writes into the WORKING database
+ *  itself — no copy is made, the packed-copy rituals of the finally stay off
+ *  it, and a failure's ROLLBACK (not a removal) is the safety. The result's
+ *  `destinationPath` is this file. */
+export interface ApplyMergePoliciesLiveInput extends ApplyMergePoliciesInput {
+	readonly writeIntoLiveDatabase: true;
+}
+
+// The RESULT types (MergeMediaEntityEntry, MergeMediaAssetEntry,
+// MergeMediaPlan, MergeApplyResult) moved VERBATIM to merge-apply-result.ts
+// with BR-13a — the live destination's input work pushed this file over its
+// arch-gate cap, the same extraction remedy as every phase helper before.
+// Re-exported so every importer keeps its path (the MERGE_CONFLICT_POLICIES
+// precedent below).
+export type {
+	MergeApplyResult,
+	MergeMediaAssetEntry,
+	MergeMediaEntityEntry,
+	MergeMediaPlan,
+} from "./merge-apply-result.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -318,19 +297,36 @@ const CONTENT_ADDRESSED_TABLES: ReadonlySet<string> = new Set(["prompt_trace_chu
 // ─── The engine ──────────────────────────────────────────────────────────────
 
 /**
- * Merge the upgraded backup copy into a fresh copy of the current database
- * under the ONE conflict policy, and return the media plan the stager turns
- * into folder/file operations. Refuses with `merge_apply_failed` when any
- * write fails (a commit-time FK violation included) — the destination is
- * removed, nothing half-merged survives.
+ * Merge the upgraded backup copy into a fresh copy of the current database —
+ * or, with the live destination, into the working database itself — under
+ * the ONE conflict policy, and return the media plan the stager turns into
+ * folder/file operations. Refuses with `merge_apply_failed` when any write
+ * fails (a commit-time FK violation included) — a failed run's copy is
+ * removed and a failed live run rolls back to the file exactly as it was;
+ * nothing half-merged survives either way.
  */
-export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promise<MergeApplyResult> {
-	// The consistent copy: a single self-contained file of the live database.
-	await vacuumIntoWithRetry(input.currentDbPath, input.destinationPath);
-	const db = new Database(input.destinationPath);
+export async function applyMergePolicies(
+	input: ApplyMergePoliciesCopyInput | ApplyMergePoliciesLiveInput,
+): Promise<MergeApplyResult> {
+	// BR-13a: the live destination writes into the working database itself —
+	// no copy is made, and the finally's packed-copy rituals stay off it.
+	const liveDestination = input.writeIntoLiveDatabase === true;
+	const destinationPath = liveDestination ? input.currentDbPath : input.destinationPath;
+	if (!liveDestination) {
+		// The consistent copy: a single self-contained file of the live database.
+		await vacuumIntoWithRetry(input.currentDbPath, destinationPath);
+	}
+	const db = new Database(destinationPath);
 	let succeeded = false;
 	try {
 		db.exec("PRAGMA foreign_keys = ON");
+		if (liveDestination) {
+			// The app connections' own contention rule (db-connection.ts): bun
+			// defaults busy_timeout to 0 — the engine's BEGIN IMMEDIATE below
+			// must WAIT for a short writer the way every other connection does,
+			// instead of failing at once.
+			db.exec("PRAGMA busy_timeout = 5000");
+		}
 		db.exec(`ATTACH DATABASE '${input.backupDbCopyPath.replaceAll("'", "''")}' AS ${BACKUP_SCHEMA}`);
 		const facts = readSchemaFacts(db);
 		const byTable = new Map(facts.map((f) => [f.table, f]));
@@ -338,79 +334,85 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 		const sitesByTable = buildSiteIndex();
 		const jsonSitesByTable = buildJsonSiteIndex();
 
-		// ── Phase A (read-only): classify every root's backup entities. The
-		// traces family participates through the same sets — a backup taken
-		// without traces carries no trace rows, so nothing arrives. ALL THREE
-		// classifications are kept here: the dependent plan (A2) must see the
-		// identical entities before they are excluded, because some of them
-		// have to arrive after all.
-		const classifiedRoots: ClassifiedRootWork[] = [];
-		let versionPlans: ReturnType<typeof planCharacterVersions> = new Map();
-		for (const rule of ROOT_ENTITIES) {
-			if (rule.class !== "content" && rule.class !== "traces") continue;
-			if (rule.root === "assets") continue;
-			const rootFacts = byTable.get(rule.root);
-			if (rootFacts === undefined) continue;
-			const sets = collectRootEntitySets(db, rule, byTable, input.secretsIncluded);
-			const mediaConflicts = input.portraitFacts?.conflicts.get(rule.root);
-			const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
-			if (rule.root === "characters" && input.conflictPolicy === "keep-both" && input.portraitFacts !== undefined) {
-				versionPlans = planCharacterVersions(db, byTable, [...sets.backupIds].filter((key) => sets.currentIds.has(key) && isConflict(key)), input.portraitFacts.equalCharacterMedia);
-			}
-			const classified = [];
-			for (const encodedKey of sets.backupIds) {
-				const inCurrent = sets.currentIds.has(encodedKey);
-				const classification = !inCurrent ? ("new" as const) : isConflict(encodedKey) && !(rule.root === "characters" && versionPlans.has(encodedKey)) ? ("conflict" as const) : ("identical" as const);
-				classified.push({ classification, encodedKey });
-			}
-			classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
-		}
-
-		// ── Phase A2 (read-only, RV-8): the dependent plan — BEFORE identical
-		// rows are excluded. An identical entity hanging (through a family
-		// FOREIGN KEY) on a parent arriving by replacement («take from
-		// backup») or fresh identity («keep both») is promoted to arrive FOR
-		// THE APPLY ONLY, transitively; for «take from backup» the same
-		// simulation captures the rows the replacement will cascade-remove
-		// (the traces-omitted write-back's capture and the lost count).
-		const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests) : new Map<string, never>();
-		const swipeTraces = planSwipeTraces(db, new Map(input.tracesIncluded ? [...branchImports.values()].flatMap((plan) => plan.seeds
-			.filter((seed) => seed.table === "message_variants" && seed.target.startsWith("merge-swipe-")).map((seed) => [seed.source, seed.target] as const)) : []));
-		const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
-			...work,
-			classified: work.classified.flatMap((item) => {
-				const plan = branchImports.get(item.encodedKey);
-				return plan?.alreadyImported ? [] : [plan ? { ...item, ownedRowIds: plan.ownedRowIds } : item];
-			}),
-		});
-		const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
-		const roots: RootWork[] = classifiedRoots.map((work) => {
-			const wanted = new Set<string>(arrivalsFor(input.conflictPolicy));
-			const arrivals: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[] = [];
-			for (const item of work.classified) {
-				if (work.rule.root === "chats" && branchImports.get(item.encodedKey)?.alreadyImported) continue;
-				const trace = work.rule.root === "prompt_traces" ? swipeTraces.get(String(decodeKey(item.encodedKey)[0])) : undefined;
-				if (trace) {
-					if (!trace.present) arrivals.push({ classification: item.classification === "conflict" ? "conflict" : "new", encodedKey: item.encodedKey });
-					continue;
-				}
-				if (item.classification !== "identical" && wanted.has(item.classification)) {
-					arrivals.push({ classification: item.classification, encodedKey: item.encodedKey });
-				}
-			}
-			for (const encodedKey of dependentPlan.promotedByRoot.get(work.rule.root) ?? []) {
-				if (work.rule.root === "prompt_traces" && swipeTraces.has(String(decodeKey(encodedKey)[0]))) continue;
-				arrivals.push({ classification: "promoted", encodedKey });
-			}
-			return { rule: work.rule, keyColumns: work.keyColumns, arrivals };
-		});
-
-		// ── Phase B (writes): one transaction, deferred FKs — arriving rows
-		// may reference entities inserted later in the pass, and any missed
-		// rewrite surfaces as a commit failure instead of a silent dangling id.
-		db.exec("BEGIN");
+		// ── The ONE transaction, opened BEFORE the classification: on the live
+		// destination a read that predates the write lock could be overtaken
+		// by another connection's write — under `BEGIN IMMEDIATE` the
+		// classification classifies the exact state the write phase writes
+		// (on a copy it changes nothing).
+		db.exec("BEGIN IMMEDIATE");
 		try {
 			db.exec("PRAGMA defer_foreign_keys = ON");
+
+			// ── Phase A (read-only): classify every root's backup entities. The
+			// traces family participates through the same sets — a backup taken
+			// without traces carries no trace rows, so nothing arrives. ALL THREE
+			// classifications are kept here: the dependent plan (A2) must see the
+			// identical entities before they are excluded, because some of them
+			// have to arrive after all.
+			const classifiedRoots: ClassifiedRootWork[] = [];
+			let versionPlans: ReturnType<typeof planCharacterVersions> = new Map();
+			for (const rule of ROOT_ENTITIES) {
+				if (rule.class !== "content" && rule.class !== "traces") continue;
+				if (rule.root === "assets") continue;
+				const rootFacts = byTable.get(rule.root);
+				if (rootFacts === undefined) continue;
+				const sets = collectRootEntitySets(db, rule, byTable, input.secretsIncluded);
+				const mediaConflicts = input.portraitFacts?.conflicts.get(rule.root);
+				const isConflict = (key: string) => sets.flaggedIds.has(key) || mediaConflicts?.has(String(decodeKey(key)[0])) === true;
+				if (rule.root === "characters" && input.conflictPolicy === "keep-both" && input.portraitFacts !== undefined) {
+					versionPlans = planCharacterVersions(db, byTable, [...sets.backupIds].filter((key) => sets.currentIds.has(key) && isConflict(key)), input.portraitFacts.equalCharacterMedia);
+				}
+				const classified = [];
+				for (const encodedKey of sets.backupIds) {
+					const inCurrent = sets.currentIds.has(encodedKey);
+					const classification = !inCurrent ? ("new" as const) : isConflict(encodedKey) && !(rule.root === "characters" && versionPlans.has(encodedKey)) ? ("conflict" as const) : ("identical" as const);
+					classified.push({ classification, encodedKey });
+				}
+				classifiedRoots.push({ rule, keyColumns: [...sets.keyColumns], classified });
+			}
+
+			// ── Phase A2 (read-only, RV-8): the dependent plan — BEFORE identical
+			// rows are excluded. An identical entity hanging (through a family
+			// FOREIGN KEY) on a parent arriving by replacement («take from
+			// backup») or fresh identity («keep both») is promoted to arrive FOR
+			// THE APPLY ONLY, transitively; for «take from backup» the same
+			// simulation captures the rows the replacement will cascade-remove
+			// (the traces-omitted write-back's capture and the lost count).
+			const branchImports = input.conflictPolicy === "keep-both" ? planChatBranchImports(db, byTable, classifiedRoots, input.assetFileFacts, input.incomingAssetDigests) : new Map<string, never>();
+			const swipeTraces = planSwipeTraces(db, new Map(input.tracesIncluded ? [...branchImports.values()].flatMap((plan) => plan.seeds
+				.filter((seed) => seed.table === "message_variants" && seed.target.startsWith("merge-swipe-")).map((seed) => [seed.source, seed.target] as const)) : []));
+			const dependentRoots = classifiedRoots.map((work) => work.rule.root !== "chats" ? work : {
+				...work,
+				classified: work.classified.flatMap((item) => {
+					const plan = branchImports.get(item.encodedKey);
+					return plan?.alreadyImported ? [] : [plan ? { ...item, ownedRowIds: plan.ownedRowIds } : item];
+				}),
+			});
+			const dependentPlan = planDependentRows({ db, byTable, policy: input.conflictPolicy, classifiedRoots: dependentRoots });
+			const roots: RootWork[] = classifiedRoots.map((work) => {
+				const wanted = new Set<string>(arrivalsFor(input.conflictPolicy));
+				const arrivals: { readonly classification: "new" | "conflict" | "promoted"; readonly encodedKey: string }[] = [];
+				for (const item of work.classified) {
+					if (work.rule.root === "chats" && branchImports.get(item.encodedKey)?.alreadyImported) continue;
+					const trace = work.rule.root === "prompt_traces" ? swipeTraces.get(String(decodeKey(item.encodedKey)[0])) : undefined;
+					if (trace) {
+						if (!trace.present) arrivals.push({ classification: item.classification === "conflict" ? "conflict" : "new", encodedKey: item.encodedKey });
+						continue;
+					}
+					if (item.classification !== "identical" && wanted.has(item.classification)) {
+						arrivals.push({ classification: item.classification, encodedKey: item.encodedKey });
+					}
+				}
+				for (const encodedKey of dependentPlan.promotedByRoot.get(work.rule.root) ?? []) {
+					if (work.rule.root === "prompt_traces" && swipeTraces.has(String(decodeKey(encodedKey)[0]))) continue;
+					arrivals.push({ classification: "promoted", encodedKey });
+				}
+				return { rule: work.rule, keyColumns: work.keyColumns, arrivals };
+			});
+
+			// ── Phase B (writes): deferred FKs — arriving rows may reference
+			// entities inserted later in the pass, and any missed rewrite
+			// surfaces as a commit failure instead of a silent dangling id.
 			db.exec(
 				`CREATE TEMP TABLE ${q(ID_MAP_TABLE)} (target_table TEXT NOT NULL, old_id TEXT NOT NULL, new_id TEXT NOT NULL, PRIMARY KEY (target_table, old_id))`,
 			);
@@ -710,7 +712,7 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			succeeded = true;
 			return {
 				mediaPlan: { entities: mediaEntities, assets: mediaAssets, fileItems: filePlan.entries },
-				destinationPath: input.destinationPath,
+				destinationPath,
 				applied,
 				skippedEntities,
 				skippedRows,
@@ -738,21 +740,26 @@ export async function applyMergePolicies(input: ApplyMergePoliciesInput): Promis
 			console.warn(`[backup] merge engine: detaching the backup copy failed (${error instanceof Error ? error.message : String(error)})`);
 		}
 		// The packed snapshot's own rule: a self-contained single file, no
-		// `-wal`/`-shm` sidecar any consumer could ever look for.
-		try {
-			db.exec("PRAGMA journal_mode = DELETE");
-		} catch (error) {
-			console.warn(`[backup] merge engine: the merged copy could not be switched to the portable journal mode (${error instanceof Error ? error.message : String(error)})`);
+		// `-wal`/`-shm` sidecar any consumer could ever look for. The COPY's
+		// ritual only — never on the live file (it would take the working
+		// database out of WAL).
+		if (!liveDestination) {
+			try {
+				db.exec("PRAGMA journal_mode = DELETE");
+			} catch (error) {
+				console.warn(`[backup] merge engine: the merged copy could not be switched to the portable journal mode (${error instanceof Error ? error.message : String(error)})`);
+			}
 		}
 		db.close();
-		if (!succeeded) {
-			// The failure path removes its copy — through the same measured
-			// Windows handle-release window the analysis module covers; a
-			// surviving `.tmp-` file is left for the staging sweep.
+		// The failure path removes ITS COPY — through the same measured
+		// Windows handle-release window the analysis module covers; a
+		// surviving `.tmp-` file is left for the staging sweep. The live file
+		// is never removed: the ROLLBACK above already restored it exactly.
+		if (!succeeded && !liveDestination) {
 			try {
-				await renameWithRetry(input.destinationPath, input.destinationPath, () => rm(input.destinationPath, { force: true }), 500);
+				await renameWithRetry(destinationPath, destinationPath, () => rm(destinationPath, { force: true }), 500);
 			} catch (error) {
-				console.warn(`[backup] merge engine: the failed merged copy could not be removed and is left for the staging sweep — ${input.destinationPath} (${error instanceof Error ? error.message : String(error)})`);
+				console.warn(`[backup] merge engine: the failed merged copy could not be removed and is left for the staging sweep — ${destinationPath} (${error instanceof Error ? error.message : String(error)})`);
 			}
 		}
 	}
