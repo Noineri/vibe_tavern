@@ -5,8 +5,10 @@
  * destination, backup-merge-apply.ts's `writeIntoLiveDatabase`), the files
  * right after (the start-up hook's own move-aside-then-in appliers, reached
  * without a marker through server/live-merge-ops.ts), the outcome recorded
- * at once. No marker, no exit — the owner's words in the plan repository:
- * «а слияние без перезапуска должно быть, особенно с синхронизацией чатов».
+ * at once. No marker, no exit — the owner's decision quoted in
+ * DATA_BACKUP_RESTORE_PLAN.md (vibe_tavern_plan), item 17 and the section
+ * "Follow-up: Merge without a restart": a merge must apply without a
+ * restart, especially with chat synchronization at stake.
  *
  * The order (each step's guard named):
  *

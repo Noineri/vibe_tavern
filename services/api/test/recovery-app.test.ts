@@ -1241,10 +1241,10 @@ describe("the recovery app's progress route (OF-13)", () => {
 			phase: "validating",
 			elapsedMs: expect.any(Number),
 			steps: [
-				{ step: "extract", state: "done", repeated: false, share: null },
-				{ step: "checks", state: "done", repeated: false, share: null },
-				{ step: "database", state: "running", repeated: false, share: null },
-				{ step: "marker", state: "waiting", repeated: false, share: null },
+				{ step: "extract", state: "done", share: null },
+				{ step: "checks", state: "done", share: null },
+				{ step: "database", state: "running", share: null },
+				{ step: "marker", state: "waiting", share: null },
 			],
 		});
 

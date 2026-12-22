@@ -375,23 +375,25 @@ describe("the live merge apply (BR-13c)", () => {
 		// The packing seam observes the run from the restore-point write's real
 		// boundary: at that moment the working database holds no arriving rows
 		// (the engine has not written) and the hold is already `applying`.
-		let rowsAtPacking: number | null = null;
-		let holdAtPacking: string | null = null;
+		// The observations ride a holder object: a closure-assigned `let` is
+		// control-flow-narrowed to its initializer at the read, and the
+		// assertion would compare against the never-assigned `null` type.
+		const observed: { rowsAtPacking: number | null; holdAtPacking: string | null } = { rowsAtPacking: null, holdAtPacking: null };
 		const observingWriteArchive = async (archive: ReadableStream<Uint8Array>, destination: string): Promise<void> => {
 			const raw = new Database(target.dbPath, { readonly: true });
 			try {
-				rowsAtPacking = (raw.query("SELECT COUNT(*) AS n FROM characters WHERE name = ?").get(NEW_CHAR_NAME) as { n: number }).n;
+				observed.rowsAtPacking = (raw.query("SELECT COUNT(*) AS n FROM characters WHERE name = ?").get(NEW_CHAR_NAME) as { n: number }).n;
 			} finally {
 				raw.close();
 			}
-			holdAtPacking = getRestoreHold();
+			observed.holdAtPacking = getRestoreHold();
 			await writeArchiveToFile(archive, destination);
 		};
 
 		await runLiveMerge(target, "keep-both", { writeArchive: observingWriteArchive });
 
-		expect(rowsAtPacking).toBe(0);
-		expect(holdAtPacking).toBe("applying");
+		expect(observed.rowsAtPacking).toBe(0);
+		expect(observed.holdAtPacking).toBe("applying");
 	}, SLOW_TEST_TIMEOUT_MS);
 
 	it("a failing file operation is on the outcome by name, with the database already merged", async () => {
@@ -486,9 +488,11 @@ describe("the live merge apply (BR-13c)", () => {
 		// read: the refusal must fire under `applying`, before the restore
 		// point, before the write.
 		let probes = 0;
-		let holdAtBusyRead: string | null = null;
+		// The holder object defeats the closure-narrowing a plain `let` would
+		// suffer (the read would be narrowed to the initializer's `null`).
+		const observed: { holdAtBusyRead: string | null } = { holdAtBusyRead: null };
 		const lateBusy = (): boolean => {
-			holdAtBusyRead = getRestoreHold();
+			observed.holdAtBusyRead = getRestoreHold();
 			return probes >= 1;
 		};
 		const statFree: StatFreeBytes = async () => {
@@ -508,7 +512,7 @@ describe("the live merge apply (BR-13c)", () => {
 		expect(error.details?.reason).toBe("merge_while_busy");
 		// The refusal fired under `applying` (the 503 window had opened) — and
 		// the hold is released afterwards.
-		expect(holdAtBusyRead).toBe("applying");
+		expect(observed.holdAtBusyRead).toBe("applying");
 		expect(getRestoreHold()).toBe("idle");
 		// Nothing merged, nothing written: no restore point, no outcome, no
 		// marker, the validation's probes ran (the run reached the gate).

@@ -19,7 +19,7 @@
  * afterAll (R9).
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile, readFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -416,32 +416,42 @@ describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 		expect(caught.details?.reason).toBe("unknown_upload");
 	});
 
-	it("stages a zero-conflict merge with the interface's keep-current body (RV-0)", async () => {
+	it("applies a zero-conflict merge with the interface's keep-current body (RV-0)", async () => {
 		// The closing review's finding F, at the real boundary: the ordinary
 		// interface path — a merge whose preview has NO conflicts — used to be
 		// refused with `missing_conflict_policy` before staging, because the
 		// block omitted the field and the adapter demanded it. Since RV-0 the
 		// block ALWAYS sends its keep-current default for a merge (a
 		// conflict-free merge has nothing to resolve, so the choice cannot
-		// matter); the REAL adapter must stage that exact body. This fixture IS
+		// matter); the REAL adapter must apply that exact body. This fixture IS
 		// a zero-conflict merge: the archive was created from THIS install, so
-		// the analysis finds only identical rows.
+		// the analysis finds only identical rows. BR-13c: the merge applies
+		// live — no restart (`restartRequired: false`), no marker, and the
+		// outcome is recorded for the status read.
 		const created = await adapter.createBackup({ secretsIncluded: false, tracesIncluded: false });
 		await extractDownload(created.archive, "merge-zero-conflict");
 		const archiveBytes = new Uint8Array(await readFile(join(dataRoot, "artifacts", "merge-zero-conflict.zip")));
 		const uploadId = await stageBytesThroughAdapter(archiveBytes);
 
-		const staged = await adapter.restoreBackup({ uploadId, mode: "merge", conflictPolicy: "keep-current" });
-		expect(staged.restartRequired).toBe(true);
-		expect(staged.mode).toBe("merge");
+		const answer = await adapter.restoreBackup({ uploadId, mode: "merge", conflictPolicy: "keep-current" });
+		expect(answer.restartRequired).toBe(false);
+		expect(answer.mode).toBe("merge");
 		// The choice rides through unchanged — keep-current over an
-		// all-identical analysis changes nothing, and the staging says so.
-		if (!("conflictPolicy" in staged)) throw new Error("the merge staging answered without its conflict policy");
-		expect(staged.conflictPolicy).toBe("keep-current");
-		// The merge staging wrote the same marker contract a replace does.
-		const marker = JSON.parse(await Bun.file(pendingRestoreMarkerPath(dataDir)).text()) as PendingRestoreMarker;
-		expect(marker.mode).toBe("merge");
-		expect(marker.conflictPolicy).toBe("keep-current");
+		// all-identical analysis changes nothing, and the answer says so.
+		if (!("conflictPolicy" in answer)) throw new Error("the merge answer came back without its conflict policy");
+		expect(answer.conflictPolicy).toBe("keep-current");
+		// The live merge wrote no marker: the next start is an ordinary one.
+		expect(await Bun.file(pendingRestoreMarkerPath(dataDir)).exists()).toBe(false);
+		// The outcome is recorded, in the status route's shape: applied, the
+		// merge mode, the echoed choice in the accounting.
+		const outcome = await adapter.readRestoreStatus();
+		expect(outcome?.status).toBe("applied");
+		expect(outcome?.mode).toBe("merge");
+		expect(outcome?.mergeAccounting?.conflictPolicy).toBe("keep-current");
+		// The fixture's data dir is shared across this describe's tests: the
+		// record goes so the outcome test below reads its own "null before
+		// any swap" state, exactly as it did when a merge wrote no record.
+		await rm(pendingRestoreResultPath(dataDir), { force: true });
 	});
 
 	it("stages a validated upload for the restart swap and answers restartRequired", async () => {
@@ -514,8 +524,11 @@ describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 	});
 
 	it("reads the last swap's outcome: null before any swap, verbatim once recorded, null when unreadable", async () => {
-		// Staging alone never writes a result file — only the start-up swap
-		// does (this fixture has staged, but no swap has ever run).
+		// Nothing has recorded an outcome in this fixture: a REPLACE's staging
+		// alone never writes a result file — only the start-up swap does —
+		// and the live merge's own record was removed by the merge test above
+		// (BR-13c: a merge records its outcome itself, without any swap at a
+		// next start).
 		expect(await adapter.readRestoreStatus()).toBeNull();
 
 		// A recorded applied outcome reads back verbatim.

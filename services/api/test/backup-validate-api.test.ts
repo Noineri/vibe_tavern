@@ -279,10 +279,10 @@ describe("POST /api/backup/upload/validate — the preparation's progress facts 
 			phase: "validating",
 			elapsedMs: expect.any(Number),
 			steps: [
-				{ step: "extract", state: "running", repeated: false, share: null },
-				{ step: "checks", state: "waiting", repeated: false, share: null },
-				{ step: "database", state: "waiting", repeated: false, share: null },
-				{ step: "merge-analysis", state: "waiting", repeated: false, share: null },
+				{ step: "extract", state: "running", share: null },
+				{ step: "checks", state: "waiting", share: null },
+				{ step: "database", state: "waiting", share: null },
+				{ step: "merge-analysis", state: "waiting", share: null },
 			],
 		});
 
