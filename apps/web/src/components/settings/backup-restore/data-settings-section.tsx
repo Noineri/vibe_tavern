@@ -25,11 +25,12 @@
  * placeholder's own; a network error and a plain 503 keep waiting. Any
  * reload happens ONCE — after it the navigation owns the page.
  *
- * A MERGE is the other flow since BR-13 (the owner's decision: «так это же
- * просто решается, блокируем интерфейс, пока слияние без перезапуска идет и
- * все»): it applies while the server stays up, so nothing stages and
- * nothing exits — the block's `applied` answer marks the return and
- * reloads the page onto the recorded outcome, once. The interface is
+ * A MERGE is the other flow since BR-13 (the owner's decision of 2026-12-16:
+ * block the interface while the merge runs without a restart — and that is
+ * all; her words verbatim in the plan repository,
+ * DATA_BACKUP_RESTORE_PLAN.md:219): it applies while the server stays up, so
+ * nothing stages and nothing exits — the block's `applied` answer marks the
+ * return and reloads the page onto the recorded outcome, once. The interface is
  * blocked by the server's own write refusals (the hold's named `503`) and
  * by the leave guard while the section's own confirm runs — no overlay of
  * our own. And because a confirming page can die (a phone locks, the
