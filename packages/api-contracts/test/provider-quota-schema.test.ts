@@ -452,6 +452,13 @@ describe("OpenRouter key fallback and chat quota schemas", () => {
     for (const cachedTokens of [-1, 0.5]) {
       expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent, lastResult: { outcome: "hit", costUsd: "0", cachedTokens } } }).success).toBe(false);
     }
+    // `requestId: null` is an empty branch — the intent stays valid (ORR-106); a missing
+    // `requestId` is refused, it is not read as the empty branch.
+    const emptyBranch = { ...intent, requestId: null };
+    const emptyWarm = { status: "ready", intent: emptyBranch, lastResult: { outcome: "hit", costUsd: "0", cachedTokens: 0 } } as const;
+    expect(chatOpenRouterQuotaRecordSchema.parse({ ...valid, manualWarm: emptyWarm }).manualWarm).toEqual(emptyWarm);
+    const { requestId: _dropped, ...withoutRequestId } = intent;
+    expect(chatOpenRouterQuotaRecordSchema.safeParse({ ...valid, manualWarm: { status: "ready", intent: withoutRequestId } }).success).toBe(false);
     // The manual warm's outcome list: the provider's own error joins it, and its failure answer is an
     // optional field that only that outcome carries; every other result parses without the field.
     // `cancelled` is a request that was dispatched and then ended by the user; a request ended before

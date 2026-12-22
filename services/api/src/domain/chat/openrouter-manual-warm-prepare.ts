@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { COAUTHOR_TRANSPORT, GENERATION_MODE, isRecord, normalizeProviderType } from "@vibe-tavern/domain";
-import type { AssemblePromptResponse, ChatId, MessageId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
+import { COAUTHOR_TRANSPORT, effectiveContextBudget, GENERATION_MODE, isRecord, normalizeProviderType } from "@vibe-tavern/domain";
+import type { AssemblePromptResponse, ChatId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import { generateText } from "ai";
 import type { ToolSet } from "ai";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
@@ -15,24 +15,38 @@ import { resolveEffectivePrefill } from "./continue-fallback.js";
 import { regenerationPromptOptions, type RegenerationPromptOptions } from "./live-chat-regeneration-prompt.js";
 import { withTokenContext } from "./live-chat-token-context.js";
 
-/** Prepare a text-only swipe with the real provider serializer, never a network transport. */
+/** The branch's last message, read at the fresh scope: an assistant reply warms the swipe of
+ * that message, any other branch state — or no message at all — warms the ordinary reply's
+ * prompt. The request follows the branch at dispatch, never the intent. Both fields are the
+ * store row's plain strings (the store leaves brands to the API boundary); only the id rides
+ * further, and `regenerationPromptOptions` brands it at the assembly edge. */
+export type ManualWarmAnchor = { id: string; role: string } | null;
+/** The assemblePromptPreview options the ordinary reply passes (`live-chat-reply-prompt.ts`),
+ * without the pending trace: no exclusion, the same budget numbers `regenerationPromptOptions`
+ * derives. */
+export type ManualWarmReplyPromptOptions = { model: string; contextBudget: number | null; responseReserve: number };
+
+/** Prepare the warm request with the real provider serializer, never a network transport. The
+ * prompt follows the branch's last message: an assistant reply keeps today's swipe prompt byte
+ * for byte; otherwise the ordinary reply's prompt. The request stays text-only until ORR-107 —
+ * the refusals below and `reusableWarmText` reject everything else. */
 export async function prepareOpenRouterManualWarm(input: {
   chatId: ChatId;
-  messageId: MessageId;
+  message: ManualWarmAnchor;
   profile: StoredProviderProfileRecord & { keyRevision?: string | null };
   wire: OpenRouterPinWire;
   endpoint: OpenRouterEndpoint;
-  chatRuntime: { assemblePromptPreview(chatId: ChatId, options: RegenerationPromptOptions & { readOnly: true }):
+  chatRuntime: { assemblePromptPreview(chatId: ChatId, options: (RegenerationPromptOptions | ManualWarmReplyPromptOptions) & { readOnly: true }):
     Promise<AssemblePromptResponse & { tools?: ToolSet; coauthorModuleId?: string }> };
 }): Promise<OpenRouterPreparedReplay | undefined> {
-  const { chatId, messageId, profile, wire, endpoint, chatRuntime } = input;
+  const { chatId, message, profile, wire, endpoint, chatRuntime } = input;
   const model = profile.defaultModel;
   if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
     || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat) return undefined;
   const provider = { profile, model };
-  const prompt = await withTokenContext(provider, () => chatRuntime.assemblePromptPreview(chatId, {
-    ...regenerationPromptOptions({ chatId, messageId, profile, model }, provider), readOnly: true,
-  }));
+  const prompt = await withTokenContext(provider, () => chatRuntime.assemblePromptPreview(chatId, message?.role === "assistant"
+    ? { ...regenerationPromptOptions({ chatId, messageId: message.id, profile, model }, provider), readOnly: true }
+    : { model, contextBudget: effectiveContextBudget(profile.contextBudget, profile.tokenPadding), responseReserve: profile.maxTokens, readOnly: true }));
   const prefill = resolveEffectivePrefill(profile, prompt.prefill ?? undefined);
   const messages = toSdkMessages(prompt);
   // A compatible text prefill no longer refuses the warm (owner ruling 2026-12-18):
@@ -43,8 +57,18 @@ export async function prepareOpenRouterManualWarm(input: {
   // possible: `reusableWarmText` below stays the arbiter of what may be sent, so
   // anything the serialized request carries that it refuses leaves the warm unsent.
   if (prompt.tools && Object.keys(prompt.tools).length > 0 || prompt.coauthorModuleId
-    || messages.some((message) => message.attachments?.length || message.role === "tool"
-      || message.role === "assistant" && message.toolCalls?.length)) return undefined;
+    || messages.some((item) => item.attachments?.length || item.role === "tool"
+      || item.role === "assistant" && item.toolCalls?.length)) return undefined;
+  // A chat request needs a conversation message after the system one. When the assembled
+  // conversation carries no user or assistant message — an empty branch; a greeting-only chat,
+  // whose swipe's prompt is the system message alone — one user message with the text "."
+  // follows the assembled prompt, before the prefill. It stands after everything the cache
+  // holds, so it changes no prefix. This condition is the supervisor's reading of the owner's
+  // line of 2026-12-23 (a warm must be possible even when no message was ever sent), offered
+  // to her veto.
+  if (!messages.some((item) => item.role === "user" || item.role === "assistant")) {
+    messages.push({ role: "user", content: "." });
+  }
   const { conversationMessages } = await prepareSdkMessages(messages, { prefill, providerType: normalizeProviderType(profile.providerPreset) });
   let body: string | undefined;
   const capture: typeof fetch = Object.assign(async (_url: string | URL | Request, init?: RequestInit) => {

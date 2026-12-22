@@ -282,10 +282,10 @@ test.each([
   if (!endpoint || !refresh.snapshot) throw new Error("Missing endpoint");
   const now = Date.now();
   const route = { refresh, pricesFreshSince: Date.parse(refresh.snapshot.lastSuccessAt) };
-  const manual = await prepareManualDispatch({ chatId, branchId: chat.activeBranchId, messageId: answer.messageId, profile,
+  const manual = await prepareManualDispatch({ chatId, branchId: chat.activeBranchId, message: { id: answer.messageId, role: "assistant" }, profile,
     chatRuntime: runtime.chatRuntime, route, now, revalidate: async () => ({ now }) });
   if (!manual) throw new Error("Expected manual admission");
-  const unmarked = await prepareOpenRouterManualWarm({ chatId, messageId: answer.messageId, wire: manual.decision.wire, endpoint,
+  const unmarked = await prepareOpenRouterManualWarm({ chatId, message: { id: answer.messageId, role: "assistant" }, wire: manual.decision.wire, endpoint,
     profile: { ...profile, openRouterModelPreferences: { [model]: { routeTag: tag, cache: { enabled: false, ttl } } } }, chatRuntime: runtime.chatRuntime });
   if (!unmarked) throw new Error("Expected unmarked preparation");
   let foreground: Record<string, unknown> | undefined;

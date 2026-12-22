@@ -1,13 +1,15 @@
-import { resolveProviderAuthorization, type ChatId, type MessageId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
-import { prepareOpenRouterManualWarm } from "./openrouter-manual-warm-prepare.js";
+import { resolveProviderAuthorization, type ChatId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { prepareOpenRouterManualWarm, type ManualWarmAnchor } from "./openrouter-manual-warm-prepare.js";
 import { decideOpenRouterManual, resolvePaidWarmRoute, type OpenRouterReplayAdmissionInput } from "./openrouter-replay-admission.js";
 import { classifyManualReplay } from "./openrouter-warm-replay-schedule.js";
 
-/** Prepare offline, then revalidate the authority immediately before admission. */
+/** Prepare offline, then revalidate the authority immediately before admission. The request
+ * follows the branch at dispatch: the anchor is read from the fresh scope, never from the intent. */
 export async function prepareManualDispatch(input: {
   chatId: ChatId;
   branchId: string;
-  messageId: MessageId;
+  /** The branch's last message at the fresh scope, or null on an empty branch. */
+  message: ManualWarmAnchor;
   profile: StoredProviderProfileWithAuthorization;
   chatRuntime: Parameters<typeof prepareOpenRouterManualWarm>[0]["chatRuntime"];
   route: OpenRouterReplayAdmissionInput["route"];
@@ -23,7 +25,7 @@ export async function prepareManualDispatch(input: {
     authKind: resolveProviderAuthorization(profile.authorization).authKind };
   const pin = resolvePaidWarmRoute({ ...route, now: input.now, model, tag: preference.routeTag, connection });
   if (!pin) return undefined;
-  const candidate = await prepareOpenRouterManualWarm({ chatId, messageId: input.messageId, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime });
+  const candidate = await prepareOpenRouterManualWarm({ chatId, message: input.message, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime });
   if (!candidate) return undefined;
   const final = await input.revalidate();
   if (!final) return undefined;

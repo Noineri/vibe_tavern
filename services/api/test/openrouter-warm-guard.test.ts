@@ -294,7 +294,7 @@ test("manual dispatch prepares offline and revalidates only the authority", asyn
   if (!profile) throw new Error("Missing fixture profile");
   await runtime.chatRuntime.prepareLiveTurn(chatId, "Unicode: café", ctx.binding.model);
   const reply = await runtime.chatRuntime.appendAssistantReply(chatId, "excluded", 1);
-  const base = { chatId, branchId: chat.activeBranchId, messageId: reply.messageId, profile, chatRuntime: runtime.chatRuntime,
+  const base = { chatId, branchId: chat.activeBranchId, message: { id: reply.messageId, role: "assistant" }, profile, chatRuntime: runtime.chatRuntime,
     route: ctx.route, now, revalidate: async () => ({ now }) };
   const approved = await prepareManualDispatch(base);
   expect(approved).toBeDefined();

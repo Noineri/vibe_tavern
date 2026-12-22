@@ -1933,31 +1933,14 @@ test("B1.11 a completion-mode profile and a non-roleplay chat each offer no acti
 });
 
 // B1.12 rewritten into the map it describes (research row B1.12; owner ruling
-// 2026-12-18), with the prefill and the attachment on the sides they are on now:
-// caught before the click — empty branch, pending user turn, deleted tail,
-// completion mode, attachment on the branch; a deliberate warm, refused nowhere —
-// greeting-only, plain tail, reasoning tail, tool history, text prefill; only after
+// 2026-12-23 on the follow-up: the warm is available wherever an ordinary generation can be
+// sent from the chat, so a branch that carries no reply behind the action warms the ordinary
+// reply's prompt): caught before the click — completion mode, attachment on the branch
+// (ORR-107); a deliberate warm, refused nowhere — empty branch, pending user turn, deleted
+// tail, greeting-only, plain tail, reasoning tail, tool history, text prefill; only after
 // the click — a hypothetical future unknown SDK field (unit-proven by the B1.10
 // pin above). Nothing is ever stripped to make a warm possible.
 const withheldCases: { name: string; arrange: (h: Harness) => Promise<void> }[] = [
-  { name: "empty branch", arrange: async () => undefined },
-  {
-    name: "pending user turn",
-    arrange: async (h) => {
-      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
-      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
-      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "New question" });
-    },
-  },
-  {
-    name: "deleted tail",
-    arrange: async (h) => {
-      const user = await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
-      const tail = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
-      await h.stores.messages.deleteMessage(tail.id);
-      await h.stores.messages.deleteMessage(user.id);
-    },
-  },
   {
     name: "completion mode",
     arrange: async (h) => {
@@ -1991,19 +1974,28 @@ test.each(withheldCases)("B1.12 withheld before the click: $name", async ({ arra
 });
 
 const deliberateCases: { name: string; arrange: (h: Harness) => Promise<void> }[] = [
+  { name: "empty branch", arrange: async () => undefined },
+  { name: "pending user turn", arrange: async (h) => {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "New question" });
+  } },
   {
-    name: "greeting only",
+    name: "deleted tail",
     arrange: async (h) => {
-      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "assistant", content: "Hello!", variants: ["Hello!"] });
+      const user = await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+      const tail = await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+      await h.stores.messages.deleteMessage(tail.id);
+      await h.stores.messages.deleteMessage(user.id);
     },
   },
-  {
-    name: "plain tail",
-    arrange: async (h) => {
-      await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
-      await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
-    },
-  },
+  { name: "greeting only", arrange: async (h) => {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "assistant", content: "Hello!", variants: ["Hello!"] });
+  } },
+  { name: "plain tail", arrange: async (h) => {
+    await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "Question" });
+    await h.stores.messages.addMessage({ chatId, branchId, role: "assistant", authorType: "character", content: "Answer" });
+  } },
   {
     name: "reasoning tail",
     arrange: async (h) => {
@@ -2050,6 +2042,11 @@ test.each(deliberateCases)("B1.12 a deliberate warm: $name", async ({ name, arra
     expect(h.warms[0]!.bytes).not.toContain("TOOL_INPUT_MARKER");
     expect(h.warms[0]!.bytes).not.toContain("TOOL_OUTPUT_MARKER");
     if (name === "greeting only") expect(h.warms[0]!.bytes).not.toContain("Hello!");
+    // The states with no reply behind the action: the empty branch, the deleted tail and the
+    // greeting-only swipe send the assembled prompt plus the "." user message; a message
+    // awaiting its answer rides the reply's prompt with that message in it.
+    if (name === "empty branch" || name === "deleted tail" || name === "greeting only") expect(h.warms[0]!.bytes).toContain('"."');
+    if (name === "pending user turn") expect(h.warms[0]!.bytes).toContain("New question");
     if (name === "text prefill") expect(h.warms[0]!.bytes).toContain(" Prefilled continuation");
   } finally { h.service.dispose(); }
 });

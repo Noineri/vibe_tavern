@@ -431,3 +431,31 @@ test("an earlier-message edit while the preparation is parked ends the request n
   expect(dispatches).toBe(0);
   actions.dispose();
 });
+
+// ORR-106 — no assistant-reply condition (owner ruling 2026-12-23): an empty branch stands in
+// the scope with a null requestId, and the binding's JSON cannot collide `undefined` with a
+// message — a message landing on (or leaving) the branch moves the binding and re-mints.
+test("an empty branch stands in the scope with a null requestId and a landing message re-mints", async () => {
+  const h = await setup();
+  const tail = await h.stores.messages.getLastMessage(h.branchId);
+  if (!tail) throw new Error("Expected the fixture tail");
+  h.deps.lastMessage = async () => null;
+  const actions = new OpenRouterManualActions(h.deps);
+  const empty = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!empty) throw new Error("Expected an action for the empty branch");
+  expect(empty.intent.requestId).toBeNull();
+  // The empty branch's offer is stable while the branch stays empty.
+  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent).toEqual(empty.intent);
+  h.deps.lastMessage = (id) => h.stores.messages.getLastMessage(id);
+  const reminted = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!reminted) throw new Error("Expected the re-minted action");
+  expect(reminted.intent.actionId).not.toBe(empty.intent.actionId);
+  expect(reminted.intent.requestId).toBe(tail.id);
+  // And back: the branch emptied again moves the binding once more.
+  h.deps.lastMessage = async () => null;
+  const emptied = await actions.getManualReplay(h.chatId, h.branchId);
+  if (!emptied) throw new Error("Expected the emptied-branch action");
+  expect(emptied.intent.actionId).not.toBe(reminted.intent.actionId);
+  expect(emptied.intent.requestId).toBeNull();
+  actions.dispose();
+});

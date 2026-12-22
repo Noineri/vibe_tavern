@@ -331,7 +331,8 @@ export type ChatOpenRouterQuotaQuery = z.infer<typeof chatOpenRouterQuotaQuerySc
 
 export const chatOpenRouterManualWarmIntentSchema = z.object({
   actionId: z.string().uuid(),
-  requestId: z.string().min(1),
+  /** `null` is an empty branch — no message to name; otherwise the id of the branch's last message at the offer. */
+  requestId: z.string().min(1).nullable(),
   branchId: z.string().min(1),
   profileId: z.string().min(1),
   model: z.string().min(1),

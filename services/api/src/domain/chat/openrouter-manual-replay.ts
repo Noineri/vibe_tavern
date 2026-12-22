@@ -3,10 +3,12 @@ import type { OpenRouterRequest } from "@vibe-tavern/db";
 import type { OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
 
 /** The manual warm intent as the HTTP contract and the runtime manual actions carry it
- * (`chatOpenRouterManualWarmIntentSchema`). `requestId` identifies the target assistant message. */
+ * (`chatOpenRouterManualWarmIntentSchema`). `requestId` no longer targets a message to replay:
+ * it names the state the action was offered for — `null` is an empty branch, otherwise the id
+ * of the branch's last message at the offer — and `sameIntent` still compares it. */
 export interface ManualReplayIntent {
   actionId: string;
-  requestId: string;
+  requestId: string | null;
   branchId: string;
   profileId: string;
   model: string;

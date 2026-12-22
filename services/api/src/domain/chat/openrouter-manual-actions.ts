@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { brandId, GENERATION_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type MessageId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { brandId, GENERATION_MODE, PROVIDER_AUTH_KIND, resolveProviderAuthorization, type ChatId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import type { ChatOpenRouterManualWarmOutcome, ChatOpenRouterManualWarmProviderError } from "@vibe-tavern/api-contracts";
 import type { OpenRouterRequest, StoreContainer } from "@vibe-tavern/db";
 import type { OpenRouterObservation, OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
@@ -74,7 +74,7 @@ export function branchHistoryStamp(messages: ReadonlyArray<Pick<Message, "id" | 
   return createHash("sha256").update(JSON.stringify(messages.map(({ id, position, updatedAt }) => [id, position, updatedAt]))).digest("hex");
 }
 
-/** Process-local, single-use actions bound to the current assistant turn and prompt authority. */
+/** Process-local, single-use actions bound to the branch's current state and prompt authority. */
 export class OpenRouterManualActions {
   private readonly entries = new Map<string, Entry>();
   private readonly pending = new Map<string, AbortController>();
@@ -113,10 +113,15 @@ export class OpenRouterManualActions {
     const model = profile?.defaultModel;
     const route = model && profile?.openRouterModelPreferences?.[model]?.routeTag;
     const revision = profile && "keyRevision" in profile ? profile.keyRevision : undefined;
-    if (attachments || !current || !profile || !authority || !message || message.role !== "assistant" || message.chatId !== chatId || message.branchId !== branchId
+    // No assistant-reply condition (owner ruling 2026-12-23): the warm is offered wherever an
+    // ordinary generation can be sent from the chat, so an empty branch stands in the scope with
+    // `message` undefined, and a present message only has to belong to this branch. The binding
+    // still hashes the message: in its JSON `undefined` serializes as `null` and a message as an
+    // object, so an empty branch and a message can never collide.
+    if (attachments || !current || !profile || !authority || (message && (message.chatId !== chatId || message.branchId !== branchId))
       || !model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
       || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return undefined;
-    const variant = await this.deps.selectedVariant(message.id);
+    const variant = message ? await this.deps.selectedVariant(message.id) : undefined;
     const { apiKey: _apiKey, updatedAt: _updatedAt, openRouterModelPreferences: preferences, ...settings } = profile;
     const preference = preferences?.[model];
     const manualPreference = preference && Object.fromEntries(Object.entries(preference).filter(([key]) => !key.startsWith("warming")));
@@ -145,7 +150,7 @@ export class OpenRouterManualActions {
         if (!evict) return undefined;
         this.entries.delete(evict);
       }
-      entry = { binding: scope.binding, intent: { actionId: randomUUID(), requestId: scope.message.id, branchId,
+      entry = { binding: scope.binding, intent: { actionId: randomUUID(), requestId: scope.message?.id ?? null, branchId,
         profileId: scope.current.profile.id, model: scope.model, route: scope.route } };
       this.entries.set(chatId, entry);
     }
@@ -202,7 +207,7 @@ export class OpenRouterManualActions {
       // One clock reading after the catalogue step dates the pin's verification and bounds how old the
       // catalogue may be: the pin accepts it as an observation no older than the local-catalogue window.
       const catalogueAt = this.deps.clock.now();
-      const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, messageId: brandId<MessageId>(intent.requestId),
+      const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, message: current.message ?? null,
         profile: current.current.profile, chatRuntime: this.deps.chatRuntime,
         route: { refresh: catalogue, pricesFreshSince: catalogueAt - this.deps.catalogueValidMs }, now: catalogueAt,
         revalidate: async () => {

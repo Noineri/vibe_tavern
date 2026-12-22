@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoreContainer, OpenRouterRequestStore, characters, chats, chatBranches } from "@vibe-tavern/db";
 import { chatOpenRouterQuotaRecordSchema, type ChatOpenRouterManualWarmIntent, type ChatOpenRouterManualWarmState } from "@vibe-tavern/api-contracts";
-import { EventBus } from "@vibe-tavern/domain";
+import { EventBus, isRecord } from "@vibe-tavern/domain";
 import { createChatQuotaRoutes } from "../src/domain/chat/chat-events-feature.js";
 import { createOpenRouterCacheWarmService } from "../src/domain/chat/openrouter-cache-warm-factory.js";
 import { OpenRouterMetering } from "../src/domain/chat/openrouter-metering.js";
@@ -448,6 +448,112 @@ test("A3.8 a lost acknowledgement after provider dispatch cannot duplicate the s
     expect(late.status).toBe(409);
     expect(h.warms).toHaveLength(1);
     expect(h.rowsOf(chatId)).toHaveLength(1);
+  } finally { h.dispose(); }
+});
+
+// ORR-106 — the warm needs no reply behind it (owner ruling 2026-12-23: a warm must be possible
+// even when no message was ever sent). The request follows the branch at dispatch: the empty
+// branch sends the assembled prompt plus one "." user message; a message awaiting its answer and
+// a deleted reply take the ordinary reply's prompt; a branch with an assistant reply sends the
+// body it sent before this unit — recorded in the characterization run on the pre-unit code.
+
+test("an empty branch offers a null-requestId action, warms the assembled prompt plus the . message, and a later message refuses the stale intent", async () => {
+  const h = await setup();
+  try {
+    const timestamp = new Date(origin).toISOString();
+    h.stores.db.insert(chats).values({ id: "chat-empty", characterId: "character", activeBranchId: "branch-empty", title: "chat-empty", createdAt: timestamp, updatedAt: timestamp }).run();
+    h.stores.db.insert(chatBranches).values({ id: "branch-empty", chatId: "chat-empty", label: "Branch", createdAt: timestamp }).run();
+    const ready = await h.readiness("chat-empty");
+    if (ready?.status !== "ready") throw new Error("Expected an empty branch to offer the action");
+    expect(ready.intent.requestId).toBeNull();
+    const settled = settledReady(h, "chat-empty", ready.intent.actionId);
+    h.onWarm(() => h.reply("warm-empty"));
+    expect((await h.post("chat-empty", ready.intent)).status).toBe(202);
+    await settled.done;
+    settled.stop();
+    expect(h.warms).toHaveLength(1);
+    const body = h.warms[0]?.body;
+    if (!isRecord(body) || !Array.isArray(body.messages)) throw new Error("Expected the captured warm body");
+    expect(body.max_tokens).toBe(1);
+    // The assembled prompt — the system message alone, the branch holds no conversation —
+    // followed by the "." user message; no prefill rides by default.
+    expect(body.messages).toEqual([
+      { role: "system", content: "Write Cache's next reply in a fictional chat between Cache and User.\n\nCharacter: Cache" },
+      { role: "user", content: "." },
+    ]);
+    // A message landing after the offer moves the binding: the stale null-requestId intent is refused as before.
+    await h.stores.messages.addMessage({ chatId: "chat-empty", branchId: "branch-empty", role: "user", authorType: "user", content: "Late question" });
+    expect((await h.post("chat-empty", ready.intent)).status).toBe(409);
+    expect(h.warms).toHaveLength(1);
+  } finally { h.dispose(); }
+});
+
+test("a message awaiting its answer warms the reply's prompt with that message in it", async () => {
+  const h = await setup();
+  try {
+    const { chatId, branchId } = await h.addChat("chat");
+    const awaiting = await h.stores.messages.addMessage({ chatId, branchId, role: "user", authorType: "user", content: "New question" });
+    const ready = await h.readiness(chatId);
+    if (ready?.status !== "ready") throw new Error("Expected the awaiting-turn branch to offer the action");
+    expect(ready.intent.requestId).toBe(awaiting.id);
+    const settled = settledReady(h, chatId, ready.intent.actionId);
+    h.onWarm(() => h.reply("warm-awaiting"));
+    expect((await h.post(chatId, ready.intent)).status).toBe(202);
+    await settled.done;
+    settled.stop();
+    expect(h.warms).toHaveLength(1);
+    const body = h.warms[0]?.body;
+    if (!isRecord(body) || !Array.isArray(body.messages)) throw new Error("Expected the captured warm body");
+    expect(body.max_tokens).toBe(1);
+    // The ordinary reply's prompt: the awaiting user message rides as the last conversation message.
+    expect(body.messages[body.messages.length - 1]).toEqual({ role: "user", content: "New question" });
+    expect(JSON.stringify(body.messages)).toContain("New question");
+  } finally { h.dispose(); }
+});
+
+test("a deleted reply warms the reply's prompt with the question that lost its answer", async () => {
+  const h = await setup();
+  try {
+    const { chatId, branchId } = await h.addChat("chat");
+    const history = await h.stores.messages.getMessages(branchId);
+    const tail = history[history.length - 1];
+    if (!tail || tail.role !== "assistant") throw new Error("Expected an assistant tail");
+    await h.stores.messages.deleteMessage(tail.id);
+    const ready = await h.readiness(chatId);
+    if (ready?.status !== "ready") throw new Error("Expected the deleted-reply branch to offer the action");
+    const settled = settledReady(h, chatId, ready.intent.actionId);
+    h.onWarm(() => h.reply("warm-deleted"));
+    expect((await h.post(chatId, ready.intent)).status).toBe(202);
+    await settled.done;
+    settled.stop();
+    expect(h.warms).toHaveLength(1);
+    const body = h.warms[0]?.body;
+    if (!isRecord(body) || !Array.isArray(body.messages)) throw new Error("Expected the captured warm body");
+    expect(body.max_tokens).toBe(1);
+    // The question that lost its answer is the branch's last message: the reply's prompt carries it.
+    expect(body.messages[body.messages.length - 1]?.role).toBe("user");
+    expect(JSON.stringify(body.messages)).toContain("Question Question");
+  } finally { h.dispose(); }
+});
+
+test("a branch with an assistant reply sends the same body it sent before this unit", async () => {
+  const h = await setup();
+  try {
+    const { chatId } = await h.addChat("chat");
+    const ready = await h.readiness(chatId);
+    if (ready?.status !== "ready") throw new Error("Expected a ready action");
+    const settled = settledReady(h, chatId, ready.intent.actionId);
+    h.onWarm(() => h.reply("warm-same-bytes"));
+    expect((await h.post(chatId, ready.intent)).status).toBe(202);
+    await settled.done;
+    settled.stop();
+    expect(h.warms).toHaveLength(1);
+    // Recorded in the characterization run on the pre-unit code (ORR-106): the swipe prompt,
+    // byte for byte — the assistant tail excluded, the wire's max_tokens 1 and stream false.
+    expect(h.warms[0]?.body).toEqual({ model, temperature: 1, provider: { only: [tag], allow_fallbacks: false }, service_tier: tier,
+      max_tokens: 1, stream: false, messages: [
+        { role: "system", content: "Write Cache's next reply in a fictional chat between Cache and User.\n\nCharacter: Cache" },
+        { role: "user", content: "Question ".repeat(1000) } ] });
   } finally { h.dispose(); }
 });
 
