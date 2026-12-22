@@ -34,6 +34,7 @@ import { pendingRestoreMarkerPath, type PendingRestoreMarker } from "../src/doma
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
+import { strictTestDouble } from "./strict-test-double.js";
 import type { StoreContainer } from "@vibe-tavern/db";
 
 const API_KEY = "sk-vt-adapter-seed-KEY";
@@ -537,5 +538,38 @@ describe("backup adapter restore slice (BR-6 + BR-8)", () => {
 		// the safe reading is "nothing to show").
 		await Bun.write(pendingRestoreResultPath(dataDir), "{ not json");
 		expect(await adapter.readRestoreStatus()).toBeNull();
+	});
+});
+
+describe("BackupAdapter.refuseMergeWhileBusy (BR-13b) — the named refusal the merge gate will use", () => {
+	// The refusal's deps are handed in per construction (the isBusy seam), so
+	// these adapters need no store and no data dir — the busy answer is the
+	// only member the method touches (the strict double throws loudly if a
+	// future edit ever reaches the store here).
+	function adapterWith(isBusy?: () => boolean): BackupAdapter {
+		return new BackupAdapter({ stores: strictTestDouble<StoreContainer>({}, "BackupAdapter (merge-busy refusal)"), dataDir: "unused", isBusy });
+	}
+
+	it("throws the Conflict with reason merge_while_busy and its sentence while the busy answer says work is in flight", () => {
+		const adapter = adapterWith(() => true);
+		let refusal: unknown = null;
+		try {
+			adapter.refuseMergeWhileBusy();
+		} catch (error) {
+			refusal = error;
+		}
+		expect(isDomainError(refusal)).toBe(true);
+		const named = refusal as DomainError;
+		expect(named.kind).toBe("Conflict");
+		expect(named.details?.reason).toBe(BackupAdapter.MERGE_WHILE_BUSY);
+		expect(named.message).toBe("A generation or a run is in progress. Wait for it to finish, then merge the backup.");
+	});
+
+	it("is a no-op on a quiet server — the refusal must never fire without work in flight", () => {
+		expect(() => adapterWith(() => false).refuseMergeWhileBusy()).not.toThrow();
+	});
+
+	it("is a no-op when no busy answer is wired — an unwired seam never refuses", () => {
+		expect(() => adapterWith(undefined).refuseMergeWhileBusy()).not.toThrow();
 	});
 });

@@ -97,6 +97,15 @@ export class ChatGenerationQueue {
     return lane;
   }
 
+  /** BR-13b: whether a pump lane is alive — a queue job is being flipped
+   *  between statuses or handed to its generation. The server's ONE busy
+   *  answer (server-busy.ts) reads this through the runtime wiring; the
+   *  generation itself answers through the shared agent-run registry, and
+   *  this covers the lane's own database writes around it. */
+  hasActiveLanes(): boolean {
+    return this.lanes.size > 0;
+  }
+
   private schedule(chatId: string): void { void this.kick(chatId).catch((error: unknown) => logger.error("Queue runner failed", error)); }
   private changed(chatId: string): void { this.events?.emit("chat.notification", { chatId, kind: "queue.updated" }); }
   private busy(chatId: string): boolean { return this.deps.registry.active().some((run) => run.threadId === `chat:${chatId}`); }

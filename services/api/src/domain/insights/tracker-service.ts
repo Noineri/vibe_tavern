@@ -61,6 +61,7 @@ import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
 import { parseStructuredOutput } from "./structured-output.js";
 import { isRecordSchemaCompatible, rebuildCurrentSceneCache } from "./scene-cache.js";
+import { TrackerKeyedCoordinator } from "./tracker-keyed-coordinator.js";
 import { logSendDebug } from "../../shared/send-debug-log.js";
 
 type Execute = typeof nonstreamingProviderExecute;
@@ -169,34 +170,6 @@ function linkAbort(external: AbortSignal | undefined, controller: AbortControlle
 /** Stable error-message extraction for recorded per-item errors. */
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * Small FIFO keyed coordinator. Identical to `ObjectiveKeyedCoordinator` but the
- * key is the target (variant id) for Scene, not the chat — Scene work is
- * serialized per variant so two variants generate concurrently while one variant
- * never runs two LLM jobs (or a generate + its commit) at once.
- */
-class TrackerKeyedCoordinator {
-	private readonly tails = new Map<string, Promise<void>>();
-
-	async run<T>(key: string, task: () => Promise<T>): Promise<T> {
-		const previous = this.tails.get(key) ?? Promise.resolve();
-		let release: (() => void) | undefined;
-		const slot = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const tail = previous.catch(() => undefined).then(() => slot);
-		this.tails.set(key, tail);
-
-		await previous.catch(() => undefined);
-		try {
-			return await task();
-		} finally {
-			release?.();
-			if (this.tails.get(key) === tail) this.tails.delete(key);
-		}
-	}
 }
 
 export class SceneTrackerService {
@@ -520,6 +493,19 @@ export class SceneTrackerService {
 	}
 
 	// ─── target / per-chat join seams (consumed by SCN-8 auto-start + SCN-9 routes) ───
+
+	/** BR-13b: whether ANY Scene write work is in flight right now — a
+	 *  per-target generate job, a durable history-backfill run, or a task on
+	 *  either coordinator lane (the LLM lane or the record-commit lane). The
+	 *  server's ONE busy answer (server-busy.ts) reads this through the
+	 *  runtime wiring, so a live merge is refused while a Scene job would
+	 *  write into the database underneath it. */
+	hasInFlightWork(): boolean {
+		return this.targetJobs.size > 0
+			|| this.activeBackfills.size > 0
+			|| this.llmCoordinator.hasWork()
+			|| this.commitCoordinator.hasWork();
+	}
 
 	/** The in-flight job for a target, if any (never rejects — failures are swallowed). */
 	getTargetJob(target: SceneTarget): Promise<void> | undefined {

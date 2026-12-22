@@ -27,10 +27,15 @@
  *   Tavern or from trying to repair an install.
  *
  * Everything else with a write method (POST, PUT, PATCH, DELETE — anything
- * that is not a read) is refused while the hold is `staged`. During
- * `preparing` the middleware does nothing: a staging runs within one
- * request, and blocking writes while it prepares would refuse the very
- * generation finish the staging then retakes its copy for.
+ * that is not a read) is refused while the hold is `staged`. BR-13: the
+ * same refusal — under the reason of its own, `restore_merge_in_progress`
+ * — covers the hold's `applying` state: a live merge is writing into the
+ * database RIGHT NOW, and a write accepted beside it would land in a
+ * library the merge is concurrently rewriting. The pass list is the same
+ * as under `staged` (reads, the health check, the staging and upload
+ * routes). During `preparing` the middleware does nothing: a staging runs
+ * within one request, and blocking writes while it prepares would refuse
+ * the very generation finish the staging then retakes its copy for.
  */
 
 import type { Context, Next } from "hono";
@@ -44,6 +49,11 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 /** The stable refusal reason of the grace window — the client maps it to
  *  its retry-after-restart sentence (the sentence itself is RV-12's). */
 export const RESTORE_STAGED_AWAITING_RESTART = "restore_staged_awaiting_restart";
+
+/** The stable refusal reason of the live-merge window (BR-13) — the
+ *  applying hold's own answer, never the staged one: what is happening is
+ *  a merge in progress, not a pending restart. */
+export const RESTORE_MERGE_IN_PROGRESS = "restore_merge_in_progress";
 
 /** The backup staging routes the hold gate owns: the domain answers them
  *  with its own named refusals, so the middleware never preempts them. */
@@ -59,10 +69,16 @@ function isBackupUploadRoute(pathname: string): boolean {
 
 export function createRestoreHoldMiddleware() {
 	return async (c: Context, next: Next): Promise<Response | void> => {
-		if (getRestoreHold() !== "staged") return next();
+		const hold = getRestoreHold();
+		if (hold !== "staged" && hold !== "applying") return next();
 		if (!WRITE_METHODS.has(c.req.method)) return next();
 		const pathname = new URL(c.req.url).pathname;
 		if (isBackupStagingRoute(pathname) || isBackupUploadRoute(pathname)) return next();
+		if (hold === "applying") {
+			throw unavailable("Vibe Tavern is merging a backup and does not accept changes right now.", {
+				reason: RESTORE_MERGE_IN_PROGRESS,
+			});
+		}
 		throw unavailable("A restore has been staged and Vibe Tavern is about to restart to apply it. Try again after it comes back.", {
 			reason: RESTORE_STAGED_AWAITING_RESTART,
 		});

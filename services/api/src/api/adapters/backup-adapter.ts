@@ -40,7 +40,7 @@ import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js"
 import type { StatFreeBytes } from "../../domain/backup/storage-errors.js";
 import { readApplicationMigrationJournal } from "../../server/migration-journal-file.js";
 import { readPendingRestoreResult } from "../../server/pending-restore.js";
-import { internal, validation } from "../../shared/errors.js";
+import { conflict, internal, validation } from "../../shared/errors.js";
 import { resolveRuntimeStorePaths } from "../../runtime/session/session-runtime-store.js";
 import { getCurrentVersion } from "../../server/updater.js";
 
@@ -63,12 +63,15 @@ import { getCurrentVersion } from "../../server/updater.js";
  * SQL, and the validator never opens the live DB. The restore staging (BR-6)
  * hands the staging function the same seam-derived dbPath, the same journal
  * reader, and the updater-seam version, and its status read delegates to the
- * hook module's own result-file parse. The adapter raises no errors of its
- * own: the staging and validator modules throw the shared `DomainError`s
- * with their stable reasons (`offset_mismatch`, `checksum_mismatch`,
- * `schema_newer`, `unsupported_restore_mode`, `staging_in_progress`, …) and
- * they propagate to the shared error mapping unchanged; the one adapter-side
- * failure mode (the running journal read) maps to `internal`. RV-5b: the
+ * hook module's own result-file parse. Errors the adapter raises itself
+ * stay the narrow exception: the staging and validator modules throw the
+ * shared `DomainError`s with their stable reasons (`offset_mismatch`,
+ * `checksum_mismatch`, `schema_newer`, `unsupported_restore_mode`,
+ * `staging_in_progress`, …) and they propagate to the shared error mapping
+ * unchanged; the journal read maps to `internal`, and BR-13b adds the merge
+ * gate's named refusal (`refuseMergeWhileBusy` below) — BR-13c's merge
+ * route calls it before the merge starts, so a generation or a run in
+ * flight is refused with a word, never merged over. RV-5b: the
  * storage refusals ride the same propagation — the `Storage` kind (507) the
  * staging modules name volume failures with — and the free-space probe
  * behind them is this deps object's OPTIONAL `statFree` seam (defaults to
@@ -77,8 +80,34 @@ import { getCurrentVersion } from "../../server/updater.js";
  */
 export class BackupAdapter implements BackupRuntimeApi {
     constructor(
-        private readonly deps: { stores: StoreContainer; dataDir: string; statFree?: StatFreeBytes },
+        private readonly deps: {
+            stores: StoreContainer;
+            dataDir: string;
+            statFree?: StatFreeBytes;
+            /** BR-13b: the server's ONE busy answer (server-busy.ts, composed
+             *  in runtime-api-adapter.ts) — true while any registry of
+             *  in-flight writes has work. Optional so a test hands its own
+             *  answer; production wiring always passes the real one. */
+            isBusy?: () => boolean;
+        },
     ) {}
+
+    /** The stable Conflict reason of the merge gate's busy refusal (BR-13b):
+     *  a merge must not start while a generation or a run is in flight.
+     *  BR-13c's merge route calls {@link refuseMergeWhileBusy}; nothing
+     *  calls it for a merge before that unit. */
+    static readonly MERGE_WHILE_BUSY = "merge_while_busy";
+
+    /** BR-13b: the named refusal a merge will use — a `Conflict` whose
+     *  `details.reason` is `merge_while_busy`, thrown only while the busy
+     *  answer says the server has in-flight write work. No-op otherwise:
+     *  the refusal must never fire on a quiet server. */
+    refuseMergeWhileBusy(): void {
+        if (this.deps.isBusy?.() !== true) return;
+        throw conflict("A generation or a run is in progress. Wait for it to finish, then merge the backup.", {
+            reason: BackupAdapter.MERGE_WHILE_BUSY,
+        });
+    }
 
     /** The injected-logger idiom of the callers' wiring — the console owned here. */
     private readonly log: (message: string, error?: unknown) => void = (message, error) => {

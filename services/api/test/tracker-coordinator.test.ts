@@ -214,4 +214,18 @@ describe("SceneTrackerService auto-start + wait coordination (SCN-8)", () => {
 		await expect(wait).resolves.toBeUndefined(); // NOT rejected — failure is swallowed
 		expect(h.hasRecord()).toBe(false); // nothing committed
 	});
+
+	it("hasInFlightWork is busy while a generation runs and quiet after it settles (BR-13b)", async () => {
+		const h = harness();
+		expect(h.service.hasInFlightWork()).toBe(false);
+		void h.service.triggerAutoGenerate({ chatId: "chat_1", branchId: "branch_1", messageId: "m2" });
+		await h.started; // the generate job is parked inside the injected execute
+		// The per-target job AND its llm-lane entry are both live here — either
+		// alone must make the busy answer true.
+		expect(h.service.hasInFlightWork()).toBe(true);
+		h.release(VALID_REPLY);
+		await flush();
+		expect(h.service.hasInFlightWork()).toBe(false);
+		expect(h.hasRecord()).toBe(true);
+	});
 });

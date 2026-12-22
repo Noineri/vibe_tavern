@@ -41,6 +41,7 @@ import type { PromptAssemblyContext } from "@vibe-tavern/prompt-pipeline";
 import { nonstreamingProviderExecute } from "../../infrastructure/ai/nonstreaming-provider-executor.js";
 import type { ProviderExecutionInput } from "../../infrastructure/ai/provider-execution-types.js";
 import { INSIGHTS_FIELD_MAP, resolveInsightsPrompt } from "./insights-prompts.js";
+import { ObjectiveKeyedCoordinator } from "./objective-keyed-coordinator.js";
 import { resolveServicePromptText } from "../service-prompts/service-prompt-resolver.js";
 import type { SessionRuntime } from "../../runtime/session/session-runtime.js";
 import type { ProviderProfileService } from "../providers/provider-profile-service.js";
@@ -133,28 +134,6 @@ function goalsRevision(state: ObjectiveState): string {
   return JSON.stringify({ mode: state.mode, longTermGoal: state.longTermGoal, shortTermGoals: state.shortTermGoals });
 }
 
-/** Small FIFO keyed coordinator used for independent LLM and commit lanes. forks: 2 — the per-proposal lock in domain/sidechat/sidechat-objective-proposal.ts (SC-11); the follow-back tail chain in domain/director/story-plan-sync.ts (DR-3a). */
-class ObjectiveKeyedCoordinator {
-  private readonly tails = new Map<string, Promise<void>>();
-
-  async run<T>(chatId: ChatId, task: () => Promise<T>): Promise<T> {
-    const key = chatId as string;
-    const previous = this.tails.get(key) ?? Promise.resolve();
-    let release: (() => void) | undefined;
-    const slot = new Promise<void>((resolve) => { release = resolve; });
-    const tail = previous.catch(() => undefined).then(() => slot);
-    this.tails.set(key, tail);
-
-    await previous.catch(() => undefined);
-    try {
-      return await task();
-    } finally {
-      release?.();
-      if (this.tails.get(key) === tail) this.tails.delete(key);
-    }
-  }
-}
-
 export class ObjectiveService {
   /** Chat-keyed trailing lock for auto-check. A trigger dropped mid-flight
    *  replaces `latestAutoTrigger`; the owner re-runs against that event's exact
@@ -185,6 +164,19 @@ export class ObjectiveService {
    *  the observer lives as long as the process. */
   registerStateObserver(observer: ObjectiveStateObserver): void {
     this.stateObserver = observer;
+  }
+
+  /** BR-13b: whether ANY Objective write work is in flight right now — an
+   *  auto-check task (the trailing lock set), a forward-state job, or a task
+   *  on either coordinator lane (the LLM lane or the state-commit lane).
+   *  The server's ONE busy answer (server-busy.ts) reads this through the
+   *  runtime wiring, so a live merge is refused while an Objective job
+   *  would write into the database underneath it. */
+  hasInFlightWork(): boolean {
+    return this.autoCheckLocks.hasAnyActive()
+      || this.forwardStateJobs.size > 0
+      || this.llmCoordinator.hasWork()
+      || this.stateCoordinator.hasWork();
   }
 
   /** Load the chat's objective state, or null when none has been generated. */

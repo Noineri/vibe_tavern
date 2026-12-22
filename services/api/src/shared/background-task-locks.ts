@@ -30,6 +30,14 @@ export class BackgroundTaskLocks {
     return this.active.has(key);
   }
 
+  /** BR-13b: true iff ANY key's task is currently running — the whole-lock
+   *  read the server's busy answer (server-busy.ts) needs; per-key stays
+   *  `has()`. An entry lives from the synchronous acquire to the task's
+   *  finally, so this spans the write's whole window. */
+  hasAnyActive(): boolean {
+    return this.active.size > 0;
+  }
+
   /**
    * Run `task` under `key`'s lock.
    *

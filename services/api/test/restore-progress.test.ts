@@ -35,7 +35,7 @@ import {
 	RESTORE_PROGRESS_STEPS,
 	type RestoreProgressStep,
 } from "../src/domain/backup/restore-progress.js";
-import { __resetRestoreHoldForTests, completeRestoreStaging } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging } from "../src/domain/backup/restore-hold.js";
 
 /** A replace upload staging's declaration — the list the stager declares. */
 const REPLACE_STEPS: readonly RestoreProgressStep[] = [
@@ -296,6 +296,44 @@ describe("restore progress — the staged hold", () => {
 		expect(snapshot.staged).toBe(true);
 		expect(snapshot.steps).toEqual([]);
 		expect(snapshot.elapsedMs).toBeNull();
+	});
+});
+
+describe("restore progress — the applying hold (BR-13)", () => {
+	it("answers the running record while a merge applies — a running preparation, never the staged one", () => {
+		// The merge writes while the surfaces poll: only a STAGED hold folds
+		// to the completion snapshot, so the applying hold keeps answering
+		// the record the merge's apply step drives. The declared list is a
+		// merge staging's (the merge steps belong to it — REPLACE_STEPS
+		// carries no merge step, and a report naming an undeclared step is
+		// dropped by design).
+		const mergeSteps: readonly RestoreProgressStep[] = [
+			RESTORE_PROGRESS_STEPS.extract,
+			RESTORE_PROGRESS_STEPS.checks,
+			RESTORE_PROGRESS_STEPS.database,
+			RESTORE_PROGRESS_STEPS.mergeAnalysis,
+			RESTORE_PROGRESS_STEPS.merge,
+			RESTORE_PROGRESS_STEPS.mergedFile,
+			RESTORE_PROGRESS_STEPS.restorePoint,
+			RESTORE_PROGRESS_STEPS.marker,
+		];
+		beginRestoreProgress({ operation: "upload", mode: "merge", steps: mergeSteps });
+		beginStagingPhase(RESTORE_PROGRESS_STEPS.merge);
+		beginRestorePreparation();
+		beginRestoreApply();
+		const snapshot = readRestoreProgressSnapshot();
+		expect(snapshot.active).toBe(true);
+		expect(snapshot.staged).toBe(false);
+		expect(snapshot.phase).toBe("staging");
+		expect(snapshot.steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.merge);
+	});
+
+	it("never answers the staged snapshot while applying, even with no record", () => {
+		beginRestorePreparation();
+		beginRestoreApply();
+		const snapshot = readRestoreProgressSnapshot();
+		expect(snapshot.staged).toBe(false);
+		expect(snapshot.active).toBe(false);
 	});
 });
 

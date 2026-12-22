@@ -12,13 +12,16 @@
  * one-second interval.
  *
  * The record rides the ONE hold's lifecycle (restore-hold.ts — idle,
- * preparing, staged): a stager begins the record before its single-flight
+ * preparing, staged, applying): a stager begins the record before its single-flight
  * gate and ends it when the gate's promise settles, so the record exists
  * exactly while `preparing` (and briefly into `staged`, until the stager's
  * finally). The snapshot below folds the hold in: a STAGED hold answers the
  * staged snapshot — the preparation is complete, the process is about to
  * exit for the swap — whatever the record still says; after the hold's lift
  * timer (or a failure) the record is gone and the snapshot is inactive.
+ * BR-13: an APPLYING hold never reads as the staged one — the merge writes
+ * while the surfaces poll, so the snapshot keeps answering the running
+ * record: a running preparation, never the completion notice.
  *
  * THE STEP LIST IS THE SERVER'S. The caller that begins a preparation
  * declares the ordered steps THIS operation and mode will run (the
@@ -328,9 +331,11 @@ function stepEntriesOf(current: RestoreProgressRecord): RestoreProgressStepEntry
 }
 
 /** The ONE read the progress routes answer from: the record folded with the
- *  hold (a staged hold outranks whatever the record still carries). The
- *  elapsed time is read from the server's clock at every call, so every
- *  poll answers the time as of now. */
+ *  hold (a staged hold outranks whatever the record still carries — and
+ *  ONLY a staged hold: an `applying` hold falls through to the record, the
+ *  running preparation the surfaces must keep showing while the merge
+ *  writes). The elapsed time is read from the server's clock at every
+ *  call, so every poll answers the time as of now. */
 export function readRestoreProgressSnapshot(): RestoreProgressSnapshot {
 	if (getRestoreHold() === "staged") return STAGED_SNAPSHOT;
 	const current = record;

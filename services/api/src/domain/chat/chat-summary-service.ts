@@ -82,6 +82,15 @@ export class ChatSummaryService {
     private readonly assetLoader?: AttachmentAssetLoader,
   ) {}
 
+  /** BR-13b: whether a summary write is in flight — a manual summary run
+   *  (the {@link manualRuns} registry) or an automatic summary task (the
+   *  trailing lock set). The server's ONE busy answer (server-busy.ts) reads
+   *  this through the runtime wiring, so a live merge is refused while a
+   *  summary would still write into the database. */
+  hasInFlightWork(): boolean {
+    return this.manualRuns.active().length > 0 || this.autoSummaryLocks.hasAnyActive();
+  }
+
   /** BR-1d: reserve before any await; the request never owns this signal.
    * Keep the original result/error in memory only until the waiting handler
    * settles, not serialized into a retained SSE log. */

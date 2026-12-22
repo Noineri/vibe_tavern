@@ -714,3 +714,21 @@ describe("service: playCard (DK-4a)", () => {
     expect(state.shortTermGoals.map((g) => g.description)).toEqual(["Foreign goal"]);
   });
 });
+
+describe("service: the follow-back busy read (BR-13b)", () => {
+  test("hasInFlightWork is busy from the synchronous enqueue and quiet after the follow-back settles", async () => {
+    const { chatId, branchA } = await makeWorld();
+    await storyPlanSync.applyPlan(chatId, branchA, planOf([task("t1", "Reach the gates", "", "active")]));
+    const projected = await readState(chatId); // plan-driven: planProjectedFromBranchId set by the apply
+    expect(storyPlanSync.hasInFlightWork()).toBe(false);
+
+    // The observer's wiring surface, called exactly as server-runtime.ts
+    // registers it: SYNC by contract — the tail lands in followBackTails
+    // before the call returns, so the busy read after it is deterministic.
+    storyPlanSync.onObjectiveStateCommitted(chatId, projected);
+    expect(storyPlanSync.hasInFlightWork()).toBe(true);
+
+    await storyPlanSync.waitForFollowBack(chatId); // parked promise, no polling
+    expect(storyPlanSync.hasInFlightWork()).toBe(false);
+  });
+});

@@ -149,4 +149,21 @@ describe("manual ranged summary notifications", () => {
       { chatId: env.chat.id, kind: "summary.failed" },
     ]);
   });
+
+  test("hasInFlightWork pins the manual run while the provider call is in flight and clears after it settles (BR-13b)", async () => {
+    const entered = deferred<void>();
+    const provider = deferred<Awaited<ReturnType<Execute>>>();
+    const env = await setup(async () => { entered.resolve(); return provider.promise; });
+    expect(env.service.hasInFlightWork()).toBe(false);
+    // startManualSummary reserves in the manualRuns registry BEFORE its first
+    // await (BR-1d) — the busy read is deterministic once the model call is
+    // known to be entered, and stays busy for its whole write window.
+    const run = env.service.startManualSummary(env.input);
+    await entered.promise;
+    expect(env.service.hasInFlightWork()).toBe(true);
+    provider.resolve(result());
+    const generated = await run;
+    expect(generated.summary).toBe("Memory summary.");
+    expect(env.service.hasInFlightWork()).toBe(false);
+  });
 });

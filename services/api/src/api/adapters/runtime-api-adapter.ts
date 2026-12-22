@@ -61,6 +61,7 @@ import { AgentFeedAdapter } from "./agent-feed-adapter.js";
 import { SidechatSearchAdapter } from "./sidechat-search-adapter.js";
 import { runDirectorMessageEditorDelegate } from "../../domain/director/director-message-editor-delegate.js";
 import { createDirectorSwipeGenerationDelegate } from "../../domain/director/director-swipe-delegate.js";
+import { createServerBusyAnswer } from "../../server/server-busy.js";
 import { createAiAssistantDeps } from "../../domain/ai-assistant/ai-assistant-deps.js";
 import { brandId, type ChatBranchId, type ChatId } from "@vibe-tavern/domain";
 import { notFound } from "../../shared/errors.js";
@@ -160,11 +161,13 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		/** DR-3b: the story-plan sync the branch-plan PUT delegates to
 		 * (StoryPlanSync.applyPlan — normalize-or-422 + save + ACTIVE-branch
 		 * projection), DR-5's proposal apply reuses for the next-event
-		 * insert (insertNextEvent), and DK-4a's deck play route delegates to
-		 * for playCard. Optional: harnesses without it keep the
-		 * plain store save / the unavailability 404; production
+		 * insert (insertNextEvent), DK-4a's deck play route delegates to
+		 * for playCard, and BR-13b's busy answer reads hasInFlightWork
+		 * (the follow-back tail chain). Optional: harnesses without it keep
+		 * the plain store save / the unavailability 404 and contribute
+		 * "not busy" to the merge gate's busy answer; production
 		 * (server-runtime) always injects the real sync. */
-		storyPlanSync?: Pick<StoryPlanSync, "applyPlan" | "insertNextEvent" | "playCard">,
+		storyPlanSync?: Pick<StoryPlanSync, "applyPlan" | "insertNextEvent" | "playCard" | "hasInFlightWork">,
 		/** SM-6: the server's data directory for the system adapter's
 		 * open-in-file-manager action. Optional so harnesses can omit it — the
 		 * adapter then answers `{ available: false }`. */
@@ -184,7 +187,26 @@ export class RuntimeApiAdapter implements RuntimeApi {
 		this.diagnostics = new DiagnosticsAdapter({ stores, dataDir: dataDir ?? "" });
 		// BR-3: the whole-install .vtbackup download; the DB path is resolved
 		// inside the adapter through the runtime store seam, not here.
-		this.backup = new BackupAdapter({ stores, dataDir: dataDir ?? "" });
+		// BR-13b: the busy answer for the merge gate — the ONE composition of
+		// every in-flight-write registry (server-busy.ts carries the inventory
+		// and the named exclusions). The readers over `this.experienceCopilot`
+		// and `this.chat` close over fields assigned LATER in this constructor;
+		// they run only when a merge asks — after the wiring is complete — so
+		// the construction order is safe. The optional `storyPlanSync` param is
+		// always wired in production (server-runtime.ts); a harness without it
+		// simply contributes "not busy".
+		this.backup = new BackupAdapter({
+			stores,
+			dataDir: dataDir ?? "",
+			isBusy: createServerBusyAnswer({
+				agentTurnsActive: () => this.experienceCopilot.agentRuns.active().length > 0,
+				chatQueueLanesActive: () => this.chat.generationQueue.hasActiveLanes(),
+				manualSummariesActive: () => chatSummaryService.hasInFlightWork(),
+				objectiveBackgroundJobsActive: () => objectiveService.hasInFlightWork(),
+				sceneBackgroundJobsActive: () => trackerService.hasInFlightWork(),
+				storyPlanFollowBacksActive: () => storyPlanSync?.hasInFlightWork() ?? false,
+			}),
+		});
 		// BR-9: storage usage + the user-requested trace cleanup; the DB path
 		// is resolved inside the adapter through the runtime store seam.
 		this.storage = new StorageAdapter({ stores, dataDir: dataDir ?? "" });

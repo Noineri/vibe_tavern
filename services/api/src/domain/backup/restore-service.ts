@@ -483,12 +483,15 @@ const RESTORE_ALREADY_STAGED = "restore_already_staged";
  *  call with `staging_in_progress` (the check runs before the first await,
  *  so a second call in the same tick deterministically sees it);
  *  `staged` — a completed staging awaiting the process's exit — refuses
- *  with `restore_already_staged`. A staging that succeeds leaves the hold
+ *  with `restore_already_staged`. BR-13: `applying` — a live merge is
+ *  writing into the live database — refuses with `staging_in_progress` the
+ *  same way `preparing` does: the apply is in-flight work a second staging
+ *  must not run against. A staging that succeeds leaves the hold
  *  `staged` (the lift timer bounds it); one that fails releases it to
  *  `idle` at once. */
 export async function runStagingExclusive<T>(staging: () => Promise<T>): Promise<T> {
 	const current = getRestoreHold();
-	if (current === "preparing") {
+	if (current === "preparing" || current === "applying") {
 		throw conflict("A replace-restore staging is already in progress.", { reason: STAGING_IN_PROGRESS });
 	}
 	if (current === "staged") {

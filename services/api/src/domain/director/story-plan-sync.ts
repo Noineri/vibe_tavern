@@ -391,19 +391,35 @@ export async function readBranchStoryClock(
  */
 export class StoryPlanSync {
   // fork #2 of ObjectiveKeyedCoordinator
-  // (services/api/src/domain/insights/objective-service.ts — forks: 2 there;
-  // fork #1: domain/sidechat/sidechat-objective-proposal.ts) — the same
-  // promise-tail FIFO. Correspondence: previous/tail chaining, failure
-  // isolation on enqueue, map cleanup on the tail identity. Deviations: the
-  // key is per-chat; the tail is also the wait target for
+  // (services/api/src/domain/insights/objective-keyed-coordinator.ts —
+  // forks: 2 there; fork #1: domain/sidechat/sidechat-objective-proposal.ts)
+  // — the same promise-tail FIFO. Correspondence: previous/tail chaining,
+  // failure isolation on enqueue, map cleanup on the tail identity.
+  // Deviations: the key is per-chat; the tail is also the wait target for
   // waitForFollowBack; each stored tail is pre-caught so a detached failure
   // never surfaces as an unhandled rejection (it is logged instead).
   private readonly followBackTails = new Map<string, Promise<void>>();
+  /** BR-13b: how many enqueued follow-backs per chat have NOT settled yet —
+   *  the in-flight read the busy answer makes. The tails map above is the
+   *  WAIT chain (it keeps each chat's last tail forever, so the next
+   *  enqueue serializes onto it) and never cleans up; this counter is what
+   *  knows "a write is running right now". */
+  private readonly followBacksInFlight = new Map<string, number>();
 
   constructor(
     private readonly stores: StoreContainer,
     private readonly objectives: ObjectiveService,
   ) {}
+
+  /** BR-13b: whether a follow-back plan write is in flight — the server's
+   *  ONE busy answer (server-busy.ts) reads this through the runtime
+   *  wiring, so a live merge is refused while a committed tracker state
+   *  would still write into the branch's plan. The clock advances
+   *  (`advanceByClock`) are detached fire-and-forget writes with no
+   *  registry of their own and stay outside this read. */
+  hasInFlightWork(): boolean {
+    return this.followBacksInFlight.size > 0;
+  }
 
   /**
    * Normalize (the plan routes' two 422 codes — the same shared
@@ -608,12 +624,21 @@ export class StoryPlanSync {
     const run = (this.followBackTails.get(key) ?? Promise.resolve())
       .catch(() => undefined)
       .then(() => this.runFollowBack(chatId, nextState));
+    // BR-13b: the enqueue marks the chat's write in flight until this tail
+    // settles — the busy answer's window. Overlapping enqueues for one chat
+    // each count their own tail (the chain serializes the writes, not the
+    // bookkeeping).
+    this.followBacksInFlight.set(key, (this.followBacksInFlight.get(key) ?? 0) + 1);
     const parked = run.catch((error: unknown) => {
       logger.warn(
         "follow-back failed for chat %s: %s",
         chatId as string,
         error instanceof Error ? error.message : String(error),
       );
+    }).finally(() => {
+      const left = (this.followBacksInFlight.get(key) ?? 1) - 1;
+      if (left <= 0) this.followBacksInFlight.delete(key);
+      else this.followBacksInFlight.set(key, left);
     });
     this.followBackTails.set(key, parked);
   }

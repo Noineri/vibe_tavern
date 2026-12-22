@@ -26,6 +26,9 @@ import {
 	RESTORE_EXIT_GRACE_MS,
 	RESTORE_HOLD_LIFT_MARGIN_MS,
 	__resetRestoreHoldForTests,
+	beginRestoreApply,
+	beginRestorePreparation,
+	endRestoreApply,
 	getRestoreHold,
 } from "../src/domain/backup/restore-hold.js";
 import { runStagingExclusive } from "../src/domain/backup/restore-service.js";
@@ -125,8 +128,8 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 			jest.advanceTimersByTime(RESTORE_EXIT_GRACE_MS + RESTORE_HOLD_LIFT_MARGIN_MS - 1);
 			expect(getRestoreHold()).toBe("staged");
 
-			// ...and at the window's end it lifts by itself: an exit that did
-			// not happen must not leave the owner with a Vibe Tavern that
+			// ...and at the window's end it lifts by itself: an exit that did not
+			// happen must not leave the owner with a Vibe Tavern that
 			// refuses everything.
 			jest.advanceTimersByTime(1);
 			expect(getRestoreHold()).toBe("idle");
@@ -137,5 +140,45 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 		} finally {
 			jest.useRealTimers();
 		}
+	});
+});
+
+describe("the applying hold (BR-13) — a live merge owns the state between its begin and its finally", () => {
+	it("moves preparing → applying → idle through the merge's two transitions", () => {
+		beginRestorePreparation();
+		expect(getRestoreHold()).toBe("preparing");
+		// The merge's apply step enters `applying` when the merge is about to
+		// write into the live database...
+		beginRestoreApply();
+		expect(getRestoreHold()).toBe("applying");
+		// ...and its finally leaves it, either way the merge ended — nothing
+		// may sit in `applying` after the finally.
+		endRestoreApply();
+		expect(getRestoreHold()).toBe("idle");
+	});
+
+	it("answers a staging asked for during an apply with the kept staging_in_progress conflict", async () => {
+		beginRestorePreparation();
+		beginRestoreApply();
+		let refusal: unknown = null;
+		try {
+			await runStagingExclusive(async () => "during-apply");
+		} catch (error) {
+			refusal = error;
+		}
+		const named = refusalOf(refusal);
+		expect(named.kind).toBe("Conflict");
+		expect(named.details?.reason).toBe("staging_in_progress");
+		// And the refused attempt changed nothing: the apply still owns the hold.
+		expect(getRestoreHold()).toBe("applying");
+	});
+
+	it("releases the hold either way — after the finally a staging is accepted again", async () => {
+		beginRestorePreparation();
+		beginRestoreApply();
+		endRestoreApply();
+		expect(getRestoreHold()).toBe("idle");
+		expect(await runStagingExclusive(async () => "after-apply")).toBe("after-apply");
+		expect(getRestoreHold()).toBe("staged");
 	});
 });

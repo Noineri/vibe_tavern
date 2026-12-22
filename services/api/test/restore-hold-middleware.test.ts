@@ -26,10 +26,10 @@
  */
 import { describe, expect, it, beforeEach, afterEach, afterAll } from "bun:test";
 import { Hono } from "hono";
-import { createRestoreHoldMiddleware, RESTORE_STAGED_AWAITING_RESTART } from "../src/server/restore-hold-middleware.js";
+import { createRestoreHoldMiddleware, RESTORE_MERGE_IN_PROGRESS, RESTORE_STAGED_AWAITING_RESTART } from "../src/server/restore-hold-middleware.js";
 import { createApp } from "../src/server/app-factory.js";
 import { makeRuntimeApi } from "./routes-test-builders.js";
-import { __resetRestoreHoldForTests, beginRestorePreparation, completeRestoreStaging } from "../src/domain/backup/restore-hold.js";
+import { __resetRestoreHoldForTests, beginRestoreApply, beginRestorePreparation, completeRestoreStaging, endRestoreApply } from "../src/domain/backup/restore-hold.js";
 import { domainErrorToJson, httpStatusForDomainError, isDomainError } from "../src/shared/errors.js";
 
 interface ErrorEnvelope {
@@ -132,6 +132,75 @@ describe("the grace-window middleware — the staged hold refuses writes, passes
 		expect(res.status).toBe(503);
 		const envelope = (await res.json()) as ErrorEnvelope;
 		expect(envelope.error.details?.reason).toBe(RESTORE_STAGED_AWAITING_RESTART);
+	});
+});
+
+describe("the merge window (BR-13) — the applying hold refuses writes with its own named 503", () => {
+	it("answers every write method on an ordinary route with restore_merge_in_progress and its own sentence", async () => {
+		const app = makeProbeApp();
+		beginRestorePreparation();
+		beginRestoreApply();
+		for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+			const res = await app.request("/probe", { method });
+			expect(res.status, method).toBe(503);
+			const envelope = (await res.json()) as ErrorEnvelope;
+			expect(envelope.error.kind).toBe("Unavailable");
+			expect(envelope.error.details?.reason).toBe(RESTORE_MERGE_IN_PROGRESS);
+			// The merge window's own sentence — a merge in progress is what is
+			// happening, never a pending restart (the staged window's answer).
+			expect(envelope.error.message).toBe("Vibe Tavern is merging a backup and does not accept changes right now.");
+		}
+	});
+
+	it("passes reads while a merge applies", async () => {
+		const app = makeProbeApp();
+		beginRestorePreparation();
+		beginRestoreApply();
+		for (const path of ["/health", "/api/backup/restore/status", "/api/backup/restore/progress", "/probe"]) {
+			const res = await app.request(path);
+			expect(res.status, path).toBe(200);
+		}
+	});
+
+	it("passes the backup staging and upload routes to the domain while a merge applies", async () => {
+		const app = makeProbeApp();
+		beginRestorePreparation();
+		beginRestoreApply();
+		for (const [path, expected] of [
+			["/api/backup/restore", "restore-staging"],
+			["/api/backup/archives/restore", "archive-staging"],
+			["/api/backup/upload", "upload-start"],
+			["/api/backup/upload/u1/chunk", "upload-chunk"],
+		] as const) {
+			const res = await app.request(path, { method: "POST" });
+			expect(res.status, path).toBe(200);
+			expect(await res.json(), path).toEqual({ reached: expected });
+		}
+	});
+
+	it("after the merge's release every method answers as before", async () => {
+		const app = makeProbeApp();
+		beginRestorePreparation();
+		beginRestoreApply();
+		endRestoreApply();
+		const res = await app.request("/probe", { method: "POST" });
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({ reached: "post" });
+	});
+
+	it("stands in the production middleware chain while a merge applies: a write is the named 503, /health answers", async () => {
+		const app = await createApp({ runtime: makeRuntimeApi({}) });
+		beginRestorePreparation();
+		beginRestoreApply();
+
+		const health = await app.request("/health");
+		expect(health.status).toBe(200);
+
+		const refused = await app.request("/api/chats", { method: "POST" });
+		expect(refused.status).toBe(503);
+		const envelope = (await refused.json()) as ErrorEnvelope;
+		expect(envelope.error.kind).toBe("Unavailable");
+		expect(envelope.error.details?.reason).toBe(RESTORE_MERGE_IN_PROGRESS);
 	});
 });
 

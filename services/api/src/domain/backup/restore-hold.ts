@@ -1,7 +1,8 @@
 /**
  * The restore hold (DATA_BACKUP_RESTORE_PLAN wave 9, RV-6): the ONE state
- * — idle, preparing, staged — that says whether a restore staging is
- * running or has been staged and is awaiting the process's exit. It
+ * — idle, preparing, staged, applying — that says whether a restore staging is
+ * running or has been staged and is awaiting the process's exit, or whether
+ * a live merge is writing into the database right now. It
  * replaces the bare module flag `runStagingExclusive` used before: a flag
  * released the moment the staging RETURNED let a second staging overwrite
  * the first's pending marker within the exit grace (the review measured
@@ -23,6 +24,19 @@
  *   pass (the staging routes to the domain, which answers with its own
  *   refusals — the upload path is how the user stages a repair, and the
  *   owner's rule of 2026-12-12 blocks nothing there).
+ * - `applying` (BR-13) — a live merge (the merge without a restart — the
+ *   owner's decisions quoted in DATA_BACKUP_RESTORE_PLAN item 17) is about
+ *   to write, or is writing, into the live database. The merge's apply step
+ *   enters it (`beginRestoreApply`, from `preparing` — the staging gate has
+ *   then already refused every competing staging) and the merge's `finally`
+ *   leaves it (`endRestoreApply`), EITHER WAY the merge ended; nothing may
+ *   sit in this state after the merge's finally — there is no lift timer
+ *   here, the finally is the only exit and the apply's caller owns it.
+ *   While it lasts the middleware refuses every write with the named 503
+ *   `restore_merge_in_progress` (same pass list as under `staged`), and a
+ *   staging asked for during an apply is the named Conflict
+ *   `staging_in_progress` — the apply is the in-flight work a second
+ *   staging must not overwrite.
  *
  * A staging that FAILS returns the hold to `idle` — the server keeps
  * serving so the user can pick another archive (the BR-6 contract). A
@@ -50,7 +64,7 @@ export const RESTORE_EXIT_GRACE_MS = 1_500;
  *  grace plus a short margin". */
 export const RESTORE_HOLD_LIFT_MARGIN_MS = 500;
 
-export type RestoreHoldState = "idle" | "preparing" | "staged";
+export type RestoreHoldState = "idle" | "preparing" | "staged" | "applying";
 
 let hold: RestoreHoldState = "idle";
 let liftTimer: ReturnType<typeof setTimeout> | null = null;
@@ -87,6 +101,23 @@ export function completeRestoreStaging(): void {
 /** `preparing` → `idle` — a staging that failed releases everything at
  *  once (the old flag's finally, kept). */
 export function abandonRestoreStaging(): void {
+	hold = "idle";
+}
+
+/** `preparing` → `applying` (BR-13): a live merge is about to write into
+ *  the live database. The caller is the merge's apply step (BR-13c wires
+ *  it; nothing calls it before that unit) — by its staging gate's contract
+ *  the hold is `preparing` when the apply begins, and the apply's own
+ *  `finally` is the only path out (`endRestoreApply`). */
+export function beginRestoreApply(): void {
+	hold = "applying";
+}
+
+/** `applying` → `idle` — the merge's apply has ended, EITHER WAY it ended:
+ *  the merge's `finally` calls this unconditionally, so no failure inside
+ *  the apply can leave the server refusing every write. Nothing may sit in
+ *  `applying` after the merge's finally. */
+export function endRestoreApply(): void {
 	hold = "idle";
 }
 
