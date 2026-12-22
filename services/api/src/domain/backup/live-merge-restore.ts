@@ -57,7 +57,13 @@
  *      one. Live content an operation overwrites moves aside WHOLE into the
  *      `replaced-<stamp>` folder in `backups/` (the prior-install
  *      inventory's own name shape) — never deleted.
- *   7. the accounting and the outcome — the merge's ONE accounting (RV-11:
+ *   7. the library-changed signal (BR-13d) — after the writes are complete
+ *      (the transaction and the operations) and BEFORE the hold is released:
+ *      `notifyLibraryChanged("merge")` awaits every holder's drop while
+ *      every write is still refused (`applying`), so no request reads a
+ *      stale holder after the release. A holder that fails is logged by
+ *      name and never leaves the hold stuck (the release is the finally).
+ *   8. the accounting and the outcome — the merge's ONE accounting (RV-11:
  *      the counts and reasons the applied outcome carries) derived from the
  *      engine's result, rendered on the log line, and recorded on the
  *      outcome — written through `writeResultBestEffort` and awaited before
@@ -129,6 +135,7 @@ import { scanMergePortraitFacts } from "./merge-portrait-facts.js";
 import { isSafeRelativeEntrySegment } from "./backup-manifest-parse.js";
 import { ASSET_FILE_EXTENSIONS } from "../asset/asset-service.js";
 import { readChatAssetIds } from "./merge-chat-asset-refs.js";
+import { notifyLibraryChanged } from "../library-changed.js";
 import { applyMergeOpsLive } from "../../server/live-merge-ops.js";
 import { RESULT_VERSION, writeResultBestEffort, type PendingRestoreResult } from "../../server/restore-result.js";
 
@@ -542,7 +549,19 @@ async function applyAdmitted(
 		move: input.moveOps,
 	});
 
-	// 7. The accounting (RV-11) and the outcome — ONE accounting, two
+	// 7. The library-changed signal (BR-13d): the writes are complete — the
+	// engine's transaction committed and the operations landed, each counted —
+	// so the server now learns "the library changed" WHILE THE HOLD STILL
+	// REFUSES EVERY WRITE: the holders drop what they hold before the release,
+	// and no request reads a stale holder after it (the release is the outer
+	// finally, and a failed holder never leaves the hold stuck — the failure
+	// is logged by name below and swallowed by the signal).
+	const failedHolders = await notifyLibraryChanged("merge");
+	if (failedHolders.length > 0) {
+		input.log(`[backup] merge-restore: ${failedHolders.length} in-memory holder(s) failed to drop on the library-changed signal: ${failedHolders.join(", ")}`);
+	}
+
+	// 8. The accounting (RV-11) and the outcome — ONE accounting, two
 	// renderings: the log line renders its numbers (the JSON skips included,
 	// every group named), and the outcome carries it to the status route.
 	// The drift reasons left with the staged copy: the live destination has

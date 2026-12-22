@@ -65,6 +65,7 @@ import { pendingRestoreMarkerPath } from "../src/domain/backup/restore-service.j
 import { __resetRestoreHoldForTests, getRestoreHold } from "../src/domain/backup/restore-hold.js";
 import { __resetRestoreProgressForTests, readRestoreProgressSnapshot, type RestoreProgressSnapshot, type RestoreProgressStep } from "../src/domain/backup/restore-progress.js";
 import { applyLiveMergeRestore } from "../src/domain/backup/live-merge-restore.js";
+import { __resetLibraryChangedForTests, onLibraryChanged } from "../src/domain/library-changed.js";
 import { pendingRestoreResultPath, readPendingRestoreResult, type PendingRestoreResult } from "../src/server/restore-result.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 import type { StatFreeBytes } from "../src/domain/backup/storage-errors.js";
@@ -255,18 +256,24 @@ beforeAll(async () => {
 }, 60_000);
 
 // The restore hold is process-global: the live merge releases it in its own
-// finally, and the reset is the shared-suite belt around every test.
+// finally, and the reset is the shared-suite belt around every test. The
+// library-changed subscription list is process-global the same way (BR-13d):
+// the signal tests subscribe, so every test starts and ends with an empty
+// list — a listener left behind would fire into this file's other merges.
 beforeEach(() => {
 	__resetRestoreHoldForTests();
 	__resetRestoreProgressForTests();
+	__resetLibraryChangedForTests();
 });
 afterEach(() => {
 	__resetRestoreHoldForTests();
 	__resetRestoreProgressForTests();
+	__resetLibraryChangedForTests();
 });
 afterAll(() => {
 	__resetRestoreHoldForTests();
 	__resetRestoreProgressForTests();
+	__resetLibraryChangedForTests();
 });
 
 describe("the live merge apply (BR-13c)", () => {
@@ -634,5 +641,69 @@ describe("the live merge's progress record (OF-13)", () => {
 			elapsedMs: null,
 			steps: [],
 		});
+	}, SLOW_TEST_TIMEOUT_MS);
+});
+
+describe("the live merge's library-changed signal (BR-13d)", () => {
+	it("a landed merge notifies exactly once, while the hold still refuses every write", async () => {
+		const target = await makeTarget("vt-live-merge-target-");
+		// The listener observes from inside the signal: the source, the hold's
+		// state at the moment the holders drop (still `applying` — the release
+		// must wait for them), and the call count (exactly once).
+		const observed: { calls: string[]; holds: string[] } = { calls: [], holds: [] };
+		const off = onLibraryChanged("chatOrder", (source) => {
+			observed.calls.push(source);
+			observed.holds.push(getRestoreHold());
+		});
+		try {
+			await runLiveMerge(target, "keep-both");
+		} finally {
+			off();
+		}
+		expect(observed.calls).toEqual(["merge"]);
+		expect(observed.holds).toEqual(["applying"]);
+		// After the notify the release happened: the merge's finally owns it.
+		expect(getRestoreHold()).toBe("idle");
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a refused merge — the busy answer — does not notify", async () => {
+		const target = await makeTarget("vt-live-merge-target-");
+		let calls = 0;
+		const off = onLibraryChanged("chatOrder", () => {
+			calls += 1;
+		});
+		let caught: unknown = null;
+		try {
+			await runLiveMerge(target, "keep-both", { isBusy: () => true });
+		} catch (error) {
+			caught = error;
+		} finally {
+			off();
+		}
+		expect(isDomainError(caught)).toBe(true);
+		expect(calls).toBe(0);
+	}, SLOW_TEST_TIMEOUT_MS);
+
+	it("a failed merge — a run that dies before the writes complete — does not notify", async () => {
+		const target = await makeTarget("vt-live-merge-target-");
+		let calls = 0;
+		const off = onLibraryChanged("chatOrder", () => {
+			calls += 1;
+		});
+		const failingWriteArchive = async (): Promise<void> => {
+			throw new Error("fixture archive failure before any write");
+		};
+		let caught: unknown = null;
+		try {
+			await runLiveMerge(target, "keep-both", { writeArchive: failingWriteArchive });
+		} catch (error) {
+			caught = error;
+		} finally {
+			off();
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(calls).toBe(0);
+		// The failure released the hold — the finally is the only exit.
+		expect(getRestoreHold()).toBe("idle");
 	}, SLOW_TEST_TIMEOUT_MS);
 });

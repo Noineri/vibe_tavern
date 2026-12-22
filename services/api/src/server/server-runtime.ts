@@ -58,6 +58,7 @@ import "../domain/agent/kinds/experience-kind.js";
 import "../domain/agent/kinds/script-kind.js";
 import "../domain/agent/kinds/sidechat-ooc-kind.js";
 import { createAgentSkillLibraries } from "./agent-skill-libraries.js";
+import { registerLibraryChangedSubscriptions } from "./library-changed-wiring.js";
 import { DiceService } from "../domain/dice/dice-service.js";
 import { ExperienceResourceService } from "../domain/interactive/experience-resource-service.js";
 import { ExperienceService } from "../domain/interactive/experience-service.js";
@@ -347,6 +348,11 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 		dataDir: config.dataDir,
 		getSkillCatalog: async () => (await skillLibraryService.listCatalog()).entries,
 	});
+	// BR-13d: the library-changed subscriptions — a live merge does not exit
+	// the process, so every holder of merged content drops what it holds when
+	// the apply lands. Registered once at boot, removed at the runtime
+	// teardown (the holders and their reasons: domain/library-changed.ts).
+	addRuntimeTeardown(registerLibraryChangedSubscriptions({ sessionRuntime, stores }));
 	const providerOrchestrator = new ProviderOrchestrator(providerProfileService);
 	const assetService = new AssetService(config.assetsDir, stores.content, (id) => stores.characters.resolveFolderName(id));
 	const summaryAssetLoader = (assetId: string) => assetService.loadBuffer(assetId);

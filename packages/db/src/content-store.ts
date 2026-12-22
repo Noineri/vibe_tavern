@@ -72,6 +72,21 @@ export class ContentStore {
 		return `${folder}/${entityId}`;
 	}
 
+	/**
+	 * Drop every cached read — the JSON entity cache and the text cache at
+	 * once. BR-13d (the merge without a restart): a live merge's media and
+	 * file operations replace folder content through the filesystem DIRECTLY
+	 * (the hook's appliers), so no write of theirs evicts anything here, and
+	 * a stale entry under a reused folder key (a persona id folder, a
+	 * suffix-reused character directory) would serve replaced content. The
+	 * server's library-changed signal clears the caches after an apply; the
+	 * next read repopulates from disk.
+	 */
+	clearReadCaches(): void {
+		this.cache.clear();
+		this.textCache.clear();
+	}
+
 	private resolvePath(folder: StorageFolder, entityId: string, displayName?: string): string {
 		if (displayName) {
 			const slug = displayName
