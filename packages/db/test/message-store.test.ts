@@ -673,36 +673,8 @@ describe("MessageStore TTS annotation (TPE-1)", () => {
     expect(variants[1]!.isSelected).toBeTrue();
   });
 
-  // ── Manual-warm availability read (owner ruling 2026-12-18) ───────────────
-  // The branch-level attachment probe behind the manual warm's early scope check:
-  // any message row or variant row of the branch carrying a non-empty attachment
-  // list answers true; null/empty-list columns answer false. LIMIT-1 probes, no
-  // rows materialized.
-
-  test("branchHasAttachments sees message rows, variant rows and only non-empty lists", async () => {
-    const user = await messages.addMessage({
-      chatId: "chat_1", branchId: "brnch_1",
-      role: "user", authorType: "user", content: "Question",
-    });
-    const tail = await messages.addMessage({
-      chatId: "chat_1", branchId: "brnch_1",
-      role: "assistant", authorType: "character", content: "Answer",
-    });
-    expect(await messages.branchHasAttachments("brnch_1")).toBe(false);
-    // An empty stored list is not an attachment.
-    await messages.updateMessageAttachments(user.id, "[]");
-    expect(await messages.branchHasAttachments("brnch_1")).toBe(false);
-    await messages.updateMessageAttachments(user.id, JSON.stringify([{ id: "att_1", assetId: "asset_1", type: "image", name: "img.png", mimeType: "image/png", sizeBytes: 8 }]));
-    expect(await messages.branchHasAttachments("brnch_1")).toBe(true);
-    await messages.updateMessageAttachments(user.id, null);
-    expect(await messages.branchHasAttachments("brnch_1")).toBe(false);
-    // A variant row of a branch message counts too.
-    const selected = await messages.getSelectedVariant(tail.id);
-    if (!selected) throw new Error("Missing selected variant");
-    await messages.updateVariantAttachments(selected.id, JSON.stringify([{ id: "att_2", assetId: "asset_2", type: "file", name: "notes.txt", mimeType: "text/plain", sizeBytes: 4 }]));
-    expect(await messages.branchHasAttachments("brnch_1")).toBe(true);
-    // Another branch stays clean.
-    db.insert(schema.chatBranches).values({ id: "brnch_2", chatId: "chat_1", parentBranchId: null, forkedFromMessageId: null, label: "side", createdAt: FIXED_NOW }).run();
-    expect(await messages.branchHasAttachments("brnch_2")).toBe(false);
-  });
+  // The branchHasAttachments probe (the manual warm's early availability read,
+  // owner ruling 2026-12-18) went with the withholding it served: the warm is the
+  // request the generation sends, attachments included (ORR-107, 2026-12-23), so
+  // nothing reads the branch-level probe any more.
 });

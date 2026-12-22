@@ -4,7 +4,7 @@ import type { AppDb, DbTransaction } from '../db-connection.js';
 import { resolveStoreRuntime, type StoreClock, type StoreIdGenerator } from '../persistence.js';
 import { extractThinkingTags } from '@vibe-tavern/domain';
 import { SceneBackfillRunStore } from './scene-backfill-run-store.js';
-import { readMessageRows, readSummaryHistory, mapMessageRow, mapRowVariant, branchHasAttachments, readBranchHistoryStamps } from './message-window.js';
+import { readMessageRows, readSummaryHistory, mapMessageRow, mapRowVariant, readBranchHistoryStamps } from './message-window.js';
 import {
   SelectedVariantContentMismatchError,
   SelectedVariantMismatchError,
@@ -74,13 +74,6 @@ export class MessageStore {
    *  binding's stamp and the automatic lanes' capture-time stamp run on every scope read. */
   async getBranchHistoryStamps(branchId: string): Promise<Array<Pick<Message, "id" | "position" | "updatedAt">>> {
     return readBranchHistoryStamps(this.db, branchId);
-  }
-
-  /** Whether any message of the branch, or any variant of one, carries a non-empty
-   *  attachment list — the manual warm's early availability read (owner ruling
-   *  2026-12-18, query in message-window.ts beside the other row reads). */
-  async branchHasAttachments(branchId: string): Promise<boolean> {
-    return branchHasAttachments(this.db, branchId);
   }
 
   async getSummaryHistory(branchId: string, from: number, to: number) {
