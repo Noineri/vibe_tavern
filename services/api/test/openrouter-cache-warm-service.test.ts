@@ -708,8 +708,14 @@ test("the real prepared wire captures only compatible text, with the original au
   await send({ reasoning: { effort: "low" } });
   await send({ tools: [{ type: "function" }] });
   await send({ messages: [{ role: "user", content: [{ type: "image_url" }] }, messages.at(-1)] });
+  // ORR-107 (owner ruling 2026-12-23: the warm is the request the generation sends): the tool
+  // fields joined the request fields the shared warm-request guard accepts, under the
+  // serializer's byte-stability proof (openrouter-manual-warm-attachments.test.ts) — the
+  // sliding capture now carries a tools field in its settings. The sliding lane's thinking door
+  // stays shut (a reasoning field still refuses) and an unknown content-part shape still refuses.
   expect(captured).toEqual([expect.objectContaining({ prefixBytes: PREFIX, messagesBytes: JSON.stringify(messages), boundary: 1, routeTag: ROUTE,
-    settings: expect.objectContaining({ cache_control: { type: "ephemeral" } }) }), undefined, undefined, undefined]);
+    settings: expect.objectContaining({ cache_control: { type: "ephemeral" } }) }), undefined,
+    expect.objectContaining({ settings: expect.objectContaining({ tools: [{ type: "function" }] }) }), undefined]);
   expect(captured[0]?.settings).not.toHaveProperty("messages");
   expect(captured[0]?.settings).not.toHaveProperty("max_tokens");
 });

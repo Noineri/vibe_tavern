@@ -480,7 +480,14 @@ test.each([true, false])("prepares the same Carbon Flex text and thinking withou
   await send({ ...body, tools: [{ type: "function" }] });
   await send({ ...body, plugins: [{ id: "web" }] });
   await send({ ...body, messages: [{ role: "user", content: [{ type: "image_url" }] }] });
-  expect(captured.slice(1)).toEqual([undefined, undefined, undefined]);
+  // ORR-107 (owner ruling 2026-12-23: the warm is the request the generation sends): the tool
+  // fields ride the warm under the serializer's byte-stability proof
+  // (openrouter-manual-warm-attachments.test.ts), so a tools field now carries its prepared
+  // replay; an unknown request field and an unknown content-part shape still refuse it. With
+  // warming off the feed prepares nothing at all, as above.
+  expect(captured.slice(1)).toEqual(warmingEnabled
+    ? [expect.objectContaining({ replayIdentity: expect.any(String), settings: expect.objectContaining({ tools: [{ type: "function" }] }) }), undefined, undefined]
+    : [undefined, undefined, undefined]);
   expect(sent).toHaveLength(4);
   const auto = { ...profile, openRouterModelPreferences: { [model]: { ...options, routeTag: null } } };
   const dispatch = () => { captured.push(undefined); return () => undefined; };

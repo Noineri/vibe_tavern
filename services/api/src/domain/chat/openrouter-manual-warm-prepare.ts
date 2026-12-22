@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import { COAUTHOR_TRANSPORT, effectiveContextBudget, GENERATION_MODE, isRecord, normalizeProviderType } from "@vibe-tavern/domain";
 import type { AssemblePromptResponse, ChatId, StoredProviderProfileRecord } from "@vibe-tavern/domain";
 import { generateText } from "ai";
-import type { ToolSet } from "ai";
+import type { ModelMessage, ToolSet } from "ai";
 import { isOfficialOpenRouterApiBaseUrl, type OpenRouterPinWire } from "../providers/provider-transport.js";
 import type { OpenRouterPreparedReplay } from "../../infrastructure/ai/provider-execution-types.js";
-import { prepareSdkMessages, resolveCompletionFormatHandoff, resolveModel, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
+import { prepareProviderTools, prepareSdkMessages, resolveCompletionFormatHandoff, resolveModel, toSdkMessages } from "../../infrastructure/ai/provider-executor-utils.js";
+import { VisionNotSupportedError } from "../../infrastructure/ai/vision-gate.js";
+import { VoiceTranscribeUnavailableError } from "../../infrastructure/ai/stt-gate.js";
 import { buildSamplerConfig } from "../../infrastructure/ai/sampler-mapper.js";
 import { reusableWarmText, warmRequestSettings } from "../../infrastructure/ai/openrouter-warm-request.js";
 import { applyOpenRouterCacheMarkers } from "../../infrastructure/ai/openrouter-cache-markers.js";
@@ -26,10 +28,23 @@ export type ManualWarmAnchor = { id: string; role: string } | null;
  * derives. */
 export type ManualWarmReplyPromptOptions = { model: string; contextBudget: number | null; responseReserve: number };
 
+/** The media seam the warm's serialization needs to carry attachments the way the generation
+ * carries them: the model's image-input capability (the same cached-catalogue fact the send path
+ * reads) and the send path's asset loader. The warm runs NO describe or transcribe step (owner
+ * ruling 2026-12-18: no extra attachment processing) — a stored description or transcript rides
+ * as text, an image rides as pixels only when the model takes them natively, and whatever the
+ * vision gate cannot deliver leaves the warm unsent. */
+export type ManualWarmMedia = {
+  hasVision: boolean;
+  assetLoader: (assetId: string) => Promise<Buffer | null>;
+};
+
 /** Prepare the warm request with the real provider serializer, never a network transport. The
  * prompt follows the branch's last message: an assistant reply keeps today's swipe prompt byte
- * for byte; otherwise the ordinary reply's prompt. The request stays text-only until ORR-107 —
- * the refusals below and `reusableWarmText` reject everything else. */
+ * for byte; otherwise the ordinary reply's prompt. The request is what the generation sends,
+ * attachments included (ORR-107, owner ruling 2026-12-23) — the same `prepareSdkMessages` and
+ * adapter serialization the send path runs; `reusableWarmText` stays the arbiter of what may be
+ * sent, so anything the serialized request carries that it refuses leaves the warm unsent. */
 export async function prepareOpenRouterManualWarm(input: {
   chatId: ChatId;
   message: ManualWarmAnchor;
@@ -38,8 +53,11 @@ export async function prepareOpenRouterManualWarm(input: {
   endpoint: OpenRouterEndpoint;
   chatRuntime: { assemblePromptPreview(chatId: ChatId, options: (RegenerationPromptOptions | ManualWarmReplyPromptOptions) & { readOnly: true }):
     Promise<AssemblePromptResponse & { tools?: ToolSet; coauthorModuleId?: string }> };
+  /** The attachment media seam (see {@link ManualWarmMedia}); resolved once per click's scope
+   * profile by the caller. Absent — a branch with attachments stays unsent; nothing is stripped. */
+  media?: ManualWarmMedia;
 }): Promise<OpenRouterPreparedReplay | undefined> {
-  const { chatId, message, profile, wire, endpoint, chatRuntime } = input;
+  const { chatId, message, profile, wire, endpoint, chatRuntime, media } = input;
   const model = profile.defaultModel;
   if (!model || model !== wire.model || !profile.keyRevision || profile.providerPreset !== "openrouter"
     || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || profile.generationMode !== GENERATION_MODE.chat) return undefined;
@@ -49,16 +67,23 @@ export async function prepareOpenRouterManualWarm(input: {
     : { model, contextBudget: effectiveContextBudget(profile.contextBudget, profile.tokenPadding), responseReserve: profile.maxTokens, readOnly: true }));
   const prefill = resolveEffectivePrefill(profile, prompt.prefill ?? undefined);
   const messages = toSdkMessages(prompt);
+  // ORR-107 (owner ruling 2026-12-23: the warm is the request the generation sends, attachments
+  // included): the attachment and tool refusals are gone. The serialized request below is what
+  // an ordinary generation serializes — the same `prepareSdkMessages`, with the vision gate when
+  // attachments ride — and `reusableWarmText` at the end stays the arbiter of what may be sent,
+  // so anything the serialized request carries that it refuses leaves the warm unsent. Nothing
+  // is dropped on the agent's own initiative to make a warm possible. A co-author module still
+  // refuses: that is not an RP chat's request.
+  if (prompt.coauthorModuleId) return undefined;
+  const hasAttachments = messages.some((item) => item.attachments?.length);
+  // Without the media seam the attachments cannot be serialized the way the generation
+  // serializes them: the warm stays unsent rather than stripped.
+  if (hasAttachments && !media) return undefined;
   // A compatible text prefill no longer refuses the warm (owner ruling 2026-12-18):
   // a manual warm matches an ordinary regeneration of the swipe as closely as
   // possible, and the regeneration sends its prefill — `prepareSdkMessages` below
   // carries it exactly the way it carries it there, as the trailing assistant
-  // message. Nothing is dropped on the agent's own initiative to make a warm
-  // possible: `reusableWarmText` below stays the arbiter of what may be sent, so
-  // anything the serialized request carries that it refuses leaves the warm unsent.
-  if (prompt.tools && Object.keys(prompt.tools).length > 0 || prompt.coauthorModuleId
-    || messages.some((item) => item.attachments?.length || item.role === "tool"
-      || item.role === "assistant" && item.toolCalls?.length)) return undefined;
+  // message.
   // A chat request needs a conversation message after the system one. When the assembled
   // conversation carries no user or assistant message — an empty branch; a greeting-only chat,
   // whose swipe's prompt is the system message alone — one user message with the text "."
@@ -69,7 +94,22 @@ export async function prepareOpenRouterManualWarm(input: {
   if (!messages.some((item) => item.role === "user" || item.role === "assistant")) {
     messages.push({ role: "user", content: "." });
   }
-  const { conversationMessages } = await prepareSdkMessages(messages, { prefill, providerType: normalizeProviderType(profile.providerPreset) });
+  let conversationMessages: ModelMessage[];
+  try {
+    ({ conversationMessages } = await prepareSdkMessages(messages, {
+      prefill,
+      providerType: normalizeProviderType(profile.providerPreset),
+      ...(hasAttachments && media
+        ? { visionGate: { hasVision: media.hasVision, visionModel: null }, assetLoader: media.assetLoader }
+        : {}),
+    }));
+  } catch (error) {
+    // The gate's named impossibilities — an image the model cannot take with no stored
+    // description, a voice note no transcript exists for — leave the warm unsent: the request
+    // cannot be reproduced correctly, so it is not sent (owner ruling 2026-12-18).
+    if (error instanceof VisionNotSupportedError || error instanceof VoiceTranscribeUnavailableError) return undefined;
+    throw error;
+  }
   let body: string | undefined;
   const capture: typeof fetch = Object.assign(async (_url: string | URL | Request, init?: RequestInit) => {
     if (typeof init?.body !== "string") throw new Error("Expected serialized chat request");
@@ -78,9 +118,13 @@ export async function prepareOpenRouterManualWarm(input: {
   }, { preconnect: () => { throw new Error("Offline transport cannot preconnect"); } });
   const format = resolveCompletionFormatHandoff(profile, prompt.completionFormat);
   const sdkModel = resolveModel(profile, model, COAUTHOR_TRANSPORT.chatCompletions, capture, format);
+  // The generation's tool definitions ride the same way the executor passes them, so the
+  // captured body carries the tools array the replay identity would hash (ORR-107; RP chats
+  // resolve no tools today — the seam exists for what the generation can send).
+  const providerTools = prepareProviderTools(prompt.tools);
   try {
     await generateText({ model: sdkModel, messages: conversationMessages, allowSystemInMessages: true,
-      maxRetries: 0, ...buildSamplerConfig(profile, model) });
+      maxRetries: 0, ...buildSamplerConfig(profile, model), ...(providerTools ? { tools: providerTools } : {}) });
   } catch (error) {
     if (body === undefined) throw error;
   }

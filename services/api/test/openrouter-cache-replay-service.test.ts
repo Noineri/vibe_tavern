@@ -1885,11 +1885,11 @@ test("B1.7 a tool history warms once with no tool role or marker, identically to
   } finally { h.service.dispose(); }
 });
 
-// B1.10 pinned (research row B1.10): the wire allowlist refuses any unknown request
-// field or multimodal message body outright — a future SDK field or a multimodal
-// message leaves the warm unsent after the click, with nothing stripped and nothing
-// sent partially understood. Thinking settings pass only through the explicit door.
-test("B1.10 the allowlist refuses unknown request fields and multimodal bodies outright", () => {
+// B1.10 rewritten (research row B1.10; ORR-107, owner ruling 2026-12-23: the warm is
+// the request the generation sends): the wire allowlist refuses any unknown request
+// field, message field or content-part shape outright — an unknown shape leaves the
+// warm unsent after the click, with nothing stripped and nothing partially understood.
+test("B1.10 the allowlist refuses unknown request fields and unknown part shapes outright", () => {
   const base = { model: routes[0].model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
   expect(reusableWarmText(base, true)).toBe(true);
   expect(reusableWarmText({ ...base, logit_bias: { "x": 1 } }, true)).toBe(false);
@@ -1897,7 +1897,7 @@ test("B1.10 the allowlist refuses unknown request fields and multimodal bodies o
   expect(reusableWarmText({ ...base, messages: [{ role: "user", content: "hi", new_future_field: {} }] }, true)).toBe(false);
   expect(reusableWarmText({ ...base, messages: [{ role: "assistant", content: "hi", reasoning: "thought" }] }, true)).toBe(false);
   expect(reusableWarmText({ ...base, messages: [{ role: "tool", content: [{ type: "tool-result" }] }] }, true)).toBe(false);
-  expect(reusableWarmText({ ...base, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, true)).toBe(false);
+  expect(reusableWarmText({ ...base, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, true)).toBe(true);
   expect(reusableWarmText({ ...base, reasoning: { effort: "low" } }, true)).toBe(true);
   expect(reusableWarmText({ ...base, reasoning: { effort: "low" } }, false)).toBe(false);
 });

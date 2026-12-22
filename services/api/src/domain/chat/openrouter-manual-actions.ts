@@ -8,6 +8,7 @@ import type { OpenRouterEndpointsRefresh } from "../providers/openrouter-endpoin
 import type { ProviderFetch } from "../providers/provider-fetch-factory.js";
 import { isOfficialOpenRouterApiBaseUrl } from "../providers/provider-transport.js";
 import { prepareManualDispatch } from "./openrouter-manual-dispatch.js";
+import type { ManualWarmMedia } from "./openrouter-manual-warm-prepare.js";
 import type { ManualReplayIntent } from "./openrouter-manual-replay.js";
 import type { ApprovedManualReplay, ObservedReplayOutcome, WarmDispatchResult } from "./openrouter-warm-replay-schedule.js";
 
@@ -43,6 +44,11 @@ export interface OpenRouterManualActionsDeps {
    *  moves the binding, so a mutation during a preparation ends the request not sent
    *  and a readiness read after one re-mints the action (owner ruling 2026-12-18). */
   historyStamp(branchId: string): Promise<string>;
+  /** The attachment media seam the warm's serialization needs (openrouter-manual-warm-prepare.ts),
+   *  resolved once per click's scope profile: the model's image-input capability over the
+   *  profile's cached catalogue facts plus the send path's asset loader. Absent — a branch with
+   *  attachments stays unsent; nothing is stripped to make a warm possible. */
+  media?(profile: Current["profile"]): Promise<ManualWarmMedia | undefined>;
   blocked(chatId: string): boolean;
   resolveFetch(profile: Current["profile"]): Promise<ProviderFetch | undefined>;
   /** Where one manual click's catalogue comes from: the local snapshot while valid, otherwise exactly one
@@ -207,8 +213,10 @@ export class OpenRouterManualActions {
       // One clock reading after the catalogue step dates the pin's verification and bounds how old the
       // catalogue may be: the pin accepts it as an observation no older than the local-catalogue window.
       const catalogueAt = this.deps.clock.now();
+      // The attachment media seam resolves once per click, on the fresh scope's profile.
+      const media = this.deps.media ? await this.deps.media(current.current.profile) : undefined;
       const prepared = await prepareManualDispatch({ chatId: brandId<ChatId>(chatId), branchId: intent.branchId, message: current.message ?? null,
-        profile: current.current.profile, chatRuntime: this.deps.chatRuntime,
+        profile: current.current.profile, chatRuntime: this.deps.chatRuntime, media,
         route: { refresh: catalogue, pricesFreshSince: catalogueAt - this.deps.catalogueValidMs }, now: catalogueAt,
         revalidate: async () => {
           const latest = await valid();

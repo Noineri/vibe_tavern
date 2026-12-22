@@ -1,5 +1,5 @@
 import { resolveProviderAuthorization, type ChatId, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
-import { prepareOpenRouterManualWarm, type ManualWarmAnchor } from "./openrouter-manual-warm-prepare.js";
+import { prepareOpenRouterManualWarm, type ManualWarmAnchor, type ManualWarmMedia } from "./openrouter-manual-warm-prepare.js";
 import { decideOpenRouterManual, resolvePaidWarmRoute, type OpenRouterReplayAdmissionInput } from "./openrouter-replay-admission.js";
 import { classifyManualReplay } from "./openrouter-warm-replay-schedule.js";
 
@@ -12,6 +12,9 @@ export async function prepareManualDispatch(input: {
   message: ManualWarmAnchor;
   profile: StoredProviderProfileWithAuthorization;
   chatRuntime: Parameters<typeof prepareOpenRouterManualWarm>[0]["chatRuntime"];
+  /** The attachment media seam (openrouter-manual-warm-prepare.ts), resolved once per click's
+   * scope profile; absent — a branch with attachments stays unsent. */
+  media?: ManualWarmMedia;
   route: OpenRouterReplayAdmissionInput["route"];
   now: number;
   revalidate(): Promise<{ now: number } | null>;
@@ -25,7 +28,7 @@ export async function prepareManualDispatch(input: {
     authKind: resolveProviderAuthorization(profile.authorization).authKind };
   const pin = resolvePaidWarmRoute({ ...route, now: input.now, model, tag: preference.routeTag, connection });
   if (!pin) return undefined;
-  const candidate = await prepareOpenRouterManualWarm({ chatId, message: input.message, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime });
+  const candidate = await prepareOpenRouterManualWarm({ chatId, message: input.message, profile, wire: pin.wire, endpoint: pin.endpoint, chatRuntime: input.chatRuntime, media: input.media });
   if (!candidate) return undefined;
   const final = await input.revalidate();
   if (!final) return undefined;
