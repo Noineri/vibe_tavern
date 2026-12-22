@@ -6,16 +6,17 @@
  * Both viewports render the same blocks — the settings modal's own
  * drill-down owns the mobile shape; nothing is hidden.
  *
- * A completed restore staging — from the upload flow or from the archives
- * list — swaps the section for the non-dismissable restart notice and locks
- * the leave guard: the modal cannot be closed while the staged restore waits
- * for the restart (the About update flow's non-dismissable law, the same
- * host guard; the server exits behind the answer, so there is nothing to go
- * back to). RV-13 extends the guard over the staging REQUEST itself: from
- * either path's confirm to the operation's end the modal cannot close — the
- * holds are counted, since the two paths can hold at once, and a hold left
- * by a staged staging is retired by the block's unmount under the notice.
- * While that notice is up, the open page asks `/health` every
+ * A completed replace restore staging — from the upload flow or from the
+ * archives list — swaps the section for the non-dismissable restart notice
+ * and locks the leave guard: the modal cannot be closed while the staged
+ * restore waits for the restart (the About update flow's non-dismissable
+ * law, the same host guard; the server exits behind the answer, so there is
+ * nothing to go back to). RV-13 extends the guard over the staging REQUEST
+ * itself: from either path's confirm to the operation's end the modal
+ * cannot close — the holds are counted, since the two paths can hold at
+ * once, and a hold left by a staged staging is retired by the block's
+ * unmount under the notice. While that notice is up, the open page asks
+ * `/health` every
  * second — the loading placeholder's own endpoint, interval and rules (RV-0)
  * plus the one distinction the placeholder can never have (RV-0b): the OLD
  * server answers ok through its whole exit grace, so a 200 counts only when
@@ -23,6 +24,18 @@
  * after staging; a 503 carrying `recovery` and a 500 reload like the
  * placeholder's own; a network error and a plain 503 keep waiting. Any
  * reload happens ONCE — after it the navigation owns the page.
+ *
+ * A MERGE is the other flow since BR-13 (the owner's decision: «так это же
+ * просто решается, блокируем интерфейс, пока слияние без перезапуска идет и
+ * все»): it applies while the server stays up, so nothing stages and
+ * nothing exits — the block's `applied` answer marks the return and
+ * reloads the page onto the recorded outcome, once. The interface is
+ * blocked by the server's own write refusals (the hold's named `503`) and
+ * by the leave guard while the section's own confirm runs — no overlay of
+ * our own. And because a confirming page can die (a phone locks, the
+ * network changes) while the merge goes on regardless, the poll below
+ * carries the ended-merge rule: the truth comes from the server's records,
+ * never from the fate of one request.
  *
  * On mount the section also reads the recorded restore outcome
  * (`GET /api/backup/restore/status`) and shows it as one notice — applied,
@@ -46,15 +59,21 @@
  * one-second interval). A page that did NOT confirm the restore and finds
  * one running shows the same steps the confirming page does — the
  * `RestoreProgressPanel` at the top, stood down while one of the section's
- * own blocks is drawing its display — and the preparation's completion
- * (`staged`) flips this page to the restart notice exactly like a confirmed
- * staging does.
+ * own blocks is drawing its display — and a replace preparation's
+ * completion (`staged`) flips this page to the restart notice exactly like
+ * a confirmed staging does. BR-13 adds the rule the merge needs: a record
+ * with mode `merge` that was active and is no longer ends a live merge
+ * this page may not have confirmed — the outcome is read once and compared
+ * with the record this page read on mount; changed, the page marks the
+ * return and reloads onto the outcome, once; unchanged or null, the page
+ * stands down (a refused or failed merge must keep its own visible
+ * refusal, never be reloaded away).
  *
  * Nothing here is a store: the section's state is component state,
  * and every fetch goes through the API seam (`api/backup-api.ts`,
  * `api/restore-progress-api.ts`).
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../../i18n/context.js";
 import type { TFunc } from "../../../i18n/context.js";
 import type { BackupRestoreStatus, MergeAccounting, MergePreviewDriftReason, RestoreProgressWireResponse } from "@vibe-tavern/api";
@@ -89,6 +108,10 @@ const OUTCOME_TITLE_KEYS = {
   "rolled-back": "settings_data_restore_outcome_rolled_back",
   failed: "settings_data_restore_outcome_failed",
 } as const;
+
+/** BR-13: an APPLIED MERGE takes its own title — the data is in place and
+ *  nothing was restarted, which the replace's applied sentence cannot say. */
+const MERGE_APPLIED_TITLE_KEY = "settings_data_restore_outcome_applied_merge";
 
 const INCOMPLETE_TITLE_KEY = "settings_data_restore_outcome_incomplete";
 
@@ -176,15 +199,39 @@ export function DataSettingsSection() {
   const [usageReload, setUsageReload] = useState(0);
 
   // The recorded outcome: read once on mount; a failure or a foreign body
-  // answers null (the seam's contract) and no notice shows.
+  // answers null (the seam's contract) and no notice shows. The read is
+  // also the ended-merge rule's BASELINE (BR-13): the outcome a poll reads
+  // after a live merge ends is compared against the record this page read
+  // on mount — the read's promise is shared, so the rule waits for the
+  // mount read to settle even when a merge's end beats it.
+  const mountOutcomeRef = useRef<BackupRestoreStatus>(null);
+  const mountOutcomeReadRef = useRef<Promise<BackupRestoreStatus> | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void fetchRestoreStatus().then((status) => {
-      if (!cancelled) setRestoreOutcome(status);
+    const read = fetchRestoreStatus().then((status) => {
+      if (!cancelled) {
+        mountOutcomeRef.current = status;
+        setRestoreOutcome(status);
+      }
+      return status;
     });
+    mountOutcomeReadRef.current = read;
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  // BR-13: the ONE mark-and-reload funnel for a merge that landed — the
+  // block's `applied` answer and the ended-merge rule's changed outcome
+  // both go through it. The reload happens ONCE: a second call (the two
+  // funnels can race within the same second) never reloads again — after
+  // the reload the navigation owns the page.
+  const mergeReloadUsed = useRef(false);
+  const markAndReload = useCallback(() => {
+    markRestoreReturn();
+    if (mergeReloadUsed.current) return;
+    mergeReloadUsed.current = true;
+    window.location.reload();
   }, []);
 
   // The preparation's progress (OF-13): while the section is open and no
@@ -192,18 +239,52 @@ export function DataSettingsSection() {
   // loading placeholder's interval, one ask at a time (the restart wait's
   // own shape: the next ask is scheduled only after the current answer
   // settled). An active record is the midway page's steps display; the
-  // staged fact IS the completion: this page flips to the restart notice
-  // exactly like the page that confirmed the restore did. The wait ends
-  // when the section unmounts or the notice takes over (its /health poll
-  // owns the page from there).
+  // staged fact IS the replace's completion: this page flips to the
+  // restart notice exactly like the page that confirmed the restore did.
+  // The wait ends when the section unmounts or the notice takes over (its
+  // /health poll owns the page from there).
   useEffect(() => {
     if (restoreStaged) return;
     let cancelled = false;
+    // BR-13, the ended-merge rule's two flags: whether a live merge was
+    // seen active (its active record carries mode "merge"), and whether
+    // the rule already decided — one decision per live merge, never a
+    // second one over a stale sequence.
+    let mergeWasActive = false;
+    let mergeRuleSpent = false;
     const poll = async (): Promise<void> => {
       const record = await fetchRestoreProgress();
       if (cancelled || record === null) return;
       setRestoreProgress(record);
-      if (record.staged) setRestoreStaged(true);
+      if (record.staged) {
+        setRestoreStaged(true);
+        return;
+      }
+      // BR-13: a record with mode "merge" that was active and is no longer
+      // (and is not staged) ends a live merge this page may not have
+      // confirmed — a phone can confirm it and die while the merge goes on
+      // regardless. The truth comes from the server's records, never from
+      // the fate of one request: the outcome is read once and compared
+      // with the record this page read on mount, through the existing
+      // `restoreRecordChanged` — changed → the return mark and the reload,
+      // once; unchanged or null → nothing, the page stands down. The
+      // comparison is why: a merge refused on a busy server or failed
+      // before its write leaves no new outcome, and that page must show
+      // its refusal, not reload it away.
+      if (record.mode === "merge" && record.active) {
+        // A NEW live merge re-arms the rule — each ended merge decides once.
+        mergeWasActive = true;
+        mergeRuleSpent = false;
+        return;
+      }
+      if (mergeWasActive && !mergeRuleSpent) {
+        mergeRuleSpent = true;
+        const baseline = (await mountOutcomeReadRef.current) ?? mountOutcomeRef.current;
+        if (cancelled) return;
+        const outcome = await fetchRestoreStatus();
+        if (cancelled) return;
+        if (restoreRecordChanged(baseline, outcome)) markAndReload();
+      }
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = (): void => {
@@ -217,7 +298,7 @@ export function DataSettingsSection() {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [restoreStaged]);
+  }, [restoreStaged, markAndReload]);
 
   // The return mark (RV-12, the supervisor's S-4): while the staged notice is
   // up, this tab is marked so the boot consume reopens THIS section after the
@@ -337,6 +418,7 @@ export function DataSettingsSection() {
       <DataBlock label={t("settings_data_restore_block")}>
         <RestoreBackupBlock
           onStaged={() => setRestoreStaged(true)}
+          onApplied={markAndReload}
           onStagingChange={handleStagingChange}
           progress={restoreProgress}
           onWaitChange={handleWaitChange}
@@ -366,19 +448,29 @@ export function DataSettingsSection() {
 
 /**
  * The recorded outcome as one notice — the staged notice's own markup, at
- * the top of the section: a check for an applied swap, the alert for a
- * rolled-back or failed one. The title names the outcome (an incomplete
- * recovery gets its own "did not finish" sentence); an APPLIED record
- * renders the restart's true numbers under it — an applied merge's
- * accounting parts (RV-11), else the swap's journaled item count — and any
- * record that may differ from the preview (RV-11's drift reasons, RV-6's
- * changed-after-copy fact) says so in its own sentence. The server's
- * technical line (the record's `detail`, else its stable `reason`) rides
- * under everything — the section's refusal idiom.
+ * the top of the section: a check for an applied restore, the alert for a
+ * rolled-back or failed one. The title names the outcome — an applied
+ * MERGE takes its own title since BR-13 (nothing was restarted), an
+ * incomplete recovery gets its own "did not finish" sentence — and an
+ * applied merge whose file operations did not all land names them under
+ * the title in the warning tone, with the count (BR-13c's `failedFiles`).
+ * An APPLIED record renders the restart's true numbers under it — an
+ * applied merge's accounting parts (RV-11), else the swap's journaled item
+ * count — and any record that may differ from the preview (RV-11's drift
+ * reasons, RV-6's changed-after-copy fact) says so in its own sentence.
+ * The server's technical line (the record's `detail`, else its stable
+ * `reason`) rides under everything — the section's refusal idiom.
  */
 function RestoreOutcomeNotice({ outcome }: { outcome: NonNullable<BackupRestoreStatus> }) {
   const { t } = useT();
   const applied = outcome.status === "applied";
+  // BR-13: an APPLIED MERGE takes the merge title — the data is in place,
+  // nothing was restarted — and names the file operations that did not land
+  // (the database's half is whole by the engine's one transaction, so the
+  // record stays applied; the failed files are named, never absorbed).
+  const mergeApplied = applied && outcome.mode === "merge";
+  const failedFiles =
+    mergeApplied && outcome.failedFiles !== undefined && outcome.failedFiles.length > 0 ? outcome.failedFiles : null;
   // OF-6: the forced start's own warning keyed on the reason the recovery
   // app's start-anyway action wrote — it outranks the plain failed sentence.
   const startAnyway = outcome.status === "failed" && outcome.reason === "damaged_marker_start_anyway";
@@ -412,8 +504,17 @@ function RestoreOutcomeNotice({ outcome }: { outcome: NonNullable<BackupRestoreS
       </span>
       <div className="min-w-0">
         <div className="text-[calc(var(--ui-fs)-1px)] font-semibold text-t1">
-          {t(startAnyway ? STARTED_OVER_DAMAGED_MARKER_TITLE_KEY : incomplete ? INCOMPLETE_TITLE_KEY : OUTCOME_TITLE_KEYS[outcome.status])}
+          {t(mergeApplied ? MERGE_APPLIED_TITLE_KEY : startAnyway ? STARTED_OVER_DAMAGED_MARKER_TITLE_KEY : incomplete ? INCOMPLETE_TITLE_KEY : OUTCOME_TITLE_KEYS[outcome.status])}
         </div>
+        {failedFiles !== null && (
+          // BR-13: the files sentence stands under the title in the warning
+          // tone, with the count — the previous data is in the backups
+          // folder, and the restore point the run wrote stays where a
+          // replace can use it.
+          <div className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-warning-text">
+            {t("settings_data_restore_outcome_files_failed_merge", { count: failedFiles.length })}
+          </div>
+        )}
         {countParts.map((part) => (
           <div key={part.key} className="mt-0.5 break-words text-[calc(var(--ui-fs)-2px)] text-t2">
             {t(part.key, { count: part.count })}

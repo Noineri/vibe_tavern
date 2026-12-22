@@ -119,6 +119,13 @@ const CODE_KEYS = {
    *  symbolic link — foreign state). Serves both the row's reason line and
    *  the removal refusal — one situation, one sentence. */
   priorInstallUnsafe: "settings_data_prior_installs_reason_unsafe",
+  /** BR-13: the server is busy (a generation or a run in flight) and
+   *  refuses a merge before any long work — the followable state is the
+   *  wait, then the merge again. */
+  mergeWhileBusy: "settings_data_restore_fail_merge_while_busy",
+  /** BR-13: a live merge is applying and the hold refuses every write with
+   *  the named `503` — the followable state is waiting for it to end. */
+  mergeInProgress: "settings_data_restore_fail_merge_in_progress",
 } as const;
 
 const FALLBACK_KEY = "settings_data_restore_fail_generic";
@@ -137,7 +144,10 @@ export type BackupRefusalKey =
  * (RV-6's holds), `protected_by_pending_restore` (RV-4's delete protection),
  * the RV-5b storage pair (`insufficient_space` reuses the recovery screen's
  * disk-full sentence — one copy of the owner-approved words), and BR-8's
- * `merge_apply_failed`. A code this build does not know still falls back —
+ * `merge_apply_failed`. BR-13 adds the live merge's pair: `merge_while_busy`
+ * (a busy server refuses a merge with the named `409`) and
+ * `restore_merge_in_progress` (the hold's named `503` for every write while
+ * a merge applies). A code this build does not know still falls back —
  * the generic sentence never lies, it just says less.
  */
 export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
@@ -161,6 +171,11 @@ export function backupRefusalKey(refusal: RefusedFacts): BackupRefusalKey {
     // stays with the generic fallback — a sentence that never lies.
     if (refusal.code === "prior_install_not_found") return CODE_KEYS.priorInstallGone;
     if (refusal.code === "unsafe_prior_install_path") return CODE_KEYS.priorInstallUnsafe;
+    // BR-13: the live merge's pair — a busy server refuses a merge before
+    // any long work, and every write inside a running merge is refused with
+    // the in-progress sentence.
+    if (refusal.code === "merge_while_busy") return CODE_KEYS.mergeWhileBusy;
+    if (refusal.code === "restore_merge_in_progress") return CODE_KEYS.mergeInProgress;
   }
   return FALLBACK_KEY;
 }

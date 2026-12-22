@@ -504,7 +504,7 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 		});
 	});
 
-	it("stages a restore and carries a refusal's facts", async () => {
+	it("stages a replace, applies a merge, refuses an untrustworthy body, and carries a refusal's facts", async () => {
 		globalThis.fetch = mockFetch(async (input, init) => {
 			record(String(input), init?.method ?? "GET", init?.body);
 			return jsonOk({ restartRequired: true });
@@ -512,6 +512,22 @@ describe("validateBackupUpload / restoreBackupUpload", () => {
 		const staged = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "replace" });
 		expect(staged).toEqual({ kind: "staged" });
 		expect(calls[0]?.body).toBe(JSON.stringify({ uploadId: "u", mode: "replace" }));
+
+		// BR-13: a merge's 200 carries `restartRequired: false` — the live
+		// apply landed BEFORE the answer; the body's one fact is the read.
+		globalThis.fetch = mockFetch(async () => jsonOk({ restartRequired: false }));
+		const applied = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "merge", conflictPolicy: "keep-current" });
+		expect(applied).toEqual({ kind: "applied" });
+
+		// A 200 without the truth-telling field (or a non-JSON 200) is
+		// refused as untrustworthy — the caller must never guess the flow.
+		globalThis.fetch = mockFetch(async () => jsonOk({}));
+		const noFact = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "merge" });
+		expect(noFact).toEqual({ kind: "refused", facts: { status: 200, code: null, message: null, detail: null } });
+
+		globalThis.fetch = mockFetch(async () => new Response("<html>gateway</html>", { status: 200 }));
+		const notJson = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "replace" });
+		expect(notJson).toEqual({ kind: "refused", facts: { status: 200, code: null, message: null, detail: null } });
 
 		globalThis.fetch = mockFetch(async () => errorBody(409, "staging_in_progress"));
 		const refused = await backupApi.restoreBackupUpload({ uploadId: "u", mode: "merge", conflictPolicy: "keep-both" });

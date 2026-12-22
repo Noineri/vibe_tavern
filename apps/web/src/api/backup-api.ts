@@ -366,11 +366,21 @@ export type MergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
 
 export type BackupRestoreOutcome =
   | { readonly kind: "staged" }
+  /** BR-13: the live merge applied before the answer — nothing is staged and
+   *  nothing exits; the page reloads itself onto the recorded outcome. */
+  | { readonly kind: "applied" }
   | { readonly kind: "refused"; readonly facts: RefusalFacts }
   | { readonly kind: "aborted" };
 
-/** `POST /api/backup/restore` — stage the validated upload; the 200 means the
- *  process is about to exit (the non-dismissable restart notice). */
+/**
+ * `POST /api/backup/restore` — run the confirmed restore. The 200 body's
+ * `restartRequired` is the ONE fact that tells the two paths apart (BR-13):
+ * `false` — a live merge, already applied to the working installation before
+ * the answer (the page reloads itself onto the outcome); `true` — a replace,
+ * staged and exiting for the swap (the non-dismissable restart notice). A
+ * body without a truth-telling `restartRequired` is refused as
+ * untrustworthy — the caller must never guess which flow it is in.
+ */
 export async function restoreBackupUpload(
   input: { uploadId: string; mode: "replace" | "merge"; conflictPolicy?: MergeConflictPolicy },
   signal?: AbortSignal,
@@ -387,7 +397,18 @@ export async function restoreBackupUpload(
     return signal?.aborted ? { kind: "aborted" as const } : { kind: "refused", facts: REFUSED_NO_ANSWER };
   }
   if (!response.ok) return { kind: "refused", facts: await refusalFacts(response) };
-  return { kind: "staged" };
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return { kind: "refused", facts: { status: response.status, code: null, message: null, detail: null } };
+  }
+  // Field-by-field over the one wire fact — never a blind cast, never a
+  // truthy/falsy read (only the literals decide).
+  const candidate = body as { restartRequired?: unknown } | null;
+  if (candidate?.restartRequired === false) return { kind: "applied" };
+  if (candidate?.restartRequired === true) return { kind: "staged" };
+  return { kind: "refused", facts: { status: response.status, code: null, message: null, detail: null } };
 }
 
 // ─── Archives already in backups/ ────────────────────────────────────────────

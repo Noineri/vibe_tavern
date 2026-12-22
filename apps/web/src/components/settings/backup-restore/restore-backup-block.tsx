@@ -9,10 +9,21 @@
  * current — the lorebook import's pair and wording (`import_merge` /
  * `import_replace`, the plan's named source) — then, for a merge with
  * conflicts, ONE choice for all of them → the destructive confirm — which
- * carries the restart warning when the restore was confirmed from ANOTHER
- * device (RV-0: Vibe Tavern will close and must be started again on the
- * device it runs on) — → the section's non-dismissable restart
- * notice (`onStaged`). A merge ALWAYS sends its policy: the keep-current
+ * names the flow's truth per mode since BR-13: a replace restarts Vibe
+ * Tavern (the RV-0 remote warning when the confirmation came from ANOTHER
+ * device), a merge applies while the server runs and restarts nothing (the
+ * remote line names the blocked interface instead). The confirm's answer
+ * follows the mode too: a replace hands over to the section's
+ * non-dismissable restart notice (`onStaged`); a merge answers
+ * `applied` — the section marks the return and reloads the page onto the
+ * recorded outcome (`onApplied`), and this block keeps its hold armed until
+ * the reload takes the page (the staged path's own shape). A merge whose
+ * request ended WITHOUT an answer does not fail at once: the merge goes on
+ * in the server regardless of one request's fate, so while the polled
+ * record is still active the wait display stands, and the block decides
+ * only when the record is no longer active — after one poll interval, which
+ * gives the section's ended-merge rule the time to reload the page when the
+ * merge landed. A merge ALWAYS sends its policy: the keep-current
  * default when the preview had no conflicts (a conflict-free merge has
  * nothing to resolve), the chosen one otherwise; a replace sends none. A
  * refusal draws ONE mapped sentence (`backup-refusal-key.ts`) with the
@@ -35,10 +46,11 @@
  * names the step the server's preparation is at, so a gigabyte archive's
  * validation or staging is no longer one static sentence; the display is
  * also where the page learns that the preparation runs in Vibe Tavern
- * itself (the page may be closed and the phone locked), that stopping the
- * app before it finishes changes nothing, and that the app closes when the
- * preparation completes. The armed wait (`onWaitChange`) stands the
- * section's midway panel down while this block's display is up.
+ * itself (the page may be closed and the phone locked), and that a stop
+ * before the finish changes nothing. Since BR-13 the mode decides what the
+ * end looks like: a replace's app closes by itself for the swap, a merge's
+ * page returns by itself with the outcome. The armed wait (`onWaitChange`)
+ * stands the section's midway panel down while this block's display is up.
  *
  * Segmented controls carry `wrap mobileFill mobileSelect` (the scope/depth
  * idiom): Russian runs 20–30% longer than EN, so nothing here has a fixed
@@ -62,7 +74,7 @@ import { useIsMobile } from "../../../hooks/use-mobile.js";
 import { formatArchiveDate } from "../../../lib/format-archive-date.js";
 import { formatBytes } from "../../../lib/format-bytes.js";
 import { backupEntityLabelKey } from "./entity-labels.js";
-import { RestoreProgressDetail } from "./restore-progress.js";
+import { RestoreProgressDetail, RESTORE_PROGRESS_POLL_INTERVAL_MS } from "./restore-progress.js";
 import { DestructiveConfirmModal } from "../../shared/destructive-confirm-modal.js";
 import { Icons } from "../../shared/icons.js";
 import { SegmentedControl } from "../../shared/SegmentedControl.js";
@@ -81,7 +93,15 @@ type Phase =
       readonly mode: "merge" | "replace";
       readonly conflictPolicy: MergeConflictPolicy;
     }
-  | { readonly kind: "staging" }
+  | {
+      readonly kind: "staging";
+      /** BR-13: non-null while this merge's request ended WITHOUT an answer
+       *  and the block is in its deciding window — the wait display stands
+       *  while the polled record is still active; the facts fail the phase
+       *  once the record is no longer active and one poll interval passed
+       *  (the deciding effect below). Null on the ordinary staging path. */
+      readonly mergeNoAnswer: RefusalFacts | null;
+    }
   | { readonly kind: "failed"; readonly facts: RefusalFacts };
 
 /** The lorebook import's mode pair order (merge first, the plan's source). */
@@ -121,8 +141,12 @@ function hasConflicts(preview: BackupValidateWireResponse): boolean {
   return false;
 }
 
-export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWaitChange }: {
+export function RestoreBackupBlock({ onStaged, onApplied, onStagingChange, progress, onWaitChange }: {
   onStaged: () => void;
+  /** BR-13: the confirm's answer was `applied` — the live merge landed. The
+   *  section marks the return and reloads the page onto the recorded
+   *  outcome, once. */
+  onApplied: () => void;
   /** RV-13: armed while this block's staging request is in flight — the
    *  section's leave guard holds departure until the operation ends. */
   onStagingChange: (active: boolean) => void;
@@ -174,6 +198,30 @@ export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWait
       onWaitChange(false);
     };
   }, [waiting, onWaitChange]);
+
+  // BR-13: the deciding window after a merge's request ended without an
+  // answer. The merge goes on in the server regardless of one request's
+  // fate, so while the polled record is still active the wait display
+  // stands and no decision is made. When the record is no longer active,
+  // one poll interval is given to the section's ended-merge rule — it
+  // reloads the page when the merge landed — and only then does the block
+  // conclude nothing landed: the refusal's sentence shows and the hold is
+  // released. A record turning active again (a newer preparation) re-arms
+  // the wait and cancels the pending decision.
+  const mergeNoAnswer = phase.kind === "staging" ? phase.mergeNoAnswer : null;
+  useEffect(() => {
+    if (mergeNoAnswer === null) return;
+    // A record that has not arrived yet is "not known" — the decision waits
+    // for the section's poll to say whether a merge still runs; it answers
+    // within the second. Active: the wait stands, no decision.
+    if (progress === null || progress.active) return;
+    const timer = setTimeout(() => {
+      setPhase({ kind: "failed", facts: mergeNoAnswer });
+      stagingHoldArmed.current = false;
+      onStagingChange(false);
+    }, RESTORE_PROGRESS_POLL_INTERVAL_MS);
+    return () => clearTimeout(timer);
+  }, [mergeNoAnswer, progress, onStagingChange]);
 
   const onPick = async (picked: FileList | null): Promise<void> => {
     const file = picked?.[0];
@@ -230,7 +278,7 @@ export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWait
     if (phase.kind !== "preview") return;
     const { uploadId, mode, conflictPolicy } = phase;
     const op = ++operationSeq.current;
-    setPhase({ kind: "staging" });
+    setPhase({ kind: "staging", mergeNoAnswer: null });
     stagingHoldArmed.current = true;
     onStagingChange(true);
     const staged = await restoreBackupUpload({
@@ -244,6 +292,14 @@ export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWait
       conflictPolicy: mode === "merge" ? conflictPolicy : undefined,
     });
     if (op !== operationSeq.current) return;
+    if (staged.kind === "applied") {
+      // BR-13: the live merge landed BEFORE the answer — the section marks
+      // the return and reloads the page onto the recorded outcome. The hold
+      // stays armed exactly like the staged path's: the reload takes the
+      // page, and the unmount release retires the hold's count.
+      onApplied();
+      return;
+    }
     if (staged.kind === "staged") {
       // The hold stays armed: the restart notice holds the guard, and the
       // unmount release (this block leaves with the section's swap) retires
@@ -251,12 +307,32 @@ export function RestoreBackupBlock({ onStaged, onStagingChange, progress, onWait
       onStaged();
       return;
     }
-    stagingHoldArmed.current = false;
-    onStagingChange(false);
     if (staged.kind === "aborted") {
+      stagingHoldArmed.current = false;
+      onStagingChange(false);
       setPhase({ kind: "idle" });
       return;
     }
+    // BR-13: a MERGE whose request ended without an answer (the seam's
+    // REFUSED_NO_ANSWER facts — all four null) does not fail at once: the
+    // merge goes on in the server regardless. The deciding window (the
+    // effect above) holds the wait display while the polled record is
+    // active and decides after the record settles. A REPLACE keeps
+    // today's behaviour — the refusal fails at once with its sentence.
+    // A refusal WITH an answer (the 409 `merge_while_busy`, a validation
+    // refusal, a 500) fails at once under either mode, below.
+    if (
+      mode === "merge" &&
+      staged.facts.status === null &&
+      staged.facts.code === null &&
+      staged.facts.message === null &&
+      staged.facts.detail === null
+    ) {
+      setPhase({ kind: "staging", mergeNoAnswer: staged.facts });
+      return;
+    }
+    stagingHoldArmed.current = false;
+    onStagingChange(false);
     setPhase({ kind: "failed", facts: staged.facts });
   };
 
@@ -508,13 +584,22 @@ function PreviewBody({ phase, onMode, onPolicy, onConfirm }: {
           title={t("recovery_confirm_title", { date: confirmDate })}
           body={
             <>
+              {/* The body names the flow's truth per mode: a replace applies
+                  at the next start and the app closes; a merge (BR-13) runs
+                  while the server stays up and restarts nothing. */}
               {phase.mode === "replace"
                 ? t("settings_data_restore_confirm_replace_body")
                 : t("settings_data_restore_confirm_merge_body")}
-              {/* RV-0: a restore confirmed from another device closes Vibe
-                  Tavern there — the owner's warning, in the plan's wording. */}
+              {/* A confirmation that did not come from the device itself
+                  says where the operation runs: a replace closes Vibe Tavern
+                  there (RV-0, the owner's warning, in the plan's wording); a
+                  merge blocks that device's interface while it lasts. */}
               {!preview.directLocal && (
-                <span className="mt-2 block">{t("settings_data_restore_confirm_remote_body")}</span>
+                <span className="mt-2 block">
+                  {phase.mode === "replace"
+                    ? t("settings_data_restore_confirm_remote_body")
+                    : t("settings_data_restore_confirm_remote_merge_body")}
+                </span>
               )}
             </>
           }

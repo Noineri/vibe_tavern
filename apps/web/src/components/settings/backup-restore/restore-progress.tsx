@@ -22,12 +22,19 @@
  *   page loses its preview, so nothing may promise that the page can be
  *   closed or that the application will close.
  * - a STAGING (a confirmed restore — the mode is named): the running time,
- *   the lead sentence above the list, the list, and the two sentences under
- *   it — the application closes by itself once the preparation is complete,
- *   and a stop before the end applies nothing.
- *   (BR-13c removed the second-pass sentence: the repeated step flag left
- *   with the merge's staged copy — the restore point's retake just moves
- *   the running mark back, and the lead sentence stands.)
+ *   the lead sentence above the list, the list, and the sentences under
+ *   it. Since BR-13 the mode chooses them:
+ *   - a MERGE applies to the working installation while the server runs —
+ *     nothing is staged and nothing exits: the merge lead (the page can be
+ *     closed and the phone locked), and under the list the merge sentence
+ *     (no changes are accepted while it writes; the page returns by itself
+ *     and shows the outcome). No step runs a second time any more — the
+ *     second-pass sentences left with the merge's staged copy (BR-13c), and
+ *     a live merge has no staged copy at all.
+ *   - a REPLACE stages and exits: today's lead and the closing sentence,
+ *     unchanged.
+ *   - the stop sentence is the SHARED one — a stop before the end applies
+ *     nothing under either mode.
  *
  * The list IS the server's: the record carries the ordered steps with each
  * one's state (done / running / waiting), and this display renders it as it
@@ -134,10 +141,19 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 	}
 
 	const preview = progress.mode === null;
+	// BR-13: the mode chooses the sentences — a merge promises no restart (it
+	// applies while the server runs and the page returns by itself), a
+	// replace keeps the closing flow's sentences.
+	const merge = progress.mode === "merge";
 	const elapsedText = progress.elapsedMs === null ? null : formatElapsed(progress.elapsedMs + Math.max(0, nowMs - receivedAtRef.current));
-	// The sentence above the list: the staging's lead (a preview validation
+	// The sentence above the list: the staging's lead — the merge's for a
+	// live merge, the closing flow's for a replace (a preview validation
 	// draws no sentence above the list).
-	const aboveListKey = preview ? null : ("settings_data_restore_progress_lead" as const);
+	const aboveListKey: Parameters<TFunc>[0] | null = preview
+		? null
+		: merge
+			? "settings_data_restore_progress_lead_merge"
+			: "settings_data_restore_progress_lead";
 
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5">
@@ -197,7 +213,12 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 			</div>
 			{!preview && (
 				<>
-					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">{t("settings_data_restore_progress_next")}</div>
+					{/* The completion sentence follows the mode: the merge's page
+					    returns by itself with the outcome; the replace's closes
+					    Vibe Tavern for the swap. The stop sentence is shared. */}
+					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+						{t(merge ? "settings_data_restore_progress_next_merge" : "settings_data_restore_progress_next")}
+					</div>
 					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">{t("settings_data_restore_progress_stop")}</div>
 				</>
 			)}

@@ -13,7 +13,9 @@
  * code — unreachable from a listed row — still falls back. OF-5 (owner
  * 2026-12-13) moves the vanished-archive and busy-staging rows to the
  * section's own sentences: the recovery screen's ones instruct pressing
- * "Back", a button the Data section does not have.
+ * "Back", a button the Data section does not have. BR-13 adds the live
+ * merge's pair — the busy-server refusal of a merge and the applying hold's
+ * write refusals.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -73,6 +75,16 @@ describe("backupRefusalKey", () => {
 
 	test("a failed merge engine draws the merge sentence — nothing was changed (BR-8)", () => {
 		expect(backupRefusalKey({ status: 422, code: "merge_apply_failed" })).toBe("settings_data_restore_fail_merge");
+	});
+
+	// BR-13: the live merge's pair — a busy server refuses a merge before any
+	// long work, and the applying hold refuses every write with the named 503.
+	test("a merge refused on a busy server draws the busy-server sentence (BR-13)", () => {
+		expect(backupRefusalKey({ status: 409, code: "merge_while_busy" })).toBe("settings_data_restore_fail_merge_while_busy");
+	});
+
+	test("a write refused while a live merge applies draws the in-progress sentence (BR-13)", () => {
+		expect(backupRefusalKey({ status: 503, code: "restore_merge_in_progress" })).toBe("settings_data_restore_fail_merge_in_progress");
 	});
 
 	// RV-13: the two client-synthesized codes the upload flow answers with

@@ -106,6 +106,9 @@ const { i18next, initI18n } = await import("../../../i18n/i18n.js");
 // the five-digit sentence reads the same, which is how 7b1e8f980 shipped
 // green).
 const { formatGroupedNumber } = await import("../../../lib/format-grouped-number.js");
+// BR-13: the applied merge's return mark — the sessionStorage key the boot
+// consume reads (the pin asserts the mark the applied path sets).
+const { RESTORE_RETURN_KEY } = await import("./restore-return-mark.js");
 const enLocale = (await import("../../../i18n/locales/en.json")).default;
 const ruLocale = (await import("../../../i18n/locales/ru.json")).default;
 
@@ -609,7 +612,11 @@ beforeEach(() => {
         await new Promise<void>((resolve) => { releaseRestore = resolve; });
       }
       if (restoreRefusal === "busy") return stagingBusyRefusal();
-      return reply({ restartRequired: true });
+      // BR-13: the mode decides the answer, as on the server — a merge
+      // applies live and answers `restartRequired: false`; a replace stages
+      // and answers `restartRequired: true` for the exit.
+      const requestedMode = (JSON.parse(String(init?.body)) as { mode?: string } | null)?.mode;
+      return reply(requestedMode === "merge" ? { restartRequired: false } : { restartRequired: true });
     }
     if (method === "POST" && url === "/api/backup/archives/restore") {
       if (parkNextArchiveRestore) {
@@ -959,52 +966,71 @@ describe("restore flow", () => {
   test("merge with the conflict choice: the RadioGroup renders and the CHOSEN policy rides the restore POST", async () => {
     // The contract's named scenario. PREVIEW carries chats.conflict = 2, the
     // mode defaults to merge — the ONE choice for all conflicts renders as
-    // the Radix radio group (the recovery dialog's engine).
-    const view = render(<DataSettingsSection />);
-    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    fireEvent.change(input, { target: { files: [pickedFile()] } });
-    await view.findByText("settings_data_restore_preview_title_versioned");
+    // the Radix radio group (the recovery dialog's engine). BR-13: the
+    // merge applies live — the section's applied path reloads the page onto
+    // the outcome; no restart notice ever shows.
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      const view = render(<DataSettingsSection />);
+      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [pickedFile()] } });
+      await view.findByText("settings_data_restore_preview_title_versioned");
 
-    // The one choice for all conflicts, in the plan's order — all three radios.
-    expect(view.getByText("settings_data_restore_conflict_choice")).toBeTruthy();
-    expect(view.getByRole("radio", { name: "settings_data_restore_conflict_keep_current" })).toBeTruthy();
-    expect(view.getByRole("radio", { name: "settings_data_restore_conflict_take_backup" })).toBeTruthy();
-    const keepBoth = view.getByRole("radio", { name: "settings_data_restore_conflict_keep_both" }) as HTMLInputElement;
-    expect(keepBoth.getAttribute("aria-checked")).toBe("false");
+      // The one choice for all conflicts, in the plan's order — all three radios.
+      expect(view.getByText("settings_data_restore_conflict_choice")).toBeTruthy();
+      expect(view.getByRole("radio", { name: "settings_data_restore_conflict_keep_current" })).toBeTruthy();
+      expect(view.getByRole("radio", { name: "settings_data_restore_conflict_take_backup" })).toBeTruthy();
+      const keepBoth = view.getByRole("radio", { name: "settings_data_restore_conflict_keep_both" }) as HTMLInputElement;
+      expect(keepBoth.getAttribute("aria-checked")).toBe("false");
 
-    // The user's choice: keep BOTH — and that exact policy must reach the wire.
-    fireEvent.click(keepBoth);
-    expect((view.getByRole("radio", { name: "settings_data_restore_conflict_keep_both" }) as HTMLInputElement).getAttribute("aria-checked")).toBe("true");
+      // The user's choice: keep BOTH — and that exact policy must reach the wire.
+      fireEvent.click(keepBoth);
+      expect((view.getByRole("radio", { name: "settings_data_restore_conflict_keep_both" }) as HTMLInputElement).getAttribute("aria-checked")).toBe("true");
 
-    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
-    // The merge confirm is the merge body — and the confirm stages the merge.
-    expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
-    const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
-    expect(confirm.length).toBe(1);
-    fireEvent.click(confirm[0] as HTMLButtonElement);
+      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+      // The merge confirm is the merge body — and the confirm runs the merge.
+      expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      expect(confirm.length).toBe(1);
+      fireEvent.click(confirm[0] as HTMLButtonElement);
 
-    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
-    // THE pin: the chosen policy, not a constant and not undefined, is on the wire.
-    expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-both" })]);
+      // The `applied` answer: the page marks the return and reloads itself
+      // onto the outcome — once. The restart notice is the replace's flow
+      // and never shows for a merge.
+      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1));
+      expect(window.sessionStorage.getItem(RESTORE_RETURN_KEY)).toBe("1");
+      expect(view.queryByText("settings_data_restore_staged_title")).toBeNull();
+      // THE pin: the chosen policy, not a constant and not undefined, is on the wire.
+      expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-both" })]);
+    } finally {
+      reloadSpy.mockRestore();
+    }
   });
 
   test("the default conflict policy rides the POST when the user does not touch the radios", async () => {
-    const view = render(<DataSettingsSection />);
-    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    fireEvent.change(input, { target: { files: [pickedFile()] } });
-    await view.findByText("settings_data_restore_preview_title_versioned");
+    // BR-13: the confirm's applied answer reloads the page onto the outcome
+    // — the boundary below is the wire body, the same as before.
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      const view = render(<DataSettingsSection />);
+      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [pickedFile()] } });
+      await view.findByText("settings_data_restore_preview_title_versioned");
 
-    // Merge is the default; the default policy is keep-current — the radio
-    // starts checked, and confirming as-is puts it on the wire.
-    expect((view.getByRole("radio", { name: "settings_data_restore_conflict_keep_current" }) as HTMLInputElement).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
-    expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
-    const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
-    fireEvent.click(confirm[0] as HTMLButtonElement);
-    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
-    expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
+      // Merge is the default; the default policy is keep-current — the radio
+      // starts checked, and confirming as-is puts it on the wire.
+      expect((view.getByRole("radio", { name: "settings_data_restore_conflict_keep_current" }) as HTMLInputElement).getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+      expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1));
+      expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
+    } finally {
+      reloadSpy.mockRestore();
+    }
   });
 
   // RV-0 (the closing review's finding F): with a zero-conflict preview the
@@ -1017,34 +1043,42 @@ describe("restore flow", () => {
   // same boundary the server re-gates behind.
   test("a merge with no conflicts still sends the keep-current default, valid against the real wire schema", async () => {
     validateAnswer = PREVIEW_NO_CONFLICTS;
-    const view = render(<DataSettingsSection />);
-    fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    fireEvent.change(input, { target: { files: [pickedFile()] } });
-    await view.findByText("settings_data_restore_preview_title_versioned");
+    // BR-13: the applied answer's proof is the reload (the outcome follows
+    // it), not a restart notice.
+    const reloadSpy = spyOn(window.location, "reload").mockImplementation(() => {});
+    try {
+      const view = render(<DataSettingsSection />);
+      fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
+      const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, { target: { files: [pickedFile()] } });
+      await view.findByText("settings_data_restore_preview_title_versioned");
 
-    // Nothing is in conflict: no legend row, and NO policy radios — the user
-    // is never asked a question that cannot change the result.
-    expect(view.queryByText("settings_data_merge_legend_conflict", { exact: false })).toBeNull();
-    expect(view.queryByRole("radio", { name: "settings_data_restore_conflict_keep_current" })).toBeNull();
+      // Nothing is in conflict: no legend row, and NO policy radios — the user
+      // is never asked a question that cannot change the result.
+      expect(view.queryByText("settings_data_merge_legend_conflict", { exact: false })).toBeNull();
+      expect(view.queryByRole("radio", { name: "settings_data_restore_conflict_keep_current" })).toBeNull();
 
-    fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
-    const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
-    expect(confirm.length).toBe(1);
-    fireEvent.click(confirm[0] as HTMLButtonElement);
-    expect(await view.findByText("settings_data_restore_staged_title")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
+      const confirm = view.getAllByRole("button", { name: "recovery_restore_choose" });
+      expect(confirm.length).toBe(1);
+      fireEvent.click(confirm[0] as HTMLButtonElement);
+      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1));
 
-    // THE pin: the default rides the wire even with no conflicts on screen.
-    expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
-    const { backupRestoreRequestSchema } = await import("@vibe-tavern/api-contracts");
-    const parsed = backupRestoreRequestSchema.safeParse(JSON.parse(String(restoreBodies[0])));
-    expect(parsed.success).toBe(true);
+      // THE pin: the default rides the wire even with no conflicts on screen.
+      expect(restoreBodies).toEqual([JSON.stringify({ uploadId: "upload-1", mode: "merge", conflictPolicy: "keep-current" })]);
+      const { backupRestoreRequestSchema } = await import("@vibe-tavern/api-contracts");
+      const parsed = backupRestoreRequestSchema.safeParse(JSON.parse(String(restoreBodies[0])));
+      expect(parsed.success).toBe(true);
+    } finally {
+      reloadSpy.mockRestore();
+    }
   });
 
-  // RV-0: a restore confirmed from another device warns, in the confirm,
-  // that Vibe Tavern will close and must be started again on the device it
-  // runs on (the owner's remote-boundary decision of 2026-12-12).
-  test("a restore confirmed from another device carries the restart warning in the confirm", async () => {
+  // RV-0 + BR-13: a restore confirmed from another device says where the
+  // operation runs, per mode — a merge blocks that device's interface while
+  // it lasts (no restart any more); the replace's restart warning keeps its
+  // own sentence (pinned unchanged in the live-merge test file).
+  test("a merge confirmed from another device carries the blocked-interface line in the confirm", async () => {
     validateAnswer = { ...PREVIEW, directLocal: false };
     const view = render(<DataSettingsSection />);
     fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
@@ -1054,10 +1088,12 @@ describe("restore flow", () => {
 
     fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
     expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
-    expect(view.getByText("settings_data_restore_confirm_remote_body")).toBeTruthy();
+    expect(view.getByText("settings_data_restore_confirm_remote_merge_body")).toBeTruthy();
+    // The restart warning is the replace's remote line — a merge restarts nothing.
+    expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
   });
 
-  test("a direct-local restore's confirm carries no restart warning", async () => {
+  test("a direct-local restore's confirm carries no remote line at all", async () => {
     const view = render(<DataSettingsSection />);
     fireEvent.click(await view.findByRole("button", { name: "settings_data_restore_pick" }));
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -1066,6 +1102,7 @@ describe("restore flow", () => {
 
     fireEvent.click(view.getByRole("button", { name: "recovery_restore_choose" }));
     expect(view.getByText("settings_data_restore_confirm_merge_body")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_confirm_remote_merge_body")).toBeNull();
     expect(view.queryByText("settings_data_restore_confirm_remote_body")).toBeNull();
   });
 
@@ -2066,7 +2103,9 @@ describe("the outcome notice's counts and drift (RV-12)", () => {
   test("an applied merge renders every non-zero accounting part", async () => {
     restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
     const view = render(<DataSettingsSection />);
-    expect(await view.findByText("settings_data_restore_outcome_applied")).toBeTruthy();
+    // BR-13: an applied MERGE takes the merge title — nothing was restarted.
+    expect(await view.findByText("settings_data_restore_outcome_applied_merge")).toBeTruthy();
+    expect(view.queryByText("settings_data_restore_outcome_applied")).toBeNull();
     expect(view.getByText("settings_data_restore_outcome_counts_added")).toBeTruthy();
     expect(view.getByText("settings_data_restore_outcome_counts_replaced")).toBeTruthy();
     expect(view.getByText("settings_data_restore_outcome_counts_kept_both")).toBeTruthy();
@@ -2243,7 +2282,9 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     await setLocale("en");
     restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
     const view = render(<LocaleProvider initialLocale="en"><DataSettingsSection /></LocaleProvider>);
-    expect(await view.findByText("The restore was applied — Vibe Tavern started with the restored data.")).toBeTruthy();
+    // BR-13: the applied merge's own title — the data is in place, nothing
+    // was restarted.
+    expect(await view.findByText("The backup is merged — the data is in place, nothing was restarted.")).toBeTruthy();
     expect(view.getByText("Added 3 from the backup.")).toBeTruthy();
     expect(view.getByText("Replaced 1 with the backup's version.")).toBeTruthy();
     expect(view.getByText("Kept both sides of 2 conflicts.")).toBeTruthy();
@@ -2266,7 +2307,8 @@ describe("the outcome notice's sentences, English and Russian (RV-12)", () => {
     await setLocale("ru");
     restoreStatusAnswer = { ...RESTORE_OUTCOME, mode: "merge", mergeAccounting: ACCOUNTING_SEVERAL };
     const view = render(<LocaleProvider initialLocale="ru"><DataSettingsSection /></LocaleProvider>);
-    expect(await view.findByText("Восстановление применено — Vibe Tavern запустилась с восстановленными данными.")).toBeTruthy();
+    // BR-13: the applied merge's own title — nothing was restarted.
+    expect(await view.findByText("Слияние выполнено — данные на месте, ничего не перезапускалось.")).toBeTruthy();
     expect(view.getByText("Добавлено из копии: 3.")).toBeTruthy();
     expect(view.getByText("Заменено версией из копии: 1.")).toBeTruthy();
     expect(view.getByText("Сохранены обе стороны конфликтов: 2.")).toBeTruthy();
