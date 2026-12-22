@@ -24,7 +24,7 @@
  * recorded exit on a bounded terminal-state poll, never a bare sleep.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -311,6 +311,44 @@ describe("POST /api/backup/restore — stage, then exit once", () => {
 		// nothing to it.
 		await assertNoExitLandsWithinGrace(stopsBefore, exitsBefore);
 	});
+
+	it("a merge applies live: the answer says no restart, no exit is ever scheduled, and the outcome is already recorded", async () => {
+		// BR-13c: the merge lands in the working installation while the server
+		// runs — the route answers `{ restartRequired: false }` and keeps
+		// serving; the exit pair records NOTHING (the exit is a replace's
+		// alone). The status route answers the recorded outcome without any
+		// restart — the same record the Data section shows.
+		const stopsBefore = stops;
+		const exitsBefore = exits.length;
+		const archiveBytes = await createBackupBytes();
+		const uploadId = await stageThroughRoutes(archiveBytes);
+
+		const res = await app.request(RESTORE_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ uploadId, mode: "merge", conflictPolicy: "keep-both" }),
+		});
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await res.json()).toEqual({ restartRequired: false });
+
+		// No stop and no exit lands in the WHOLE grace window — an exit
+		// scheduled for a merge would fire inside it and go red here.
+		await assertNoExitLandsWithinGrace(stopsBefore, exitsBefore);
+
+		// The outcome is on disk in the status route's shape: applied, the
+		// merge mode, the restore point named — no restart needed to see it.
+		const statusRes = await app.request(STATUS_URL, { method: "GET" });
+		expect(statusRes.status).toBe(200);
+		const record = (await statusRes.json()) as PendingRestoreResult | null;
+		expect(record?.status).toBe("applied");
+		expect(record?.mode).toBe("merge");
+		expect(record?.mergeAccounting?.conflictPolicy).toBe("keep-both");
+		// The route-level fixture shares one data dir across this file's
+		// tests; the record goes so the status describe's before-any-swap pin
+		// reads a clean install, exactly as it did before this test existed.
+		await rm(pendingRestoreResultPath(dataDir), { force: true });
+	});
 });
 
 describe("GET /api/backup/restore/status — the last swap's outcome", () => {
@@ -425,12 +463,12 @@ describe("GET /api/backup/restore/progress — the preparation's step facts", ()
 			phase: "validating",
 			elapsedMs: expect.any(Number),
 			steps: [
-				{ step: "extract", state: "running", repeated: false, share: null },
-				{ step: "checks", state: "waiting", repeated: false, share: null },
-				{ step: "database", state: "waiting", repeated: false, share: null },
-				{ step: "restore-point", state: "waiting", repeated: false, share: null },
-				{ step: "retention", state: "waiting", repeated: false, share: null },
-				{ step: "marker", state: "waiting", repeated: false, share: null },
+				{ step: "extract", state: "running", share: null },
+				{ step: "checks", state: "waiting", share: null },
+				{ step: "database", state: "waiting", share: null },
+				{ step: "restore-point", state: "waiting", share: null },
+				{ step: "retention", state: "waiting", share: null },
+				{ step: "marker", state: "waiting", share: null },
 			],
 		});
 

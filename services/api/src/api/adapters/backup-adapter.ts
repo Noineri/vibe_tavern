@@ -4,7 +4,7 @@ import type {
   BackupArchiveNameRequest,
   BackupDownload,
   BackupRestoreInput,
-  BackupRestoreStaged,
+  BackupRestoreAnswer,
   BackupRestoreStatus,
   BackupRuntimeApi,
   BackupUploadChunkInput,
@@ -36,7 +36,7 @@ import {
   stageHealthyArchiveRestore,
   stageReplaceRestore,
 } from "../../domain/backup/restore-service.js";
-import { stageMergeRestore } from "../../domain/backup/merge-restore-staging.js";
+import { applyLiveMergeRestore, MERGE_WHILE_BUSY_MESSAGE, MERGE_WHILE_BUSY_REASON } from "../../domain/backup/live-merge-restore.js";
 import type { StatFreeBytes } from "../../domain/backup/storage-errors.js";
 import { readApplicationMigrationJournal } from "../../server/migration-journal-file.js";
 import { readPendingRestoreResult } from "../../server/pending-restore.js";
@@ -68,10 +68,11 @@ import { getCurrentVersion } from "../../server/updater.js";
  * shared `DomainError`s with their stable reasons (`offset_mismatch`,
  * `checksum_mismatch`, `schema_newer`, `unsupported_restore_mode`,
  * `staging_in_progress`, …) and they propagate to the shared error mapping
- * unchanged; the journal read maps to `internal`, and BR-13b adds the merge
- * gate's named refusal (`refuseMergeWhileBusy` below) — BR-13c's merge
- * route calls it before the merge starts, so a generation or a run in
- * flight is refused with a word, never merged over. RV-5b: the
+ * unchanged; the journal read maps to `internal`, and BR-13b/13c add the
+ * merge gate's named refusal (`refuseMergeWhileBusy` below): the merge
+ * route reads it before the merge starts (the FIRST read), and the live
+ * apply reads it again under `applying` — a generation or a run in flight
+ * is refused with a word, never merged over. RV-5b: the
  * storage refusals ride the same propagation — the `Storage` kind (507) the
  * staging modules name volume failures with — and the free-space probe
  * behind them is this deps object's OPTIONAL `statFree` seam (defaults to
@@ -94,17 +95,19 @@ export class BackupAdapter implements BackupRuntimeApi {
 
     /** The stable Conflict reason of the merge gate's busy refusal (BR-13b):
      *  a merge must not start while a generation or a run is in flight.
-     *  BR-13c's merge route calls {@link refuseMergeWhileBusy}; nothing
-     *  calls it for a merge before that unit. */
-    static readonly MERGE_WHILE_BUSY = "merge_while_busy";
+     *  Aliased from the domain's ONE source (live-merge-restore.ts), which
+     *  the SECOND read — inside the live apply, under `applying` — shares. */
+    static readonly MERGE_WHILE_BUSY = MERGE_WHILE_BUSY_REASON;
 
-    /** BR-13b: the named refusal a merge will use — a `Conflict` whose
+    /** BR-13b: the named refusal a merge uses — a `Conflict` whose
      *  `details.reason` is `merge_while_busy`, thrown only while the busy
      *  answer says the server has in-flight write work. No-op otherwise:
-     *  the refusal must never fire on a quiet server. */
+     *  the refusal must never fire on a quiet server. BR-13c: the merge
+     *  route's FIRST read of the gate — before any long work; the live
+     *  apply reads it again under `applying`, right before the write. */
     refuseMergeWhileBusy(): void {
         if (this.deps.isBusy?.() !== true) return;
-        throw conflict("A generation or a run is in progress. Wait for it to finish, then merge the backup.", {
+        throw conflict(MERGE_WHILE_BUSY_MESSAGE, {
             reason: BackupAdapter.MERGE_WHILE_BUSY,
         });
     }
@@ -217,7 +220,7 @@ export class BackupAdapter implements BackupRuntimeApi {
         }
     };
 
-    restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreStaged> => {
+    restoreBackup = async (input: BackupRestoreInput): Promise<BackupRestoreAnswer> => {
         const { dbPath } = resolveRuntimeStorePaths(this.deps.dataDir);
         const log = this.log;
         if (input.mode === "merge") {
@@ -229,7 +232,12 @@ export class BackupAdapter implements BackupRuntimeApi {
                     reason: "missing_conflict_policy",
                 });
             }
-            return await stageMergeRestore({
+            // BR-13c: the FIRST read of the busy gate, before any long work —
+            // a busy server merges nothing. The live apply reads it AGAIN
+            // under `applying`, right before anything is written (the two
+            // reads share the ONE refusal above).
+            this.refuseMergeWhileBusy();
+            return await applyLiveMergeRestore({
                 uploadId: input.uploadId,
                 dataDir: this.deps.dataDir,
                 dbPath,
@@ -238,6 +246,7 @@ export class BackupAdapter implements BackupRuntimeApi {
                 readRunningMigrationJournal: async () => this.readRunningMigrationJournal(),
                 resolveCharacterDirectory: (characterId) => this.deps.stores.characterDirectory.resolve(characterId),
                 listCharacterDirectories: async () => this.deps.stores.content.listSubdirs("characters"),
+                isBusy: this.deps.isBusy,
                 statFree: this.deps.statFree,
                 log,
             });

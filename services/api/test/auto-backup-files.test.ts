@@ -41,7 +41,7 @@ import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 import type { BackupManifest } from "../src/domain/backup/backup-manifest.js";
-import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { applyLiveMergeRestore } from "../src/domain/backup/live-merge-restore.js";
 import { stageHealthyArchiveRestore } from "../src/domain/backup/recovery-staging.js";
 import { parseManifest } from "../src/domain/backup/backup-manifest-parse.js";
 
@@ -372,12 +372,14 @@ describe("restoring the automatic copy", () => {
 			const uploadId = randomUUID();
 			await mkdir(join(target.stagingRoot, uploadId), { recursive: true });
 			await Bun.write(stagedUploadArchivePath(target.dataDir, uploadId), Bun.file(automatic.archivePath));
-			await stageMergeRestore({ uploadId, dataDir: target.dataDir, dbPath: target.dbPath, conflictPolicy: "keep-both", vtVersion: VT_VERSION,
+			// BR-13c: the merge applies LIVE — the rows and the media land in
+			// the working installation in one call, no staged marker, no
+			// restart; the assertions below read the merged database as before.
+			await applyLiveMergeRestore({ uploadId, dataDir: target.dataDir, dbPath: target.dbPath, conflictPolicy: "keep-both", vtVersion: VT_VERSION,
 				readRunningMigrationJournal: target.readRunningMigrationJournal,
 				resolveCharacterDirectory: async () => "old-display", listCharacterDirectories: async () => ["old-display"],
 				now: () => new Date(NOW.getTime() + run * 1000), log: () => {} });
 			releaseClosedDbHandles();
-			expect((await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => {}, now: () => new Date(NOW.getTime() + run * 1000) })).status).toBe("applied");
 			__resetRestoreHoldForTests();
 		}
 		const merged = await createStoreContainer(target.dbPath, target.dataDir);

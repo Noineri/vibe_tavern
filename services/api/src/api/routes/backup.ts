@@ -135,43 +135,54 @@ function requestIsDirectLocal(c: Context): boolean {
  * keys). No-store here too: a preview of an archive that may hold API keys
  * is no cache content.
  *
- * POST /api/backup/restore (BR-6 wave 4 + BR-8): stage one VALIDATED upload
- * for the restore swap — the body is `{ uploadId, mode, conflictPolicy? }`.
- * `mode: "replace"` stages the replace swap; `mode: "merge"` (BR-8) stages
- * the merged database (built from a copy of the current DB and the upgraded
- * backup snapshot under the ONE conflict choice) plus the media operations
- * of the inserted, overwritten and re-id'd entities. Staging writes nothing
- * live: the complete restore point, the marker and the staged set land under
- * the excluded backups/ tree. ONLY when the staging completed does the route
- * end the process through the updater's path — `shutdownAfterUpdate` stops
- * the runtime server and exits; it does NOT relaunch — after the updater's
- * grace so the `{ restartRequired: true }` answer reaches the client first
- * (the non-dismissable restart notice is BR-10's). A staging refusal never
- * exits: the server keeps serving so the user can pick another archive.
- * RV-6: the completed staging holds the process for the grace — the app's
- * restore-hold middleware refuses data-changing requests with the named 503
- * `restore_staged_awaiting_restart` while it lasts, a further staging is the
- * named Conflict `restore_already_staged`, and a write that overtook the
- * staging's snapshot is answered by taking the copy again (the marker's
- * `libraryChangedAfterCopy` names it when even the retaken copy was
- * overtaken) — never by refusing the restore.
+ * POST /api/backup/restore (BR-6 wave 4 + BR-8 + BR-13c): apply one
+ * VALIDATED upload — the body is `{ uploadId, mode, conflictPolicy? }`.
+ * `mode: "replace"` stages the replace swap: nothing live is written — the
+ * complete restore point, the marker and the staged set land under the
+ * excluded backups/ tree — and ONLY when the staging completed does the
+ * route end the process through the updater's path: `shutdownAfterUpdate`
+ * stops the runtime server and exits; it does NOT relaunch — after the
+ * updater's grace so the `{ restartRequired: true }` answer reaches the
+ * client first (the non-dismissable restart notice is BR-10's). A staging
+ * refusal never exits: the server keeps serving so the user can pick another
+ * archive. RV-6: the completed staging holds the process for the grace —
+ * the app's restore-hold middleware refuses data-changing requests with the
+ * named 503 `restore_staged_awaiting_restart` while it lasts, a further
+ * staging is the named Conflict `restore_already_staged`, and a write that
+ * overtook the staging's snapshot is answered by taking the copy again —
+ * never by refusing the restore.
+ *
+ * `mode: "merge"` (BR-8; BR-13c, "Merge without a restart" — the owner's
+ * decision) applies the merge to the WORKING INSTALLATION while the server
+ * runs: the rows in the engine's one transaction, the media and file
+ * operations right after, the outcome recorded before the answer. No marker,
+ * no exit — the route answers `{ restartRequired: false }` and keeps
+ * serving. While the merge writes, the hold's `applying` state refuses every
+ * data-changing request with the named 503 `restore_merge_in_progress`, and
+ * a busy server (a generation or a run in flight) is refused with the named
+ * Conflict `merge_while_busy` — before any long work and again right before
+ * the write.
  *
  * GET /api/backup/restore/status: the last swap's recorded outcome — the JSON
- * body is the result the start-up hook wrote (ok, or failed with its stable
- * reason code), or literal `null` when no outcome is recorded. The client
- * reads it after a restart to report how the swap went; BR-10 owns the copy.
+ * body is the result the start-up hook or the live merge wrote (applied, or
+ * failed with its stable reason code), or literal `null` when no outcome is
+ * recorded. The client reads it after a restart to report how the swap went;
+ * a live merge's outcome rides the same route without one (BR-13e's page
+ * builds on it). BR-10 owns the copy.
  *
  * GET /api/backup/restore/progress (OF-13): the running restore preparation's
- * step facts — the ONE record the domain keeps of what the validation or the
- * staging is doing right now (the wire shape is the contract's
- * `RestoreProgressWireResponse`, aliased from the progress module). A read
- * like the status route, so it passes the restore-hold middleware's grace
- * window too: while the hold is `staged` it answers the staged snapshot (the
- * preparation is complete, the process is about to exit for the swap) — that
- * is how a page that did not confirm the restore learns it is complete. The
- * confirming page, a page opened meanwhile, and the recovery dialog all poll
- * it at the loading placeholder's one-second interval; the route adds
- * nothing: the snapshot is the domain module's own read.
+ * step facts — the ONE record the domain keeps of what the validation, the
+ * staging or the live merge is doing right now (the wire shape is the
+ * contract's `RestoreProgressWireResponse`, aliased from the progress
+ * module). A read like the status route, so it passes the restore-hold
+ * middleware's grace window too: while the hold is `staged` it answers the
+ * staged snapshot (the preparation is complete, the process is about to exit
+ * for the swap) — that is how a page that did not confirm the restore learns
+ * it is complete; while the hold is `applying` (a live merge writing) it
+ * keeps answering the running record. The confirming page, a page opened
+ * meanwhile, and the recovery dialog all poll it at the loading
+ * placeholder's one-second interval; the route adds nothing: the snapshot is
+ * the domain module's own read.
  *
  * GET /api/backup/archives + POST /api/backup/archives/restore + DELETE
  * /api/backup/archives/:name (BR-10): the Data section's archive surface —
@@ -344,15 +355,21 @@ export function createBackupRoutes(runtime: BackupRuntimeApi, exitDeps: RestoreE
         mode: parsed.data.mode,
         conflictPolicy: parsed.data.conflictPolicy,
       });
-      // The staging completed — restore point written, verified and retained,
-      // marker in place. ONLY NOW does the process end, through the updater's
-      // path: stop serving, exit, never relaunch. The grace lets this very
-      // answer reach the client first; a refused staging never reaches this.
-      // `outcome: "restore"` (FIX-V1): the exit's log line names the restore,
-      // not an update.
-      setTimeout(() => {
-        void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit, { outcome: "restore" });
-      }, RESTORE_EXIT_GRACE_MS);
+      // A REPLACE continues to the restart: restore point written, verified
+      // and retained, marker in place. ONLY NOW does the process end, through
+      // the updater's path: stop serving, exit, never relaunch. The grace
+      // lets this very answer reach the client first; a refused staging never
+      // reaches this. `outcome: "restore"` (FIX-V1): the exit's log line
+      // names the restore, not an update.
+      // A MERGE (BR-13c) applied to the working installation — its answer
+      // says no restart is needed (`restartRequired: false`, the literal on
+      // the merge variant), nothing is scheduled, and the server keeps
+      // serving; the outcome is already recorded for the status route.
+      if (staged.restartRequired) {
+        setTimeout(() => {
+          void shutdownAfterUpdate(exitDeps.stopServer, exitDeps.exit, { outcome: "restore" });
+        }, RESTORE_EXIT_GRACE_MS);
+      }
       return c.json({ restartRequired: staged.restartRequired }, 200, { "Cache-Control": "no-store" });
     })
     .get("/api/backup/restore/status", async (c) => {

@@ -7,15 +7,15 @@
  * (only those two moved; the retake/freshness mechanics below are RV-6's
  * NEW code, written here, with no counterpart in the earlier tree). The
  * public names keep their path: restore-service.ts re-exports
- * `writeRestorePoint` and {@link RestorePointDeps}, so the merge staging,
- * the healthy staging and every test keep their import path.
+ * `writeRestorePoint` and {@link RestorePointDeps}, so the replace stagings,
+ * the live merge (BR-13c) and every test keep their import path.
  *
  * {@link writeRestorePoint} writes the COMPLETE restore point of the
  * current state (BR-6/A): snapshot → no scrubbing → data-dir walk → pack
  * pump, through the landed create pipeline; verified readable by BR-5's
  * validator in the staging tree; renamed to
  * `pre-restore-<timestamp>.vtbackup` only when verified. Exported for the
- * merge staging (BR-8) — ONE restore-point writer.
+ * replace stagings and the live merge (BR-13c) — ONE restore-point writer.
  *
  * {@link retakeRestorePointOnce} is the retake mechanics and
  * {@link ensureRestorePointCopyFresh} the freshness pass the restore-point
@@ -36,13 +36,14 @@ import { reportStagingStep, RESTORE_PROGRESS_STEPS } from "./restore-progress.js
 import { liveDbStampEquals, type LiveDbStamp, type ReadLiveDbStamp } from "./live-db-stamp.js";
 import { RESTORE_POINT_KEEP_COUNT, retainRestorePoints } from "./restore-point-retention.js";
 
-/** The restore point writer's inputs — exported for the merge staging
- *  (merge-restore-staging.ts), which stages the SAME complete restore point
- *  (it is the rollback) before its marker. `statFree` and `writeArchive`
- *  are RV-5b's seams (the probe the verify pass asks through; the write
- *  boundary a test throws the system's no-space error at). `onPackProgress`
- *  is OF-13's share wiring — the packing loop's done/total, reported by the
- *  caller into the progress record (heard only while the phase is staging). */
+/** The restore point writer's inputs — exported for the replace stagings
+ *  and for the live merge (live-merge-restore.ts, BR-13c), which writes the
+ *  SAME complete restore point (it is the rollback) before its engine run.
+ *  `statFree` and `writeArchive` are RV-5b's seams (the probe the verify
+ *  pass asks through; the write boundary a test throws the system's no-space
+ *  error at). `onPackProgress` is OF-13's share wiring — the packing loop's
+ *  done/total, reported by the caller into the progress record (heard only
+ *  while the phase is staging). */
 export interface RestorePointDeps {
 	readonly dataDir: string;
 	readonly dbPath: string;
@@ -70,7 +71,8 @@ export interface RestorePointDeps {
  * snapshot → no scrubbing → data-dir walk → pack pump, through the landed
  * create pipeline; verified readable by BR-5's validator in the staging
  * tree; renamed to `pre-restore-<timestamp>.vtbackup` only when verified.
- * Exported for the merge staging (BR-8) — ONE restore-point writer.
+ * Exported for the replace stagings and the live merge (BR-13c) — ONE
+ * restore-point writer.
  */
 export async function writeRestorePoint(deps: RestorePointDeps): Promise<string> {
 	const stamp = backupTimestamp(deps.createdAt);
@@ -173,10 +175,11 @@ export async function retakeRestorePointOnce(args: {
 }): Promise<RetakenRestorePoint> {
 	// A write overtook the snapshot: take the copy again, never refuse.
 	args.log("[backup] the live database changed while the restore was being staged — the restore point is taken again");
-	// OF-13: this is the ONE place every retake flows through (the freshness
-	// wrapper's and the merge staging's own) — the repeated fact the waiting
-	// surfaces draw is reported here, once, before the second write.
-	reportStagingStep(RESTORE_PROGRESS_STEPS.restorePoint, true);
+	// OF-13: this is the ONE place every retake flows through (the replace
+	// stagings' freshness wrapper) — the running mark moves back to the
+	// restore-point step here, before the second write (BR-13c: no
+	// second-pass flag any more; the mark moving back IS the second pass).
+	reportStagingStep(RESTORE_PROGRESS_STEPS.restorePoint);
 	let restorePointName = args.firstRestorePointName;
 	let removedByRetention: readonly string[] = [];
 	try {
@@ -237,10 +240,9 @@ export interface RestorePointFreshness {
  * again, ONCE. Either way the stamp is read a last time; a write that
  * landed even after the retake surfaces as `libraryChangedAfterCopy` —
  * the staging goes on and the outcome says so, never a refusal and never
- * a silent loss. (The merge staging does NOT use this wrapper — it
- * retakes its MERGE copy first and then the restore point unconditionally,
- * so it calls {@link retakeRestorePointOnce} directly against its own
- * readings.)
+ * a silent loss. (BR-13c: the live merge has NO freshness pass — its
+ * engine writes the working database in one transaction, no copy can be
+ * overtaken; only the replace stagings run this wrapper.)
  */
 export async function ensureRestorePointCopyFresh(args: {
 	readonly dbPath: string;

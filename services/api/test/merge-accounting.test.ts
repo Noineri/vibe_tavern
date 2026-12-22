@@ -1,20 +1,21 @@
 /**
  * RV-11 — the merge's ONE accounting, end to end (DATA_BACKUP_RESTORE_PLAN
- * wave 9 item 11): what the engine's result counted, what the staging's log
- * line said, what the marker carried to the restart, and what the recorded
- * outcome answers to the status route are THE SAME NUMBERS, and each number
- * is true to the rows of the merged copy.
+ * wave 9 item 11): what the engine's result counted, what the live apply's
+ * log line said, and what the recorded outcome answers to the status route
+ * are THE SAME NUMBERS, and each number is true to the rows of the merged
+ * database.
  *
  * ONE fixture pair per conflict policy, each pinned through the whole chain:
  * - the engine run directly, every count verified against SQL over ITS
  *   merged copy (applied per policy branch, entity/row/JSON skips, the
  *   dependent accounting at zero);
- * - the real stager over the same pair: the log line's numbers equal the
- *   result's, the marker carries the same accounting, and the staging
- *   answer echoes it;
- * - the real start-up hook over the staged marker: the applied outcome's
- *   record carries the same accounting — the status route reads exactly
- *   this record.
+ * - the real live apply (BR-13c) over the same pair: the log line's numbers
+ *   equal the result's, the answer echoes the accounting, and the outcome —
+ *   the status route's exact read — carries the same accounting. (The old
+ *   marker-and-restart leg left with the staged path: no flow writes a
+ *   fresh merge marker any more, and the live apply records the outcome
+ *   itself; the start-up hook's verbatim copy of an OLD marker's accounting
+ *   stays pinned by the pending-restore suites.)
  *
  * The overwritten-root case (the supervisor's live check S-5 of 2026-12-13,
  * the review's area-D evidence): under «take from backup» the overwritten
@@ -22,10 +23,10 @@
  * arrived by its update — so no skipped row is reported where nothing was
  * lost (`skipped rows (none)` on the log line, `{}` on the record).
  *
- * The drift record: a write that overtakes the merge's copy re-runs the
- * merge (RV-6) and the carried record names WHY the result may differ from
- * the confirmed preview (`previewDrift` — stable reason codes), through the
- * marker onto the applied outcome — never a silent stale-preview apply.
+ * The drift record: BR-13c's live destination has no copy a write could
+ * overtake, so the live apply records no `previewDrift` — the field and its
+ * parse survive for the records and markers older builds wrote (the gate
+ * test below pins the parse side).
  *
  * The gate: a marker whose accounting does not parse is corrupt, never
  * removed (the sibling policy of every other merge field) — since RV-3b the
@@ -56,11 +57,10 @@ import { SNAPSHOT_ARCHIVE_NAME, createVtBackup } from "../src/domain/backup/back
 import { STAGED_ARCHIVE_NAME, backupStagingRoot } from "../src/domain/backup/upload-staging.js";
 import { pendingRestoreMarkerPath, writeMarker } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
-import { readLiveDbStamp, type LiveDbStamp } from "../src/domain/backup/live-db-stamp.js";
-import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { applyLiveMergeRestore } from "../src/domain/backup/live-merge-restore.js";
 import { applyMergePolicies, type MergeApplyResult, type MergeConflictPolicy } from "../src/domain/backup/backup-merge-apply.js";
 import type { MergeAccounting } from "../src/domain/backup/merge-accounting.js";
-import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
+import { applyPendingRestore, readPendingRestoreResult, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
 import type { RunningMigrationJournal } from "../src/domain/backup/backup-validator.js";
 
 const VT_VERSION = "1.5.2-test";
@@ -253,12 +253,12 @@ function expectAccountingMatchesResult(accounting: MergeAccounting | undefined, 
 }
 
 /** The whole chain on ONE fixture pair, under ONE policy: engine counts vs
- *  SQL, log line vs result, marker + answer vs result, recorded outcome vs
- *  marker. Returns the staged facts for policy-specific extras. */
+ *  SQL, log line vs result, the answer and the recorded outcome vs result.
+ *  Returns the live facts for policy-specific extras. */
 async function runAccountingChain(policy: MergeConflictPolicy, prefix: string): Promise<{
 	result: MergeApplyResult;
 	target: Install;
-	staged: { answer: Awaited<ReturnType<typeof stageMergeRestore>>; marker: Record<string, unknown> };
+	staged: { answer: Awaited<ReturnType<typeof applyLiveMergeRestore>> };
 	logLine: string;
 	record: PendingRestoreResult;
 }> {
@@ -341,9 +341,11 @@ async function runAccountingChain(policy: MergeConflictPolicy, prefix: string): 
 		await rm(destination, { force: true });
 	}
 
-	// ── Staging leg: the real stager over the same pair. The log line's
-	// numbers equal the result's; the marker and the answer carry the same
-	// accounting.
+	// ── Live leg: the real live apply over the same pair. The log line's
+	// numbers equal the result's; the answer echoes the accounting; the
+	// outcome — exactly what the status route answers — carries the same
+	// accounting. The fixture carries no media folders: the merged database
+	// is the apply's only counted item beyond the (absent) ops.
 	const logs: string[] = [];
 	const uploadId = randomUUID();
 	const uploadDir = join(backupStagingRoot(target.dataDir), uploadId);
@@ -354,7 +356,7 @@ async function runAccountingChain(policy: MergeConflictPolicy, prefix: string): 
 		const rows = target.stores.db.$client.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid").all() as { created_at: number }[];
 		return { lastCreatedAt: Number(rows.at(-1)?.created_at ?? 0), appliedMigrationCount: rows.length };
 	};
-	const stagedAnswer = await stageMergeRestore({
+	const liveAnswer = await applyLiveMergeRestore({
 		uploadId,
 		dataDir: target.dataDir,
 		dbPath: target.dbPath,
@@ -368,36 +370,18 @@ async function runAccountingChain(policy: MergeConflictPolicy, prefix: string): 
 			console.log(message);
 		},
 	});
-	const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8")) as Record<string, unknown>;
-	const logLine = logs.find((m) => m.includes("merge-restore staged")) ?? "";
+	const logLine = logs.find((m) => m.includes("merge-restore applied")) ?? "";
 	// The log line's numbers are the result's numbers — one rendering.
 	expect(logLine.includes(`; ${expectedCountsLine(result)}`)).toBe(true);
-	// The marker carries the same accounting; the answer echoes it.
-	expectAccountingMatchesResult(marker["mergeAccounting"] as MergeAccounting | undefined, result, policy);
-	expectAccountingMatchesResult(stagedAnswer.mergeAccounting, result, policy);
-	expect(marker["mergeAccounting"]).toEqual(stagedAnswer.mergeAccounting);
-
-	// ── Hook leg: the swap applies, and the applied outcome's record —
-	// exactly what the status route answers — carries the same accounting.
-	target.stores.db.$client.close();
-	releaseClosedDbHandles();
-	let outcome: PendingRestoreOutcome;
-	try {
-		outcome = await applyPendingRestore({
-			dataDir: target.dataDir,
-			dbPath: target.dbPath,
-			log: () => undefined,
-		});
-	} finally {
-		target.stores = await createStoreContainer(target.dbPath, target.dataDir);
-	}
-	expect(outcome.status).toBe("applied");
-	if (outcome.status !== "applied") throw new Error("unexpected outcome");
-	expect(outcome.appliedCount).toBe(1); // the merged database alone: no staged media folders on this fixture
-	const record = JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf8")) as PendingRestoreResult;
-	expectAccountingMatchesResult(record.mergeAccounting, result, policy);
-	expect(record.mergeAccounting).toEqual(marker["mergeAccounting"] as MergeAccounting | undefined);
-	return { result, target, staged: { answer: stagedAnswer, marker }, logLine, record };
+	// The answer echoes the accounting; the outcome carries the same one.
+	expectAccountingMatchesResult(liveAnswer.mergeAccounting, result, policy);
+	const record = await readPendingRestoreResult(target.dataDir);
+	expect(record).not.toBeNull();
+	expect(record?.status).toBe("applied");
+	expect(record?.appliedCount).toBe(1);
+	expectAccountingMatchesResult(record?.mergeAccounting, result, policy);
+	expect(record?.mergeAccounting).toEqual(liveAnswer.mergeAccounting);
+	return { result, target, staged: { answer: liveAnswer }, logLine, record: record as PendingRestoreResult };
 }
 
 // The restore hold (RV-6) is process-global: a completed staging leaves it
@@ -443,131 +427,15 @@ describe("merge accounting — one chain per policy (RV-11)", () => {
 	}, SLOW_TEST_TIMEOUT_MS);
 });
 
-describe("merge accounting — a changed result is on the record with the reason (RV-11)", () => {
-	it("a write overtaking the first copy records library_changed_during_staging through the restart", async () => {
-		const target = await makeInstall("vt-acc-drift-a-");
-		const source = await makeInstall("vt-acc-drift-a-src-");
-		await seedAccountingPair(target, source);
-		let reads = 0;
-		const seam = async (dbPath: string): Promise<LiveDbStamp> => {
-			const stamp = await readLiveDbStamp(dbPath);
-			reads += 1;
-			if (reads === 1) {
-				// A real application write (the generation-finished shape) lands
-				// after the baseline reading — the copy the first merge took is
-				// overtaken, the retake re-runs the merge from a fresh copy.
-				await target.stores.messages.addMessage({
-					chatId: CHAT,
-					branchId: BRANCH,
-					role: "assistant",
-					authorType: "character",
-					content: "the generation finished during the accounting staging",
-				});
-			}
-			return stamp;
-		};
-		const uploadId = randomUUID();
-		const uploadDir = join(backupStagingRoot(target.dataDir), uploadId);
-		await mkdir(uploadDir, { recursive: true });
-		const created = await createVtBackup({ dataDir: source.dataDir, dbPath: source.dbPath, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
-		await writeFile(join(uploadDir, STAGED_ARCHIVE_NAME), new Uint8Array(await new Response(created.archive).arrayBuffer()));
-		const readJournal = async (): Promise<RunningMigrationJournal> => {
-			const rows = target.stores.db.$client.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid").all() as { created_at: number }[];
-			return { lastCreatedAt: Number(rows.at(-1)?.created_at ?? 0), appliedMigrationCount: rows.length };
-		};
-		await stageMergeRestore({
-			uploadId,
-			dataDir: target.dataDir,
-			dbPath: target.dbPath,
-			conflictPolicy: "keep-current",
-			vtVersion: VT_VERSION,
-			readRunningMigrationJournal: readJournal,
-			resolveCharacterDirectory: (characterId) => target.stores.characterDirectory.resolve(characterId),
-			listCharacterDirectories: async () => target.stores.content.listSubdirs("characters"),
-			readLiveDbStamp: seam,
-			log: () => {},
-		});
-		expect(reads).toBe(3);
-		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8")) as Record<string, unknown>;
-		const accounting = marker["mergeAccounting"] as MergeAccounting | undefined;
-		expect(accounting).toBeDefined();
-		// The merge re-ran from a fresh copy: the record names WHY the result
-		// may differ from the confirmed preview — never a silent apply.
-		expect(accounting?.previewDrift).toEqual(["library_changed_during_staging"]);
-		expect(marker["libraryChangedAfterCopy"]).toBeUndefined();
-
-		// The applied outcome carries the same drift reasons to the status.
-		target.stores.db.$client.close();
-		releaseClosedDbHandles();
-		let outcome: PendingRestoreOutcome;
-		try {
-			outcome = await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => undefined });
-		} finally {
-			target.stores = await createStoreContainer(target.dbPath, target.dataDir);
-		}
-		expect(outcome.status).toBe("applied");
-		const record = JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf8")) as PendingRestoreResult;
-		expect(record.mergeAccounting).toEqual(accounting);
-	}, SLOW_TEST_TIMEOUT_MS);
-
-	it("a write landing even after the retake records both drift reasons through the restart", async () => {
-		const target = await makeInstall("vt-acc-drift-b-");
-		const source = await makeInstall("vt-acc-drift-b-src-");
-		await seedAccountingPair(target, source);
-		let reads = 0;
-		const seam = async (dbPath: string): Promise<LiveDbStamp> => {
-			const stamp = await readLiveDbStamp(dbPath);
-			reads += 1;
-			if (reads === 1 || reads === 2) {
-				await target.stores.messages.addMessage({
-					chatId: CHAT,
-					branchId: BRANCH,
-					role: "assistant",
-					authorType: "character",
-					content: `written after reading ${reads}`,
-				});
-			}
-			return stamp;
-		};
-		const uploadId = randomUUID();
-		const uploadDir = join(backupStagingRoot(target.dataDir), uploadId);
-		await mkdir(uploadDir, { recursive: true });
-		const created = await createVtBackup({ dataDir: source.dataDir, dbPath: source.dbPath, vtVersion: VT_VERSION, secretsIncluded: false, tracesIncluded: false });
-		await writeFile(join(uploadDir, STAGED_ARCHIVE_NAME), new Uint8Array(await new Response(created.archive).arrayBuffer()));
-		const readJournal = async (): Promise<RunningMigrationJournal> => {
-			const rows = target.stores.db.$client.query("SELECT created_at FROM __drizzle_migrations ORDER BY rowid").all() as { created_at: number }[];
-			return { lastCreatedAt: Number(rows.at(-1)?.created_at ?? 0), appliedMigrationCount: rows.length };
-		};
-		await stageMergeRestore({
-			uploadId,
-			dataDir: target.dataDir,
-			dbPath: target.dbPath,
-			conflictPolicy: "keep-current",
-			vtVersion: VT_VERSION,
-			readRunningMigrationJournal: readJournal,
-			resolveCharacterDirectory: (characterId) => target.stores.characterDirectory.resolve(characterId),
-			listCharacterDirectories: async () => target.stores.content.listSubdirs("characters"),
-			readLiveDbStamp: seam,
-			log: () => {},
-		});
-		expect(reads).toBe(3);
-		const marker = JSON.parse(await readFile(pendingRestoreMarkerPath(target.dataDir), "utf8")) as Record<string, unknown>;
-		const accounting = marker["mergeAccounting"] as MergeAccounting | undefined;
-		expect(accounting?.previewDrift).toEqual(["library_changed_during_staging", "library_changed_after_copy"]);
-		expect(marker["libraryChangedAfterCopy"]).toBe(true);
-
-		target.stores.db.$client.close();
-		releaseClosedDbHandles();
-		let outcome: PendingRestoreOutcome;
-		try {
-			outcome = await applyPendingRestore({ dataDir: target.dataDir, dbPath: target.dbPath, log: () => undefined });
-		} finally {
-			target.stores = await createStoreContainer(target.dbPath, target.dataDir);
-		}
-		expect(outcome.status).toBe("applied");
-		const record = JSON.parse(await readFile(pendingRestoreResultPath(target.dataDir), "utf8")) as PendingRestoreResult;
-		expect(record.mergeAccounting).toEqual(accounting);
-	}, SLOW_TEST_TIMEOUT_MS);
+describe("merge accounting — the live record carries no drift (BR-13c)", () => {
+	it("a live merge's accounting leaves no drift on the record — no copy can be overtaken", async () => {
+		// The chain's clean-path complement: the drift field is ABSENT when the
+		// apply ran live — the engine's one transaction has no copy a write
+		// could overtake, so there is nothing the preview could have missed.
+		const { staged, record } = await runAccountingChain("keep-current", "clean");
+		expect(staged.answer.mergeAccounting?.previewDrift).toBeUndefined();
+		expect(record.mergeAccounting?.previewDrift).toBeUndefined();
+	});
 });
 
 describe("merge accounting — the gate reads the record as data (RV-11)", () => {
@@ -622,12 +490,13 @@ describe("merge accounting — the gate reads the record as data (RV-11)", () =>
 		expect((JSON.parse(markerAside) as Record<string, unknown>)["nonce"]).toBe("fixture-nonce");
 	});
 
-	it("a clean staging's accounting leaves no drift on the record", async () => {
+	it("the live apply's answer and outcome agree on the accounting with no drift", async () => {
 		// The chain's clean-path complement, pinned where it belongs: the
-		// drift field is ABSENT when the copies were taken clean.
+		// drift field is ABSENT on a live apply — no copy can be overtaken —
+		// and the answer's record is verbatim the outcome's.
 		const { staged, record } = await runAccountingChain("keep-current", "clean");
-		expect(staged.marker["libraryChangedAfterCopy"]).toBeUndefined();
-		expect((staged.marker["mergeAccounting"] as MergeAccounting | undefined)?.previewDrift).toBeUndefined();
+		expect(staged.answer.mergeAccounting?.previewDrift).toBeUndefined();
 		expect(record.mergeAccounting?.previewDrift).toBeUndefined();
+		expect(record.mergeAccounting).toEqual(staged.answer.mergeAccounting);
 	});
 });

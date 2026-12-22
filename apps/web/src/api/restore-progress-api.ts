@@ -26,8 +26,8 @@ import { apiFetch } from "./client.js";
  * literal (or null), the server-clock elapsed milliseconds (a number or
  * null), and the step list — an array of entries, each a step code (a
  * string; an unknown code is the display's "no row for this step", never a
- * refused body), a state literal, the repeated boolean, and the share (null
- * or a done/total pair). Field-by-field, never a blind cast.
+ * refused body), a state literal, and the share (null or a done/total
+ * pair). Field-by-field, never a blind cast.
  */
 export function isRestoreProgressResponse(value: unknown): value is RestoreProgressWireResponse {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -50,7 +50,6 @@ export function isRestoreProgressResponse(value: unknown): value is RestoreProgr
 		if (typeof row["step"] !== "string") return false;
 		const state = row["state"];
 		if (state !== "done" && state !== "running" && state !== "waiting") return false;
-		if (typeof row["repeated"] !== "boolean") return false;
 		const share = row["share"];
 		if (share !== null) {
 			if (typeof share !== "object" || Array.isArray(share)) return false;

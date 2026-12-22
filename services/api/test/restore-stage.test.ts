@@ -2126,11 +2126,6 @@ function runningStepOf(snapshot: RestoreProgressSnapshot): string | null {
 	return snapshot.steps.find((entry) => entry.state === "running")?.step ?? null;
 }
 
-/** The running entry's repeated fact of a trail snapshot. */
-function runningRepeatedOf(snapshot: RestoreProgressSnapshot): boolean {
-	return snapshot.steps.find((entry) => entry.state === "running")?.repeated === true;
-}
-
 /** The list a replace staging declares: the validation's three steps (a
  *  replace validates without the merge analysis), then the restore point,
  *  its retention, the marker. */
@@ -2158,7 +2153,6 @@ describe("the preparation's progress record (OF-13)", () => {
 		// riding.
 		expect(trail[0]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "replace", phase: "validating" });
 		expect(trail[0]?.steps.map((entry) => entry.state)).toEqual(["running", "waiting", "waiting", "waiting", "waiting", "waiting"]);
-		expect(runningRepeatedOf(trail[0]!)).toBe(false);
 		expect(typeof trail[0]?.elapsedMs).toBe("number");
 		expect(trail[0]!.elapsedMs!).toBeGreaterThanOrEqual(0);
 		// The first read-back ask — the staging phase's step (its report
@@ -2167,7 +2161,6 @@ describe("the preparation's progress record (OF-13)", () => {
 		// runs, retention and marker wait.
 		expect(trail[2]).toMatchObject({ active: true, staged: false, operation: "upload", mode: "replace", phase: "staging" });
 		expect(trail[2]?.steps.map((entry) => entry.state)).toEqual(["done", "done", "done", "running", "waiting", "waiting"]);
-		expect(runningRepeatedOf(trail[2]!)).toBe(false);
 		// The staging settled: the record is cleared, and the completed
 		// staging's hold answers the STAGED snapshot — the preparation is
 		// complete, the process is inside its exit grace for the swap. (The
@@ -2183,7 +2176,7 @@ describe("the preparation's progress record (OF-13)", () => {
 		});
 	});
 
-	it("a retaken copy reports the restore-point step a second time — the repeated fact on the running entry", async () => {
+	it("a retaken copy moves the running mark back to the restore-point step — no second-pass flag any more (BR-13c)", async () => {
 		const fixture = await makeFixture();
 		const uploadId = await stageIncomingBackup(fixture);
 		const { statFree, trail } = stepTrail();
@@ -2193,13 +2186,12 @@ describe("the preparation's progress record (OF-13)", () => {
 		await runStage(fixture, uploadId, { statFree, readLiveDbStamp: seam });
 
 		// The retake's own write and its read-back's asks record the
-		// restore-point step with the repeated fact; the first pass's asks
-		// recorded it without.
-		const firstPass = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point" && !runningRepeatedOf(snapshot));
-		const retaken = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point" && runningRepeatedOf(snapshot));
-		expect(firstPass.length).toBeGreaterThan(0);
-		expect(retaken.length).toBeGreaterThan(0);
-		expect(retaken[0]?.operation).toBe("upload");
+		// restore-point step again (the mark moving back IS the second pass
+		// the display shows); the entries carry no `repeated` fact — the flag
+		// left end to end with BR-13c.
+		const restorePointAsks = trail.filter((snapshot) => runningStepOf(snapshot) === "restore-point");
+		expect(restorePointAsks.length).toBeGreaterThan(1);
+		expect(restorePointAsks[0]?.operation).toBe("upload");
 	});
 
 	it("the extraction's share is the loop's own count on a fixture where it is known", async () => {
@@ -2284,7 +2276,6 @@ describe("the preparation's progress record (OF-13)", () => {
 		expect(runningStepOf(trail[0]!)).toBe("extract");
 		expect(trail[2]).toMatchObject({ phase: "staging" });
 		expect(runningStepOf(trail[2]!)).toBe("restore-point");
-		expect(runningRepeatedOf(trail[2]!)).toBe(false);
 		expect(readRestoreProgressSnapshot()).toMatchObject({ active: false, staged: true });
 	});
 

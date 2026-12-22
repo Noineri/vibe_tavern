@@ -119,7 +119,8 @@
  * Media plan: the engine knows which entities carry on-disk media
  * (`characters/` folders keyed by identity file, `personas/` folders keyed
  * by id) and returns a plan of arriving entities + relocated/copied flat
- * legacy assets for the STAGER (`merge-restore-staging.ts`), which owns the
+ * legacy assets for the CALLER (`live-merge-restore.ts`, BR-13c — the
+ * merge staging it replaced), which owns the
  * filesystem: staged folder moves, the identity file rewritten to the NEW id
  * for a re-id'd character, collision-resolved directory names. Every other
  * data folder holds retired text since the storage change (SU-8 moved it

@@ -49,14 +49,14 @@ const ACTIVE_RECORD: RestoreProgressWireResponse = {
 	phase: "staging",
 	elapsedMs: 65_000,
 	steps: [
-		{ step: "extract", state: "done", repeated: false, share: null },
-		{ step: "checks", state: "done", repeated: false, share: null },
-		{ step: "database", state: "done", repeated: false, share: null },
-		{ step: "merge-analysis", state: "done", repeated: false, share: null },
-		{ step: "merge", state: "done", repeated: true, share: null },
-		{ step: "restore-point", state: "running", repeated: false, share: { done: 3, total: 40 } },
-		{ step: "retention", state: "waiting", repeated: false, share: null },
-		{ step: "marker", state: "waiting", repeated: false, share: null },
+		{ step: "extract", state: "done", share: null },
+		{ step: "checks", state: "done", share: null },
+		{ step: "database", state: "done", share: null },
+		{ step: "merge-analysis", state: "done", share: null },
+		{ step: "merge", state: "done", share: null },
+		{ step: "restore-point", state: "running", share: { done: 3, total: 40 } },
+		{ step: "retention", state: "waiting", share: null },
+		{ step: "marker", state: "waiting", share: null },
 	],
 };
 
@@ -120,15 +120,13 @@ describe("fetchRestoreProgress — the healthy server's progress route", () => {
 			// a step-list entry that is not an object
 			{ ...ACTIVE_RECORD, steps: ["extract"] },
 			// an entry without a step code
-			{ ...ACTIVE_RECORD, steps: [{ state: "running", repeated: false, share: null }] },
+			{ ...ACTIVE_RECORD, steps: [{ state: "running", share: null }] },
 			// an entry with an unknown state
 			{ ...ACTIVE_RECORD, steps: [{ ...ACTIVE_RECORD.steps[0], state: "skipped" }] },
-			// an entry without the repeated boolean
-			{ ...ACTIVE_RECORD, steps: [{ step: "extract", state: "running", share: null }] },
 			// an entry with a mistyped share
-			{ ...ACTIVE_RECORD, steps: [{ step: "extract", state: "running", repeated: false, share: { done: "1", total: 3 } }] },
+			{ ...ACTIVE_RECORD, steps: [{ step: "extract", state: "running", share: { done: "1", total: 3 } }] },
 			// an entry with a share missing its total
-			{ ...ACTIVE_RECORD, steps: [{ step: "extract", state: "running", repeated: false, share: { done: 1 } }] },
+			{ ...ACTIVE_RECORD, steps: [{ step: "extract", state: "running", share: { done: 1 } }] },
 		]) {
 			globalThis.fetch = mockFetch(async () => Response.json(broken));
 			expect(await progressApi.fetchRestoreProgress(), JSON.stringify(broken)).toBeNull();

@@ -2522,10 +2522,10 @@ describe("trace cleanup", () => {
 describe("the preparation's steps display (OF-13)", () => {
   // The server's progress record (the wire answer the mock carries): the
   // validating preview (the mode still null — nothing is confirmed), the
-  // staging facts with the mode named, the retake's second passes, and the
-  // staged completion the poll turns into the restart notice. The step list
-  // with each entry's state IS the server's — the display renders it as it
-  // arrives.
+  // staging facts with the mode named, and the staged completion the poll
+  // turns into the restart notice. The step list with each entry's state IS
+  // the server's — the display renders it as it arrives. (BR-13c removed the
+  // repeated step flag and the second-pass sentences with it.)
   const PROGRESS_VALIDATING = {
     active: true,
     staged: false,
@@ -2534,10 +2534,10 @@ describe("the preparation's steps display (OF-13)", () => {
     phase: "validating",
     elapsedMs: 65_000,
     steps: [
-      { step: "extract", state: "running", repeated: false, share: null },
-      { step: "checks", state: "waiting", repeated: false, share: null },
-      { step: "database", state: "waiting", repeated: false, share: null },
-      { step: "merge-analysis", state: "waiting", repeated: false, share: null },
+      { step: "extract", state: "running", share: null },
+      { step: "checks", state: "waiting", share: null },
+      { step: "database", state: "waiting", share: null },
+      { step: "merge-analysis", state: "waiting", share: null },
     ],
   };
   const PROGRESS_STAGING = {
@@ -2548,34 +2548,12 @@ describe("the preparation's steps display (OF-13)", () => {
     phase: "staging",
     elapsedMs: 125_000,
     steps: [
-      { step: "extract", state: "done", repeated: false, share: null },
-      { step: "checks", state: "done", repeated: false, share: null },
-      { step: "database", state: "done", repeated: false, share: null },
-      { step: "restore-point", state: "running", repeated: false, share: null },
-      { step: "retention", state: "waiting", repeated: false, share: null },
-      { step: "marker", state: "waiting", repeated: false, share: null },
-    ],
-  };
-  /** A write overtook the copy: the restore point runs its second pass. */
-  const PROGRESS_POINT_AGAIN = {
-    ...PROGRESS_STAGING,
-    steps: PROGRESS_STAGING.steps.map((entry) => (entry.step === "restore-point" ? { ...entry, repeated: true } : entry)),
-  };
-  /** The merge's retake (a merge record; the merge step repeated). */
-  const PROGRESS_MERGE_AGAIN = {
-    ...PROGRESS_STAGING,
-    mode: "merge",
-    steps: [
-      { step: "extract", state: "done", repeated: false, share: null },
-      { step: "checks", state: "done", repeated: false, share: null },
-      { step: "database", state: "done", repeated: false, share: null },
-      { step: "merge-analysis", state: "done", repeated: false, share: null },
-      { step: "merge", state: "running", repeated: true, share: null },
-      { step: "merged-file", state: "waiting", repeated: false, share: null },
-      { step: "media-ops", state: "waiting", repeated: false, share: null },
-      { step: "restore-point", state: "waiting", repeated: false, share: null },
-      { step: "retention", state: "waiting", repeated: false, share: null },
-      { step: "marker", state: "waiting", repeated: false, share: null },
+      { step: "extract", state: "done", share: null },
+      { step: "checks", state: "done", share: null },
+      { step: "database", state: "done", share: null },
+      { step: "restore-point", state: "running", share: null },
+      { step: "retention", state: "waiting", share: null },
+      { step: "marker", state: "waiting", share: null },
     ],
   };
   /** The staging's restore-point step counting through its packing loop. The
@@ -2726,21 +2704,6 @@ describe("the preparation's steps display (OF-13)", () => {
     expect(share.getAttribute("aria-hidden")).toBe("true");
     expect(view.getByText("settings_data_restore_step_restore_point").getAttribute("aria-hidden")).toBeNull();
     expect(view.getByText("settings_data_restore_step_running_aria").getAttribute("aria-hidden")).toBeNull();
-  });
-
-  test("the second-pass sentence stands in place of the lead while the repeated step runs", async () => {
-    progressAnswer = PROGRESS_MERGE_AGAIN;
-    const view = render(<DataSettingsSection />);
-    // The merge runs again: its own sentence above the list, the lead gone.
-    await waitFor(() => expect(view.getByText("settings_data_restore_progress_second_pass")).toBeTruthy(), { timeout: 3000 });
-    expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
-    expect(view.getByText("settings_data_restore_step_merging")).toBeTruthy();
-
-    // The restore point's retake gets its own sentence the same way.
-    progressAnswer = PROGRESS_POINT_AGAIN;
-    await waitFor(() => expect(view.getByText("settings_data_restore_progress_restore_point_again")).toBeTruthy(), { timeout: 3000 });
-    expect(view.queryByText("settings_data_restore_progress_second_pass")).toBeNull();
-    expect(view.queryByText("settings_data_restore_progress_lead")).toBeNull();
   });
 
   test("the running time moves every second between answers and is set right by them", async () => {

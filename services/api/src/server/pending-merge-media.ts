@@ -18,7 +18,8 @@
  * whole (never deleted) into the replaced folder, then the staged copy
  * inside the extraction moves into its place. A re-id'd entity's folder
  * lands under its NEW name with the identity file already rewritten in the
- * staged tree by the staging (`merge-restore-staging.ts`), so the apply is
+ * staged tree by the derivation (`live-merge-restore.ts`, BR-13c — the
+ * merge staging it replaced), so the apply is
  * a pure rename. Journal discipline — the rollback contract
  * rides on it: the op's INTENT (`pending`, carrying its extraction-relative
  * `from`) is journaled BEFORE its first rename, the aside is journaled as

@@ -25,9 +25,9 @@
  *
  * THE STEP LIST IS THE SERVER'S. The caller that begins a preparation
  * declares the ordered steps THIS operation and mode will run (the
- * validator's steps, then the stager's — a replace and a merge differ, the
- * recovery staging runs no restore point and no retention, a merge may run
- * steps a second time), and every report moves the running mark INSIDE that
+ * validator's steps, then the stager's or the live apply's — a replace, a
+ * merge and the recovery staging differ; a retaken restore point runs its
+ * step a second time), and every report moves the running mark INSIDE that
  * declaration. The snapshot derives each entry's state from the mark alone:
  * everything before it is done, it is running, everything after it waits —
  * exactly one entry runs while a preparation is active. The web renders the
@@ -41,13 +41,14 @@
  *   is `validating`: the restore-point write runs the same validator as its
  *   read-back proof while the phase is already `staging`, and those internal
  *   steps must not steal the staging display.
- * - `reportStagingStep` / `beginStagingPhase` — the stagers report their own
- *   steps (the merge's seven, the restore point and its retake, retention,
- *   the marker). `beginStagingPhase` flips the phase once, after the incoming
- *   validation returned; `repeated` names a step running its SECOND time —
- *   the retake a write that overtook the copy forces (RV-6; the merge's
- *   merge and restore-point steps, through retakeRestorePointOnce, the ONE
- *   retake mechanics both retake paths flow through).
+ * - `reportStagingStep` / `beginStagingPhase` — the stagers and the live
+ *   apply report their own steps (the restore point and its retake,
+ *   retention, the marker; the live merge's merge and media-ops steps).
+ *   `beginStagingPhase` flips the phase once, after the incoming validation
+ *   returned. (The old `repeated` second-pass fact left with BR-13c: its
+ *   only producers were the merge's freshness pass — gone with the staged
+ *   copy — and the restore point's retake, which still moves the running
+ *   mark back to the restore-point step but carries no second-pass flag.)
  *
  * The share reporters are phase-gated the same way — a loop's done/total for
  * the RUNNING step, read from that loop and never estimated: the extraction
@@ -84,17 +85,19 @@ import { getRestoreHold } from "./restore-hold.js";
 
 /** The preparation's steps, in the order the preparations run them. The
  *  validating four belong to BR-5's validator (every preparation's step 1);
- *  the rest are the stagers'. A recovery staging runs no restore point and
- *  no retention (it cannot be made — the recovery staging's own contract);
- *  a replace runs no merge steps; the merge's steps are the seven the
- *  supervisor counted in the owner's finding. */
+ *  the rest are the stagers' and the live apply's. A recovery staging runs
+ *  no restore point and no retention (it cannot be made — the recovery
+ *  staging's own contract); a replace runs no merge steps; the live merge
+ *  (BR-13c) runs the validation's four, then the restore point, its
+ *  retention, the merge itself and the arranging of the files — the old
+ *  `merged-file` step left with the staged copy: nothing is assembled any
+ *  more, the engine writes the working database directly. */
 export const RESTORE_PROGRESS_STEPS = {
 	extract: "extract",
 	checks: "checks",
 	database: "database",
 	mergeAnalysis: "merge-analysis",
 	merge: "merge",
-	mergedFile: "merged-file",
 	mediaOps: "media-ops",
 	restorePoint: "restore-point",
 	retention: "retention",
@@ -129,8 +132,6 @@ interface RestoreProgressRecord {
 	readonly steps: readonly RestoreProgressStep[];
 	/** Index into `steps` of the step running right now. */
 	readonly runningIndex: number;
-	/** True while the running step is on its SECOND pass (the retake). */
-	readonly repeated: boolean;
 	/** The running step's own loop share — done/total — or null while its
 	 *  loop counts nothing (a step without a counting loop, or none yet). */
 	readonly share: Readonly<{ done: number; total: number }> | null;
@@ -179,7 +180,6 @@ export function beginRestoreProgress(init: {
 		phase: "validating",
 		steps: [...init.steps],
 		runningIndex: 0,
-		repeated: false,
 		share: null,
 		startedAtMs: Date.now(),
 	};
@@ -199,12 +199,12 @@ export function endRestoreProgress(): void {
  *  step the declaration does not carry is dropped — the list is the
  *  declaration's, never the reports'). Clears the share: the new step's
  *  loop has counted nothing yet. */
-function runDeclaredStep(step: RestoreProgressStep, repeated: boolean): void {
+function runDeclaredStep(step: RestoreProgressStep): void {
 	const current = record;
 	if (current === null) return;
 	const index = current.steps.lastIndexOf(step);
 	if (index < 0) return;
-	record = { ...current, runningIndex: index, repeated, share: null };
+	record = { ...current, runningIndex: index, share: null };
 }
 
 /**
@@ -214,7 +214,7 @@ function runDeclaredStep(step: RestoreProgressStep, repeated: boolean): void {
 export function reportValidationStep(step: RestoreProgressStep): void {
 	guardly(() => {
 		if (record === null || record.phase !== "validating") return;
-		runDeclaredStep(step, false);
+		runDeclaredStep(step);
 	});
 }
 
@@ -226,19 +226,19 @@ export function beginStagingPhase(step: RestoreProgressStep): void {
 	guardly(() => {
 		if (record === null) return;
 		record = { ...record, phase: "staging" };
-		runDeclaredStep(step, false);
+		runDeclaredStep(step);
 	});
 }
 
 /**
- * The stagers' step report. `repeated: true` names a step running its
- * SECOND time — the retake a write that overtook the copy forces; the next
- * report resets it.
+ * The stagers' and the live apply's step report — the retake moves the mark
+ * back to the restore-point step the same way (BR-13c: no second-pass flag
+ * any more; the mark moving back IS the second pass the display shows).
  */
-export function reportStagingStep(step: RestoreProgressStep, repeated = false): void {
+export function reportStagingStep(step: RestoreProgressStep): void {
 	guardly(() => {
 		if (record === null) return;
-		runDeclaredStep(step, repeated);
+		runDeclaredStep(step);
 	});
 }
 
@@ -269,12 +269,11 @@ export function reportStagingShare(done: number, total: number): void {
 // ─── The snapshot ────────────────────────────────────────────────────────────
 
 /** One entry of the wire's step list: the code, the state derived from the
- *  running mark, the second-pass fact (running entries only), and the
- *  running step's loop share (present only while a counting loop feeds it). */
+ *  running mark, and the running step's loop share (present only while a
+ *  counting loop feeds it). */
 export interface RestoreProgressStepEntry {
 	readonly step: RestoreProgressStep;
 	readonly state: RestoreProgressStepState;
-	readonly repeated: boolean;
 	readonly share: Readonly<{ done: number; total: number }> | null;
 }
 
@@ -325,7 +324,6 @@ function stepEntriesOf(current: RestoreProgressRecord): RestoreProgressStepEntry
 	return current.steps.map((step, index) => ({
 		step,
 		state: index < current.runningIndex ? "done" : index === current.runningIndex ? "running" : "waiting",
-		repeated: index === current.runningIndex && current.repeated,
 		share: index === current.runningIndex ? current.share : null,
 	}));
 }

@@ -25,8 +25,9 @@
  *   the lead sentence above the list, the list, and the two sentences under
  *   it — the application closes by itself once the preparation is complete,
  *   and a stop before the end applies nothing.
- * - a SECOND PASS stands in place of the lead for as long as the repeated
- *   step runs (the merge's retake, the restore point's retake).
+ *   (BR-13c removed the second-pass sentence: the repeated step flag left
+ *   with the merge's staged copy — the restore point's retake just moves
+ *   the running mark back, and the lead sentence stands.)
  *
  * The list IS the server's: the record carries the ordered steps with each
  * one's state (done / running / waiting), and this display renders it as it
@@ -78,19 +79,10 @@ const RESTORE_PROGRESS_STEP_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>>
 	database: "settings_data_restore_step_database",
 	"merge-analysis": "settings_data_restore_step_analysing",
 	merge: "settings_data_restore_step_merging",
-	"merged-file": "settings_data_restore_step_assembling",
 	"media-ops": "settings_data_restore_step_arranging",
 	"restore-point": "settings_data_restore_step_restore_point",
 	retention: "settings_data_restore_step_retention",
 	marker: "settings_data_restore_step_marker",
-};
-
-/** The second-pass sentence per repeated step code (the copy file's items
- *  6a/6b — the retake a write that overtook the copy forces). Null for any
- *  other repeated code: the lead sentence stands instead. */
-const SECOND_PASS_KEYS: Readonly<Record<string, Parameters<TFunc>[0]>> = {
-	merge: "settings_data_restore_progress_second_pass",
-	"restore-point": "settings_data_restore_progress_restore_point_again",
 };
 
 /** m:ss below an hour, h:mm:ss beyond — the running time's wall shape. */
@@ -143,12 +135,9 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 
 	const preview = progress.mode === null;
 	const elapsedText = progress.elapsedMs === null ? null : formatElapsed(progress.elapsedMs + Math.max(0, nowMs - receivedAtRef.current));
-	const runningEntry = progress.steps.find((entry) => entry.state === "running") ?? null;
-	// The sentence above the list: the second-pass sentence while the
-	// repeated step runs, the lead otherwise (a staging only — a preview
-	// validation draws no sentence above the list).
-	const secondPassKey = runningEntry !== null && runningEntry.repeated ? (SECOND_PASS_KEYS[runningEntry.step] ?? null) : null;
-	const aboveListKey = secondPassKey ?? (preview ? null : ("settings_data_restore_progress_lead" as const));
+	// The sentence above the list: the staging's lead (a preview validation
+	// draws no sentence above the list).
+	const aboveListKey = preview ? null : ("settings_data_restore_progress_lead" as const);
 
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5">

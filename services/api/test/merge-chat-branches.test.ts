@@ -8,10 +8,9 @@ import { canonicalJsonString, createStoreContainer } from "@vibe-tavern/db";
 import { ROOT_ENTITIES } from "../src/domain/backup/backup-inventory.js";
 import { runAutomaticBackup, writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
 import { createVtBackup } from "../src/domain/backup/backup-service.js";
-import { stageMergeRestore } from "../src/domain/backup/merge-restore-staging.js";
+import { applyLiveMergeRestore } from "../src/domain/backup/live-merge-restore.js";
 import { stagedUploadArchivePath } from "../src/domain/backup/upload-staging.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
-import { applyPendingRestore } from "../src/server/pending-restore.js";
 
 const now = "2026-12-14T12:00:00.000Z";
 
@@ -65,10 +64,12 @@ const now = "2026-12-14T12:00:00.000Z";
 			await mkdir(dirname(incoming), { recursive: true });
 			await Bun.write(incoming, Bun.file(archivePath));
 			try {
-				await stageMergeRestore({ uploadId, dataDir, dbPath, vtVersion: "test", conflictPolicy: "keep-both", log: () => {}, now: clock,
+				// BR-13c: the merge applies LIVE — the rows land in the working
+				// database in one call, no staged marker, no restart; the
+				// assertions below read the merged database as before.
+				await applyLiveMergeRestore({ uploadId, dataDir, dbPath, vtVersion: "test", conflictPolicy: "keep-both", log: () => {}, now: clock,
 					readRunningMigrationJournal: async () => journal, resolveCharacterDirectory: async () => null, listCharacterDirectories: async () => [] });
 				Bun.gc(true);
-				expect((await applyPendingRestore({ dataDir, dbPath, log: () => {}, now: clock })).status).toBe("applied");
 			} finally {
 				__resetRestoreHoldForTests();
 			}

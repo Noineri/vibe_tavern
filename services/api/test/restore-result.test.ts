@@ -129,3 +129,50 @@ describe("readPendingRestoreResult — the merge accounting field (RV-11)", () =
 		expect(read?.mergeAccounting).toBeUndefined();
 	});
 });
+
+// ─── BR-13c: the live merge's failed file operations ride the record —
+// ─── read back as written, dropped when damaged, absent when all landed.
+
+describe("readPendingRestoreResult — the failedFiles field (BR-13c)", () => {
+	it("reads failedFiles back as it was written, entry by entry", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-failed-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		const failedFiles = [
+			{ name: "characters/shared-hero-2", reason: "fixture rename failure at the into-place move" },
+			{ name: "themes/gone-theme.css", reason: "the staged copy is missing" },
+		];
+		const record: PendingRestoreResult = { ...resultWith("applied"), mode: "merge", failedFiles };
+		await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify(record, null, 2)}\n`);
+		const read = await readPendingRestoreResult(dataDir);
+		expect(read?.failedFiles).toEqual(failedFiles);
+		// Every other field stayed intact beside it.
+		expect(read?.status).toBe("applied");
+		expect(read?.mode).toBe("merge");
+	});
+
+	it("answers no failedFiles field when the record carries none — every operation landed", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-clean-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify(resultWith("applied"), null, 2)}\n`);
+		const read = await readPendingRestoreResult(dataDir);
+		expect(read).not.toBeNull();
+		expect(read?.failedFiles).toBeUndefined();
+	});
+
+	it("drops a damaged failedFiles — a status display, not a data source", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "vt-restore-result-failed-junk-"));
+		await mkdir(join(dataDir, "backups"), { recursive: true });
+		for (const damaged of [
+			{ failedFiles: "characters/shared-hero-2" },
+			{ failedFiles: [{ name: "characters/shared-hero-2" }] },
+			{ failedFiles: [{ name: 7, reason: "fixture" }] },
+			{ failedFiles: [{ name: "characters/shared-hero-2", reason: null }] },
+			{ failedFiles: ["a string entry"] },
+		]) {
+			await writeFile(pendingRestoreResultPath(dataDir), `${JSON.stringify({ ...resultWith("applied"), ...damaged }, null, 2)}\n`);
+			const read = await readPendingRestoreResult(dataDir);
+			expect(read, JSON.stringify(damaged)).not.toBeNull();
+			expect(read?.failedFiles, JSON.stringify(damaged)).toBeUndefined();
+		}
+	});
+});

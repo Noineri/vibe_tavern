@@ -4,7 +4,7 @@
  * installed runtime. Pure module pins — the staging functions that USE them
  * are pinned where the seams are reachable (upload-staging.test.ts for the
  * append write seam, backup-validator.test.ts for the extraction boundary,
- * restore-stage.test.ts and merge-restore-staging.test.ts through the real
+ * restore-stage.test.ts and live-merge-restore.test.ts through the real
  * stagings, and the route suites for the wire envelope).
  *
  * No disk is ever filled: the probe seam answers "not enough", the write
@@ -12,8 +12,7 @@
  * tests' to inject (the plan's rule for this unit).
  */
 import { describe, it, expect } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp } from "node:fs/promises";import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DomainError, isDomainError } from "../src/shared/errors.js";
 import {

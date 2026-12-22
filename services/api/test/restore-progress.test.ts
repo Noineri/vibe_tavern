@@ -162,7 +162,7 @@ describe("restore progress — the declared list and its states", () => {
 		beginRestoreProgress({ operation: "upload", mode: "replace", steps: REPLACE_STEPS });
 		// A merge-only step no replace declaration carries.
 		reportValidationStep(RESTORE_PROGRESS_STEPS.mergeAnalysis);
-		reportStagingStep(RESTORE_PROGRESS_STEPS.mergedFile);
+		reportStagingStep(RESTORE_PROGRESS_STEPS.mediaOps);
 		const snapshot = readRestoreProgressSnapshot();
 		expect(snapshot.steps.map((entry) => entry.step)).toEqual([...REPLACE_STEPS]);
 		expect(snapshot.steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.extract);
@@ -194,18 +194,23 @@ describe("restore progress — the staging phase", () => {
 		expect(readRestoreProgressSnapshot().steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.marker);
 	});
 
-	it("a retaken step carries the repeated fact on the running entry until the next report", () => {
-		beginRestoreProgress({ operation: "upload", mode: "merge", steps: REPLACE_STEPS });
-		beginStagingPhase(RESTORE_PROGRESS_STEPS.restorePoint);
-		reportStagingStep(RESTORE_PROGRESS_STEPS.restorePoint, true);
-		let snapshot = readRestoreProgressSnapshot();
-		expect(snapshot.steps.find((entry) => entry.state === "running")?.repeated).toBe(true);
-		// The waiting entries never carry the repeated fact.
-		expect(snapshot.steps.filter((entry) => entry.state === "waiting").every((entry) => !entry.repeated)).toBe(true);
-		// The next step's report is a first pass again.
+	it("a retaken step moves the running mark back — the restore-point step runs again, with no second-pass flag", () => {
+		// BR-13c removed the `repeated` fact end to end: the retake (the ONE
+		// retake mechanics, retakeRestorePointOnce) still reports the step,
+		// and the mark moving back IS the second pass the display shows.
+		beginRestoreProgress({ operation: "upload", mode: "replace", steps: REPLACE_STEPS });
 		reportStagingStep(RESTORE_PROGRESS_STEPS.retention);
-		snapshot = readRestoreProgressSnapshot();
-		expect(snapshot.steps.find((entry) => entry.state === "running")?.repeated).toBe(false);
+		expect(readRestoreProgressSnapshot().steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.retention);
+		reportStagingStep(RESTORE_PROGRESS_STEPS.restorePoint);
+		const snapshot = readRestoreProgressSnapshot();
+		expect(snapshot.steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.restorePoint);
+		// The entries carry the state and the share — and nothing else.
+		expect(snapshot.steps.map((entry) => Object.keys(entry).sort())).toEqual(
+			snapshot.steps.map(() => ["share", "state", "step"]),
+		);
+		// The next step's report moves the mark forward again.
+		reportStagingStep(RESTORE_PROGRESS_STEPS.marker);
+		expect(readRestoreProgressSnapshot().steps.find((entry) => entry.state === "running")?.step).toBe(RESTORE_PROGRESS_STEPS.marker);
 	});
 
 	it("validation step reports are NOT heard once the phase is staging", () => {
@@ -303,8 +308,8 @@ describe("restore progress — the applying hold (BR-13)", () => {
 	it("answers the running record while a merge applies — a running preparation, never the staged one", () => {
 		// The merge writes while the surfaces poll: only a STAGED hold folds
 		// to the completion snapshot, so the applying hold keeps answering
-		// the record the merge's apply step drives. The declared list is a
-		// merge staging's (the merge steps belong to it — REPLACE_STEPS
+		// the record the merge's apply step drives. The declared list is the
+		// live merge's own (the merge steps belong to it — REPLACE_STEPS
 		// carries no merge step, and a report naming an undeclared step is
 		// dropped by design).
 		const mergeSteps: readonly RestoreProgressStep[] = [
@@ -312,10 +317,10 @@ describe("restore progress — the applying hold (BR-13)", () => {
 			RESTORE_PROGRESS_STEPS.checks,
 			RESTORE_PROGRESS_STEPS.database,
 			RESTORE_PROGRESS_STEPS.mergeAnalysis,
-			RESTORE_PROGRESS_STEPS.merge,
-			RESTORE_PROGRESS_STEPS.mergedFile,
 			RESTORE_PROGRESS_STEPS.restorePoint,
-			RESTORE_PROGRESS_STEPS.marker,
+			RESTORE_PROGRESS_STEPS.retention,
+			RESTORE_PROGRESS_STEPS.merge,
+			RESTORE_PROGRESS_STEPS.mediaOps,
 		];
 		beginRestoreProgress({ operation: "upload", mode: "merge", steps: mergeSteps });
 		beginStagingPhase(RESTORE_PROGRESS_STEPS.merge);
@@ -348,7 +353,6 @@ describe("restore progress — the step vocabulary", () => {
 			"database",
 			"merge-analysis",
 			"merge",
-			"merged-file",
 			"media-ops",
 			"restore-point",
 			"retention",

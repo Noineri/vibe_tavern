@@ -1,11 +1,12 @@
 /**
  * The merge's ONE accounting (DATA_BACKUP_RESTORE_PLAN RV-11, wave 9
  * item 11): the vocabulary the merge's counts and reasons carry through the
- * whole chain — the engine's result (`backup-merge-apply.ts`), the stager's
- * log line and marker (`merge-restore-staging.ts`), the recorded outcome the
- * start-up hook writes after the restart (`server/restore-result.ts`), and
- * the status wire the client reads (`api/contract/backup-api.ts`'s
- * `BackupRestoreStatus`). One shape, one derivation, one parse — every
+ * whole chain — the engine's result (`backup-merge-apply.ts`), the live
+ * apply's log line and recorded outcome (BR-13c's `live-merge-restore.ts`
+ * and `server/restore-result.ts`; the start-up hook copies a marker's
+ * accounting verbatim onto an applied outcome), and the status wire the
+ * client reads (`api/contract/backup-api.ts`'s `BackupRestoreStatus`). One
+ * shape, one derivation, one parse — every
  * consumer reads them from here, so the numbers the preview promised, what
  * the staging did, and what the status says after the restart are the same
  * numbers, and each number is true to the rows.
@@ -276,9 +277,10 @@ export function parseMergeAccounting(candidate: unknown): MergeAccounting | null
 /**
  * Compact per-table counts for the log line — `none` when nothing skipped
  * (the engine's skips are never silent; this keeps them visible in the one
- * place the user's staging story is told). Moved VERBATIM from
- * merge-restore-staging.ts with the RV-11 accounting (the log line and the
- * carried record must render from ONE source).
+ * place the user's story is told). Moved VERBATIM from the merge staging
+ * (merge-restore-staging.ts, BR-13c's live-merge-restore.ts now) with the
+ * RV-11 accounting (the log line and the carried record must render from
+ * ONE source).
  */
 function formatSkipCounts(counts: Readonly<Record<string, number>>): string {
 	const entries = Object.entries(counts).filter(([, count]) => count > 0);

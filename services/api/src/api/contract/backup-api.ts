@@ -10,7 +10,7 @@ import type { CreatedVtBackup } from "../../domain/backup/backup-service.js";
 import type { CompletedStagedUpload, StagedUploadProgress, StagedUploadStart } from "../../domain/backup/upload-staging.js";
 import type { ValidatedBackup, DroppedArchiveEntry } from "../../domain/backup/backup-validator.js";
 import type { MergeAnalysis } from "../../domain/backup/backup-merge-analysis.js";
-import type { StagedMergeRestore } from "../../domain/backup/merge-restore-staging.js";
+import type { AppliedMergeRestore } from "../../domain/backup/live-merge-restore.js";
 import type { RestorableArchive, RestorableArchiveKind, StagedReplaceRestore } from "../../domain/backup/restore-service.js";
 import type { PriorInstallBlockedReason, PriorInstallEntry } from "../../domain/backup/prior-installs.js";
 import type { RestoreProgressSnapshot } from "../../domain/backup/restore-progress.js";
@@ -102,14 +102,16 @@ export type BackupValidateInput = BackupValidateRequest;
 export type BackupRestoreInput = BackupRestoreRequest;
 
 /**
- * What the staging answers: `restartRequired: true` (the non-dismissable
- * restart notice is BR-10's), the mode, the restore point's file name, the
- * staging nonce, and the restore points retention removed — ALIASED from the
- * staging modules' own exports (one source per shape; a merge answer also
- * echoes the conflict choice and its media-op count). The route may expose
+ * What the restore route answers (BR-6 + BR-13c): a REPLACE's staging answer
+ * carries `restartRequired: true` (the non-dismissable restart notice is
+ * BR-10's), the mode, the restore point's file name, the staging nonce, and
+ * the restore points retention removed; a MERGE's answer (BR-13c) carries
+ * `restartRequired: false` — it applied to the working installation, no
+ * restart — with the same echo fields. ALIASED from the staging modules' and
+ * the live apply's own exports (one source per shape). The route may expose
  * the subset it answers with; the shape is this union.
  */
-export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
+export type BackupRestoreAnswer = StagedReplaceRestore | AppliedMergeRestore;
 
 /**
  * The last swap's recorded outcome (BR-6): what the start-up hook wrote to
@@ -135,7 +137,16 @@ export type BackupRestoreStaged = StagedReplaceRestore | StagedMergeRestore;
  * (per root+id list), `fileItems` (the file plan's counts, unit: items) —
  * and `previewDrift`, the stable reason codes for WHY the staged result may
  * differ from the confirmed preview (`library_changed_during_staging`,
- * `library_changed_after_copy`), present only when it may.
+ * `library_changed_after_copy`), present only when it may (BR-13c: the live
+ * merge records no drift — no copy can be overtaken; the field survives for
+ * the records older builds wrote).
+ *
+ * BR-13c — the live merge's failed file operations ride an APPLIED outcome
+ * as `failedFiles`, one `{ name, reason }` per operation that did not land
+ * (the data-dir-relative target path and the failure's message): the
+ * database's half is whole by the engine's one transaction, and a failed
+ * operation is never absorbed into a clean answer. Absent when every
+ * operation landed.
  */
 export type BackupRestoreStatus = PendingRestoreResult | null;
 
@@ -145,20 +156,22 @@ export type BackupRestoreStatus = PendingRestoreResult | null;
  * `GET /api/backup/restore/progress` (and of the recovery app's
  * `/api/recovery/restore/progress` twin, which answers the same record).
  *
- * `active` — a preparation is running RIGHT NOW (the validating facts or the
- * staging facts ride: which restore (`operation`), the mode when it is known
- * (null while a preview is being validated), the phase, the step, and
- * `repeated` — the step running its SECOND time, the retake a write that
- * overtook the copy forced). `staged` — the preparation completed and the
- * process is inside its exit grace for the swap (the facts are already
- * cleared; the surfaces show their completion notices, not the steps). Both
- * false — nothing is going on, every fact null.
+ * `active` — a preparation is running RIGHT NOW (the validating facts, the
+ * staging facts or a live merge's facts ride: which restore (`operation`),
+ * the mode when it is known (null while a preview is being validated), the
+ * phase, and the step). `staged` — the preparation completed and the process
+ * is inside its exit grace for the swap (the facts are already cleared; the
+ * surfaces show their completion notices, not the steps). Both false —
+ * nothing is going on, every fact null. (BR-13c removed the old `repeated`
+ * second-pass flag: its producers were the merge's freshness pass — gone
+ * with the staged copy — and the restore point's retake, which now just
+ * moves the running mark back.)
  *
  * The step codes are the progress module's stable vocabulary
  * (`RestoreProgressStep`): `extract`, `checks`, `database`,
- * `merge-analysis` (the validating four), `merge`, `merged-file`,
- * `media-ops`, `restore-point`, `retention`, `marker` (the stagers'). The
- * interface's sentence keys map from them.
+ * `merge-analysis` (the validating four), `merge`, `media-ops`,
+ * `restore-point`, `retention`, `marker` (the stagers' and the live
+ * apply's). The interface's sentence keys map from them.
  */
 export type RestoreProgressWireResponse = RestoreProgressSnapshot;
 
@@ -370,7 +383,7 @@ export interface BackupRuntimeApi {
    * write that overtook even the retaken copy), never by refusing the
    * restore (the owner's rule of 2026-12-12).
    */
-  restoreBackup: (input: BackupRestoreInput) => Promise<BackupRestoreStaged>;
+  restoreBackup: (input: BackupRestoreInput) => Promise<BackupRestoreAnswer>;
   /** Read the last swap's recorded outcome (see {@link BackupRestoreStatus}). */
   readRestoreStatus: () => Promise<BackupRestoreStatus>;
   /**

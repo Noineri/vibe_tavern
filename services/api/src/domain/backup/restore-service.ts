@@ -417,8 +417,8 @@ export interface StageReplaceRestoreInput {
 	 */
 	readonly dbPath: string;
 	/** The restore mode the user chose (`replace` stages here; `merge`
-	 *  stages through merge-restore-staging.ts, which reuses the restore
-	 *  point writer below). */
+	 *  applies live through live-merge-restore.ts, BR-13c, which reuses the
+	 *  restore point writer below). */
 	readonly mode: ReplaceRestoreMode;
 	/** The running VT version for the restore point's manifest (updater seam). */
 	readonly vtVersion: string;

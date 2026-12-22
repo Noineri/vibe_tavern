@@ -55,6 +55,15 @@ export interface PendingRestoreResult {
 	 *  nothing in place, so its counts would describe a state that does not
 	 *  exist. Absent on results written before the field existed. */
 	readonly mergeAccounting?: MergeAccounting;
+	/** BR-13c: the file operations of a live merge that did NOT land — one
+	 *  entry per operation, by its data-dir-relative target path and the
+	 *  failure's reason. The database's half is whole by the engine's one
+	 *  transaction, so the outcome stays `applied`; a failed operation is
+	 *  never absorbed into a clean answer — it is named here, and the
+	 *  restore point the run wrote stays where a replace can use it. Absent
+	 *  when every operation landed (and on results written before the field
+	 *  existed). */
+	readonly failedFiles?: readonly { readonly name: string; readonly reason: string }[];
 }
 
 /** What the hook returns: the no-op, or exactly what it recorded on disk. */
@@ -92,6 +101,7 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 	// damaged or foreign value drops the field (a status display, never a
 	// data source) exactly like every other field here.
 	const mergeAccounting = parseMergeAccounting(record["mergeAccounting"]);
+	const failedFiles = parseFailedFiles(record["failedFiles"]);
 	const result: PendingRestoreResult = {
 		resultVersion: RESULT_VERSION,
 		status: record["status"],
@@ -108,8 +118,28 @@ export async function readPendingRestoreResult(dataDir: string): Promise<Pending
 		// file written before the field existed reads without it.
 		...(record["libraryChangedAfterCopy"] === true ? { libraryChangedAfterCopy: true as const } : {}),
 		...(mergeAccounting !== null ? { mergeAccounting } : {}),
+		...(failedFiles !== null ? { failedFiles } : {}),
 	};
 	return result;
+}
+
+/**
+ * The failed file operations of a live merge (BR-13c), parsed field-by-field
+ * like every neighbour: an array of entries, each carrying a string `name`
+ * (the data-dir-relative target path) and a string `reason`. Null when the
+ * field is absent or damaged — a status display reads as data, never as a
+ * data source.
+ */
+function parseFailedFiles(value: unknown): PendingRestoreResult["failedFiles"] | null {
+	if (!Array.isArray(value)) return null;
+	const failed: { name: string; reason: string }[] = [];
+	for (const entry of value) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
+		const record = entry as Record<string, unknown>;
+		if (typeof record["name"] !== "string" || typeof record["reason"] !== "string") return null;
+		failed.push({ name: record["name"], reason: record["reason"] });
+	}
+	return failed;
 }
 
 /**

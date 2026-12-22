@@ -31,8 +31,11 @@
  *   then already refused every competing staging) and the merge's `finally`
  *   leaves it (`endRestoreApply`), EITHER WAY the merge ended; nothing may
  *   sit in this state after the merge's finally — there is no lift timer
- *   here, the finally is the only exit and the apply's caller owns it.
- *   While it lasts the middleware refuses every write with the named 503
+ *   here, the finally is the only exit and the apply's caller owns it. (The
+ *   success path's momentary `staged` set — the staging gate's completion
+ *   answer inside `runStagingExclusive` — is subsumed by the same release:
+ *   no await runs between the two, so no request can see it.) While it
+ *   lasts the middleware refuses every write with the named 503
  *   `restore_merge_in_progress` (same pass list as under `staged`), and a
  *   staging asked for during an apply is the named Conflict
  *   `staging_in_progress` — the apply is the in-flight work a second
@@ -105,10 +108,10 @@ export function abandonRestoreStaging(): void {
 }
 
 /** `preparing` → `applying` (BR-13): a live merge is about to write into
- *  the live database. The caller is the merge's apply step (BR-13c wires
- *  it; nothing calls it before that unit) — by its staging gate's contract
- *  the hold is `preparing` when the apply begins, and the apply's own
- *  `finally` is the only path out (`endRestoreApply`). */
+ *  the live database. The caller is the merge's apply step (live-merge-
+ *  restore.ts wires it, BR-13c) — by its staging gate's contract the hold
+ *  is `preparing` when the apply begins, and the merge's own `finally` is
+ *  the only path out (`endRestoreApply`). */
 export function beginRestoreApply(): void {
 	hold = "applying";
 }
