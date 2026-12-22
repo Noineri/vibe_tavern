@@ -1,5 +1,5 @@
 import type { StoreContainer } from "@vibe-tavern/db";
-import { log, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
+import { IMAGE_INPUT_CAPABILITY, log, modelImageCapability, type StoredProviderProfileWithAuthorization } from "@vibe-tavern/domain";
 import { refreshOpenRouterEndpoints, resolveManualWarmCatalogue } from "../providers/openrouter-endpoints-lookup.js";
 import type { OpenRouterEndpointsMirror } from "../providers/openrouter-endpoints-mirror.js";
 import { resolveProviderFetchForProfile } from "../providers/provider-fetch-factory.js";
@@ -15,6 +15,9 @@ import { snapshotOpenRouterWarmAuthority } from "./openrouter-warm-authority.js"
 export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endpoints: OpenRouterEndpointsMirror,
   stores: Pick<StoreContainer, "chats" | "quota" | "providers" | "characters" | "presets" | "personas" | "lorebooks" | "messages" | "chatSummaries" | "scripts">, resolveActive: () => Promise<StoredProviderProfileWithAuthorization | null>,
   options: { clock?: WarmDeps["clock"]; resolveFetch?: WarmDeps["resolveFetch"]; chatRuntime?: OpenRouterManualActionsDeps["chatRuntime"];
+    /** The application's attachment asset loader (AssetService.loadBuffer), so the warm's
+     * serialization carries an image the generation carries (ORR-107). */
+    assetLoader?: (assetId: string) => Promise<Buffer | null>;
     /** Validity of the local route catalogue for a manual warm; required — no hidden default that could differ from the application. */
     manualCatalogueValidMs: number } ) {
   return new OpenRouterCacheWarmService({
@@ -34,8 +37,17 @@ export function createOpenRouterCacheWarmService(meter: OpenRouterMetering, endp
       { mirror: endpoints, model, validMs: options.manualCatalogueValidMs, now, transport, signal }),
     manual: options.chatRuntime ? { chatRuntime: options.chatRuntime, lastMessage: (branchId) => stores.messages.getLastMessage(branchId),
       selectedVariant: (messageId) => stores.messages.getSelectedVariant(messageId),
-      branchHasAttachments: (branchId) => stores.messages.branchHasAttachments(branchId),
-      historyStamp: (branchId) => stores.messages.getBranchHistoryStamps(branchId).then(branchHistoryStamp), notify: (chatId) => {
+      historyStamp: (branchId) => stores.messages.getBranchHistoryStamps(branchId).then(branchHistoryStamp),
+      // ORR-107 (owner ruling 2026-12-23: the warm is the request the generation sends, attachments
+      // included): the model's image-input capability reads the profile's own cached catalogue facts
+      // — the same tri-state fact the send path reads, a pure cache read with no model discovery —
+      // and the bytes come from the application's asset loader, both resolved once per click's
+      // scope profile. Absent loader: the gate's asset error leaves the warm unsent.
+      media: async (profile) => ({
+        hasVision: modelImageCapability(await stores.providers.getCachedModels(profile.id), profile.defaultModel ?? "") === IMAGE_INPUT_CAPABILITY.native,
+        assetLoader: options.assetLoader ?? (async () => null),
+      }),
+      notify: (chatId) => {
         void Promise.all([stores.chats.getById(chatId), resolveActive()]).then(([chat, profile]) => {
           if (chat?.activeBranchId && profile) meter.notifyManualWarmState(chatId, chat.activeBranchId, profile.id);
         }).catch((error: unknown) => log.tag("openrouter-warm").error("Failed to notify manual state: %s", String(error)));

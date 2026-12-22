@@ -38,7 +38,6 @@ async function setup() {
     authority: async () => authority, lastMessage: (id) => stores.messages.getLastMessage(id), selectedVariant: (id) => stores.messages.getSelectedVariant(id), blocked: () => blocked,
     resolveFetch: async () => undefined, catalogue: async () => ({ [OPENROUTER_ENDPOINTS_REFRESH]: true, loading: false, error: null,
       snapshot: { lastSuccessAt: new Date(now).toISOString(), catalog } }), changed: () => {},
-    branchHasAttachments: async () => false,
     // Fixed stamp: the tests below pin the authority/profile/message inputs; the stamp tests override
     // this with the real store derivation over the light stamp read — the same getBranchHistoryStamps
     // query the production binding reads, exactly the three hashed columns and no message content —
@@ -318,28 +317,10 @@ test("an OFF change during preparation leaves the accepted action valid", async 
   actions.dispose();
 });
 
-// The attachment scope condition (owner ruling 2026-12-18): one stubbed read — an
-// attachment anywhere on the branch withholds the action on the readiness read and
-// on the click, so the Quota route carries no manualWarm and a crafted intent
-// cannot dispatch; removing it re-offers.
-test("an attachment on the branch withholds the action on read and on click", async () => {
-  const h = await setup();
-  const actions = new OpenRouterManualActions(h.deps);
-  h.deps.branchHasAttachments = async () => true;
-  expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
-  const stray = { actionId: "no-such-action", requestId: "x", branchId: h.branchId, profileId: h.profile.id, model, route: tag };
-  expect(await actions.startManualReplay(h.chatId, stray)).toBeUndefined();
-  h.deps.branchHasAttachments = async () => false;
-  const offer = await actions.getManualReplay(h.chatId, h.branchId);
-  if (!offer) throw new Error("Expected action");
-  h.deps.branchHasAttachments = async () => true;
-  expect(await actions.startManualReplay(h.chatId, offer.intent)).toBeUndefined();
-  expect(await actions.getManualReplay(h.chatId, h.branchId)).toBeUndefined();
-  h.deps.branchHasAttachments = async () => false;
-  expect((await actions.getManualReplay(h.chatId, h.branchId))?.intent.actionId).not.toBe(offer.intent.actionId);
-  actions.dispose();
-});
-
+// The attachment scope condition was removed (ORR-107, owner ruling 2026-12-23: the warm is the
+// request the generation sends, attachments included) — this unit layer has no attachment input
+// left to pin. The same boundary — the readiness read and the click with an attachment on the
+// branch, through the real path — is pinned by B1.8 in openrouter-cache-replay-service.test.ts.
 test("editing the selected persona changes prompt authority and invalidates the action", async () => {
   const h = await setup();
   h.deps.authority = (chatId) => snapshotOpenRouterWarmAuthority(h.stores, chatId);

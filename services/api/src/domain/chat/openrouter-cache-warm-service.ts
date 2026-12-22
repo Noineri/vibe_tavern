@@ -66,7 +66,12 @@ export interface WarmDeps {
   historyStampThrough?(branchId: string, rows: number): Promise<string>;
   prove?(candidate: OpenRouterPreparedWarmCandidate, foreground: OpenRouterRequest): WarmProof;
   liveFailClosed?: boolean;
-  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "branchHasAttachments" | "historyStamp"> & { notify(chatId: string): void };
+  manual?: Pick<OpenRouterManualActionsDeps, "chatRuntime" | "lastMessage" | "selectedVariant" | "historyStamp"> & {
+    /** The attachment media seam the warm's serialization needs (openrouter-manual-warm-prepare.ts).
+     * Absent — a branch with attachments stays unsent; nothing is stripped. */
+    media?: OpenRouterManualActionsDeps["media"];
+    notify(chatId: string): void;
+  };
 }
 
 function rowEcho(row: Pick<OpenRouterRequest, "provider" | "serviceTier" | "endpointTag" | "pinMismatch">): Echo {

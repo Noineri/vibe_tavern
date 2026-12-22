@@ -116,7 +116,6 @@ async function setup({ prove = true, limitUsd = "0.125", limitMinutes = "30", li
       authority: (chatId: string) => snapshotOpenRouterWarmAuthority(stores, chatId),
       manual: { chatRuntime: runtime.chatRuntime, lastMessage: (id) => stores.messages.getLastMessage(id),
         selectedVariant: (id) => stores.messages.getSelectedVariant(id),
-        branchHasAttachments: async (id) => stores.messages.branchHasAttachments(id),
         historyStamp: async (id) => branchHistoryStamp(await stores.messages.getMessages(id)),
         notify: () => meter.notifyManualWarmState(CHAT, BRANCH, profile.id) },
       refresh: async () => {

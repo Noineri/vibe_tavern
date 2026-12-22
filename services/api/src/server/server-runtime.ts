@@ -392,7 +392,10 @@ export async function createRuntimeApp(config: RuntimeAppConfig): Promise<Hono> 
 	// Construction only (ORR-62): creating the service starts no work — episodes begin only on
 	// admitted leases from the visible HTTP producer (ORR-63 route, ORR-66 host renewal loop).
 	openRouterWarm = createOpenRouterCacheWarmService(openRouterMetering, endpointsMirror, stores, providerProfileService.resolveActiveProviderProfile,
-		{ chatRuntime: sessionRuntime.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS });
+		// The attachment asset loader (ORR-107): the warm's serialization loads an image the
+		// same way the send path does, through the one AssetService every attachment read uses.
+		{ chatRuntime: sessionRuntime.chatRuntime, manualCatalogueValidMs: OPENROUTER_MANUAL_WARM_CATALOGUE_VALIDITY_MS,
+			assetLoader: (assetId) => assetService.loadBuffer(assetId) });
 	addRuntimeTeardown(() => openRouterWarm?.dispose());
 	const liveChatOrchestrator = new LiveChatOrchestrator(
 		sessionRuntime.chatRuntime,

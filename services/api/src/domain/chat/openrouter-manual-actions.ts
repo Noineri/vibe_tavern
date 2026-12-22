@@ -33,12 +33,6 @@ export interface OpenRouterManualActionsDeps {
   authority(chatId: string): Promise<string | null>;
   lastMessage(branchId: string): Promise<Message | null>;
   selectedVariant(messageId: string): Promise<{ id: string } | null>;
-  /** Whether any message of the branch, or any variant of one, carries a non-empty
-   *  attachment list (owner ruling 2026-12-18). One cheap read that runs where the
-   *  other scope conditions run, so the readiness read and the click agree: an
-   *  attachment anywhere on the branch withholds the action before the click —
-   *  the warm could not reproduce it, and no upload runs. */
-  branchHasAttachments(branchId: string): Promise<boolean>;
   /** The branch's history stamp (branchHistoryStamp over its message rows): a change
    *  to any earlier message, to any variant, to the branch or to the history's shape
    *  moves the binding, so a mutation during a preparation ends the request not sent
@@ -113,18 +107,20 @@ export class OpenRouterManualActions {
   }
 
   private async scope(chatId: string, branchId: string) {
-    const [current, authority, message, attachments, history] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
-      this.deps.lastMessage(branchId), this.deps.branchHasAttachments(branchId), this.deps.historyStamp(branchId)]);
+    const [current, authority, message, history] = await Promise.all([this.deps.resolveCurrent({ chatId, branchId }), this.deps.authority(chatId),
+      this.deps.lastMessage(branchId), this.deps.historyStamp(branchId)]);
     const profile = current?.profile;
     const model = profile?.defaultModel;
     const route = model && profile?.openRouterModelPreferences?.[model]?.routeTag;
     const revision = profile && "keyRevision" in profile ? profile.keyRevision : undefined;
     // No assistant-reply condition (owner ruling 2026-12-23): the warm is offered wherever an
     // ordinary generation can be sent from the chat, so an empty branch stands in the scope with
-    // `message` undefined, and a present message only has to belong to this branch. The binding
+    // `message` undefined, and a present message only has to belong to this branch. No attachment
+    // condition either (ORR-107, the same ruling): the warm is the request the generation sends,
+    // attachments included, so an attachment anywhere on the branch withholds nothing. The binding
     // still hashes the message: in its JSON `undefined` serializes as `null` and a message as an
     // object, so an empty branch and a message can never collide.
-    if (attachments || !current || !profile || !authority || (message && (message.chatId !== chatId || message.branchId !== branchId))
+    if (!current || !profile || !authority || (message && (message.chatId !== chatId || message.branchId !== branchId))
       || !model || !route || typeof revision !== "string" || !revision || !profile.apiKey || profile.providerPreset !== "openrouter" || profile.generationMode !== GENERATION_MODE.chat
       || !isOfficialOpenRouterApiBaseUrl(profile.endpoint) || resolveProviderAuthorization(profile.authorization).authKind !== PROVIDER_AUTH_KIND.apiKey) return undefined;
     const variant = message ? await this.deps.selectedVariant(message.id) : undefined;
