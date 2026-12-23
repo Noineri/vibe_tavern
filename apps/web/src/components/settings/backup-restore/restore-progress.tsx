@@ -215,18 +215,18 @@ export function RestoreProgressDetail({ progress }: { progress: RestoreProgressW
 			</div>
 			{!preview && (
 				<>
-				{/* All three sentences follow the mode: the lead, the completion
-				    sentence and the stop sentence. The stop differs because a
-				    replace can be stopped before the swap — nothing is applied —
-				    while a merge cannot be stopped by closing the page: it
-				    finishes in the application, and the outcome waits on the
-				    page (the owner's decision of 2026-12-23). */}
-				<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
-					{t(merge ? "settings_data_restore_progress_next_merge" : "settings_data_restore_progress_next")}
-				</div>
-				<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
-					{t(merge ? "settings_data_restore_progress_stop_merge" : "settings_data_restore_progress_stop")}
-				</div>
+					{/* All three sentences follow the mode: the lead, the completion
+					    sentence and the stop sentence. The stop differs because a
+					    replace can be stopped before the swap — nothing is applied —
+					    while a merge cannot be stopped by closing the page: it
+					    finishes in the application, and the outcome waits on the
+					    page (the owner's decision of 2026-12-23). */}
+					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+						{t(merge ? "settings_data_restore_progress_next_merge" : "settings_data_restore_progress_next")}
+					</div>
+					<div className="min-w-0 break-words text-[calc(var(--ui-fs)-3px)] text-t3">
+						{t(merge ? "settings_data_restore_progress_stop_merge" : "settings_data_restore_progress_stop")}
+					</div>
 				</>
 			)}
 		</div>
