@@ -195,6 +195,15 @@ function lorebookUpsertSet(
 }
 
 /**
+ * The probe node the field-set derivations below encode: the required fields
+ * only, every optional field absent, so a probe value assigned onto it lands
+ * in that one field alone. A derivation device, never a real node.
+ */
+const LOREBOOK_PROBE_NODE: CoauthorLoreDraftBundle['lorebooks'][number] = {
+  id: 'probe', name: '', description: '', scopeType: 'entity', enabled: false,
+};
+
+/**
  * The lorebook fields Apply's upsert may write — DERIVED from
  * `lorebookUpsertSet` (the insert-values keys minus that function's strip
  * list, minus `updatedAt`), so the per-field decision set can never drift
@@ -203,17 +212,37 @@ function lorebookUpsertSet(
  * unconditionally, so the key set is deterministic for any probe node.
  */
 const LOREBOOK_MUTABLE_FIELDS: readonly string[] = Object.keys(
-  lorebookUpsertSet(
-    { id: 'probe', name: '', description: '', scopeType: 'entity', enabled: false },
-    'probe',
-  ),
+  lorebookUpsertSet(LOREBOOK_PROBE_NODE, 'probe'),
 ).filter((field) => field !== 'updatedAt');
 
-/** The lorebook fields the store's row mapper decodes as booleans (int 0/1). */
-const LOREBOOK_BOOL_FIELDS: readonly string[] = [
-  'recursiveScanning', 'useGroupScoring', 'caseSensitive', 'matchWholeWords',
-  'includeNames', 'overflowAlert', 'enabled',
-];
+/**
+ * The encoder's answer for one probe field set to `flag` — the value the
+ * draft's `true`/`false` for that field encodes to. `Object.assign` is the
+ * deliberate unchecked write here (the probe's own types cannot carry a
+ * boolean in, say, `name`), so the encoder's per-field coercion alone
+ * decides; no cast lies about the node's shape.
+ */
+function encodedBoolProbeField(field: string, flag: boolean): unknown {
+  const node = { ...LOREBOOK_PROBE_NODE };
+  Object.assign(node, { [field]: flag });
+  return lorebookUpsertSet(node, 'probe')[field as keyof typeof lorebooks.$inferInsert];
+}
+
+/**
+ * The lorebook fields the store's row mapper decodes as booleans (int 0/1) —
+ * DERIVED from the encoder: a field is a boolean exactly when the encoder
+ * answers 1 for its `true` and 0 for its `false` (the `? 1 : 0` coercions in
+ * `lorebookInsertValues`). This replaces a hand-written list — the third
+ * place that knew which lorebook columns are booleans beside the encoder and
+ * `mapLorebookRow`; a lorebook setting added to the encoder joins THIS set
+ * automatically, where a silently missed boolean made the comparison read the
+ * stored `1` and argue with the draft's `true` — a false conflict for the
+ * user. Guard-pinned in `test/coauthor-lore-apply.test.ts` (the
+ * boolean-fields block).
+ */
+const LOREBOOK_BOOL_FIELDS: readonly string[] = LOREBOOK_MUTABLE_FIELDS.filter(
+  (field) => encodedBoolProbeField(field, true) === 1 && encodedBoolProbeField(field, false) === 0,
+);
 
 /** The entry fields a draft node may carry — the spec's domains plus the two that ride outside it. */
 const ENTRY_DRAFT_FIELDS: ReadonlySet<string> = new Set([
@@ -304,8 +333,10 @@ function readEntryLive(db: LoreApplyDb, id: string): Record<string, unknown> | n
 /**
  * Read one lorebook's saved fields in the node's representation — from its row
  * with booleans decoded exactly as the store's `mapLorebookRow` does (`=== 1`).
+ * Exported for the boolean-fields guard test
+ * (`test/coauthor-lore-apply.test.ts`), which pins this read field by field.
  */
-function readLorebookLive(db: LoreApplyDb, id: string): Record<string, unknown> | null {
+export function readLorebookLive(db: LoreApplyDb, id: string): Record<string, unknown> | null {
   const row = db.select().from(lorebooks).where(eq(lorebooks.id, id)).get();
   if (!row) return null;
   const out: Record<string, unknown> = {};

@@ -9,6 +9,12 @@
  * has always lived: `lorebook-store.test.ts`, block "LorebookStore.
  * applyCoauthorLoreDraft (CTX-L2)" — that file is above the 800-line cap, so
  * these NEW cases live in their own file beside it.
+ *
+ * The boolean-fields block (the acceptance fix of 2026-12-23) guards the
+ * comparison's lorebook READ end to end: the module's boolean set is derived
+ * from the encoder, so a lorebook boolean that stops being decoded (`=== 1`)
+ * would argue with the draft's `true` — the cases below fail here, before the
+ * false conflict reaches a user.
  */
 import { describe, expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
@@ -19,6 +25,8 @@ import { createDb, type AppDb } from "../src/db-connection.js";
 import { LorebookStore } from "../src/stores/lorebook-store.js";
 import {
   CoauthorLoreConflictError,
+  checkCoauthorLoreDraft,
+  readLorebookLive,
   type CoauthorLoreConflict,
   type CoauthorLoreDraftBundle,
 } from "../src/stores/coauthor-lore-apply.js";
@@ -320,4 +328,96 @@ describe("applyCoauthorLoreDraft — field-baseline Apply (owner decision 2026-1
     });
     expect((await store.getEntry("le_1"))!.caseFormsKeys).toEqual([]);
   });
+});
+
+// ── The lorebook boolean fields the comparison reads (acceptance fix 2026-12-23) ──
+
+/**
+ * The lorebook fields the comparison decodes as booleans — the test's OWN
+ * hand list, the membership pin for the set the module DERIVES from the
+ * encoder (`LOREBOOK_BOOL_FIELDS` in `coauthor-lore-apply.ts`): a name
+ * dropped from the derivation reds the flip case below (the stored 1 would
+ * argue with the draft's `true`), a name wrongly added reds the read-back
+ * pin above it.
+ */
+const LOREBOOK_BOOLEAN_FIELDS = [
+  "recursiveScanning", "useGroupScoring", "caseSensitive", "matchWholeWords",
+  "includeNames", "overflowAlert", "enabled",
+] as const;
+
+/**
+ * A whole-node lorebook carrying a DISTINCTIVE value in EVERY mutable field —
+ * both boolean polarities, so a field left stored raw (1/0) mismatches its
+ * node value in whichever polarity the derivation could miss.
+ */
+function boolProbeBook(id: string): CoauthorLoreDraftBundle["lorebooks"][number] {
+  return {
+    id,
+    name: "Bool probe book",
+    description: "every mutable field carries its own value",
+    scopeType: "entity",
+    enabled: true,
+    scanDepth: 7,
+    tokenBudget: 777,
+    tokenBudgetPercent: 55,
+    tokenBudgetCap: 7777,
+    recursiveScanning: true,
+    useGroupScoring: false,
+    caseSensitive: true,
+    matchWholeWords: false,
+    maxRecursionSteps: 5,
+    includeNames: true,
+    minActivations: 3,
+    minActivationsDepthMax: 9,
+    overflowAlert: false,
+    characterStrategy: 2,
+  };
+}
+
+describe("the lorebook boolean fields the comparison reads (acceptance fix 2026-12-23)", () => {
+  test("the comparison's live read hands back the node's own value in EVERY mutable field — a boolean left stored as 1 fails here", async () => {
+    const { store, db } = await mkStore();
+    const node = boolProbeBook("lb_boolprobe");
+    await store.applyCoauthorLoreDraft("char_1", { lorebooks: [node], entries: [] });
+
+    // THE read `checkCoauthorLoreDraft` runs its comparison over: every field
+    // must come back as the node's own value — a boolean stored 1/0 but read
+    // raw (the derivation missing it) would mismatch here, naming the field.
+    const live = readLorebookLive(db, node.id);
+    expect(live).not.toBeNull();
+    for (const [field, expected] of Object.entries(node)) {
+      if (field === "id") continue; // readLorebookLive answers mutable fields only
+      expect([field, live![field]]).toEqual([field, expected]);
+    }
+  });
+
+  for (const field of LOREBOOK_BOOLEAN_FIELDS) {
+    test(`checkCoauthorLoreDraft, ${field}: live == baseline and the draft flips it — no conflict; the opposite — a conflict`, async () => {
+      const { store, db } = await mkStore();
+      const node = boolProbeBook("lb_boolprobe");
+      await store.applyCoauthorLoreDraft("char_1", { lorebooks: [node], entries: [] });
+
+      // The draft carries the OPPOSITE value; the baseline is the node's own
+      // (= the live value, pinned by the read-back test above): the field
+      // simply writes, no conflict — a boolean read raw would refuse here.
+      const draftNode: CoauthorLoreDraftBundle["lorebooks"][number] = { ...node };
+      Object.assign(draftNode, { [field]: !(node[field] ?? false) });
+      const noConflict = checkCoauthorLoreDraft(db, {
+        lorebooks: [{ ...draftNode, fieldBaselines: { [field]: node[field] } }],
+        entries: [],
+      });
+      expect(noConflict).toEqual([]);
+
+      // The opposite: the baseline names the flipped value (= the draft's),
+      // so the live value equals NEITHER — one conflict, naming the field.
+      const flipped = !(node[field] ?? false);
+      const conflict = checkCoauthorLoreDraft(db, {
+        lorebooks: [{ ...draftNode, fieldBaselines: { [field]: flipped } }],
+        entries: [],
+      });
+      expect(conflict).toEqual([
+        { kind: "lorebook", id: node.id, title: node.name, field },
+      ]);
+    });
+  }
 });
