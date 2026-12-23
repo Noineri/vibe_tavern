@@ -16,8 +16,9 @@ export const coauthorReviewActivitySchema = z.object({
   loreBundle: coauthorLoreBundleSchema.optional(),
   trackerTemplate: coauthorTrackerTemplateOutputSchema.shape.trackerTemplate.optional(),
   /**
-   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
-   * fields as the co-author's tools saw them at the START of the turn. The
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card
+   * the proposal was written against — the working document when the editor's
+   * buffer is clean or absent, the saved card while the buffer is dirty. The
    * envelope MUST declare it — a zod object drops what it does not name, so an
    * undeclared baseline would be lost on the envelope's way back after a page
    * reload and Apply would silently fall back to the write-everything path.

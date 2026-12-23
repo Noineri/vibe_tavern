@@ -410,8 +410,12 @@ async function prepareCoauthorPrompt(input: ChatModeAssembleInput) {
     chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog,
     // The working document's own character part (the editor's greetings when
     // the request carries editor state, the saved card's otherwise) — the card
-    // baseline's greeting digests word THIS list, the one the tools compose on.
+    // baseline's greeting digests word THIS list on the clean path, the one the
+    // tools compose on.
     workingCharacter: workingDocument.character,
+    // The SAVED card's profile text as the loader read it — the card-baseline
+    // source while the editor's buffer is dirty (see assembleCoauthorPrompt).
+    savedProfileMd,
     coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
     boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems,
     systemContent: sections.join("\n"),
@@ -442,21 +446,41 @@ export async function assembleCoauthorPrompt(input: ChatModeAssembleInput): Prom
   const prepared = await prepareCoauthorPrompt(input);
   const {
     chat, character, history, module, profileMd, currentTrackerTemplate, skillCatalog, workingCharacter,
+    savedProfileMd,
     coauthorBase, basePrompt, skillCatalogBlock, currentCard, boundLorebooksBlock,
     boundScriptsBlock, memoryBlock, contextBlock, boundResources, contextItems, systemContent,
   } = prepared;
-  // Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
-  // fields as the working document worded them at the START of the turn — built
-  // ONCE per turn from that document and this turn's `currentTrackerTemplate`,
-  // then attached by every proposal-carrying tool result, so the client can
+  // Field-baseline Apply (owner decision 2026-12-23): the digests of the card
+  // the proposal was written against at the START of the turn — built ONCE per
+  // turn and attached by every proposal-carrying tool result, so the client can
   // send them back and the Apply can decide per field (and refuse a field
   // changed on both sides).
-  const cardBaseline = buildCoauthorCardBaseline({
-    profileMd,
-    firstMessage: workingCharacter.firstMessage,
-    alternateGreetings: workingCharacter.alternateGreetings,
-    trackerTemplate: currentTrackerTemplate,
-  });
+  //
+  // WHICH card that is follows the editor's buffer state (the supervisor's
+  // reading): a request is allowed while the buffer is DIRTY (unsaved) — the
+  // user's unsaved edits are part of what Apply is asked to write, never a
+  // change behind its back — so a dirty buffer takes the SAVED card
+  // (`savedProfileMd` + the saved `character`'s greetings, both still the
+  // loader's rows in this scope): `live == base` holds, the proposal (unsaved
+  // edits included) is written, and a real behind-the-back change on the same
+  // field still conflicts. A CLEAN buffer, or no editor state at all, takes the
+  // working document: a clean buffer is what was loaded, so a difference from
+  // the saved card means another window saved a change the proposal was written
+  // against — there the working-document base is the protection.
+  const bufferDirty = input.coauthorEditorState?.card.cardClean === false;
+  const cardBaseline = bufferDirty
+    ? buildCoauthorCardBaseline({
+        profileMd: savedProfileMd,
+        firstMessage: character.firstMessage,
+        alternateGreetings: character.alternateGreetings,
+        trackerTemplate: currentTrackerTemplate,
+      })
+    : buildCoauthorCardBaseline({
+        profileMd,
+        firstMessage: workingCharacter.firstMessage,
+        alternateGreetings: workingCharacter.alternateGreetings,
+        trackerTemplate: currentTrackerTemplate,
+      });
   const loreWorkActive = isLoreWorkActive(history);
   // Resolve reads against the same set of skill roots as the catalog.
   const skillRoots = [...new Set(skillCatalog.map((e) => dirname(e.skillDir)))];

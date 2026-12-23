@@ -367,9 +367,12 @@ export type CoauthorLoreBundleOutput = z.infer<typeof coauthorLoreBundleOutputSc
 /**
  * The card's fields as the co-author's tools saw them at the START of the turn
  * (field-baseline Apply, owner decision 2026-12-23 — the same rule the lore
- * draft's `fieldBaselines` follows): each worded field as a digest of its
- * canonical value, computed server-side once per turn and attached to every
- * proposal-carrying tool result. The client keeps the digests with the
+ * draft's `fieldBaselines` follows): the card the proposal was written against
+ * — the working document when the editor's buffer is clean or absent, the
+ * saved card while the buffer is dirty (unsaved edits are part of what Apply
+ * writes, never a change behind its back) — each worded field as a digest of
+ * its canonical value, computed server-side once per turn and attached to
+ * every proposal-carrying tool result. The client keeps the digests with the
  * proposal and sends them back on Apply. Apply writes ONLY the fields the
  * proposal changed (a merge's or another editor's changes to the other fields
  * survive by themselves) and refuses the whole Apply with 422
@@ -431,8 +434,9 @@ export const coauthorApplySchema = z.object({
    */
   trackerTemplate: trackerTemplateSchema.optional(),
   /**
-   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
-   * fields as the co-author's tools saw them at the START of the turn — see
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card
+   * the proposal was written against — the working document when the editor's
+   * buffer is clean or absent, the saved card while the buffer is dirty — see
    * {@link coauthorCardBaselineSchema}. With it, Apply writes only the fields
    * the proposal changed and refuses (`card_draft_conflict`) when one and the
    * same field changed on both sides. Absent = written exactly as before this
@@ -466,8 +470,9 @@ export const coauthorToolOutputSchema = z.object({
   proposed: z.string(),
   summary: z.string(),
   /**
-   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
-   * fields as the co-author's tools saw them at the START of the turn — see
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card
+   * the proposal was written against — the working document when the editor's
+   * buffer is clean or absent, the saved card while the buffer is dirty — see
    * {@link coauthorCardBaselineSchema}. The SAME object rides every
    * proposal-carrying result of one turn; the client keeps it with the proposal
    * and sends it back in the Apply request's `cardBaseline`, where Apply writes
@@ -495,8 +500,9 @@ export const coauthorTrackerTemplateOutputSchema = z.object({
   trackerTemplate: trackerTemplateSchema,
   summary: z.string(),
   /**
-   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card's
-   * fields as the co-author's tools saw them at the START of the turn — see
+   * Field-baseline Apply (owner decision 2026-12-23): the digests of the card
+   * the proposal was written against — the working document when the editor's
+   * buffer is clean or absent, the saved card while the buffer is dirty — see
    * {@link coauthorCardBaselineSchema}. The SAME object rides every
    * proposal-carrying result of one turn; the client keeps it with the proposal
    * and sends it back in the Apply request's `cardBaseline`, where Apply writes

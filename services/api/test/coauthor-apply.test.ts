@@ -736,4 +736,25 @@ describe("Co-Author Apply RPC — field-baseline card refusal (owner decision 20
 		expect(res.character!.alternateGreetings).toEqual(["Changed alt.", "Another changed alt."]);
 		expect(res.corrections).toEqual([]);
 	});
+
+	it("a dirty editor buffer lands the unsaved edit with the proposal (the baseline rides the saved card)", async () => {
+		env = await createTestRuntime();
+		// A request is allowed while the buffer is unsaved: the user edited
+		// PERSONALITY and did not save; the co-author continued from what they
+		// see and Apply lands the unsaved edit together with the proposal. The
+		// turn's baseline is the SAVED card — exactly what a dirty turn's prompt
+		// builder rides (`savedProfileMd` + the saved character) — so `live ==
+		// base` holds and the unsaved edit is written, never read as a change
+		// behind the proposal's back.
+		const baseline = await turnBaseline();
+		const proposed = await proposedProfileMd("Unsaved user edit, continued by the co-author.");
+
+		const res = await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			profileMd: proposed,
+			cardBaseline: baseline,
+		});
+
+		expect(res.character!.description).toBe("Unsaved user edit, continued by the co-author.");
+		expect(res.corrections).toEqual([]);
+	});
 });

@@ -3,18 +3,23 @@
  * card (owner decision 2026-12-23, the same rule the lore draft follows in
  * `packages/db/src/stores/coauthor-lore-apply.ts` / AD-037).
  *
- * What the proposal was written against is the co-author's WORKING DOCUMENT at
- * the start of the turn (`buildCoauthorWorkingDocument` overlays the editor's
- * fields onto the saved profile; every profile tool composes on that one
- * document, and the greeting tools compose on its `character` part). This
- * module digests that document's card fields once per turn; the digests ride
- * every proposal-carrying tool result, come back in the Apply request's
- * `cardBaseline`, and {@link decideCoauthorCardDraft} then decides per field:
- * a field the proposal changed is written, a field it left alone keeps its
- * current value (so a backup merge's or an import's changes survive by
- * themselves), and ONE AND THE SAME field changed on both sides refuses the
- * whole Apply. A request WITHOUT the baseline is written exactly as before
- * this decision (a proposal from a build that predates it).
+ * What the proposal was written against is the card the co-author's turn
+ * started from — the WORKING DOCUMENT (`buildCoauthorWorkingDocument` overlays
+ * the editor's fields onto the saved profile; every profile tool composes on
+ * that one document, and the greeting tools compose on its `character` part)
+ * when the editor's buffer is clean or absent, the SAVED card when the buffer
+ * is dirty: a request is allowed while the buffer is unsaved, and the user's
+ * unsaved edits are part of what Apply is asked to write, never a change
+ * behind its back (the supervisor's reading of where the baseline comes from;
+ * the rule itself is the owner's decision of 2026-12-23). This module digests
+ * that card's fields once per turn; the digests ride every proposal-carrying
+ * tool result, come back in the Apply request's `cardBaseline`, and
+ * {@link decideCoauthorCardDraft} then decides per field: a field the proposal
+ * changed is written, a field it left alone keeps its current value (so a
+ * backup merge's or an import's changes survive by themselves), and ONE AND
+ * THE SAME field changed on both sides refuses the whole Apply. A request
+ * WITHOUT the baseline is written exactly as before this decision (a proposal
+ * from a build that predates it).
  *
  * The digest and the projection live under `services/api/src` on purpose:
  * `digest` uses a node builtin (`node:crypto`), and the web application must
@@ -94,15 +99,21 @@ const PROFILE_AUTHORED_EXTENSION_KEYS: readonly string[] = Object.keys(
 
 /**
  * The live card's projected fields, worded EXACTLY as the turn start worded
- * the working document's: the same composition `CharacterStore.getProfileMdText`
+ * the proposal's card: the same composition `CharacterStore.getProfileMdText`
  * uses (the ONE card→profile derivation), then serialize→parse round-tripped
  * like the working document was — so an unchanged card digests identically to
  * its baseline (an empty section parses back null, never "", and the codec's
  * own normalizations apply to both sides alike). Never a hand-read of the
  * row's fields: that would word null/"" differently than the codec does and
  * invent conflicts.
+ *
+ * Exported for the editor-path agreement pin
+ * (`services/api/test/coauthor-tools-card-baseline.test.ts`), which asserts
+ * the editor-worded baseline's digest map against this projection field by
+ * field — the same export-for-guard-test pattern as the lore's
+ * `readLorebookLive` (`packages/db/src/stores/coauthor-lore-apply.ts`).
  */
-function liveProfileFieldsOf(card: Character): Record<string, unknown> {
+export function liveProfileFieldsOf(card: Character): Record<string, unknown> {
   const profileMd = serializeProfileMd({ profile: profileFromCharacter(toVtfContent(card)) });
   return projectCoauthorProfileFields(parseProfileMd(profileMd).profile);
 }
