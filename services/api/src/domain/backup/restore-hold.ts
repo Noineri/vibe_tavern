@@ -3,7 +3,7 @@
  * — idle, preparing, staged, applying — that says whether a restore staging is
  * running or has been staged and is awaiting the process's exit, or whether
  * a live merge is writing into the database right now. It
- * replaces the bare module flag `runStagingExclusive` used before: a flag
+ * replaces the bare module flag `runUnderRestoreHold` used before: a flag
  * released the moment the staging RETURNED let a second staging overwrite
  * the first's pending marker within the exit grace (the review measured
  * 48 ms), and let every data-changing request write into a library that was
@@ -80,7 +80,7 @@ export function getRestoreHold(): RestoreHoldState {
 	return hold;
 }
 
-/** `idle` → `preparing`. The caller (runStagingExclusive) has already
+/** `idle` → `preparing`. The caller (runUnderRestoreHold) has already
  *  refused the two non-idle states; this is the unconditional set. */
 export function beginRestorePreparation(): void {
 	if (liftTimer !== null) {

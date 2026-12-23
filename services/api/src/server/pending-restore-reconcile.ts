@@ -41,7 +41,7 @@ import { SNAPSHOT_ARCHIVE_NAME } from "../domain/backup/backup-service.js";
 import { extractArchive } from "./archive-extract.js";
 import { reconcileEvidenceTempRoot, sha256OfFile } from "../domain/backup/upload-staging.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
-import { mergeFileOpPaths, type PendingMergeFileOp, type PendingMergeMediaOp, type PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
+import { mergeFileOpPaths, type MergeFileOp, type MergeMediaOp, type PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
 
 /** Sidecars that travel with the DB file, wherever it goes — the forward
  *  swap moves them (pending-restore-swap-item.ts), the undo moves them back
@@ -152,10 +152,10 @@ export interface ReconcileInput {
 	/** The journal, MUTATED in place to the states the files prove. */
 	readonly journal: PendingRestoreJournalEntry[];
 	readonly stagedItems: readonly string[];
-	readonly mediaOps: readonly PendingMergeMediaOp[];
+	readonly mediaOps: readonly MergeMediaOp[];
 	/** RV-10: the merge's file-only content ops — their items reconcile like
 	 *  the media ops' (same journal kinds, same file-derived truth). */
-	readonly fileOps: readonly PendingMergeFileOp[];
+	readonly fileOps: readonly MergeFileOp[];
 	readonly dbPath: string;
 	readonly scopeRoot: string;
 	readonly dataDirAbs: string;
@@ -387,8 +387,8 @@ async function ensureRestorePointExtracted(input: ReconcileInput, evidence: { ro
  *  re-id'd folder, a file op's re-id'd theme or skill. */
 function stagedFromOf(
 	journal: readonly PendingRestoreJournalEntry[],
-	mediaOps: readonly PendingMergeMediaOp[],
-	fileOps: readonly PendingMergeFileOp[],
+	mediaOps: readonly MergeMediaOp[],
+	fileOps: readonly MergeFileOp[],
 	item: string,
 ): string {
 	const op = mediaOps.find((candidate) => `${candidate.folder}/${candidate.toName}` === item);

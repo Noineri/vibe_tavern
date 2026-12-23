@@ -23,7 +23,7 @@
  * completion verification name the items identically.
  */
 
-import type { PendingMergeFileOp } from "../domain/backup/restore-service.js";
+import type { MergeFileOp } from "../domain/backup/restore-service.js";
 import { mergeFileOpPaths } from "../domain/backup/restore-service.js";
 import { applyMergeOps, type MergeOpFacts } from "./pending-merge-media.js";
 import type { StagedContentDigest } from "./pending-restore-reconcile.js";
@@ -31,7 +31,7 @@ import type { StagedContentDigest } from "./pending-restore-reconcile.js";
 /** The facts the file ops move between — the hook's gated MarkerFacts,
  *  narrowed to what the primitive reads plus this kind's op list. */
 export interface MergeFileFacts extends MergeOpFacts {
-	readonly fileOps: readonly PendingMergeFileOp[];
+	readonly fileOps: readonly MergeFileOp[];
 }
 
 /**

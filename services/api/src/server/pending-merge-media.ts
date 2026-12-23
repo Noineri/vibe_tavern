@@ -37,7 +37,7 @@
 
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { PendingMergeMediaOp, PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
+import type { MergeMediaOp, PendingRestoreJournalEntry } from "../domain/backup/restore-service.js";
 import { contentDigestOf, journalStateOf, setJournalState, type StagedContentDigest } from "./pending-restore-reconcile.js";
 
 /** The facts the ops move between — the hook's gated MarkerFacts, narrowed
@@ -47,7 +47,7 @@ export interface MergeMediaFacts {
 	/** The extraction's data-dir root (the staged media lives here). */
 	readonly scopeRoot: string;
 	readonly replacedDirAbs: string;
-	readonly mediaOps: readonly PendingMergeMediaOp[];
+	readonly mediaOps: readonly MergeMediaOp[];
 	/** Mutated as ops complete — the hook journals and saves around this. */
 	readonly journal: PendingRestoreJournalEntry[];
 }

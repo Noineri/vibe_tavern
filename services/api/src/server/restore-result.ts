@@ -14,7 +14,7 @@
 
 import { join } from "node:path";
 import { writeFileAtomic } from "@vibe-tavern/db";
-import type { ReplaceRestoreMode } from "../domain/backup/restore-service.js";
+import type { RestoreMode } from "../domain/backup/restore-service.js";
 import type { AutoBackupLog } from "../domain/backup/auto-backup-service.js";
 import { parseMergeAccounting, type MergeAccounting } from "../domain/backup/merge-accounting.js";
 
@@ -32,7 +32,7 @@ export const RESULT_VERSION = 1;
 export interface PendingRestoreResult {
 	readonly resultVersion: 1;
 	readonly status: "applied" | "rolled-back" | "failed";
-	readonly mode: ReplaceRestoreMode | null;
+	readonly mode: RestoreMode | null;
 	readonly nonce: string | null;
 	readonly restorePoint: string | null;
 	readonly reason: string | null;

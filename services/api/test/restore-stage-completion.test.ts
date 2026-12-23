@@ -1,5 +1,5 @@
 /**
- * BR-13 (the staging gate's completion): `runStagingExclusive` knows a run
+ * BR-13 (the staging gate's completion): `runUnderRestoreHold` knows a run
  * that finishes WITHOUT staging. The replace's default completion leaves
  * the hold `staged` with the lift timer armed (pinned through the fake
  * timers: the hold lifts when the window passes); the `applied` completion
@@ -21,7 +21,7 @@ import {
 	endRestoreApply,
 	getRestoreHold,
 } from "../src/domain/backup/restore-hold.js";
-import { runStagingExclusive } from "../src/domain/backup/restore-service.js";
+import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
 
 beforeEach(() => {
 	__resetRestoreHoldForTests();
@@ -33,12 +33,12 @@ afterAll(() => {
 	__resetRestoreHoldForTests();
 });
 
-describe("runStagingExclusive's completion — the gate knows a run that finishes without staging (BR-13)", () => {
+describe("runUnderRestoreHold's completion — the gate knows a run that finishes without staging (BR-13)", () => {
 	it("the applied completion leaves the hold preparing right after the run resolves — no staged set, no lift timer — and the caller's release returns it to idle", async () => {
 		jest.useRealTimers();
 		jest.useFakeTimers();
 		try {
-			const answer = await runStagingExclusive(async () => "x", "applied");
+			const answer = await runUnderRestoreHold(async () => "x", "applied");
 			expect(answer).toBe("x");
 			// Right after the run resolves the hold is still `preparing` — the
 			// gate completed it as `applied`: no `staged` set.
@@ -60,7 +60,7 @@ describe("runStagingExclusive's completion — the gate knows a run that finishe
 		jest.useRealTimers();
 		jest.useFakeTimers();
 		try {
-			const answer = await runStagingExclusive(async () => "staged-result");
+			const answer = await runUnderRestoreHold(async () => "staged-result");
 			expect(answer).toBe("staged-result");
 			expect(getRestoreHold()).toBe("staged");
 			// The lift timer is armed: the hold lifts by itself at the window's
@@ -75,7 +75,7 @@ describe("runStagingExclusive's completion — the gate knows a run that finishe
 	it("a failed run releases the hold to idle under the applied completion too — the error path is unchanged", async () => {
 		let caught: unknown = null;
 		try {
-			await runStagingExclusive(
+			await runUnderRestoreHold(
 				async () => {
 					throw new Error("the run failed");
 				},

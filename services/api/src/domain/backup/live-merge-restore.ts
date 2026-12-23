@@ -81,7 +81,7 @@
  * builds unchanged (pending-restore.ts).
  *
  * One merge at a time, whichever stager runs: the shared single-flight
- * (`runStagingExclusive`, through the ONE hold — restore-hold.ts) admits the
+ * (`runUnderRestoreHold`, through the ONE hold — restore-hold.ts) admits the
  * run under `preparing` exactly as the stagings are admitted and completes
  * it as `applied` — a landed merge never passes through `staged` and arms
  * no lift timer; the hold stays `applying` for the merge's own release.
@@ -113,12 +113,12 @@ import { scanMergeFileContent } from "./merge-file-inventory.js";
 import { collisionResolve, type MergeFilePlanEntry } from "./merge-file-plan.js";
 import {
 	RESTORE_POINT_KEEP_COUNT,
-	runStagingExclusive,
+	runUnderRestoreHold,
 	writeRestorePoint,
-	type MarkerMergeConflictPolicy,
-	type PendingMergeFileOp,
-	type PendingMergeMediaOp,
-	type ReplaceRestoreMode,
+	type MergeConflictPolicy,
+	type MergeFileOp,
+	type MergeMediaOp,
+	type RestoreMode,
 } from "./restore-service.js";
 import { retainRestorePoints } from "./restore-point-retention.js";
 import { beginRestoreApply, endRestoreApply } from "./restore-hold.js";
@@ -165,7 +165,7 @@ export interface LiveMergeRestoreInput {
 	/** The conflict choice — required for a merge (the route's domain gate
 	 *  refuses its absence before this module runs; the re-check here keeps
 	 *  the shape owner honest). */
-	readonly conflictPolicy: MarkerMergeConflictPolicy;
+	readonly conflictPolicy: MergeConflictPolicy;
 	/** The running VT version for the restore point's manifest (updater seam). */
 	readonly vtVersion: string;
 	/** The running install's journal reader (the adapter's seam, as in BR-5). */
@@ -208,9 +208,9 @@ export interface LiveMergeRestoreInput {
  *  ever — the merge applied to the working installation. */
 export interface AppliedMergeRestore {
 	readonly restartRequired: false;
-	readonly mode: Extract<ReplaceRestoreMode, "merge">;
+	readonly mode: Extract<RestoreMode, "merge">;
 	/** The conflict choice, echoed for the interface. */
-	readonly conflictPolicy: MarkerMergeConflictPolicy;
+	readonly conflictPolicy: MergeConflictPolicy;
 	/** The restore point's file name, directly in `<dataDir>/backups/`. */
 	readonly restorePointName: string;
 	/** The nonce tying the run to its recorded outcome. */
@@ -361,7 +361,7 @@ export async function applyLiveMergeRestore(input: LiveMergeRestoreInput): Promi
 		],
 	});
 	try {
-		return await runStagingExclusive(() => applyChecked(input), "applied");
+		return await runUnderRestoreHold(() => applyChecked(input), "applied");
 	} finally {
 		// The hold is released whichever way the run ended — the merge's
 		// finally is the only exit from `applying` (restore-hold.ts). The gate
@@ -523,7 +523,7 @@ async function applyAdmitted(
 	// staged tree) and the application, one reported step.
 	reportStagingStep(RESTORE_PROGRESS_STEPS.mediaOps);
 	const fileOps = await deriveFileOps(scopeRoot, planResult.mediaPlan.fileItems);
-	let mediaOps: readonly PendingMergeMediaOp[];
+	let mediaOps: readonly MergeMediaOp[];
 	let portraitExtras: readonly string[] | undefined;
 	if (portraitArchive) {
 		const media = await planPortraitMedia(scopeRoot, dataDir, dbPath, planResult.mediaPlan.entities.map((entry) => ({
@@ -635,8 +635,8 @@ async function deriveMediaOps(
 	input: LiveMergeRestoreInput,
 	scopeRoot: string,
 	mediaPlan: Awaited<ReturnType<typeof applyMergePolicies>>["mediaPlan"],
-): Promise<readonly PendingMergeMediaOp[]> {
-	const ops: PendingMergeMediaOp[] = [];
+): Promise<readonly MergeMediaOp[]> {
+	const ops: MergeMediaOp[] = [];
 	// The name set every folder op resolves against: the LIVE directories
 	// plus the targets this apply already assigned.
 	const taken = new Set<string>((await input.listCharacterDirectories()).map((name) => name.toLowerCase()));
@@ -725,8 +725,8 @@ async function deriveMediaOps(
  * whole — never overwritten blind. An op exists only when the staged tree
  * actually carries the item, exactly like the media ops' probe above.
  */
-async function deriveFileOps(scopeRoot: string, fileItems: readonly MergeFilePlanEntry[]): Promise<readonly PendingMergeFileOp[]> {
-	const ops: PendingMergeFileOp[] = [];
+async function deriveFileOps(scopeRoot: string, fileItems: readonly MergeFilePlanEntry[]): Promise<readonly MergeFileOp[]> {
+	const ops: MergeFileOp[] = [];
 	for (const entry of fileItems) {
 		const fromName = entry.kind === "theme" ? `${entry.backupId}.css` : entry.backupId;
 		const toName = entry.kind === "theme" ? `${entry.appliedId}.css` : entry.appliedId;

@@ -49,7 +49,7 @@ import { randomUUID } from "node:crypto";
 import { CHARACTER_IDENTITY_FILE, chatBranches, chats as chatsTable, characters as charactersTable, createStoreContainer, renameWithRetry, type StoreContainer } from "@vibe-tavern/db";
 import { createVtBackup, SNAPSHOT_ARCHIVE_NAME } from "../src/domain/backup/backup-service.js";
 import { writeArchiveToFile } from "../src/domain/backup/auto-backup-service.js";
-import { pendingRestoreMarkerPath, writeMarker, type PendingMergeFileOp, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
+import { pendingRestoreMarkerPath, writeMarker, type MergeFileOp, type PendingRestoreMarker } from "../src/domain/backup/restore-service.js";
 import { __resetRestoreHoldForTests } from "../src/domain/backup/restore-hold.js";
 import { contentDigestOf } from "../src/server/pending-restore-reconcile.js";
 import { applyPendingRestore, pendingRestoreResultPath, type PendingRestoreOutcome, type PendingRestoreResult } from "../src/server/pending-restore.js";
@@ -163,7 +163,7 @@ async function stageManual(
 	target: InstallFixture,
 	sourceDbPath: string,
 	stagedFiles: StagedFiles,
-	fileOps: readonly PendingMergeFileOp[],
+	fileOps: readonly MergeFileOp[],
 	options: { restorePoint?: string; conflictPolicy?: "keep-current" | "take-backup" | "keep-both"; mediaOps?: PendingRestoreMarker["mediaOps"] } = {},
 ): Promise<PendingRestoreMarker> {
 	// The source file is settled before it is copied (R16): a drizzle

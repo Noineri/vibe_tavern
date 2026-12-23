@@ -32,9 +32,9 @@ import {
 	isReplacedDirName,
 	isRestorableArchiveName,
 	isRestorePointName,
-	type MarkerMergeConflictPolicy,
-	type PendingMergeFileOp,
-	type PendingMergeMediaOp,
+	type MergeConflictPolicy,
+	type MergeFileOp,
+	type MergeMediaOp,
 	type PendingRestoreJournalEntry,
 	type PendingRestoreMarker,
 } from "../domain/backup/restore-service.js";
@@ -59,10 +59,10 @@ export interface MarkerFacts {
 	 *  begun swap's marker is never removed, whatever goes wrong. */
 	readonly swapStarted: boolean;
 	/** Merge only (BR-8): the conflict choice and the media ops, gated. */
-	readonly conflictPolicy: MarkerMergeConflictPolicy | undefined;
-	readonly mediaOps: readonly PendingMergeMediaOp[];
+	readonly conflictPolicy: MergeConflictPolicy | undefined;
+	readonly mediaOps: readonly MergeMediaOp[];
 	/** Merge only (RV-10): the file-only content ops, gated the same way. */
-	readonly fileOps: readonly PendingMergeFileOp[];
+	readonly fileOps: readonly MergeFileOp[];
 }
 
 /** A refusal waiting to be recorded (no side effects at gate time). */
@@ -160,7 +160,7 @@ export function gateMarker(
 		// Merge fields on a REPLACE marker: no replace hook writes them.
 		return { refusal: { reason: "corrupt_marker", detail: "merge fields on a replace marker", removeMarker: false } };
 	}
-	const mediaOps: PendingMergeMediaOp[] = [];
+	const mediaOps: MergeMediaOp[] = [];
 	if ((isMerge || isPortrait) && record["mediaOps"] !== undefined) {
 		if (!Array.isArray(record["mediaOps"])) {
 			return { refusal: { reason: "corrupt_marker", detail: "mediaOps not an array", removeMarker: false } };
@@ -200,7 +200,7 @@ export function gateMarker(
 	// so whether a named staged source EXISTS is proven later, by the swap's
 	// pre-move reconcile (an item it cannot place makes the whole run roll
 	// back before the first move), never here.
-	const fileOps: PendingMergeFileOp[] = [];
+	const fileOps: MergeFileOp[] = [];
 	if (isMerge && record["fileOps"] !== undefined) {
 		if (!Array.isArray(record["fileOps"])) {
 			return { refusal: { reason: "corrupt_marker", detail: "fileOps not an array", removeMarker: false } };

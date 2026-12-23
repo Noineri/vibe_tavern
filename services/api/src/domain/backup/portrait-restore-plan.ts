@@ -6,7 +6,7 @@ import { invalidManifest, isSafeRelativeEntrySegment } from "./backup-manifest-p
 import { isPortraitEntry, localEntry, PORTRAIT_BACKUP_KIND, PORTRAIT_NAMES, readPortraitOwners, scanCharacterFolders } from "./backup-portraits.js";
 import { isLiveDbDataDirPath, liveDbDataDirRelative } from "./backup-service.js";
 import { collisionResolve } from "./merge-file-plan.js";
-import type { PendingMergeMediaOp, PendingRestoreMarker } from "./restore-service.js";
+import type { MergeMediaOp, PendingRestoreMarker } from "./restore-service.js";
 import type { ValidatedBackup } from "./backup-validator.js";
 
 type PortraitArrival = { folder: "characters" | "personas"; backupId: string; appliedId: string };
@@ -14,8 +14,8 @@ type PortraitArrival = { folder: "characters" | "personas"; backupId: string; ap
 /** Use the archive ID for lookup and the current registry identity for placement. */
 export async function planPortraitMedia(
 	scopeRoot: string, dataDir: string, dbPath: string | undefined, arrivals: readonly PortraitArrival[],
-): Promise<{ mediaOps: PendingMergeMediaOp[]; portraitExtras: string[] }> {
-	const mediaOps: PendingMergeMediaOp[] = [];
+): Promise<{ mediaOps: MergeMediaOp[]; portraitExtras: string[] }> {
+	const mediaOps: MergeMediaOp[] = [];
 	const portraitExtras: string[] = [];
 	const { byId, names, ambiguous } = await scanCharacterFolders(dataDir);
 	const dbRel = liveDbDataDirRelative(dataDir, dbPath);

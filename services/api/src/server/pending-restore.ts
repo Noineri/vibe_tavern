@@ -154,7 +154,7 @@ import {
 	writeMarker,
 	type PendingRestoreJournalEntry,
 	type PendingRestoreMarker,
-	type ReplaceRestoreMode,
+	type RestoreMode,
 } from "../domain/backup/restore-service.js";
 import { gateMarker, type GateRefusal, type MarkerFacts } from "./pending-restore-marker-gate.js";
 import { contentDigestOf, journalFingerprint, journalStateOf, reconcileJournal, setJournalState, type StagedContentDigest } from "./pending-restore-reconcile.js";

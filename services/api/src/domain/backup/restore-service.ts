@@ -150,7 +150,7 @@ import { RESTORE_POINT_KEEP_COUNT, isRestorePointName, retainRestorePoints } fro
 // recovery-staging.ts (SU-12/A1: the same additions pushed this file over its
 // 800-line cap; the recovery concern is one cohesive part) — re-exported so
 // the recovery route and the tests keep their path. The single-flight gate
-// (runStagingExclusive, through the ONE hold of restore-hold.ts since RV-6)
+// (runUnderRestoreHold, through the ONE hold of restore-hold.ts since RV-6)
 // stays HERE, shared by every stager. RV-4 made that file the home of
 // EVERYTHING that acts on an archive already in backups/: the healthy listed
 // staging (stageHealthyArchiveRestore) and the ONE archive-name rule both
@@ -187,14 +187,14 @@ import { TEMP_PENDING_RESTORE_MARKER_NAME, pendingRestoreMarkerPath } from "./pe
  * union additively — a merge applies live now, so the merge markers that
  * carry it are older builds' only.
  */
-export type ReplaceRestoreMode = "replace" | "merge";
+export type RestoreMode = "replace" | "merge";
 
+import type { MergeConflictPolicy } from "./merge-file-plan.js";
 /**
- * The ONE conflict choice a merge marker carries for all its conflicts —
- * the engine's own policy type (backup-merge-apply.ts), aliased here so the
- * marker's shape owner and the gate share one source.
+ * The ONE conflict choice a merge marker carries for all its conflicts — the engine's own policy
+ * type (merge-file-plan.ts), re-exported here so the marker's shape owner and the gate keep one source.
  */
-export type MarkerMergeConflictPolicy = "keep-current" | "take-backup" | "keep-both";
+export type { MergeConflictPolicy };
 
 /**
  * One media operation of a merge — derived from the engine's media plan
@@ -211,7 +211,7 @@ export type MarkerMergeConflictPolicy = "keep-current" | "take-backup" | "keep-b
  * `folder` is a STORAGE_FOLDERS name; `fromName`/`toName` are single
  * directory-or-file segments (never paths) — the gate validates each.
  */
-export interface PendingMergeMediaOp {
+export interface MergeMediaOp {
 	readonly kind: "entity-folder" | "asset-file" | "portrait-file";
 	/** The intended character identity for a partial portrait move. */
 	readonly ownerId?: string;
@@ -232,7 +232,7 @@ export interface PendingMergeMediaOp {
  * segments (never paths) — the gate validates each. A re-id'd (keep-both)
  * item's `toName` carries the fresh, collision-resolved id.
  */
-export interface PendingMergeFileOp {
+export interface MergeFileOp {
 	readonly kind: "theme" | "skill";
 	readonly root: string;
 	/** The staged folder/file name inside the extraction's root. */
@@ -248,7 +248,7 @@ export interface PendingMergeFileOp {
  * reconcile, the rollback and the hook's completion verification all name
  * the item by. Every consumer imports this; none re-derives it.
  */
-export function mergeFileOpPaths(op: PendingMergeFileOp): { readonly targetRel: string; readonly fromRel: string } {
+export function mergeFileOpPaths(op: MergeFileOp): { readonly targetRel: string; readonly fromRel: string } {
 	return { targetRel: `${op.root}/${op.toName}`, fromRel: `${op.root}/${op.fromName}` };
 }
 
@@ -256,7 +256,7 @@ export function mergeFileOpPaths(op: PendingMergeFileOp): { readonly targetRel: 
 export interface PendingRestoreMarker {
 	/** Bumped when the marker's shape changes meaningfully. */
 	readonly markerVersion: 1;
-	readonly mode: ReplaceRestoreMode;
+	readonly mode: RestoreMode;
 	/** The staged archive's kind — the db-only contract: the hook swaps the
 	 *  DB alone and leaves every data file as it is. Absent on markers written
 	 *  before this field existed; such markers predate any release and are
@@ -297,21 +297,21 @@ export interface PendingRestoreMarker {
 	/** Merge only (BR-8): the ONE conflict choice this merge applies to every
 	 *  conflict. Required on a merge marker (a merge without it is corrupt);
 	 *  its presence on a replace marker is corrupt too. */
-	readonly conflictPolicy?: MarkerMergeConflictPolicy;
+	readonly conflictPolicy?: MergeConflictPolicy;
 	/** Merge only (BR-8): the media operations the hook applies after the
 	 *  merged database swaps in — the merged DB alone is the marker's staged
 	 *  DB item, and these ops carry the media of the inserted, overwritten
 	 *  and re-id'd entities. A merge NEVER triggers the extras walk (it
 	 *  touches only its own items); this list and `fileOps` ARE its items
 	 *  beyond the DB. */
-	readonly mediaOps?: readonly PendingMergeMediaOp[];
+	readonly mediaOps?: readonly MergeMediaOp[];
 	/** Stale portrait files to move aside, never whole entity folders. */
 	readonly portraitExtras?: readonly string[];
 	/** Merge only (RV-10): the file-only content operations the hook applies
 	 *  after the merged database and the media ops — the user themes and
 	 *  file-backed skills the engine's file plan chose under the ONE
 	 *  conflict choice (RV-9), each a pure rename against the staged tree. */
-	readonly fileOps?: readonly PendingMergeFileOp[];
+	readonly fileOps?: readonly MergeFileOp[];
 	/** Random value tying this marker to one staging attempt. */
 	readonly nonce: string;
 	/** When the staging completed (ISO UTC). */
@@ -425,7 +425,7 @@ export interface StageReplaceRestoreInput {
 	/** The restore mode the user chose (`replace` stages here; `merge`
 	 *  applies live through live-merge-restore.ts, BR-13c, which reuses the
 	 *  restore point writer below). */
-	readonly mode: ReplaceRestoreMode;
+	readonly mode: RestoreMode;
 	/** The running VT version for the restore point's manifest (updater seam). */
 	readonly vtVersion: string;
 	/** The running install's journal reader (the adapter's seam, as in BR-5). */
@@ -459,7 +459,7 @@ export interface StagedReplaceRestore {
 	/** The restart requirement the UI turns into the non-dismissable
 	 *  restart notice (BR-10's i18n copy). */
 	readonly restartRequired: true;
-	readonly mode: ReplaceRestoreMode;
+	readonly mode: RestoreMode;
 	/** The restore point's file name, directly in `<dataDir>/backups/`. */
 	readonly restorePointName: string;
 	/** The marker's nonce (ties the answer to one staging attempt). */
@@ -489,7 +489,7 @@ const RESTORE_ALREADY_STAGED = "restore_already_staged";
  *  the lift timer bounds it); `applied` — the live merge's completion (the
  *  hold stays as the run left it — `applying`, for the caller's own
  *  release; no `staged`, no lift timer). */
-export type StagingCompletion = "staged" | "applied";
+export type RestoreRunCompletion = "staged" | "applied";
 
 /** One staging at a time, whichever stager the caller used, through the
  *  ONE hold (restore-hold.ts): `preparing` refuses a second concurrent
@@ -506,7 +506,7 @@ export type StagingCompletion = "staged" | "applied";
  *  the run left it (`applying`, released by the merge's own finally). A
  *  run that fails releases the hold to `idle` at once, whichever
  *  completion the caller named. */
-export async function runStagingExclusive<T>(staging: () => Promise<T>, completion: StagingCompletion = "staged"): Promise<T> {
+export async function runUnderRestoreHold<T>(staging: () => Promise<T>, completion: RestoreRunCompletion = "staged"): Promise<T> {
 	const current = getRestoreHold();
 	if (current === "preparing" || current === "applying") {
 		throw conflict("A replace-restore staging is already in progress.", { reason: STAGING_IN_PROGRESS });
@@ -567,7 +567,7 @@ export async function stageReplaceRestore(input: StageReplaceRestoreInput): Prom
 		],
 	});
 	try {
-		return await runStagingExclusive(() => stageChecked(input));
+		return await runUnderRestoreHold(() => stageChecked(input));
 	} finally {
 		if (tracked) endRestoreProgress();
 	}

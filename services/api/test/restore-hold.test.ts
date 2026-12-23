@@ -1,6 +1,6 @@
 /**
  * RV-6 — the restore hold (restore-hold.ts): the ONE idle/preparing/staged
- * state behind `runStagingExclusive`. Pinned here at the domain seam:
+ * state behind `runUnderRestoreHold`. Pinned here at the domain seam:
  * `preparing` answers a second concurrent staging with the kept
  * `staging_in_progress` Conflict; a COMPLETED staging leaves the hold
  * `staged`, and a staging attempted then is refused with a reason of its
@@ -31,7 +31,7 @@ import {
 	endRestoreApply,
 	getRestoreHold,
 } from "../src/domain/backup/restore-hold.js";
-import { runStagingExclusive } from "../src/domain/backup/restore-service.js";
+import { runUnderRestoreHold } from "../src/domain/backup/restore-service.js";
 
 beforeEach(() => {
 	__resetRestoreHoldForTests();
@@ -48,10 +48,10 @@ function refusalOf(error: unknown): DomainError {
 	return error as DomainError;
 }
 
-describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () => {
+describe("runUnderRestoreHold — the ONE hold behind every stager (RV-6)", () => {
 	it("runs a staging on an idle hold and leaves it staged when the staging completes", async () => {
 		expect(getRestoreHold()).toBe("idle");
-		const answer = await runStagingExclusive(async () => "staged-result");
+		const answer = await runUnderRestoreHold(async () => "staged-result");
 		expect(answer).toBe("staged-result");
 		expect(getRestoreHold()).toBe("staged");
 	});
@@ -61,7 +61,7 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 		const parked = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		const inFlight = runStagingExclusive(async (): Promise<string> => {
+		const inFlight = runUnderRestoreHold(async (): Promise<string> => {
 			await parked;
 			return "first";
 		});
@@ -70,7 +70,7 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 		expect(getRestoreHold()).toBe("preparing");
 		let refusal: unknown = null;
 		try {
-			await runStagingExclusive(async () => "second");
+			await runUnderRestoreHold(async () => "second");
 		} catch (error) {
 			refusal = error;
 		}
@@ -84,11 +84,11 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 	});
 
 	it("answers a staging after a COMPLETED one with a reason of its own — restore_already_staged", async () => {
-		await runStagingExclusive(async () => "first");
+		await runUnderRestoreHold(async () => "first");
 		expect(getRestoreHold()).toBe("staged");
 		let refusal: unknown = null;
 		try {
-			await runStagingExclusive(async () => "second");
+			await runUnderRestoreHold(async () => "second");
 		} catch (error) {
 			refusal = error;
 		}
@@ -103,7 +103,7 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 	it("releases the hold to idle when a staging fails — the retry is accepted", async () => {
 		let refusal: unknown = null;
 		try {
-			await runStagingExclusive(async () => {
+			await runUnderRestoreHold(async () => {
 				throw new Error("the staging failed");
 			});
 		} catch (error) {
@@ -113,14 +113,14 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 		expect(getRestoreHold()).toBe("idle");
 		// The BR-6 contract: a failed staging keeps the server serving so the
 		// user can pick another archive — the next staging is accepted.
-		expect(await runStagingExclusive(async () => "retry")).toBe("retry");
+		expect(await runUnderRestoreHold(async () => "retry")).toBe("retry");
 	});
 
 	it("lifts a staged hold by itself after the exit grace plus the margin — never earlier (fake timers)", async () => {
 		jest.useRealTimers();
 		jest.useFakeTimers();
 		try {
-			await runStagingExclusive(async () => "completed");
+			await runUnderRestoreHold(async () => "completed");
 			expect(getRestoreHold()).toBe("staged");
 
 			// One millisecond before the lift window ends, the hold still
@@ -136,7 +136,7 @@ describe("runStagingExclusive — the ONE hold behind every stager (RV-6)", () =
 
 			// The next staging is accepted and supersedes the marker on disk —
 			// the ordinary "last intent wins" path.
-			expect(await runStagingExclusive(async () => "after-lift")).toBe("after-lift");
+			expect(await runUnderRestoreHold(async () => "after-lift")).toBe("after-lift");
 		} finally {
 			jest.useRealTimers();
 		}
@@ -162,7 +162,7 @@ describe("the applying hold (BR-13) — a live merge owns the state between its 
 		beginRestoreApply();
 		let refusal: unknown = null;
 		try {
-			await runStagingExclusive(async () => "during-apply");
+			await runUnderRestoreHold(async () => "during-apply");
 		} catch (error) {
 			refusal = error;
 		}
@@ -178,7 +178,7 @@ describe("the applying hold (BR-13) — a live merge owns the state between its 
 		beginRestoreApply();
 		endRestoreApply();
 		expect(getRestoreHold()).toBe("idle");
-		expect(await runStagingExclusive(async () => "after-apply")).toBe("after-apply");
+		expect(await runUnderRestoreHold(async () => "after-apply")).toBe("after-apply");
 		expect(getRestoreHold()).toBe("staged");
 	});
 });

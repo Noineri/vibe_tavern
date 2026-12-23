@@ -26,8 +26,8 @@ import { dirname, join } from "node:path";
 import { renameWithRetry } from "@vibe-tavern/db";
 import {
 	mergeFileOpPaths,
-	type PendingMergeFileOp,
-	type PendingMergeMediaOp,
+	type MergeFileOp,
+	type MergeMediaOp,
 	type PendingRestoreJournalEntry,
 } from "../domain/backup/restore-service.js";
 import { exists } from "./pending-restore-swap-item.js";
@@ -45,8 +45,8 @@ export interface LiveMergeOpsInput {
 	/** Where live content an operation overwrites moves aside — created per
 	 *  move exactly as the hook's replaced folder is. */
 	readonly replacedDirAbs: string;
-	readonly mediaOps: readonly PendingMergeMediaOp[];
-	readonly fileOps: readonly PendingMergeFileOp[];
+	readonly mediaOps: readonly MergeMediaOp[];
+	readonly fileOps: readonly MergeFileOp[];
 	/** Stale portrait files to move aside (a portrait archive's plan names
 	 *  them) — the hook applies them beside the ops for a portrait merge;
 	 *  the live apply keeps that, aside-only, never deleted. */

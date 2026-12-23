@@ -7,7 +7,7 @@
  * restorable-archive-list.ts, when the healthy staging's freshness pass
  * pushed THIS file over the same cap — re-exported here, so every path
  * keeps). The single-flight staging flag stays SHARED: both stagers run
- * through `runStagingExclusive`, imported from restore-service.ts where the
+ * through `runUnderRestoreHold`, imported from restore-service.ts where the
  * one module-level flag lives — one staging at a time, whichever stager runs.
  * The public names keep their path: restore-service.ts re-exports them, so
  * the recovery route and the tests are untouched.
@@ -50,7 +50,7 @@ import {
 	dataDirRelativePath,
 	removeFailedMarkerLeftovers,
 	pendingRestoreMarkerPath,
-	runStagingExclusive,
+	runUnderRestoreHold,
 	writeMarker,
 	writeRestorePoint,
 	type PendingRestoreMarker,
@@ -146,7 +146,7 @@ export async function stageRecoveryRestore(input: StageRecoveryRestoreInput): Pr
 		steps: [RESTORE_PROGRESS_STEPS.extract, RESTORE_PROGRESS_STEPS.checks, RESTORE_PROGRESS_STEPS.database, RESTORE_PROGRESS_STEPS.marker],
 	});
 	try {
-		return await runStagingExclusive(() => stageRecoveryChecked(input));
+		return await runUnderRestoreHold(() => stageRecoveryChecked(input));
 	} finally {
 		if (tracked) endRestoreProgress();
 	}
@@ -551,7 +551,7 @@ export async function stageHealthyArchiveRestore(input: StageHealthyArchiveResto
 		],
 	});
 	try {
-		return await runStagingExclusive(() => stageHealthyChecked(input));
+		return await runUnderRestoreHold(() => stageHealthyChecked(input));
 	} finally {
 		if (tracked) endRestoreProgress();
 	}

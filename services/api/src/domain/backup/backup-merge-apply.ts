@@ -733,7 +733,7 @@ export async function applyMergePolicies(
 			} catch (rollbackError) {
 				console.warn(`[backup] merge engine: the failed transaction could not be rolled back cleanly (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
 			}
-			throw unprocessable("The merge could not be applied to the copy of the current database.", {
+			throw unprocessable("The merge could not be applied to the destination database.", {
 				reason: "merge_apply_failed",
 				detail: error instanceof Error ? error.message : String(error),
 			});
