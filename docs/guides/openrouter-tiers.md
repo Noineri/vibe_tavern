@@ -83,11 +83,14 @@ Leaving the chat or backgrounding the browser stops renewing visibility without 
 
 ## Warm once from Quota
 
-When the active RP branch ends in an assistant reply and an eligible OpenRouter route is pinned, choose **Warm now** in desktop Quota or the mobile **Model** sheet.
-This consents to one paid request freshly assembled as a swipe of that reply on the pinned endpoint and tier, with `max_tokens: 1`; the selected answer is not sent as part of the prompt.
+Choose **Warm now** in desktop Quota or the mobile **Model** sheet whenever the chat's request can be sent: a roleplay chat, an active OpenRouter profile with an API key, and a model.
+No reply is needed — a chat where nothing was sent yet warms too — and attachments ride the way the generation carries them.
+This consents to one paid request with the current prompt and `max_tokens: 1`; it adds no message to the chat.
+On a pinned route the request goes to the pinned endpoint and tier with the cache markers the ordinary reply carries; under Auto it goes where OpenRouter routes the ordinary reply, with no endpoint named and no markers.
 No previous request receipt or retained prepared prompt is required.
-It does not turn on automatic warming, consume its local caps, or restart its time window; route, pricing and key-limit checks still apply.
+It does not turn on automatic warming, consume its local caps, or restart its time window.
 The action can be unavailable while another request is running; switching routes or branches and editing the prompt invalidate stale actions.
+When the warm is unavailable, or was not sent, Quota names the cause and what to do next.
 After settlement, Quota offers a new action for a deliberate subsequent click when the current scope remains eligible.
 
 Quota distinguishes a reported hit, a reported miss and an unknown result, and shows the charge when it is reported.

@@ -353,8 +353,9 @@ Read the local OpenRouter request journal for this chat; this route makes no ups
 - The learned window is an approximation — never an upstream expiry and never an alert's source; the expiry advisory reads `cacheEstimate` alone.
 - `collecting` says the learned estimate promises nothing yet: the observations are still too sparse to support a window, or no comparable pair has landed on the route at all — the branch then shows the collecting state with a count of zero; the learned figure is computed only where no evidence-backed `cacheEstimate` is shown, so the two never appear together.
 - Credential revisions and cached-prefix identities stay server-side; rotating the originating key or deleting its profile retires the estimate and the learned window without erasing charges.
-- Optional `manualWarm` is a local active-branch projection: `ready`, `busy`, or `pending`.
+- Optional `manualWarm` is a local active-branch projection: `ready`, `busy`, `pending`, or `unavailable` with its `reason` — `non-rp-chat`, `no-profile` or `unsupported-profile`: what the scope read knows without assembling anything.
 - After a one-shot action settles, `ready.lastResult` reports `hit`, `miss`, `provider-error` (with the provider's own `status` and `message`), `cancelled`, `unknown`, or `not-sent`, a canonical `costUsd` or `null`, and `cachedTokens` or `null`; only a compatible, settled provider receipt proves a hit or miss.
+  A `not-sent` result may carry `notSentReason` — `image-not-described`, `voice-not-transcribed`, `unsupported-request`: the warm runs no describe or transcribe step, and a request that cannot be repeated exactly is not sent.
 
 ### `POST /api/chats/:chatId/warming-lease`
 
@@ -370,12 +371,14 @@ Separate tabs have separate client IDs; an accepted lease never makes an unprove
 
 ### `POST /api/chats/:chatId/warming-once`
 
-Claim one paid request freshly assembled as a swipe of the active branch's latest assistant message, using the existing app/mobile authorization.
+Claim one paid request with the active branch's current prompt and the answer limited to one token, using the existing app/mobile authorization.
 **Body:** strict `chatOpenRouterManualWarmIntentSchema`, containing `actionId`, `requestId`, `branchId`, `profileId`, `model`, and `route` from Quota's current `manualWarm.intent`.
-For this action, `requestId` identifies the target assistant message, not a prior provider request.
+For this action, `requestId` names the state the action was offered for — `null` for an empty branch, otherwise the id of the branch's last message at the offer — never a message to replay; `route` is the model's saved route tag, and the empty string names OpenRouter Auto.
 **Response:** HTTP 202 `{ actionId, deadlineMs }` (`chatOpenRouterManualWarmStartSchema`) on claim — `deadlineMs` is the number of milliseconds the server waits before it frees the action by itself, the same constant its manual deadline is armed with, so the client arms its backstop cancel from the wire instead of a copied number; not a provider receipt; malformed requests are rejected and consumed or stale actions cannot be re-submitted.
 
-The server rechecks the exact pin (model and saved route against the verified local route catalogue), current prompt authority, and the fresh binding — branch, latest assistant message, its selected variant, and the history stamp — before sending; it owns the bounded attempt and settlement independently of the HTTP connection.
+The server rechecks the profile shape, current prompt authority, and the fresh binding — branch, last message, its selected variant, and the history stamp — before sending; on a pinned route it also rechecks the exact pin against the verified local route catalogue, and under Auto it consults no catalogue; it owns the bounded attempt and settlement independently of the HTTP connection.
+The request is what the generation sends from the chat, attachments included; the warm runs no describe or transcribe step, and a request that cannot be repeated exactly is not sent, with its cause on the result.
+On a pinned route it goes to the pinned endpoint and tier with the cache markers; under Auto it carries no provider restriction, no service tier and no markers, as the ordinary Auto request does.
 The manual warm carries no money test: its admission is authority and wire shape alone, and OpenRouter's own error answers insufficient funds.
 No previous provider receipt, auto opt-in, visibility lease or remaining automatic allowance is needed; there is no fallback, automatic retry or persistence of the prepared prompt.
 Read progress and result through chat Quota: local `openrouter.quota.updated` invalidations refresh the projection, and a new connection can read existing state without starting another request.
