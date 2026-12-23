@@ -614,6 +614,8 @@ export default interface Resources {
     "coauthor.provider.use_for_coauthor": "Use for Co-Author",
     "coauthor.rename_chat_for": "Rename chat: {name}",
     "coauthor.review.apply": "Apply",
+    "coauthor.review.apply_conflict": "The lore draft was written against values that have changed since. Nothing was applied. Ask the co-author to redo these edits on the current values, or deselect them here and apply the rest. Changed: {list}",
+    "coauthor.review.apply_conflict_card": "The lore values changed while the draft was being applied. The card was updated, the lore was not — ask the co-author to redo these edits. Changed: {list}",
     "coauthor.review.apply_failed": "Failed to apply the proposed edits.",
     "coauthor.review.applying": "Applying…",
     "coauthor.review.applying_count": "Applying {selected} of {total}",

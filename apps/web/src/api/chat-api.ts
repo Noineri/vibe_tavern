@@ -3,6 +3,7 @@ import { chatSummaryBudgetSchema, type ChatSummaryBudget, type EstimateChatSumma
 import type { AppSnapshot, AppPromptTrace, ChatListItem, ChatSummaryRecord, AutoSummaryConfig, InsightsConfigPatch, InsightsCompletionPatchResponse, InsightsCompletionTarget, ScenePreviewResponse, SceneTargetResponse, SceneStatusResponse, SceneBackfillMode, SceneBackfillStatusResponse, ContextPreviewResponse, DiceMode } from "./types.js";
 import { client } from "./client.js";
 import { unwrapRpc, unwrapError, errorFromBody, type RpcErrorBody, type RpcResponse } from "./unwrap.js";
+import { coauthorApplyError } from "./coauthor-lore-conflict.js";
 import { markUserMessageSaved } from "./provider-stream-error.js";
 import { DiceApiError } from "./dice-api.js";
 import { sendStream, regenerateStream, generateReplyStream, continueStream, type StreamOpts } from "./stream.js";
@@ -46,13 +47,18 @@ export async function listCoauthorChats(characterId: string): Promise<ChatListIt
  * Apply a co-author turn's aggregated proposed state to the underlying card
  * (CA-7). Returns the merged snapshot plus any `corrections` the backend
  * applied (e.g. an empty name restored from the card) — surfaced as a toast,
- * not silently masked (plan R3).
+ * not silently masked (plan R3). A refused lore draft (owner 2026-12-23:
+ * HTTP 422, `lore_draft_conflict`) answers the typed
+ * `CoauthorLoreConflictError` — see `coauthor-lore-conflict.ts`.
  */
 export async function applyCoauthorDraft(
   chatId: ChatId,
   body: CoauthorApplyRequest,
 ): Promise<{ snapshot: AppSnapshot; corrections: CoauthorCorrection[] }> {
   const response = await client.api.chats[":chatId"].coauthor.apply.$post({ param: { chatId }, json: body });
+  if (!response.ok) {
+    throw await coauthorApplyError(response);
+  }
   const data = await unwrapRpc(response);
   const corrections = data.corrections ?? [];
   return { snapshot: data, corrections };

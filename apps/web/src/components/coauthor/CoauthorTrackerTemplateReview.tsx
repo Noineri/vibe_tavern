@@ -6,6 +6,7 @@ import { SCENE_TONE_FILL } from "../shared/scene-tone.js";
 import { TrackerTemplatePromptBlocks } from "../shared/tracker-template-schema-preview.js";
 import { describeTrackerTemplate } from "../../hooks/describe-tracker-template.js";
 import type { TFunc } from "../../i18n/context.js";
+import type { TDynamic } from "../../i18n/locale-helpers.js";
 
 export interface CoauthorTrackerTemplateReviewLabels {
   title: string;
@@ -29,6 +30,43 @@ interface CoauthorTrackerTemplateReviewProps {
   onToggle: () => void;
   labels: CoauthorTrackerTemplateReviewLabels;
   t: TFunc;
+}
+
+/**
+ * The review's ONE labels list, built from `t` — the ONE derivation the
+ * form renders (`CoauthorCharacterForm` passes it straight through; the
+ * review consumes it). Moved verbatim out of the form's JSX for the
+ * file-size cap — same t/tDynamic reads, same keys.
+ */
+export function coauthorTrackerReviewLabels(t: TFunc, tDynamic: TDynamic): CoauthorTrackerTemplateReviewLabels {
+  return {
+    title: t("coauthor.tracker_template.review.title"),
+    defaults: t("coauthor.tracker_template.review.defaults"),
+    current: t("coauthor.tracker_template.review.current"),
+    noCurrent: t("coauthor.tracker_template.review.none"),
+    scene: (count) => tDynamic("coauthor.tracker_template.review.scene", { count, n: count }),
+    objectives: (mode, count) => tDynamic("coauthor.tracker_template.review.objectives", { mode, count, n: count }),
+    settings: {
+      autoMode: t("coauthor.tracker_template.review.auto_mode"),
+      contextWindow: t("coauthor.tracker_template.review.context_window"),
+      continuityLastN: t("coauthor.tracker_template.review.continuity"),
+      injectionDepth: t("coauthor.tracker_template.review.injection_depth"),
+      injectLastN: t("coauthor.tracker_template.review.scene_memory"),
+      promptFormat: t("coauthor.tracker_template.review.prompt_format"),
+      generatePrompt: t("coauthor.tracker_template.review.generate_prompt"),
+      injectPrompt: t("coauthor.tracker_template.review.inject_prompt"),
+      rulesPrompt: t("coauthor.tracker_template.review.rules_prompt"),
+    },
+    types: {
+      string: t("coauthor.tracker_template.review.type_string"),
+      number: t("coauthor.tracker_template.review.type_number"),
+      boolean: t("coauthor.tracker_template.review.type_boolean"),
+      object: t("coauthor.tracker_template.review.type_object"),
+      array: t("coauthor.tracker_template.review.type_array"),
+    },
+    enabled: t("enabled"),
+    disabled: t("disabled"),
+  };
 }
 
 const SCENE_DIFF_SETTING_KEYS = [

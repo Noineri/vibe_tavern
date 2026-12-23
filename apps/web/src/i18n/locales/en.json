@@ -2676,6 +2676,8 @@
   "coauthor.review.hunk_n": "Change {n}",
   "coauthor.review.skipped": "skipped",
   "coauthor.review.apply_failed": "Failed to apply the proposed edits.",
+  "coauthor.review.apply_conflict": "The lore draft was written against values that have changed since. Nothing was applied. Ask the co-author to redo these edits on the current values, or deselect them here and apply the rest. Changed: {list}",
+  "coauthor.review.apply_conflict_card": "The lore values changed while the draft was being applied. The card was updated, the lore was not — ask the co-author to redo these edits. Changed: {list}",
   "coauthor.lore.review.title": "Proposed lore",
   "coauthor.lore.review.lorebook": "Lorebook",
   "coauthor.lore.review.keys": "Keys",

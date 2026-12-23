@@ -69,6 +69,8 @@ import {
 } from "../../lib/coauthor-editor-snapshot.js";
 import { selectLoreBundle } from "../../lib/lore-selection.js";
 import { applyCoauthorDraft } from "../../api/chat-api.js";
+import { CoauthorLoreConflictError } from "../../api/coauthor-lore-conflict.js";
+import { coauthorLoreConflictList } from "../../lib/coauthor-lore-conflict.js";
 import { coauthorReviews } from "../../lib/coauthor-draft.js";
 import { rejectCoauthorReview } from "../../lib/coauthor-review-resolution.js";
 import type { AppCharacter, LorebookRecord, ScriptRecord, AppCharacterEntry } from "../../api/types.js";
@@ -95,6 +97,7 @@ import { setCoauthorContextLinksAction } from "../../stores/api-actions/chat-act
 import { CoauthorReviewingOverlay } from "./CoauthorReviewingOverlay.js";
 import { CoauthorEditorBody } from "./coauthor-editor-body.js";
 import { CoauthorLoreAssistantSettings } from "./CoauthorLoreAssistantSettings.js";
+import { coauthorTrackerReviewLabels } from "./CoauthorTrackerTemplateReview.js";
 import { useCharacterTrackerTemplate } from "../../hooks/use-character-tracker-template.js";
 
 export function CoauthorCharacterForm() {
@@ -430,6 +433,76 @@ function CoauthorCharacterFormInner({ character }: CoauthorCharacterFormInnerPro
     })();
   }
 
+  // ── The lore review's ONE labels object ────────────────────────────────────
+  // Lifted out of the JSX so the review AND the lore-conflict refusal read the
+  // same object: `handleApply`'s catch builds the refusal's conflict list from
+  // these very words (never a second list of labels).
+  const loreLabels = {
+    title: t("coauthor.lore.review.title"),
+    lorebook: t("coauthor.lore.review.lorebook"),
+    keys: t("coauthor.lore.review.keys"),
+    secondaryKeys: t("coauthor.lore.review.secondary_keys"),
+    constant: t("coauthor.lore.review.constant"),
+    editing: t("coauthor.lore.review.editing"),
+    existingLorebook: t("coauthor.lore.review.existing_lorebook"),
+    entriesOne: t("coauthor.lore.review.entries_one"),
+    entriesFew: t("coauthor.lore.review.entries_few"),
+    entriesMany: t("coauthor.lore.review.entries_many"),
+    scopeEntity: t("coauthor.lore.review.scope_entity"),
+    scopeGlobal: t("coauthor.lore.review.scope_global"),
+    scopeChat: t("coauthor.lore.review.scope_chat"),
+    noContent: t("coauthor.lore.review.no_content"),
+    valueOn: t("lore_tri_on"),
+    valueOff: t("lore_tri_off"),
+    valueInherit: t("lore_tri_inherit"),
+    lorebookSettingLabels: {
+      enabled: t("enabled"),
+      scanDepth: t("lore_scan_depth"),
+      tokenBudget: t("lore_token_budget"),
+      tokenBudgetPercent: t("lore_token_budget_mode_percent"),
+      tokenBudgetCap: t("lore_token_budget_cap"),
+      recursiveScanning: t("lore_recursive_scanning"),
+      useGroupScoring: t("lore_book_group_scoring"),
+      caseSensitive: t("lore_book_case_sensitive"),
+      matchWholeWords: t("lore_book_match_whole_words"),
+      maxRecursionSteps: t("lore_max_recursion_steps"),
+      includeNames: t("lore_include_names"),
+      minActivations: t("lore_min_activations"),
+      minActivationsDepthMax: t("lore_min_activations_depth_max"),
+      overflowAlert: t("lore_overflow_alert"),
+      characterStrategy: t("lore_character_strategy"),
+    },
+    entrySettingLabels: {
+      constant: t("lore_constant"),
+      position: t("lore_position_label"),
+      depth: t("lore_depth_label"),
+      logic: t("lore_logic_label"),
+      enabled: t("enabled"),
+      priority: t("lore_priority_label"),
+      probability: t("lore_probability"),
+      ignoreBudget: t("lore_ignore_budget"),
+      role: t("lore_role_label"),
+      groupName: t("lore_group_name"),
+      groupWeight: t("lore_group_weight"),
+      prioritizeInclusion: t("lore_prioritize_inclusion"),
+      useGroupScoring: t("lore_use_group_scoring"),
+      excludeRecursion: t("lore_exclude_recursion"),
+      preventRecursion: t("lore_prevent_recursion"),
+      delayUntilRecursion: t("lore_delay_until_recursion"),
+      recursionLevel: t("lore_recursion_label"),
+      scanDepthOverride: t("lore_scan_depth_override"),
+      caseSensitive: t("lore_case_sensitive"),
+      matchWholeWords: t("lore_match_whole_words"),
+      caseFormsKeys: t("lore_case_forms"),
+      characterFilter: t("lore_charfilter_section"),
+      characterFilterExclude: t("lore_char_filter_exclude"),
+      matchSources: t("lore_matchsources_section"),
+      stickyWindow: t("lore_sticky_window"),
+      cooldownWindow: t("lore_cooldown_window"),
+      minChatMessages: t("lore_min_chat_messages"),
+    },
+  };
+
   // ── CA-11: Apply / Reject the turn's aggregated proposal ───────────────────
   async function handleApply(): Promise<void> {
     if (!chatId || !proposal?.hasProposal) return;
@@ -507,7 +580,15 @@ function CoauthorCharacterFormInner({ character }: CoauthorCharacterFormInnerPro
         toast.warning(`${c.field} — ${c.reason}`);
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("coauthor.review.apply_failed"));
+      // The refused lore draft is named, with what to do next, in the user's
+      // language (owner decision 2026-12-23); every other failure keeps the
+      // shared mapping's message.
+      if (err instanceof CoauthorLoreConflictError) {
+        const list = coauthorLoreConflictList(err.conflicts, loreLabels);
+        toast.error(t(err.cardUpdated ? "coauthor.review.apply_conflict_card" : "coauthor.review.apply_conflict", { list }));
+      } else {
+        toast.error(err instanceof Error ? err.message : t("coauthor.review.apply_failed"));
+      }
     } finally {
       setApplying(false);
     }
@@ -681,99 +762,8 @@ function CoauthorCharacterFormInner({ character }: CoauthorCharacterFormInnerPro
                 return next;
               })
             }
-            trackerTemplateLabels={{
-              title: t("coauthor.tracker_template.review.title"),
-              defaults: t("coauthor.tracker_template.review.defaults"),
-              current: t("coauthor.tracker_template.review.current"),
-              noCurrent: t("coauthor.tracker_template.review.none"),
-              scene: (count) => tDynamic("coauthor.tracker_template.review.scene", { count, n: count }),
-              objectives: (mode, count) => tDynamic("coauthor.tracker_template.review.objectives", { mode, count, n: count }),
-              settings: {
-                autoMode: t("coauthor.tracker_template.review.auto_mode"),
-                contextWindow: t("coauthor.tracker_template.review.context_window"),
-                continuityLastN: t("coauthor.tracker_template.review.continuity"),
-                injectionDepth: t("coauthor.tracker_template.review.injection_depth"),
-                injectLastN: t("coauthor.tracker_template.review.scene_memory"),
-                promptFormat: t("coauthor.tracker_template.review.prompt_format"),
-                generatePrompt: t("coauthor.tracker_template.review.generate_prompt"),
-                injectPrompt: t("coauthor.tracker_template.review.inject_prompt"),
-                rulesPrompt: t("coauthor.tracker_template.review.rules_prompt"),
-              },
-              types: {
-                string: t("coauthor.tracker_template.review.type_string"),
-                number: t("coauthor.tracker_template.review.type_number"),
-                boolean: t("coauthor.tracker_template.review.type_boolean"),
-                object: t("coauthor.tracker_template.review.type_object"),
-                array: t("coauthor.tracker_template.review.type_array"),
-              },
-              enabled: t("enabled"),
-              disabled: t("disabled"),
-            }}
-            loreLabels={{
-              title: t("coauthor.lore.review.title"),
-              lorebook: t("coauthor.lore.review.lorebook"),
-              keys: t("coauthor.lore.review.keys"),
-              secondaryKeys: t("coauthor.lore.review.secondary_keys"),
-              constant: t("coauthor.lore.review.constant"),
-              editing: t("coauthor.lore.review.editing"),
-              existingLorebook: t("coauthor.lore.review.existing_lorebook"),
-              entriesOne: t("coauthor.lore.review.entries_one"),
-              entriesFew: t("coauthor.lore.review.entries_few"),
-              entriesMany: t("coauthor.lore.review.entries_many"),
-              scopeEntity: t("coauthor.lore.review.scope_entity"),
-              scopeGlobal: t("coauthor.lore.review.scope_global"),
-              scopeChat: t("coauthor.lore.review.scope_chat"),
-              noContent: t("coauthor.lore.review.no_content"),
-              valueOn: t("lore_tri_on"),
-              valueOff: t("lore_tri_off"),
-              valueInherit: t("lore_tri_inherit"),
-              lorebookSettingLabels: {
-                enabled: t("enabled"),
-                scanDepth: t("lore_scan_depth"),
-                tokenBudget: t("lore_token_budget"),
-                tokenBudgetPercent: t("lore_token_budget_mode_percent"),
-                tokenBudgetCap: t("lore_token_budget_cap"),
-                recursiveScanning: t("lore_recursive_scanning"),
-                useGroupScoring: t("lore_book_group_scoring"),
-                caseSensitive: t("lore_book_case_sensitive"),
-                matchWholeWords: t("lore_book_match_whole_words"),
-                maxRecursionSteps: t("lore_max_recursion_steps"),
-                includeNames: t("lore_include_names"),
-                minActivations: t("lore_min_activations"),
-                minActivationsDepthMax: t("lore_min_activations_depth_max"),
-                overflowAlert: t("lore_overflow_alert"),
-                characterStrategy: t("lore_character_strategy"),
-              },
-              entrySettingLabels: {
-                constant: t("lore_constant"),
-                position: t("lore_position_label"),
-                depth: t("lore_depth_label"),
-                logic: t("lore_logic_label"),
-                enabled: t("enabled"),
-                priority: t("lore_priority_label"),
-                probability: t("lore_probability"),
-                ignoreBudget: t("lore_ignore_budget"),
-                role: t("lore_role_label"),
-                groupName: t("lore_group_name"),
-                groupWeight: t("lore_group_weight"),
-                prioritizeInclusion: t("lore_prioritize_inclusion"),
-                useGroupScoring: t("lore_use_group_scoring"),
-                excludeRecursion: t("lore_exclude_recursion"),
-                preventRecursion: t("lore_prevent_recursion"),
-                delayUntilRecursion: t("lore_delay_until_recursion"),
-                recursionLevel: t("lore_recursion_label"),
-                scanDepthOverride: t("lore_scan_depth_override"),
-                caseSensitive: t("lore_case_sensitive"),
-                matchWholeWords: t("lore_match_whole_words"),
-                caseFormsKeys: t("lore_case_forms"),
-                characterFilter: t("lore_charfilter_section"),
-                characterFilterExclude: t("lore_char_filter_exclude"),
-                matchSources: t("lore_matchsources_section"),
-                stickyWindow: t("lore_sticky_window"),
-                cooldownWindow: t("lore_cooldown_window"),
-                minChatMessages: t("lore_min_chat_messages"),
-              },
-            }}
+            trackerTemplateLabels={coauthorTrackerReviewLabels(t, tDynamic)}
+            loreLabels={loreLabels}
             labels={{
               title: t("coauthor.review.title"),
               tooLarge: t("coauthor.review.too_large"),
