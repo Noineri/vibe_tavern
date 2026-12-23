@@ -92,6 +92,11 @@ export type {
   LorebookBindingKind,
   CoauthorLoreDraftBundle,
 } from './lorebook-store.js';
+// Field-baseline Apply (owner decision 2026-12-23): the pre-apply refusal
+// reading and its error/type, exported from the apply module through the
+// barrel so the runtime refuses before anything is written.
+export { checkCoauthorLoreDraft, CoauthorLoreConflictError } from './coauthor-lore-apply.js';
+export type { CoauthorLoreConflict } from './coauthor-lore-apply.js';
 
 export { ScriptStore } from './script-store.js';
 export type {

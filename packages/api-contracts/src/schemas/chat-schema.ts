@@ -247,6 +247,17 @@ export const coauthorDraftLorebookSchema = z.object({
    * authoritative change set rather than attempting a second derivation.
    */
   settingChanges: z.record(z.string(), loreReviewSettingChangeSchema).optional(),
+  /**
+   * Field-baseline Apply (owner decision 2026-12-23): for an imported (edit)
+   * node — the fields the co-author changed after the node was imported, each
+   * carrying the value it had at import. Derived by LoreDraftState.snapshot()
+   * (an untouched import carries `{}`). Apply writes ONLY these fields — a
+   * merge's or an editor's changes to the other fields survive — and refuses
+   * (HTTP 422, `lore_draft_conflict`) when one and the same field changed on
+   * both sides. Absent = a node the co-author created: Apply writes every
+   * defined field, exactly as before this decision.
+   */
+  fieldBaselines: z.record(z.string(), z.unknown()).optional(),
 });
 export type CoauthorDraftLorebook = z.infer<typeof coauthorDraftLorebookSchema>;
 
@@ -311,6 +322,8 @@ export const coauthorDraftLoreEntrySchema = z.object({
   mode: z.enum(["create", "edit"]).optional(),
   /** See CoauthorDraftLorebook.settingChanges. */
   settingChanges: z.record(z.string(), loreReviewSettingChangeSchema).optional(),
+  /** See CoauthorDraftLorebook.fieldBaselines — the same field-baseline Apply contract on an entry node. */
+  fieldBaselines: z.record(z.string(), z.unknown()).optional(),
 });
 export type CoauthorDraftLoreEntry = z.infer<typeof coauthorDraftLoreEntrySchema>;
 

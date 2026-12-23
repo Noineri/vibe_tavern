@@ -22,42 +22,12 @@ import { resolveBoundLorebookRows, type LorebookBindingKind } from './lorebook-c
 export { LOREBOOK_BINDING_KIND } from './lorebook-chat-resolution.js';
 export type { LorebookBindingKind } from './lorebook-chat-resolution.js';
 import {
-  ENTRY_FIELD_SPEC,
-  type EntryFieldSpec,
   buildEntryInsert,
   buildEntryPatch,
-  decodeEntryField,
+  decodeEntryFields,
   entryToCreateData,
   mergeCaseFormsKeys,
-  type StoredEntryField,
 } from './lore-entry-fields.js';
-
-/**
- * Parse a raw `characterFilterJson` value into the canonical `CharacterFilterEntry[]`
- * shape, lazily migrating legacy data at the read boundary:
- *   - legacy `string[]` (raw character names) → `[{ id: null, name }]` ghosts;
- *   - already-migrated `{id,name}[]` → normalized (id coerced to string|null);
- *   - anything else → `[]`.
- *
- * Pure shape coercion only — NO name→id resolution (this store has no character
- * table access). Ghosts stay ghosts until bound in the UI; the activation engine
- * matches ghosts by name (see `lore-activation-engine.ts`).
- */
-function parseCharacterFilter(raw: unknown): CharacterFilterEntry[] {
-  if (!Array.isArray(raw)) return [];
-  const out: CharacterFilterEntry[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      if (item.length > 0) out.push({ id: null, name: item });
-      continue;
-    }
-    if (item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string') {
-      const obj = item as { id?: unknown; name: string };
-      out.push({ id: typeof obj.id === 'string' ? obj.id : null, name: obj.name });
-    }
-  }
-  return out;
-}
 
 // ─── Input types ──────────────────────────────────────────────────────────────
 
@@ -241,62 +211,10 @@ export interface LorebookLink {
   targetId: string;
 }
 
-/**
- * Recover the original ST WI position from import metadata, or canonicalize a
- * prompt-layer position that leaked into lorebook-UI semantics. Pure helper —
- * no `this` — so it lives at module scope for `decodeEntryFields` to call.
- */
-function normalizeImportedEntryPosition(
-  position: string,
-  metadata: Record<string, unknown>,
-): string {
-  // Older ST imports collapsed most ST WI positions into canonical "in_prompt".
-  // Recover the original ST-like UI position from import metadata when present.
-  const stPosition = metadata.stPosition;
-  if ((position === 'in_prompt' || position === 'before_prompt' || position === 'in_chat' || position === 'hidden_system') && typeof stPosition === 'number') {
-    switch (stPosition) {
-      case 0: return 'before_char';
-      case 1: return 'after_char';
-      case 2: return 'top_an';
-      case 3: return 'bottom_an';
-      case 4: return 'at_depth';
-      case 5: return 'before_examples';
-      case 6: return 'after_examples';
-      case 7: return 'outlet';
-    }
-  }
-
-  // Canonical prompt-layer positions should not leak into lorebook UI semantics.
-  switch (position) {
-    case 'before_prompt': return 'before_char';
-    case 'in_prompt': return 'after_char';
-    case 'in_chat': return 'at_depth';
-    case 'hidden_system': return 'outlet';
-    default: return position;
-  }
-}
-
-/**
- * Decode every spec field from a DB row into its domain value, applying the
- * two read-side post-processes the flat coerce kinds cannot express: position
- * recovery (ST-import `stPosition` metadata / prompt-layer leak canonicalization)
- * and the legacy `characterFilter` migration (raw string[] → ghost entries).
- * `id`/`lorebookId`/timestamps are added by the caller (`mapEntryRow`).
- */
-function decodeEntryFields(row: typeof loreEntries.$inferSelect): Omit<LoreEntry, 'id' | 'lorebookId' | 'createdAt' | 'updatedAt'> {
-  const out: Record<string, unknown> = {};
-  for (const [domain, spec] of Object.entries(ENTRY_FIELD_SPEC) as Array<[StoredEntryField, EntryFieldSpec]>) {
-    out[domain] = decodeEntryField(spec.coerce, row[spec.column]);
-  }
-  const metadata = (out.metadata as Record<string, unknown>) ?? {};
-  const caseFormsKeys = metadata.caseFormsKeys;
-  out.caseFormsKeys = Array.isArray(caseFormsKeys)
-    ? caseFormsKeys.filter((key): key is string => typeof key === 'string')
-    : [];
-  out.position = normalizeImportedEntryPosition(out.position as string, metadata);
-  out.characterFilter = parseCharacterFilter(out.characterFilter);
-  return out as Omit<LoreEntry, 'id' | 'lorebookId' | 'createdAt' | 'updatedAt'>;
-}
+// `parseCharacterFilter` / `normalizeImportedEntryPosition` / `decodeEntryFields`
+// moved to `lore-entry-fields.ts` (the field-spec module's read boundary) — the
+// co-author Apply decodes saved rows through the SAME decode when it compares
+// field baselines, so the decode lives beside the spec it derives from.
 
 // ─── Store ────────────────────────────────────────────────────────────────────
 

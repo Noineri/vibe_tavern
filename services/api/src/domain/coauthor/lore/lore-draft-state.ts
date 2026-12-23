@@ -191,6 +191,40 @@ function valuesMatch(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * The node's own keys that are NOT saved lore fields: the draft engine's
+ * bookkeeping. They never enter `fieldBaselines` (Apply would have nothing to
+ * write them into).
+ */
+const NODE_BOOKKEEPING_KEYS = new Set(["id", "mode", "parentMode", "settingChanges", "fieldBaselines"]);
+
+/**
+ * The apply-side baseline for an imported node (owner decision 2026-12-23):
+ * every own field the co-author changed after the import, keyed with the value
+ * the field had at import. Apply writes ONLY these fields, so a merge's or an
+ * editor's changes to untouched fields survive, and refuses one changed on
+ * both sides. An untouched import carries `{}`; a created node carries none
+ * (it is written whole, as before).
+ *
+ * TWO derivations remain beside each other on purpose: `deriveSettingChanges`
+ * below feeds the REVIEW UI (only the review's setting fields, oldValue
+ * resolved through creation defaults for absent fields); this one feeds APPLY
+ * (every own field, raw import value — the exact value the row had when the
+ * node was imported, so Apply can compare it against the live row). Their
+ * field sets and value semantics differ, so neither can serve the other.
+ */
+function deriveFieldBaselines(
+	node: Record<string, unknown>,
+	baseline: Record<string, unknown>,
+): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const key of Object.keys(node)) {
+		if (NODE_BOOKKEEPING_KEYS.has(key)) continue;
+		if (!valuesMatch(node[key], baseline[key])) out[key] = baseline[key];
+	}
+	return out;
+}
+
+/**
  * The sole change derivation for review metadata. Imported nodes compare against
  * their persisted baseline; new nodes compare against creation defaults.
  */
@@ -408,7 +442,10 @@ export class LoreDraftState {
 	 */
 	importLorebook(node: CoauthorDraftLorebook): Promise<CoauthorLoreBundle> {
 		return this.mutate(() => {
-			const { settingChanges: _settingChanges, ...baseline } = node;
+			// fieldBaselines is stripped like settingChanges: a baseline is the raw
+			// imported state — Apply derives the changed-field map fresh in
+			// snapshot() from THIS import, never from a node-shaped bookkeeping key.
+			const { settingChanges: _settingChanges, fieldBaselines: _fieldBaselines, ...baseline } = node;
 			this.lorebookBaselines.set(node.id, baseline);
 			this.lorebooks.set(node.id, { ...baseline, mode: "edit" });
 			return this.snapshot();
@@ -420,7 +457,8 @@ export class LoreDraftState {
 		return this.mutate(() => {
 			// A persisted entry's parent is itself persisted and intentionally need
 			// not appear as a no-op lorebook node in the proposal bundle.
-			const { settingChanges: _settingChanges, ...baseline } = node;
+			// fieldBaselines stripped like settingChanges (see importLorebook).
+			const { settingChanges: _settingChanges, fieldBaselines: _fieldBaselines, ...baseline } = node;
 			this.entryBaselines.set(node.id, baseline);
 			this.entries.set(node.id, { ...baseline, mode: "edit", parentMode: "persisted" });
 			return this.snapshot();
@@ -473,24 +511,39 @@ export class LoreDraftState {
 		return {
 			revision: this.revision,
 			lorebooks: [...this.lorebooks.values()].map((node) => {
-				const { settingChanges: _settingChanges, ...lorebook } = node;
+				const { settingChanges: _settingChanges, fieldBaselines: _fieldBaselines, ...lorebook } = node;
+				const baseline = this.lorebookBaselines.get(node.id);
 				const settingChanges = deriveSettingChanges(
 					lorebook,
 					LOREBOOK_REVIEW_SETTING_FIELDS,
-					this.lorebookBaselines.get(node.id),
+					baseline,
 					NEW_LOREBOOK_SETTING_DEFAULTS,
 				);
-				return settingChanges ? { ...lorebook, settingChanges } : lorebook;
+				// Field-baseline Apply (owner decision 2026-12-23): an imported node
+				// carries the changed-field map (an untouched import carries {}) so
+				// Apply writes field by field; a created node carries none.
+				const fieldBaselines = baseline ? deriveFieldBaselines(lorebook, baseline) : undefined;
+				return {
+					...lorebook,
+					...(settingChanges ? { settingChanges } : {}),
+					...(fieldBaselines ? { fieldBaselines } : {}),
+				};
 			}),
 			entries: [...this.entries.values()].map((node) => {
-				const { settingChanges: _settingChanges, ...entry } = node;
+				const { settingChanges: _settingChanges, fieldBaselines: _fieldBaselines, ...entry } = node;
+				const baseline = this.entryBaselines.get(node.id);
 				const settingChanges = deriveSettingChanges(
 					entry,
 					LORE_ENTRY_REVIEW_SETTING_FIELDS,
-					this.entryBaselines.get(node.id),
+					baseline,
 					NEW_ENTRY_SETTING_DEFAULTS,
 				);
-				return settingChanges ? { ...entry, settingChanges } : entry;
+				const fieldBaselines = baseline ? deriveFieldBaselines(entry, baseline) : undefined;
+				return {
+					...entry,
+					...(settingChanges ? { settingChanges } : {}),
+					...(fieldBaselines ? { fieldBaselines } : {}),
+				};
 			}),
 		};
 	}

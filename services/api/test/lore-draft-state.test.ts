@@ -428,3 +428,60 @@ describe("LoreDraftState — edit + import (CE-B1)", () => {
 		expect(bundle.entries[0]!.keys).toEqual([]);
 	});
 });
+
+describe("LoreDraftState — field-baseline derivation (owner decision 2026-12-23)", () => {
+	/** A full imported-entry fixture with stickyWindow defined, so baselines compare defined keys. */
+	function importedEntry(content: string) {
+		return {
+			id: "le_fb", lorebookId: "lb_p", title: "T", content,
+			keys: ["k"], secondaryKeys: [], constant: false, position: "before_char",
+			depth: 4, logic: "and_any", enabled: true, priority: 10, stickyWindow: 0,
+		};
+	}
+
+	it("an imported entry whose content the co-author rewrote carries fieldBaselines with exactly content and the imported content", async () => {
+		const draft = makeDraft();
+		await draft.importEntry(importedEntry("imported prose"));
+		const bundle = await draft.setLoreEntryContent({ entryId: "le_fb", content: "rewritten prose" });
+		const e = bundle.entries[0]!;
+		expect(e.fieldBaselines).toEqual({ content: "imported prose" });
+		expect(e.content).toBe("rewritten prose");
+	});
+
+	it("an imported lorebook left as it was carries an EMPTY fieldBaselines map (Apply writes nothing for it)", async () => {
+		const draft = makeDraft();
+		const bundle = await draft.importLorebook({
+			id: "lb_fb", name: "Old", description: "d",
+			scopeType: "entity", enabled: true, scanDepth: 5, tokenBudget: 500, recursiveScanning: true,
+		});
+		expect(bundle.lorebooks[0]!.fieldBaselines).toEqual({});
+	});
+
+	it("a created node carries no fieldBaselines (Apply writes it whole, as before)", async () => {
+		const draft = makeDraft();
+		const bookBundle = await draft.createLorebook({ name: "New" });
+		expect(bookBundle.lorebooks[0]!.fieldBaselines).toBeUndefined();
+		await draft.createLoreEntry({ lorebookId: "lorebook_1" });
+		const entryBundle = draft.snapshot();
+		expect(entryBundle.entries[0]!.fieldBaselines).toBeUndefined();
+	});
+
+	it("a node imported twice baselines against the SECOND import's values", async () => {
+		const draft = makeDraft();
+		await draft.importEntry(importedEntry("first import"));
+		await draft.importEntry(importedEntry("second import"));
+		const bundle = await draft.setLoreEntryContent({ entryId: "le_fb", content: "rewritten" });
+		expect(bundle.entries[0]!.fieldBaselines).toEqual({ content: "second import" });
+	});
+
+	it("an imported node's own settings edit carries BOTH derivations: settingChanges for the review, fieldBaselines for Apply", async () => {
+		const draft = makeDraft();
+		await draft.importEntry(importedEntry("prose"));
+		const bundle = await draft.editLoreEntry({ id: "le_fb", stickyWindow: 3 });
+		const e = bundle.entries[0]!;
+		// settingChanges keeps its exact values (review UI semantics — defaults-resolved oldValue).
+		expect(e.settingChanges).toEqual({ stickyWindow: { oldValue: 0, newValue: 3 } });
+		// fieldBaselines carries the RAW import value (Apply semantics — the exact row value at import).
+		expect(e.fieldBaselines).toEqual({ stickyWindow: 0 });
+	});
+});

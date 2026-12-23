@@ -26,6 +26,7 @@ import { trackerTemplateSchema } from "@vibe-tavern/api-contracts";
 import { createRuntimeStore } from "../src/runtime/session/session-runtime-store.js";
 import { SessionRuntime } from "../src/runtime/session/session-runtime.js";
 import { createLoreEntityLookup } from "../src/domain/coauthor/lore/lore-entity-lookup.js";
+import { DomainError } from "../src/shared/errors.js";
 import type { ChatId } from "@vibe-tavern/domain";
 
 async function createTestRuntime(): Promise<{
@@ -435,5 +436,112 @@ describe("Co-Author Apply RPC — lore bundle (CTX-L2)", () => {
 			matchSources: ["chat_messages", "scenario"],
 			stickyWindow: 3, cooldownWindow: 5, minChatMessages: 2,
 		});
+	});
+});
+
+describe("Co-Author Apply RPC — field-baseline lore refusal (owner decision 2026-12-23)", () => {
+	let env: Awaited<ReturnType<typeof createTestRuntime>>;
+	afterAll(async () => { if (env) await env.cleanup(); });
+
+	/** Seed a persisted book + entry through Apply itself (whole nodes, as before this decision). */
+	async function seedLore(): Promise<void> {
+		await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			loreBundle: {
+				lorebooks: [
+					{ id: "lb_fb", name: "Book", description: "", scopeType: "entity", enabled: true },
+				],
+				entries: [
+					{ id: "le_fb", lorebookId: "lb_fb", title: "Castle", content: "v1", keys: ["anvil"], secondaryKeys: [], constant: false, position: "before_char", depth: 4, enabled: true },
+				],
+			},
+		});
+	}
+
+	/** The imported-state entry node with ONE drafted change (content v1 → drafted), as the bundle carries it. */
+	function draftedEntry(extra?: Record<string, unknown>) {
+		return {
+			id: "le_fb", lorebookId: "lb_fb", title: "Castle", content: "drafted prose", keys: ["anvil"], secondaryKeys: [],
+			constant: false, position: "before_char", depth: 4, enabled: true, parentMode: "persisted" as const,
+			fieldBaselines: { content: "v1" },
+			...extra,
+		};
+	}
+
+	it("a field changed on both sides answers 422 lore_draft_conflict with the conflicts listed — the card is NOT updated and no lore row is written", async () => {
+		env = await createTestRuntime();
+		await seedLore();
+		// The entry's content moved on after the import (a backup merge, say).
+		await env.stores.lorebooks.updateEntry("le_fb", { content: "changed behind the back" });
+		// The same Apply would also rename the card — the refusal must prevent BOTH.
+		const proposedMd = serializeProfileMd({
+			profile: {
+				name: "Should Not Land",
+				tags: [],
+				creator: null,
+				characterVersion: null,
+				creatorNotes: null,
+				mesExampleMode: "depth",
+				mesExampleDepth: 4,
+				description: "A card edit the refusal must prevent.",
+				scenario: null,
+				mesExample: null,
+			},
+		});
+
+		let err: unknown;
+		try {
+			await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+				profileMd: proposedMd,
+				loreBundle: { lorebooks: [], entries: [draftedEntry()] },
+			});
+		} catch (e) {
+			err = e;
+		}
+
+		// The refusal: DomainError kind Unprocessable — app-factory maps that kind
+		// to HTTP 422 (services/api/src/server/app-factory.ts, isDomainError branch).
+		expect(err).toBeInstanceOf(DomainError);
+		const domainErr = err as DomainError;
+		expect(domainErr.kind).toBe("Unprocessable");
+		expect(domainErr.details).toMatchObject({ code: "lore_draft_conflict", cardUpdated: false });
+		expect(domainErr.details?.conflicts).toEqual([
+			{ kind: "entry", id: "le_fb", title: "Castle", field: "content" },
+		]);
+		// The character card was NOT updated (the check ran before the character update).
+		const card = await env.stores.characters.getById(brandId<import("@vibe-tavern/domain").CharacterId>(env.characterId));
+		expect(card!.name).not.toBe("Should Not Land");
+		// No lore row was written — the behind-the-back value stands.
+		expect((await env.stores.lorebooks.getEntry("le_fb"))!.content).toBe("changed behind the back");
+	});
+
+	it("a clean field-baseline apply writes the drafted field and leaves a change made behind the draft's back in place", async () => {
+		await seedLore();
+		await env.stores.lorebooks.updateEntry("le_fb", { enabled: false });
+
+		const res = await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			loreBundle: { lorebooks: [], entries: [{ ...draftedEntry(), content: "v2", fieldBaselines: { content: "v1" } }] },
+		});
+
+		expect(res.lore).toEqual({ lorebookIds: [], entryIds: ["le_fb"] });
+		const e = await env.stores.lorebooks.getEntry("le_fb");
+		expect(e!.content).toBe("v2");     // the drafted field is written
+		expect(e!.enabled).toBe(false);    // the behind-the-back change survives
+	});
+
+	it("a bundle without fieldBaselines applies as today (every defined field)", async () => {
+		await seedLore();
+		await env.stores.lorebooks.updateEntry("le_fb", { enabled: false });
+
+		// No fieldBaselines on the node — a draft from a build before this
+		// decision, or a created node: written whole, exactly as before.
+		const { fieldBaselines: _omitted, ...wholeNode } = draftedEntry();
+		await env.runtime.applyCoauthorDraft(env.coauthorChatId, {
+			loreBundle: { lorebooks: [], entries: [{ ...wholeNode, content: "v2", title: "Retitled", enabled: true }] },
+		});
+
+		const e = await env.stores.lorebooks.getEntry("le_fb");
+		expect(e!.content).toBe("v2");
+		expect(e!.title).toBe("Retitled");
+		expect(e!.enabled).toBe(true); // the whole write reverts the behind-the-back change, as today
 	});
 });

@@ -19,7 +19,7 @@
  * over `updateInput.extensions ?? current.extensions`). Lore bundles persist
  * through `LorebookStore.applyCoauthorLoreDraft` after the character update.
  */
-import { parseProfileMd, type StoreContainer } from "@vibe-tavern/db";
+import { checkCoauthorLoreDraft, CoauthorLoreConflictError, parseProfileMd, type StoreContainer } from "@vibe-tavern/db";
 import { normalizeTrackerTemplate, withTrackerTemplate, type CharacterId, type ChatId } from "@vibe-tavern/domain";
 import type { CoauthorApplyRequest, CoauthorCorrection } from "@vibe-tavern/api-contracts";
 import type { CoauthorApplyResponse } from "../../api/contract/session-types.js";
@@ -45,6 +45,19 @@ export interface CoauthorApplyDeps {
  * `correction` so it is not silently masked. Section/greeting emptiness is
  * intentional-or-loss and is handled upstream (tool guard CA-17) or on the
  * diff (CA-10), not here.
+ *
+ * Field-baseline Apply (owner decision 2026-12-23): the lore draft's conflict
+ * check runs TWICE, and each reading guards a different window. The FIRST
+ * reading (`checkCoauthorLoreDraft` over the open db) runs BEFORE the
+ * character update whenever the request carries a non-empty lore bundle — a
+ * field changed on both sides refuses the whole Apply with `cardUpdated:
+ * false`, so the refusal costs nothing at all. The SECOND reading runs inside
+ * the apply transaction over the transaction's own reads, right before its
+ * first write: a write that slipped in between the two readings (a concurrent
+ * merge or editor save landing in that window) still aborts the lore write,
+ * but the character card has already been updated by then — the mapped 422
+ * says so with `cardUpdated: true`. The order of the two writes does not
+ * change: the card first, then the lore.
  */
 export async function applyCoauthorDraft(
 	deps: CoauthorApplyDeps,
@@ -56,6 +69,22 @@ export async function applyCoauthorDraft(
 		throw notFound("Chat", `Chat '${chatId}' was not found.`);
 	}
 	const characterId = chat.characterId as CharacterId;
+
+	// Field-baseline Apply (owner decision 2026-12-23), FIRST reading: refuse a
+	// field changed on both sides BEFORE the character update — nothing at all
+	// is applied then. Only a non-empty bundle reads rows (the common
+	// profile/greeting-only Apply never touches lore).
+	const hasLoreBundle = body.loreBundle !== undefined
+		&& (body.loreBundle.lorebooks.length > 0 || body.loreBundle.entries.length > 0);
+	if (hasLoreBundle && body.loreBundle) {
+		const conflicts = checkCoauthorLoreDraft(deps.stores.db, body.loreBundle);
+		if (conflicts.length > 0) {
+			throw unprocessable(
+				"The lore draft was written against values that have changed since. Nothing was applied.",
+				{ code: "lore_draft_conflict", conflicts, cardUpdated: false },
+			);
+		}
+	}
 
 	const corrections: CoauthorCorrection[] = [];
 	const updateInput: Parameters<CharacterRuntime["update"]>[1] = { chatId };
@@ -153,12 +182,28 @@ export async function applyCoauthorDraft(
 	// the activation engine discovers them. Absent/empty bundle = no-op (the
 	// common profile/greeting-only Apply path is unchanged).
 	let lore: { lorebookIds: string[]; entryIds: string[] } | undefined;
-	if (body.loreBundle && (body.loreBundle.lorebooks.length > 0 || body.loreBundle.entries.length > 0)) {
-		// The store reads raw strings; the branded id assigns directly.
-		lore = await deps.stores.lorebooks.applyCoauthorLoreDraft(
-			characterId,
-			body.loreBundle,
-		);
+	if (hasLoreBundle && body.loreBundle) {
+		try {
+			// The store reads raw strings; the branded id assigns directly.
+			lore = await deps.stores.lorebooks.applyCoauthorLoreDraft(
+				characterId,
+				body.loreBundle,
+			);
+		} catch (err) {
+			// Field-baseline Apply (owner decision 2026-12-23), SECOND reading: the
+			// transaction's own conflict check threw — a write slipped in between
+			// the pre-update reading and this transaction. The card is already
+			// updated (the character update ran first), the lore rows are not —
+			// the transaction threw before its first write. Same refusal code,
+			// different `cardUpdated` truth.
+			if (err instanceof CoauthorLoreConflictError) {
+				throw unprocessable(
+					"The lore values changed while the draft was being applied. The card was updated; the lore was not.",
+					{ code: "lore_draft_conflict", conflicts: err.conflicts, cardUpdated: true },
+				);
+			}
+			throw err;
+		}
 	}
 
 	return { ...patch, corrections, ...(lore ? { lore } : {}) };
